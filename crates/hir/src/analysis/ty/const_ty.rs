@@ -1513,28 +1513,16 @@ pub(crate) struct ValidatedUnEvaluatedConst<'db> {
     pub body_expected_ty: TyId<'db>,
 }
 
-/// How type lowering reports a constant whose body failed inference.
-pub(crate) enum ConstBodyFailure<'db> {
-    /// Inference succeeded.
-    None,
-    /// The type's error, which renders where the type is written.
-    AtType(InvalidCause<'db>),
-    /// The type's error renders nothing, because the failure has no
-    /// type-level form. An anonymous constant's position then reports the
-    /// body's own diagnostics (`check_declared_type_requirements`,
-    /// `check_body_requirements`); a named constant's declaration reports
-    /// them in any case.
-    AtPosition(InvalidCause<'db>),
-    /// The trait impl's associated const value check reports this mismatch.
-    Elsewhere,
-}
-
+/// Why type lowering rejects a constant whose body failed inference, or
+/// `None` if inference succeeded. A trait impl's conformance check reports
+/// its mismatched constants, so the cause for one is `Other`, which renders
+/// nothing.
 pub(crate) fn const_body_failure<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     diags: &[FuncBodyDiag<'db>],
     typed_body: &super::ty_check::TypedBody<'db>,
-) -> ConstBodyFailure<'db> {
+) -> Option<InvalidCause<'db>> {
     if let Some((expected, given)) = diags.iter().find_map(|diag| match diag {
         FuncBodyDiag::Body(BodyDiag::TypeMismatch {
             expected, given, ..
@@ -1546,23 +1534,11 @@ pub(crate) fn const_body_failure<'db>(
                 .assoc_consts(db)
                 .any(|assoc_const| assoc_const.value_body(db) == Some(body))
         {
-            return ConstBodyFailure::Elsewhere;
+            return Some(InvalidCause::Other);
         }
-        return ConstBodyFailure::AtType(InvalidCause::ConstTyMismatch { expected, given });
+        return Some(InvalidCause::ConstTyMismatch { expected, given });
     }
-    if diags.is_empty() {
-        return ConstBodyFailure::None;
-    }
-    let cause = const_body_result_cause(db, body, typed_body);
-    // The parser reports a parse error.
-    if matches!(cause, InvalidCause::ParseError)
-        || super::ty_error::diag_from_invalid_cause(crate::span::DynLazySpan::invalid(), &cause)
-            .is_some()
-    {
-        ConstBodyFailure::AtType(cause)
-    } else {
-        ConstBodyFailure::AtPosition(cause)
-    }
+    (!diags.is_empty()).then(|| const_body_result_cause(db, body, typed_body))
 }
 
 fn const_body_result_cause<'db>(
@@ -1616,17 +1592,14 @@ pub(crate) fn validate_unevaluated_const_arg<'db>(
         },
     };
     let (diags, typed_body) = infer_body(db, owner);
-    match const_body_failure(db, *body, diags, typed_body) {
-        ConstBodyFailure::None => {}
-        ConstBodyFailure::AtType(cause) if const_def.is_none() => {
-            return Err(ArgumentFailure::Local(cause));
-        }
-        ConstBodyFailure::AtType(cause) | ConstBodyFailure::AtPosition(cause) => {
-            return Err(ArgumentFailure::Forwarded(cause));
-        }
-        ConstBodyFailure::Elsewhere => {
+    if let Some(cause) = const_body_failure(db, *body, diags, typed_body) {
+        if matches!(cause, InvalidCause::Other) {
             return Err(ArgumentFailure::Unavailable(InvalidCause::Other));
         }
+        if const_def.is_none() {
+            return Err(ArgumentFailure::Local(cause));
+        }
+        return Err(ArgumentFailure::Forwarded(cause));
     }
     // A named constant's checked body also rejects an invalid declared type.
     if const_def.is_some_and(|const_def| const_def.ty(db).has_invalid(db)) {
