@@ -457,7 +457,7 @@ macro_rules! impl_chain_root {
         impl<'db> ChainInitiator for $ty {
             fn init(&self, db: &dyn crate::SpannedHirDb) -> ResolvedOrigin {
                 let top_mod = self.top_mod(db);
-                let quote_top_mod = top_mod
+                let quote_top_mod = ScopeId::from_item(ItemKind::from(*self))
                     .scope_graph(db)
                     .quoted_top_mods
                     .get(&ItemKind::from(*self))

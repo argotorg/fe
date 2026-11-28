@@ -13,7 +13,7 @@ use super::{
     GenericParamListId, HirIngot, IdentId, InlineAttr, InlineAttrErrorKind, InlineHint, KindBound,
     ManualContractRootAttr, Partial, Pat, PatId, QuoteChain, TupleTypeId, TypeBound, TypeId,
     UseAlias, WhereClauseId,
-    scope_graph::{ScopeGraph, ScopeId},
+    scope_graph::{GraphOwner, ScopeGraph, ScopeId, module_items_dfs},
 };
 use crate::{
     HirDb,
@@ -181,6 +181,26 @@ impl<'db> ItemKind<'db> {
             ItemKind::StaticAssert(assert_) => assert_.top_mod(db),
             ItemKind::Use(use_) => use_.top_mod(db),
             ItemKind::Body(body) => body.top_mod(db),
+        }
+    }
+
+    /// The graph that holds this item's scope.
+    pub fn graph_owner(self, db: &'db dyn HirDb) -> GraphOwner<'db> {
+        match self {
+            ItemKind::TopMod(top_mod) => GraphOwner::Module(top_mod),
+            ItemKind::Mod(mod_) => mod_.id(db).owner(db),
+            ItemKind::Func(func) => func.id(db).owner(db),
+            ItemKind::Struct(struct_) => struct_.id(db).owner(db),
+            ItemKind::Contract(contract) => contract.id(db).owner(db),
+            ItemKind::Enum(enum_) => enum_.id(db).owner(db),
+            ItemKind::TypeAlias(alias) => alias.id(db).owner(db),
+            ItemKind::Impl(impl_) => impl_.id(db).owner(db),
+            ItemKind::Trait(trait_) => trait_.id(db).owner(db),
+            ItemKind::ImplTrait(impl_trait) => impl_trait.id(db).owner(db),
+            ItemKind::Const(const_) => const_.id(db).owner(db),
+            ItemKind::StaticAssert(assert_) => assert_.id(db).owner(db),
+            ItemKind::Use(use_) => use_.id(db).owner(db),
+            ItemKind::Body(body) => body.graph_owner(db),
         }
     }
 
@@ -517,7 +537,7 @@ impl<'db> TopLevelMod<'db> {
     #[salsa::tracked]
     pub fn all_items(self, db: &'db dyn HirDb) -> Vec<ItemKind<'db>> {
         let mut items = Vec::new();
-        for item in self.scope_graph(db).items_dfs() {
+        for item in module_items_dfs(db, self) {
             items.push(item);
             if let ItemKind::Func(func) = item
                 && let Some(graph) = lower::func_body_graph_impl(db, func)
@@ -532,8 +552,7 @@ impl<'db> TopLevelMod<'db> {
     /// modules.
     #[salsa::tracked]
     pub fn all_structs(self, db: &'db dyn HirDb) -> Vec<Struct<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::Struct(struct_) => Some(struct_),
                 _ => None,
@@ -545,8 +564,7 @@ impl<'db> TopLevelMod<'db> {
     /// modules.
     #[salsa::tracked]
     pub fn all_enums(self, db: &'db dyn HirDb) -> Vec<Enum<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::Enum(enum_) => Some(enum_),
                 _ => None,
@@ -558,8 +576,7 @@ impl<'db> TopLevelMod<'db> {
     /// modules.
     #[salsa::tracked]
     pub fn all_contracts(self, db: &'db dyn HirDb) -> Vec<Contract<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::Contract(contract) => Some(contract),
                 _ => None,
@@ -571,8 +588,7 @@ impl<'db> TopLevelMod<'db> {
     /// nested modules.
     #[salsa::tracked]
     pub fn all_type_aliases(self, db: &'db dyn HirDb) -> Vec<TypeAlias<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::TypeAlias(alias) => Some(alias),
                 _ => None,
@@ -584,8 +600,7 @@ impl<'db> TopLevelMod<'db> {
     /// modules.
     #[salsa::tracked]
     pub fn all_traits(self, db: &'db dyn HirDb) -> Vec<Trait<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::Trait(trait_) => Some(trait_),
                 _ => None,
@@ -595,8 +610,7 @@ impl<'db> TopLevelMod<'db> {
 
     #[salsa::tracked]
     pub fn all_funcs(self, db: &'db dyn HirDb) -> Vec<Func<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::Func(func_) => Some(func_),
                 _ => None,
@@ -608,8 +622,7 @@ impl<'db> TopLevelMod<'db> {
     /// modules.
     #[salsa::tracked]
     pub fn all_impl_traits(self, db: &'db dyn HirDb) -> Vec<ImplTrait<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::ImplTrait(impl_trait) => Some(impl_trait),
                 _ => None,
@@ -621,8 +634,7 @@ impl<'db> TopLevelMod<'db> {
     /// modules.
     #[salsa::tracked]
     pub fn all_impls(self, db: &'db dyn HirDb) -> Vec<Impl<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::Impl(impl_) => Some(impl_),
                 _ => None,
@@ -634,8 +646,7 @@ impl<'db> TopLevelMod<'db> {
     /// modules.
     #[salsa::tracked]
     pub fn all_mods(self, db: &'db dyn HirDb) -> Vec<Mod<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::Mod(mod_) => Some(mod_),
                 _ => None,
@@ -645,8 +656,7 @@ impl<'db> TopLevelMod<'db> {
 
     #[salsa::tracked]
     pub fn all_static_asserts(self, db: &'db dyn HirDb) -> Vec<StaticAssert<'db>> {
-        self.scope_graph(db)
-            .items_dfs()
+        module_items_dfs(db, self)
             .filter_map(|item| match item {
                 ItemKind::StaticAssert(assert_) => Some(assert_),
                 _ => None,
@@ -2033,11 +2043,15 @@ pub struct TrackedItemId<'db> {
     #[returns(copy)]
     parent: Option<TrackedItemId<'db>>,
     variant: TrackedItemVariant<'db>,
+    /// The scope graph that holds the item's scope. An item joined to a parent
+    /// is held by the parent's graph.
+    #[returns(copy)]
+    pub(crate) owner: GraphOwner<'db>,
 }
 
 impl<'db> TrackedItemId<'db> {
     pub(crate) fn join(self, db: &'db dyn HirDb, variant: TrackedItemVariant<'db>) -> Self {
-        Self::new(db, Some(self), variant)
+        Self::new(db, Some(self), variant, self.owner(db))
     }
 }
 
@@ -2056,7 +2070,10 @@ pub enum TrackedItemVariant<'db> {
     Const(Partial<IdentId<'db>>),
     StaticAssert(u32),
     ContractInit,
-    ContractRecvArm { recv_idx: u32, arm_idx: u32 },
+    ContractRecvArm {
+        recv_idx: u32,
+        arm_idx: u32,
+    },
     Use(Partial<super::UsePathId<'db>>),
     FuncBody,
     NamelessBody,
@@ -2064,6 +2081,8 @@ pub enum TrackedItemVariant<'db> {
     WhereConstPredicate(u32),
     StaticAssertComparisonLhs,
     StaticAssertComparisonRhs,
+    /// The root of the graph that holds the members of a derive header.
+    HeaderMembers,
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use crate::{
         HirIngot, Impl, ImplTrait, ItemKind, TopLevelMod, TrackedItemId, TrackedItemVariant, Trait,
         Use, VariantDefListId, VariantKind, Visibility,
         authored::ScopedDeriveDemandId,
-        scope_graph::{EdgeKind, Scope, ScopeEdge, ScopeGraph, ScopeId},
+        scope_graph::{EdgeKind, GraphOwner, HeaderSlot, Scope, ScopeEdge, ScopeGraph, ScopeId},
     },
 };
 
@@ -42,6 +42,7 @@ pub(super) struct ScopeGraphBuilder<'db> {
     quote_mod_stack: Vec<Option<TopLevelMod<'db>>>,
     declared_blocks: Vec<FxHashMap<NodeId, Option<ExprId>>>,
     quoted_origins: Vec<(ItemKind<'db>, AuthoredScope<'db>)>,
+    header_slots: Vec<HeaderSlot<'db>>,
 }
 
 impl<'db> ScopeGraphBuilder<'db> {
@@ -57,9 +58,15 @@ impl<'db> ScopeGraphBuilder<'db> {
             quote_mod_stack: Default::default(),
             declared_blocks: vec![],
             quoted_origins: vec![],
+            header_slots: vec![],
         };
 
-        let id = TrackedItemId::new(db, None, TrackedItemVariant::TopLevelMod(top_mod.name(db)));
+        let id = TrackedItemId::new(
+            db,
+            None,
+            TrackedItemVariant::TopLevelMod(top_mod.name(db)),
+            GraphOwner::Module(top_mod),
+        );
         builder.enter_item_scope(id, true, None);
         builder
     }
@@ -77,11 +84,13 @@ impl<'db> ScopeGraphBuilder<'db> {
             quote_mod_stack: Default::default(),
             declared_blocks: vec![],
             quoted_origins: vec![],
+            header_slots: vec![],
         }
     }
 
     pub(super) fn build(self, lower_diagnostics: Vec<LowerDiagnostic>) -> ScopeGraph<'db> {
-        self.graph.build(self.top_mod, lower_diagnostics)
+        self.graph
+            .build(self.top_mod, lower_diagnostics, self.header_slots)
     }
 
     pub(super) fn record_scoped_implementation(
@@ -729,6 +738,7 @@ impl<'db> IntermediateScopeGraph<'db> {
         mut self,
         top_mod: TopLevelMod<'db>,
         lower_diagnostics: Vec<LowerDiagnostic>,
+        header_slots: Vec<HeaderSlot<'db>>,
     ) -> ScopeGraph<'db> {
         let foreign_origins = self
             .foreign_origins
@@ -761,6 +771,7 @@ impl<'db> IntermediateScopeGraph<'db> {
             quoted_top_mods: self.quoted_top_mods,
             foreign_origins,
             scoped_implementations: self.scoped_implementations,
+            header_slots,
         }
     }
 

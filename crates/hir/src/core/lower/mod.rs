@@ -14,12 +14,12 @@ use self::{item::lower_module_items, scope_builder::ScopeGraphBuilder};
 use crate::{
     HirDb, LowerHirDb,
     hir_def::{
-        AttrListId, AuthoredLocator, AuthoredScope, Body, ExprId, Func, HirIngot, IdentId,
+        AttrListId, AuthoredLocator, AuthoredScope, Body, ExprId, Func, HirIngot, IdentId, Impl,
         ImplTrait, IntegerId, ItemKind, LitKind, ModuleTree, Partial, PathId, StringId,
         TopLevelMod, TrackedItemId, TrackedItemVariant, Use, Visibility,
         authored::ScopedDeriveDemandId,
         module_tree_impl,
-        scope_graph::{ScopeGraph, ScopeId},
+        scope_graph::{GraphOwner, ScopeGraph, ScopeId},
         use_tree::{UsePathId, UsePathSegment},
     },
     span::HirOrigin,
@@ -266,12 +266,104 @@ fn raw_origin<T: AstNode<Language = parser::FeLang>>(
     }
 }
 
+/// The members that the provider of a derive header generated, lowered into a
+/// scope graph of their own. The graph is rooted at the header's scope and
+/// holds the generated items, and the constants of an inherent header; the
+/// header itself, and everything authored, stays in its module's graph.
+#[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
+pub struct HeaderMembers<'db> {
+    pub graph: ScopeGraph<'db>,
+    /// The header's associated types as accessors show them: the written
+    /// ones, the generated ones, then the outputs of a callable trait's
+    /// sugar that the provider did not write. Trait headers only.
+    pub types: Vec<crate::hir_def::AssocTyDef<'db>>,
+    /// The header's associated constants: the written ones, then the
+    /// generated ones.
+    pub consts: Vec<crate::hir_def::AssocConstDef<'db>>,
+    /// The edges of the header's scope as accessors show them: those of the
+    /// module's graph, with the edges to the generated members where they
+    /// were spliced.
+    pub header_edges: common::indexmap::IndexSet<crate::hir_def::scope_graph::ScopeEdge<'db>>,
+}
+
+/// The generated members of the derive header that `owner` names, if it is one
+/// and preparation produced them.
+pub(crate) fn header_members<'db>(
+    db: &'db dyn HirDb,
+    owner: GraphOwner<'db>,
+) -> Option<&'db HeaderMembers<'db>> {
+    match owner {
+        GraphOwner::Module(_) => None,
+        GraphOwner::TraitHeader(header) => trait_header_members_impl(db, header).as_ref(),
+        GraphOwner::InherentHeader(header) => inherent_header_members_impl(db, header).as_ref(),
+    }
+}
+
+/// The generated members of `item`, when it is a derive header that has them.
+pub(crate) fn header_members_of_item<'db>(
+    db: &'db dyn HirDb,
+    item: ItemKind<'db>,
+) -> Option<&'db HeaderMembers<'db>> {
+    match item {
+        ItemKind::ImplTrait(header) => header_members(db, GraphOwner::TraitHeader(header)),
+        ItemKind::Impl(header) => header_members(db, GraphOwner::InherentHeader(header)),
+        _ => None,
+    }
+}
+
+#[salsa::tracked]
+fn trait_header_members_impl<'db>(
+    _db: &'db dyn HirDb,
+    _header: ImplTrait<'db>,
+) -> Option<HeaderMembers<'db>> {
+    None
+}
+
+#[salsa::tracked]
+fn inherent_header_members_impl<'db>(
+    _db: &'db dyn HirDb,
+    _header: Impl<'db>,
+) -> Option<HeaderMembers<'db>> {
+    None
+}
+
+/// The diagnostics reported while lowering `top_mod`: those of its graph, with
+/// those of each derive header's members at the place where lowering reached
+/// them.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn module_lower_diagnostics<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+) -> Vec<LowerDiagnostic> {
+    let graph = scope_graph_impl(db, top_mod);
+    let mut headers: Vec<_> = graph
+        .header_slots
+        .iter()
+        .filter_map(|slot| {
+            header_members(db, slot.owner).map(|members| (slot.diagnostics, members))
+        })
+        .collect();
+    // Equal slots keep the order of their headers.
+    headers.sort_by_key(|(at, _)| *at);
+    let mut headers = headers.into_iter().peekable();
+    let mut diagnostics = Vec::with_capacity(graph.lower_diagnostics.len());
+    for (index, diagnostic) in graph.lower_diagnostics.iter().enumerate() {
+        while let Some((_, members)) = headers.next_if(|(at, _)| *at <= index) {
+            diagnostics.extend(members.graph.lower_diagnostics.iter().cloned());
+        }
+        diagnostics.push(diagnostic.clone());
+    }
+    for (_, members) in headers {
+        diagnostics.extend(members.graph.lower_diagnostics.iter().cloned());
+    }
+    diagnostics
+}
+
 pub fn generation_lowering_errors<'db>(
     db: &'db dyn LowerHirDb,
     top_mod: TopLevelMod<'db>,
 ) -> Vec<GenerationLoweringError> {
-    scope_graph_impl(db, top_mod)
-        .lower_diagnostics
+    module_lower_diagnostics(db, top_mod)
         .iter()
         .filter_map(|diagnostic| match diagnostic {
             LowerDiagnostic::Generation(error) => Some(error.clone()),

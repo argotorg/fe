@@ -756,8 +756,6 @@ impl<'db, 'a> NameResolver<'db, 'a> {
         // 1. Look for the name in the current scope.
         let mut found_scopes = FxHashSet::default();
         let scope = query.scope(self.db);
-        let s_graph = scope.scope_graph(self.db);
-
         {
             // Edges only need the query's name and whether lexical scopes apply.
             let name = query.name(self.db);
@@ -793,7 +791,7 @@ impl<'db, 'a> NameResolver<'db, 'a> {
                     scope,
                     ScopeId::Block(..) | ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_))
                 );
-            for edge in s_graph.edges(scope) {
+            for edge in scope.edges(self.db) {
                 if only_lex && !matches!(edge.kind, EdgeKind::Lex(_)) {
                     continue;
                 }

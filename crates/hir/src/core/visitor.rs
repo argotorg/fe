@@ -651,7 +651,7 @@ pub fn walk_contract<'db, V>(
     let scope = ScopeId::from_item(contract.into());
     let graph = scope.scope_graph(ctxt.db);
     if graph.scopes.contains_key(&scope) {
-        for child in graph.child_items(scope) {
+        for child in scope.child_items(ctxt.db) {
             visitor.visit_item(&mut VisitorCtxt::with_item(ctxt.db, child), child);
         }
     }
@@ -1249,7 +1249,7 @@ pub fn walk_expr<'db, V>(
             let scope = ctxt.scope();
             let graph = scope.scope_graph(ctxt.db);
             if graph.scopes.contains_key(&scope) {
-                for item in graph.child_items(scope) {
+                for item in scope.child_items(ctxt.db) {
                     let mut new_ctxt = VisitorCtxt::with_item(ctxt.db, item);
                     visitor.visit_item(&mut new_ctxt, item);
                 }

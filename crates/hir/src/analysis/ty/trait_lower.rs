@@ -745,8 +745,7 @@ pub(crate) fn collect_implementor_methods<'db>(
     };
     let trait_methods = implementor.trait_def(db).method_defs(db);
     let scope = impl_trait.scope();
-    let graph = scope.scope_graph(db);
-    for method in graph.child_items(scope).filter_map(|item| match item {
+    for method in scope.child_items(db).filter_map(|item| match item {
         ItemKind::Func(func) => Some(func),
         _ => None,
     }) {
