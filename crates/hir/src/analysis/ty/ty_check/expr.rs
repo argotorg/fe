@@ -26,7 +26,7 @@ use super::{
         TraitObligation, TraitObligationOrigin, TyCheckEnv, hir_param,
     },
     merged_borrow_provider,
-    module_with::module_value_constant,
+    module_with::{module_of, module_value_constant, module_values},
     path::ResolvedPathInBody,
     single_field_newtype_ty,
     stmt::ForLoopCall,
@@ -37,7 +37,7 @@ use super::{
     },
 };
 use crate::analysis::place::{Place, PlaceBase};
-use crate::analysis::semantic::{RuntimeSizeError, runtime_size_bytes};
+use crate::analysis::semantic::{RuntimeSizeError, runtime_size_bytes, sem_const_ty};
 use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::{
     AddressSpace,
@@ -66,7 +66,7 @@ use crate::analysis::ty::{
         instantiate_trait_effect_key,
         match_::{
             KeyMatchCommit, apply_key_match_commit, instantiate_trait_pattern_in,
-            instantiate_trait_pattern_in_with_bindings,
+            instantiate_trait_pattern_in_with_bindings, query_matches_witness,
         },
         normalize_effect_identity_trait, place_effect_provider_param_index_map,
         rows::{RowExpansion, RowKey, RowPath, expand_rows},
@@ -3714,6 +3714,69 @@ impl<'db> TyChecker<'db> {
                     }
                 }
             }
+        }
+        // No provider of the caller or of a block answers: the values that
+        // modules supply, the nearest module first. The value of a constant
+        // is one value in itself, and reads no module's; a `const fn` that it
+        // calls does.
+        if self.env.owner().is_constant_value() {
+            return EffectResolution::Missing;
+        }
+        self.module_value_for_key(&query.key)
+    }
+
+    /// The value that the module of this body or one of its parents supplies
+    /// for `query`: what a `with` block around the body, written in that
+    /// module, would provide. The nearest module with a value for the key
+    /// answers, and a value that is refused answers nothing: its declaration
+    /// reports it. A value is matched by the key it was stored under where it
+    /// was checked, and its value is the one computed there.
+    fn module_value_for_key(&mut self, query: &EffectPatternKey<'db>) -> EffectResolution<'db> {
+        let db = self.db;
+        let mut module = Some(module_of(db, self.env.scope()));
+        while let Some(scope) = module {
+            let mut viable = SmallVec::new();
+            for value in module_values(db, scope) {
+                if !value.may_answer(query) {
+                    continue;
+                }
+                let Some(checked) = &value.check(db).value else {
+                    return EffectResolution::BlockedByBarrier;
+                };
+                // The key is searched before the value is computed.
+                let Some(key_match) = query_matches_witness(self, query, &checked.key, checked.ty)
+                else {
+                    continue;
+                };
+                let Some(constant) = module_value_constant(db, checked.owner) else {
+                    return EffectResolution::BlockedByBarrier;
+                };
+                if matches!(constant.value(db), SemConstValue::Description(_)) {
+                    return EffectResolution::BlockedByBarrier;
+                }
+                let provider = ProvidedEffect {
+                    origin: EffectOrigin::ModuleValue {
+                        owner: checked.owner,
+                    },
+                    ty: sem_const_ty(db, constant),
+                    is_mut: false,
+                };
+                viable.push(EffectEvidence {
+                    provider,
+                    target_ty: match &checked.key {
+                        StoredEffectKey::Type(stored) => Some(stored.carrier),
+                        StoredEffectKey::Trait(_) => None,
+                    },
+                    commit: EffectCommitPlan {
+                        key_match: Some(key_match),
+                        trait_solutions: SmallVec::new(),
+                    },
+                });
+            }
+            if !viable.is_empty() {
+                return choose_effect_evidence(viable);
+            }
+            module = scope.parent_module(db);
         }
         EffectResolution::Missing
     }

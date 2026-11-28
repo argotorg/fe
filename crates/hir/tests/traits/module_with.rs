@@ -508,6 +508,75 @@ struct Wrapper<T> { inner: T }
 "#;
 
 #[test]
+fn a_mut_requirement_is_not_answered_by_a_module_value() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+mod m {{
+    use super::{{Configuration, Host, Policy, Recorder, process}}
+    with (Policy = Configuration {{ offset: 7 }}, Host = Recorder {{ last: 0 }})
+    pub fn run() {{ process(6) }}
+}}
+"#
+    ));
+    assert_eq!(codes, vec!["8-0037"]);
+}
+
+#[test]
+fn a_module_value_that_does_not_answer_its_key_is_refused_at_the_value() {
+    let cases = [
+        // Directly.
+        (
+            "impl<T: Named> Policy for Wrapper<T> { fn amount(self) -> u64 { self.inner.name() } }",
+            "with (Policy = Wrapper<Plain> { inner: Plain {} })",
+            "pub fn run(_ recorder: mut Recorder) { with (Host = mut recorder) { process(6) } }",
+        ),
+        // Through a helper that forwards the requirement.
+        (
+            "impl<T: Named> Policy for Wrapper<T> { fn amount(self) -> u64 { self.inner.name() } }",
+            "with (Policy = Wrapper<Plain> { inner: Plain {} })",
+            "pub fn helper<H: Host>(_ h: mut H) uses (config: Policy) { with (Host = mut h) { process(6) } }
+             pub fn run(_ recorder: mut Recorder) { helper(mut recorder) }",
+        ),
+        // With a named implementation in the same line, whose prerequisite
+        // fails.
+        (
+            "impl<T: Named> Policy for Wrapper<T> as Chosen { fn amount(self) -> u64 { self.inner.name() } }",
+            "with (Chosen, Policy = Wrapper<Plain> { inner: Plain {} })",
+            "pub fn run(_ recorder: mut Recorder) { with (Host = mut recorder) { process(6) } }",
+        ),
+    ];
+    for (implementation, declaration, body) in cases {
+        let codes = diagnostics(&format!(
+            r#"{VALUES}
+{implementation}
+mod m {{
+    use super::*
+    {declaration}
+    {body}
+}}
+"#
+        ));
+        assert_eq!(codes, vec!["8-0075"], "{declaration} {body}");
+    }
+}
+
+#[test]
+fn a_module_value_whose_prerequisite_holds_answers_its_key() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+impl Named for Plain {{ fn name(self) -> u64 {{ 4 }} }}
+impl<T: Named> Policy for Wrapper<T> {{ fn amount(self) -> u64 {{ self.inner.name() }} }}
+mod m {{
+    use super::*
+    with (Policy = Wrapper<Plain> {{ inner: Plain {{}} }})
+    pub fn run(_ recorder: mut Recorder) {{ with (Host = mut recorder) {{ process(6) }} }}
+}}
+"#
+    ));
+    assert_eq!(codes, Vec::<String>::new());
+}
+
+#[test]
 fn module_value_keys_are_compared_after_normalization() {
     let program = |second: &str| {
         format!(
@@ -555,6 +624,21 @@ mod m {{
         ));
         assert_eq!(codes, vec![code], "{value}");
     }
+}
+
+#[test]
+fn a_refused_module_value_that_is_used_reports_once() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+fn read() -> u64 uses (config: Policy) {{ config.amount() }}
+mod m {{
+    use super::*
+    with (Policy = Configuration {{ offset: true }})
+    pub fn a() -> u64 {{ read() }}
+}}
+"#
+    ));
+    assert_eq!(codes, vec!["8-0000"]);
 }
 
 #[test]
@@ -609,6 +693,78 @@ mod dup {
 "#,
     );
     assert_eq!(codes, vec!["8-0076", "8-0076"]);
+}
+
+#[test]
+fn a_constant_does_not_read_a_module_value() {
+    let lookup = r#"
+trait Lookup { const fn get(ref self) -> u64 }
+struct Table { x: u64 }
+impl Lookup for Table { const fn get(ref self) -> u64 { self.x } }
+const fn read() -> u64 uses (table: Lookup) { table.get() }
+"#;
+    for constant in ["pub const SEED: u64 = read()", "static_assert(read() == 7)"] {
+        let codes = diagnostics(&format!(
+            r#"{lookup}
+mod m {{
+    use super::{{Lookup, Table, read}}
+    with (Lookup = Table {{ x: 7 }})
+    {constant}
+}}
+"#
+        ));
+        assert_eq!(codes, vec!["8-0036"], "{constant}");
+    }
+    // A `const fn` that the constant calls reads the module's value.
+    values(
+        &format!(
+            r#"{lookup}
+mod m {{
+    use super::{{Lookup, Table, read}}
+    with (Lookup = Table {{ x: 7 }})
+    pub const fn helper() -> u64 {{ read() }}
+}}
+const fn through() -> u64 {{ m::helper() }}
+"#
+        ),
+        &[("through", 7)],
+    );
+}
+
+#[test]
+fn a_value_body_does_not_read_its_own_key() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+fn read() -> u64 uses (config: Policy) {{ config.amount() }}
+mod m {{
+    use super::*
+    with (Policy = Configuration {{ offset: read() }})
+    pub fn run() -> u64 {{ read() }}
+}}
+"#
+    ));
+    assert_eq!(codes, vec!["8-0036"]);
+}
+
+#[test]
+fn a_module_value_that_reaches_itself_is_refused() {
+    let codes = diagnostics(
+        r#"
+trait Lookup { const fn get(ref self) -> u64 }
+struct Table { x: u64 }
+impl Lookup for Table { const fn get(ref self) -> u64 { self.x } }
+const fn read() -> u64 uses (table: Lookup) { table.get() }
+mod m {
+    use super::{Lookup, Table, read}
+    const fn seed() -> u64 { read() }
+    with (Lookup = Table { x: seed() })
+    pub fn run() -> u64 { read() }
+}
+"#,
+    );
+    // The value is computed while the body that calls `seed` is checked, so the
+    // loop is reported as an evaluation that cannot be done, not as a cycle.
+    assert_eq!(codes, vec!["3-0073"]);
 }
 
 #[test]

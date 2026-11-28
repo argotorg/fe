@@ -1,0 +1,27 @@
+pub struct Config { bias: u64 }
+pub struct Ready {}
+pub trait Gate {}
+mod support {
+    use super::{Gate, Ready}
+    impl Gate for Ready {}
+}
+pub struct WirePolicy<T> {}
+
+pub trait CodecPolicy {
+    uses E
+    fn bias() -> u64 uses E
+}
+
+impl<T: Gate> CodecPolicy for WirePolicy<T> {
+    uses E = (configuration: Config)
+    fn bias() -> u64 uses E { configuration.bias + 1 }
+}
+
+pub impl<T: Gate> CodecPolicy for WirePolicy<T> as SelectedPolicy {
+    uses E = (configuration: Config)
+    fn bias() -> u64 uses E { configuration.bias + 5 }
+}
+
+pub fn read<P: CodecPolicy>() -> u64 uses P::E { P::bias() }
+
+impl Config { pub const fn new(_ bias: u64) -> Self { Config { bias } } }

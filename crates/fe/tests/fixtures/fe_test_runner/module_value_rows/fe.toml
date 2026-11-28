@@ -1,0 +1,4 @@
+[workspace]
+name = "module_value_rows"
+version = "0.1.0"
+members = ["ingots/*"]

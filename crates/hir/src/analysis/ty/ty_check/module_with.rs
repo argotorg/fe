@@ -679,6 +679,60 @@ pub(crate) fn module_value_constant<'db>(
     eval_body_owner_const(db, owner, GenericSubst::none(db)).into_ready()
 }
 
+/// A value that a module supplies for an effect key.
+pub(crate) struct ModuleValue<'db> {
+    /// The key as written. It only finds the values that can answer a query.
+    written: EffectPatternKey<'db>,
+    operand: ValueOperand<'db>,
+}
+
+impl<'db> ModuleValue<'db> {
+    /// Whether the value can answer `query`: its key is of the query's trait
+    /// or of the query's type family. Whether it does is judged against the
+    /// stored key, which a written key without the bindings of an associated
+    /// type does not have.
+    pub(crate) fn may_answer(&self, query: &EffectPatternKey<'db>) -> bool {
+        match (query, &self.written) {
+            (EffectPatternKey::Type(query), EffectPatternKey::Type(written)) => {
+                query.family == written.family
+            }
+            (EffectPatternKey::Trait(query), EffectPatternKey::Trait(written)) => {
+                query.def == written.def
+            }
+            _ => false,
+        }
+    }
+
+    /// The value checked where it is written.
+    pub(crate) fn check(&self, db: &'db dyn HirAnalysisDb) -> &'db ValueCheck<'db> {
+        value_check(db, self.operand)
+    }
+}
+
+/// The values that the declaration of `module`, a module scope, supplies. A
+/// parent's values are not included. A value whose key is not a type or
+/// trait, as a block resolves it, is refused where it is written and answers
+/// nothing.
+pub(crate) fn module_values<'db>(
+    db: &'db dyn HirAnalysisDb,
+    module: ScopeId<'db>,
+) -> Vec<ModuleValue<'db>> {
+    let Some(with) = declaration_of(db, module) else {
+        return Vec::new();
+    };
+    with.operands(db)
+        .iter()
+        .enumerate()
+        .filter_map(|(index, operand)| {
+            operand.value?;
+            Some(ModuleValue {
+                written: written_key(db, module, operand.path.to_opt()?)?,
+                operand: ValueOperand::new(db, with, index as u32),
+            })
+        })
+        .collect()
+}
+
 /// The module that `scope` is in: `scope` itself for a module.
 pub(crate) fn module_of<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> ScopeId<'db> {
     match scope {

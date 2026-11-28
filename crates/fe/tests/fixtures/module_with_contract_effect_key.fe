@@ -1,0 +1,25 @@
+// A module's value answers the calls written in the bodies of the module, and
+// never a `uses` clause. The `uses` clause of a contract names a root effect,
+// which the runtime provides (8-0053).
+trait Policy { fn amount(self) -> u64 }
+struct Configuration { offset: u64 }
+impl Policy for Configuration { fn amount(self) -> u64 { self.offset } }
+trait Host { fn record(mut self, _ value: u64) }
+struct Recorder { last: u64 }
+impl Host for Recorder { fn record(mut self, _ value: u64) { self.last = value } }
+fn process(_ input: u64) uses (config: Policy, host: mut Host) {
+    host.record(input + config.amount())
+}
+msg M {
+    #[selector = 1]
+    Get -> u64,
+}
+mod m {
+    use super::{Configuration, M, Policy}
+    with (Policy = Configuration { offset: 7 })
+    pub contract C uses (policy: Policy) {
+        recv M {
+            Get -> u64 uses (policy) { policy.amount() }
+        }
+    }
+}

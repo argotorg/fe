@@ -226,6 +226,17 @@ impl<'db> BodyOwner<'db> {
         Self::anon_const(body, TyId::bool(db))
     }
 
+    /// Whether this owner is the value of a constant: a `const` item, an
+    /// inherited trait constant or an anonymous constant. Its body is one
+    /// value, whatever module writes it, so it reads no module's value for an
+    /// effect key. A `const fn` that it calls does.
+    pub fn is_constant_value(self) -> bool {
+        matches!(
+            self,
+            Self::Const(_) | Self::AnonConstBody { .. } | Self::InheritedConst { .. }
+        )
+    }
+
     /// Whether this owner is a `where` clause condition.
     pub fn is_const_predicate(self, db: &'db dyn HirAnalysisDb) -> bool {
         let Self::AnonConstBody { body, expected } = self else {

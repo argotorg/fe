@@ -1,0 +1,33 @@
+// A module's value for an effect answers the calls made in the bodies of a
+// contract written in the module, as it answers the calls of a function. The
+// contract's own `uses` clause is never answered by it (8-0053): a `uses`
+// clause is answered by a caller, and a root effect by the runtime.
+use std::evm::{Call, Evm}
+
+trait Policy { fn amount(self) -> u64 }
+struct Configuration { offset: u64 }
+impl Policy for Configuration { fn amount(self) -> u64 { self.offset } }
+fn read() -> u64 uses (config: Policy) { config.amount() }
+
+msg M {
+    #[selector = 1]
+    Get -> u64,
+}
+
+mod configured {
+    use super::{Configuration, M, Policy, read}
+    with (Policy = Configuration { offset: 7 })
+
+    pub contract C {
+        recv M {
+            Get -> u64 { read() }
+        }
+    }
+}
+
+#[test]
+fn a_contract_body_reads_its_modules_value() uses (evm: mut Evm, call: mut Call) {
+    let instance = evm.create2<configured::C>(value: Wei::zero(), args: (), salt: 0)
+    let result = instance.try_call(M::Get {})
+    assert!(result.success() && result.returndata().word_at(0) == 7)
+}
