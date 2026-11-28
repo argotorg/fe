@@ -1656,7 +1656,9 @@ impl ToDoc for ast::WithItem {
         token_doc_item_like_if_comments!(self, ctx);
 
         let operands: Vec<_> = self.operands().map_or_else(Vec::new, |list| {
-            list.into_iter().map(|path| path.to_doc(ctx)).collect()
+            list.into_iter()
+                .map(|operand| operand.to_doc(ctx))
+                .collect()
         });
 
         alloc

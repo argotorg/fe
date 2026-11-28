@@ -3,8 +3,8 @@ source: crates/parser/tests/error_recovery.rs
 expression: node
 input_file: test_files/error_recovery/items/module_with.fe
 ---
-Root@0..301
-  ItemList@0..300
+Root@0..296
+  ItemList@0..295
     Item@0..39
       Mod@0..39
         ModKw@0..3 "mod"
@@ -21,9 +21,10 @@ Root@0..301
               WhiteSpace@20..21 " "
               WithItemList@21..24
                 LParen@21..22 "("
-                Path@22..23
-                  PathSegment@22..23
-                    Ident@22..23 "A"
+                WithParam@22..23
+                  Path@22..23
+                    PathSegment@22..23
+                      Ident@22..23 "A"
                 RParen@23..24 ")"
           Newline@24..25 "\n"
           WhiteSpace@25..29 "    "
@@ -33,9 +34,10 @@ Root@0..301
               WhiteSpace@33..34 " "
               WithItemList@34..37
                 LParen@34..35 "("
-                Path@35..36
-                  PathSegment@35..36
-                    Ident@35..36 "B"
+                WithParam@35..36
+                  Path@35..36
+                    PathSegment@35..36
+                      Ident@35..36 "B"
                 RParen@36..37 ")"
           Newline@37..38 "\n"
           RBrace@38..39 "}"
@@ -58,9 +60,10 @@ Root@0..301
               WhiteSpace@69..70 " "
               WithItemList@70..73
                 LParen@70..71 "("
-                Path@71..72
-                  PathSegment@71..72
-                    Ident@71..72 "A"
+                WithParam@71..72
+                  Path@71..72
+                    PathSegment@71..72
+                      Ident@71..72 "A"
                 RParen@72..73 ")"
           Newline@73..74 "\n"
           RBrace@74..75 "}"
@@ -98,9 +101,10 @@ Root@0..301
               WhiteSpace@118..119 " "
               WithItemList@119..122
                 LParen@119..120 "("
-                Path@120..121
-                  PathSegment@120..121
-                    Ident@120..121 "A"
+                WithParam@120..121
+                  Path@120..121
+                    PathSegment@120..121
+                      Ident@120..121 "A"
                 RParen@121..122 ")"
           Newline@122..123 "\n"
           RBrace@123..124 "}"
@@ -125,129 +129,131 @@ Root@0..301
           Newline@148..149 "\n"
           RBrace@149..150 "}"
     Newline@150..151 "\n"
-    Item@151..187
-      Mod@151..187
+    Item@151..182
+      Mod@151..182
         ModKw@151..154 "mod"
         WhiteSpace@154..155 " "
         Ident@155..160 "keyed"
         WhiteSpace@160..161 " "
-        ItemList@161..187
+        ItemList@161..182
           LBrace@161..162 "{"
           Newline@162..163 "\n"
           WhiteSpace@163..167 "    "
-          Item@167..185
-            WithItem@167..185
+          Item@167..180
+            WithItem@167..180
               Ident@167..171 "with"
               WhiteSpace@171..172 " "
-              WithItemList@172..185
+              WithItemList@172..180
                 LParen@172..173 "("
-                Path@173..176
-                  PathSegment@173..176
-                    Ident@173..176 "Key"
-                WhiteSpace@176..177 " "
-                Error@177..184
+                WithParam@173..178
+                  Path@173..176
+                    PathSegment@173..176
+                      Ident@173..176 "Key"
+                  WhiteSpace@176..177 " "
                   Eq@177..178 "="
-                  WhiteSpace@178..179 " "
-                  Ident@179..184 "value"
-                RParen@184..185 ")"
-          Newline@185..186 "\n"
-          RBrace@186..187 "}"
-    Newline@187..188 "\n"
-    Item@188..223
-      Mod@188..223
-        ModKw@188..191 "mod"
-        WhiteSpace@191..192 " "
-        Ident@192..202 "expression"
-        WhiteSpace@202..203 " "
-        ItemList@203..223
-          LBrace@203..204 "{"
-          Newline@204..205 "\n"
-          WhiteSpace@205..209 "    "
-          Item@209..221
-            WithItem@209..221
-              Ident@209..213 "with"
-              WhiteSpace@213..214 " "
-              WithItemList@214..221
-                LParen@214..215 "("
-                Error@215..220
-                  Int@215..216 "1"
-                  WhiteSpace@216..217 " "
-                  Plus@217..218 "+"
-                  WhiteSpace@218..219 " "
-                  Int@219..220 "2"
-                RParen@220..221 ")"
-          Newline@221..222 "\n"
-          RBrace@222..223 "}"
-    Newline@223..224 "\n"
-    Item@224..262
-      Mod@224..262
-        ModKw@224..227 "mod"
-        WhiteSpace@227..228 " "
-        Ident@228..233 "block"
-        WhiteSpace@233..234 " "
-        ItemList@234..262
-          LBrace@234..235 "{"
-          Newline@235..236 "\n"
-          WhiteSpace@236..240 "    "
-          Item@240..249
-            WithItem@240..249
-              Ident@240..244 "with"
-              WhiteSpace@244..245 " "
-              WithItemList@245..248
-                LParen@245..246 "("
-                Path@246..247
-                  PathSegment@246..247
-                    Ident@246..247 "A"
-                RParen@247..248 ")"
+                WhiteSpace@178..179 " "
+                RParen@179..180 ")"
+          Newline@180..181 "\n"
+          RBrace@181..182 "}"
+    Newline@182..183 "\n"
+    Item@183..218
+      Mod@183..218
+        ModKw@183..186 "mod"
+        WhiteSpace@186..187 " "
+        Ident@187..197 "expression"
+        WhiteSpace@197..198 " "
+        ItemList@198..218
+          LBrace@198..199 "{"
+          Newline@199..200 "\n"
+          WhiteSpace@200..204 "    "
+          Item@204..216
+            WithItem@204..216
+              Ident@204..208 "with"
+              WhiteSpace@208..209 " "
+              WithItemList@209..216
+                LParen@209..210 "("
+                WithParam@210..210
+                Error@210..215
+                  Int@210..211 "1"
+                  WhiteSpace@211..212 " "
+                  Plus@212..213 "+"
+                  WhiteSpace@213..214 " "
+                  Int@214..215 "2"
+                RParen@215..216 ")"
+          Newline@216..217 "\n"
+          RBrace@217..218 "}"
+    Newline@218..219 "\n"
+    Item@219..257
+      Mod@219..257
+        ModKw@219..222 "mod"
+        WhiteSpace@222..223 " "
+        Ident@223..228 "block"
+        WhiteSpace@228..229 " "
+        ItemList@229..257
+          LBrace@229..230 "{"
+          Newline@230..231 "\n"
+          WhiteSpace@231..235 "    "
+          Item@235..244
+            WithItem@235..244
+              Ident@235..239 "with"
+              WhiteSpace@239..240 " "
+              WithItemList@240..243
+                LParen@240..241 "("
+                WithParam@241..242
+                  Path@241..242
+                    PathSegment@241..242
+                      Ident@241..242 "A"
+                RParen@242..243 ")"
+              WhiteSpace@243..244 " "
+          Error@244..245
+            LBrace@244..245 "{"
+          WhiteSpace@245..246 " "
+          Item@246..255
+            Func@246..255
+              FnKw@246..248 "fn"
               WhiteSpace@248..249 " "
-          Error@249..250
-            LBrace@249..250 "{"
-          WhiteSpace@250..251 " "
-          Item@251..260
-            Func@251..260
-              FnKw@251..253 "fn"
-              WhiteSpace@253..254 " "
-              FuncSignature@254..257
-                Ident@254..255 "f"
-                FuncParamList@255..257
-                  LParen@255..256 "("
-                  RParen@256..257 ")"
-              WhiteSpace@257..258 " "
-              BlockExpr@258..260
-                LBrace@258..259 "{"
-                RBrace@259..260 "}"
-          WhiteSpace@260..261 " "
-          RBrace@261..262 "}"
-    Newline@262..263 "\n"
-    Item@263..300
-      Error@263..264
-        RBrace@263..264 "}"
-      Newline@264..265 "\n"
-      Func@265..300
-        FnKw@265..267 "fn"
-        WhiteSpace@267..268 " "
-        FuncSignature@268..279
-          Ident@268..277 "in_a_body"
-          FuncParamList@277..279
-            LParen@277..278 "("
-            RParen@278..279 ")"
-        WhiteSpace@279..280 " "
-        BlockExpr@280..300
-          LBrace@280..281 "{"
-          Newline@281..282 "\n"
-          WhiteSpace@282..286 "    "
-          Item@286..298
-            WithItem@286..298
-              PubKw@286..289 "pub"
+              FuncSignature@249..252
+                Ident@249..250 "f"
+                FuncParamList@250..252
+                  LParen@250..251 "("
+                  RParen@251..252 ")"
+              WhiteSpace@252..253 " "
+              BlockExpr@253..255
+                LBrace@253..254 "{"
+                RBrace@254..255 "}"
+          WhiteSpace@255..256 " "
+          RBrace@256..257 "}"
+    Newline@257..258 "\n"
+    Item@258..295
+      Error@258..259
+        RBrace@258..259 "}"
+      Newline@259..260 "\n"
+      Func@260..295
+        FnKw@260..262 "fn"
+        WhiteSpace@262..263 " "
+        FuncSignature@263..274
+          Ident@263..272 "in_a_body"
+          FuncParamList@272..274
+            LParen@272..273 "("
+            RParen@273..274 ")"
+        WhiteSpace@274..275 " "
+        BlockExpr@275..295
+          LBrace@275..276 "{"
+          Newline@276..277 "\n"
+          WhiteSpace@277..281 "    "
+          Item@281..293
+            WithItem@281..293
+              PubKw@281..284 "pub"
+              WhiteSpace@284..285 " "
+              Ident@285..289 "with"
               WhiteSpace@289..290 " "
-              Ident@290..294 "with"
-              WhiteSpace@294..295 " "
-              WithItemList@295..298
-                LParen@295..296 "("
-                Path@296..297
-                  PathSegment@296..297
-                    Ident@296..297 "A"
-                RParen@297..298 ")"
-          Newline@298..299 "\n"
-          RBrace@299..300 "}"
-  Newline@300..301 "\n"
+              WithItemList@290..293
+                LParen@290..291 "("
+                WithParam@291..292
+                  Path@291..292
+                    PathSegment@291..292
+                      Ident@291..292 "A"
+                RParen@292..293 ")"
+          Newline@293..294 "\n"
+          RBrace@294..295 "}"
+  Newline@295..296 "\n"

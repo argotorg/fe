@@ -194,7 +194,10 @@ fn module_choices_query<'db>(
         .iter()
         .enumerate()
         .map(|(index, operand)| {
-            let (trait_, self_ty) = operand_header(db, scope, operand.to_opt()?)?;
+            if operand.value.is_some() {
+                return None;
+            }
+            let (trait_, self_ty) = operand_header(db, scope, operand.path.to_opt()?)?;
             Some(DeclaredOperand::new(
                 db,
                 declaration,
@@ -247,7 +250,7 @@ fn classify_operand<'db>(
     path: PathId<'db>,
     outer: Option<ChosenImpls<'db>>,
 ) -> OperandMeaning<'db> {
-    let operand_span = with.span().operands().operand(index);
+    let operand_span = with.span().operands().operand(index).path();
     let site = OperandSite {
         scope,
         assumptions: PredicateListId::empty_list(db),
@@ -296,7 +299,7 @@ fn refusal_diags<'db>(
     path: PathId<'db>,
     meaning: OperandMeaning<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    let operand_span = with.span().operands().operand(index);
+    let operand_span = with.span().operands().operand(index).path();
     let silent = is_silent(db, scope, &meaning);
     match meaning {
         OperandMeaning::Named { .. } | OperandMeaning::Opening { .. } => Vec::new(),
@@ -355,6 +358,7 @@ pub(crate) fn declared_choice<'db>(
     let module = module_choices(db, scope);
     let outer = frame_with(db, module.outer, &module.entries[..index]);
     let path = with.operands(db)[index]
+        .path
         .to_opt()
         .expect("an operand with an entry has a path");
     let none = |diags| DeclaredChoice {
@@ -389,7 +393,11 @@ pub(crate) fn declared_choice<'db>(
         if let Some(earlier_choice) = declared_choice(db, *earlier).choice
             && let Some((goal, possible)) = common_choice_goal(db, cx, earlier_choice, entry)
         {
-            let span = with.span().operands().operand(earlier.index(db) as usize);
+            let span = with
+                .span()
+                .operands()
+                .operand(earlier.index(db) as usize)
+                .path();
             return DeclaredChoice {
                 duplicate_of: Some((span.into(), goal, possible)),
                 ..none(Vec::new())
@@ -414,7 +422,8 @@ fn operand_cycle<'db>(
         .with(db)
         .span()
         .operands()
-        .operand(operand.index(db) as usize);
+        .operand(operand.index(db) as usize)
+        .path();
     PathResDiag::OperandNeedsOwnFrame(span.into()).into()
 }
 
@@ -459,11 +468,14 @@ fn module_with_check_query<'db>(
     let mut position = module.outer.map_or(0, |outer| outer.items(db).len());
 
     for (index, operand) in with.operands(db).iter().enumerate() {
-        let Some(path) = operand.to_opt() else {
+        let Some(path) = operand.path.to_opt() else {
             // The parser reported it.
             continue;
         };
-        let span: DynLazySpan<'db> = with.span().operands().operand(index).into();
+        let span: DynLazySpan<'db> = with.span().operands().operand(index).path().into();
+        if operand.value.is_some() {
+            continue;
+        }
         let Some(operand) = module.entries[index] else {
             // No entry: the operand names no implementation, and is
             // classified as a block would.

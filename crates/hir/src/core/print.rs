@@ -1781,12 +1781,17 @@ impl<'db> StaticAssert<'db> {
 
 impl<'db> WithItem<'db> {
     /// Pretty-prints a module's `with` declaration.
-    pub fn pretty_print(self, db: &dyn HirDb) -> String {
+    pub fn pretty_print(self, db: &'db dyn HirDb) -> String {
         let operands = self
             .operands(db)
             .iter()
-            .filter_map(|operand| operand.to_opt())
-            .map(|path| path.pretty_print(db))
+            .filter_map(|operand| {
+                let path = operand.path.to_opt()?.pretty_print(db);
+                Some(match operand.value {
+                    Some(value) => format!("{path} = {}", value.pretty_print(db)),
+                    None => path,
+                })
+            })
             .collect::<Vec<_>>();
         format!("with ({})", operands.join(", "))
     }

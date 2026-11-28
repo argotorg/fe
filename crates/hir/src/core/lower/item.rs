@@ -1703,7 +1703,22 @@ impl<'db> WithItem<'db> {
             .operands()
             .into_iter()
             .flatten()
-            .map(|path| Partial::Present(PathId::lower_ast(ctxt, path)))
+            .enumerate()
+            .map(|(index, operand)| WithItemOperand {
+                path: operand
+                    .path()
+                    .map(|path| PathId::lower_ast(ctxt, path))
+                    .into(),
+                value: operand.eq().map(|_| {
+                    Body::lower_ast_with_variant(
+                        ctxt,
+                        operand.value_expr(),
+                        None,
+                        TrackedItemVariant::WithValue(index as u32),
+                        BodyKind::Anonymous,
+                    )
+                }),
+            })
             .collect();
         let origin = HirOrigin::raw(&ast);
 

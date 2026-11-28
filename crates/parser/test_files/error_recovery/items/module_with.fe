@@ -13,7 +13,7 @@ mod empty {
     with ()
 }
 mod keyed {
-    with (Key = value)
+    with (Key = )
 }
 mod expression {
     with (1 + 2)

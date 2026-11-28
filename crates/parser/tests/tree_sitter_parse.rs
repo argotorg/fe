@@ -1013,6 +1013,7 @@ fn tree_sitter_parse_module_with_declarations() {
     for source in [
         "with (A, m::B, C<u8>, <S as T>)\nfn f() {}\n",
         "mod inner {\n    with (A)\n    fn f() {}\n}\n",
+        "mod inner {\n    with (A, Configure = Settings { offset: DEFAULT })\n    fn f() {}\n}\n",
         "with (A)",
     ] {
         let errors = parse_errors(&mut parser, source);

@@ -2552,11 +2552,14 @@ fn written_types_query<'db>(
             with: crate::hir_def::WithItem<'db>,
         ) {
             for (idx, operand) in with.operands(self.db).iter().enumerate() {
-                let Some(path) = operand.to_opt() else {
+                let Some(path) = operand.path.to_opt() else {
                     continue;
                 };
-                let mut operand_ctxt =
-                    VisitorCtxt::new(self.db, ctxt.scope(), with.span().operands().operand(idx));
+                let mut operand_ctxt = VisitorCtxt::new(
+                    self.db,
+                    ctxt.scope(),
+                    with.span().operands().operand(idx).path(),
+                );
                 walk_path(self, &mut operand_ctxt, path);
             }
         }

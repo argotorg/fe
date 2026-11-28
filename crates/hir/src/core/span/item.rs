@@ -714,7 +714,15 @@ define_lazy_span_node!(
     LazyWithItemListSpan,
     ast::WithItemList,
     @idx {
-        (operand, LazyPathSpan),
+        (operand, LazyWithItemOperandSpan),
+    }
+);
+define_lazy_span_node!(
+    LazyWithItemOperandSpan,
+    ast::WithParam,
+    @node {
+        (path, path, LazyPathSpan),
+        (value, value_expr, LazyExprSpan),
     }
 );
 

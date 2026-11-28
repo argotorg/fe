@@ -1747,7 +1747,7 @@ impl<'db> StaticAssert<'db> {
 }
 
 /// A module's `with` declaration: the implementations every body of the
-/// module is checked under.
+/// module is checked under, and the values it supplies for effects.
 #[salsa::tracked]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct WithItem<'db> {
@@ -1755,11 +1755,19 @@ pub struct WithItem<'db> {
     id: TrackedItemId<'db>,
 
     #[returns(ref)]
-    pub operands: Vec<Partial<PathId<'db>>>,
+    pub operands: Vec<WithItemOperand<'db>>,
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
 
     pub(crate) origin: HirOrigin<ast::WithItem>,
+}
+
+/// An operand of a module's `with` declaration: the path of an implementation,
+/// or an effect key with the body that computes its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct WithItemOperand<'db> {
+    pub path: Partial<PathId<'db>>,
+    pub value: Option<Body<'db>>,
 }
 
 impl<'db> WithItem<'db> {
@@ -2115,6 +2123,7 @@ pub enum TrackedItemVariant<'db> {
     Const(Partial<IdentId<'db>>),
     StaticAssert(u32),
     With(u32),
+    WithValue(u32),
     ContractInit,
     ContractRecvArm { recv_idx: u32, arm_idx: u32 },
     Use(Partial<super::UsePathId<'db>>),
