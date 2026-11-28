@@ -2782,11 +2782,11 @@ fn request_key<'db>(
 
 /// A header-only request is not an implementation before its output plan exists:
 /// preparation has not given it members yet, and a program is not accepted
-/// until it has. The header is still a fact. In the input view of a
-/// preparation, which sets `declared_headers`, lookup treats it as an
-/// implementor whose generated members are unavailable, so admission and
-/// providers can rely on the header and its authored members. Everywhere else it is no
-/// implementation and supplies no proof.
+/// until it has. The header is still a fact. In the provider-input stage of its
+/// ingot, lookup treats it as an implementor whose generated members are
+/// unavailable, so admission and providers can rely on the header and its
+/// authored members. Everywhere else it is no implementation and supplies no
+/// proof.
 pub(crate) fn is_unfulfilled_derive_request(
     db: &dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'_>,
@@ -2797,14 +2797,12 @@ pub(crate) fn is_unfulfilled_derive_request(
 }
 
 /// Whether `request` is a header that lookup must not treat as an implementor:
-/// a header-only request outside the input view of a preparation.
+/// a header-only request outside the provider-input stage of its ingot.
 pub(crate) fn is_pending_derive_request(
     db: &dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'_>,
 ) -> bool {
-    is_unfulfilled_derive_request(db, request)
-        && !db.generation_inputs().declared_headers(db)
-        && request.top_mod(db).stage(db) == Stage::Prepared
+    is_unfulfilled_derive_request(db, request) && request.top_mod(db).stage(db) == Stage::Prepared
 }
 
 /// Explicit inherent derive request, `impl Type with (Provider)`: the provider

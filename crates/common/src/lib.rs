@@ -151,7 +151,6 @@ macro_rules! impl_db_default {
                     &db,
                     vec![],
                     vec![],
-                    false,
                 ));
                 db
             }

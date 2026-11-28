@@ -5174,16 +5174,18 @@ fn a_dependencys_skipped_short_form_is_seen_by_its_dependent() {
         .ingot("lib", &[], lib)
         .ingot("app", &[("lib", "lib")], app);
     match prepare(&layout, "app") {
-        Err(cause) => panic!("preparation was refused: {cause}"),
-        Ok(view) => {
+        Err(cause) => {
+            assert_eq!(cause, "nothing to prepare");
+            let authored = layout.db();
             assert_eq!(
-                errors(&view, "app"),
-                "error[18-0004]: unsupported `#[abi]` struct field type\n  ┌─ src/lib.fe:2:23\n  │\n2 │ pub struct T { pub s: lib::S }\n  │                       ^^^^^^ `S` does not implement `AbiSpan<Sol>`, `Encode<Sol>`, `Decode<Sol>`\n  │\n  = `#[abi]` struct fields must implement `AbiSize`, `AbiSpan<Sol>`, `Encode<Sol>` and `Decode<Sol>`, as ABI types and other `#[abi]` structs do\n\nerror[6-0003]: trait bound is not satisfied\n    ┌─ src/derive/abi.fe:100:36\n    │\n 82 │     pub fn push<F: Encode<A> + AbiSize>(mut self, _ field: F) {\n    │                    --------- required by this bound on `push`\n    ·\n100 │             quote(writer) { writer.push(self.${field}) }\n    │                                    ^^^^ `S` doesn't implement `Encode<Sol>`\n\nerror[6-0003]: trait bound is not satisfied\n    ┌─ src/derive/abi.fe:186:17\n    │\n186 │                 <${fields} as SpanFields<${abi}>>::extend(mut cursor, input, advance: false)\n    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    │                 │\n    │                 `(S)` doesn't implement `SpanFields<Sol>`\n    │                 trait bound `S: AbiSpan<Sol>` is not satisfied\n\nerror[6-0003]: trait bound is not satisfied\n    ┌─ src/derive/construct.fe:55:29\n    │\n 55 │         quote(d, input) { d.read_record_field(input) }\n    │                             ^^^^^^^^^^^^^^^^^ `S` doesn't implement `Decode<Sol>`\n    │\n    ┌─ src/abi.fe:199:29\n    │\n199 │     fn read_record_field<T: Decode<A>, I: ByteInput>(mut self, _ input: I) -> T {\n    │                             --------- required by this bound on `read_record_field`\n\n",
+                errors(&authored, "app"),
+                "error[18-0004]: unsupported `#[abi]` struct field type\n  ┌─ src/lib.fe:2:23\n  │\n2 │ pub struct T { pub s: lib::S }\n  │                       ^^^^^^ `S` does not implement `AbiSpan<Sol>`, `Encode<Sol>`, `Decode<Sol>`\n  │\n  = `#[abi]` struct fields must implement `AbiSize`, `AbiSpan<Sol>`, `Encode<Sol>` and `Decode<Sol>`, as ABI types and other `#[abi]` structs do\n\n"
             );
             assert_eq!(
-                errors(&view, "lib"),
+                errors(&authored, "lib"),
                 "error[2-0002]: `Missing` is not found\n  ┌─ src/lib.fe:1:1\n  │\n1 │ ╭ #[abi]\n2 │ │ pub struct S { pub x: Missing }\n  │ ╰───────────────────────────────^ `Missing` is not found\n\n"
             );
         }
+        Ok(_) => panic!("preparation produced a program"),
     }
 }

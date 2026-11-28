@@ -455,7 +455,7 @@ pub struct TopLevelMod<'db> {
     #[returns(copy)]
     pub name: IdentId<'db>,
     #[returns(copy)]
-    pub(crate) file: File,
+    pub file: File,
     /// The stage of the ingot this module belongs to.
     #[returns(copy)]
     pub stage: Stage,

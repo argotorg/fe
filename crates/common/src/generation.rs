@@ -1,5 +1,6 @@
-//! Immutable output-view inputs. No semantic context or proof authority lives
-//! here: source identity uses existing file URLs and authored syntax ranges.
+//! The plans the `Prepared` stage reads (see `Stage`). No semantic context or
+//! proof authority lives here: source identity uses existing file URLs and
+//! authored syntax ranges.
 
 use parser::TextRange;
 use rustc_hash::FxHashMap;
@@ -220,11 +221,6 @@ pub struct GenerationInputs {
     pub functions: Vec<FrozenFunctionTemplate>,
     #[returns(ref)]
     pub requests: Vec<FrozenGenerationRequest>,
-    /// Whether an explicit derive header, `impl Trait for T with (Provider)`,
-    /// counts as the fact that the implementation exists although preparation
-    /// has not produced its members. The input view of a preparation sets it;
-    /// the authored view and the prepared view leave it off.
-    pub declared_headers: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

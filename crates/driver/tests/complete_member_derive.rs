@@ -2227,7 +2227,6 @@ const fn run() -> usize { <Packet as Match>::score(Packet {}) }
 fn authored_view_holds(db: &DriverDataBase) -> bool {
     db.generation_inputs().functions(db).is_empty()
         && db.generation_inputs().requests(db).is_empty()
-        && !db.generation_inputs().declared_headers(db)
 }
 
 fn input_file(source: &str) -> (DriverDataBase, common::file::File) {
@@ -2262,7 +2261,6 @@ fn standalone_in_place_matches_prepare_file() {
         copied.generation_inputs().requests(&copied)
     );
     assert!(!in_place.generation_inputs().requests(&in_place).is_empty());
-    assert!(!in_place.generation_inputs().declared_headers(&in_place));
     assert_eq!(program_text(&in_place), program_text(&copied));
     assert_eq!(eval(&in_place, "copied"), "6");
     assert_eq!(eval(&copied, "copied"), "6");

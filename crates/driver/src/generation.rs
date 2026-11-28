@@ -7,7 +7,7 @@ use common::{
     InputDb,
     file::File,
     generation::{FrozenGenerationRequest, ScopedDeriveDemand},
-    ingot::IngotKind,
+    ingot::{IngotKind, Stage},
     stdlib::is_embedded_builtin,
 };
 use hir::{
@@ -22,7 +22,7 @@ use hir::{
         },
     },
     core::meta::RecordInput,
-    hir_def::HirIngot,
+    hir_def::{HirIngot, TopLevelMod},
     span::LazySpan,
 };
 use parser::ast::{self, prelude::*};
@@ -468,12 +468,10 @@ fn prepare_file_within(
     }))
 }
 
-/// The refusal of a database that is not in the authored view: it holds output,
-/// or counts written headers as implementors.
+/// The refusal of a database that is not in the authored view: it holds output.
 fn require_authored_view(db: &DriverDataBase, file: &url::Url) -> Result<(), GenerationError> {
     if !db.generation_inputs().functions(db).is_empty()
         || !db.generation_inputs().requests(db).is_empty()
-        || *db.generation_inputs().declared_headers(db)
     {
         return Err(GenerationError {
             file: file.clone(),
@@ -520,7 +518,7 @@ impl<'a> Working<'a> {
 
     /// The database a view is entered in: the copy over `basis`, made when
     /// absent, or the caller's database.
-    fn view_db(&mut self, basis: &ViewBasis<'_>) -> &mut DriverDataBase {
+    fn view_db(&mut self, basis: &ViewBasis) -> &mut DriverDataBase {
         match self {
             Working::Copy { authored, copy } => {
                 copy.get_or_insert_with(|| copy_view(authored, basis))
@@ -588,18 +586,17 @@ fn prepare_file_with(
         return Ok(false);
     };
     // The one database the transaction works in: a copy of the authored text
-    // over the builtin libraries, or the caller's database. It is moved between
-    // the views below. The input view is the one every provider is admitted and
-    // evaluated in: the authored text, with the implementation headers an
-    // author wrote counted as facts.
+    // over the builtin libraries, or the caller's database. Providers are
+    // admitted and evaluated in the provider-input stage of the file's ingot:
+    // the authored text, with the implementation headers an author wrote
+    // counted as facts.
     let view = working.view_db(&ViewBasis::Standalone(file));
-    enter_input_view(view, &[]);
     let (own, sites, root_range, file) = {
         let input = &*view;
         let file = input
             .workspace()
             .get(input, &url)
-            .expect("the input view holds the authored file");
+            .expect("the database holds the authored file");
         let found = file_requests(input, file, scan)?;
         // Lowering dropped every header of the file: nothing is requested.
         if found.is_empty() && !found.has_scoped_opening {
@@ -745,12 +742,10 @@ fn prepare_ingots_with(
     let mut seals = vec![Vec::new(); plans.len()];
     let mut additions = vec![Vec::new(); plans.len()];
     let mut opening_files = vec![Vec::new(); plans.len()];
-    // The working database moves to the input view of each ingot and each
-    // retry. The scan of an ingot that needs no view stays in the authored
-    // view.
-    // The requests of the most recent completed transaction, which its output
-    // view holds.
-    let mut last: Option<Vec<FrozenGenerationRequest>> = None;
+    // The working database holds the plans of every completed ingot (the
+    // plan book), which each ingot's providers read as the output of their
+    // dependencies. The scan of an ingot that needs no view stays in the
+    // authored view.
     for (index, plan) in plans.iter().enumerate() {
         // A first look at the text decides which ingots can need preparing
         // before any view is entered.
@@ -778,11 +773,11 @@ fn prepare_ingots_with(
         if syntaxes.is_empty() && dependency_openings.is_empty() {
             continue;
         }
-        // The one view this ingot's providers are admitted and evaluated in:
-        // authored text, the sealed output of its dependencies, and the
-        // implementation headers an author wrote counted as facts. The `with`
-        // blocks that need a provider are found in it too, since a block can
-        // name what a dependency generated. Without a sealed dependency and
+        // Providers are admitted and evaluated in the provider-input stage of
+        // this ingot: authored text, the sealed output of its dependencies, and
+        // the implementation headers an author wrote counted as facts. The
+        // `with` blocks that need a provider are found in it too, since a block
+        // can name what a dependency generated. Without a sealed dependency and
         // without a request of its own, the authored view shows the same
         // blocks and no copy is made until a block needs preparing.
         let transaction = Transaction {
@@ -797,19 +792,19 @@ fn prepare_ingots_with(
             let sealed = sealed_dependencies(plan, &seals, &additions);
             let writes_headers = syntaxes.iter().any(|(_, syntax)| syntax.has_requests);
             let wants_view = !sealed.is_empty() || writes_headers;
-            // A database left in the output view by an earlier transaction or
-            // retry is moved back to the input view over this ingot's seals.
-            let scanned_in: &DriverDataBase = if wants_view {
+            // The plans of every completed ingot, in plan order.
+            let book = plan_book(&seals, &additions);
+            let (scanned_in, stage): (&DriverDataBase, Stage) = if wants_view {
                 let view = working.view_db(&ViewBasis::Package);
-                enter_input_view(view, &sealed);
-                view
+                set_plans(view, &book);
+                (view, Stage::ProviderInput)
             } else {
-                working.authored_view()
+                (working.authored_view(), Stage::Prepared)
             };
             let pending = if opening_files[index].is_empty() && dependency_openings.is_empty() {
                 Vec::new()
             } else {
-                package_preparation_demands(scanned_in, &plan.files, &dependency_openings)
+                package_preparation_demands(scanned_in, &plan.files, &dependency_openings, stage)
             };
             let dependency_demands: Vec<_> = if pending.iter().all(|pending| pending.demand.is_ok())
             {
@@ -828,7 +823,7 @@ fn prepare_ingots_with(
                     break;
                 }
                 let input_db = working.view_db(&ViewBasis::Package);
-                enter_input_view(input_db, &sealed);
+                set_plans(input_db, &book);
                 let (own, sites) = {
                     let input = &*input_db;
                     let found_requests = syntaxes
@@ -851,13 +846,9 @@ fn prepare_ingots_with(
                         .collect::<Result<Vec<_>, _>>()?;
                     run_authored_requests(input, &found_requests)?
                 };
-                // The requests of the output view the transaction ends in.
-                let mut view_requests = sealed.clone();
-                match serve_rounds(input_db, &transaction, sealed, own, sites)? {
+                match serve_rounds(input_db, &transaction, book, own, sites)? {
                     Preparation::Complete(own) => {
-                        view_requests.extend(own.iter().cloned());
                         seals[index] = own;
-                        last = Some(view_requests);
                         break;
                     }
                     Preparation::NeedsDependencies(waiting) => waiting,
@@ -871,7 +862,7 @@ fn prepare_ingots_with(
             }
             retries += 1;
             prepare_dependency_requests(
-                working.current(),
+                working.view_db(&ViewBasis::Package),
                 &plans,
                 plan,
                 &seals,
@@ -885,24 +876,26 @@ fn prepare_ingots_with(
     if total == 0 {
         return Ok(false);
     }
-    // The last transaction's view holds the output of its own ingot and of the
-    // ones it depends on. Other ingots (several roots) need a view of
-    // everything. Later ingots and retries may have moved the working database
-    // to an input view, so the output view is entered again.
+    // The prepared program of every ingot is the plan book.
     let view = working.view_db(&ViewBasis::Package);
-    if let Some(requests) = last
-        && requests.len() == total
-    {
-        enter_output_view(view, &requests);
-        return Ok(true);
-    }
-    let mut everything = Vec::new();
-    for (seal, extra) in seals.into_iter().zip(additions) {
-        everything.extend(seal);
-        everything.extend(extra);
-    }
-    enter_output_view(view, &everything);
+    set_plans(view, &plan_book(&seals, &additions));
     Ok(true)
+}
+
+/// The plans of every completed ingot, each ingot's seal followed by its
+/// additions, in plan order. Which of them a module reads is decided by the
+/// stage of its ingot and by the ingots it depends on; a file outside them is
+/// not visible.
+fn plan_book(
+    seals: &[Vec<FrozenGenerationRequest>],
+    additions: &[Vec<FrozenGenerationRequest>],
+) -> Vec<FrozenGenerationRequest> {
+    seals
+        .iter()
+        .zip(additions)
+        .flat_map(|(seal, extra)| seal.iter().chain(extra))
+        .cloned()
+        .collect()
 }
 
 fn sealed_dependencies(
@@ -917,7 +910,7 @@ fn sealed_dependencies(
 }
 
 fn prepare_dependency_requests(
-    db: &DriverDataBase,
+    db: &mut DriverDataBase,
     plans: &[IngotPlan],
     consumer: &IngotPlan,
     seals: &[Vec<FrozenGenerationRequest>],
@@ -958,28 +951,26 @@ fn prepare_dependency_requests(
         }
 
         let owner = &plans[index];
-        let mut requests = sealed_dependencies(owner, seals, additions);
-        let owner_ingot = db
+        // Rebind the downstream demand in the provider-input stage of the
+        // owner's ingot before it can supply type identities to the provider.
+        // The owner's files and those of its dependencies are the only ones a
+        // module lookup from there reaches, so the consumer's files are not
+        // visible to the provider.
+        set_plans(db, &plan_book(seals, additions));
+        let owner_file = db
             .workspace()
-            .containing_ingot(db, demand.opening.file.clone())
-            .expect("the planned opening belongs to an ingot");
-        let owner_sources = std::iter::once(owner_ingot)
-            .chain(owner_ingot.transitive_dependencies(db).iter().copied())
-            .flat_map(|ingot| ingot.files(db).iter().map(|(url, _)| url))
-            .collect();
-        // Rebind the downstream demand in the owner's source view before it
-        // can supply type identities to the provider. Its own generated
-        // implementations are visible only for output admission.
-        let mut view = copy_view(db, &ViewBasis::DependencyOwner(&owner_sources));
-        enter_input_view(&mut view, &requests);
-        let added = evaluate_scoped_request(&view, demand)?;
-        requests.extend(seals[index].iter().cloned());
-        requests.extend(additions[index].iter().cloned());
+            .get(db, &demand.opening.file)
+            .expect("the planned opening is an indexed file");
+        let added = {
+            let from = input_module(db, owner_file).ingot(db);
+            evaluate_scoped_request(db, from, demand)?
+        };
+        // The owner's prepared program holds its own output and the new
+        // implementation.
+        let mut requests = plan_book(seals, additions);
         requests.push(added.clone());
-        // The same filtered database moves to the output view; the owner's
-        // boundary is the filtered copy.
-        enter_output_view(&mut view, &requests);
-        let output = &view;
+        set_plans(db, &requests);
+        let output = &*db;
         for url in &owner.files {
             check_preparation_module(output, url)?;
         }
@@ -1152,26 +1143,30 @@ fn scan_standalone_file(
     }))
 }
 
+/// The demands of the `with` blocks of `files`, read in `stage` of their
+/// ingot, and of the files of the dependencies that may open a provider, which
+/// are always read as `Prepared`.
 fn package_preparation_demands(
     db: &DriverDataBase,
     files: &[url::Url],
     dependency_openings: &[url::Url],
+    stage: Stage,
 ) -> Vec<GenerationDemand> {
-    let module = |url: &url::Url| {
-        let file = db
-            .workspace()
+    let file = |url: &url::Url| {
+        db.workspace()
             .get(db, url)
-            .expect("the view holds every authored file");
-        db.top_mod(file)
+            .expect("the view holds every authored file")
     };
-    let modules: Vec<_> = files.iter().map(module).collect();
+    let own = |url: &url::Url| hir::lower::map_file_to_mod_in(db, file(url), stage);
+    let dependency = |url: &url::Url| db.top_mod(file(url));
+    let modules: Vec<_> = files.iter().map(own).collect();
     if let Some(&first) = modules.first() {
         analyze_type_definitions_first(db, first);
     }
     hir::analysis::ty::trait_resolution::generation::preparation_demands_with_dependencies(
         db,
         modules,
-        dependency_openings.iter().map(module),
+        dependency_openings.iter().map(dependency),
     )
 }
 
@@ -1192,7 +1187,7 @@ fn file_requests<'db>(
         root,
         has_scoped_opening,
     } = scan;
-    let module = db.top_mod(file);
+    let module = input_module(db, file);
     analyze_type_definitions_first(db, module);
     let mut explicit_requests = Vec::new();
     for request_ast in root.syntax().descendants().filter_map(ast::ImplTrait::cast) {
@@ -1383,13 +1378,11 @@ fn header_provider_ty<'db>(
 }
 
 /// Where a prepared view takes its authored inputs from.
-enum ViewBasis<'a> {
+enum ViewBasis {
     /// Only the one standalone file, over the builtin libraries.
     Standalone(File),
     /// Every authored input of the database, including dependencies.
     Package,
-    /// Sources owned by one dependency and the ingots it depends on.
-    DependencyOwner(&'a std::collections::HashSet<url::Url>),
 }
 
 /// The most views one transaction builds. The providers of the derive headers
@@ -1404,7 +1397,7 @@ const MAX_PREPARATION_ROUNDS: usize = 128;
 /// What one preparation transaction prepares: the authored modules, and how it
 /// publishes its view.
 struct Transaction<'a> {
-    basis: ViewBasis<'a>,
+    basis: ViewBasis,
     modules: &'a [url::Url],
     dependency_openings: &'a [url::Url],
     standalone_root: Option<parser::TextRange>,
@@ -1437,15 +1430,9 @@ struct CheckedScopedRequest<'db> {
 /// `check_provider_instance`. No provider runs.
 fn check_scoped_request<'db>(
     db: &'db DriverDataBase,
+    from: common::ingot::Ingot<'db>,
     demand: ScopedDeriveDemand,
 ) -> Result<CheckedScopedRequest<'db>, GenerationError> {
-    let opening_file = db
-        .workspace()
-        .get(db, &demand.opening.file)
-        .expect("the authored view keeps every authored file");
-    // The ingot the provider runs for: the `Prepared` identity of the view it
-    // runs in.
-    let from = db.top_mod(opening_file).ingot(db);
     let request = hir::core::meta::rebind_generation_request(db, from, &demand)
         .map_err(|cause| scoped_request_error(&demand, cause))?;
     let requirements =
@@ -1484,8 +1471,13 @@ fn check_scoped_request<'db>(
             scoped_request_error(&demand, "scoped derive provider admission failed"),
         )
     })?;
-    let provider =
-        check_provider_instance(db, opening_file, key, input, demand.opening.binding_range)?;
+    let provider = check_provider_instance(
+        db,
+        opening.scope(db).top_mod(db),
+        key,
+        input,
+        demand.opening.binding_range,
+    )?;
     Ok(CheckedScopedRequest { demand, provider })
 }
 
@@ -1502,11 +1494,12 @@ fn run_scoped_request<'db>(
     Ok(output)
 }
 
-fn evaluate_scoped_request(
-    db: &DriverDataBase,
+fn evaluate_scoped_request<'db>(
+    db: &'db DriverDataBase,
+    from: common::ingot::Ingot<'db>,
     demand: ScopedDeriveDemand,
 ) -> Result<FrozenGenerationRequest, GenerationError> {
-    run_scoped_request(db, check_scoped_request(db, demand)?)
+    run_scoped_request(db, check_scoped_request(db, from, demand)?)
 }
 
 fn check_preparation_module(db: &DriverDataBase, url: &url::Url) -> Result<(), GenerationError> {
@@ -1598,7 +1591,7 @@ fn run_authored_requests<'db>(
     for request in &admitted {
         checked.push(check_provider_instance(
             db,
-            request.file,
+            request.module,
             request.provider,
             request.input,
             request.site.range,
@@ -1617,30 +1610,31 @@ fn run_authored_requests<'db>(
 }
 
 /// The rounds of one preparation transaction over its modules, in the working
-/// database `db`. `sealed` is the output of the ingots the modules depend on,
-/// already prepared and part of every view; `own` and `sites` are the result
-/// of `run_authored_requests`. Each round moves `db` to the output view, which
-/// holds the plan so far, and discovers the scoped demands there; the demands
-/// are then served in the input view over `sealed`. A standalone transaction
-/// also admits the whole output once, as before; a package view is returned
-/// with its ordinary diagnostics for consumers to report. Only owned data
-/// (URLs, ranges, frozen requests, demands) passes from one view to the next.
-/// On completion `db` is in the output view and the result is the requests the
-/// transaction added to `sealed`.
+/// database `db`. `book` is the plans of the ingots already prepared, which the
+/// modules read as the output of their dependencies; `own` and `sites` are the
+/// result of `run_authored_requests`. Each round sets the plans so far, which
+/// the `Prepared` stage of the modules reads, and discovers the scoped demands
+/// there; the demands are then served in the provider-input stage, which reads
+/// none of the plans of its own ingot. A standalone transaction also admits the
+/// whole output once, as before; a package view is returned with its ordinary
+/// diagnostics for consumers to report. Only owned data (URLs, ranges, frozen
+/// requests, demands) passes from one round to the next. On completion `db`
+/// holds the plans of `book` and of the transaction, and the result is the
+/// requests the transaction added to `book`.
 fn serve_rounds(
     db: &mut DriverDataBase,
     transaction: &Transaction<'_>,
-    sealed: Vec<common::generation::FrozenGenerationRequest>,
+    book: Vec<common::generation::FrozenGenerationRequest>,
     own: Vec<common::generation::FrozenGenerationRequest>,
     sites: Vec<RequestSite>,
 ) -> Result<Preparation, GenerationError> {
     let basis = &transaction.basis;
     let modules = transaction.modules;
     let (standalone_root, max_rounds) = (transaction.standalone_root, transaction.max_rounds);
-    let sealed_len = sealed.len();
-    let mut requests = sealed;
+    let book_len = book.len();
+    let mut requests = book;
     requests.extend(own);
-    let own = sealed_len..requests.len();
+    let own = book_len..requests.len();
     let error_at = |file: &url::Url, range, cause| GenerationError {
         file: file.clone(),
         range,
@@ -1654,7 +1648,7 @@ fn serve_rounds(
     // Every retry starts from unchanged authored text and the cumulative plan.
     // A bounded transaction never recursively treats generated output as input.
     for _ in 0..max_rounds {
-        enter_output_view(db, &requests);
+        set_plans(db, &requests);
         let output = &*db;
         let output_module = |url: &url::Url| {
             let file = output
@@ -1668,10 +1662,15 @@ fn serve_rounds(
         }
         // A generated header is not eligible merely because it was lowered.
         // Validate conformance before retrying any goal against the new plan.
-        for request in &requests[sealed_len..] {
+        for request in &requests[book_len..] {
             check_scoped_implementation(output, request)?;
         }
-        let pending = package_preparation_demands(output, modules, transaction.dependency_openings);
+        let pending = package_preparation_demands(
+            output,
+            modules,
+            transaction.dependency_openings,
+            Stage::Prepared,
+        );
         if !pending.is_empty() {
             let mut new_requests = Vec::new();
             let mut batch = std::collections::HashSet::new();
@@ -1700,20 +1699,20 @@ fn serve_rounds(
             if !dependency_demands.is_empty() {
                 return Ok(Preparation::NeedsDependencies(dependency_demands));
             }
-            // The output view only reports which implementations are wanted.
-            // Every provider is admitted and run in the input view, the same one
-            // that header providers run in, so no provider reads
+            // The prepared stage only reports which implementations are wanted.
+            // Every provider is admitted and run in the provider-input stage,
+            // the same one that header providers run in, so no provider reads
             // what another provider produced and the demands of one round are
             // independent of each other. The type-definition cycle search is
-            // entered first in it, as in every other view.
-            enter_input_view(db, &requests[..sealed_len]);
-            {
-                let first = db
-                    .workspace()
+            // entered first in it, as in every other stage.
+            let first = input_module(
+                db,
+                db.workspace()
                     .get(db, &modules[0])
-                    .expect("the working database keeps every authored file");
-                analyze_type_definitions_first(db, db.top_mod(first));
-            }
+                    .expect("the working database keeps every authored file"),
+            );
+            analyze_type_definitions_first(db, first);
+            let from = first.ingot(db);
             for demand in pending {
                 let file = demand.opening.file.clone();
                 let range = demand.opening.binding_range;
@@ -1730,7 +1729,7 @@ fn serve_rounds(
                     ));
                 }
                 completed.insert(demand.clone());
-                checked.push(check_scoped_request(&*db, demand)?);
+                checked.push(check_scoped_request(&*db, from, demand)?);
             }
             // Every provider of the round is admitted before any runs.
             for request in checked {
@@ -1770,7 +1769,7 @@ fn serve_rounds(
             }
             drop(diagnostics);
         }
-        return Ok(Preparation::Complete(requests.split_off(sealed_len)));
+        return Ok(Preparation::Complete(requests.split_off(book_len)));
     }
     // Each round checks the whole output view, so the limit bounds the work spent.
     let (file, range) = last_round_first.unwrap_or_else(|| (fallback_file.clone(), whole_input));
@@ -1787,7 +1786,8 @@ fn serve_rounds(
 /// header, which has not run yet, the record the provider reads and where the
 /// request is written.
 struct AdmittedRequest<'db> {
-    file: File,
+    /// The module of the file in the provider-input stage of its ingot.
+    module: TopLevelMod<'db>,
     site: RequestSite,
     slot: Option<u8>,
     input: RecordInput<'db>,
@@ -1817,7 +1817,7 @@ fn admit_authored_requests<'db>(
             .workspace()
             .get(db, &found.url)
             .expect("the authored view keeps every authored file");
-        let authored_module = db.top_mod(authored_file);
+        let authored_module = input_module(db, authored_file);
         let admit_trait = |request: hir::hir_def::ImplTrait<'db>, range, path_range, slot| {
             let provider_ty = header_provider_ty(
                 db,
@@ -1838,7 +1838,7 @@ fn admit_authored_requests<'db>(
                     },
                 )?;
             Ok::<_, GenerationError>(AdmittedRequest {
-                file: authored_file,
+                module: authored_module,
                 site: site(range),
                 slot,
                 input,
@@ -1883,7 +1883,7 @@ fn admit_authored_requests<'db>(
                         )
                     })?;
             admitted.push(AdmittedRequest {
-                file: authored_file,
+                module: authored_module,
                 site: site(*range),
                 slot: None,
                 input,
@@ -2353,54 +2353,33 @@ fn provider_error(
     )
 }
 
-/// Sets the generation inputs of `db`, writing only fields that differ. A
-/// transaction moves one working database between its views with it, so the
-/// queries that do not read a changed field keep their memos.
-fn set_view(
-    db: &mut DriverDataBase,
-    declared_headers: bool,
-    requests: &[common::generation::FrozenGenerationRequest],
-) {
+/// Sets the plans of `db`, writing only when they differ, so the queries that
+/// do not read a changed plan keep their memos. The plans are what the
+/// `Prepared` stage of each ingot reads; the provider-input stage reads none.
+fn set_plans(db: &mut DriverDataBase, requests: &[common::generation::FrozenGenerationRequest]) {
     let inputs = db.generation_inputs();
-    if *inputs.declared_headers(db) != declared_headers {
-        inputs.set_declared_headers(db).to(declared_headers);
-    }
     if inputs.requests(db).as_slice() != requests {
         inputs.set_requests(db).to(requests.to_vec());
     }
 }
 
-/// The input view over `sealed`: the authored text, the `sealed` output of the
-/// ingots the modules depend on as ordinary code, and the implementation
-/// headers an author wrote, `impl Trait for T with (Provider)`, that no sealed
-/// output serves as implementors whose members are unavailable. What
-/// generation produces in the ingot being prepared is absent. Every provider is
-/// admitted and evaluated in it.
-fn enter_input_view(
-    db: &mut DriverDataBase,
-    sealed: &[common::generation::FrozenGenerationRequest],
-) {
-    set_view(db, true, sealed);
-}
-
-/// The authored view: no generation output, no declared headers.
+/// The authored view: no generation output.
 fn enter_authored_view(db: &mut DriverDataBase) {
-    set_view(db, false, &[]);
+    set_plans(db, &[]);
 }
 
-/// The output view over `requests`: the authored text with every request
-/// served. The prepared program is read in it.
-fn enter_output_view(
-    db: &mut DriverDataBase,
-    requests: &[common::generation::FrozenGenerationRequest],
-) {
-    set_view(db, false, requests);
+/// The module of `file` in the provider-input stage of its ingot: the authored
+/// text, with the derive headers an author wrote counted as implementors whose
+/// members are not known, and none of the ingot's own plans. Every provider is
+/// admitted and evaluated against it.
+fn input_module(db: &DriverDataBase, file: File) -> TopLevelMod<'_> {
+    hir::lower::map_file_to_mod_in(db, file, Stage::ProviderInput)
 }
 
 /// A copy of the authored inputs of `basis`, in the authored view. It reads no
 /// generation input, so it may copy from a database in any view. The caller's
 /// database is unchanged. Database-local identities do not carry over.
-fn copy_view(db: &DriverDataBase, basis: &ViewBasis<'_>) -> DriverDataBase {
+fn copy_view(db: &DriverDataBase, basis: &ViewBasis) -> DriverDataBase {
     let mut copy = match basis {
         // The file over the builtin sources of the database it is prepared in,
         // which may differ from the embedded ones (`fe doc --stdlib-path`).
@@ -2411,12 +2390,6 @@ fn copy_view(db: &DriverDataBase, basis: &ViewBasis<'_>) -> DriverDataBase {
             })
         }
         ViewBasis::Package => db.fork_inputs(),
-        ViewBasis::DependencyOwner(sources) => db.fork_inputs_selecting(|url| {
-            // Keep manifests and resolution settings. Source identities past
-            // this boundary must be compiler-provided or belong to the owner's
-            // resolved dependency closure.
-            !url.path().ends_with(".fe") || is_embedded_builtin(url) || sources.contains(url)
-        }),
     };
     copy.compilation_settings()
         .set_target(&mut copy)
@@ -2440,11 +2413,12 @@ struct CheckedProvider<'db> {
 /// batch runs. Runs no compile-time code of the provider.
 fn check_provider_instance<'db>(
     db: &'db DriverDataBase,
-    file: File,
+    module: TopLevelMod<'db>,
     provider_key: hir::analysis::semantic::SemanticInstanceKey<'db>,
     input: RecordInput<'db>,
     range: parser::TextRange,
 ) -> Result<CheckedProvider<'db>, GenerationError> {
+    let file = module.file(db);
     let BodyOwner::Func(provider, _) = provider_key.owner(db) else {
         return Err(GenerationError {
             file: file.url(db).unwrap(),
@@ -2588,7 +2562,7 @@ fn check_provider_instance<'db>(
     let mut untrusted_use = None;
     // The build's trust, built once for the evaluation: a header in a
     // dependency is judged by it as one in the package being checked.
-    let trust = hir::analysis::semantic::access::EvaluationTrust::new(db, db.top_mod(file));
+    let trust = hir::analysis::semantic::access::EvaluationTrust::new(db, module);
     {
         use hir::analysis::semantic::access::SemanticAccessCheckResult;
         let mut pending = std::collections::VecDeque::from([instance]);
@@ -2880,7 +2854,6 @@ mod round_limit_tests {
             .expect("the source requests generation");
         let requests = moved.generation_inputs().requests(&moved).clone();
         assert!(!requests.is_empty());
-        assert!(!moved.generation_inputs().declared_headers(&moved));
 
         // The reference: its own preparation, then a cold output view.
         let (other, other_file) = input();
@@ -2893,8 +2866,7 @@ mod round_limit_tests {
             .clone();
         assert_eq!(requests, other_requests);
         let mut fresh = copy_view(&other, &ViewBasis::Standalone(other_file));
-        enter_output_view(&mut fresh, &other_requests);
-        assert!(!fresh.generation_inputs().declared_headers(&fresh));
+        set_plans(&mut fresh, &other_requests);
 
         let moved_diagnostics = diagnostics_of(&moved);
         let fresh_diagnostics = diagnostics_of(&fresh);
@@ -2931,8 +2903,7 @@ mod in_place_tests {
     }
 
     fn in_authored_view(db: &DriverDataBase) -> bool {
-        !*db.generation_inputs().declared_headers(db)
-            && db.generation_inputs().requests(db).is_empty()
+        db.generation_inputs().requests(db).is_empty()
     }
 
     /// A panic while the caller's database is in the input view, as a provider
@@ -2951,8 +2922,7 @@ mod in_place_tests {
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = prepare_in_place(&mut db, &url, |working| {
                 let view = working.view_db(&ViewBasis::Standalone(file));
-                enter_output_view(view, &plans);
-                enter_input_view(view, &[]);
+                set_plans(view, &plans);
                 panic!("a provider panicked");
             });
         }));
@@ -2968,21 +2938,5 @@ mod in_place_tests {
             fresh_view.generation_inputs().requests(&fresh_view)
         );
         assert!(!db.generation_inputs().requests(&db).is_empty());
-    }
-
-    /// A database that counts written headers as implementors, with no output,
-    /// is not the authored view: preparation refuses it, in a copy and in
-    /// place, and does not change it.
-    #[test]
-    fn a_database_in_the_input_view_is_refused() {
-        let (mut db, file) = authored();
-        enter_input_view(&mut db, &[]);
-        let error = prepare_file(&db, file)
-            .err()
-            .expect("not the authored view");
-        assert!(error.cause.contains("authored input view"), "{error}");
-        let error = prepare_file_in_place(&mut db, file).expect_err("not the authored view");
-        assert!(error.cause.contains("authored input view"), "{error}");
-        assert!(*db.generation_inputs().declared_headers(&db));
     }
 }
