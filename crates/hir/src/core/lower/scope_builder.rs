@@ -1,6 +1,6 @@
 use super::LowerDiagnostic;
 use cranelift_entity::{EntityRef, PrimaryMap, entity_impl};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::{
     HirDb,
@@ -428,7 +428,7 @@ impl<'db> ScopeGraphBuilder<'db> {
             }
 
             Use(use_) => {
-                self.graph.unresolved_uses.insert(use_);
+                self.graph.unresolved_uses.push(use_);
 
                 self.graph.add_lex_edge(item_node, parent_node);
                 EdgeKind::anon()
@@ -850,7 +850,7 @@ entity_impl!(NodeId);
 struct IntermediateScopeGraph<'db> {
     nodes: PrimaryMap<NodeId, (ScopeId<'db>, Scope<'db>)>,
     edges: FxHashMap<NodeId, Vec<(NodeId, EdgeKind<'db>)>>,
-    unresolved_uses: FxHashSet<Use<'db>>,
+    unresolved_uses: Vec<Use<'db>>,
     quote_mods: Vec<TopLevelMod<'db>>,
     quoted_top_mods: common::indexmap::IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
     foreign_origins: Vec<(NodeId, AuthoredScope<'db>)>,

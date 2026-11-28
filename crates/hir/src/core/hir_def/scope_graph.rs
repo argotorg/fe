@@ -31,7 +31,10 @@ pub struct ScopeGraph<'db> {
     /// The scopes in the graph.
     pub scopes: IndexMap<ScopeId<'db>, Scope<'db>>,
     /// The all unresolved uses in the graph, this is used in name resolution.
-    pub unresolved_uses: FxHashSet<Use<'db>>,
+    /// They are in the order the items were lowered, which is source order, so
+    /// that the order of ambiguous candidates does not depend on how ids were
+    /// allocated.
+    pub unresolved_uses: Vec<Use<'db>>,
     /// The diagnostics reported while lowering the graph's items.
     pub lower_diagnostics: Vec<LowerDiagnostic>,
     /// Producer top-level modules referenced by cross-file quotations in this graph.
