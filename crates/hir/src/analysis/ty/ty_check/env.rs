@@ -1015,7 +1015,16 @@ impl<'db> TyCheckEnv<'db> {
         self.owner
     }
 
-    pub(super) fn compute_expected_return(&self) -> TyId<'db> {
+    /// The type the body's value is checked against; `None` leaves it to
+    /// inference.
+    pub(super) fn compute_expected_return(&self) -> Option<TyId<'db>> {
+        match self.owner {
+            BodyOwner::AnonConstBody { expected: None, .. } => None,
+            _ => Some(self.declared_return()),
+        }
+    }
+
+    fn declared_return(&self) -> TyId<'db> {
         match self.owner {
             BodyOwner::Func(func, _) => {
                 let rt = func.return_ty(self.db);
@@ -1036,13 +1045,10 @@ impl<'db> TyCheckEnv<'db> {
                     TyId::invalid(self.db, InvalidCause::Other)
                 }
             }
-            BodyOwner::AnonConstBody { expected, .. } => {
-                if expected.is_star_kind(self.db) {
-                    expected
-                } else {
-                    TyId::invalid(self.db, InvalidCause::Other)
-                }
-            }
+            BodyOwner::AnonConstBody { expected, .. } => match expected {
+                Some(expected) if expected.is_star_kind(self.db) => expected,
+                _ => TyId::invalid(self.db, InvalidCause::Other),
+            },
             BodyOwner::InheritedConst {
                 implementation,
                 body,

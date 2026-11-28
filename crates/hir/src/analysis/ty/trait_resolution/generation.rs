@@ -477,7 +477,7 @@ pub fn admission_demands<'db>(
             owners.extend(
                 written_const_bodies_of(db, adt.as_item())
                     .into_iter()
-                    .map(|(body, expected)| BodyOwner::AnonConstBody { body, expected }),
+                    .map(|(body, expected)| BodyOwner::anon_const(body, expected)),
             );
         }
         instances.extend(type_admission_instances(db, ty));

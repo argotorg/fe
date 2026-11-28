@@ -315,7 +315,7 @@ impl<'db> TyFoldable<'db> for SemanticInstanceKey<'db> {
             super::ty_check::BodyOwner::AnonConstBody { body, expected } => {
                 super::ty_check::BodyOwner::AnonConstBody {
                     body,
-                    expected: expected.fold_with(db, folder),
+                    expected: expected.map(|ty| ty.fold_with(db, folder)),
                 }
             }
             owner => owner,

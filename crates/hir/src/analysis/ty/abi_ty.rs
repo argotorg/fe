@@ -509,15 +509,15 @@ fn declared_sol_compat_abi_type<'db>(
     let sol_type_name = IdentId::new(db, "SOL_TYPE".to_string());
     let selected = assoc_const_body_template_for_trait_inst(db, solve_cx, inst, sol_type_name)?;
     let owner = match selected.owner {
-        BodyOwner::AnonConstBody { body, .. } => BodyOwner::AnonConstBody {
+        BodyOwner::AnonConstBody { body, .. } => BodyOwner::anon_const(
             body,
-            expected: normalize_ty(
+            normalize_ty(
                 db,
                 selected.template,
                 body.scope(),
                 PredicateListId::empty_list(db),
             ),
-        },
+        ),
         owner => owner,
     };
     let EvalOutcome::Ready(value) =

@@ -1148,14 +1148,10 @@ fn force_const_term_operand_impl<'db>(
             ..
         } => {
             let check_ty = template_ty.unwrap_or(*expected);
-            let owner =
-                const_ty
-                    .data(db)
-                    .unevaluated_owner(check_ty)
-                    .unwrap_or(BodyOwner::AnonConstBody {
-                        body: *body,
-                        expected: check_ty,
-                    });
+            let owner = const_ty
+                .data(db)
+                .unevaluated_owner(check_ty)
+                .unwrap_or(BodyOwner::anon_const(*body, check_ty));
             let key = SemanticInstanceKey::of(
                 db,
                 owner,
@@ -1805,14 +1801,10 @@ fn force_selected_const_ty<'db>(
             ..
         } => {
             let check_ty = template_ty.or(*ty).unwrap_or(expected);
-            let owner =
-                const_ty
-                    .data(db)
-                    .unevaluated_owner(check_ty)
-                    .unwrap_or(BodyOwner::AnonConstBody {
-                        body: *body,
-                        expected: check_ty,
-                    });
+            let owner = const_ty
+                .data(db)
+                .unevaluated_owner(check_ty)
+                .unwrap_or(BodyOwner::anon_const(*body, check_ty));
             let key = SemanticInstanceKey::of(
                 db,
                 owner,

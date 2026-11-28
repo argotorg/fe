@@ -811,10 +811,7 @@ pub(crate) fn eval_msg_variant_selector<'db>(
 
     match eval_body_owner_const(
         db,
-        BodyOwner::AnonConstBody {
-            body,
-            expected: expected_ty,
-        },
+        BodyOwner::anon_const(body, expected_ty),
         GenericSubst::none(db),
     ) {
         EvalOutcome::Ready(value) => {
@@ -868,10 +865,7 @@ pub(crate) fn contract_field_slot<'db>(
     if !diags.is_empty() {
         return Err(diags);
     }
-    let owner = BodyOwner::AnonConstBody {
-        body,
-        expected: u256,
-    };
+    let owner = BodyOwner::anon_const(body, u256);
     if let EvalOutcome::Ready(value) = eval_body_owner_const(db, owner, GenericSubst::none(db))
         && let SemConstValue::Scalar {
             value: SemConstScalar::Int { value },

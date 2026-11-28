@@ -144,7 +144,7 @@ fn body_owner_identity_in_mode<'db>(
 fn anon_const_body_identity_in_mode<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
-    expected: TyId<'db>,
+    expected: Option<TyId<'db>>,
     mode: OwnerContextRenderMode,
 ) -> String {
     let owner = BodyOwner::AnonConstBody { body, expected };
@@ -152,7 +152,10 @@ fn anon_const_body_identity_in_mode<'db>(
         "anon_const${}${}${}",
         ingot_identity_for_top_mod(db, body.top_mod(db)),
         module_path_components_for_scope(db, body.scope()).join("$"),
-        type_identity(db, expected)
+        expected.map_or_else(
+            || "inferred".to_owned(),
+            |expected| type_identity(db, expected)
+        )
     );
     if let Some(owner_context) = owner_context_identity_in_mode(db, owner, mode) {
         identity.push_str(&format!("${owner_context}"));
@@ -1028,13 +1031,7 @@ mod tests {
             bodies
                 .into_iter()
                 .map(|body| {
-                    body_owner_trace_identity(
-                        &db,
-                        BodyOwner::AnonConstBody {
-                            body,
-                            expected: TyId::usize(&db),
-                        },
-                    )
+                    body_owner_trace_identity(&db, BodyOwner::anon_const(body, TyId::usize(&db)))
                 })
                 .collect::<Vec<_>>()
         };
@@ -1590,13 +1587,8 @@ type SplitAgain = Family<trait Outer<C = u16, A = trait Inner<B = u8>>>
             .collect();
         assert!(!bodies.is_empty());
         for body in bodies {
-            let identity = body_owner_trace_identity(
-                &db,
-                BodyOwner::AnonConstBody {
-                    body,
-                    expected: TyId::usize(&db),
-                },
-            );
+            let identity =
+                body_owner_trace_identity(&db, BodyOwner::anon_const(body, TyId::usize(&db)));
             assert!(
                 identity.starts_with(&format!("anon_const${ingot}$")),
                 "{identity}"

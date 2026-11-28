@@ -17,7 +17,9 @@ pub enum BodyOwner<'db> {
     Const(Const<'db>),
     AnonConstBody {
         body: Body<'db>,
-        expected: TyId<'db>,
+        /// The type its context supplies, or inference from the body's
+        /// expression when the value's type is not known beforehand.
+        expected: Option<TyId<'db>>,
     },
     /// A trait's default value of a constant, checked for an implementation
     /// that inherits it, as if the implementation had written it. Only for a
@@ -106,6 +108,14 @@ impl<'db> EffectParamOwner<'db> {
 }
 
 impl<'db> BodyOwner<'db> {
+    /// A constant expression checked against the type its use supplies.
+    pub fn anon_const(body: Body<'db>, expected: TyId<'db>) -> Self {
+        Self::AnonConstBody {
+            body,
+            expected: Some(expected),
+        }
+    }
+
     /// The owner of `closure`'s body; `def` is always the closure type's.
     pub fn closure(
         db: &'db dyn HirAnalysisDb,
@@ -213,10 +223,7 @@ impl<'db> BodyOwner<'db> {
 
     /// A `where` clause condition, checked as a `bool` constant.
     pub fn const_predicate(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> Self {
-        Self::AnonConstBody {
-            body,
-            expected: TyId::bool(db),
-        }
+        Self::anon_const(body, TyId::bool(db))
     }
 
     /// Whether this owner is a `where` clause condition.
@@ -224,7 +231,7 @@ impl<'db> BodyOwner<'db> {
         let Self::AnonConstBody { body, expected } = self else {
             return false;
         };
-        expected == TyId::bool(db)
+        expected == Some(TyId::bool(db))
             && body
                 .scope()
                 .parent_item(db)
