@@ -2940,3 +2940,117 @@ mod in_place_tests {
         assert!(!db.generation_inputs().requests(&db).is_empty());
     }
 }
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    /// The pieces of a program in which one provider reads a constant that a
+    /// header of another provider of the same package generates, through
+    /// generic code: `count_of<A>()`.
+    const COUNT: &str = "pub trait Count {\n    const N: u256\n}\n\npub const fn count_of<T: Count>() -> u256 {\n    <T as Count>::N\n}\n";
+    const APP_HEAD: &str = "pub struct A {}\npub struct B {}\n\npub trait Measure {\n    const fn size() -> u256\n}\n\n";
+    const SETS_N: &str = "struct SetsN {}\nimpl Derive<trait Count> for SetsN {\n    const fn derive(_ record: Record) -> Code<Item> {\n        quote { const N: u256 = 7 }\n    }\n}\nimpl Count for A with (SetsN)\n\n";
+    const READS_N: &str = "struct ReadsN {}\nimpl Derive<trait Measure> for ReadsN {\n    const fn derive(_ record: Record) -> Code<Item> {\n        READ\n        quote { const fn size() -> u256 { ${n} } }\n    }\n}\nimpl Measure for B with (ReadsN)\n\npub const fn run() -> u256 { B::size() }\n";
+    const READS_THE_OUTPUT: &str = "let n = count_of<A>()";
+    const READS_A_VALUE: &str = "let n: u256 = 7";
+    const USES: &str = "use core::derive::Derive\nuse core::meta::{Code, Item, Record}\n";
+
+    fn standalone(read: &str) -> String {
+        format!(
+            "{USES}{}{APP_HEAD}{SETS_N}{}",
+            COUNT.replace("pub ", ""),
+            READS_N.replace("READ", read)
+        )
+    }
+
+    fn app(read: &str) -> String {
+        format!(
+            "{USES}use lib::{{Count, count_of}}\n\n{APP_HEAD}{SETS_N}{}",
+            READS_N.replace("READ", read)
+        )
+    }
+
+    /// The providers of `file` run against its provider-input stage: the
+    /// refusal is that of a fresh database, although the database holds the
+    /// plans of an earlier, accepted preparation of the same text.
+    fn input_stage_refusal(db: &DriverDataBase, file: File) -> GenerationError {
+        let syntax = scan_syntax(db, file).expect("the file writes requests");
+        let found = file_requests(
+            db,
+            file,
+            FileScan {
+                root: syntax.root,
+                has_scoped_opening: false,
+            },
+        )
+        .expect("the headers are well formed");
+        match run_authored_requests(db, &[found]) {
+            Ok(_) => panic!("a provider read the output of its own package"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn own_plans_do_not_reach_the_input_stage() {
+        // One file.
+        let url = url::Url::parse("file:///tmp/fe-stage-tests/standalone.fe").unwrap();
+        let mut db = DriverDataBase::default();
+        let file = db
+            .workspace()
+            .touch(&mut db, url.clone(), Some(standalone(READS_A_VALUE)));
+        let file = prepare_file_in_place(&mut db, file).expect("the twin prepares");
+        assert!(!db.generation_inputs().requests(&db).is_empty());
+        db.workspace()
+            .update(&mut db, url.clone(), standalone(READS_THE_OUTPUT));
+        let file = db.workspace().get(&db, &url).unwrap_or(file);
+        let in_place = input_stage_refusal(&db, file);
+        let mut reference = DriverDataBase::default();
+        let reference_file =
+            reference
+                .workspace()
+                .touch(&mut reference, url, Some(standalone(READS_THE_OUTPUT)));
+        let fresh = prepare_file(&reference, reference_file)
+            .err()
+            .expect("the program is refused");
+        assert_eq!(in_place, fresh);
+
+        // A package and a dependency.
+        let root = "file:///tmp/fe-stage-tests/";
+        let path = |relative: &str| url::Url::parse(&format!("{root}{relative}")).unwrap();
+        let manifest = |name: &str, dependencies: &str| {
+            format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n{dependencies}")
+        };
+        let files = |read: &str| {
+            vec![
+                ("lib/fe.toml", manifest("lib", "")),
+                ("lib/src/lib.fe", COUNT.to_string()),
+                (
+                    "app/fe.toml",
+                    manifest("app", "\n[dependencies]\nlib = { path = \"../lib\" }\n"),
+                ),
+                ("app/src/lib.fe", app(read)),
+            ]
+        };
+        let project = |read: &str| {
+            let mut db = DriverDataBase::default();
+            for (relative, text) in files(read) {
+                db.workspace().update(&mut db, path(relative), text);
+            }
+            db
+        };
+        let mut db = project(READS_A_VALUE);
+        let roots = [path("app/")];
+        prepare_ingots_in_place(&mut db, &roots).expect("the twin prepares");
+        assert!(!db.generation_inputs().requests(&db).is_empty());
+        db.workspace()
+            .update(&mut db, path("app/src/lib.fe"), app(READS_THE_OUTPUT));
+        let file = db.workspace().get(&db, &path("app/src/lib.fe")).unwrap();
+        let in_place = input_stage_refusal(&db, file);
+        let reference = project(READS_THE_OUTPUT);
+        let fresh = prepare_ingots(&reference, &roots)
+            .err()
+            .expect("the package is refused");
+        assert_eq!(in_place, fresh);
+    }
+}
