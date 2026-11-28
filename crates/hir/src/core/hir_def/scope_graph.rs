@@ -629,6 +629,11 @@ pub fn module_items_dfs<'db>(
 
 #[salsa::tracked(returns(ref))]
 fn module_items<'db>(db: &'db dyn HirDb, top_mod: TopLevelMod<'db>) -> Vec<ItemKind<'db>> {
+    // A module with no generated members is held by its own graph alone, and
+    // the walk of that graph is the walk below.
+    if crate::lower::module_header_members(db, top_mod).is_empty() {
+        return top_mod.scope_graph(db).items_dfs().collect();
+    }
     let root = ScopeId::Item(ItemKind::TopMod(top_mod));
     let graphs: FxHashSet<ScopeId<'db>> = crate::lower::module_graphs(db, top_mod)
         .into_iter()
