@@ -5189,3 +5189,33 @@ fn a_dependencys_skipped_short_form_is_seen_by_its_dependent() {
         Ok(_) => panic!("preparation produced a program"),
     }
 }
+
+/// The skip is per header: a second `#[abi]` struct of the dependent that does
+/// not use the dependency's skipped type keeps its generated codec, and only
+/// the declaration that uses the type is reported. `needs_codec` is accepted
+/// only when `U` implements `Encode<Sol>`.
+#[test]
+fn a_dependencys_skipped_short_form_skips_only_the_headers_that_use_it() {
+    let lib = "#[abi]\npub struct S { pub x: Missing }\n";
+    let app = "use core::abi::Encode
+use std::abi::Sol
+#[abi]
+pub struct T { pub s: lib::S }
+#[abi]
+pub struct U { pub y: u256 }
+fn needs_codec<X: Encode<Sol>>(_ x: X) {}
+pub fn uses_codec(u: U) { needs_codec(u) }
+";
+    let layout = Layout::new()
+        .ingot("lib", &[], lib)
+        .ingot("app", &[("lib", "lib")], app);
+    let prepared = accepted(&layout, "app");
+    assert_eq!(
+        errors(&prepared, "app"),
+        "error[18-0004]: unsupported `#[abi]` struct field type\n  ┌─ src/lib.fe:4:23\n  │\n4 │ pub struct T { pub s: lib::S }\n  │                       ^^^^^^ `S` does not implement `AbiSpan<Sol>`, `Encode<Sol>`, `Decode<Sol>`\n  │\n  = `#[abi]` struct fields must implement `AbiSize`, `AbiSpan<Sol>`, `Encode<Sol>` and `Decode<Sol>`, as ABI types and other `#[abi]` structs do\n\n"
+    );
+    assert_eq!(
+        errors(&prepared, "lib"),
+        "error[2-0002]: `Missing` is not found\n  ┌─ src/lib.fe:1:1\n  │\n1 │ ╭ #[abi]\n2 │ │ pub struct S { pub x: Missing }\n  │ ╰───────────────────────────────^ `Missing` is not found\n\n"
+    );
+}
