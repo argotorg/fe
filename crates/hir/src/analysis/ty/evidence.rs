@@ -104,8 +104,11 @@ impl<'db> BoundOwner<'db> {
             ),
             Self::InheritedConstBasis(implementation, body) => {
                 inherited_const_evidence(db, implementation, body)
-                    .source
-                    .slots(db)
+                    .as_ref()
+                    .map_or_else(
+                        || PredicateListId::empty_list(db),
+                        |adaptation| adaptation.source.slots(db),
+                    )
             }
             Self::ImplementationConditions(selected) => {
                 selected.constraints(db).extend_all_bounds(db)
@@ -2510,16 +2513,17 @@ pub(crate) fn impl_const_evidence<'db>(
 /// implementation `implementation` that inherits it, proves the assumptions it
 /// is checked under (the implementation's own bounds) from the
 /// implementation's conditions: as for a value the implementation writes.
-#[salsa::tracked]
+/// Absent only when asked for while it is being built.
+#[salsa::tracked(cycle_result = inherited_const_evidence_cycle)]
 pub(crate) fn inherited_const_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: ImplTrait<'db>,
     body: Body<'db>,
-) -> BoundAdaptation<'db> {
+) -> Option<BoundAdaptation<'db>> {
     let declared =
         super::trait_resolution::constraint::collect_constraints(db, implementation.into())
             .instantiate_identity();
-    basis_proofs(
+    Some(basis_proofs(
         db,
         implementation.scope(),
         BoundOwner::InheritedConstBasis(implementation, body),
@@ -2528,7 +2532,7 @@ pub(crate) fn inherited_const_evidence<'db>(
             .extend_all_bounds(db),
         declared,
         declared.extend_all_bounds(db),
-    )
+    ))
 }
 
 /// Proofs, in `scope`, of the entries of `signature`, a body's assumptions,
@@ -2679,8 +2683,10 @@ pub(crate) fn inherited_const_bound_evidence<'db>(
     subst: GenericSubst<'db>,
     assumptions: PredicateListId<'db>,
 ) -> EvidenceList<'db> {
-    let proofs = inherited_const_evidence(db, implementation, body);
-    let Some(subst) = subst.mapping(db).as_ref() else {
+    let (Some(proofs), Some(subst)) = (
+        inherited_const_evidence(db, implementation, body),
+        subst.mapping(db).as_ref(),
+    ) else {
         return EvidenceList::none(db);
     };
     let supplied = condition_evidence(db, selection, assumptions);
@@ -3771,6 +3777,15 @@ fn impl_method_evidence_cycle<'db>(
 fn impl_const_evidence_cycle<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
+    _body: Body<'db>,
+) -> Option<BoundAdaptation<'db>> {
+    None
+}
+
+fn inherited_const_evidence_cycle<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _implementation: ImplTrait<'db>,
     _body: Body<'db>,
 ) -> Option<BoundAdaptation<'db>> {
     None
