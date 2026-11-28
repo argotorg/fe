@@ -20,6 +20,30 @@ use fe_hir::{
 use num_traits::ToPrimitive;
 use url::Url;
 
+/// The value of the `const fn` `name` of the program, an integer.
+fn evaluated_int(source: &str, name: &str) -> usize {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("module_with.fe".into(), source);
+    let (module, _) = db.top_mod(file);
+    let owner = BodyOwner::Func(find_func(&db, module, name), None);
+    let evaluated =
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+    let detail = format!("{evaluated:?}");
+    let value = evaluated
+        .into_ready()
+        .unwrap_or_else(|| panic!("{name} did not evaluate: {detail}"));
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = value.value(&db)
+    else {
+        panic!("{name} was not an integer: {:?}", value.value(&db));
+    };
+    value
+        .to_usize()
+        .unwrap_or_else(|| panic!("{name} is out of range"))
+}
+
 /// The program has no diagnostics, and each named `const fn` evaluates to its
 /// value.
 fn values(source: &str, expected: &[(&str, usize)]) {
@@ -28,21 +52,7 @@ fn values(source: &str, expected: &[(&str, usize)]) {
     let (module, _) = db.top_mod(file);
     db.assert_no_diags(module);
     for &(name, expected) in expected {
-        let owner = BodyOwner::Func(find_func(&db, module, name), None);
-        let evaluated =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
-        let detail = format!("{evaluated:?}");
-        let value = evaluated
-            .into_ready()
-            .unwrap_or_else(|| panic!("{name} did not evaluate: {detail}"));
-        let SemConstValue::Scalar {
-            value: SemConstScalar::Int { value },
-            ..
-        } = value.value(&db)
-        else {
-            panic!("{name} was not an integer: {:?}", value.value(&db));
-        };
-        assert_eq!(value.to_usize(), Some(expected), "{name}");
+        assert_eq!(evaluated_int(source, name), expected, "{name}");
     }
 }
 
@@ -475,6 +485,32 @@ mod example {
 "#,
     );
     assert_eq!(codes, vec!["8-0159"]);
+}
+
+#[test]
+fn a_repeated_module_value_key_is_refused_once_and_the_first_value_answers() {
+    // The second value repeats the key. It is reported at the declaration
+    // only; a call is answered by the first value, as a block keeps the first
+    // binding of a key.
+    let program = |first: u64, second: u64| {
+        format!(
+            r#"
+trait Lookup {{ const fn get(ref self) -> u64 }}
+struct Table {{ x: u64 }}
+impl Lookup for Table {{ const fn get(ref self) -> u64 {{ self.x }} }}
+const fn read() -> u64 uses (table: Lookup) {{ table.get() }}
+mod m {{
+    use super::{{Lookup, Table, read}}
+    with (Lookup = Table {{ x: {first} }}, Lookup = Table {{ x: {second} }})
+    pub const fn answer() -> u64 {{ read() }}
+}}
+const fn through() -> u64 {{ m::answer() }}
+"#
+        )
+    };
+    let source = program(7, 9);
+    assert_eq!(diagnostics(&source), vec!["8-0159"]);
+    assert_eq!(evaluated_int(&source, "through"), 7);
 }
 
 #[test]

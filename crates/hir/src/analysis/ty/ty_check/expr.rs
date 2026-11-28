@@ -3743,6 +3743,10 @@ impl<'db> TyChecker<'db> {
                 let Some(checked) = &value.check(db).value else {
                     return EffectResolution::BlockedByBarrier;
                 };
+                // A value that repeats an earlier key answers nothing.
+                if value.repeats_earlier(db) {
+                    continue;
+                }
                 // The key is searched before the value is computed.
                 let Some(key_match) = query_matches_witness(self, query, &checked.key, checked.ty)
                 else {

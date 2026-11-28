@@ -12,6 +12,8 @@
 //! reports them. The key is stored there, as a block stores the key of a keyed
 //! binding, and a query is matched with the stored key. The value is computed
 //! as a constant is, where a call that it answers is checked.
+//! A value whose stored key repeats an earlier value's is reported (8-0159) and
+//! answers nothing, so the first value of a key answers, as in a block.
 //!
 //! The frame is built from names and deferred lowering only (`module_choices`).
 //! Each operand is an entry that knows the trait it can answer. Its
@@ -684,6 +686,20 @@ pub(crate) struct ModuleValue<'db> {
     /// The key as written. It only finds the values that can answer a query.
     written: EffectPatternKey<'db>,
     operand: ValueOperand<'db>,
+    /// The earlier values of the declaration whose written key is of the same
+    /// trait or type family. A value with the same stored key as one of them
+    /// repeats it (`repeats_earlier`).
+    earlier: Vec<ValueOperand<'db>>,
+}
+
+/// Whether two keys as written are of the same trait or type family, so that a
+/// query one can answer, the other can too.
+fn same_family<'db>(a: &EffectPatternKey<'db>, b: &EffectPatternKey<'db>) -> bool {
+    match (a, b) {
+        (EffectPatternKey::Type(a), EffectPatternKey::Type(b)) => a.family == b.family,
+        (EffectPatternKey::Trait(a), EffectPatternKey::Trait(b)) => a.def == b.def,
+        _ => false,
+    }
 }
 
 impl<'db> ModuleValue<'db> {
@@ -692,20 +708,29 @@ impl<'db> ModuleValue<'db> {
     /// stored key, which a written key without the bindings of an associated
     /// type does not have.
     pub(crate) fn may_answer(&self, query: &EffectPatternKey<'db>) -> bool {
-        match (query, &self.written) {
-            (EffectPatternKey::Type(query), EffectPatternKey::Type(written)) => {
-                query.family == written.family
-            }
-            (EffectPatternKey::Trait(query), EffectPatternKey::Trait(written)) => {
-                query.def == written.def
-            }
-            _ => false,
-        }
+        same_family(query, &self.written)
     }
 
     /// The value checked where it is written.
     pub(crate) fn check(&self, db: &'db dyn HirAnalysisDb) -> &'db ValueCheck<'db> {
         value_check(db, self.operand)
+    }
+
+    /// Whether an earlier value of the declaration has the same stored key
+    /// (8-0159). The first value of a key is the one that answers, as the first
+    /// binding of a key in a block is; a later one answers nothing. A value that
+    /// is refused is not a repeat. Only earlier values of the same family are
+    /// checked, which a reader of this value has checked already.
+    pub(crate) fn repeats_earlier(&self, db: &'db dyn HirAnalysisDb) -> bool {
+        let Some(mine) = &self.check(db).value else {
+            return false;
+        };
+        self.earlier.iter().any(|earlier| {
+            value_check(db, *earlier)
+                .value
+                .as_ref()
+                .is_some_and(|checked| checked.key == mine.key)
+        })
     }
 }
 
@@ -720,17 +745,30 @@ pub(crate) fn module_values<'db>(
     let Some(with) = declaration_of(db, module) else {
         return Vec::new();
     };
-    with.operands(db)
-        .iter()
-        .enumerate()
-        .filter_map(|(index, operand)| {
-            operand.value?;
-            Some(ModuleValue {
-                written: written_key(db, module, operand.path.to_opt()?)?,
-                operand: ValueOperand::new(db, with, index as u32),
-            })
-        })
-        .collect()
+    let mut values: Vec<ModuleValue<'db>> = Vec::new();
+    for (index, operand) in with.operands(db).iter().enumerate() {
+        if operand.value.is_none() {
+            continue;
+        }
+        let Some(written) = operand
+            .path
+            .to_opt()
+            .and_then(|path| written_key(db, module, path))
+        else {
+            continue;
+        };
+        let earlier = values
+            .iter()
+            .filter(|value| same_family(&value.written, &written))
+            .map(|value| value.operand)
+            .collect();
+        values.push(ModuleValue {
+            written,
+            operand: ValueOperand::new(db, with, index as u32),
+            earlier,
+        });
+    }
+    values
 }
 
 /// The module that `scope` is in: `scope` itself for a module.
