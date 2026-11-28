@@ -60,7 +60,7 @@ fn reflected_count_becomes_an_item_template_in_the_existing_ctfe_instance() {
             .name(&db)
             .to_opt()
             .is_some_and(|name| name.data(&db) == "generated_count")),
-        "quoted output must not enter the authored input view"
+        "quoted output must not enter the authored module"
     );
 }
 

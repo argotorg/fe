@@ -2791,8 +2791,9 @@ pub(crate) fn is_unfulfilled_derive_request(
     db: &dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'_>,
 ) -> bool {
-    // A plan only fulfils a header written in its target file; a quoted header
-    // has no authored identity to prepare against and stays unfulfilled.
+    // A plan only fulfils a header written in its target file. A quoted header
+    // has no authored identity to prepare against and no request key, so it is
+    // never unfulfilled.
     request_key(db, request).is_some() && crate::lower::trait_header_plan(db, request).is_none()
 }
 

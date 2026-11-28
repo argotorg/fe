@@ -784,10 +784,10 @@ struct ShortFormExclusion<'db> {
 /// The short-form requests of an ingot (`#[abi]` structs, msg variants and
 /// events) whose provider must not run, each with its module: the ones with
 /// a field reported at the source, and the ones that contain such a request's
-/// target in a field type, however deeply. In the input view a declared
-/// header counts as an implementor, so the field check alone admits a struct
-/// whose field type is excluded; its provider's output would then fail
-/// inside `std/src/derive`, away from the user's code.
+/// target in a field type, however deeply. In the provider-input stage of the
+/// ingot a declared header counts as an implementor, so the field check alone
+/// admits a struct whose field type is excluded; its provider's output would
+/// then fail inside `std/src/derive`, away from the user's code.
 #[salsa::tracked(returns(ref))]
 fn abi_short_form_exclusions<'db>(
     db: &'db dyn HirAnalysisDb,

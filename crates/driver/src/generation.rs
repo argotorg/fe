@@ -833,7 +833,7 @@ fn prepare_ingots_with(
                             let file = input
                                 .workspace()
                                 .get(input, url)
-                                .expect("the input view holds every authored file");
+                                .expect("the working database holds every authored file");
                             file_requests(
                                 input,
                                 file,
@@ -1561,11 +1561,13 @@ fn check_scoped_implementation(
     Ok(())
 }
 
-/// Admit, check and run the authored requests of a transaction's modules in
-/// the input view `db`. `authored` are the requests the modules write. The
+/// Admit, check and run the authored requests of a transaction's modules.
+/// `db` is the working database whose requesting ingot is read in its
+/// provider-input stage. `authored` are the requests the modules write. The
 /// providers of the derive headers of every file run first, and every view
-/// holds their output. Every provider is admitted and evaluated in the input
-/// view, so the order of the channels affects only how refusals are reported.
+/// holds their output. Every provider is admitted and evaluated against the
+/// provider-input stage of its ingot, so the order of the channels affects only
+/// how refusals are reported.
 /// The result is the plan of each request and the place it was written, in the
 /// order they are written.
 fn run_authored_requests<'db>(
@@ -1573,12 +1575,12 @@ fn run_authored_requests<'db>(
     authored: &[FileRequests<'db>],
 ) -> Result<(Vec<FrozenGenerationRequest>, Vec<RequestSite>), GenerationError> {
     // Every authored request is admitted before any provider runs. Admission
-    // reads only the input view `db`, which no provider's output changes, so
-    // a request that admission refuses is refused before the compile-time code
-    // of a scoped or another authored provider runs.
+    // reads only the provider-input stage of `db`, which no provider's output
+    // changes, so a request that admission refuses is refused before the
+    // compile-time code of a scoped or another authored provider runs.
     let admitted = admit_authored_requests(db, authored)?;
-    // The providers of the authored requests run in the input view `db`, like
-    // scoped ones: none reads what generation produces in the modules being
+    // The providers of the authored requests run in the provider-input stage of
+    // `db`, like scoped ones: none reads what generation produces in the modules being
     // prepared. Their output is part of the first view, so a written header
     // is a fact when the code that a scoped request generates is checked, as
     // a written implementation is.
@@ -1794,9 +1796,9 @@ struct AdmittedRequest<'db> {
     provider: hir::analysis::semantic::SemanticInstanceKey<'db>,
 }
 
-/// Admit every authored request of `authored` in the input view `db`, in the
-/// order they are written: the header, target and provider application of
-/// each derive header. No provider code runs.
+/// Admit every authored request of `authored` in the provider-input stage of
+/// `db`, in the order they are written: the header, target and provider
+/// application of each derive header. No provider code runs.
 fn admit_authored_requests<'db>(
     db: &'db DriverDataBase,
     authored: &[FileRequests<'db>],
@@ -2906,9 +2908,9 @@ mod in_place_tests {
         db.generation_inputs().requests(db).is_empty()
     }
 
-    /// A panic while the caller's database is in the input view, as a provider
-    /// that panics would leave it, still returns it to the authored view, and
-    /// the next preparation gives the result of a new database.
+    /// A panic while the caller's database holds the plans of a preparation, as
+    /// a provider that panics would leave it, still returns it to the authored
+    /// view, and the next preparation gives the result of a new database.
     #[test]
     fn a_panic_in_a_preparation_in_place_restores_the_authored_view() {
         let (mut db, file) = authored();

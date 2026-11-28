@@ -235,7 +235,7 @@ const fn run() -> usize { Inner::score() + Outer::score() }
     assert_eq!(value_of(&output, "run"), "2");
 }
 
-/// Two mutual written headers both pass target admission in the input view.
+/// Two mutual written headers both pass target admission in the provider-input stage.
 #[test]
 fn mutual_written_headers_both_pass_admission() {
     let source = "use core::derive::Derive
@@ -337,7 +337,7 @@ const fn run() -> u256 { S::seen() }
         );
     }
 
-    // Self-call inside the inherent provider is also unseen in the input view.
+    // Self-call inside the inherent provider is also unseen in the provider-input stage.
     let self_call = "use core::derive::{Derive, DeriveInherent}
 use core::meta::{Record, Code, Item}
 struct SelfP {}
@@ -352,7 +352,7 @@ impl Leaf with (SelfP)
 ";
     assert!(
         prepare(self_call).is_err(),
-        "an inherent provider must not see its own generated member in the input view"
+        "an inherent provider must not see its own generated member in the provider-input stage"
     );
 
     // Control: a handwritten inherent implementation is visible to the provider.

@@ -454,6 +454,8 @@ pub struct TopLevelMod<'db> {
     // of `module_scope_graph`.
     #[returns(copy)]
     pub name: IdentId<'db>,
+    /// The file of the module. A `File` names no stage: mapping it back to a
+    /// module with `map_file_to_mod` gives the `Prepared` one.
     #[returns(copy)]
     pub file: File,
     /// The stage of the ingot this module belongs to.
