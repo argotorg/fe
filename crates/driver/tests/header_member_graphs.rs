@@ -891,3 +891,120 @@ impl trait `impl FnMut(u256) -> u256 for Double with (CallsMut)`: types [Out]
 impl trait `impl Fn(u256) -> _ for Triple with (Calls)`: types [Out]
 impl trait `impl FnMut(u256) -> u256 for Double with (CallsMut)`: types [Out]
 "####;
+
+// ---- The module's graph holds no header members -----------------------------
+
+fn is_derive_header(db: &DriverDataBase, item: ItemKind<'_>) -> bool {
+    match item {
+        ItemKind::ImplTrait(header) => {
+            header.derive_provider(db).is_some() || header.short_form_derive_site(db).is_some()
+        }
+        ItemKind::Impl(header) => header.derive_provider(db).is_some(),
+        _ => false,
+    }
+}
+
+/// Every scope of the module's own graph with its edges and its publication
+/// parent, in the graph's order.
+fn render_module_graph(db: &DriverDataBase) -> String {
+    let graph = module_of(db).scope_graph(db);
+    let mut out = String::new();
+    for (scope, data) in &graph.scopes {
+        let publication = data
+            .publication_parent
+            .map_or("-".to_string(), |parent| scope_label(db, parent));
+        out.push_str(&format!(
+            "{} (published in {publication})\n",
+            scope_label(db, *scope)
+        ));
+        for edge in &data.edges {
+            out.push_str(&format!(
+                "    {} -> {}\n",
+                edge_label(db, edge.kind),
+                scope_label(db, edge.dest)
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn module_graph_holds_no_header_members() {
+    for source in [WRITTEN_HEADERS, SHORT_FORMS] {
+        let db = prepared(source);
+        let module = module_of(&db);
+        let headers: Vec<ScopeId> = module
+            .all_items(&db)
+            .iter()
+            .filter(|item| is_derive_header(&db, **item))
+            .map(|item| item.scope())
+            .collect();
+        assert!(!headers.is_empty());
+        for (scope, data) in &module.scope_graph(&db).scopes {
+            if let Some(parent) = data.publication_parent {
+                assert!(
+                    !headers.contains(&parent),
+                    "{} is published into the derive header {} within the module's graph",
+                    scope_label(&db, *scope),
+                    scope_label(&db, parent),
+                );
+            }
+        }
+        // The members are reached through the header all the same.
+        let generated: usize = module
+            .all_items(&db)
+            .iter()
+            .filter_map(|item| match item {
+                ItemKind::ImplTrait(header) if is_derive_header(&db, *item) => {
+                    Some(header.methods(&db).count())
+                }
+                ItemKind::Impl(header) if is_derive_header(&db, *item) => {
+                    Some(header.funcs(&db).count())
+                }
+                _ => None,
+            })
+            .sum();
+        assert!(generated > 0);
+    }
+}
+
+#[test]
+fn module_graph_ignores_header_plans() {
+    use salsa::Setter;
+    let mut db = prepared(WRITTEN_HEADERS);
+    let header_text = "impl Facts for Target with (Writes)";
+    let start = WRITTEN_HEADERS.find(header_text).unwrap();
+    let range = parser::TextRange::at(
+        u32::try_from(start).unwrap().into(),
+        u32::try_from(header_text.len()).unwrap().into(),
+    );
+    let methods = |db: &DriverDataBase| -> Vec<String> {
+        module_of(db)
+            .all_impl_traits(db)
+            .iter()
+            .filter(|header| header.derive_provider(db).is_some())
+            .filter(|header| describe(db, (**header).into()).contains("impl Facts for Target"))
+            .flat_map(|header| header.methods(db).collect::<Vec<_>>())
+            .filter_map(|func| func.name(db).to_opt().map(|name| name.data(db).to_string()))
+            .collect()
+    };
+    let before_graph = render_module_graph(&db);
+    assert_eq!(methods(&db), ["tally"]);
+
+    let inputs = db.generation_inputs();
+    let requests = inputs.requests(&db).clone();
+    let kept: Vec<_> = requests
+        .iter()
+        .filter(|request| request.request_impl != Some(range))
+        .cloned()
+        .collect();
+    assert_eq!(kept.len() + 1, requests.len());
+    inputs.set_requests(&mut db).to(kept);
+
+    let after_graph = render_module_graph(&db);
+    assert!(
+        after_graph == before_graph,
+        "the module's graph changed when the plan of a header was removed"
+    );
+    assert_eq!(methods(&db), Vec::<String>::new());
+}
