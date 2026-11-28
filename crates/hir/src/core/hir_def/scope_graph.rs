@@ -338,6 +338,11 @@ impl<'db> ScopeId<'db> {
     pub fn scope_graph(self, db: &'db dyn HirDb) -> &'db ScopeGraph<'db> {
         match self {
             ScopeId::Item(ItemKind::Body(body)) | ScopeId::Block(body, _) => body.scope_graph(db),
+            // The constants that a header's provider generated follow the written
+            // ones, in the graph of the generated members.
+            ScopeId::ImplConst(impl_, idx) if idx as usize >= impl_.authored_consts(db).len() => {
+                GraphOwner::InherentHeader(impl_).graph(db)
+            }
             _ => self.item().graph_owner(db).graph(db),
         }
     }

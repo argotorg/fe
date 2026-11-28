@@ -2756,7 +2756,7 @@ pub fn authored_derive_request<'db>(
 /// The identity of a derive request: the module it was written in, the range of
 /// its header, and the slot of a short form (`None` for a written header). A
 /// generated implementation is written in its producer's quote and has none.
-type RequestKey<'db> = (
+pub(crate) type RequestKey<'db> = (
     crate::hir_def::TopLevelMod<'db>,
     parser::TextRange,
     Option<u8>,
@@ -2764,8 +2764,8 @@ type RequestKey<'db> = (
 
 /// The key of an implementation that is a derive request, read from the module
 /// it was written in.
-fn request_key<'db>(
-    db: &'db dyn HirAnalysisDb,
+pub(crate) fn request_key<'db>(
+    db: &'db dyn crate::HirDb,
     implementation: crate::hir_def::ImplTrait<'db>,
 ) -> Option<RequestKey<'db>> {
     if let Some((range, slot)) = implementation.short_form_derive_site(db) {

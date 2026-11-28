@@ -175,7 +175,17 @@ impl<'db> ImportResolver<'db> {
             .ingot
             .module_tree(db)
             .all_modules()
-            .flat_map(|top_mod| top_mod.scope_graph(db).unresolved_uses.iter().copied())
+            .flat_map(|top_mod| {
+                let graph = top_mod.scope_graph(db);
+                // A `use` in the body of a generated member is in the graph of
+                // its header's members.
+                let headers = graph.header_slots.iter().filter_map(move |slot| {
+                    crate::lower::header_members(db, slot.owner).map(|members| &members.graph)
+                });
+                std::iter::once(graph)
+                    .chain(headers)
+                    .flat_map(|graph| graph.unresolved_uses.iter().copied())
+            })
             .collect();
         let index: FxHashMap<_, _> = uses
             .iter()

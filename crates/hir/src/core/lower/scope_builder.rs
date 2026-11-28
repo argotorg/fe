@@ -5,10 +5,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     HirDb,
     hir_def::{
-        AuthoredLocator, AuthoredScope, Body, Enum, EnumVariant, ExprId, FieldDefListId,
-        FieldParent, Func, FuncParamListId, FuncParamName, GenericParamListId, GenericParamOwner,
-        HirIngot, Impl, ImplTrait, ItemKind, TopLevelMod, TrackedItemId, TrackedItemVariant, Trait,
-        Use, VariantDefListId, VariantKind, Visibility,
+        AssocConstDef, AuthoredLocator, AuthoredScope, Body, Enum, EnumVariant, ExprId,
+        FieldDefListId, FieldParent, Func, FuncParamListId, FuncParamName, GenericParamListId,
+        GenericParamOwner, HirIngot, Impl, ImplTrait, ItemKind, TopLevelMod, TrackedItemId,
+        TrackedItemVariant, Trait, Use, VariantDefListId, VariantKind, Visibility,
         authored::ScopedDeriveDemandId,
         scope_graph::{EdgeKind, GraphOwner, HeaderSlot, Scope, ScopeEdge, ScopeGraph, ScopeId},
     },
@@ -43,6 +43,9 @@ pub(super) struct ScopeGraphBuilder<'db> {
     declared_blocks: Vec<FxHashMap<NodeId, Option<ExprId>>>,
     quoted_origins: Vec<(ItemKind<'db>, AuthoredScope<'db>)>,
     header_slots: Vec<HeaderSlot<'db>>,
+    /// Set when the graph holds the members of a derive header: the header's
+    /// scope, which roots the graph and lives in the graph of its module.
+    header: Option<ScopeId<'db>>,
 }
 
 impl<'db> ScopeGraphBuilder<'db> {
@@ -59,6 +62,7 @@ impl<'db> ScopeGraphBuilder<'db> {
             declared_blocks: vec![],
             quoted_origins: vec![],
             header_slots: vec![],
+            header: None,
         };
 
         let id = TrackedItemId::new(
@@ -85,7 +89,48 @@ impl<'db> ScopeGraphBuilder<'db> {
             declared_blocks: vec![],
             quoted_origins: vec![],
             header_slots: vec![],
+            header: None,
         }
+    }
+
+    /// Starts a graph for the members that the provider of the derive header
+    /// `header` generated. Its root is the header's scope, a proxy that holds
+    /// only the edges to those members; the header itself is in the graph of
+    /// its module.
+    pub(super) fn enter_header_members(
+        db: &'db dyn HirDb,
+        top_mod: TopLevelMod<'db>,
+        header: ItemKind<'db>,
+        root_id: TrackedItemId<'db>,
+    ) -> Self {
+        let mut builder = Self {
+            db,
+            top_mod,
+            lazy_func: None,
+            graph: IntermediateScopeGraph::default(),
+            scope_stack: Default::default(),
+            module_stack: Default::default(),
+            id_stack: vec![root_id],
+            quote_mod_stack: Default::default(),
+            declared_blocks: vec![],
+            quoted_origins: vec![],
+            header_slots: vec![],
+            header: Some(ScopeId::Item(header)),
+        };
+        let scope = ScopeId::Item(header);
+        let root = builder.graph.push(scope, Scope::new(scope, header.vis(db)));
+        builder.scope_stack.push(root);
+        builder
+    }
+
+    /// How many edges the current scope has so far.
+    pub(super) fn current_scope_edge_count(&self) -> usize {
+        let node = *self.scope_stack.last().unwrap();
+        self.graph.edges.get(&node).map_or(0, Vec::len)
+    }
+
+    pub(super) fn push_header_slot(&mut self, slot: HeaderSlot<'db>) {
+        self.header_slots.push(slot);
     }
 
     pub(super) fn build(self, lower_diagnostics: Vec<LowerDiagnostic>) -> ScopeGraph<'db> {
@@ -187,11 +232,22 @@ impl<'db> ScopeGraphBuilder<'db> {
             Mod(inner) => {
                 self.module_stack.pop().unwrap();
 
-                self.graph.add_edge(
-                    item_node,
-                    *self.module_stack.last().unwrap(),
-                    EdgeKind::super_(),
-                );
+                match self.module_stack.last() {
+                    Some(&enclosing) => {
+                        self.graph
+                            .add_edge(item_node, enclosing, EdgeKind::super_());
+                    }
+                    // In the graph of a header's members, the enclosing module
+                    // is the one that holds the header.
+                    None => {
+                        let enclosing = self
+                            .header
+                            .and_then(|header| header.parent_module(self.db))
+                            .expect("a header is written in a module");
+                        self.graph
+                            .add_external_edge(item_node, enclosing, EdgeKind::super_());
+                    }
+                }
                 self.graph.add_external_edge(
                     item_node,
                     ScopeId::Item(self.top_mod.ingot(self.db).root_mod(self.db).into()),
@@ -382,23 +438,17 @@ impl<'db> ScopeGraphBuilder<'db> {
     }
 
     pub(super) fn find_item_by_range(&self, range: parser::TextRange) -> Option<ItemKind<'db>> {
-        let root = super::top_mod_ast(self.db, self.top_mod);
-        use parser::ast::prelude::*;
-        self.graph
-            .nodes
-            .values()
-            .find_map(|(scope, _)| match *scope {
-                ScopeId::Item(item @ ItemKind::Struct(s)) => {
-                    (s.origin(self.db).authored_range(root.syntax()) == Some(range)).then_some(item)
-                }
-                ScopeId::Item(item @ ItemKind::Enum(e)) => {
-                    let crate::span::HirOrigin::Raw(ptr) = e.origin(self.db) else {
-                        return None;
-                    };
-                    (ptr.to_node(root.syntax()).syntax().text_range() == range).then_some(item)
-                }
-                _ => None,
-            })
+        find_record_by_range(
+            self.db,
+            self.top_mod,
+            self.graph.nodes.values().map(|(scope, _)| *scope),
+            range,
+        )
+    }
+
+    /// Whether this graph holds the members of a derive header.
+    pub(super) fn is_header_graph(&self) -> bool {
+        self.header.is_some()
     }
 
     /// Keep target discovery edges while giving the whole generated item
@@ -456,6 +506,19 @@ impl<'db> ScopeGraphBuilder<'db> {
         // graph may itself contain code generated from this module.
         if producer.top_mod(self.db) != self.top_mod {
             self.graph.foreign_origins.push((item_node, producer));
+            return;
+        }
+        // The scopes of the module are in the graph of the module, not in the
+        // graph of a header's members: the edge follows the item's own edges.
+        if self.header.is_some() {
+            let dest = super::resolve_authored_scope(self.db, producer);
+            self.graph.trailing_external.push((
+                item_node,
+                ScopeEdge {
+                    dest,
+                    kind: EdgeKind::lex(),
+                },
+            ));
             return;
         }
         let AuthoredLocator::Producer { module, block } = producer.locator(self.db) else {
@@ -644,9 +707,36 @@ impl<'db> ScopeGraphBuilder<'db> {
         }
     }
 
+    /// The scopes of the constants written in the implementation. Those that
+    /// a provider generated are in the graph of its members.
     fn add_impl_const_scope(&mut self, parent_node: NodeId, impl_: Impl<'db>) {
-        for (i, assoc_const) in impl_.consts(self.db).iter().enumerate() {
-            let scope_id = ScopeId::ImplConst(impl_, i as u16);
+        self.add_impl_const_nodes(parent_node, impl_, 0, impl_.authored_consts(self.db));
+    }
+
+    /// The scopes of the constants that the provider of the inherent header
+    /// `impl_` generated, numbered after the written ones.
+    pub(super) fn add_generated_impl_consts(
+        &mut self,
+        impl_: Impl<'db>,
+        consts: &[AssocConstDef<'db>],
+    ) {
+        let root = *self
+            .scope_stack
+            .first()
+            .expect("the root of a header graph");
+        let first = impl_.authored_consts(self.db).len();
+        self.add_impl_const_nodes(root, impl_, first, consts);
+    }
+
+    fn add_impl_const_nodes(
+        &mut self,
+        parent_node: NodeId,
+        impl_: Impl<'db>,
+        first: usize,
+        consts: &[AssocConstDef<'db>],
+    ) {
+        for (i, assoc_const) in consts.iter().enumerate() {
+            let scope_id = ScopeId::ImplConst(impl_, (first + i) as u16);
             let scope = Scope::new(scope_id, assoc_const.vis);
             let const_node = self.graph.push(scope_id, scope);
 
@@ -663,6 +753,29 @@ impl<'db> ScopeGraphBuilder<'db> {
         let scope_id = ScopeId::Item(self.top_mod.into());
         (scope_id, Scope::new(scope_id, Visibility::Public))
     }
+}
+
+/// The struct or enum declared at `range` of `top_mod`, among `scopes`.
+pub(super) fn find_record_by_range<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+    scopes: impl IntoIterator<Item = ScopeId<'db>>,
+    range: parser::TextRange,
+) -> Option<ItemKind<'db>> {
+    let root = super::top_mod_ast(db, top_mod);
+    use parser::ast::prelude::*;
+    scopes.into_iter().find_map(|scope| match scope {
+        ScopeId::Item(item @ ItemKind::Struct(s)) => {
+            (s.origin(db).authored_range(root.syntax()) == Some(range)).then_some(item)
+        }
+        ScopeId::Item(item @ ItemKind::Enum(e)) => {
+            let crate::span::HirOrigin::Raw(ptr) = e.origin(db) else {
+                return None;
+            };
+            (ptr.to_node(root.syntax()).syntax().text_range() == range).then_some(item)
+        }
+        _ => None,
+    })
 }
 
 /// The scope a quotation in `quote_top_mod` was written in, among `scopes` of
@@ -730,6 +843,8 @@ struct IntermediateScopeGraph<'db> {
     quote_mods: Vec<TopLevelMod<'db>>,
     quoted_top_mods: common::indexmap::IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
     foreign_origins: Vec<(NodeId, AuthoredScope<'db>)>,
+    /// Edges to scopes of another graph that follow the node's own edges.
+    trailing_external: Vec<(NodeId, ScopeEdge<'db>)>,
     scoped_implementations: Vec<(ScopedDeriveDemandId<'db>, ImplTrait<'db>)>,
 }
 
@@ -753,6 +868,9 @@ impl<'db> IntermediateScopeGraph<'db> {
                 let edge = ScopeEdge { dest, kind };
                 self.nodes[from_node].1.edges.insert(edge);
             }
+        }
+        for (node, edge) in self.trailing_external {
+            self.nodes[node].1.edges.insert(edge);
         }
 
         let scopes = self

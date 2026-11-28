@@ -1298,7 +1298,9 @@ pub struct Impl<'db> {
     pub(in crate::core) generic_params: GenericParamListId<'db>,
     #[returns(copy)]
     pub(in crate::core) where_clause: WhereClauseId<'db>,
-    pub(in crate::core) consts: Vec<AssocConstDef<'db>>,
+    /// The constants written in the implementation, not those of its provider;
+    /// see [`Impl::consts`].
+    pub(in crate::core) authored_consts: Vec<AssocConstDef<'db>>,
     /// `impl S with (P)`: the provider path written in the header.
     #[returns(copy)]
     pub derive_provider: Option<PathId<'db>>,
@@ -1313,6 +1315,26 @@ impl<'db> Impl<'db> {
         LazyImplSpan::new(self)
     }
 
+    /// The associated constants: those written in the implementation, then
+    /// those that the provider of a derive header generated.
+    pub(in crate::core) fn consts(self, db: &'db dyn HirDb) -> &'db Vec<AssocConstDef<'db>> {
+        match lower::header_members(db, GraphOwner::InherentHeader(self)) {
+            Some(members) => &members.consts,
+            None => self.authored_consts(db),
+        }
+    }
+
+    /// The root of the graph that holds the generated members of this derive
+    /// header.
+    pub(in crate::core) fn members_root_id(self, db: &'db dyn HirDb) -> TrackedItemId<'db> {
+        TrackedItemId::new(
+            db,
+            Some(self.id(db)),
+            TrackedItemVariant::HeaderMembers,
+            GraphOwner::InherentHeader(self),
+        )
+    }
+
     /// Returns the raw associated const definitions from the HIR.
     pub fn hir_consts(self, db: &'db dyn HirDb) -> &'db [AssocConstDef<'db>] {
         self.consts(db)
@@ -1322,18 +1344,16 @@ impl<'db> Impl<'db> {
         self,
         db: &'db dyn HirDb,
     ) -> impl Iterator<Item = ItemKind<'db>> + 'db {
-        let scope = ScopeId::from_item(self.into());
-        let s_graph = scope.scope_graph(db);
-        s_graph.child_items(scope)
+        ScopeId::from_item(self.into()).child_items(db)
     }
 
     pub fn funcs(self, db: &'db dyn HirDb) -> impl Iterator<Item = Func<'db>> + 'db {
-        let scope = ScopeId::from_item(self.into());
-        let s_graph = scope.scope_graph(db);
-        s_graph.child_items(scope).filter_map(|item| match item {
-            ItemKind::Func(func) => Some(func),
-            _ => None,
-        })
+        ScopeId::from_item(self.into())
+            .child_items(db)
+            .filter_map(|item| match item {
+                ItemKind::Func(func) => Some(func),
+                _ => None,
+            })
     }
 
     pub fn scope(self) -> ScopeId<'db> {
@@ -1499,8 +1519,12 @@ pub struct ImplTrait<'db> {
     pub(in crate::core) generic_params: GenericParamListId<'db>,
     #[returns(copy)]
     pub(in crate::core) where_clause: WhereClauseId<'db>,
-    pub(crate) types: Vec<AssocTyDef<'db>>,
-    pub(in crate::core) consts: Vec<AssocConstDef<'db>>,
+    /// The types written in the implementation, and the outputs of a callable
+    /// trait's sugar that no written type names; see [`ImplTrait::types`].
+    pub(crate) authored_types: Vec<AssocTyDef<'db>>,
+    /// The constants written in the implementation, not those of its provider;
+    /// see [`ImplTrait::consts`].
+    pub(in crate::core) authored_consts: Vec<AssocConstDef<'db>>,
     /// The effect rows: `uses E` in a trait, `uses E = ..` in an
     /// implementation.
     pub rows: Vec<AssocRow<'db>>,
@@ -1532,9 +1556,42 @@ pub struct ImplTraitModifiers<'db> {
     /// For an `unsafe impl` written in a quotation, the quotations that wrote
     /// and placed it, innermost first.
     pub quote_chain: Option<QuoteChain<'db>>,
+    /// The index in `authored_types` where the outputs of the callable sugar
+    /// start: the types before it were written in the implementation.
+    pub out_type_start: Option<u16>,
 }
 
 impl<'db> ImplTrait<'db> {
+    /// The associated types: those written in the implementation, those that
+    /// the provider of a derive header generated, then the outputs of a
+    /// callable trait's sugar that neither names.
+    pub(crate) fn types(self, db: &'db dyn HirDb) -> &'db Vec<AssocTyDef<'db>> {
+        match lower::header_members(db, GraphOwner::TraitHeader(self)) {
+            Some(members) => &members.types,
+            None => self.authored_types(db),
+        }
+    }
+
+    /// The associated constants: those written in the implementation, then
+    /// those that the provider of a derive header generated.
+    pub(in crate::core) fn consts(self, db: &'db dyn HirDb) -> &'db Vec<AssocConstDef<'db>> {
+        match lower::header_members(db, GraphOwner::TraitHeader(self)) {
+            Some(members) => &members.consts,
+            None => self.authored_consts(db),
+        }
+    }
+
+    /// The root of the graph that holds the generated members of this derive
+    /// header.
+    pub(in crate::core) fn members_root_id(self, db: &'db dyn HirDb) -> TrackedItemId<'db> {
+        TrackedItemId::new(
+            db,
+            Some(self.id(db)),
+            TrackedItemVariant::HeaderMembers,
+            GraphOwner::TraitHeader(self),
+        )
+    }
+
     /// `unsafe impl`, of an `unsafe trait`.
     pub fn is_unsafe(self, db: &'db dyn HirDb) -> bool {
         self.modifiers(db).is_unsafe
@@ -1599,9 +1656,7 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirDb,
     ) -> impl Iterator<Item = ItemKind<'db>> + 'db {
-        let scope = ScopeId::from_item(self.into());
-        let s_graph = scope.scope_graph(db);
-        s_graph.child_items(scope)
+        ScopeId::from_item(self.into()).child_items(db)
     }
 
     pub fn scope(self) -> ScopeId<'db> {

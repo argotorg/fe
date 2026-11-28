@@ -278,6 +278,27 @@ pub fn file_generation(db: &dyn InputDb, file: File) -> Option<FileGeneration> {
         .cloned()
 }
 
+/// What a file's generation adds to its module graph: module-level functions
+/// and items. The members of a derive header are not among them, so that a
+/// change to a header's output leaves this value, and the lowering of the
+/// module, as they were.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleGeneration {
+    pub functions: Vec<FrozenFunctionTemplate>,
+    pub items: Vec<FrozenGenerationRequest>,
+}
+
+/// The module-level part of a file's generation, `None` when it has none.
+#[salsa::tracked(returns(ref))]
+pub fn file_module_generation(db: &dyn InputDb, file: File) -> Option<ModuleGeneration> {
+    let url = file.url(db)?;
+    let generation = generation_by_file(db, db.generation_inputs()).get(&url)?;
+    (!generation.functions.is_empty() || !generation.items.is_empty()).then(|| ModuleGeneration {
+        functions: generation.functions.clone(),
+        items: generation.items.clone(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use salsa::Setter;

@@ -2,13 +2,15 @@ use super::{FileLowerCtxt, hir_builder::HirBuilder};
 use crate::{
     hir_def::{
         AssocConstDef, ImplTrait, ImplTraitModifiers, Partial, TrackedItemVariant, TraitRefId,
-        TypeId,
+        TypeId, scope_graph::GraphOwner,
     },
     span::DesugaredOrigin,
 };
 
 /// Lower one ordinary trait derive header implied by a declaration. The
-/// declaration's range and slot identify its output in each prepared view.
+/// declaration's range and slot identify its output in each prepared view; the
+/// members that output gives the header are lowered with the header's own
+/// graph (`trait_header_members_impl`).
 pub(super) fn lower_derive_slot<'db, O: Clone + Into<DesugaredOrigin>>(
     builder: &mut HirBuilder<'_, 'db, O>,
     self_ty: TypeId<'db>,
@@ -20,23 +22,11 @@ pub(super) fn lower_derive_slot<'db, O: Clone + Into<DesugaredOrigin>>(
     let db = builder.db();
     let provider = builder.path_from_root(builder.roots().std, &["derive", provider_name]);
     let top_mod = builder.top_mod();
-    let plan = common::generation::file_generation(db, top_mod.file(db))
-        .as_ref()
-        .and_then(|generation| generation.slots.get(&(range, slot)));
     let idx = builder.ctxt().next_impl_trait_idx();
     builder.with_item_scope(TrackedItemVariant::ImplTrait(idx), |builder, id| {
-        let mut types = Vec::new();
-        let mut consts = authored_consts(builder.ctxt());
-        if let Some(plan) = plan {
-            super::item::lower_trait_derive_members(
-                builder.ctxt(),
-                &plan.code,
-                range,
-                &mut types,
-                &mut consts,
-            );
-        }
-        ImplTrait::new(
+        let consts = authored_consts(builder.ctxt());
+        let header_marker = builder.ctxt().header_marker();
+        let header = ImplTrait::new(
             db,
             id,
             Partial::Present(trait_ref),
@@ -44,7 +34,7 @@ pub(super) fn lower_derive_slot<'db, O: Clone + Into<DesugaredOrigin>>(
             builder.empty_attrs(),
             builder.empty_generic_params(),
             builder.empty_where_clause(),
-            types,
+            Vec::new(),
             consts,
             Vec::new(),
             ImplTraitModifiers {
@@ -55,6 +45,10 @@ pub(super) fn lower_derive_slot<'db, O: Clone + Into<DesugaredOrigin>>(
             },
             top_mod,
             builder.origin(),
-        )
+        );
+        builder
+            .ctxt()
+            .record_header_slot(header_marker, GraphOwner::TraitHeader(header));
+        header
     });
 }
