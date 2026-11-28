@@ -45,9 +45,9 @@ pub struct ScopeGraph<'db> {
     /// Scoped demands and the implementation items lowered for them.
     pub(crate) scoped_implementations:
         Vec<(super::authored::ScopedDeriveDemandId<'db>, ImplTrait<'db>)>,
-    /// Every implementation lowered here that can be a derive header, with
-    /// where its generated members belong among what lowering reported and
-    /// among the header's edges.
+    /// Every derive header written in this graph, with where its generated
+    /// members belong among what lowering reported and among the header's
+    /// edges.
     pub(crate) header_slots: Vec<HeaderSlot<'db>>,
 }
 
@@ -76,13 +76,16 @@ impl<'db> GraphOwner<'db> {
     }
 }
 
-/// Where the members of a derive header were spliced when its module was
-/// lowered: how many diagnostics and how many edges of the header's scope
-/// preceded them.
+/// A derive header written in its module, and where its generated members
+/// were spliced when the module was lowered: how many diagnostics, scopes and
+/// edges of the header's scope preceded them, and the key its plan is filed
+/// under (the range of the header, and the slot of a short form).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
 pub struct HeaderSlot<'db> {
     pub diagnostics: usize,
+    pub scopes: usize,
     pub edges: usize,
+    pub key: (parser::TextRange, Option<u8>),
     pub owner: GraphOwner<'db>,
 }
 
@@ -624,6 +627,10 @@ pub fn module_items_dfs<'db>(
 #[salsa::tracked(returns(ref))]
 fn module_items<'db>(db: &'db dyn HirDb, top_mod: TopLevelMod<'db>) -> Vec<ItemKind<'db>> {
     let root = ScopeId::Item(ItemKind::TopMod(top_mod));
+    let graphs: FxHashSet<ScopeId<'db>> = crate::lower::module_graphs(db, top_mod)
+        .into_iter()
+        .map(|graph| graph.root)
+        .collect();
     let mut visited = FxHashSet::<ScopeId<'db>>::default();
     let mut stack = vec![root];
     let mut items = Vec::new();
@@ -633,7 +640,7 @@ fn module_items<'db>(db: &'db dyn HirDb, top_mod: TopLevelMod<'db>) -> Vec<ItemK
             let dest = edge.dest;
             if visited.contains(&dest)
                 || !matches!(dest, ScopeId::Item(_) | ScopeId::Block(..))
-                || !is_in_module_graphs(db, top_mod, dest)
+                || !is_in_module_graphs(db, top_mod, &graphs, dest)
             {
                 continue;
             }
@@ -646,24 +653,19 @@ fn module_items<'db>(db: &'db dyn HirDb, top_mod: TopLevelMod<'db>) -> Vec<ItemK
     items
 }
 
-/// Whether `scope` is held by the graph of `top_mod` or by the graph of the
-/// generated members of one of its derive headers.
+/// Whether `scope` is held by one of the graphs of `top_mod`, given by their
+/// roots (see `lower::module_graphs`).
 fn is_in_module_graphs<'db>(
     db: &'db dyn HirDb,
     top_mod: TopLevelMod<'db>,
+    graphs: &FxHashSet<ScopeId<'db>>,
     scope: ScopeId<'db>,
 ) -> bool {
     if scope.top_mod(db) != top_mod {
         return false;
     }
     let graph = scope.scope_graph(db);
-    let is_module_graph = match graph.root {
-        ScopeId::Item(ItemKind::TopMod(root)) => root == top_mod,
-        ScopeId::Item(ItemKind::ImplTrait(header)) => header.top_mod(db) == top_mod,
-        ScopeId::Item(ItemKind::Impl(header)) => header.top_mod(db) == top_mod,
-        _ => false,
-    };
-    is_module_graph && graph.scopes.contains_key(&scope)
+    graphs.contains(&graph.root) && graph.scopes.contains_key(&scope)
 }
 
 struct ScopeGraphItemIterDfs<'db, 'a> {

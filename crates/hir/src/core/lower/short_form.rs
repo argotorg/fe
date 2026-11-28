@@ -46,9 +46,11 @@ pub(super) fn lower_derive_slot<'db, O: Clone + Into<DesugaredOrigin>>(
             top_mod,
             builder.origin(),
         );
-        builder
-            .ctxt()
-            .record_header_slot(header_marker, GraphOwner::TraitHeader(header));
+        builder.ctxt().record_header_slot(
+            header_marker,
+            GraphOwner::TraitHeader(header),
+            Some((range, Some(slot))),
+        );
         header
     });
 }

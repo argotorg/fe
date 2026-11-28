@@ -2756,7 +2756,7 @@ pub fn authored_derive_request<'db>(
 /// The identity of a derive request: the module it was written in, the range of
 /// its header, and the slot of a short form (`None` for a written header). A
 /// generated implementation is written in its producer's quote and has none.
-pub(crate) type RequestKey<'db> = (
+type RequestKey<'db> = (
     crate::hir_def::TopLevelMod<'db>,
     parser::TextRange,
     Option<u8>,
@@ -2764,8 +2764,8 @@ pub(crate) type RequestKey<'db> = (
 
 /// The key of an implementation that is a derive request, read from the module
 /// it was written in.
-pub(crate) fn request_key<'db>(
-    db: &'db dyn crate::HirDb,
+fn request_key<'db>(
+    db: &'db dyn HirAnalysisDb,
     implementation: crate::hir_def::ImplTrait<'db>,
 ) -> Option<RequestKey<'db>> {
     if let Some((range, slot)) = implementation.short_form_derive_site(db) {
@@ -2793,18 +2793,9 @@ pub(crate) fn is_unfulfilled_derive_request(
     db: &dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'_>,
 ) -> bool {
-    let Some((module, range, slot)) = request_key(db, request) else {
-        return false;
-    };
     // A plan only fulfils a header written in its target file; a quoted header
     // has no authored identity to prepare against and stays unfulfilled.
-    !(module == request.top_mod(db)
-        && common::generation::file_generation(db, module.file(db))
-            .as_ref()
-            .is_some_and(|generation| match slot {
-                None => generation.members.contains_key(&range),
-                Some(slot) => generation.slots.contains_key(&(range, slot)),
-            }))
+    request_key(db, request).is_some() && crate::lower::trait_header_plan(db, request).is_none()
 }
 
 /// Whether `request` is a header that lookup must not treat as an implementor:
@@ -2865,14 +2856,7 @@ pub(crate) fn is_unfulfilled_inherent_derive_request(
     db: &dyn HirAnalysisDb,
     request: crate::hir_def::Impl<'_>,
 ) -> bool {
-    let HirOrigin::Raw(ptr) = request.origin(db) else {
-        return false;
-    };
-    let module = request.scope().syntax_top_mod(db);
-    let range = ptr.syntax_node_ptr().text_range();
-    request.derive_provider(db).is_some()
-        && !(module == request.top_mod(db)
-            && common::generation::file_generation(db, module.file(db))
-                .as_ref()
-                .is_some_and(|generation| generation.members.contains_key(&range)))
+    matches!(request.origin(db), HirOrigin::Raw(_))
+        && request.derive_provider(db).is_some()
+        && crate::lower::inherent_header_plan(db, request).is_none()
 }

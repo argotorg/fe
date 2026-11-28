@@ -44,8 +44,9 @@ pub(super) struct ScopeGraphBuilder<'db> {
     quoted_origins: Vec<(ItemKind<'db>, AuthoredScope<'db>)>,
     header_slots: Vec<HeaderSlot<'db>>,
     /// Set when the graph holds the members of a derive header: the header's
-    /// scope, which roots the graph and lives in the graph of its module.
-    header: Option<ScopeId<'db>>,
+    /// scope, which roots the graph and lives in the graph of its module, and
+    /// how many scopes of the module were entered before the header's members.
+    header: Option<(ScopeId<'db>, usize)>,
 }
 
 impl<'db> ScopeGraphBuilder<'db> {
@@ -102,6 +103,7 @@ impl<'db> ScopeGraphBuilder<'db> {
         top_mod: TopLevelMod<'db>,
         header: ItemKind<'db>,
         root_id: TrackedItemId<'db>,
+        visible_scopes: usize,
     ) -> Self {
         let mut builder = Self {
             db,
@@ -115,7 +117,7 @@ impl<'db> ScopeGraphBuilder<'db> {
             declared_blocks: vec![],
             quoted_origins: vec![],
             header_slots: vec![],
-            header: Some(ScopeId::Item(header)),
+            header: Some((ScopeId::Item(header), visible_scopes)),
         };
         let scope = ScopeId::Item(header);
         let root = builder.graph.push(scope, Scope::new(scope, header.vis(db)));
@@ -127,6 +129,11 @@ impl<'db> ScopeGraphBuilder<'db> {
     pub(super) fn current_scope_edge_count(&self) -> usize {
         let node = *self.scope_stack.last().unwrap();
         self.graph.edges.get(&node).map_or(0, Vec::len)
+    }
+
+    /// How many scopes this graph has entered so far.
+    pub(super) fn scope_count(&self) -> usize {
+        self.graph.nodes.len()
     }
 
     pub(super) fn push_header_slot(&mut self, slot: HeaderSlot<'db>) {
@@ -242,10 +249,13 @@ impl<'db> ScopeGraphBuilder<'db> {
                     None => {
                         let enclosing = self
                             .header
-                            .and_then(|header| header.parent_module(self.db))
+                            .and_then(|(header, _)| header.parent_module(self.db))
                             .expect("a header is written in a module");
-                        self.graph
-                            .add_external_edge(item_node, enclosing, EdgeKind::super_());
+                        self.graph.add_positioned_external_edge(
+                            item_node,
+                            enclosing,
+                            EdgeKind::super_(),
+                        );
                     }
                 }
                 self.graph.add_external_edge(
@@ -451,6 +461,12 @@ impl<'db> ScopeGraphBuilder<'db> {
         self.header.is_some()
     }
 
+    /// In the graph of a header's members, how many scopes of the module were
+    /// entered before them: the declarations lowering had seen.
+    pub(super) fn visible_module_scopes(&self) -> Option<usize> {
+        self.header.map(|(_, visible)| visible)
+    }
+
     /// Keep target discovery edges while giving the whole generated item
     /// its producer lexical origin. Its body remains a child of the item.
     pub(super) fn defer_quoted_item_origin(
@@ -512,13 +528,8 @@ impl<'db> ScopeGraphBuilder<'db> {
         // graph of a header's members: the edge follows the item's own edges.
         if self.header.is_some() {
             let dest = super::resolve_authored_scope(self.db, producer);
-            self.graph.trailing_external.push((
-                item_node,
-                ScopeEdge {
-                    dest,
-                    kind: EdgeKind::lex(),
-                },
-            ));
+            self.graph
+                .add_positioned_external_edge(item_node, dest, EdgeKind::lex());
             return;
         }
         let AuthoredLocator::Producer { module, block } = producer.locator(self.db) else {
@@ -843,8 +854,9 @@ struct IntermediateScopeGraph<'db> {
     quote_mods: Vec<TopLevelMod<'db>>,
     quoted_top_mods: common::indexmap::IndexMap<ItemKind<'db>, TopLevelMod<'db>>,
     foreign_origins: Vec<(NodeId, AuthoredScope<'db>)>,
-    /// Edges to scopes of another graph that follow the node's own edges.
-    trailing_external: Vec<(NodeId, ScopeEdge<'db>)>,
+    /// Edges to scopes of another graph, each placed among the node's own
+    /// edges at the number of own edges the node had when it was added.
+    positioned_external: FxHashMap<NodeId, Vec<(usize, ScopeEdge<'db>)>>,
     scoped_implementations: Vec<(ScopedDeriveDemandId<'db>, ImplTrait<'db>)>,
 }
 
@@ -862,15 +874,29 @@ impl<'db> IntermediateScopeGraph<'db> {
             .collect();
         // The first scope entered is the root.
         let root = self.nodes[NodeId::new(0)].0;
+        let mut positioned = self.positioned_external;
         for (from_node, edges) in self.edges {
-            for (dest_node, kind) in edges {
+            let mut pending = positioned
+                .remove(&from_node)
+                .unwrap_or_default()
+                .into_iter()
+                .peekable();
+            for (at, (dest_node, kind)) in edges.into_iter().enumerate() {
+                while let Some((_, edge)) = pending.next_if(|(position, _)| *position <= at) {
+                    self.nodes[from_node].1.edges.insert(edge);
+                }
                 let dest = self.nodes[dest_node].0;
                 let edge = ScopeEdge { dest, kind };
                 self.nodes[from_node].1.edges.insert(edge);
             }
+            for (_, edge) in pending {
+                self.nodes[from_node].1.edges.insert(edge);
+            }
         }
-        for (node, edge) in self.trailing_external {
-            self.nodes[node].1.edges.insert(edge);
+        for (node, rest) in positioned {
+            for (_, edge) in rest {
+                self.nodes[node].1.edges.insert(edge);
+            }
         }
 
         let scopes = self
@@ -923,6 +949,21 @@ impl<'db> IntermediateScopeGraph<'db> {
 
     fn add_edge(&mut self, from: NodeId, dest: NodeId, kind: EdgeKind<'db>) {
         self.edges.entry(from).or_default().push((dest, kind));
+    }
+
+    /// Add an edge to a scope of another graph, after the edges the node has
+    /// so far and before those it gets later.
+    fn add_positioned_external_edge(
+        &mut self,
+        from: NodeId,
+        dest: ScopeId<'db>,
+        kind: EdgeKind<'db>,
+    ) {
+        let at = self.edges.get(&from).map_or(0, Vec::len);
+        self.positioned_external
+            .entry(from)
+            .or_default()
+            .push((at, ScopeEdge { dest, kind }));
     }
 
     /// Add an edge to the graph that is not part of the current file.

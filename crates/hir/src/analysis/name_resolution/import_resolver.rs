@@ -176,14 +176,10 @@ impl<'db> ImportResolver<'db> {
             .module_tree(db)
             .all_modules()
             .flat_map(|top_mod| {
-                let graph = top_mod.scope_graph(db);
                 // A `use` in the body of a generated member is in the graph of
                 // its header's members.
-                let headers = graph.header_slots.iter().filter_map(move |slot| {
-                    crate::lower::header_members(db, slot.owner).map(|members| &members.graph)
-                });
-                std::iter::once(graph)
-                    .chain(headers)
+                crate::lower::module_graphs(db, top_mod)
+                    .into_iter()
                     .flat_map(|graph| graph.unresolved_uses.iter().copied())
             })
             .collect();

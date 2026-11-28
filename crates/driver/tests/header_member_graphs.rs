@@ -989,6 +989,8 @@ fn module_graph_ignores_header_plans() {
             .collect()
     };
     let before_graph = render_module_graph(&db);
+    // The whole value, ids and diagnostics included: `Debug` prints every field.
+    let before_value = format!("{:?}", module_of(&db).scope_graph(&db));
     assert_eq!(methods(&db), ["tally"]);
 
     let inputs = db.generation_inputs();
@@ -1003,8 +1005,114 @@ fn module_graph_ignores_header_plans() {
 
     let after_graph = render_module_graph(&db);
     assert!(
+        format!("{:?}", module_of(&db).scope_graph(&db)) == before_value,
+        "the module's graph value changed when the plan of a header was removed"
+    );
+    assert!(
         after_graph == before_graph,
         "the module's graph changed when the plan of a header was removed"
     );
     assert_eq!(methods(&db), Vec::<String>::new());
 }
+
+// ---- Review controls: a module in a generated body, a record after its header ----
+
+const MOD_IN_BODY: &str = r#"use core::derive::Derive
+use core::meta::{Code, Item, Record}
+
+trait Facts {
+    fn tally(self) -> u256
+}
+struct Writes {}
+impl Derive<trait Facts> for Writes {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote {
+            fn tally(self) -> u256 {
+                mod helper {
+                    pub fn one() -> u256 { 1 }
+                }
+                helper::one()
+            }
+        }
+    }
+}
+struct Target {}
+impl Facts for Target with (Writes)
+"#;
+
+#[test]
+fn a_mod_in_a_generated_body_keeps_its_edges() {
+    let db = prepared(MOD_IN_BODY);
+    let module = module_of(&db);
+    let helper = module
+        .all_mods(&db)
+        .iter()
+        .copied()
+        .find(|m| {
+            m.name(&db)
+                .to_opt()
+                .is_some_and(|name| name.data(&db) == "helper")
+        })
+        .expect("the generated module");
+    let mut out = String::new();
+    render_edges(&db, helper.scope(), &mut out);
+    check(
+        "a_mod_in_a_generated_body_keeps_its_edges",
+        &out,
+        EXPECTED_MOD_EDGES,
+    );
+}
+
+const RECORD_HOLE: &str = r#"use core::derive::{Derive, DeriveInherent}
+use core::meta::{Code, Item, Record}
+
+trait Sealed {}
+struct Seal {}
+impl DeriveInherent for Seal {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote {
+            pub fn carrier() -> u256 {
+                impl Sealed for ${record} {}
+                0
+            }
+        }
+    }
+}
+"#;
+
+fn outcome(source: &str) -> String {
+    let (db, file) = input(source);
+    match prepare_file(&db, file) {
+        Ok(view) => format!("prepared: {}", view.is_some()),
+        Err(error) => error.cause,
+    }
+}
+
+#[test]
+fn a_quoted_impl_names_only_the_records_lowered_before_its_header() {
+    let after = format!("{RECORD_HOLE}impl X with (Seal)\nstruct X {{}}\n");
+    let before = format!("{RECORD_HOLE}struct X {{}}\nimpl X with (Seal)\n");
+    let out = format!(
+        "record after the header: {}\nrecord before the header: {}\n",
+        outcome(&after),
+        outcome(&before)
+    );
+    check(
+        "a_quoted_impl_names_only_the_records_lowered_before_its_header",
+        &out,
+        EXPECTED_RECORD_HOLE,
+    );
+}
+
+const EXPECTED_MOD_EDGES: &str = r####"    edges:
+      ingot -> mod header-member-graphs
+      anon -> use `?`
+      anon -> use `?`
+      value one -> fn one
+      super -> mod header-member-graphs
+      self -> mod helper
+"####;
+
+const EXPECTED_RECORD_HOLE: &str = r####"record after the header: an implementation for a reflected record must be generated in the record's module
+record before the header: prepared: true
+"####;

@@ -1027,6 +1027,9 @@ impl<'db> Impl<'db> {
         // graph (`lower_inherent_header_members`); lowering records where
         // they belong among what this graph holds.
         let header_marker = ctxt.header_marker();
+        let header_key = ast
+            .derive_provider()
+            .map(|_| (ast.syntax().text_range(), None));
 
         let derive_provider = ast
             .derive_provider()
@@ -1043,7 +1046,7 @@ impl<'db> Impl<'db> {
             ctxt.top_mod(),
             origin,
         );
-        ctxt.record_header_slot(header_marker, GraphOwner::InherentHeader(impl_));
+        ctxt.record_header_slot(header_marker, GraphOwner::InherentHeader(impl_), header_key);
         ctxt.leave_item_scope(impl_)
     }
 }
@@ -1395,6 +1398,9 @@ impl<'db> ImplTrait<'db> {
         // graph (`lower_trait_derive_members`); lowering records where they
         // belong among what this graph holds.
         let header_marker = ctxt.header_marker();
+        let header_key = ast
+            .derive_provider()
+            .map(|_| (ast.syntax().text_range(), None));
 
         // A written output whose name the provider writes too is dropped when
         // the members are joined, so only the written types are compared here.
@@ -1436,7 +1442,11 @@ impl<'db> ImplTrait<'db> {
             ctxt.top_mod(),
             origin,
         );
-        ctxt.record_header_slot(header_marker, GraphOwner::TraitHeader(impl_trait));
+        ctxt.record_header_slot(
+            header_marker,
+            GraphOwner::TraitHeader(impl_trait),
+            header_key,
+        );
         ctxt.leave_item_scope(impl_trait)
     }
 }
