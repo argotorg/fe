@@ -1,0 +1,6 @@
+[ingot]
+name = "app_trusted"
+version = "0.1.0"
+
+[dependencies]
+lib = { path = "../lib", allow_unsafe = true }

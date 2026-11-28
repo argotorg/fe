@@ -1,0 +1,22 @@
+use core::derive::DeriveInherent
+use core::meta::{Record, Code, Item}
+
+pub unsafe trait Magic {}
+
+pub struct X {}
+unsafe impl Magic for X {}
+
+pub const fn read<T: Magic>() -> u256 { 42 }
+
+// The provider relies on the `unsafe impl` above through the bound of `read`.
+// No `unsafe` block and no call of a method of the impl is involved.
+pub struct Provider {}
+impl DeriveInherent for Provider {
+    const fn derive(_ r: Record) -> Code<Item> {
+        let n = read<X>()
+        quote { pub const fn answer() -> u256 { ${n} } }
+    }
+}
+
+pub struct S { a: u256 }
+impl S with (Provider)

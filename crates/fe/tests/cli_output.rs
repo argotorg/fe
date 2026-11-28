@@ -8427,6 +8427,28 @@ fn test_cli_test_unsafe_trust_judges_the_provider_that_a_dependencys_header_runs
 }
 
 #[test]
+fn test_cli_test_unsafe_trust_judges_an_unsafe_impl_that_the_provider_of_an_untrusted_dependency_relies_on()
+ {
+    // `lib`, which `app` does not trust, writes `unsafe impl Magic for X`, a
+    // function `read` bounded by `Magic`, and a provider that calls `read<X>()`
+    // for a header written in `lib`. No `unsafe` block runs and no method of
+    // the implementation is called, so the refusal rests on the proof of
+    // `X: Magic` that the provider's call relies on while `lib` is prepared.
+    let fixture = "unsafe_trust_provider_reliance";
+    let (output, exit_code) = run_fe_main(&["test", &unsafe_trust_app(fixture, "app")]);
+    assert_ne!(exit_code, 0, "expected a trust error:\n{output}");
+    assert!(
+        output.contains("error[16-0015]")
+            && output.contains("call relies on an `unsafe impl` that `lib` wrote")
+            && output.contains("the provider runs unsafe code of a package that is not trusted"),
+        "expected a trust error naming `lib`:\n{output}"
+    );
+    // The same build with `lib` trusted.
+    let (output, exit_code) = run_fe_main(&["test", &unsafe_trust_app(fixture, "app_trusted")]);
+    assert_eq!(exit_code, 0, "trusting `lib` allows it:\n{output}");
+}
+
+#[test]
 fn a_field_type_over_header_parameters_must_be_visible_where_it_is_generated() {
     // `Hidden` is private to module `m`, and the generated method is public in
     // the root. A generic header is refused as the ground header and the
