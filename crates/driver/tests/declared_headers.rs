@@ -577,3 +577,52 @@ const fn run() -> usize {{ S::n() }}
         assert_eq!(value_of(&output, "run"), "2", "`{written}` with `{param}`");
     }
 }
+
+const LAYOUT_THAT_GENERATED_CODE_DECIDES: &str = r#"
+use core::abi::AbiSize
+use core::derive::Derive
+use core::meta::{Code, Item, Record}
+
+trait Width { const N: usize }
+struct Target {}
+struct GenerateWidth {}
+impl Derive<trait Width> for GenerateWidth {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote { const N: usize = 2 }
+    }
+}
+impl Width for Target with (GenerateWidth)
+
+#[abi]
+struct Pair { data: [u256; LENGTH] }
+
+trait Layout { const VALUE: u256 }
+struct Inspect {}
+impl Derive<trait Layout> for Inspect {
+    const fn derive(_: Record) -> Code<Item> {
+        let words = <Pair as AbiSize>::HEAD_SIZE
+        quote { const VALUE: u256 = ${words} }
+    }
+}
+struct Check {}
+impl Layout for Check with (Inspect)
+const fn run() -> u256 { <Check as Layout>::VALUE }
+"#;
+
+/// An array length that a generated constant decides is not known while a
+/// provider runs, so a provider cannot read the layout of the type.
+#[test]
+fn a_provider_cannot_read_a_layout_that_generated_code_decides() {
+    let refusal =
+        prepare(&LAYOUT_THAT_GENERATED_CODE_DECIDES.replace("LENGTH", "<Target as Width>::N"))
+            .err()
+            .expect("the layout depends on generated code");
+    assert_eq!(
+        refusal,
+        "this constant is read through an implementation that is only declared by a written header; its members are produced by generation and cannot be read while a provider evaluates"
+    );
+    // The control: the same length written out.
+    let output = prepare(&LAYOUT_THAT_GENERATED_CODE_DECIDES.replace("LENGTH", "2"))
+        .expect("a written length is known");
+    assert_eq!(value_of(&output, "run"), "64");
+}

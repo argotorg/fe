@@ -5093,3 +5093,97 @@ fn the_embedded_libraries_hold_no_derive_header() {
         }
     }
 }
+
+// ---- The package's own output stays out of reach of its providers -----------
+
+const COUNT_LIB: &str = "pub trait Count {
+    const N: u256
+}
+
+pub const fn count_of<T: Count>() -> u256 {
+    <T as Count>::N
+}
+";
+
+const COUNT_APP: &str = "use core::derive::Derive
+use core::meta::{Code, Item, Record}
+use lib::{Count, count_of}
+
+pub struct A {}
+pub struct B {}
+
+pub trait Measure {
+    const fn size() -> u256
+}
+
+struct SetsN {}
+impl Derive<trait Count> for SetsN {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote { const N: u256 = 7 }
+    }
+}
+impl Count for A with (SetsN)
+
+struct ReadsN {}
+impl Derive<trait Measure> for ReadsN {
+    const fn derive(_ record: Record) -> Code<Item> {
+        READ
+        quote { const fn size() -> u256 { ${n} } }
+    }
+}
+impl Measure for B with (ReadsN)
+
+pub const fn run() -> u256 { B::size() }
+";
+
+/// A provider reads what a package generated neither directly nor through
+/// generic code of a dependency: `count_of<A>` is instantiated at a type of
+/// the provider's own package, and `A: Count` is solved against the header
+/// that has no members while a provider runs.
+#[test]
+fn a_provider_cannot_read_its_packages_output_through_dependency_generic_code() {
+    let layout = Layout::new().ingot("lib", &[], COUNT_LIB).ingot(
+        "app",
+        &[("lib", "lib")],
+        &COUNT_APP.replace("READ", "let n = count_of<A>()"),
+    );
+    assert_eq!(
+        refused(&layout, "app"),
+        "file:///tmp/fe-package-boundary/lib/src/lib.fe:87..102: this constant is read through an implementation that is only declared by a written header; its members are produced by generation and cannot be read while a provider evaluates"
+    );
+    // The control: the provider reads a value that no generation produced.
+    let layout = Layout::new().ingot("lib", &[], COUNT_LIB).ingot(
+        "app",
+        &[("lib", "lib")],
+        &COUNT_APP.replace("READ", "let n: u256 = 7"),
+    );
+    let prepared = accepted(&layout, "app");
+    assert_eq!(value(&prepared, "app", "run"), "7");
+}
+
+/// A derive header of a dependency that preparation skipped, because its
+/// declaration has authored errors, is seen by the dependent's providers
+/// today as an implementor whose members are unknown. The pin records the
+/// outcome for a dependent that uses the dependency's type in its own `#[abi]`
+/// declaration.
+#[test]
+fn a_dependencys_skipped_short_form_is_seen_by_its_dependent() {
+    let lib = "#[abi]\npub struct S { pub x: Missing }\n";
+    let app = "#[abi]\npub struct T { pub s: lib::S }\n";
+    let layout = Layout::new()
+        .ingot("lib", &[], lib)
+        .ingot("app", &[("lib", "lib")], app);
+    match prepare(&layout, "app") {
+        Err(cause) => panic!("preparation was refused: {cause}"),
+        Ok(view) => {
+            assert_eq!(
+                errors(&view, "app"),
+                "error[18-0004]: unsupported `#[abi]` struct field type\n  ┌─ src/lib.fe:2:23\n  │\n2 │ pub struct T { pub s: lib::S }\n  │                       ^^^^^^ `S` does not implement `AbiSpan<Sol>`, `Encode<Sol>`, `Decode<Sol>`\n  │\n  = `#[abi]` struct fields must implement `AbiSize`, `AbiSpan<Sol>`, `Encode<Sol>` and `Decode<Sol>`, as ABI types and other `#[abi]` structs do\n\nerror[6-0003]: trait bound is not satisfied\n    ┌─ src/derive/abi.fe:100:36\n    │\n 82 │     pub fn push<F: Encode<A> + AbiSize>(mut self, _ field: F) {\n    │                    --------- required by this bound on `push`\n    ·\n100 │             quote(writer) { writer.push(self.${field}) }\n    │                                    ^^^^ `S` doesn't implement `Encode<Sol>`\n\nerror[6-0003]: trait bound is not satisfied\n    ┌─ src/derive/abi.fe:186:17\n    │\n186 │                 <${fields} as SpanFields<${abi}>>::extend(mut cursor, input, advance: false)\n    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n    │                 │\n    │                 `(S)` doesn't implement `SpanFields<Sol>`\n    │                 trait bound `S: AbiSpan<Sol>` is not satisfied\n\nerror[6-0003]: trait bound is not satisfied\n    ┌─ src/derive/construct.fe:55:29\n    │\n 55 │         quote(d, input) { d.read_record_field(input) }\n    │                             ^^^^^^^^^^^^^^^^^ `S` doesn't implement `Decode<Sol>`\n    │\n    ┌─ src/abi.fe:199:29\n    │\n199 │     fn read_record_field<T: Decode<A>, I: ByteInput>(mut self, _ input: I) -> T {\n    │                             --------- required by this bound on `read_record_field`\n\n",
+            );
+            assert_eq!(
+                errors(&view, "lib"),
+                "error[2-0002]: `Missing` is not found\n  ┌─ src/lib.fe:1:1\n  │\n1 │ ╭ #[abi]\n2 │ │ pub struct S { pub x: Missing }\n  │ ╰───────────────────────────────^ `Missing` is not found\n\n"
+            );
+        }
+    }
+}
