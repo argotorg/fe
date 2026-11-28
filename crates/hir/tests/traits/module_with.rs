@@ -94,6 +94,67 @@ fn a_declaration_lowers_to_one_item_with_its_operands() {
 }
 
 #[test]
+fn an_effect_recipe_reads_constants_from_its_declaring_module() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "module_effect_recipe.fe".into(),
+        r#"
+const SEED: u256 = 13
+trait Configure {}
+mod configured {
+    use super::Configure
+    struct Configuration { offset: u256 }
+    impl Configure for Configuration {}
+    const SEED: u256 = 7
+    with (Configure = Configuration { offset: SEED })
+}
+"#,
+    );
+    let (root, _) = db.top_mod(file);
+    db.assert_no_diags(root);
+    let module = root
+        .children_non_nested(&db)
+        .find_map(|item| match item {
+            ItemKind::Mod(module) => Some(module),
+            _ => None,
+        })
+        .expect("configured module");
+    let declaration = module
+        .scope()
+        .child_items(&db)
+        .find_map(|item| match item {
+            ItemKind::With(declaration) => Some(declaration),
+            _ => None,
+        })
+        .expect("module's with declaration");
+    let [recipe] = declaration.operands(&db).as_slice() else {
+        panic!("expected a single parsed operand");
+    };
+    let body = recipe.value.expect("owned value computation");
+    let owner = BodyOwner::AnonConstBody {
+        body,
+        expected: None,
+    };
+    let evaluated =
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+    let value = evaluated.into_ready().expect("compile-time configuration");
+    let SemConstValue::Struct { fields, .. } = value.value(&db) else {
+        panic!("the recipe should infer and evaluate its record type");
+    };
+    let [offset] = fields.as_ref() else {
+        panic!("expected the configuration offset field");
+    };
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = offset.value(&db)
+    else {
+        panic!("expected an integer from the provider");
+    };
+    assert_eq!(value.to_usize(), Some(7));
+}
+
+#[test]
 fn a_declaration_applies_to_the_bodies_of_its_module() {
     values(
         &with_picks(
@@ -394,6 +455,160 @@ mod c {
     ));
     // One for each of `a` and `b`; a child's declaration is another frame.
     assert_eq!(codes, ["8-0160", "8-0160"]);
+}
+
+#[test]
+fn unused_module_value_with_the_same_resolved_key_is_refused_at_its_declaration() {
+    let codes = diagnostics(
+        r#"
+pub struct Settings { pub value: u64 }
+pub trait Configured { fn read(self) -> u64 }
+impl Configured for Settings {
+    fn read(self) -> u64 { self.value }
+}
+
+mod example {
+    use super::{Configured, Settings}
+    with (Configured = Settings { value: 7 }, super::Configured = Settings { value: 13 })
+    pub fn inspect() -> u64 { 23 }
+}
+"#,
+    );
+    assert_eq!(codes, vec!["8-0159"]);
+}
+
+#[test]
+fn an_unused_module_effect_key_must_name_a_type_or_trait() {
+    for key in ["Unknown", "function"] {
+        let source = format!(
+            r#"
+struct Settings {{ offset: u64 }}
+fn function() {{}}
+with ({key} = Settings {{ offset: 7 }})
+"#,
+        );
+        assert_eq!(diagnostics(&source), vec!["8-0051"], "{key}");
+    }
+}
+
+/// The requirement that a keyed operand answers, and the types around it.
+const VALUES: &str = r#"
+trait Policy { fn amount(self) -> u64 }
+struct Configuration { offset: u64 }
+impl Policy for Configuration { fn amount(self) -> u64 { self.offset } }
+trait Host { fn record(mut self, _ value: u64) }
+struct Recorder { last: u64 }
+impl Host for Recorder { fn record(mut self, _ value: u64) { self.last = value } }
+fn process(_ input: u64) uses (config: Policy, host: mut Host) {
+    host.record(input + config.amount())
+}
+trait Named { fn name(self) -> u64 }
+struct Plain {}
+struct Wrapper<T> { inner: T }
+"#;
+
+#[test]
+fn module_value_keys_are_compared_after_normalization() {
+    let program = |second: &str| {
+        format!(
+            r#"
+trait Assoc {{ type Item }}
+struct W {{}}
+impl Assoc for W {{ type Item = u8 }}
+trait Policy<T> {{ fn amount(self) -> u64 }}
+struct First {{}}
+struct Second {{}}
+impl Policy<u8> for First {{ fn amount(self) -> u64 {{ 1 }} }}
+impl Policy<u8> for Second {{ fn amount(self) -> u64 {{ 2 }} }}
+mod m {{
+    use super::*
+    with (Policy<u8> = First {{}}, {second} = Second {{}})
+}}
+"#
+        )
+    };
+    // Two spellings of one key are one key.
+    for second in ["Policy<<W as Assoc>::Item>", "Policy<u8>"] {
+        assert_eq!(diagnostics(&program(second)), vec!["8-0159"], "{second}");
+    }
+    let other =
+        program("Policy<u16>").replace("impl Policy<u8> for Second", "impl Policy<u16> for Second");
+    assert_eq!(diagnostics(&other), Vec::<String>::new());
+}
+
+#[test]
+fn a_module_value_is_checked_where_it_is_written() {
+    // A value that does not type check or evaluate is refused at the
+    // declaration, whether or not a body asks for it.
+    for (value, code) in [
+        ("Configuration { offset: true }", "8-0000"),
+        ("Configuration { offset: runtime() }", "3-0024"),
+    ] {
+        let codes = diagnostics(&format!(
+            r#"{VALUES}
+fn runtime() -> u64 {{ 1 }}
+mod m {{
+    use super::*
+    with (Policy = {value})
+}}
+"#
+        ));
+        assert_eq!(codes, vec![code], "{value}");
+    }
+}
+
+#[test]
+fn an_unused_module_value_that_does_not_answer_its_key_is_refused() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+struct Other {{ v: u64 }}
+mod m {{
+    use super::*
+    with (Policy = Other {{ v: 1 }})
+}}
+"#
+    ));
+    assert_eq!(codes, vec!["8-0075"]);
+}
+
+/// A key that a block resolves is resolved the same way at a module: the
+/// generic trait `P` written without its argument is judged against the
+/// value's type, as in a block (8-0075 for both, not 8-0051).
+#[test]
+fn a_generic_trait_key_without_arguments_resolves_as_in_a_block() {
+    let program = |use_: &str| {
+        format!(
+            r#"
+trait P<T> {{ fn amount(self) -> u64 }}
+struct A {{}}
+impl P<u8> for A {{ fn amount(self) -> u64 {{ 1 }} }}
+{use_}
+"#
+        )
+    };
+    let block = diagnostics(&program("fn block() -> u64 { with (P = A {}) { 1 } }"));
+    let module = diagnostics(&program(
+        "mod m {\n    use super::{A, P}\n    with (P = A {})\n}",
+    ));
+    assert_eq!(block, vec!["8-0075"]);
+    assert_eq!(module, block);
+}
+
+/// A key that leaves an argument to the type of its value is refused by the
+/// check of the key (8-0076) before keys are compared, in a module as in a
+/// block, so a repeated one has no stored key to equal.
+#[test]
+fn repeated_keys_with_an_omitted_argument_are_checked_as_in_a_block() {
+    let codes = diagnostics(
+        r#"
+struct W<T> { v: T }
+mod dup {
+    use super::W
+    with (W = W<u8> { v: 4 }, W = W<u8> { v: 5 })
+}
+"#,
+    );
+    assert_eq!(codes, vec!["8-0076", "8-0076"]);
 }
 
 #[test]
@@ -1781,6 +1996,45 @@ fn demand() -> u256 { go() }
     assert!(report.contains("error[16-0019]"), "{report}");
     assert!(diagnostics(chain).is_empty());
     let report = access_report(chain);
+    assert!(!report.contains("error["), "{report}");
+}
+
+/// A keyed value supplies an effect and chooses no implementation, so it does
+/// not make a frame visible: the route of the pinned limit above is read as it
+/// is without a declaration.
+#[test]
+fn a_module_value_alone_does_not_make_a_frame_visible() {
+    let source = r#"
+pub trait Chain {
+    type Next: Chain
+    fn v() -> u256
+}
+pub struct End {}
+impl Chain for End {
+    type Next = End
+    fn v() -> u256 { 0 }
+}
+pub struct L<T> {}
+impl<T: Chain> Chain for L<T> {
+    type Next = T
+    fn v() -> u256 { T::v() + 1 }
+}
+pub trait Holder { type Out: Chain }
+pub struct Bx<T> {}
+impl<T: Chain> Holder for Bx<T> { type Out = L<L<L<L<L<T>>>>> }
+fn g<H: Holder<Out = L<L<L<L<L<End>>>>>>>() -> u256 { <H::Out as Chain>::v() }
+fn go() -> u256 { g<Bx<End>>() }
+fn demand() -> u256 { go() }
+pub trait Cfg {}
+pub struct Settings {}
+impl Cfg for Settings {}
+mod m {
+    use super::*
+    with (Cfg = Settings {})
+}
+"#;
+    assert!(diagnostics(source).is_empty());
+    let report = access_report(source);
     assert!(!report.contains("error["), "{report}");
 }
 

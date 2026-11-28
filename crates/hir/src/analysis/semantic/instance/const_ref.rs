@@ -1438,7 +1438,8 @@ fn resolve_provider_specializations<'db>(
                         ..provider
                     })
                     .unwrap_or(specialization.provider.clone()),
-                crate::analysis::ty::ty_check::EffectProviderProvenance::Expr { .. } => {
+                crate::analysis::ty::ty_check::EffectProviderProvenance::Expr { .. }
+                | crate::analysis::ty::ty_check::EffectProviderProvenance::Constant => {
                     specialization.provider.clone()
                 }
             };

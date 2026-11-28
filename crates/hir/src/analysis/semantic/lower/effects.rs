@@ -5,10 +5,10 @@ use crate::{
         HirAnalysisDb,
         place::PlaceBase,
         semantic::{
-            Mutability, SEffectArg, SExpr, SLocalId, SOperand, SPlace, SStmtKind, SValueId,
+            Mutability, SConst, SEffectArg, SExpr, SLocalId, SOperand, SPlace, SStmtKind, SValueId,
             SemOrigin, instance::CallEffectArg, provisional_provider_binding_for_instance_effect,
             provisional_provider_idx_for_requirement,
-            resolved_provider_binding_for_instance_effect,
+            resolved_provider_binding_for_instance_effect, sem_const_ty,
         },
         ty::{
             AddressSpace,
@@ -84,6 +84,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     binding
                 }
                 EffectArg::Binding(binding) => binding,
+                EffectArg::Constant(_) => return Some(AddressSpace::Memory),
             };
             Some(self.binding_provider(binding)?.semantics.address_space)
         })
@@ -127,6 +128,19 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             },
             // The caller's own provider, passed on.
             EffectArg::Binding(binding) => SPlace::new(self.alloc_binding_local(binding)),
+            // A module's value, materialized as an immutable local.
+            EffectArg::Constant(value) => {
+                let ty = sem_const_ty(self.db, value);
+                let local = self.alloc_local(ty, Mutability::Immutable, None);
+                self.push_stmt(
+                    SemOrigin::Body(self.instance.key(self.db).owner(self.db)),
+                    SStmtKind::Assign {
+                        dst: local,
+                        expr: SExpr::Const(SConst::from_trusted_source(self.db, value)),
+                    },
+                );
+                SPlace::new(local)
+            }
         };
         SEffectArg {
             binding_idx: arg.binding_idx,

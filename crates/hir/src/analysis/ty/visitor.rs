@@ -472,7 +472,7 @@ impl<'db> TyVisitable<'db> for EffectArg<'db> {
         V: TyVisitor<'db> + ?Sized,
     {
         match self {
-            EffectArg::With(_) => {}
+            EffectArg::With(_) | EffectArg::Constant(_) => {}
             EffectArg::Binding(binding) => binding.visit_with(visitor),
         }
     }

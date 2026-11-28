@@ -3894,6 +3894,14 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ), primary.resolve(db), error_code)
             }
 
+            Self::InvalidWithEffectKey { primary, key } => primary_diag(
+                Severity::Error,
+                "unresolved effect",
+                format!("cannot resolve `{}` as a type or trait", key.pretty_print(db)),
+                primary.resolve(db),
+                error_code,
+            ),
+
             Self::DuplicateWithKey {
                 primary,
                 first,

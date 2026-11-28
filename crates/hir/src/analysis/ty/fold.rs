@@ -702,7 +702,7 @@ impl<'db> TyFoldable<'db> for EffectArg<'db> {
         F: TyFolder<'db>,
     {
         match self {
-            EffectArg::With(_) => self,
+            EffectArg::With(_) | EffectArg::Constant(_) => self,
             EffectArg::Binding(binding) => EffectArg::Binding(binding.fold_with(db, folder)),
         }
     }

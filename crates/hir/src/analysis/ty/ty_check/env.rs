@@ -2751,6 +2751,7 @@ impl<'db> ProvidedEffect<'db> {
         match self.origin {
             EffectOrigin::Param(binding) => Some(binding),
             EffectOrigin::With { binding, .. } => binding,
+            EffectOrigin::ModuleValue { .. } => None,
         }
     }
 }
@@ -2764,6 +2765,8 @@ pub(crate) enum EffectOrigin<'db> {
         value_expr: ExprId,
         binding: Option<LocalBinding<'db>>,
     },
+    /// A module's value for the key, as the body that computes it.
+    ModuleValue { owner: BodyOwner<'db> },
 }
 
 impl<'db> EffectOrigin<'db> {
@@ -2772,6 +2775,9 @@ impl<'db> EffectOrigin<'db> {
         match self {
             Self::Param(binding) => binding.def_span_in_body(db, body),
             Self::With { value_expr, .. } => value_expr.span(body).into(),
+            Self::ModuleValue { owner } => owner
+                .body(db)
+                .map_or_else(DynLazySpan::invalid, |body| body.span().into()),
         }
     }
 }

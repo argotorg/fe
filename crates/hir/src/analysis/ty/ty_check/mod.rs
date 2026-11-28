@@ -5153,6 +5153,9 @@ pub enum EffectArg<'db> {
     With(ExprId),
     /// The caller's own effect binding.
     Binding(LocalBinding<'db>),
+    /// The value of a module's keyed `with` operand, evaluated at compile
+    /// time and materialized for this call.
+    Constant(crate::analysis::semantic::SemConstId<'db>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
@@ -7535,6 +7538,7 @@ impl<'db> TypedBody<'db> {
                             seen,
                             visited_locals,
                         ),
+                        EffectArg::Constant(_) => None,
                     }
                 }
             }?;
