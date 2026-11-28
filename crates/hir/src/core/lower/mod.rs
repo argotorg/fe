@@ -1,7 +1,7 @@
 use common::{
     file::File,
     generation::ScopedDeriveDemand,
-    ingot::{Ingot, IngotKind},
+    ingot::{Ingot, IngotKind, Stage},
 };
 use num_bigint::BigUint;
 use num_traits::Num;
@@ -118,7 +118,14 @@ pub(super) fn lower_is_unsafe(owner: &impl ItemModifierOwner) -> bool {
 /// any parsing or lowering.
 /// To perform the actual lowering, use [`scope_graph`] instead.
 pub fn map_file_to_mod(db: &dyn LowerHirDb, file: File) -> TopLevelMod<'_> {
-    map_file_to_mod_impl(db, file)
+    map_file_to_mod_impl(db, file, Stage::Prepared)
+}
+
+/// The module of `file` in `stage`. Consumers read the `Prepared` stage
+/// through [`map_file_to_mod`]; the preparation driver also reads the
+/// `ProviderInput` stage of the ingot it prepares.
+pub fn map_file_to_mod_in(db: &dyn LowerHirDb, file: File, stage: Stage) -> TopLevelMod<'_> {
+    map_file_to_mod_impl(db, file, stage)
 }
 
 /// Returns the scope graph of the given top-level module.
@@ -349,8 +356,8 @@ pub(crate) fn trait_header_plan<'db>(
         return None;
     }
     let top_mod = header.top_mod(db);
+    let generation = module_plans(db, top_mod)?;
     let slot = module_header_slot(db, top_mod, GraphOwner::TraitHeader(header))?;
-    let generation = common::generation::file_generation(db, top_mod.file(db)).as_ref()?;
     let request = match slot.key {
         (range, None) => generation.members.get(&range)?,
         (range, Some(site)) => generation.slots.get(&(range, site))?,
@@ -371,8 +378,8 @@ pub(crate) fn inherent_header_plan<'db>(
         return None;
     }
     let top_mod = header.top_mod(db);
+    let generation = module_plans(db, top_mod)?;
     let slot = module_header_slot(db, top_mod, GraphOwner::InherentHeader(header))?;
-    let generation = common::generation::file_generation(db, top_mod.file(db)).as_ref()?;
     let request = generation.members.get(&slot.key.0)?;
     Some(HeaderPlan { slot, request })
 }
@@ -607,22 +614,32 @@ pub fn generation_lowering_errors<'db>(
         .collect()
 }
 
-/// Finds the one prepared item installed for this frozen demand.
+/// Finds the one prepared item installed for this frozen demand, in the
+/// `Prepared` module of the file that holds its opening.
 pub fn prepared_scoped_item<'db>(
     db: &'db dyn HirDb,
     demand: &ScopedDeriveDemand,
 ) -> Option<ImplTrait<'db>> {
+    let file = db.workspace().get(db, &demand.opening.file)?;
+    prepared_scoped_item_in(db, map_file_to_mod_impl(db, file, Stage::Prepared), demand)
+}
+
+/// The prepared item installed for this frozen demand in `module`.
+pub(crate) fn prepared_scoped_item_in<'db>(
+    db: &'db dyn HirDb,
+    module: TopLevelMod<'db>,
+    demand: &ScopedDeriveDemand,
+) -> Option<ImplTrait<'db>> {
     let demand = ScopedDeriveDemandId::new(db, demand.clone());
-    prepared_scoped_item_impl(db, demand)
+    prepared_scoped_item_impl(db, module, demand)
 }
 
 #[salsa::tracked(returns(copy))]
 fn prepared_scoped_item_impl<'db>(
     db: &'db dyn HirDb,
+    module: TopLevelMod<'db>,
     demand: ScopedDeriveDemandId<'db>,
 ) -> Option<ImplTrait<'db>> {
-    let file = db.workspace().get(db, &demand.demand(db).opening.file)?;
-    let module = map_file_to_mod_impl(db, file);
     let mut items = scope_graph_impl(db, module)
         .scoped_implementations
         .iter()
@@ -637,7 +654,11 @@ pub fn module_tree<'db>(db: &'db dyn LowerHirDb, ingot: Ingot<'db>) -> &'db Modu
 }
 
 #[salsa::tracked(returns(copy))]
-pub(crate) fn map_file_to_mod_impl<'db>(db: &'db dyn HirDb, file: File) -> TopLevelMod<'db> {
+pub(crate) fn map_file_to_mod_impl<'db>(
+    db: &'db dyn HirDb,
+    file: File,
+    stage: Stage,
+) -> TopLevelMod<'db> {
     let path = file.path(db);
     let path = path.as_ref().unwrap_or_else(|| {
         panic!(
@@ -650,7 +671,36 @@ pub(crate) fn map_file_to_mod_impl<'db>(db: &'db dyn HirDb, file: File) -> TopLe
     });
     let name = path.file_stem().unwrap();
     let mod_name = IdentId::new(db, name.to_string());
-    TopLevelMod::new(db, mod_name, file)
+    TopLevelMod::new(db, mod_name, file, stage)
+}
+
+/// The module that `url` names for the ingot `from`, the one place a URL
+/// becomes a module. A file of `from`'s own ingot is a module of `from`'s
+/// stage, a file of an ingot `from` depends on is a `Prepared` module, and
+/// any other file is not reachable from `from`: it names no module.
+pub(crate) fn module_at<'db>(
+    db: &'db dyn HirDb,
+    from: Ingot<'db>,
+    url: &url::Url,
+) -> Option<TopLevelMod<'db>> {
+    let file = db.workspace().get(db, url)?;
+    let ingot = file.containing_ingot(db)?;
+    if ingot == from.with_stage(db, Stage::Prepared) {
+        Some(map_file_to_mod_impl(db, file, from.stage(db)))
+    } else if from.transitive_dependencies(db).contains(&ingot) {
+        Some(map_file_to_mod_impl(db, file, Stage::Prepared))
+    } else {
+        None
+    }
+}
+
+/// The plans that a module reads: none for a module of the `ProviderInput`
+/// stage. A plan enters the analysis of a module here and nowhere else.
+pub(crate) fn module_plans<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+) -> Option<&'db common::generation::FileGeneration> {
+    common::generation::plans_for(db, top_mod.file(db), top_mod.stage(db))
 }
 
 #[salsa::tracked]
@@ -1161,11 +1211,8 @@ impl<'db> FileLowerCtxt<'db> {
         quote_range: parser::TextRange,
     ) -> (TopLevelMod<'db>, ast::QuoteExpr) {
         let db = self.db();
-        let file = db
-            .workspace()
-            .get(db, quote_file)
+        let quote_top_mod = module_at(db, self.top_mod().ingot(db), quote_file)
             .expect("validated frozen quote file exists in workspace");
-        let quote_top_mod = map_file_to_mod_impl(db, file);
         let quote = top_mod_ast(db, quote_top_mod)
             .syntax()
             .descendants()
@@ -1231,11 +1278,8 @@ impl<'db> FileLowerCtxt<'db> {
 
     fn authored_record_at(&self, file: &url::Url, range: parser::TextRange) -> AuthoredRecord<'db> {
         let db = self.db();
-        let file = db
-            .workspace()
-            .get(db, file)
+        let top_mod = module_at(db, self.top_mod().ingot(db), file)
             .expect("validated frozen record file exists in workspace");
-        let top_mod = map_file_to_mod_impl(db, file);
         let syntax = top_mod_ast(db, top_mod)
             .syntax()
             .descendants()
@@ -1325,8 +1369,7 @@ impl<'db> FileLowerCtxt<'db> {
         record_ref: &common::generation::FrozenRecordRef,
     ) -> Option<ItemKind<'db>> {
         let db = self.db();
-        let file = db.workspace().get(db, &record_ref.target_file)?;
-        if map_file_to_mod_impl(db, file) != self.top_mod() {
+        if module_at(db, self.top_mod().ingot(db), &record_ref.target_file)? != self.top_mod() {
             return None;
         }
         if self.builder.is_header_graph() {
@@ -1353,11 +1396,8 @@ impl<'db> FileLowerCtxt<'db> {
         reference: &common::generation::FrozenTraitRef,
     ) -> (AuthoredScope<'db>, Partial<IdentId<'db>>) {
         let db = self.db();
-        let file = db
-            .workspace()
-            .get(db, &reference.file)
+        let top_mod = module_at(db, self.top_mod().ingot(db), &reference.file)
             .expect("validated frozen trait file exists in workspace");
-        let top_mod = map_file_to_mod_impl(db, file);
         let trait_ = top_mod_ast(db, top_mod)
             .syntax()
             .descendants()

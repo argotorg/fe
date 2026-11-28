@@ -209,7 +209,7 @@ pub fn ingot_has_generated_items<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'
     ingot
         .files(db)
         .iter()
-        .any(|(_, file)| common::generation::file_generation(db, file).is_some())
+        .any(|(_, file)| common::generation::plans_for(db, file, ingot.stage(db)).is_some())
 }
 
 /// Whether generation published an item into a module of `ingot`: a
@@ -218,11 +218,9 @@ pub fn ingot_has_generated_items<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'
 #[salsa::tracked]
 pub fn ingot_publishes_items<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> bool {
     ingot.files(db).iter().any(|(_, file)| {
-        common::generation::file_generation(db, file)
-            .as_ref()
-            .is_some_and(|generation| {
-                !generation.functions.is_empty() || !generation.items.is_empty()
-            })
+        common::generation::plans_for(db, file, ingot.stage(db)).is_some_and(|generation| {
+            !generation.functions.is_empty() || !generation.items.is_empty()
+        })
     })
 }
 

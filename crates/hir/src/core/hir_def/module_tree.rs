@@ -191,7 +191,7 @@ pub(crate) fn module_tree_impl<'db>(db: &'db dyn HirDb, ingot: Ingot<'db>) -> Mo
     }
 
     for (path, file) in &source_files {
-        let top_mod = map_file_to_mod_impl(db, *file);
+        let top_mod = map_file_to_mod_impl(db, *file, ingot.stage(db));
         let module_id = module_tree.push(ModuleTreeNode::new(top_mod));
         path_map.insert(path.clone(), module_id);
         mod_map.insert(top_mod, module_id);
@@ -219,6 +219,7 @@ pub(crate) fn module_tree_impl<'db>(db: &'db dyn HirDb, ingot: Ingot<'db>) -> Mo
                             .next()
                             .map(|(_, f)| f)
                             .expect("ingot should have at least one file"),
+                        ingot.stage(db),
                     ),
                     parent: None,
                     children: Vec::new(),
@@ -232,7 +233,7 @@ pub(crate) fn module_tree_impl<'db>(db: &'db dyn HirDb, ingot: Ingot<'db>) -> Mo
             }
         }
     };
-    let root_mod = map_file_to_mod_impl(db, root_file);
+    let root_mod = map_file_to_mod_impl(db, root_file, ingot.stage(db));
     let root = mod_map[&root_mod];
 
     // Build parent-child relationships
@@ -245,7 +246,7 @@ pub(crate) fn module_tree_impl<'db>(db: &'db dyn HirDb, ingot: Ingot<'db>) -> Mo
         let Some(parent_id) = find_parent_module(db, child_file, root_file, &path_map) else {
             continue;
         };
-        let child_mod = map_file_to_mod_impl(db, child_file);
+        let child_mod = map_file_to_mod_impl(db, child_file, ingot.stage(db));
         let child_id = mod_map[&child_mod];
 
         module_tree[parent_id].children.push(child_id);

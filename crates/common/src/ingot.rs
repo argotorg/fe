@@ -33,6 +33,23 @@ pub enum IngotKind {
     Std,
 }
 
+/// Which of the two identities of an ingot a value belongs to.
+///
+/// `Prepared` is the program every consumer reads: authored text together with
+/// what generation produced. `ProviderInput` is what the providers of the
+/// ingot run against: authored text, with each derive header counted as an
+/// implementor whose members are not known, and none of the ingot's own
+/// generation output. Dependencies, `core` and `std` are only ever `Prepared`,
+/// so both identities of a requesting ingot share their analysis. Every item,
+/// scope and body of the ingot descends from a module or an ingot of one
+/// stage, so a stage is not passed to queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Stage {
+    #[default]
+    Prepared,
+    ProviderInput,
+}
+
 pub trait IngotBaseUrl {
     fn touch(
         &self,
@@ -87,6 +104,9 @@ pub struct Ingot<'db> {
     pub standalone_file: Option<File>,
     #[returns(copy)]
     pub kind: IngotKind,
+    /// Which identity of the ingot this is. See [`Stage`].
+    #[returns(copy)]
+    pub stage: Stage,
 }
 
 #[derive(Debug)]
@@ -320,6 +340,36 @@ impl<'db> Ingot<'db> {
     }
 }
 
+impl<'db> Ingot<'db> {
+    /// The identity of this ingot in `stage`: `self` when it is already that,
+    /// else the one with the same base, standalone file and kind.
+    pub fn with_stage(self, db: &'db dyn InputDb, stage: Stage) -> Ingot<'db> {
+        if self.stage(db) == stage {
+            self
+        } else {
+            Ingot::new(
+                db,
+                self.base(db).clone(),
+                self.standalone_file(db),
+                self.kind(db),
+                stage,
+            )
+        }
+    }
+
+    /// The ingot that this ingot names when `from` asks. An ingot named by a
+    /// URL is `Prepared`; only the asking ingot's own identity carries its
+    /// stage, so the asker sees itself in its own stage and everything else as
+    /// it is.
+    pub fn as_seen_from(self, db: &'db dyn InputDb, from: Ingot<'db>) -> Ingot<'db> {
+        if self == from.with_stage(db, Stage::Prepared) {
+            from
+        } else {
+            self
+        }
+    }
+}
+
 pub type Version = serde_semver::semver::Version;
 
 #[salsa::tracked]
@@ -393,7 +443,7 @@ impl Workspace {
                 .is_some_and(|dir| dir.as_str() == base_url.as_str());
 
             if is_under_src || is_at_root {
-                return Some(Ingot::new(db, base_url, None, kind));
+                return Some(Ingot::new(db, base_url, None, kind, Stage::Prepared));
             }
 
             tracing::debug!(
@@ -415,6 +465,7 @@ impl Workspace {
             base,
             specific_root_file,
             IngotKind::StandAlone,
+            Stage::Prepared,
         ))
     }
 

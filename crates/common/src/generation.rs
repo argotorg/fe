@@ -5,7 +5,7 @@ use parser::TextRange;
 use rustc_hash::FxHashMap;
 use url::Url;
 
-use crate::{InputDb, file::File};
+use crate::{InputDb, file::File, ingot::Stage};
 
 /// One authored lexical provider operand. Ranges belong to unchanged source
 /// text in a preparation transaction; semantic IDs never cross database views.
@@ -271,7 +271,7 @@ fn generation_by_file(
 
 /// Backdate an unchanged file's output when another file is prepared.
 #[salsa::tracked(returns(ref))]
-pub fn file_generation(db: &dyn InputDb, file: File) -> Option<FileGeneration> {
+pub(crate) fn file_generation(db: &dyn InputDb, file: File) -> Option<FileGeneration> {
     let url = file.url(db)?;
     generation_by_file(db, db.generation_inputs())
         .get(&url)
@@ -290,13 +290,35 @@ pub struct ModuleGeneration {
 
 /// The module-level part of a file's generation, `None` when it has none.
 #[salsa::tracked(returns(ref))]
-pub fn file_module_generation(db: &dyn InputDb, file: File) -> Option<ModuleGeneration> {
+pub(crate) fn file_module_generation(db: &dyn InputDb, file: File) -> Option<ModuleGeneration> {
     let url = file.url(db)?;
     let generation = generation_by_file(db, db.generation_inputs()).get(&url)?;
     (!generation.functions.is_empty() || !generation.items.is_empty()).then(|| ModuleGeneration {
         functions: generation.functions.clone(),
         items: generation.items.clone(),
     })
+}
+
+/// The plans a module of `stage` reads. The `ProviderInput` stage reads none:
+/// a provider runs against authored text only. This is the one place a plan
+/// enters the analysis of a module.
+pub fn plans_for(db: &dyn InputDb, file: File, stage: Stage) -> Option<&FileGeneration> {
+    match stage {
+        Stage::ProviderInput => None,
+        Stage::Prepared => file_generation(db, file).as_ref(),
+    }
+}
+
+/// The module-level plans a module of `stage` reads; see [`plans_for`].
+pub fn module_generation_for(
+    db: &dyn InputDb,
+    file: File,
+    stage: Stage,
+) -> Option<&ModuleGeneration> {
+    match stage {
+        Stage::ProviderInput => None,
+        Stage::Prepared => file_module_generation(db, file).as_ref(),
+    }
 }
 
 #[cfg(test)]

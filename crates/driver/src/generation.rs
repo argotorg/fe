@@ -1439,7 +1439,14 @@ fn check_scoped_request<'db>(
     db: &'db DriverDataBase,
     demand: ScopedDeriveDemand,
 ) -> Result<CheckedScopedRequest<'db>, GenerationError> {
-    let request = hir::core::meta::rebind_generation_request(db, &demand)
+    let opening_file = db
+        .workspace()
+        .get(db, &demand.opening.file)
+        .expect("the authored view keeps every authored file");
+    // The ingot the provider runs for: the `Prepared` identity of the view it
+    // runs in.
+    let from = db.top_mod(opening_file).ingot(db);
+    let request = hir::core::meta::rebind_generation_request(db, from, &demand)
         .map_err(|cause| scoped_request_error(&demand, cause))?;
     let requirements =
         hir::analysis::ty::trait_resolution::generation::admission_demands(db, request);
@@ -1477,11 +1484,8 @@ fn check_scoped_request<'db>(
             scoped_request_error(&demand, "scoped derive provider admission failed"),
         )
     })?;
-    let file = db
-        .workspace()
-        .get(db, &demand.opening.file)
-        .expect("the authored view keeps every authored file");
-    let provider = check_provider_instance(db, file, key, input, demand.opening.binding_range)?;
+    let provider =
+        check_provider_instance(db, opening_file, key, input, demand.opening.binding_range)?;
     Ok(CheckedScopedRequest { demand, provider })
 }
 

@@ -139,6 +139,8 @@ impl<'db> UnsafeTrust<'db> {
                 let Some(ingot) = db.workspace().containing_ingot(db, url) else {
                     continue;
                 };
+                // The root's own implementations are those of the root's stage.
+                let ingot = ingot.as_seen_from(db, self.root);
                 if is_embedded_builtin(ingot.base(db)) {
                     continue;
                 }

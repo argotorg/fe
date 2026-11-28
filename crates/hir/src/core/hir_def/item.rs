@@ -5,7 +5,10 @@
 
 use std::borrow::Cow;
 
-use common::{file::File, ingot::Ingot};
+use common::{
+    file::File,
+    ingot::{Ingot, Stage},
+};
 use parser::ast;
 
 use super::{
@@ -453,6 +456,9 @@ pub struct TopLevelMod<'db> {
     pub name: IdentId<'db>,
     #[returns(copy)]
     pub(crate) file: File,
+    /// The stage of the ingot this module belongs to.
+    #[returns(copy)]
+    pub stage: Stage,
 }
 
 #[salsa::tracked]
@@ -464,6 +470,7 @@ impl<'db> TopLevelMod<'db> {
         self.file(db)
             .containing_ingot(db)
             .expect("top level mod should have an ingot")
+            .with_stage(db, self.stage(db))
     }
 
     pub fn lazy_span(self) -> LazyTopModSpan<'db> {
