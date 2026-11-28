@@ -295,14 +295,27 @@ pub struct HeaderMembers<'db> {
 
 /// The generated members of the derive header that `owner` names, if it is one
 /// and preparation produced them.
+///
+/// Only an implementation written as a derive header can have members, and
+/// the item itself shows that. Every other implementation answers here without
+/// reaching the query, so that asking for the edges of an ordinary
+/// implementation scope records no dependency on one.
 pub(crate) fn header_members<'db>(
     db: &'db dyn HirDb,
     owner: GraphOwner<'db>,
 ) -> Option<&'db HeaderMembers<'db>> {
     match owner {
         GraphOwner::Module(_) => None,
-        GraphOwner::TraitHeader(header) => trait_header_members_impl(db, header).as_ref(),
-        GraphOwner::InherentHeader(header) => inherent_header_members_impl(db, header).as_ref(),
+        GraphOwner::TraitHeader(header) => {
+            if header.derive_provider(db).is_none() && header.short_form_derive_site(db).is_none() {
+                return None;
+            }
+            trait_header_members_impl(db, header).as_ref()
+        }
+        GraphOwner::InherentHeader(header) => {
+            header.derive_provider(db)?;
+            inherent_header_members_impl(db, header).as_ref()
+        }
     }
 }
 
