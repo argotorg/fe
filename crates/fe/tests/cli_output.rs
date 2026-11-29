@@ -5647,6 +5647,69 @@ pub fn user() -> usize { S::arity() }\n";
 }
 
 #[test]
+fn test_cli_scip_indexes_the_members_a_header_generates() {
+    // `S::ARITY` is written in a quotation and published into `S` by the
+    // header. The SCIP index defines it and refers to it from `user`, as the
+    // LSIF index does for the members it covers.
+    use protobuf::Message;
+
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path().join("app");
+    fs::create_dir_all(root.join("src")).expect("src dir");
+    fs::write(
+        root.join("fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("fe.toml");
+    let source = "use core::derive::DeriveInherent\n\
+use core::meta::{Code, Item, Record, field_count}\n\
+struct Count {}\n\
+impl DeriveInherent for Count {\n\
+    const fn derive(_ record: Record) -> Code<Item> {\n\
+        let n = field_count(record)\n\
+        quote { pub const ARITY: usize = ${n} }\n\
+    }\n\
+}\n\
+pub struct S { a: u256 }\n\
+impl S with (Count)\n\
+pub fn user() -> usize { S::ARITY }\n";
+    fs::write(root.join("src/lib.fe"), source).expect("lib.fe");
+    let root = root.to_str().expect("UTF-8 path");
+
+    let out = temp.path().join("out.scip");
+    let (output, exit_code) = run_fe_main(&["scip", root, "-o", out.to_str().expect("UTF-8")]);
+    assert_eq!(exit_code, 0, "fe scip failed:\n{output}");
+    let bytes = fs::read(&out).expect("read scip");
+    let index = scip::types::Index::parse_from_bytes(&bytes).expect("parse scip");
+
+    let definition = scip::types::SymbolRole::Definition as i32;
+    let mut defined = 0;
+    let mut referenced = 0;
+    for document in &index.documents {
+        for occurrence in &document.occurrences {
+            if !occurrence.symbol.contains("ARITY") {
+                continue;
+            }
+            if occurrence.symbol_roles & definition != 0 {
+                defined += 1;
+            } else {
+                referenced += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (defined, referenced),
+        (1, 1),
+        "expected one definition of `ARITY` and one reference from `user`:\n{:?}",
+        index
+            .documents
+            .iter()
+            .flat_map(|d| d.symbols.iter().map(|s| s.symbol.clone()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn test_cli_test_unsafe_trust_does_not_trust_a_package_by_its_name() {
     // The package `evil` calls itself `std` in its fe.toml. A package is
     // trusted as `core` or `std` only if it is the embedded library or is
