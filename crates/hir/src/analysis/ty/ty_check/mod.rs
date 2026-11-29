@@ -3907,14 +3907,10 @@ impl<'db> TyChecker<'db> {
         let annotated = arm
             .ret_ty
             .map(|hir_ty| self.lower_ty(hir_ty, arm_ret_span.clone(), true));
-        let variant_ret = crate::semantic::resolve_sol_abi_ty(
-            self.db,
-            self.env.scope(),
-            PredicateListId::empty_list(self.db),
-        )
-        .and_then(|abi| {
-            contract::get_msg_variant_return_type(self.db, pat_ty, abi, self.env.scope())
-        });
+        let variant_ret =
+            crate::semantic::resolve_sol_abi_ty(self.db, self.env.scope()).and_then(|abi| {
+                contract::get_msg_variant_return_type(self.db, pat_ty, abi, self.env.scope())
+            });
 
         let ret_ty = match (variant_ret, annotated) {
             (Some(var_ty), Some(annot_ty)) => {

@@ -7,7 +7,7 @@ use crate::analysis::ty::trait_resolution::{
 use crate::analysis::ty::ty_check::EffectParamOwner;
 use crate::core::adt_lower::lower_adt;
 use crate::core::hir_def::{
-    GenericParamOwner, HirIngot, IdentId, ItemKind, PathId, TopLevelMod, Trait, TypeAlias,
+    GenericParamOwner, HirIngot, IdentId, ItemKind, TopLevelMod, Trait, TypeAlias,
     scope_graph::{ScopeGraph, ScopeId},
 };
 use adt_def::{AdtDef, AdtRef};
@@ -22,7 +22,6 @@ use trait_resolution::constraint::super_trait_cycle;
 use ty_def::{BorrowKind, InvalidCause, TyData, TyId};
 use ty_lower::{collect_generic_params, lower_hir_ty, lower_type_alias};
 
-use crate::analysis::name_resolution::{PathRes, resolve_path};
 use crate::analysis::semantic::ConstUsePolicy;
 use crate::analysis::{
     HirAnalysisDb, analysis_pass::ModuleAnalysisPass, diagnostics::DiagnosticVoucher,
@@ -81,9 +80,9 @@ pub use provider::{
     RootProviderSiteKind, provider_semantics, registered_root_providers,
 };
 
-const EVM_TARGET_TY_PATH: &[&str] = &["std", "evm", "EvmTarget"];
-const NATIVE_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "native", "Host"];
-const WASM_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "wasm", "Host"];
+const EVM_TARGET_TY_PATH: &str = "std::evm::EvmTarget";
+const NATIVE_ROOT_EFFECT_TY_PATH: &str = "std::native::Host";
+const WASM_ROOT_EFFECT_TY_PATH: &str = "std::wasm::Host";
 
 /// The types of the fields before a projected field, in declaration order,
 /// as the tree that `core::ops::Field` documents: `()` for none, `(A,)` for
@@ -1296,7 +1295,7 @@ pub fn resolve_contract_root_effect_ty<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    let target_ty = resolve_ty_path(db, EVM_TARGET_TY_PATH, scope, assumptions)?;
+    let target_ty = corelib::resolve_lib_type_path(db, scope, EVM_TARGET_TY_PATH)?;
     let target_trait = corelib::resolve_core_trait(db, scope, &["contracts", "Target"])?;
     let inst_target = trait_def::TraitInstId::new_simple(db, target_trait, vec![target_ty]);
     let root_ident = IdentId::new(db, "RootEffect".to_owned());
@@ -1317,29 +1316,9 @@ pub fn resolve_func_root_effect_ty<'db>(
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
     match db.compilation_settings().target(db) {
-        Target::Native => resolve_ty_path(db, NATIVE_ROOT_EFFECT_TY_PATH, scope, assumptions),
+        Target::Native => corelib::resolve_lib_type_path(db, scope, NATIVE_ROOT_EFFECT_TY_PATH),
         Target::Evm => resolve_contract_root_effect_ty(db, scope, assumptions),
-        Target::Wasm => resolve_ty_path(db, WASM_ROOT_EFFECT_TY_PATH, scope, assumptions),
-    }
-}
-
-fn resolve_ty_path<'db>(
-    db: &'db dyn HirAnalysisDb,
-    segments: &[&str],
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Option<TyId<'db>> {
-    match resolve_path(
-        db,
-        PathId::from_segments(db, segments),
-        scope,
-        assumptions,
-        false,
-    )
-    .ok()?
-    {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
-        _ => None,
+        Target::Wasm => corelib::resolve_lib_type_path(db, scope, WASM_ROOT_EFFECT_TY_PATH),
     }
 }
 

@@ -1,0 +1,12 @@
+// A `std::abi::Sol` written in the file is not the ABI of a `recv` block;
+// the ABI is the one of the std library.
+mod std { pub mod abi { pub struct Sol {} } }
+msg M {
+    #[selector = 0x11223344]
+    Ping { x: u256 } -> u256,
+}
+pub contract C {
+    recv M {
+        Ping { x } -> u256 { x }
+    }
+}
