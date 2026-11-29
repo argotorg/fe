@@ -1996,6 +1996,39 @@ const RESULT: u256 = run()
 }
 
 #[test]
+fn scoped_provider_without_a_function_is_refused_at_its_opening() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Record, Code, Item, empty}
+trait Marker {}
+struct Pair {}
+struct Provider {}
+impl Derive<trait Marker> for Provider {
+    const fn derive(_ record: Record) -> Code<Item> { empty<Item>() }
+}
+fn need<T: Marker>() {}
+fn run() { with (Provider) { need<Pair>() } }
+"#;
+    let (db, file) = input(source);
+    let error = prepare_file(&db, file)
+        .err()
+        .expect("an output without a function template is refused");
+    assert_eq!(error.cause, "bounded derive requires one function template");
+    let opening = source.find("with (Provider)").unwrap();
+    let range = usize::from(error.range.start())..usize::from(error.range.end());
+    assert!(
+        !range.is_empty()
+            && opening <= range.start
+            && range.end <= opening + "with (Provider)".len(),
+        "the refusal must lie in the `with` that asked for the provider: {range:?}"
+    );
+    let located = error.located(&db);
+    assert!(
+        located.ends_with(":10:18: bounded derive requires one function template"),
+        "{located}"
+    );
+}
+
+#[test]
 fn ambiguous_implementation_operand_refuses_before_provider_execution() {
     for header in ["Collision, Provider", "Provider, Collision"] {
         let source = r#"
@@ -4578,4 +4611,177 @@ impl Derive<trait T{index}> for P {{
     let output = prepare(&source).unwrap_or_else(|cause| panic!("{cause}"));
     assert_eq!(output_diagnostics(&output), "");
     assert_eq!(eval_const_fn_u256(&output, "run"), "42");
+}
+
+/// Providers for the forwarding tests: `Fwd`, `Via`, `Both` and `F8` bound
+/// another provider on their own family, `Fix` and `Cross` on another one.
+const FORWARDING_FAMILIES: &str = r#"
+use core::derive::Derive
+use core::meta::{Code, Item, Record}
+
+trait Read<A> { const fn read() -> u256 }
+trait Write<A> { const fn write() -> u256 }
+struct Packet {}
+struct Plain {}
+struct Small {}
+struct Large {}
+struct Generic {}
+struct Direct {}
+struct LargeW {}
+struct Fwd<P> {}
+struct Via<P> {}
+struct Fix<P> {}
+struct Cross<P> {}
+struct Both<P, Q> {}
+struct F8<P> {}
+
+impl Read<u8> for Packet { const fn read() -> u256 { 1 } }
+impl Read<u16> for Packet { const fn read() -> u256 { 2 } }
+impl Write<u16> for Packet { const fn write() -> u256 { 3 } }
+
+impl Derive<trait Read<u8>> for Small {
+    const fn derive(_ record: Record) -> Code<Item> { quote { const fn read() -> u256 { 10 } } }
+}
+impl Derive<trait Read<u16>> for Large {
+    const fn derive(_ record: Record) -> Code<Item> { quote { const fn read() -> u256 { 30 } } }
+}
+impl<A> Derive<trait Read<A>> for Generic {
+    const fn derive(_ record: Record) -> Code<Item> { quote { const fn read() -> u256 { 50 } } }
+}
+impl Derive<trait Read<u8>> for Direct {
+    const fn derive(_ record: Record) -> Code<Item> { quote { const fn read() -> u256 { 70 } } }
+}
+impl Derive<trait Write<u16>> for LargeW {
+    const fn derive(_ record: Record) -> Code<Item> { quote { const fn write() -> u256 { 90 } } }
+}
+impl<K, P: Derive<trait Read<K>>> Derive<trait Read<K>> for Fwd<P> {
+    const fn derive(_ record: Record) -> Code<Item> { <P as Derive<trait Read<K>>>::derive(record) }
+}
+impl<G: * -> Constraint, P: Derive<G>> Derive<G> for Via<P> {
+    const fn derive(_ record: Record) -> Code<Item> { <P as Derive<G>>::derive(record) }
+}
+impl<K, P: Derive<trait Read<u8>>> Derive<trait Read<K>> for Fix<P> {
+    const fn derive(_ record: Record) -> Code<Item> { <P as Derive<trait Read<u8>>>::derive(record) }
+}
+impl<K, P: Derive<trait Read<K>>> Derive<trait Write<K>> for Cross<P> {
+    const fn derive(_ record: Record) -> Code<Item> { quote { const fn write() -> u256 { 11 } } }
+}
+impl<K, P: Derive<trait Read<K>>, Q: Derive<trait Read<K>>> Derive<trait Read<K>> for Both<P, Q> {
+    const fn derive(_ record: Record) -> Code<Item> { <P as Derive<trait Read<K>>>::derive(record) }
+}
+impl<P: Derive<trait Read<u8>>> Derive<trait Read<u8>> for F8<P> {
+    const fn derive(_ record: Record) -> Code<Item> { <P as Derive<trait Read<u8>>>::derive(record) }
+}
+"#;
+
+/// The database to evaluate in: the prepared output when some provider answers a
+/// goal, and the source itself when every goal falls to ordinary lookup and no
+/// generation is needed.
+fn prepare_or_unchanged(source: &str) -> Result<DriverDataBase, String> {
+    let (db, file) = input(source);
+    match prepare_file(&db, file).map_err(|e| e.cause)? {
+        Some(output) => Ok(output),
+        None => Ok(db),
+    }
+}
+
+fn forwarding_source(openings: &str, goals: &str) -> String {
+    let goals = goals.replace("U8", "<Packet as Read<u8>>::read()");
+    let goals = goals.replace("U16", "<Packet as Read<u16>>::read()");
+    format!(
+        "{FORWARDING_FAMILIES}
+const fn run() -> u256 {{
+    with ({openings}) {{ {goals} }}
+}}
+"
+    )
+}
+
+#[test]
+fn scoped_parameterized_forwarder_restricts_by_its_bound() {
+    for (openings, goals, expected) in [
+        ("Fwd<Small>, Large", "U8 + U16", "40"),
+        ("Large, Fwd<Small>", "U8 + U16", "40"),
+        ("Fwd<Fwd<Small>>, Large", "U8 + U16", "40"),
+        ("Fwd<Large>, Fwd<Small>", "U8 + U16", "40"),
+        ("Via<Fwd<Small>>, Large", "U8 + U16", "40"),
+        ("Both<Small, Direct>, Large", "U8 + U16", "40"),
+        ("F8<Large>, Direct", "U8", "70"),
+        // A forwarder whose bound cannot serve the goal does not claim it, so
+        // the goal falls to the written implementation, as for `Via<Small>`.
+        ("Fwd<Small>", "U16", "2"),
+        ("F8<Large>", "U8", "1"),
+    ] {
+        let source = forwarding_source(openings, goals);
+        let output =
+            prepare_or_unchanged(&source).unwrap_or_else(|cause| panic!("{openings}: {cause}"));
+        assert_eq!(output_diagnostics(&output), "", "{openings}");
+        assert_eq!(eval_const_fn_u256(&output, "run"), expected, "{openings}");
+    }
+}
+
+#[test]
+fn scoped_parameterized_forwarder_overlap_stays_refused() {
+    for (openings, goals) in [
+        ("Fwd<Small>, Direct", "U8"),
+        ("Direct, Fwd<Small>", "U8"),
+        ("Fwd<Generic>, Large", "U16"),
+        ("Large, Fwd<Generic>", "U16"),
+        ("Fwd<Fwd<Small>>, Direct", "U8"),
+        ("Fix<Small>, Large", "U16"),
+    ] {
+        let failure = prepare_err(&forwarding_source(openings, goals));
+        assert!(
+            failure.contains("two derive providers"),
+            "{openings}: {failure}"
+        );
+    }
+}
+
+/// A bound on another family does not narrow a provider (the limit of the
+/// same-family rule): both refusals below are conservative.
+#[test]
+fn scoped_forwarder_bound_on_another_family_does_not_narrow() {
+    let failure = prepare_err(&forwarding_source(
+        "Cross<Small>, LargeW",
+        "<Packet as Write<u16>>::write()",
+    ));
+    assert!(failure.contains("two derive providers"), "{failure}");
+    let failure = prepare_err(&forwarding_source("Fix<Large>", "U8"));
+    assert!(
+        failure.contains("has no `impl Derive<trait Read<u8>>` that applies"),
+        "{failure}"
+    );
+}
+
+/// A provider whose bounds leave it nothing to offer is still a provider: it
+/// answers no goal, and every goal falls to ordinary lookup. This includes a
+/// forwarder over a type without a `Derive` implementation.
+#[test]
+fn scoped_provider_with_nothing_to_offer_answers_no_goal() {
+    for (openings, goals, expected) in [
+        ("Via<Plain>", "U8", "1"),
+        ("Via<Plain>, Direct", "U8", "70"),
+        ("Both<Small, Large>", "U8", "1"),
+        ("Fwd<Plain>", "U8", "1"),
+        ("F8<Large>, Large", "U8 + U16", "31"),
+    ] {
+        let source = forwarding_source(openings, goals);
+        let output =
+            prepare_or_unchanged(&source).unwrap_or_else(|cause| panic!("{openings}: {cause}"));
+        assert_eq!(output_diagnostics(&output), "", "{openings}");
+        assert_eq!(eval_const_fn_u256(&output, "run"), expected, "{openings}");
+    }
+}
+
+/// A type with no `Derive` implementation is not a provider: `Plain` in a
+/// `with` list is an ordinary operand, and a struct type path is not a value.
+#[test]
+fn scoped_operand_without_derive_implementation_is_a_value() {
+    let source = forwarding_source("Plain", "U8");
+    let failure = match prepare(&source) {
+        Ok(output) => output_diagnostics(&output),
+        Err(cause) => cause.to_string(),
+    };
+    assert!(failure.contains("expected unit variant"), "{failure}");
 }
