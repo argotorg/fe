@@ -828,8 +828,7 @@ fn forked_inputs_keep_trust_roots_removals_and_settings() {
     let urls = |db: &DriverDataBase| {
         db.workspace()
             .all_files(db)
-            .iter()
-            .map(|(url, file)| (url.clone(), file.text(db).clone()))
+            .map(|(url, file)| (url, file.text(db).clone()))
             .collect::<Vec<_>>()
     };
     assert_eq!(urls(&fork), urls(&db));

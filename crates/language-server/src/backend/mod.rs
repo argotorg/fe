@@ -254,15 +254,15 @@ impl Backend {
         mut affected_files: FxHashSet<Url>,
         updates: Vec<(Url, DiagnosticsByFile)>,
     ) -> DiagnosticsByFile {
-        let indexed = self.db.workspace().all_files(&self.db);
+        let workspace = self.db.workspace();
         let mut saved = self.diagnostics_by_root.lock().unwrap();
         saved.retain(|root, files| {
             let still_indexed = if root.path().ends_with('/') {
                 root.join("fe.toml")
                     .ok()
-                    .is_some_and(|config| indexed.get(&config).is_some())
+                    .is_some_and(|config| workspace.get(&self.db, &config).is_some())
             } else {
-                indexed.get(root).is_some()
+                workspace.get(&self.db, root).is_some()
             };
             if !still_indexed {
                 affected_files.extend(files.keys().cloned());
