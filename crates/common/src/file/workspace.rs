@@ -153,26 +153,41 @@ impl Workspace {
         self.builtin_files(db).iter().chain(self.files(db).iter())
     }
 
-    /// Copy the selected source files into a freshly created workspace.
-    /// File identities belong to the database that owns the workspace.
+    /// Copy the selected source files, the builtins among them, into a freshly
+    /// created workspace. Each file keeps the durability `touch` gives it. File
+    /// identities belong to the database that owns the workspace.
     pub fn copy_selected_into(
         self,
         source: &dyn InputDb,
         target: &mut dyn InputDb,
         include: impl Fn(&Url) -> bool,
     ) {
-        let mut files = Trie::new();
-        let mut paths = ArcIndexMap::new();
-        for (url, source_file) in self.files(source).iter() {
-            if include(&url) {
-                let file = File::__new_impl(target, source_file.text(source).clone());
-                files = files.insert(url.clone(), file);
-                paths.insert(file, url);
+        let workspace = target.workspace();
+        for builtin in [true, false] {
+            let (source_files, durability) = if builtin {
+                (self.builtin_files(source), Durability::HIGH)
+            } else {
+                (self.files(source), Durability::LOW)
+            };
+            let mut files = Trie::new();
+            let mut paths = ArcIndexMap::new();
+            for (url, source_file) in source_files.iter() {
+                if include(&url) {
+                    let file = File::builder(source_file.text(source).clone())
+                        .durability(durability)
+                        .new(target);
+                    files = files.insert(url.clone(), file);
+                    paths.insert(file, url);
+                }
+            }
+            if builtin {
+                workspace.set_builtin_files(target).to(files);
+                workspace.set_builtin_paths(target).to(paths);
+            } else {
+                workspace.set_files(target).to(files);
+                workspace.set_paths(target).to(paths);
             }
         }
-        let workspace = target.workspace();
-        workspace.set_files(target).to(files);
-        workspace.set_paths(target).to(paths);
     }
 }
 
