@@ -166,15 +166,6 @@ pub enum FrozenCode {
     Empty {
         kind: FrozenCodeKind,
     },
-    VariantBinders {
-        record: FrozenRecordRef,
-        group: usize,
-    },
-    VariantBinderField {
-        record: FrozenRecordRef,
-        group: usize,
-        field_index: usize,
-    },
 }
 
 /// A checked scoped output binds one lexical opening and ground goal to a

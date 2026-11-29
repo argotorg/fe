@@ -295,7 +295,6 @@ impl<'db> Expr<'db> {
             }
 
             ast::ExprKind::If(if_) => {
-                let saved_binder_len = ctxt.active_binder_groups.len();
                 let saved_local_len = ctxt.local_binders.len();
                 let cond = Cond::push_to_body_opt(ctxt, if_.cond());
                 let then = Expr::push_to_body_opt(
@@ -303,7 +302,6 @@ impl<'db> Expr<'db> {
                     if_.then()
                         .and_then(|body| ast::Expr::cast(body.syntax().clone())),
                 );
-                ctxt.active_binder_groups.truncate(saved_binder_len);
                 ctxt.local_binders.truncate(saved_local_len);
                 let else_ = if_.else_().map(|ast| Self::lower_ast(ctxt, ast));
                 Self::If(cond, then, else_)
@@ -382,7 +380,6 @@ impl<'db> Expr<'db> {
         leading: Vec<StmtId>,
     ) -> ExprId {
         ctxt.f_ctxt.enter_block_scope();
-        let saved_binder_len = ctxt.active_binder_groups.len();
         let saved_local_len = ctxt.local_binders.len();
         let mut stmts = leading;
         for stmt in block.stmts() {
@@ -406,7 +403,6 @@ impl<'db> Expr<'db> {
             }
             stmts.push(Stmt::push_to_body(ctxt, stmt));
         }
-        ctxt.active_binder_groups.truncate(saved_binder_len);
         ctxt.local_binders.truncate(saved_local_len);
         let expr_id = ctxt.push_expr(Self::Block(stmts, kind), HirOrigin::raw(ast));
 
@@ -517,32 +513,6 @@ impl<'db> Expr<'db> {
     ) -> ExprId {
         use common::generation::{FrozenCode, FrozenCodeKind};
         match code {
-            FrozenCode::VariantBinderField {
-                record,
-                group,
-                field_index,
-            } => {
-                if !ctxt
-                    .active_binder_groups
-                    .iter()
-                    .any(|(active_record, active_group)| {
-                        active_record == record && *active_group == *group
-                    })
-                {
-                    ctxt.f_ctxt.record_generation_error(
-                        origin_ast.syntax().text_range(),
-                        "binder group is not bound in this scope",
-                    );
-                    return ctxt.push_invalid_expr(HirOrigin::raw(origin_ast));
-                }
-                let ident =
-                    IdentId::new(ctxt.f_ctxt.db(), format!("\0binder_{group}_{field_index}"));
-                let path = PathId::from_ident(ctxt.f_ctxt.db(), ident);
-                ctxt.push_expr(
-                    Self::Path(crate::hir_def::Partial::Present(path)),
-                    HirOrigin::raw(origin_ast),
-                )
-            }
             FrozenCode::Template {
                 kind: FrozenCodeKind::Expr,
                 quote_file,
@@ -809,16 +779,10 @@ impl Cond {
     fn lower_ast<'db>(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::Expr) -> CondId {
         let cond = match ast.kind() {
             ast::ExprKind::Let(let_expr) => {
-                let saved_binder_len = ctxt.active_binder_groups.len();
                 let saved_local_len = ctxt.local_binders.len();
                 let pat = Pat::lower_ast_opt(ctxt, let_expr.pat());
-                let new_binders: Vec<_> = ctxt
-                    .active_binder_groups
-                    .drain(saved_binder_len..)
-                    .collect();
                 let new_locals: Vec<_> = ctxt.local_binders.drain(saved_local_len..).collect();
                 let scrutinee = Expr::push_to_body_opt(ctxt, let_expr.expr());
-                ctxt.active_binder_groups.extend(new_binders);
                 ctxt.local_binders.extend(new_locals);
                 Self::Let(pat, scrutinee)
             }
@@ -835,13 +799,10 @@ impl Cond {
                     _ => unreachable!(),
                 });
                 if matches!(op, LogicalBinOp::Or) {
-                    let saved_binder_len = ctxt.active_binder_groups.len();
                     let saved_local_len = ctxt.local_binders.len();
                     let lhs = Cond::push_to_body_opt(ctxt, bin.lhs());
-                    ctxt.active_binder_groups.truncate(saved_binder_len);
                     ctxt.local_binders.truncate(saved_local_len);
                     let rhs = Cond::push_to_body_opt(ctxt, bin.rhs());
-                    ctxt.active_binder_groups.truncate(saved_binder_len);
                     ctxt.local_binders.truncate(saved_local_len);
                     Self::Bin(lhs, rhs, op)
                 } else {
@@ -933,11 +894,9 @@ impl UnOp {
 
 impl MatchArm {
     fn lower_ast(ctxt: &mut BodyCtxt<'_, '_>, ast: ast::MatchArm) -> Self {
-        let saved_binder_len = ctxt.active_binder_groups.len();
         let saved_local_len = ctxt.local_binders.len();
         let pat = Pat::lower_ast_opt(ctxt, ast.pat());
         let body = Expr::push_to_body_opt(ctxt, ast.body());
-        ctxt.active_binder_groups.truncate(saved_binder_len);
         ctxt.local_binders.truncate(saved_local_len);
         Self { pat, body }
     }

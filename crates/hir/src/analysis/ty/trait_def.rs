@@ -1240,8 +1240,6 @@ pub enum UnchoosableReason {
     /// revert carries. `Pinned` and `ErrorVariant` have no methods and their
     /// outputs must agree, so a named implementation of them could not differ.
     Presence,
-    /// Field queries run outside lexical implementation openings.
-    FieldQuery,
 }
 
 /// The name of the trait of a named implementation that no use can choose,
@@ -1255,9 +1253,6 @@ pub(crate) fn unchoosable_named_trait<'db>(
     candidate: ImplementorId<'db>,
 ) -> Option<(IdentId<'db>, UnchoosableReason)> {
     let def = candidate.trait_(db).def(db);
-    if super::corelib::is_ordinary_field_query_trait(db, def) {
-        return Some((def.name(db).to_opt()?, UnchoosableReason::FieldQuery));
-    }
     let scope = implementation.scope();
     let by_presence = [
         super::corelib::resolve_core_trait(db, scope, &["marker", "Copy"]),
@@ -1763,31 +1758,6 @@ fn at_overlap<'db>(
     let own = resolved(own, own_fresh);
     let other = resolved(other, other_fresh);
     Some((own, other, possible))
-}
-
-/// The first associated type projection in `ty` that goes through an
-/// implementation whose members are unknown, such as `S::Out` when only a
-/// derive header declares `impl Tr for S`. Such a projection has no value yet.
-pub fn declared_only_projection<'db>(
-    db: &'db dyn HirAnalysisDb,
-    scope: crate::hir_def::scope_graph::ScopeId<'db>,
-    ty: TyId<'db>,
-) -> Option<TyId<'db>> {
-    match ty.data(db) {
-        TyData::AssocTy(assoc) => {
-            let Selection::Unique(resolved) = resolve_trait_impl_instance(
-                db,
-                TraitSolveCx::new(db, scope, Tier::All),
-                assoc.trait_.as_predicate(db),
-            ) else {
-                return None;
-            };
-            resolved.selected().members_unknown(db).then_some(ty)
-        }
-        TyData::TyApp(abs, arg) => declared_only_projection(db, scope, *abs)
-            .or_else(|| declared_only_projection(db, scope, *arg)),
-        _ => None,
-    }
 }
 
 /// Represents the trait environment of an ingot, which maintain all trait

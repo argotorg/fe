@@ -843,23 +843,6 @@ pub const MAX_QUOTE_TEMPLATE_BYTES: usize = 4096;
 pub const MAX_QUOTE_HOLES: usize = 64;
 pub const MAX_GENERATED_AST_NODES: usize = 4096;
 
-/// Take `cost` nodes from the remaining expansion budget of a generated code
-/// tree.
-fn charge_expanded_nodes(remaining_nodes: &mut usize, cost: usize) -> Result<(), &'static str> {
-    if cost > *remaining_nodes {
-        return Err("generated code tree exceeds the expanded AST node limit of 4096");
-    }
-    *remaining_nodes -= cost;
-    Ok(())
-}
-
-/// The patterns a binder pattern is copied into: one pattern for the payload
-/// and one binding for each of its fields. A whole enum has no payload to
-/// bind; lowering refuses it, so it expands to the one refused pattern.
-fn binder_pattern_nodes<'db>(db: &'db dyn HirAnalysisDb, record: RecordInput<'db>) -> usize {
-    1 + record.field_count(db).unwrap_or(0)
-}
-
 fn producer_block_range(quote: &ast::QuoteExpr) -> Option<parser::TextRange> {
     let block = quote.syntax().ancestors().find_map(ast::BlockExpr::cast)?;
     let block_node = block
@@ -1289,18 +1272,9 @@ pub enum CodeData<'db> {
     Empty {
         kind: common::generation::FrozenCodeKind,
     },
-    VariantBinders {
-        record: RecordInput<'db>,
-        group: usize,
-    },
-    VariantBinderField {
-        record: RecordInput<'db>,
-        group: usize,
-        field_index: usize,
-    },
 }
 
-/// A checked code template or hygienic binder fragment in the existing producer
+/// A checked code template in the existing producer
 /// instance, with completed splice values. No generated declaration has been published yet.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct ItemCode<'db> {
@@ -1314,36 +1288,13 @@ impl<'db> ItemCode<'db> {
         }
     }
 
-    pub fn variant_binders(record: RecordInput<'db>, group: usize) -> Self {
-        Self {
-            data: CodeData::VariantBinders { record, group },
-        }
-    }
-
-    pub fn variant_binder_field(
-        record: RecordInput<'db>,
-        group: usize,
-        field_index: usize,
-    ) -> Self {
-        Self {
-            data: CodeData::VariantBinderField {
-                record,
-                group,
-                field_index,
-            },
-        }
-    }
-
     pub fn data(&self) -> &CodeData<'db> {
         &self.data
     }
 
     pub fn kind(&self) -> common::generation::FrozenCodeKind {
-        use common::generation::FrozenCodeKind;
         match &self.data {
             CodeData::Template { kind, .. } | CodeData::Empty { kind } => *kind,
-            CodeData::VariantBinders { .. } => FrozenCodeKind::Pat,
-            CodeData::VariantBinderField { .. } => FrozenCodeKind::Expr,
         }
     }
 
@@ -1514,25 +1465,6 @@ impl<'db> ItemCode<'db> {
         use common::generation::{FrozenCode, FrozenHoleValue};
         match &self.data {
             CodeData::Empty { kind } => Ok(FrozenCode::Empty { kind: *kind }),
-            CodeData::VariantBinders { record, group } => {
-                charge_expanded_nodes(remaining_nodes, binder_pattern_nodes(db, *record))?;
-                Ok(FrozenCode::VariantBinders {
-                    record: record.freeze(db)?,
-                    group: *group,
-                })
-            }
-            CodeData::VariantBinderField {
-                record,
-                group,
-                field_index,
-            } => {
-                charge_expanded_nodes(remaining_nodes, 1)?;
-                Ok(FrozenCode::VariantBinderField {
-                    record: record.freeze(db)?,
-                    group: *group,
-                    field_index: *field_index,
-                })
-            }
             CodeData::Template {
                 kind, key, holes, ..
             } => {
@@ -1674,12 +1606,6 @@ impl<'db> ItemCode<'db> {
         use common::generation::FrozenCodeKind;
         match &self.data {
             CodeData::Empty { .. } => return Ok(()),
-            CodeData::VariantBinders { record, .. } => {
-                return charge_expanded_nodes(remaining_nodes, binder_pattern_nodes(db, *record));
-            }
-            CodeData::VariantBinderField { .. } => {
-                return charge_expanded_nodes(remaining_nodes, 1);
-            }
             CodeData::Template { .. } => {}
         }
         let CodeData::Template {

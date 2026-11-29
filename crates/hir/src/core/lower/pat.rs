@@ -1,11 +1,8 @@
 use parser::ast::{self, prelude::*};
 
-use super::{
-    AuthoredFields,
-    body::{BodyCtxt, open_name_binders},
-};
+use super::body::{BodyCtxt, open_name_binders};
 use crate::{
-    hir_def::{GenericArgListId, IdentId, LitKind, Partial, PathId, PathKind, pat::*},
+    hir_def::{IdentId, LitKind, Partial, PathId, pat::*},
     span::HirOrigin,
 };
 
@@ -102,18 +99,8 @@ impl<'db> Pat<'db> {
             }
 
             ast::PatKind::Or(or) => {
-                let saved_binder_len = ctxt.active_binder_groups.len();
                 let lhs = Self::lower_ast_opt(ctxt, or.lhs());
-                let lhs_groups: Vec<_> = ctxt
-                    .active_binder_groups
-                    .drain(saved_binder_len..)
-                    .collect();
                 let rhs = Self::lower_ast_opt(ctxt, or.rhs());
-                for (record, group) in lhs_groups {
-                    if !ctxt.active_binder_groups.iter().any(|(_, g)| *g == group) {
-                        ctxt.active_binder_groups.push((record, group));
-                    }
-                }
                 Pat::Or(lhs, rhs)
             }
         };
@@ -164,96 +151,6 @@ impl<'db> Pat<'db> {
     ) -> PatId {
         use common::generation::{FrozenCode, FrozenCodeKind};
         match code {
-            FrozenCode::VariantBinders { record, group } => {
-                if ctxt.active_binder_groups.iter().any(|(_, g)| *g == *group) {
-                    ctxt.f_ctxt.record_generation_error(
-                        origin_ast.syntax().text_range(),
-                        "binder group already bound in an enclosing pattern",
-                    );
-                    return ctxt.push_missing_pat();
-                }
-                ctxt.active_binder_groups.push((record.clone(), *group));
-                let db = ctxt.f_ctxt.db();
-                let authored = ctxt.f_ctxt.authored_record(record);
-                let binder = |ctxt: &mut BodyCtxt<'_, 'db>, field_idx: usize| {
-                    let ident = IdentId::new(db, format!("\0binder_{group}_{field_idx}"));
-                    let path = Partial::Present(PathId::from_ident(db, ident));
-                    ctxt.push_pat(
-                        Pat::Path(path, BindingMarker::Plain),
-                        HirOrigin::raw(origin_ast),
-                    )
-                };
-                let record_pat =
-                    |ctxt: &mut BodyCtxt<'_, 'db>,
-                     path: Partial<PathId<'db>>,
-                     names: Vec<Partial<IdentId<'db>>>| {
-                        let fields = names
-                            .into_iter()
-                            .enumerate()
-                            .map(|(field_idx, label)| RecordPatField {
-                                label,
-                                pat: binder(ctxt, field_idx),
-                            })
-                            .collect();
-                        ctxt.push_pat(Pat::Record(path, fields), HirOrigin::raw(origin_ast))
-                    };
-                let record_path = authored.path(db, GenericArgListId::none(db));
-                match (
-                    authored.fields(db, record.variant_index),
-                    record.variant_index,
-                ) {
-                    (Some(fields), Some(variant_idx)) => {
-                        let variant_name = authored
-                            .variant(variant_idx)
-                            .and_then(|variant| variant.name())
-                            .map(|name| IdentId::new(db, name.text().to_string()))
-                            .into();
-                        let variant_path = Partial::Present(PathId::new(
-                            db,
-                            PathKind::Ident {
-                                ident: variant_name,
-                                generic_args: GenericArgListId::none(db),
-                            },
-                            Some(record_path),
-                        ));
-                        match fields {
-                            AuthoredFields::Unit => ctxt.push_pat(
-                                Pat::Path(variant_path, BindingMarker::Plain),
-                                HirOrigin::raw(origin_ast),
-                            ),
-                            AuthoredFields::Tuple(len) => {
-                                let elems =
-                                    (0..len).map(|field_idx| binder(ctxt, field_idx)).collect();
-                                ctxt.push_pat(
-                                    Pat::PathTuple(variant_path, elems),
-                                    HirOrigin::raw(origin_ast),
-                                )
-                            }
-                            AuthoredFields::Named(names) => record_pat(ctxt, variant_path, names),
-                        }
-                    }
-                    // A tuple struct binds by position, as a tuple variant does.
-                    (Some(AuthoredFields::Named(names)), None) if authored.is_tuple_struct() => {
-                        let elems = (0..names.len())
-                            .map(|field_idx| binder(ctxt, field_idx))
-                            .collect();
-                        ctxt.push_pat(
-                            Pat::PathTuple(Partial::Present(record_path), elems),
-                            HirOrigin::raw(origin_ast),
-                        )
-                    }
-                    (Some(AuthoredFields::Named(names)), None) => {
-                        record_pat(ctxt, Partial::Present(record_path), names)
-                    }
-                    _ => {
-                        ctxt.f_ctxt.record_generation_error(
-                            origin_ast.syntax().text_range(),
-                            "invalid record for variant binders",
-                        );
-                        ctxt.push_missing_pat()
-                    }
-                }
-            }
             FrozenCode::Template {
                 kind: FrozenCodeKind::Pat,
                 quote_file,
@@ -473,24 +370,14 @@ impl<'db> Pat<'db> {
             ast::ExprKind::Bin(bin)
                 if matches!(bin.op(), Some(ast::BinOp::Arith(ast::ArithBinOp::BitOr(_)))) =>
             {
-                let saved_binder_len = ctxt.active_binder_groups.len();
                 let lhs = match bin.lhs() {
                     Some(lhs) => Self::lower_expr_as_pat(ctxt, lhs, origin_ast),
                     None => ctxt.push_missing_pat(),
                 };
-                let lhs_groups: Vec<_> = ctxt
-                    .active_binder_groups
-                    .drain(saved_binder_len..)
-                    .collect();
                 let rhs = match bin.rhs() {
                     Some(rhs) => Self::lower_expr_as_pat(ctxt, rhs, origin_ast),
                     None => ctxt.push_missing_pat(),
                 };
-                for (record, group) in lhs_groups {
-                    if !ctxt.active_binder_groups.iter().any(|(_, g)| *g == group) {
-                        ctxt.active_binder_groups.push((record, group));
-                    }
-                }
                 ctxt.push_pat(Pat::Or(lhs, rhs), HirOrigin::raw(origin_ast))
             }
             _ => {
