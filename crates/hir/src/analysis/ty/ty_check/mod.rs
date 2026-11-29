@@ -1577,9 +1577,13 @@ fn infer_body_query<'db>(
         );
         return (Vec::new(), body);
     }
+    let signature = match owner {
+        BodyOwner::Func(function, mode) => signature_phase_diags(db, function, mode),
+        _ => Vec::new(),
+    };
     let Ok(mut checker) = TyChecker::new(db, owner) else {
         return (
-            Vec::new(),
+            signature.into_iter().map(Into::into).collect(),
             match owner {
                 BodyOwner::Func(func, mode) => typed_body_for_bodyless_func(db, func, mode),
                 BodyOwner::Const(_)
@@ -1592,6 +1596,9 @@ fn infer_body_query<'db>(
         );
     };
 
+    for diag in signature {
+        checker.push_diag(diag);
+    }
     checker.run();
     let (mut diags, mut typed_body) = checker.finish();
     let (unsafe_diags, discharged) = check_unsafe_ops(db, owner, &typed_body);
@@ -2215,49 +2222,53 @@ fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
     visitor.found
 }
 
+/// A function that is not `const fn` runs at runtime, so no parameter type
+/// and no return type of it is compile-time-only. The one check for every
+/// function declaration, with a body or without (a trait method, an `extern`
+/// function).
+fn signature_phase_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    function: Func<'db>,
+    mode: Option<BorrowKind>,
+) -> Vec<BodyDiag<'db>> {
+    let mut diags = Vec::new();
+    if function.is_const(db) {
+        return diags;
+    }
+    let scope = function.scope();
+    let assumptions = env::func_signature(db, function, mode);
+    for (index, ty) in function.arg_tys(db).iter().enumerate() {
+        let ty = normalize_ty(db, ty.instantiate_identity(), scope, assumptions);
+        if let Some(meta) = crate::core::meta::ty_contains_meta_carrier(db, ty) {
+            diags.push(BodyDiag::CompileTimePhase {
+                primary: function.span().params().param(index).ty().into(),
+                message: format!(
+                    "`{}` is compile-time-only in a runtime parameter",
+                    meta.pretty_print(db)
+                ),
+                label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+            });
+        }
+    }
+    let return_ty = normalize_ty(db, function.return_ty(db), scope, assumptions);
+    if let Some(meta) = crate::core::meta::ty_contains_meta_carrier(db, return_ty) {
+        diags.push(BodyDiag::CompileTimePhase {
+            primary: function.span().ret_ty().into(),
+            message: format!(
+                "`{}` is compile-time-only in a runtime return type",
+                meta.pretty_print(db)
+            ),
+            label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+        });
+    }
+    diags
+}
+
 impl<'db> TyChecker<'db> {
     fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Result<Self, ()> {
         let env = TyCheckEnv::new(db, owner)?;
         let expected = env.compute_expected_return();
         let mut checker = Self::new_internal(db, env, expected);
-        if let BodyOwner::Func(function, _) = owner
-            && !function.is_const(db)
-        {
-            for (index, ty) in function.arg_tys(db).iter().enumerate() {
-                let ty = normalize_ty(
-                    db,
-                    ty.instantiate_identity(),
-                    checker.env.scope(),
-                    checker.env.assumptions(),
-                );
-                if let Some(meta) = crate::core::meta::ty_contains_meta_carrier(db, ty) {
-                    checker.push_diag(BodyDiag::CompileTimePhase {
-                        primary: function.span().params().param(index).ty().into(),
-                        message: format!(
-                            "`{}` is compile-time-only in a runtime parameter",
-                            meta.pretty_print(db)
-                        ),
-                        label: BodyDiag::RUNTIME_CONTEXT_LABEL,
-                    });
-                }
-            }
-            let return_ty = normalize_ty(
-                db,
-                function.return_ty(db),
-                checker.env.scope(),
-                checker.env.assumptions(),
-            );
-            if let Some(meta) = crate::core::meta::ty_contains_meta_carrier(db, return_ty) {
-                checker.push_diag(BodyDiag::CompileTimePhase {
-                    primary: function.span().ret_ty().into(),
-                    message: format!(
-                        "`{}` is compile-time-only in a runtime return type",
-                        meta.pretty_print(db)
-                    ),
-                    label: BodyDiag::RUNTIME_CONTEXT_LABEL,
-                });
-            }
-        }
         checker.seed_effect_witnesses();
         Ok(checker)
     }

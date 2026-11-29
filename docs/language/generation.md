@@ -66,7 +66,7 @@ The returned code is the body of the implementation that the header names: funct
 
 ## Writing code
 
-`quote { .. }` makes code a value of type `Code<K>`. The kind `K` is `Item` for functions, constants, associated types and implementations, and `Expr`, `Pat`, `Arm` or `Where` for the fragments that are put together into them. `${..}` splices a value, a field or other code into a template. In an expression, `quote` followed by `{`, or by a parenthesized list of names and `{`, is always a quotation. A struct named `quote` cannot be built with the record literal `quote { x: 42 }`, which is read as a quotation, so it is constructed another way or renamed.
+`quote { .. }` makes code a value of type `Code<K>`. The kind `K` is `Item` for functions, constants, associated types and implementations, and `Expr`, `Pat`, `Arm` or `Where` for the fragments that are put together into them. `${..}` splices a value, a field or other code into a template. In an expression, `quote` followed by `{`, or by a parenthesized list of names and `{`, is always a quotation. A struct named `quote` cannot be built with the record literal `quote { x: 42 }`, which is read as a quotation, so it is constructed another way or renamed. Code values and the reflection handles `Record`, `Field`, `FieldType` and `TypeRef` exist only at compile time: a function that is not `const fn`, with a body or without, does not take or return one.
 
 ```fe
 use core::derive::{Derive, DeriveInherent}

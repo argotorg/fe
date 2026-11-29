@@ -394,6 +394,66 @@ fn test_helper() {
 }
 
 #[test]
+fn runtime_signature_without_body_refuses_carriers() {
+    for (source, expected) in [
+        (
+            "use core::meta::{Code, Expr}\ntrait Tr { fn m(self, _ c: Code<Expr>) -> u256 }\n",
+            "`Code<Expr>` is compile-time-only in a runtime parameter",
+        ),
+        (
+            "use core::meta::{Code, Expr}\ntrait Tr { fn m(self) -> Code<Expr> }\n",
+            "in a runtime return type",
+        ),
+        (
+            "use core::meta::{Code, Expr}\ntrait Tr { fn m(self) -> Option<Code<Expr>> }\n",
+            "`Code<Expr>` is compile-time-only in a runtime return type",
+        ),
+        (
+            "use core::meta::Record\ntrait Tr { fn m(_ r: Record) -> u256 }\n",
+            "`Record` is compile-time-only",
+        ),
+        (
+            "use core::meta::{Code, Expr}\ntrait Has { type A }\nstruct K {}\nimpl Has for K { type A = Code<Expr> }\ntrait Tr { fn m(self) -> <K as Has>::A }\n",
+            "in a runtime return type",
+        ),
+        (
+            "use core::meta::{Code, Expr}\nextern { fn ext(_ c: Code<Expr>) -> u256 }\n",
+            "in a runtime parameter",
+        ),
+        // A `const fn` implementation does not rescue the non-const declaration.
+        (
+            "use core::meta::{Code, Expr}\ntrait Tr { fn m(self, _ c: Code<Expr>) -> u256 }\nstruct S {}\nimpl Tr for S { const fn m(self, _ c: Code<Expr>) -> u256 { 1 } }\nconst fn g(_ c: Code<Expr>) -> u256 { S {}.m(c) }\n",
+            "in a runtime parameter",
+        ),
+        // A default body is reported once, not twice.
+        (
+            "use core::meta::{Code, Expr}\ntrait Tr { fn m(self, _ c: Code<Expr>) -> u256 { 1 } }\n",
+            "in a runtime parameter",
+        ),
+    ] {
+        let (db, file) = input(source);
+        let diagnostics = db.run_on_top_mod(db.top_mod(file)).format_diags(&db);
+        assert_eq!(diagnostics.matches("8-0137").count(), 1, "{diagnostics}");
+        assert!(diagnostics.contains(expected), "{diagnostics}");
+    }
+    for source in [
+        "use core::meta::{Code, Expr}\ntrait Tr { const fn m(self, _ c: Code<Expr>) -> Code<Expr> }\n",
+        "use core::meta::{Code, Expr}\ntrait Tr { const fn m(self, _ c: Code<Expr>) -> Code<Expr> { c } }\n",
+        "use core::meta::{Code, Expr}\ntrait Tr<T> { fn m(self, _ x: T) -> u256 }\nstruct S {}\nimpl Tr<Code<Expr>> for S { const fn m(self, _ x: Code<Expr>) -> u256 { 1 } }\nconst fn g(_ c: Code<Expr>) -> u256 { S {}.m(c) }\n",
+        "use core::meta::{Code, Expr}\ntrait Show { fn show(self) -> u256 }\nimpl Show for Code<Expr> { const fn show(self) -> u256 { 1 } }\nconst fn g(_ c: Code<Expr>) -> u256 { c.show() }\n",
+        "use core::meta::{Code, Expr}\ntrait Tr { const C: Code<Expr> }\nstruct S {}\nimpl Tr for S { const C: Code<Expr> = quote { 1 } }\n",
+    ] {
+        let (db, file) = input(source);
+        let diagnostics = db.run_on_top_mod(db.top_mod(file));
+        assert!(
+            !diagnostics.has_errors(&db),
+            "{}",
+            diagnostics.format_diags(&db)
+        );
+    }
+}
+
+#[test]
 fn checked_metadata_tuple_and_compile_time_wrapper_declaration_stay_valid() {
     let (db, file) = input(
         "use core::meta::{Code, Item}\nconst PAIR: (Code<Item>, usize) = (quote { fn generated() -> usize { 1 } }, 42)\n",
