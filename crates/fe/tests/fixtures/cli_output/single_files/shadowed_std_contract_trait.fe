@@ -1,0 +1,9 @@
+// A module named `std` in the file does not stand for the library where the
+// compiler implements `Contract` for a contract.
+mod std { pub struct Fake {} }
+pub contract Child {
+    init() {}
+}
+fn deploy() -> Address uses (create: mut Create) {
+    create.create<Child>(value: Wei::zero(), args: ())
+}

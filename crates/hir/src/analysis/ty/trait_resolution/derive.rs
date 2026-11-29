@@ -10,7 +10,7 @@ use super::{
         canonical::Canonical,
         fold::TyFoldable,
         normalize::normalize_ty,
-        trait_def::{ImplementorOrigin, TraitInstId, impls_for_trait_in_ingots},
+        trait_def::{ImplementorId, ImplementorOrigin, TraitInstId, impls_for_trait_in_ingots},
         ty_def::{TyData, TyFlags, TyId},
         unify::UnificationTable,
     },
@@ -117,9 +117,13 @@ impl<'db> OfferHead<'db> {
 
 type OfferedHeader<'db> = (OfferHead<'db>, ImplementorOrigin<'db>);
 
-/// Structural domain matching for the ordinary Derive protocol. Only a bare
-/// family variable can be restricted by same-family provider bounds. All other
-/// prerequisites are obligations of the chosen application.
+/// Structural domain matching for the ordinary Derive protocol. A bound of the
+/// candidate implementation on another provider for the candidate's own
+/// family, as `P: Derive<G>` in `impl<G, P: Derive<G>> Derive<G> for Via<P>`
+/// or `P: Derive<trait Read<K>>` in `impl<K, P: Derive<trait Read<K>>>
+/// Derive<trait Read<K>> for Fwd<P>`, restricts the candidate to what that
+/// provider offers. All other prerequisites are obligations of the chosen
+/// application.
 pub(super) struct ProviderSearch<'db> {
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
@@ -179,30 +183,24 @@ impl<'db> ProviderSearch<'db> {
         Ok(offers)
     }
 
-    pub(super) fn headers(
-        &mut self,
-        receiver: TyId<'db>,
-    ) -> Result<Vec<OfferedHeader<'db>>, &'static str> {
+    /// The receiver with its projections normalized and the `Derive`
+    /// implementations that the index lists for it, or `None` for an invalid
+    /// receiver. The index uses only the Derive declaration and the
+    /// receiver's ingot.
+    fn inventory(&self, receiver: TyId<'db>) -> Option<(TyId<'db>, &'db Vec<ImplementorId<'db>>)> {
         let db = self.db;
         let receiver = if receiver.flags(db).contains(TyFlags::HAS_PROJECTION) {
             normalize_ty(db, receiver, self.scope, self.assumptions)
         } else {
             receiver
         };
-        let flags = receiver.flags(db);
-        let undetermined = || {
-            Err(
-                "derive could not determine the type of a provider required by its forwarding bounds",
-            )
-        };
-        if flags.contains(TyFlags::HAS_INVALID) {
-            return undetermined();
+        if receiver.flags(db).contains(TyFlags::HAS_INVALID) {
+            return None;
         }
-        // The index uses only the Derive declaration and the receiver's ingot.
         let inventory = TraitInstId::new_simple(db, self.derive, vec![receiver, TyId::unit(db)]);
         let (primary, secondary) = super::TraitSolveCx::new(db, self.scope, Tier::All)
             .search_ingots_for_trait_inst(db, inventory);
-        let inventory_headers = impls_for_trait_in_ingots(
+        let headers = impls_for_trait_in_ingots(
             db,
             primary,
             secondary,
@@ -210,6 +208,45 @@ impl<'db> ProviderSearch<'db> {
             Tier::All,
             self.scope.ingot(db),
         );
+        Some((receiver, headers))
+    }
+
+    /// Whether some `Derive` implementation is written for `receiver`'s type.
+    /// Such a type is a provider whatever its bounds leave it to offer.
+    pub(super) fn has_header_for(&self, receiver: TyId<'db>) -> bool {
+        let db = self.db;
+        let Some((receiver, inventory_headers)) = self.inventory(receiver) else {
+            return false;
+        };
+        inventory_headers.iter().any(|&header| {
+            let mut table = UnificationTable::new(db);
+            let candidate = table.instantiate_with_fresh_vars(header);
+            match_header_type(
+                db,
+                &mut table,
+                candidate.trait_inst(db).self_ty(db),
+                receiver,
+                self.scope,
+                self.assumptions,
+            )
+            .is_ok()
+        })
+    }
+
+    pub(super) fn headers(
+        &mut self,
+        receiver: TyId<'db>,
+    ) -> Result<Vec<OfferedHeader<'db>>, &'static str> {
+        let db = self.db;
+        let undetermined = || {
+            Err(
+                "derive could not determine the type of a provider required by its forwarding bounds",
+            )
+        };
+        let Some((receiver, inventory_headers)) = self.inventory(receiver) else {
+            return undetermined();
+        };
+        let flags = receiver.flags(db);
         if flags.intersects(TyFlags::HAS_VAR | TyFlags::HAS_PROJECTION) {
             // A receiver that is not settled is a provider only if some
             // header's receiver could match it once settled. When none can,
@@ -260,24 +297,19 @@ impl<'db> ProviderSearch<'db> {
                 continue;
             };
             let family = family.fold_with(db, &mut table);
-            let symbolic = matches!(family.data(db), TyData::TyVar(_));
-            let restrictors: Vec<_> = if symbolic {
-                candidate
-                    .constraints(db)
-                    .list(db)
-                    .iter()
-                    .copied()
-                    .filter(|condition| {
-                        condition.def(db) == self.derive
-                            && condition
-                                .args(db)
-                                .get(1)
-                                .is_some_and(|key| key.fold_with(db, &mut table) == family)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let restrictors: Vec<_> = candidate
+                .constraints(db)
+                .list(db)
+                .iter()
+                .copied()
+                .filter(|condition| {
+                    condition.def(db) == self.derive
+                        && condition
+                            .args(db)
+                            .get(1)
+                            .is_some_and(|key| key.fold_with(db, &mut table) == family)
+                })
+                .collect();
             if let Some(wanted) = self.wanted {
                 let wanted = wanted.extract_identity(&mut table);
                 let requested = TraitInstId::new_simple(db, self.derive, vec![receiver, wanted]);

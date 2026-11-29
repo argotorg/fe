@@ -257,9 +257,11 @@ impl<'a> IntoIterator for &'a GenerationDemands {
 /// Discover names for lexical method lookup. Actual eligibility is checked on
 /// the requested family, before the ordinary solver discharges prerequisites.
 ///
-/// `Ok(None)` means that no `Derive` implementation can serve the type, so an
-/// operand of this type is an ordinary value. `Err` means that one can but its
-/// offers cannot be determined: the operand is refused where it is written.
+/// `Ok(None)` means that no `Derive` implementation is written for the type,
+/// so an operand of this type is an ordinary value. A provider whose bounds
+/// leave it nothing to offer is still a provider; it answers no goal. `Err`
+/// means that the offers of a provider cannot be determined: the operand is
+/// refused where it is written.
 pub(crate) fn provider_hints<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
@@ -269,10 +271,13 @@ pub(crate) fn provider_hints<'db>(
     if provider_ty.has_invalid(db) || provider_ty.has_var(db) {
         return Ok(None);
     }
-    let offers = match provider_search(db, scope, assumptions) {
-        Some(mut search) => search.headers(provider_ty)?,
-        None => Vec::new(),
+    let Some(mut search) = provider_search(db, scope, assumptions) else {
+        return Ok(None);
     };
+    let offers = search.headers(provider_ty)?;
+    if offers.is_empty() && !search.has_header_for(provider_ty) {
+        return Ok(None);
+    }
     let mut traits = IndexSet::default();
     let mut heads = Vec::new();
     let mut seen = IndexSet::default();
@@ -292,7 +297,7 @@ pub(crate) fn provider_hints<'db>(
             open = true;
         }
     }
-    Ok((open || !traits.is_empty()).then(|| ProviderHints {
+    Ok(Some(ProviderHints {
         traits: traits.into_iter().collect(),
         open,
         heads,

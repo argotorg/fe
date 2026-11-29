@@ -1,0 +1,36 @@
+// A `std` module with its own `abi::Sol`, `evm::EvmTarget` and `evm::Contract`
+// does not replace the library items that a contract, an event and a child use.
+mod std {
+    pub mod abi {
+        pub struct Sol {}
+    }
+    pub mod evm {
+        pub struct EvmTarget {}
+        pub trait Contract {}
+    }
+}
+
+#[event]
+struct Ev {
+    #[indexed]
+    a: u256,
+}
+
+msg M {
+    #[selector = sol("ping(uint256)")]
+    Ping { x: u256 } -> u256,
+}
+
+pub contract Child {
+    init() {}
+}
+
+pub contract C uses (log: mut Log, create: mut Create) {
+    recv M {
+        Ping { x } -> u256 uses (mut log, mut create) {
+            log.emit(Ev { a: x })
+            let _child = create.create<Child>(value: Wei::zero(), args: ())
+            x
+        }
+    }
+}
