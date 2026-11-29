@@ -5848,6 +5848,69 @@ pub fn user() -> usize { S::arity() }\n";
 }
 
 #[test]
+fn test_cli_scip_indexes_the_members_a_header_generates() {
+    // `S::ARITY` is written in a quotation and published into `S` by the
+    // header. The SCIP index defines it and refers to it from `user`, as the
+    // LSIF index does for the members it covers.
+    use protobuf::Message;
+
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path().join("app");
+    fs::create_dir_all(root.join("src")).expect("src dir");
+    fs::write(
+        root.join("fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("fe.toml");
+    let source = "use core::derive::DeriveInherent\n\
+use core::meta::{Code, Item, Record, field_count}\n\
+struct Count {}\n\
+impl DeriveInherent for Count {\n\
+    const fn derive(_ record: Record) -> Code<Item> {\n\
+        let n = field_count(record)\n\
+        quote { pub const ARITY: usize = ${n} }\n\
+    }\n\
+}\n\
+pub struct S { a: u256 }\n\
+impl S with (Count)\n\
+pub fn user() -> usize { S::ARITY }\n";
+    fs::write(root.join("src/lib.fe"), source).expect("lib.fe");
+    let root = root.to_str().expect("UTF-8 path");
+
+    let out = temp.path().join("out.scip");
+    let (output, exit_code) = run_fe_main(&["scip", root, "-o", out.to_str().expect("UTF-8")]);
+    assert_eq!(exit_code, 0, "fe scip failed:\n{output}");
+    let bytes = fs::read(&out).expect("read scip");
+    let index = scip::types::Index::parse_from_bytes(&bytes).expect("parse scip");
+
+    let definition = scip::types::SymbolRole::Definition as i32;
+    let mut defined = 0;
+    let mut referenced = 0;
+    for document in &index.documents {
+        for occurrence in &document.occurrences {
+            if !occurrence.symbol.contains("ARITY") {
+                continue;
+            }
+            if occurrence.symbol_roles & definition != 0 {
+                defined += 1;
+            } else {
+                referenced += 1;
+            }
+        }
+    }
+    assert_eq!(
+        (defined, referenced),
+        (1, 1),
+        "expected one definition of `ARITY` and one reference from `user`:\n{:?}",
+        index
+            .documents
+            .iter()
+            .flat_map(|d| d.symbols.iter().map(|s| s.symbol.clone()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn test_cli_test_unsafe_trust_does_not_trust_a_package_by_its_name() {
     // The package `evil` calls itself `std` in its fe.toml. A package is
     // trusted as `core` or `std` only if it is the embedded library or is
@@ -7701,6 +7764,132 @@ fn test_cli_workspace_reports_a_dependency_target_mismatch_before_any_provider_r
         );
         assert!(!output.contains("NotAProvider"), "{command}: {output}");
     }
+}
+
+#[test]
+fn test_cli_check_names_the_written_field_of_a_recv_arm_in_a_mutable_borrow_error() {
+    // `p: Inner { mut x }` binds the field under a made-up name. The note on
+    // the refused `mut x` names the field the arm wrote.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("recv_nested_mut.fe");
+    fs::write(
+        &path,
+        "#[abi]\n\
+pub struct Inner { pub x: u256 }\n\
+\n\
+msg M {\n\
+    #[selector = 1]\n\
+    Put { p: Inner } -> u256,\n\
+}\n\
+pub contract C {\n\
+    recv M {\n\
+        Put { p: Inner { mut x } } -> u256 {\n\
+            x += 1\n\
+            x\n\
+        }\n\
+    }\n\
+}\n",
+    )
+    .unwrap();
+    let (output, exit) = run_fe_main(&["check", path.to_str().unwrap()]);
+    assert_eq!(exit, 1, "{output}");
+    assert!(
+        output.contains("error[8-0066]: mutable borrow requires a mutable place"),
+        "{output}"
+    );
+    assert!(
+        output.contains("`p` does not provide mutable access"),
+        "{output}"
+    );
+    assert!(!output.contains('%'), "a made-up name is shown:\n{output}");
+}
+
+#[test]
+fn test_cli_check_workspace_reports_the_generation_errors_of_every_member() {
+    // Members `a` and `b` each name a type that is not a provider, `c` has a
+    // type error, and `d` has a working header and a type error of its own.
+    // Each is reported, and the exit code is the one of any failed check.
+    let temp = tempdir().unwrap();
+    fs::write(
+        temp.path().join("fe.toml"),
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"a\", \"b\", \"c\", \"d\"]\n",
+    )
+    .unwrap();
+    let header_source = |provider: &str| {
+        format!("struct {provider} {{}}\nstruct S {{ a: u256 }}\nimpl S with ({provider})\n")
+    };
+    let sources = [
+        ("a", header_source("NotAProviderA")),
+        ("b", header_source("NotAProviderB")),
+        ("c", "pub fn in_c() -> u256 { true }\n".to_string()),
+        (
+            "d",
+            "use core::derive::DeriveInherent\n\
+use core::meta::{Code, Item, Record}\n\
+struct Make {}\n\
+impl DeriveInherent for Make {\n\
+    const fn derive(_ record: Record) -> Code<Item> {\n\
+        quote { pub fn generated() -> u256 { 1 } }\n\
+    }\n\
+}\n\
+struct S { a: u256 }\n\
+impl S with (Make)\n\
+pub fn in_d() -> bool { S::generated() }\n"
+                .to_string(),
+        ),
+    ];
+    for (name, source) in sources {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+        fs::write(
+            temp.path().join(name).join("fe.toml"),
+            format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        fs::write(temp.path().join(name).join("src/lib.fe"), source).unwrap();
+    }
+
+    let (output, exit) = run_fe_main_in_dir(&["check"], temp.path());
+    assert_eq!(exit, 1, "{output}");
+    for provider in ["NotAProviderA", "NotAProviderB"] {
+        assert_eq!(
+            output
+                .matches(&format!("`{provider}` has no `impl DeriveInherent`"))
+                .count(),
+            1,
+            "the header error of {provider} is reported once:\n{output}"
+        );
+    }
+    assert_eq!(
+        output.matches("error[8-0000]").count(),
+        2,
+        "the type errors of c and of d, whose header is fine, are reported:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_check_refuses_two_impls_over_one_family_with_a_projection() {
+    // Both impls are for `Family<trait Rel<_::Item>>` and their bounds are
+    // satisfiable by `Holder`, so a type can match both headers.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("family_overlap.fe");
+    fs::write(
+        &path,
+        "trait Assoc {\n    type Item\n}\n\
+trait Rel<T> {}\n\
+trait Marker {}\n\
+struct Family<P: * -> Constraint> {}\n\
+struct Holder {}\n\
+impl Assoc for Holder {\n    type Item = u8\n}\n\
+impl<T: Assoc> Marker for Family<trait Rel<T::Item>> {}\n\
+impl<U: Assoc> Marker for Family<trait Rel<U::Item>> {}\n",
+    )
+    .unwrap();
+    let (output, exit) = run_fe_main(&["check", path.to_str().unwrap()]);
+    assert_eq!(exit, 1, "{output}");
+    assert!(
+        output.contains("error[5-0001]: conflicting trait implementations"),
+        "{output}"
+    );
 }
 
 #[test]

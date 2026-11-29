@@ -374,6 +374,18 @@ impl<'db> FuncParamName<'db> {
         IdentId::new(db, format!("%{}", label.data(db)))
     }
 
+    /// The field label that `destructured_field` made `name` from, which is the
+    /// name the author wrote. `None` for any other name, among them the `%0` of
+    /// a destructured parameter, which has no written name. A label is an
+    /// identifier and cannot begin with a digit, so the two never coincide.
+    pub fn written_field_label(db: &'db dyn HirDb, name: IdentId<'db>) -> Option<IdentId<'db>> {
+        let label = name.data(db).strip_prefix('%')?;
+        if label.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(IdentId::new(db, label))
+    }
+
     /// Whether `path` is the name of a destructured parameter or recv field,
     /// as the `let` that destructures it reads. Source cannot write such a
     /// path.

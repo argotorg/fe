@@ -125,3 +125,42 @@ fn the_selection_name_follows_as_across_comments_and_lines() {
         assert_eq!(item.selection_name().unwrap().text(), "Alt", "{source}");
     }
 }
+
+#[test]
+fn a_provider_header_after_as_reports_the_missing_name() {
+    // `with (` after `as` opens a provider header. The name is missing, and
+    // the header is still parsed, so nothing else is reported.
+    for source in [
+        "impl Produce for Subject as with (P)",
+        "impl Produce for Subject as with (P)\nfn after() {}",
+    ] {
+        let (green, errors) = parse_source_file(source, RecoveryMode::Recover);
+        let messages: Vec<_> = errors.iter().map(|error| error.msg()).collect();
+        assert_eq!(
+            messages,
+            vec!["expected a name for the impl after `as`"],
+            "{source}: {errors:?}"
+        );
+        let root = SyntaxNode::new_root(green);
+        assert_eq!(root.to_string(), source);
+        let item = root.descendants().find_map(ImplTrait::cast).unwrap();
+        assert!(item.selection_name().is_none(), "{source}");
+    }
+}
+
+#[test]
+fn an_impl_may_still_be_named_with() {
+    // Without a `(` after it, `with` is an ordinary name; a header may follow
+    // the name.
+    for (source, header) in [
+        ("impl Produce for Subject as with {}", false),
+        ("impl Produce for Subject as with with (P)", true),
+    ] {
+        let (green, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+        let root = SyntaxNode::new_root(green);
+        let item = root.descendants().find_map(ImplTrait::cast).unwrap();
+        assert_eq!(item.selection_name().unwrap().text(), "with", "{source}");
+        assert_eq!(item.item_list().is_none(), header, "{source}");
+    }
+}
