@@ -7553,6 +7553,32 @@ pub fn in_d() -> bool { S::generated() }\n"
 }
 
 #[test]
+fn test_cli_check_refuses_two_impls_over_one_family_with_a_projection() {
+    // Both impls are for `Family<trait Rel<_::Item>>` and their bounds are
+    // satisfiable by `Holder`, so a type can match both headers.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("family_overlap.fe");
+    fs::write(
+        &path,
+        "trait Assoc {\n    type Item\n}\n\
+trait Rel<T> {}\n\
+trait Marker {}\n\
+struct Family<P: * -> Constraint> {}\n\
+struct Holder {}\n\
+impl Assoc for Holder {\n    type Item = u8\n}\n\
+impl<T: Assoc> Marker for Family<trait Rel<T::Item>> {}\n\
+impl<U: Assoc> Marker for Family<trait Rel<U::Item>> {}\n",
+    )
+    .unwrap();
+    let (output, exit) = run_fe_main(&["check", path.to_str().unwrap()]);
+    assert_eq!(exit, 1, "{output}");
+    assert!(
+        output.contains("error[5-0001]: conflicting trait implementations"),
+        "{output}"
+    );
+}
+
+#[test]
 fn test_cli_check_locates_a_generation_error_by_line_and_column() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("bad_header.fe");
