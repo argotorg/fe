@@ -873,7 +873,7 @@ impl<'a, 'db> Visitor<'db> for WrittenNames<'a, 'db> {
             && let Some(name) = path.ident(db).to_opt()
         {
             let assumptions = enclosing_assumptions(db, scope);
-            if let Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty)) =
+            if let Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) =
                 resolve_path(db, parent, scope, assumptions, false)
                 && let Ok(found) =
                     find_associated_type(db, scope, Canonicalized::new(db, ty), name, assumptions)

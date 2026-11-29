@@ -814,7 +814,7 @@ fn header_provider_ty<'db>(
         true,
     )
     .map_err(|_| error(path_range, "cannot resolve the derive provider type".into()))?;
-    if let hir::analysis::name_resolution::PathRes::TyAlias(alias, _) = &resolved
+    if let hir::analysis::name_resolution::PathRes::TyAlias(alias, ..) = &resolved
         && !hir::analysis::name_resolution::is_scope_visible_from(db, alias.alias.scope(), scope)
     {
         return Err(error(
@@ -823,7 +823,7 @@ fn header_provider_ty<'db>(
         ));
     }
     let (hir::analysis::name_resolution::PathRes::Ty(provider_ty)
-    | hir::analysis::name_resolution::PathRes::TyAlias(_, provider_ty)) = resolved
+    | hir::analysis::name_resolution::PathRes::TyAlias(_, provider_ty, _)) = resolved
     else {
         return Err(error(
             path_range,

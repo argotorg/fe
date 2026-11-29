@@ -23,7 +23,7 @@ use super::owner::BodyOwner;
 use super::{
     BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, SemanticExprLowering, SumShapeOp, TyChecker,
     TypedBody, TypedBodyTables, ValuePathRef, callable::EffectProviderSpecialization,
-    stmt::ForLoopPlan,
+    const_requirements::PathRequirements, stmt::ForLoopPlan,
 };
 use crate::analysis::ty::pattern_ir::{
     PatternAnalysisStatus, PatternStore, ValidatedPat, ValidatedPatId,
@@ -265,6 +265,12 @@ pub(crate) struct TyCheckEnv<'db> {
     /// passed through, each with the span of the expression or pattern whose
     /// path it is.
     path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+
+    /// The bounds of the alias parameters that resolving the body's paths
+    /// passed through, on their arguments, each with the span of the
+    /// expression or pattern whose path it is. They are checked once
+    /// inference has found the arguments it supplies.
+    path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
 }
 
 /// What a trait's default checked for an implementation reads its names
@@ -466,6 +472,7 @@ impl<'db> TyCheckEnv<'db> {
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
             path_applications: Vec::new(),
+            path_bounds: Vec::new(),
         };
 
         env.enter_scope(body.expr(db));
@@ -839,23 +846,38 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
-    pub(super) fn register_path_applications(
+    pub(super) fn register_path_requirements(
         &mut self,
         site: DynLazySpan<'db>,
-        applications: impl IntoIterator<Item = TyId<'db>>,
+        requirements: PathRequirements<'db>,
     ) {
-        // An application a path passes through is a type the checker takes from
-        // its scope, so in a default checked for an implementation it is the
-        // implementation's (`instantiate_scope_ty`).
+        let PathRequirements {
+            applications,
+            bounds,
+        } = requirements;
+        // An application a path passes through, and an alias bound on its
+        // arguments, are taken from the checker's scope, so in a default
+        // checked for an implementation they are the implementation's
+        // (`instantiate_scope_ty`).
         let applications: Vec<_> = applications
             .into_iter()
             .map(|application| self.instantiate_scope_ty(application))
+            .collect();
+        let bounds: Vec<_> = bounds
+            .into_iter()
+            .filter_map(|bound| self.instantiate_scope_goal(bound))
             .collect();
         self.path_applications.extend(
             applications
                 .into_iter()
                 .map(|application| (site.clone(), application)),
         );
+        self.path_bounds
+            .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
+    }
+
+    pub(super) fn take_path_bounds(&mut self) -> Vec<(DynLazySpan<'db>, TraitInstId<'db>)> {
+        std::mem::take(&mut self.path_bounds)
     }
 
     pub(super) fn register_for_loop_plan(&mut self, stmt: StmtId, plan: ForLoopPlan<'db>) {
@@ -2155,6 +2177,20 @@ impl<'db> TyCheckEnv<'db> {
             Ok(ty) => normalize_ty(self.db, ty, self.scope(), self.assumptions),
             Err(_) => TyId::invalid(self.db, InvalidCause::Other),
         }
+    }
+
+    /// A bound the body's scope gives, instantiated as `instantiate_scope_ty`
+    /// instantiates a type. A bound that does not instantiate names a
+    /// parameter outside the substitution; it is dropped, as a type naming
+    /// one becomes invalid.
+    pub(super) fn instantiate_scope_goal(
+        &self,
+        goal: TraitInstId<'db>,
+    ) -> Option<TraitInstId<'db>> {
+        let Some(inherited) = &self.scope_subst else {
+            return Some(goal);
+        };
+        substitute_complete(self.db, goal, &inherited.sigma).ok()
     }
 
     /// The bounds the names of the body resolve under: the assumptions of the
