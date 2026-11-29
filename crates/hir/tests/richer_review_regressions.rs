@@ -83,7 +83,7 @@ fn output_request(source: &str, plan: FrozenGenerationRequest) -> String {
     diagnostics
 }
 
-const PRELUDE: &str = "use core::meta::{Code, Item, Record, Expr, Pat, field, field_type, type_is, field_count, variant_count, variant}\nstruct Pair { value: u256 }\n";
+const PRELUDE: &str = "use core::meta::{Code, Item, Record, Expr, Pat, field, field_type, field_count, variant_count, variant}\nstruct Pair { value: u256 }\n";
 
 #[test]
 fn item_constants_and_nested_impl_members_are_not_dropped() {
@@ -97,30 +97,6 @@ fn item_constants_and_nested_impl_members_are_not_dropped() {
                 fn generated() -> u256 {{ Pair::selected() + via<Pair>() + GENERATED }} }}
         }}");
     assert!(output(&source, "Pair").is_empty());
-}
-
-#[test]
-fn binder_patterns_are_charged_for_the_patterns_they_expand_into() {
-    let wide = |arms: usize| {
-        let fields = (0..200)
-            .map(|index| format!("f{index}: u256"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let arm_list = "${pattern} => true\n".repeat(arms);
-        format!(
-            "use core::meta::{{Code, Item, Record, binders}}\nstruct Wide {{ {fields} }}\n
-            const fn make(_ record: Record) -> Code<Item> {{ let pattern = binders(record, 0)\n
-                quote {{ fn generated(_ wide: Wide) -> bool {{ match wide {{ {arm_list} }} }} }}
-            }}"
-        )
-    };
-    // Each use of the binder pattern is copied into a record pattern with a
-    // binding for each of the 200 fields: 10 uses are about 2000 nodes.
-    request(&wide(10), "Wide").expect("a few uses stay within the expanded node limit");
-    // 30 uses are about 6000 nodes although the quotation itself is small.
-    let refusal =
-        request(&wide(30), "Wide").expect_err("expanded binder patterns exceed the limit");
-    assert!(refusal.contains("expanded AST node limit"), "{refusal}");
 }
 
 #[test]
@@ -142,7 +118,7 @@ fn opened_names_require_a_lexically_enclosing_binder_at_each_use() {
 }
 
 #[test]
-fn reflection_rejects_wrong_record_kinds_and_unsupported_type_is_candidates() {
+fn reflection_rejects_wrong_record_kinds() {
     for (target, expression, expected) in [
         (
             "Pair",
@@ -159,16 +135,6 @@ fn reflection_rejects_wrong_record_kinds_and_unsupported_type_is_candidates() {
             "variant_count(variant(record, 0))",
             "variant_count requires a whole",
         ),
-        (
-            "Pair",
-            "if type_is<Pair>(field_type(field(record, 0))) { 1 } else { 0 }",
-            "type_is supports only bool, u64, and u256",
-        ),
-        (
-            "Pair",
-            "if type_is<u8>(field_type(field(record, 0))) { 1 } else { 0 }",
-            "type_is supports only bool, u64, and u256",
-        ),
     ] {
         let source = format!(
             "{PRELUDE} enum Choice {{ One(u256) }}\n const fn make(_ record: Record) -> Code<Item> {{ let n: usize = {expression}\n quote {{ fn result() -> usize {{ ${{n}} }} }} }}"
@@ -176,10 +142,6 @@ fn reflection_rejects_wrong_record_kinds_and_unsupported_type_is_candidates() {
         let error = request(&source, target).unwrap_err();
         assert!(error.contains(expected), "{error}");
     }
-    let source = format!(
-        "{PRELUDE} type Count = u256\n const fn make(_ record: Record) -> Code<Item> {{ let yes = type_is<Count>(field_type(field(record, 0)))\n quote {{ fn result() -> bool {{ ${{yes}} }} }} }}"
-    );
-    assert!(output(&source, "Pair").is_empty());
 }
 
 #[test]
@@ -541,53 +503,6 @@ fn bare_pattern_names_bind_open_names_as_pattern_checking_resolves_them() {
             "{constant}: {diags}"
         );
     }
-}
-
-#[test]
-fn or_pattern_arms_allow_splicing_same_binder_group_per_arm() {
-    let per_arm = r#"use core::meta::{Code, Item, Record, binders, variant}
-enum Flag {
-    A,
-    B,
-}
-const fn make(_ r: Record) -> Code<Item> {
-    let a = variant(r, 0)
-    let pat_b = binders(a, 0)
-    quote {
-        fn has_a(_ pair: (Flag, Flag)) -> bool {
-            match pair {
-                (${pat_b}, _) | (_, ${pat_b}) => true
-                _ => false
-            }
-        }
-    }
-}
-"#;
-    let diags = output(per_arm, "Flag");
-    assert!(diags.is_empty(), "{diags}");
-
-    let duplicate_in_same_arm = r#"use core::meta::{Code, Item, Record, binders, variant}
-enum Flag {
-    A,
-    B,
-}
-const fn make(_ r: Record) -> Code<Item> {
-    let a = variant(r, 0)
-    let pat_b = binders(a, 0)
-    quote {
-        fn both_a(_ pair: (Flag, Flag)) -> bool {
-            match pair {
-                (${pat_b}, ${pat_b}) | _ => true
-            }
-        }
-    }
-}
-"#;
-    let diags = output(duplicate_in_same_arm, "Flag");
-    assert!(
-        diags.contains("binder group already bound in an enclosing pattern"),
-        "{diags}"
-    );
 }
 
 #[test]

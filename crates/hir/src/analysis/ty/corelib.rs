@@ -175,8 +175,6 @@ fn presence_traits_of<'db>(
 /// The traits of core whose methods a reflection primitive calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReflectionCallback {
-    /// `core::meta::FieldQuery`, called by `query_field`.
-    FieldQuery,
     /// `core::meta::FieldInit`, called by `construct`.
     FieldInit,
 }
@@ -192,9 +190,7 @@ pub(crate) fn reflection_callback_trait<'db>(
     if trait_.scope().top_mod(db).ingot(db).kind(db) != IngotKind::Core {
         return None;
     }
-    if resolve_lib_trait_path(db, trait_.scope(), "core::meta::FieldQuery") == Some(trait_) {
-        Some(ReflectionCallback::FieldQuery)
-    } else if resolve_lib_trait_path(db, trait_.scope(), "core::meta::FieldInit") == Some(trait_) {
+    if resolve_lib_trait_path(db, trait_.scope(), "core::meta::FieldInit") == Some(trait_) {
         Some(ReflectionCallback::FieldInit)
     } else {
         None
@@ -396,14 +392,10 @@ pub(crate) enum CtfeExternIntrinsic {
     MetaFieldTypes,
     MetaTypeRef,
     MetaFieldIsIndexed,
-    MetaBinders,
-    MetaBinderAt,
     MetaConstruct,
     MetaForEachField,
     MetaVariantCount,
     MetaVariant,
-    MetaTypeIs,
-    MetaQueryField,
     MetaEmpty,
     SizeOf,
     StorageSlots,
@@ -473,10 +465,6 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::MetaTypeRef)
     } else if lib_func_matches(db, func, "core::meta::field_is_indexed") {
         Some(CtfeExternIntrinsic::MetaFieldIsIndexed)
-    } else if lib_func_matches(db, func, "core::meta::binders") {
-        Some(CtfeExternIntrinsic::MetaBinders)
-    } else if lib_func_matches(db, func, "core::meta::binder_at") {
-        Some(CtfeExternIntrinsic::MetaBinderAt)
     } else if lib_func_matches(db, func, "core::meta::construct") {
         Some(CtfeExternIntrinsic::MetaConstruct)
     } else if lib_func_matches(db, func, "core::meta::for_each_field") {
@@ -485,10 +473,6 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::MetaVariantCount)
     } else if lib_func_matches(db, func, "core::meta::variant") {
         Some(CtfeExternIntrinsic::MetaVariant)
-    } else if lib_func_matches(db, func, "core::meta::type_is") {
-        Some(CtfeExternIntrinsic::MetaTypeIs)
-    } else if lib_func_matches(db, func, "core::meta::query_field") {
-        Some(CtfeExternIntrinsic::MetaQueryField)
     } else if lib_func_matches(db, func, "core::meta::empty") {
         Some(CtfeExternIntrinsic::MetaEmpty)
     } else if lib_func_matches(db, func, "core::intrinsic::size_of") {
