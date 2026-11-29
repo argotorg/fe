@@ -153,7 +153,6 @@ pub(super) struct BodyCtxt<'ctxt, 'db> {
     pub(super) conds: NodeStore<CondId, Partial<Cond>>,
     pub(super) pats: NodeStore<PatId, Partial<Pat<'db>>>,
     pub(super) source_map: BodySourceMap,
-    pub(super) active_binder_groups: Vec<(common::generation::FrozenRecordRef, usize)>,
     pub(super) local_binders: Vec<LocalBinder<'db>>,
     /// How many quotations were active where this body began.
     base_frames: usize,
@@ -536,7 +535,6 @@ impl<'ctxt, 'db> BodyCtxt<'ctxt, 'db> {
             conds: NodeStore::new(),
             pats: NodeStore::new(),
             source_map: BodySourceMap::default(),
-            active_binder_groups: Vec::new(),
             local_binders: Vec::new(),
             base_frames,
             spliced: Vec::new(),
