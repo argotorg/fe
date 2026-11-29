@@ -1558,6 +1558,8 @@ impl<'db> TyChecker<'db> {
             return self.accept_cast(expr, from, to);
         }
 
+        let from_leaf = self.peel_transparent_newtypes(from);
+        let to_leaf = self.peel_transparent_newtypes(to);
         let literal = match inner_expr.data(self.db, self.body()) {
             Partial::Present(Expr::Lit(LitKind::Int(integer))) => Some((*integer, false)),
             Partial::Present(Expr::Un(inner, UnOp::Minus)) => {
@@ -1568,9 +1570,8 @@ impl<'db> TyChecker<'db> {
             }
             _ => None,
         };
-        if let Some((int_id, negative)) = literal {
+        let literal = if let Some((int_id, negative)) = literal {
             let value = int_id.data(self.db);
-            let leaf = self.peel_transparent_newtypes(to);
             if !negative
                 && to.is_string(self.db)
                 && self.int_literal_fits_in_ty(value, TyId::u256(self.db))
@@ -1579,67 +1580,90 @@ impl<'db> TyChecker<'db> {
                 return self.accept_cast(expr, from, to);
             }
 
+            // Unify the literal's type variable with the target leaf type, or
+            // with a word for a target no literal converts to, so it doesn't
+            // remain unresolved and report a spurious "type annotation needed".
+            // A negated literal takes the signed word, which holds it.
+            let leaf_or_word = if to_leaf.is_integral(self.db) {
+                to_leaf
+            } else if negative {
+                TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::I256)))
+            } else {
+                TyId::u256(self.db)
+            };
+            let _ = self.table.unify(from, leaf_or_word);
             if if negative {
                 self.negated_int_literal_fits_in_ty(value, to)
             } else {
                 self.int_literal_fits_in_ty(value, to)
             } {
-                // Unify the literal's type variable with the target leaf type
-                // so it doesn't remain unresolved.
-                let _ = self.table.unify(from, leaf);
                 return self.accept_cast(expr, from, to);
             }
-
-            // Unify to prevent a spurious "type annotation needed" error.
-            let _ = self.table.unify(from, leaf);
-            let diag = BodyDiag::InvalidCast {
-                primary: expr.span(self.body()).into(),
-                from,
-                to,
-                hint: Some(format!(
-                    "integer literal `{}{}` is not representable in `{}`",
-                    if negative { "-" } else { "" },
-                    value,
-                    leaf.pretty_print(self.db),
-                )),
-            };
-            self.push_diag(diag);
-            return ExprProp::invalid(self.db);
-        }
-
-        // Fail if the source type is unknown.
-        if from.base_ty(self.db).is_ty_var(self.db) {
-            let diag = BodyDiag::TypeMustBeKnown(inner_expr.span(self.body()).into());
-            self.push_diag(diag);
-            return ExprProp::invalid(self.db);
-        }
-
-        if self.is_lossless_cast(from, to)
-            || self.is_provably_lossless_cast_expr(inner_expr, from, to)
-        {
-            return self.accept_cast(expr, from, to);
-        }
-
-        // Check if the cast failed due to invisible struct fields.
-        let hint = if self.newtype_field_hidden(from) || self.newtype_field_hidden(to) {
-            Some("cast is not allowed because the struct field is not `pub`".to_string())
-        } else if from.as_ptr(self.db).is_some() && to.as_ptr(self.db).is_some() {
-            Some("a pointer cannot change its address space".to_string())
-        } else if from.as_ptr(self.db).is_some() || to.as_ptr(self.db).is_some() {
-            Some(
-                "a memory pointer converts only to and from its `usize` address, and a state \
-                 pointer to and from its `u256` slot or offset"
-                    .to_string(),
-            )
+            Some((value, negative))
         } else {
             None
+        };
+
+        if literal.is_none() {
+            // Fail if the source type is unknown.
+            if from.base_ty(self.db).is_ty_var(self.db) {
+                let diag = BodyDiag::TypeMustBeKnown(inner_expr.span(self.body()).into());
+                self.push_diag(diag);
+                return ExprProp::invalid(self.db);
+            }
+
+            if self.is_lossless_cast(from, to)
+                || self.is_provably_lossless_cast_expr(inner_expr, from, to)
+            {
+                return self.accept_cast(expr, from, to);
+            }
+        }
+
+        // Only a conversion between integers can fail for being lossy; any
+        // other failing cast is one `as` has no rule for.
+        let db = self.db;
+        let lossy = from_leaf.is_integral(db) && to_leaf.is_integral(db);
+        let note = if let Some((value, negative)) = literal
+            && to_leaf.is_integral(db)
+        {
+            format!(
+                "integer literal `{}{value}` is not representable in `{}`",
+                if negative { "-" } else { "" },
+                to_leaf.pretty_print(db),
+            )
+        } else if self.newtype_field_hidden(from) || self.newtype_field_hidden(to) {
+            "cast is not allowed because the struct field is not `pub`".to_string()
+        } else if lossy {
+            "try using `.downcast()` for checked narrowing/sign changes, or \
+             `.downcast_truncate()` / `.downcast_saturate()` / `.downcast_unchecked()`"
+                .to_string()
+        } else if from_leaf.as_ptr(db).is_some() && to_leaf.as_ptr(db).is_some() {
+            "a pointer cannot change its address space".to_string()
+        } else if from_leaf.as_ptr(db).is_some() || to_leaf.as_ptr(db).is_some() {
+            "a memory pointer converts only to and from its `usize` address, and a state \
+             pointer to and from its `u256` slot or offset"
+                .to_string()
+        } else if from_leaf.is_string(db) || to_leaf.is_string(db) {
+            "a `String` converts only to and from `u256`".to_string()
+        } else if from_leaf.is_unit_variant_only_enum(db) && to_leaf.is_integral(db) {
+            format!(
+                "`as` does not convert `{}`: a fieldless enum has no integer conversion; use a \
+                 `match` to map its variants to values",
+                from_leaf.pretty_print(db),
+            )
+        } else if !(from_leaf.is_integral(db) || from_leaf.is_bool(db)) {
+            format!("`as` does not convert `{}`", from_leaf.pretty_print(db))
+        } else {
+            // An integer or `bool` source converts to any integer.
+            format!("`as` does not convert to `{}`", to_leaf.pretty_print(db))
         };
 
         let diag = BodyDiag::InvalidCast {
             primary: expr.span(self.body()).into(),
             from,
             to,
-            hint,
+            lossy,
+            note,
         };
         self.push_diag(diag);
         ExprProp::invalid(self.db)
@@ -3016,6 +3040,22 @@ impl<'db> TyChecker<'db> {
         {
             self.push_diag(BodyDiag::CallReturnTypeConstFault {
                 call,
+                fault: Box::new(fault),
+            });
+        }
+    }
+
+    /// A field's type with the initializer's generic arguments filled in can
+    /// hold a const that fails to evaluate only now, such as `[u256; N - 1]`
+    /// at `N = 0`. The failure leaves an invalid type, which matches any
+    /// value. Report it instead.
+    fn report_field_const_fault(&mut self, field_ty: TyId<'db>, field: DynLazySpan<'db>) {
+        if let Some(cause) = first_invalid_ty_cause(self.db, field_ty)
+            && cause.const_eval_fault().is_some()
+            && let Some(fault) = diag_from_invalid_cause(field.clone(), &cause)
+        {
+            self.push_diag(BodyDiag::FieldTypeConstFault {
+                field,
                 fault: Box::new(fault),
             });
         }
@@ -5042,7 +5082,7 @@ impl<'db> TyChecker<'db> {
             ResolvedPathInBody::Invalid => ExprProp::invalid(self.db),
 
             ResolvedPathInBody::Reso(reso) => match reso {
-                PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => {
+                PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
                     if let Some(const_ty_ty) = ty.const_ty_ty(self.db) {
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::TypeConst(ty));
@@ -5435,7 +5475,7 @@ impl<'db> TyChecker<'db> {
         };
 
         match reso {
-            PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => {
+            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
                 // Use the expected type to constrain the record's generic args
                 // before checking fields.
                 let snapshot = self.snapshot_state();
@@ -5537,10 +5577,14 @@ impl<'db> TyChecker<'db> {
 
         for (i, field) in fields.iter().enumerate() {
             let label = field.label_eagerly(rec_checker.tc.db, rec_checker.tc.body());
-            let field_span = span.clone().field(i).into();
+            let field_span: DynLazySpan<'db> = span.clone().field(i).into();
 
-            let expected = match rec_checker.feed_label(label, field_span) {
-                Ok(ty) => ty,
+            let expected = match rec_checker.feed_label(label, field_span.clone()) {
+                Ok(ty) => {
+                    let ty = rec_checker.tc.normalize_ty(ty);
+                    rec_checker.tc.report_field_const_fault(ty, field_span);
+                    ty
+                }
                 Err(diag) => {
                     rec_checker.tc.push_diag(diag);
                     TyId::invalid(rec_checker.tc.db, InvalidCause::Other)

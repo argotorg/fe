@@ -200,10 +200,10 @@ impl Tier {
 /// module.
 #[salsa::tracked]
 pub fn ingot_has_generated_items<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> bool {
-    let inputs = db.generation_inputs();
-    let functions = inputs.functions(db);
-    let requests = inputs.requests(db);
-    if functions.is_empty() && requests.is_empty() {
+    // An embedded ingot reads only the high-durability plans, so that a
+    // change to the user's plans leaves its result verified.
+    let builtin = common::stdlib::is_embedded_builtin(ingot.base(db));
+    if db.generation_inputs().is_empty_for(db, builtin) {
         return false;
     }
     ingot
