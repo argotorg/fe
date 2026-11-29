@@ -1996,6 +1996,39 @@ const RESULT: u256 = run()
 }
 
 #[test]
+fn scoped_provider_without_a_function_is_refused_at_its_opening() {
+    let source = r#"use core::derive::Derive
+use core::meta::{Record, Code, Item, empty}
+trait Marker {}
+struct Pair {}
+struct Provider {}
+impl Derive<trait Marker> for Provider {
+    const fn derive(_ record: Record) -> Code<Item> { empty<Item>() }
+}
+fn need<T: Marker>() {}
+fn run() { with (Provider) { need<Pair>() } }
+"#;
+    let (db, file) = input(source);
+    let error = prepare_file(&db, file)
+        .err()
+        .expect("an output without a function template is refused");
+    assert_eq!(error.cause, "bounded derive requires one function template");
+    let opening = source.find("with (Provider)").unwrap();
+    let range = usize::from(error.range.start())..usize::from(error.range.end());
+    assert!(
+        !range.is_empty()
+            && opening <= range.start
+            && range.end <= opening + "with (Provider)".len(),
+        "the refusal must lie in the `with` that asked for the provider: {range:?}"
+    );
+    let located = error.located(&db);
+    assert!(
+        located.ends_with(":10:18: bounded derive requires one function template"),
+        "{located}"
+    );
+}
+
+#[test]
 fn ambiguous_implementation_operand_refuses_before_provider_execution() {
     for header in ["Collision, Provider", "Provider, Collision"] {
         let source = r#"
