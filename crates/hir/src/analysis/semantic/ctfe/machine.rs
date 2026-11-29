@@ -1905,8 +1905,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 | CtfeExternIntrinsic::MetaField
                 | CtfeExternIntrinsic::MetaFieldType
                 | CtfeExternIntrinsic::MetaTypeRef
-                | CtfeExternIntrinsic::MetaBinders
-                | CtfeExternIntrinsic::MetaBinderAt
                 | CtfeExternIntrinsic::MetaQueryField
                 | CtfeExternIntrinsic::MetaEmpty),
             ) => {
@@ -2155,99 +2153,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     SemConstValue::Meta {
                         ty: result_ty,
                         value: crate::core::meta::MetaValue::FieldType(*field),
-                    },
-                );
-                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
-                    .map_err(|message| CtfeError::InvalidOperation {
-                        origin,
-                        message: message.into(),
-                    })?;
-                Ok(CtfeConstValue::concrete(self.db, verified))
-            }
-            CtfeExternIntrinsic::MetaBinders => {
-                let [arg, group] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let value = arg.materialize(self.db);
-                let SemConstValue::Meta {
-                    value: crate::core::meta::MetaValue::Record(input),
-                    ..
-                } = value.value(self.db)
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "binders requires a compiler-issued Record".into(),
-                    }
-                    .into());
-                };
-                let group = self
-                    .expect_int(group.clone(), origin)?
-                    .to_usize()
-                    .ok_or(CtfeError::OutOfBounds { origin })?;
-                let code = crate::core::meta::ItemCode::variant_binders(*input, group);
-                let value = SemConstId::new(
-                    self.db,
-                    SemConstValue::ItemCode {
-                        ty: result_ty,
-                        code,
-                    },
-                );
-                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
-                    .map_err(|message| CtfeError::InvalidOperation {
-                        origin,
-                        message: message.into(),
-                    })?;
-                Ok(CtfeConstValue::concrete(self.db, verified))
-            }
-            CtfeExternIntrinsic::MetaBinderAt => {
-                let [pattern, field] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let pattern = pattern.materialize(self.db);
-                let SemConstValue::ItemCode { code, .. } = pattern.value(self.db) else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "binder_at requires a compiler-issued binder pattern".into(),
-                    }
-                    .into());
-                };
-                let crate::core::meta::CodeData::VariantBinders { record, group } = code.data()
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "binder_at requires a compiler-issued binder pattern".into(),
-                    }
-                    .into());
-                };
-                let field_val = field.materialize(self.db);
-                let SemConstValue::Meta {
-                    value: crate::core::meta::MetaValue::Field(field_ref),
-                    ..
-                } = field_val.value(self.db)
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "binder_at requires a compiler-issued Field".into(),
-                    }
-                    .into());
-                };
-                if field_ref.record() != *record {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "`.at` field belongs to another owner or variant".into(),
-                    }
-                    .into());
-                }
-                let code = crate::core::meta::ItemCode::variant_binder_field(
-                    *record,
-                    *group,
-                    field_ref.index(),
-                );
-                let value = SemConstId::new(
-                    self.db,
-                    SemConstValue::ItemCode {
-                        ty: result_ty,
-                        code,
                     },
                 );
                 let verified = VerifiedConstValueId::from_complete_execution(self.db, value)

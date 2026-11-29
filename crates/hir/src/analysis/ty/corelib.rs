@@ -376,8 +376,6 @@ pub(crate) enum CtfeExternIntrinsic {
     MetaField,
     MetaFieldType,
     MetaTypeRef,
-    MetaBinders,
-    MetaBinderAt,
     MetaVariantCount,
     MetaVariant,
     MetaTypeIs,
@@ -447,10 +445,6 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::MetaFieldType)
     } else if lib_func_matches(db, func, "core::meta::type_ref") {
         Some(CtfeExternIntrinsic::MetaTypeRef)
-    } else if lib_func_matches(db, func, "core::meta::binders") {
-        Some(CtfeExternIntrinsic::MetaBinders)
-    } else if lib_func_matches(db, func, "core::meta::binder_at") {
-        Some(CtfeExternIntrinsic::MetaBinderAt)
     } else if lib_func_matches(db, func, "core::meta::variant_count") {
         Some(CtfeExternIntrinsic::MetaVariantCount)
     } else if lib_func_matches(db, func, "core::meta::variant") {

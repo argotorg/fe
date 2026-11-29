@@ -133,15 +133,6 @@ pub enum FrozenCode {
     Empty {
         kind: FrozenCodeKind,
     },
-    VariantBinders {
-        record: FrozenRecordRef,
-        group: usize,
-    },
-    VariantBinderField {
-        record: FrozenRecordRef,
-        group: usize,
-        field_index: usize,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

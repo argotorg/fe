@@ -18,15 +18,10 @@ impl Copy for FieldType {}
 pub struct Code<K> { seal: bool }
 impl<K> Copy for Code<K> {}
 
-/// A pattern fragment, including compiler-issued variant binders.
+/// A pattern fragment.
 pub struct Pat {}
 /// A list of match arms, spliced into a quoted match.
 pub struct Arm {}
-
-impl Code<Pat> {
-    /// Reference a field bound by this pattern, within the arm that binds it.
-    pub const fn at(self, _ field: Field) -> Code<Expr> { binder_at(self, field) }
-}
 
 /// An expression fragment.
 pub struct Expr {}
@@ -43,12 +38,6 @@ pub trait FieldQuery<R> {
 }
 
 extern {
-    /// Make a variant pattern that binds its complete payload. The group index
-    /// distinguishes binder sets for the same variant (for example left and
-    /// right operands). The compiler rejects binding the same group within an
-    /// enclosing group scope and rejects field references outside its arm.
-    pub const fn binders(_ payload: Record, _ group: usize) -> Code<Pat>
-    const fn binder_at(_ pattern: Code<Pat>, _ field: Field) -> Code<Expr>
     /// Count variants of a whole compiler-issued enum input. Structs and
     /// already selected payloads reject.
     pub const fn variant_count(_ record: Record) -> usize

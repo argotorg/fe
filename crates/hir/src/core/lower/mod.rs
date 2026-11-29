@@ -439,14 +439,6 @@ pub(super) enum RecordSyntax {
     MsgVariant(ast::MsgVariant),
 }
 
-/// The fields of a struct or of one enum variant, named as lowering names
-/// them: tuple struct fields by position, tuple variant fields by count.
-pub(super) enum AuthoredFields<'db> {
-    Unit,
-    Tuple(usize),
-    Named(Vec<Partial<IdentId<'db>>>),
-}
-
 impl<'db> AuthoredRecord<'db> {
     pub(super) fn name(&self, db: &'db dyn HirDb) -> Partial<IdentId<'db>> {
         let name = match &self.syntax {
@@ -473,40 +465,34 @@ impl<'db> AuthoredRecord<'db> {
         e.variants()?.into_iter().nth(index)
     }
 
-    /// Whether the record is a struct declared with positional fields.
-    pub(super) fn is_tuple_struct(&self) -> bool {
-        matches!(&self.syntax, RecordSyntax::Struct(s)
-            if s.fields().is_some_and(|fields| fields.is_tuple()))
-    }
-
-    /// The struct's fields, or variant `variant`'s; `None` when the reference
-    /// does not name fields of this record.
-    pub(super) fn fields(
+    /// The labels of the struct's fields, or of variant `variant`'s, named as
+    /// lowering names them: tuple struct fields by position. `None` when the
+    /// reference does not name fields that have labels: a tuple variant's
+    /// fields have none.
+    pub(super) fn field_labels(
         &self,
         db: &'db dyn HirDb,
         variant: Option<usize>,
-    ) -> Option<AuthoredFields<'db>> {
+    ) -> Option<Vec<Partial<IdentId<'db>>>> {
         let labels = |fields: Vec<ast::RecordFieldDef>, is_tuple: bool| {
-            AuthoredFields::Named(
-                fields
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, field)| {
-                        if is_tuple {
-                            Partial::Present(IdentId::new(db, index.to_string()))
-                        } else {
-                            field
-                                .name()
-                                .map(|name| IdentId::new(db, name.text().to_string()))
-                                .into()
-                        }
-                    })
-                    .collect(),
-            )
+            fields
+                .into_iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    if is_tuple {
+                        Partial::Present(IdentId::new(db, index.to_string()))
+                    } else {
+                        field
+                            .name()
+                            .map(|name| IdentId::new(db, name.text().to_string()))
+                            .into()
+                    }
+                })
+                .collect()
         };
         let named = |list: Option<ast::RecordFieldDefList>| {
             let Some(list) = list else {
-                return AuthoredFields::Named(Vec::new());
+                return Vec::new();
             };
             let is_tuple = list.is_tuple();
             labels(list.into_iter().collect(), is_tuple)
@@ -516,11 +502,11 @@ impl<'db> AuthoredRecord<'db> {
             (RecordSyntax::MsgVariant(v), None) => {
                 Some(labels(v.params().into_iter().flatten().collect(), false))
             }
-            (RecordSyntax::Enum(_), Some(index)) => Some(match self.variant(index)?.kind() {
-                ast::VariantKind::Unit => AuthoredFields::Unit,
-                ast::VariantKind::Tuple(tuple) => AuthoredFields::Tuple(tuple.into_iter().count()),
-                ast::VariantKind::Record(fields) => named(Some(fields)),
-            }),
+            (RecordSyntax::Enum(_), Some(index)) => match self.variant(index)?.kind() {
+                ast::VariantKind::Unit => Some(Vec::new()),
+                ast::VariantKind::Tuple(_) => None,
+                ast::VariantKind::Record(fields) => Some(named(Some(fields))),
+            },
             _ => None,
         }
     }
@@ -920,25 +906,12 @@ impl<'db> FileLowerCtxt<'db> {
         };
         let db = self.db();
         let record = self.authored_record(&field_ref.record);
-        match record.fields(db, field_ref.record.variant_index) {
-            Some(AuthoredFields::Named(names)) => match names.get(field_ref.index) {
-                Some(name) => *name,
-                None => {
-                    self.record_generation_error(
-                        range,
-                        "invalid field splice in record field label",
-                    );
-                    Partial::Absent
-                }
-            },
-            Some(AuthoredFields::Tuple(_)) => {
-                self.record_generation_error(
-                    range,
-                    "tuple variant field cannot be used as a named record field label",
-                );
-                Partial::Absent
-            }
-            _ => {
+        match record
+            .field_labels(db, field_ref.record.variant_index)
+            .and_then(|labels| labels.get(field_ref.index).copied())
+        {
+            Some(label) => label,
+            None => {
                 self.record_generation_error(range, "invalid field splice in record field label");
                 Partial::Absent
             }
@@ -957,18 +930,12 @@ impl<'db> FileLowerCtxt<'db> {
         };
         let db = self.db();
         let record = self.authored_record(&field_ref.record);
-        let res: Partial<FieldIndex<'db>> =
-            match record.fields(db, field_ref.record.variant_index) {
-                Some(AuthoredFields::Named(names)) => names
-                    .get(field_ref.index)
-                    .and_then(|name| name.to_opt())
-                    .map(FieldIndex::Ident)
-                    .into(),
-                Some(AuthoredFields::Tuple(_)) => Partial::Present(FieldIndex::Index(
-                    IntegerId::new(db, BigUint::from(field_ref.index)),
-                )),
-                _ => Partial::Absent,
-            };
+        let res: Partial<FieldIndex<'db>> = record
+            .field_labels(db, field_ref.record.variant_index)
+            .and_then(|labels| labels.get(field_ref.index).copied())
+            .and_then(|label| label.to_opt())
+            .map(FieldIndex::Ident)
+            .into();
         if res.to_opt().is_none() {
             self.record_generation_error(range, "invalid field splice in field projection");
         }

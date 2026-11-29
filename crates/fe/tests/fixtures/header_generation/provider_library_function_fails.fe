@@ -1,0 +1,18 @@
+use core::derive::DeriveInherent
+use core::fixed::UFixed
+use core::meta::{Record, Code, Item}
+
+struct BigScale {}
+impl DeriveInherent for BigScale {
+    const fn derive(_ r: Record) -> Code<Item> {
+        // `from_int` overflows inside the embedded `core`; the failure belongs
+        // at this call.
+        let scaled = UFixed<18>::from_int(1 << 200)
+        quote {
+            pub fn one(self) -> u256 { 1 }
+        }
+    }
+}
+
+struct S { a: u256 }
+impl S with (BigScale)
