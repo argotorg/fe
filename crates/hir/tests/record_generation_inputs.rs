@@ -296,30 +296,18 @@ fn forged_field_and_field_type_carriers_are_refused_by_reflection_intrinsics() {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(
         "forged-field-carriers.fe".into(),
-        r#"use core::meta::{Field, FieldQuery, FieldType, query_field, field_type}
-struct Ask<T> {}
-impl<T> FieldQuery<usize> for Ask<T> {
-    const fn evaluate() -> usize { 1 }
-}
+        r#"use core::meta::{Field, FieldType, field_type}
 const fn check_ft(_ f: Field) -> FieldType { field_type(f) }
-const fn check_qf(_ ft: FieldType) -> usize { query_field<Ask, usize>(ft) }
 "#,
     );
     let (module, _) = db.top_mod(file);
     db.assert_no_diags(module);
     let seal = fe_hir::analysis::semantic::bool_const(&db, false);
-    for (fn_name, carrier_path, expected) in [
-        (
-            "check_ft",
-            "core::meta::Field",
-            "field_type requires a compiler-issued Field",
-        ),
-        (
-            "check_qf",
-            "core::meta::FieldType",
-            "query_field requires a compiler-issued FieldType",
-        ),
-    ] {
+    for (fn_name, carrier_path, expected) in [(
+        "check_ft",
+        "core::meta::Field",
+        "field_type requires a compiler-issued Field",
+    )] {
         let func = find_func(&db, module, fn_name);
         let carrier = resolve_lib_type_path(&db, func.scope(), carrier_path).unwrap();
         let forged = SemConstId::new(

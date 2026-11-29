@@ -921,168 +921,6 @@ impl Pair with (BadOpen)
 }
 
 #[test]
-fn query_field_evaluate_and_transitive_callee_enforce_access_checks() {
-    let bad_query_field = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, FieldQuery, Item, Record, field, field_type, query_field}
-
-struct NonCopy {
-    v: u256,
-}
-
-const fn consume(_ x: own NonCopy) -> u256 {
-    x.v
-}
-
-struct BadQuery<T> {}
-impl<T> FieldQuery<u256> for BadQuery<T> {
-    const fn evaluate() -> u256 {
-        let x = NonCopy { v: 1 }
-        let a = consume(x)
-        let b = consume(x)
-        a + b
-    }
-}
-
-pub struct Inspect {}
-impl DeriveInherent for Inspect {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let ty = field_type(field(r, 0))
-        let v = query_field<BadQuery, u256>(ty)
-        quote {
-            pub const fn out() -> u256 {
-                ${v}
-            }
-        }
-    }
-}
-
-struct Pair {
-    a: u256,
-}
-impl Pair with (Inspect)
-"#;
-    let (db, file) = input(bad_query_field);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("FieldQuery::evaluate with move conflict must be refused");
-    assert!(
-        error
-            .cause
-            .contains("invalid body in const evaluation context")
-            || error.cause.contains("move conflict"),
-        "{}",
-        error.cause
-    );
-
-    let bad_transitive_helper = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, field_count}
-
-struct NonCopy {
-    v: usize,
-}
-
-const fn consume(_ x: own NonCopy) -> usize {
-    x.v
-}
-
-const fn transitive_bad() -> usize {
-    let x = NonCopy { v: 1 }
-    consume(x) + consume(x)
-}
-
-pub struct Inspect {}
-impl DeriveInherent for Inspect {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let n = field_count(r) + transitive_bad()
-        quote {
-            pub const fn out() -> usize {
-                ${n}
-            }
-        }
-    }
-}
-
-struct Pair {
-    a: u256,
-}
-impl Pair with (Inspect)
-"#;
-    let (db, file) = input(bad_transitive_helper);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("transitive callee with move conflict must be refused");
-    assert!(
-        error.cause.contains("move conflict") && error.cause.contains("16-0002"),
-        "{}",
-        error.cause
-    );
-}
-
-#[test]
-fn a_constant_read_by_a_field_query_is_checked_like_a_called_function() {
-    // `evaluate` reads a constant whose initializer calls a function with a
-    // move conflict. The constant is not a callee, but evaluating it runs the
-    // function, so the query is refused as it is when `evaluate` calls the
-    // function directly.
-    let bad_constant = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, FieldQuery, Item, Record, field, field_type, query_field}
-
-struct NonCopy {
-    v: u256,
-}
-
-const fn consume(_ x: own NonCopy) -> u256 {
-    x.v
-}
-
-const fn bad() -> u256 {
-    let x = NonCopy { v: 1 }
-    let a = consume(x)
-    let b = consume(x)
-    a + b
-}
-
-const K: u256 = bad()
-
-struct Q<T> {}
-impl<T> FieldQuery<u256> for Q<T> {
-    const fn evaluate() -> u256 {
-        K
-    }
-}
-
-pub struct Inspect {}
-impl DeriveInherent for Inspect {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let ty = field_type(field(r, 0))
-        let v = query_field<Q, u256>(ty)
-        quote {
-            pub const fn out() -> u256 {
-                ${v}
-            }
-        }
-    }
-}
-
-struct Pair {
-    a: u256,
-}
-impl Pair with (Inspect)
-"#;
-    let (db, file) = input(bad_constant);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("a constant whose initializer calls an invalid function must be refused");
-    assert!(
-        error
-            .cause
-            .contains("invalid body in const evaluation context"),
-        "{}",
-        error.cause
-    );
-}
-
-#[test]
 fn mismatched_splice_kinds_are_refused_and_a_quoted_generate_attribute_is_ignored() {
     let field_in_type_hole = r#"use core::derive::{Derive, DeriveInherent}
 use core::meta::{Code, Item, Record, field}
@@ -1779,28 +1617,6 @@ const fn observe() -> u256 { m() }
 }
 
 #[test]
-fn reflected_field_query_family_rejects_named_implementations() {
-    let (db, file) = input(
-        r#"
-use core::meta::FieldQuery
-struct Query<T> {}
-impl<T> FieldQuery<u256> for Query<T> as Alternate {
-    const fn evaluate() -> u256 { 7 }
-}
-"#,
-    );
-    let diagnostics = db.run_on_top_mod(db.top_mod(file)).format_diags(&db);
-    assert!(
-        diagnostics.contains("error[5-0005]: `FieldQuery` cannot have a named implementation"),
-        "{diagnostics}"
-    );
-    assert!(
-        diagnostics.contains("`query_field` evaluates it outside every `with`, so no choice made with `with` reaches it"),
-        "{diagnostics}"
-    );
-}
-
-#[test]
 fn output_warnings_remain_diagnostics_without_refusing_generation() {
     // This warning is emitted by the same HIR pass used for output admission.
     let source = format!(
@@ -1871,39 +1687,6 @@ fn quotation_provider_preserves_master_destructured_function_parameters() {
         SemConstValue::Scalar { value: SemConstScalar::Int { value }, .. }
         if value.to_string() == "42"
     ));
-}
-
-#[test]
-fn canonical_field_queries_allow_only_ordinary_implementations() {
-    let prefix = "struct Family<T> {}\n";
-    for (header, expected_error) in [
-        ("impl core::meta::FieldQuery<usize> for Family<u256>", false),
-        (
-            "impl core::meta::FieldQuery<usize> for Family<u256> as Named",
-            true,
-        ),
-    ] {
-        let (db, file) = input(&format!(
-            "{prefix}{header} {{ const fn evaluate() -> usize {{ 42 }} }}"
-        ));
-        let diagnostics = db.run_on_top_mod(db.top_mod(file)).format_diags(&db);
-        if expected_error {
-            assert!(
-                diagnostics.contains("`FieldQuery` cannot have a named implementation"),
-                "{diagnostics}"
-            );
-        } else {
-            assert!(diagnostics.is_empty(), "{diagnostics}");
-        }
-    }
-    let (db, file) = input(
-        "mod core { pub mod meta { pub trait FieldQuery<R> { const fn evaluate() -> R } } }\nstruct Family {}\nimpl ingot::core::meta::FieldQuery<usize> for Family as Named { const fn evaluate() -> usize { 42 } }\n",
-    );
-    let diagnostics = db.run_on_top_mod(db.top_mod(file)).format_diags(&db);
-    assert!(
-        diagnostics.is_empty(),
-        "a same-spelling user trait remains eligible: {diagnostics}"
-    );
 }
 
 #[test]
@@ -2164,63 +1947,6 @@ impl Pair with (Make)
         "unexpected error cause: {}",
         error.cause
     );
-}
-
-#[test]
-fn field_query_body_warnings_remain_nonfatal_but_errors_refuse() {
-    let source = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Record, Code, Item, FieldQuery, field, field_type, query_field}
-struct Cell { word: u256 }
-impl Cell { const fn get_mut(mut self) -> mut u256 { mut self.word } }
-struct Query<T> {}
-impl<T> FieldQuery<u256> for Query<T> {
-    const fn evaluate() -> u256 {
-        var cell = Cell { word: 0 }
-        var w = cell.get_mut()
-        w += 1
-        7
-    }
-}
-struct Target { word: u256 }
-struct Make {}
-impl DeriveInherent for Make {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let n = query_field<Query, u256>(field_type(field(record, 0)))
-        quote { pub const fn value() -> u256 { ${n} } }
-    }
-}
-impl Target with (Make)
-"#;
-    for source in [
-        source.to_owned(),
-        source.replace("var w = cell.get_mut()", "let w = mut cell.get_mut()"),
-    ] {
-        let (db, file) = input(&source);
-        let output = prepare_file(&db, file)
-            .expect("lawful query body must evaluate")
-            .unwrap();
-        let output_file = output
-            .workspace()
-            .get(&output, &file.url(&db).unwrap())
-            .unwrap();
-        let diagnostics = output.run_on_top_mod(output.top_mod(output_file));
-        assert!(!diagnostics.has_errors(&output));
-        if source.contains("var w") {
-            assert!(
-                diagnostics
-                    .format_diags(&output)
-                    .contains("warning[8-0121]")
-            );
-        }
-        assert_generated_integer(&output, output_file, "value", "7");
-    }
-    let invalid = source.replace("word: 0", "word: true");
-    let (db, file) = input(&invalid);
-    assert!(
-        prepare_file(&db, file).is_err(),
-        "query body errors must refuse evaluation"
-    );
-    assert!(db.generation_inputs().functions(&db).is_empty());
 }
 
 #[test]
@@ -2758,38 +2484,24 @@ impl S with (P)
 
 #[test]
 fn note_fixtures_packet_inspect_abi_and_generic_box2_within_work_as_inherent_headers() {
-    let packet_source = r#"use core::abi::AbiSize
-use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, FieldQuery, Item, Record, field, field_count, field_type, query_field}
+    let packet_source = r#"use core::derive::{Derive, DeriveInherent}
+use core::meta::{Code, Item, Record, field_count}
 use std::derive::{AbiHeadSize, AbiIsDynamic, fold_fields}
-
-struct AbiFacts<T> {}
-impl<T: AbiSize> FieldQuery<(u256, bool)> for AbiFacts<T> {
-    const fn evaluate() -> (u256, bool) {
-        (<T as AbiSize>::HEAD_SIZE, <T as AbiSize>::IS_DYNAMIC)
-    }
-}
 
 struct InspectAbi {}
 impl DeriveInherent for InspectAbi {
     const fn derive(_ record: Record) -> Code<Item> {
-        let n = field_count(record)
-        var head_bytes: u256 = 0
         var field_total: u256 = 0
         var i: usize = 0
-        while i < n {
-            let f = field(record, i)
-            let ty = field_type(f)
-            let (field_head, _field_dyn) = query_field<AbiFacts, (u256, bool)>(ty)
-            head_bytes += field_head
+        while i < field_count(record) {
             field_total += 1
             i += 1
         }
         let head_expr = fold_fields<AbiHeadSize>(record)
         let dynamic_expr = fold_fields<AbiIsDynamic>(record)
         quote {
-            const fn record_abi_summary() -> (u256, u256, u256, bool) {
-                (${head_bytes}, ${field_total}, ${head_expr}, ${dynamic_expr})
+            const fn record_abi_summary() -> (u256, u256, bool) {
+                (${field_total}, ${head_expr}, ${dynamic_expr})
             }
         }
     }
@@ -2800,13 +2512,12 @@ struct Packet {
     ok: bool,
     amount: u256,
 }
-
 impl Packet with (InspectAbi)
 
 const fn check_summary() -> u256 {
-    let (queried_bytes, field_count, folded_bytes, dynamic) = Packet::record_abi_summary()
-    if !dynamic && queried_bytes == folded_bytes {
-        queried_bytes + field_count
+    let (field_count, head_bytes, dynamic) = Packet::record_abi_summary()
+    if !dynamic {
+        head_bytes + field_count
     } else {
         0
     }

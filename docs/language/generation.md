@@ -55,7 +55,6 @@ The returned code is the body of the implementation that the header names: funct
 
 - For a struct: `field_count(record)`, `field(record, i)` for the `i`-th field in declaration order, and `field_type(field)` for its type.
 - For an enum: `variant_count(record)` and `variant(record, i)`, which returns the record of one variant's payload. The field functions then apply to that record. `field_count` of a whole enum is refused with `field_count requires a struct; a whole enum has no selected payload`, and `variant_count` of a struct with `variant_count requires a whole authored enum`.
-- `query_field<F, R>(ty)` asks the trait system about a field type `T`: it evaluates `FieldQuery<R>::evaluate()` of `F<T>`. With `impl<T: Weight> FieldQuery<usize> for Weigh<T> { const fn evaluate() -> usize { T::weight() } }`, the call `query_field<Weigh, usize>(ty)` returns the `weight()` of the field type.
 
 `std::derive::fold_fields<S>(record)` folds the fields of a struct, or of an enum payload, in declaration order into one expression. The step type `S` implements `FieldStep`: `unit()` is the code for a record without fields, and `step(acc, field)` extends the code `acc` that was built from the earlier fields.
 
@@ -368,7 +367,6 @@ A provider that runs `unsafe` code while it is evaluated, in `derive` or in a co
 - A header inside a function body: `a derive header inside a function body is not supported; declare the header in a module`.
 - A glob import, such as `use m::*`, in a block of a quotation: ``a glob import is not supported inside a quotation; list the names to import, as in `use m::{A, B}` ``. An import that lists its names declares them in the quotation's block, as in a function body. Quotation content is checked when a request runs the provider. A quotation that no request reaches is never lowered.
 - A provider that reads what another provider generated, or that does not end.
-- A named implementation of `FieldQuery` is refused because `query_field` evaluates it outside every `with`.
 
 ## Limits
 

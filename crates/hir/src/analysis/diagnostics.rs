@@ -6457,9 +6457,6 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
                 Severity::Error,
                 format!("`{}` cannot have a named implementation", name.data(db)),
                 match reason {
-                    crate::analysis::ty::trait_def::UnchoosableReason::FieldQuery => {
-                        "`query_field` evaluates it outside every `with`, so no choice made with `with` reaches it"
-                    }
                     crate::analysis::ty::trait_def::UnchoosableReason::Presence => {
                         "the compiler uses whether a type implements it, not a choice made with `with`"
                     }

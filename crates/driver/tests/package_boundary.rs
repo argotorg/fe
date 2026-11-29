@@ -994,7 +994,7 @@ fn assert_member_refusal(cause: &str, name: &str) {
 }
 
 const TRAIT_CONST_IN_TYPE: &str = "use core::derive::{Derive, DeriveInherent}
-use core::meta::{Record, Code, Item, FieldQuery, field, field_type, query_field}
+use core::meta::{Record, Code, Item, field, field_type}
 pub trait Tr { const N: usize }
 pub struct X {}
 impl Tr for X { const N: usize = 2 }
@@ -1005,15 +1005,11 @@ impl DeriveInherent for Inh {
     }
 }
 impl X with (Inh)
-struct LenQ<A> {}
-impl<const K: usize> FieldQuery<usize> for LenQ<[u8; K]> {
-    const fn evaluate() -> usize { K }
-}
 pub struct Observe {}
 impl DeriveInherent for Observe {
     const fn derive(_ record: Record) -> Code<Item> {
-        let n: usize = query_field<LenQ, usize>(field_type(field(record, 0)))
-        quote { pub const fn seen_len() -> usize { ${n} } }
+        let ty = field_type(field(record, 0))
+        quote { pub const fn seen_len() -> usize { core::size_of<${ty}>() } }
     }
 }
 pub struct S { pub d: [u8; X::N] }

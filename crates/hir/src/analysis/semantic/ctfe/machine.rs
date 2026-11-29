@@ -981,28 +981,6 @@ impl<'a, 'db> CtfeProjected<'a, 'db> {
 }
 
 impl<'db, 'body> CtfeMachine<'db, 'body> {
-    /// The refusal for a reflection that needs ground types when the field type
-    /// is not one. A projection through an implementation that a written
-    /// header only declares is not ground because the implementation's
-    /// members, and so the projection's value, are produced by generation.
-    fn ground_types_message(
-        &self,
-        reflection: &str,
-        scope: crate::hir_def::scope_graph::ScopeId<'db>,
-        field_ty: TyId<'db>,
-    ) -> String {
-        let mut message = format!("{reflection} requires concrete ground types");
-        if let Some(projection) =
-            crate::analysis::ty::trait_def::declared_only_projection(self.db, scope, field_ty)
-        {
-            message.push_str(&format!(
-                "; the field type contains `{}`, an associated type of an implementation that is only declared by a written header, so its value is produced by generation and unknown while a provider runs",
-                projection.pretty_print(self.db)
-            ));
-        }
-        message
-    }
-
     fn new(db: &'db dyn HirAnalysisDb, config: CtfeConfig) -> Self {
         Self {
             db,
@@ -1904,7 +1882,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 | CtfeExternIntrinsic::MetaField
                 | CtfeExternIntrinsic::MetaFieldType
                 | CtfeExternIntrinsic::MetaTypeRef
-                | CtfeExternIntrinsic::MetaQueryField
                 | CtfeExternIntrinsic::MetaEmpty),
             ) => {
                 return self.eval_meta_extern_intrinsic(
@@ -2160,160 +2137,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: message.into(),
                     })?;
                 Ok(CtfeConstValue::concrete(self.db, verified))
-            }
-            CtfeExternIntrinsic::MetaQueryField => {
-                let [arg] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let value = arg.materialize(self.db);
-                let SemConstValue::Meta {
-                    value: crate::core::meta::MetaValue::FieldType(field),
-                    ..
-                } = value.value(self.db)
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "query_field requires a compiler-issued FieldType".into(),
-                    }
-                    .into());
-                };
-                let key = instance.key(self.db);
-                let [family, query_result] = key.subst(self.db).generic_args(self.db) else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let field_ty = field.ty(self.db);
-                if field_ty.has_invalid(self.db)
-                    || family.has_invalid(self.db)
-                    || query_result.has_invalid(self.db)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, field_ty)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, *family)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, *query_result)
-                {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: self.ground_types_message(
-                            "query_field",
-                            field.record().scope(),
-                            field_ty,
-                        ),
-                    }
-                    .into());
-                }
-                let applied = TyId::app(self.db, *family, field_ty);
-                if applied.has_invalid(self.db)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, applied)
-                {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "query_field requires concrete ground types".into(),
-                    }
-                    .into());
-                }
-                let scope = field.record().scope();
-                let assumptions =
-                    crate::analysis::ty::trait_resolution::PredicateListId::empty_list(self.db);
-                let field_query_trait = crate::analysis::ty::corelib::resolve_core_trait(
-                    self.db,
-                    scope,
-                    &["meta", "FieldQuery"],
-                )
-                .ok_or_else(|| CtfeError::InvalidOperation {
-                    origin,
-                    message: "missing core::meta::FieldQuery trait".into(),
-                })?;
-                let goal = crate::analysis::ty::trait_def::TraitInstId::new_simple(
-                    self.db,
-                    field_query_trait,
-                    vec![applied, *query_result],
-                );
-                let evaluate_ident = crate::hir_def::IdentId::new(self.db, "evaluate".to_string());
-                let evaluate_func = field_query_trait
-                    .method_defs(self.db)
-                    .get(&evaluate_ident)
-                    .copied()
-                    .ok_or_else(|| CtfeError::InvalidOperation {
-                        origin,
-                        message: "query_field requires a FieldQuery::evaluate declaration".into(),
-                    })?;
-                let callee_key = crate::analysis::semantic::generated_callee_key(
-                    self.db,
-                    scope,
-                    assumptions,
-                    evaluate_func,
-                    Some(goal),
-                    &[],
-                )
-                .map_err(|_| CtfeError::InvalidOperation {
-                    origin,
-                    message: "query_field requires a satisfied FieldQuery::evaluate implementation"
-                        .into(),
-                })?;
-                let BodyOwner::Func(evaluate_func, _) = callee_key.owner(self.db) else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "query_field requires a function body".into(),
-                    }
-                    .into());
-                };
-                if !evaluate_func.is_const(self.db) {
-                    return Err(CtfeError::NonConstCall { origin }.into());
-                }
-                let callee_instance = self.instance_for_key(callee_key);
-                let mut pending_access = vec![callee_key];
-                let mut seen_access = rustc_hash::FxHashSet::default();
-                while let Some(check_key) = pending_access.pop() {
-                    if !seen_access.insert(check_key) {
-                        continue;
-                    }
-                    if let BodyOwner::Func(f, _) = check_key.owner(self.db)
-                        && crate::analysis::ty::ty_check::check_func_body(self.db, f)
-                            .0
-                            .iter()
-                            .any(|diagnostic| {
-                                diagnostic.severity() == common::diagnostics::Severity::Error
-                            })
-                    {
-                        return Err(CtfeError::InvalidBody { origin }.into());
-                    }
-                    let check_inst = self.instance_for_key(check_key);
-                    if !matches!(
-                        crate::analysis::semantic::access::semantic_access_check_query(
-                            self.db, check_inst,
-                        ),
-                        crate::analysis::semantic::access::SemanticAccessCheckResult::Ok { .. }
-                    ) {
-                        return Err(CtfeError::InvalidBody { origin }.into());
-                    }
-                    if let Ok(admitted) = check_inst.admitted_body(self.db) {
-                        for callee in admitted.callees() {
-                            pending_access.push(callee.key);
-                        }
-                        // A constant that the body reads is not a callee, but
-                        // evaluating it runs its initializer, so it is checked
-                        // like a function that the body calls.
-                        pending_access.extend(check_inst.implicit_dependencies(self.db));
-                    }
-                }
-                let eval_res = match self.eval_instance(callee_instance, vec![], vec![], origin) {
-                    Ok(value) => value,
-                    Err(EvalStop::Blocked(mut info)) => {
-                        info.trace.push(callee_instance.key(self.db));
-                        return Err(EvalStop::Blocked(info));
-                    }
-                    Err(EvalStop::Failed(EvalFailure::Ctfe(err))) => {
-                        return Err(CtfeError::CalleeError {
-                            origin,
-                            callee: callee_instance,
-                            source: Box::new(err),
-                        }
-                        .into());
-                    }
-                    Err(stop) => return Err(stop),
-                };
-                let CtfeValue::Value(result) = eval_res else {
-                    return Err(CtfeError::InvalidBorrow { origin }.into());
-                };
-                Ok(result)
             }
             CtfeExternIntrinsic::MetaEmpty => {
                 if !args.is_empty() {

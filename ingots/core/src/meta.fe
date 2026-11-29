@@ -30,13 +30,6 @@ pub struct Item {}
 /// A list of where predicates.
 pub struct Where {}
 
-/// A Fe-authored query family applies this trait to each reflected field type.
-/// Only ordinary implementations are supported: field queries run outside the
-/// caller's `with` choices, and their ordinary prerequisites must hold.
-pub trait FieldQuery<R> {
-    const fn evaluate() -> R
-}
-
 extern {
     /// Count variants of a whole compiler-issued enum input. Structs and
     /// already selected payloads reject.
@@ -51,9 +44,6 @@ extern {
     pub const fn field_type(_ field: Field) -> FieldType
     /// Preserve this type's identity when splicing it into generated code.
     pub const fn type_ref<T>() -> TypeRef
-    /// Apply F to the actual field type and evaluate its checked FieldQuery<R>
-    /// implementation. This operation grants no new reflection authority.
-    pub const fn query_field<F: * -> *, R>(_ ty: FieldType) -> R
 }
 
 /// The kinds of code that a fold starts from: `empty<K>()` takes only these.
