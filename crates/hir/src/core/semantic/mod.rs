@@ -1803,7 +1803,7 @@ impl<'db> RecvArmView<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> Option<crate::span::DynLazySpan<'db>> {
         let contract = self.contract(db);
-        let abi = resolve_sol_abi_ty(db, contract.scope(), PredicateListId::empty_list(db))?;
+        let abi = resolve_sol_abi_ty(db, contract.scope())?;
         let implementor = msg_variant_impl(db, contract.scope(), self.variant_ty(db), abi)?;
         let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
             return None;
@@ -1870,11 +1870,10 @@ impl<'db> RecvArmView<'db> {
             return Vec::new();
         }
 
-        let assumptions = PredicateListId::empty_list(db);
         let recv = self.recv(db);
         let contract = recv.contract(db);
 
-        let Some(sol_ty) = resolve_sol_abi_ty(db, contract.scope(), assumptions) else {
+        let Some(sol_ty) = resolve_sol_abi_ty(db, contract.scope()) else {
             return Vec::new();
         };
 
@@ -2018,7 +2017,7 @@ impl<'db> RecvArmView<'db> {
         };
         let (Some(host), Some(abi), Some(host_trait)) = (
             registered_root_providers(db, site).first(),
-            resolve_sol_abi_ty(db, scope, assumptions),
+            resolve_sol_abi_ty(db, scope),
             resolve_core_trait(db, scope, &["contracts", "ContractHost"]),
         ) else {
             // The contract's lowering reports a missing host, as for a whole arm.
@@ -3644,30 +3643,14 @@ fn compute_arg_bindings<'db>(
     Some(bindings)
 }
 
-/// The ABI of a `recv` block and of a `msg` block: `std::abi::Sol`, as seen
-/// from `scope`.
+/// The ABI of a `recv` block and of a `msg` block: `std::abi::Sol`, found in
+/// the std ingot (the ingot of `scope` when that is std, else its dependency
+/// `std`), never by a name in the user's scope.
 pub(crate) fn resolve_sol_abi_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    use crate::analysis::name_resolution::{PathRes, resolve_path};
-
-    let ingot = scope.ingot(db);
-    let std_root = if ingot.kind(db) == IngotKind::Std {
-        IdentId::make_ingot(db)
-    } else {
-        IdentId::new(db, "std".to_string())
-    };
-
-    let sol_path = PathId::from_ident(db, std_root)
-        .push_ident(db, IdentId::new(db, "abi".to_string()))
-        .push_ident(db, IdentId::new(db, "Sol".to_string()));
-
-    match resolve_path(db, sol_path, scope, assumptions, false).ok()? {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
-        _ => None,
-    }
+    crate::analysis::ty::corelib::resolve_lib_type_path(db, scope, "std::abi::Sol")
 }
 
 /// The implementation of `MsgVariant<abi>` that gives `variant_ty` its

@@ -3,9 +3,10 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/event_shadowed_address_type.fe
 ---
-1739..1759: generated output admission failed: trait bound is not satisfied; `Address` doesn't implement `TopicValue`
-error[6-0003]: trait bound is not satisfied
-   ┌─ src/derive/event.fe:51:37
-   │
-51 │                 let topic = quote { self.${f}.as_topic() }
-   │                                     ^^^^^^^^^^^^^^^^^^^^ `Address` doesn't implement `TopicValue`
+error[10-0013]: unsupported ABI field type
+  ┌─ event_shadowed_address_type.fe:8:11
+  │
+8 │     from: Address,
+  │           ^^^^^^^ `Address` does not implement `TopicValue`
+  │
+  = an indexed field of an event is stored as a topic and must implement `TopicValue`, as one-word types such as integers, `bool` and addresses do

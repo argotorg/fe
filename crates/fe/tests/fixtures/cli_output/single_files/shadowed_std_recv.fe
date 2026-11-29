@@ -1,0 +1,12 @@
+// A module named `std` in the file does not stand for the library in the
+// ABI of a `recv` block.
+mod std { pub struct Fake {} }
+msg M {
+    #[selector = 0x11223344]
+    Ping { x: u256 } -> u256,
+}
+pub contract C {
+    recv M {
+        Ping { x } -> u256 { x }
+    }
+}

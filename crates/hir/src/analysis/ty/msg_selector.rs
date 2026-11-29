@@ -17,7 +17,7 @@ use crate::analysis::ty::corelib::{resolve_core_trait, resolve_lib_type_path};
 use crate::analysis::ty::diagnostics::FuncBodyDiag;
 use crate::analysis::ty::trait_def::TraitInstId;
 use crate::analysis::ty::trait_resolution::{
-    GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable,
+    GoalSatisfiability, TraitSolveCx, is_goal_satisfiable,
 };
 use crate::analysis::ty::ty_check::eval_msg_variant_selector;
 use crate::analysis::ty::ty_def::{InvalidCause, TyId};
@@ -74,7 +74,7 @@ fn check_msg_mod<'db>(
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = vec![];
     // A `msg` block writes `MsgVariant<Sol>` for each variant, and the selectors
     // that must differ are those of that ABI.
-    let abi = resolve_sol_abi_ty(db, msg_mod.scope(), PredicateListId::empty_list(db));
+    let abi = resolve_sol_abi_ty(db, msg_mod.scope());
 
     for struct_ in msg_variant_structs(db, msg_mod) {
         let Some(name) = struct_.name(db).to_opt() else {
@@ -293,7 +293,7 @@ fn check_variant_signature_types<'db>(
 ) {
     let file = top_mod.file(db);
 
-    let Some(abi) = resolve_sol_abi_ty(db, struct_.scope(), PredicateListId::empty_list(db)) else {
+    let Some(abi) = resolve_sol_abi_ty(db, struct_.scope()) else {
         return;
     };
     let Some(signature) = get_variant_selector_info(db, variant_ty, abi, struct_.scope()).signature

@@ -275,8 +275,14 @@ pub(super) fn lower_generated_item_code<'db>(ctxt: &mut FileLowerCtxt<'db>, code
     }
 }
 
-/// Lower the bounded function supplied by a scoped provider.
-pub(super) fn lower_derive_method<'db>(ctxt: &mut FileLowerCtxt<'db>, code: &FrozenCode) {
+/// Lower the bounded function supplied by a scoped provider. `opening` is the
+/// range, in this file, of the `with` operand that asked for it: where an
+/// output that is no quotation at all is reported.
+pub(super) fn lower_derive_method<'db>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    code: &FrozenCode,
+    opening: parser::TextRange,
+) {
     let FrozenCode::Template {
         kind: FrozenCodeKind::Item,
         quote_file,
@@ -286,8 +292,10 @@ pub(super) fn lower_derive_method<'db>(ctxt: &mut FileLowerCtxt<'db>, code: &Fro
         holes,
     } = code
     else {
-        ctxt.record_generation_error(
-            parser::TextRange::empty(0.into()),
+        let file = ctxt.top_mod().file(ctxt.db());
+        ctxt.file_scoped_error(
+            file,
+            opening,
             "bounded derive requires one function template",
         );
         return;
@@ -338,7 +346,7 @@ pub(super) fn lower_derive_method<'db>(ctxt: &mut FileLowerCtxt<'db>, code: &Fro
         ctxt.quote_frames.push(frame);
         let nested = ctxt.current_hole(hole_range);
         if let Some(FrozenHoleValue::Code(nested)) = nested {
-            lower_derive_method(ctxt, &nested);
+            lower_derive_method(ctxt, &nested, opening);
         } else {
             ctxt.record_generation_error(
                 *quote_range,
@@ -412,7 +420,7 @@ fn lower_scoped_derive<'db>(
         .authored_record(&scoped.demand.target)
         .path(db, target_args);
     let ty = TypeId::new(db, TypeKind::Path(Partial::Present(target)));
-    lower_derive_method(ctxt, code);
+    lower_derive_method(ctxt, code, scoped.demand.opening.binding_range);
     let implementation = ImplTrait::new(
         db,
         id,
@@ -554,9 +562,13 @@ fn lower_member_code<'db>(
             ctxt.pop_quote_frame();
         }
         _ => ctxt.record_generation_error(
-            ctxt.quote_frames
-                .last()
-                .map_or_else(|| parser::TextRange::empty(0.into()), |f| f.quote_range),
+            ctxt.quote_frames.last().map_or_else(
+                || {
+                    ctxt.derive_header
+                        .unwrap_or_else(|| parser::TextRange::empty(0.into()))
+                },
+                |f| f.quote_range,
+            ),
             "member quotation requires Code<Item>",
         ),
     }
@@ -581,7 +593,8 @@ pub(super) fn lower_derive_members<'db>(
         }
     ) {
         ctxt.record_generation_error(
-            parser::TextRange::empty(0.into()),
+            ctxt.derive_header
+                .unwrap_or_else(|| parser::TextRange::empty(0.into())),
             "a derived implementation requires Code<Item> members",
         );
         return;

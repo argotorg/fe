@@ -869,6 +869,8 @@ impl DiagnosticVoucher for crate::AbiFieldDiagnostic {
             (AbiFieldDiagnosticKind::MissingSolCompat, AbiFieldContext::Error) => 7,
             (AbiFieldDiagnosticKind::MissingCodec { .. }, AbiFieldContext::Event) => 12,
             (AbiFieldDiagnosticKind::MissingCodec { .. }, AbiFieldContext::Error) => 8,
+            (AbiFieldDiagnosticKind::MissingTopicValue, AbiFieldContext::Event) => 13,
+            (AbiFieldDiagnosticKind::MissingTopicValue, AbiFieldContext::Error) => 9,
         };
         let ty = &self.ty;
         let (message, label, note) = match self.kind {
@@ -903,6 +905,13 @@ impl DiagnosticVoucher for crate::AbiFieldDiagnostic {
                     ),
                 )
             }
+            AbiFieldDiagnosticKind::MissingTopicValue => (
+                "unsupported ABI field type",
+                format!("`{ty}` does not implement `TopicValue`"),
+                format!(
+                    "an indexed field of {field_context} is stored as a topic and must implement `TopicValue`, as one-word types such as integers, `bool` and addresses do"
+                ),
+            ),
         };
 
         CompleteDiagnostic::new(
