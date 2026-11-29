@@ -166,6 +166,11 @@ impl<'db> PathId<'db> {
 /// a name of the template only if the template lists it (`open_name_bound_by_splice`).
 /// The members of a fragment spliced into an `impl` are not in scope as bare
 /// names, so they do not.
+///
+/// A name written where only a type can be named (`names_only_a_type`) is bound
+/// by a declaration that is in the type domain. A function, a constant item, a
+/// parameter and a `uses` name are values, as they are for the name resolver, so
+/// they leave such a name free, and it keeps the producer's scope.
 pub(super) fn quote_name_is_bound(
     ctxt: &FileLowerCtxt<'_>,
     syntax: &parser::SyntaxNode,
@@ -176,8 +181,11 @@ pub(super) fn quote_name_is_bound(
         .quote_frames
         .last()
         .is_some_and(|frame| frame.is_sub_quote);
+    let type_only = names_only_a_type(syntax);
     let binds = |item: ast::Item| {
-        except_item.is_none_or(|except| item.syntax() != except) && item_declares_name(&item, name)
+        except_item.is_none_or(|except| item.syntax() != except)
+            && !(type_only && declares_only_a_value(&item))
+            && item_declares_name(&item, name)
     };
     syntax
         .ancestors()
@@ -189,7 +197,9 @@ pub(super) fn quote_name_is_bound(
             {
                 return true;
             }
-            if let Some(func) = ast::Func::cast(node.clone()) {
+            if let Some(func) = ast::Func::cast(node.clone())
+                && !type_only
+            {
                 let sig = func.sig();
                 if sig.params().is_some_and(|params| {
                     params.into_iter().any(|param| match param.name() {
@@ -224,6 +234,39 @@ pub(super) fn quote_name_is_bound(
             }
             false
         })
+}
+
+/// Whether `segment`, the segment of a path, is a whole path that is written
+/// where only a type can be named: a type, the trait of a bound or a record
+/// literal or pattern. A qualifier of a longer path is not included, because the
+/// name resolver already looks for it in the type domain. A path that is a
+/// generic argument is not included either, since `N` in `S<N>` can name a
+/// constant.
+fn names_only_a_type(segment: &parser::SyntaxNode) -> bool {
+    use parser::SyntaxKind as SK;
+    let Some(path) = segment.parent().and_then(ast::Path::cast) else {
+        return false;
+    };
+    if path.segments().count() != 1 {
+        return false;
+    }
+    path.syntax()
+        .parent()
+        .is_some_and(|parent| match parent.kind() {
+            SK::PathType => parent
+                .parent()
+                .is_none_or(|owner| owner.kind() != SK::TypeGenericArg),
+            SK::TraitRef | SK::RecordInitExpr | SK::RecordPat => true,
+            _ => false,
+        })
+}
+
+/// Whether `item` can be found only as a value: a function or a constant.
+fn declares_only_a_value(item: &ast::Item) -> bool {
+    matches!(
+        item.kind(),
+        Some(ast::ItemKind::Func(_) | ast::ItemKind::Const(_))
+    )
 }
 
 /// The generic parameters that `node` declares: those of its own parameter
