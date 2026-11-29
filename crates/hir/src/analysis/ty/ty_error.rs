@@ -704,7 +704,7 @@ impl<'db> Visitor<'db> for HirTyErrVisitor<'db> {
         if let Some((path, Ok(resolved))) = resolved {
             let is_const_like = match resolved {
                 PathRes::Const(..) | PathRes::TraitConst(..) | PathRes::InherentConst(..) => true,
-                PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => {
+                PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
                     matches!(ty.data(self.db), TyData::ConstTy(_))
                 }
                 PathRes::EnumVariant(v) => v.ty.is_unit_variant_only_enum(self.db),
@@ -723,7 +723,7 @@ impl<'db> Visitor<'db> for HirTyErrVisitor<'db> {
                     let mut invisible = None;
                     let mut check_visibility =
                         |path: PathId<'db>,
-                         reso: &PathRes<'db>,
+                         reso: &mut PathRes<'db>,
                          quoted_visibility: Option<bool>| {
                             if invisible.is_some() {
                                 return;
@@ -867,7 +867,7 @@ impl<'db> Visitor<'db> for HirTyErrVisitor<'db> {
 
         let mut invisible = None;
         let mut check_visibility =
-            |path: PathId<'db>, reso: &PathRes<'db>, quoted_visibility: Option<bool>| {
+            |path: PathId<'db>, reso: &mut PathRes<'db>, quoted_visibility: Option<bool>| {
                 if invisible.is_some() {
                     return;
                 }
@@ -1322,9 +1322,9 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         }
         .into(),
 
-        InvalidCause::ConstEvalPanicked { body, expr, code } => TyLowerDiag::ConstEvalPanicked {
+        InvalidCause::ConstEvalAborted { body, expr, abort } => TyLowerDiag::ConstEvalAborted {
             span: expr.span(body).into(),
-            code,
+            abort,
         }
         .into(),
 

@@ -3,9 +3,10 @@
 
 use parser::TextRange;
 use rustc_hash::FxHashMap;
+use salsa::{Durability, Setter};
 use url::Url;
 
-use crate::{InputDb, file::File};
+use crate::{InputDb, file::File, stdlib::is_embedded_builtin};
 
 /// One authored lexical provider operand. Ranges belong to unchanged source
 /// text in a preparation transaction; semantic IDs never cross database views.
@@ -213,9 +214,20 @@ pub struct FrozenGenerationRequest {
     pub code: FrozenCode,
 }
 
+/// The plans of generation, by the file they target.
+///
+/// The plans that target the embedded `core` and `std` files are kept apart
+/// from the others, at high durability, so that a change to the user's plans
+/// leaves every query that reads only the builtins verified without walking
+/// its dependencies. A plan belongs in the field of its target file's kind;
+/// `set_plans` places each one.
 #[salsa::input]
 #[derive(Debug)]
 pub struct GenerationInputs {
+    #[returns(ref)]
+    pub builtin_functions: Vec<FrozenFunctionTemplate>,
+    #[returns(ref)]
+    pub builtin_requests: Vec<FrozenGenerationRequest>,
     #[returns(ref)]
     pub functions: Vec<FrozenFunctionTemplate>,
     #[returns(ref)]
@@ -225,6 +237,59 @@ pub struct GenerationInputs {
     /// has not produced its members. The input view of a preparation sets it;
     /// the authored view and the prepared view leave it off.
     pub declared_headers: bool,
+}
+
+impl GenerationInputs {
+    /// Inputs without plans.
+    pub fn empty(db: &dyn InputDb) -> Self {
+        GenerationInputs::builder(vec![], vec![], vec![], vec![], false)
+            .builtin_functions_durability(Durability::HIGH)
+            .builtin_requests_durability(Durability::HIGH)
+            .new(db)
+    }
+
+    /// Replaces the plans of the requests by the file kind they target. Each
+    /// field is only written when it changes, so the queries that do not read
+    /// a changed field keep their memos; writing a high-durability input
+    /// invalidates every query.
+    pub fn set_requests_by_target(
+        self,
+        db: &mut dyn InputDb,
+        requests: &[FrozenGenerationRequest],
+    ) {
+        let (builtin, other): (Vec<_>, Vec<_>) = requests
+            .iter()
+            .cloned()
+            .partition(|plan| is_embedded_builtin(&plan.target_file));
+        if *self.builtin_requests(db) != builtin {
+            self.set_builtin_requests(db)
+                .with_durability(Durability::HIGH)
+                .to(builtin);
+        }
+        if *self.requests(db) != other {
+            self.set_requests(db).to(other);
+        }
+    }
+
+    /// Whether there are no plans.
+    pub fn is_empty(self, db: &dyn InputDb) -> bool {
+        self.is_empty_for(db, true) && self.is_empty_for(db, false)
+    }
+
+    /// The number of request plans.
+    pub fn request_count(self, db: &dyn InputDb) -> usize {
+        self.builtin_requests(db).len() + self.requests(db).len()
+    }
+
+    /// Whether no plan targets the builtin libraries (`builtin`) or any other
+    /// file.
+    pub fn is_empty_for(self, db: &dyn InputDb, builtin: bool) -> bool {
+        if builtin {
+            self.builtin_functions(db).is_empty() && self.builtin_requests(db).is_empty()
+        } else {
+            self.functions(db).is_empty() && self.requests(db).is_empty()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -238,20 +303,19 @@ pub struct FileGeneration {
     pub slots: FxHashMap<(TextRange, u8), FrozenGenerationRequest>,
 }
 
-#[salsa::tracked(returns(ref))]
-fn generation_by_file(
-    db: &dyn InputDb,
-    inputs: GenerationInputs,
+fn collect_by_file(
+    functions: &[FrozenFunctionTemplate],
+    requests: &[FrozenGenerationRequest],
 ) -> FxHashMap<Url, FileGeneration> {
     let mut files = FxHashMap::<Url, FileGeneration>::default();
-    for plan in inputs.functions(db) {
+    for plan in functions {
         files
             .entry(plan.target_file.clone())
             .or_default()
             .functions
             .push(plan.clone());
     }
-    for plan in inputs.requests(db) {
+    for plan in requests {
         let output = files.entry(plan.target_file.clone()).or_default();
         match (plan.request_impl, plan.request_slot) {
             (Some(range), Some(slot)) => {
@@ -269,13 +333,34 @@ fn generation_by_file(
     files
 }
 
-/// Backdate an unchanged file's output when another file is prepared.
+#[salsa::tracked(returns(ref))]
+fn generation_by_file(
+    db: &dyn InputDb,
+    inputs: GenerationInputs,
+) -> FxHashMap<Url, FileGeneration> {
+    collect_by_file(inputs.functions(db), inputs.requests(db))
+}
+
+#[salsa::tracked(returns(ref))]
+fn builtin_generation_by_file(
+    db: &dyn InputDb,
+    inputs: GenerationInputs,
+) -> FxHashMap<Url, FileGeneration> {
+    collect_by_file(inputs.builtin_functions(db), inputs.builtin_requests(db))
+}
+
+/// Backdate an unchanged file's output when another file is prepared. A
+/// builtin file reads only the high-durability plans.
 #[salsa::tracked(returns(ref))]
 pub fn file_generation(db: &dyn InputDb, file: File) -> Option<FileGeneration> {
     let url = file.url(db)?;
-    generation_by_file(db, db.generation_inputs())
-        .get(&url)
-        .cloned()
+    let inputs = db.generation_inputs();
+    let by_file = if is_embedded_builtin(&url) {
+        builtin_generation_by_file(db, inputs)
+    } else {
+        generation_by_file(db, inputs)
+    };
+    by_file.get(&url).cloned()
 }
 
 #[cfg(test)]
@@ -356,5 +441,52 @@ mod tests {
         assert_eq!(output.slots[&(range, 0)], first);
         assert_eq!(output.slots[&(range, 1)], second);
         assert!(output.items.is_empty());
+    }
+
+    #[test]
+    fn builtin_plans_are_kept_apart_and_still_reach_their_file() {
+        let mut db = TestDatabase::default();
+        let builtin_url = Url::parse("builtin-core:/src/lib.fe").unwrap();
+        let user_url = Url::parse("file:///user.fe").unwrap();
+        let workspace = db.workspace();
+        let builtin = workspace.touch(&mut db, builtin_url.clone(), None);
+        let user = workspace.touch(&mut db, user_url.clone(), None);
+        let plan = |target_file| FrozenGenerationRequest {
+            target_file,
+            request_impl: None,
+            request_slot: None,
+            scoped_impl: None,
+            code: FrozenCode::Empty {
+                kind: FrozenCodeKind::Item,
+            },
+        };
+        let (builtin_plan, user_plan) = (plan(builtin_url), plan(user_url));
+        let inputs = db.generation_inputs();
+        assert!(inputs.is_empty(&db));
+        inputs.set_requests_by_target(&mut db, &[builtin_plan.clone(), user_plan.clone()]);
+
+        assert_eq!(
+            inputs.builtin_requests(&db),
+            std::slice::from_ref(&builtin_plan)
+        );
+        assert_eq!(inputs.requests(&db), std::slice::from_ref(&user_plan));
+        assert_eq!(inputs.request_count(&db), 2);
+        assert_eq!(
+            file_generation(&db, builtin).as_ref().unwrap().items,
+            std::slice::from_ref(&builtin_plan)
+        );
+        assert_eq!(
+            file_generation(&db, user).as_ref().unwrap().items,
+            [user_plan]
+        );
+
+        inputs.set_requests_by_target(&mut db, std::slice::from_ref(&builtin_plan));
+        assert!(inputs.is_empty_for(&db, false));
+        assert!(!inputs.is_empty_for(&db, true));
+        assert!(file_generation(&db, user).is_none());
+        assert_eq!(
+            file_generation(&db, builtin).as_ref().unwrap().items,
+            [builtin_plan]
+        );
     }
 }

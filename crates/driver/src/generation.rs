@@ -336,7 +336,7 @@ fn evaluation_error<'db>(
         }
         // The other failures are worded as constant evaluation words them
         // everywhere else, and name the function whose body failed.
-        CtfeError::Panicked { origin, .. }
+        CtfeError::Aborted { origin, .. }
         | CtfeError::AssertionFailed { origin, .. }
         | CtfeError::NegativeExponent { origin }
         | CtfeError::VariantMismatch { origin }
@@ -432,7 +432,6 @@ pub fn prepare_file_in_place(db: &mut DriverDataBase, file: File) -> Result<File
     let holds_only_the_file = db
         .workspace()
         .all_files(db)
-        .iter()
         .all(|(candidate, _)| candidate == url || is_embedded_builtin(&candidate));
     if !holds_only_the_file {
         let Some(prepared) = prepare_file(db, file)? else {
@@ -471,10 +470,7 @@ fn prepare_file_within(
 /// The refusal of a database that is not in the authored view: it holds output,
 /// or counts written headers as implementors.
 fn require_authored_view(db: &DriverDataBase, file: &url::Url) -> Result<(), GenerationError> {
-    if !db.generation_inputs().functions(db).is_empty()
-        || !db.generation_inputs().requests(db).is_empty()
-        || *db.generation_inputs().declared_headers(db)
-    {
+    if !db.generation_inputs().is_empty(db) || *db.generation_inputs().declared_headers(db) {
         return Err(GenerationError {
             file: file.clone(),
             range: parser::TextRange::empty(0.into()),
@@ -1355,7 +1351,7 @@ fn header_provider_ty<'db>(
         true,
     )
     .map_err(|_| error(path_range, "cannot resolve the derive provider type".into()))?;
-    if let hir::analysis::name_resolution::PathRes::TyAlias(alias, _) = &resolved
+    if let hir::analysis::name_resolution::PathRes::TyAlias(alias, ..) = &resolved
         && !hir::analysis::name_resolution::is_scope_visible_from(db, alias.alias.scope(), scope)
     {
         return Err(error(
@@ -1364,7 +1360,7 @@ fn header_provider_ty<'db>(
         ));
     }
     let (hir::analysis::name_resolution::PathRes::Ty(provider_ty)
-    | hir::analysis::name_resolution::PathRes::TyAlias(_, provider_ty)) = resolved
+    | hir::analysis::name_resolution::PathRes::TyAlias(_, provider_ty, _)) = resolved
     else {
         return Err(error(
             path_range,
@@ -2361,9 +2357,7 @@ fn set_view(
     if *inputs.declared_headers(db) != declared_headers {
         inputs.set_declared_headers(db).to(declared_headers);
     }
-    if inputs.requests(db).as_slice() != requests {
-        inputs.set_requests(db).to(requests.to_vec());
-    }
+    inputs.set_requests_by_target(db, requests);
 }
 
 /// The input view over `sealed`: the authored text, the `sealed` output of the

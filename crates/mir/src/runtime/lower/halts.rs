@@ -239,7 +239,7 @@ fn held_at_entry(body: &RuntimeBody<'_>) -> Vec<Option<Held>> {
             };
             if entry[successor.index()].as_ref() != Some(&joined) {
                 entry[successor.index()] = Some(joined);
-                pending.push(successor);
+                pending.push(*successor);
             }
         }
     }
@@ -417,8 +417,8 @@ impl<'db> Unwinder<'_, 'db> {
                 dst: flag,
                 expr: RExpr::ConstScalar(ConstScalar::Bool(false)),
             });
-            for stmt in self.flushes[&copy].clone().iter_mut() {
-                for local in stmt.locals_mut() {
+            for stmt in &self.flushes[&copy] {
+                for local in stmt.resolved_locals(&self.body.provider_bindings) {
                     let data = &self.body.locals[local.index()];
                     if let (
                         RuntimeCarrier::Value(class),
@@ -426,11 +426,11 @@ impl<'db> Unwinder<'_, 'db> {
                         | RuntimeLocalRoot::Ref(_)
                         | RuntimeLocalRoot::Ptr { .. },
                     ) = (&data.carrier, &data.root)
-                        && !params.contains(local)
-                        && defined.insert(*local)
+                        && !params.contains(&local)
+                        && defined.insert(local)
                     {
                         inits.push(RStmt::Assign {
-                            dst: *local,
+                            dst: local,
                             expr: RExpr::Placeholder {
                                 class: class.clone(),
                             },

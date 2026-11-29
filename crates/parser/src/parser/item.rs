@@ -17,7 +17,7 @@ use super::{
     use_tree::{UsePathScope, UseTreeScope},
 };
 use crate::{
-    ExpectedKind, SyntaxKind,
+    ExpectedKind, ParseError, SyntaxKind, TextRange,
     parser::{
         func::{FuncScope, UsesClauseScope},
         pat::parse_recv_arm_pat,
@@ -404,6 +404,22 @@ impl super::Parse for ContractScope {
             parser.bump();
         }
 
+        // Contracts have no generic parameters. Report a written list as such
+        // and parse it into an error node, so the body still parses instead of
+        // failing with "contract definition requires a body".
+        if parser.current_kind() == Some(SyntaxKind::Lt) {
+            parser.bump_trivias();
+            let start = parser.current_pos;
+            let checkpoint = parser.enter::<super::ErrorScope>(None);
+            let result = parse_generic_params_opt(parser);
+            parser.leave(checkpoint);
+            parser.add_error(ParseError::Msg(
+                "contracts cannot have generic parameters".into(),
+                TextRange::new(start, parser.end_of_prev_token),
+            ));
+            result?;
+        }
+
         // Optional `uses` clause after the contract name
         if parser.current_kind() == Some(SyntaxKind::UsesKw) {
             parser.parse(UsesClauseScope::default())?;
@@ -686,7 +702,7 @@ impl super::Parse for EnumScope {
         }
 
         parser.pop_recovery_stack();
-        parse_generic_params_opt(parser, false)?;
+        parse_generic_params_opt(parser)?;
 
         parser.pop_recovery_stack();
         parse_where_clause_opt(parser, ItemBlock::Required)?;
@@ -747,7 +763,7 @@ impl super::Parse for TraitScope {
         }
 
         parser.expect_and_pop_recovery_stack()?;
-        parse_generic_params_opt(parser, false)?;
+        parse_generic_params_opt(parser)?;
 
         parser.expect_and_pop_recovery_stack()?;
         if parser.current_kind() == Some(SyntaxKind::Colon) {
@@ -904,7 +920,7 @@ impl super::Parse for ImplScope {
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.bump_expected(SyntaxKind::ImplKw);
 
-        parse_generic_params_opt(parser, false)?;
+        parse_generic_params_opt(parser)?;
 
         let is_impl_trait = parser.dry_run(|parser| {
             if parser.parse(TraitRefScope::default()).is_err() {
@@ -1217,7 +1233,7 @@ impl super::Parse for TypeAliasScope {
         }
 
         parser.pop_recovery_stack();
-        parse_generic_params_opt(parser, true)?;
+        parse_generic_params_opt(parser)?;
 
         if parser.find_and_pop(SyntaxKind::Eq, ExpectedKind::Unspecified)? {
             parser.bump();
