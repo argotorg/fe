@@ -404,9 +404,7 @@ fn prepare_file_within(
         range,
         cause,
     };
-    if !db.generation_inputs().functions(db).is_empty()
-        || !db.generation_inputs().requests(db).is_empty()
-    {
+    if !db.generation_inputs().is_empty(db) {
         return Err(error(
             parser::TextRange::empty(0.into()),
             "generation requires the authored input view; output is checked once".into(),
@@ -542,9 +540,7 @@ pub fn prepare_ingots(
     let Some(first) = roots.first() else {
         return Ok(None);
     };
-    if !db.generation_inputs().functions(db).is_empty()
-        || !db.generation_inputs().requests(db).is_empty()
-    {
+    if !db.generation_inputs().is_empty(db) {
         return Err(GenerationError {
             file: first.clone(),
             range: parser::TextRange::empty(0.into()),
@@ -677,7 +673,7 @@ pub fn prepare_ingots(
     // The last view holds the output of its own ingot and of the ones it
     // depends on. Other ingots (several roots) need a view of everything.
     if let Some(output) = last
-        && output.generation_inputs().requests(&output).len() == total
+        && output.generation_inputs().request_count(&output) == total
     {
         return Ok(Some(output));
     }
@@ -1102,7 +1098,7 @@ fn header_provider_ty<'db>(
         true,
     )
     .map_err(|_| error(path_range, "cannot resolve the derive provider type".into()))?;
-    if let hir::analysis::name_resolution::PathRes::TyAlias(alias, _) = &resolved
+    if let hir::analysis::name_resolution::PathRes::TyAlias(alias, ..) = &resolved
         && !hir::analysis::name_resolution::is_scope_visible_from(db, alias.alias.scope(), scope)
     {
         return Err(error(
@@ -1111,7 +1107,7 @@ fn header_provider_ty<'db>(
         ));
     }
     let (hir::analysis::name_resolution::PathRes::Ty(provider_ty)
-    | hir::analysis::name_resolution::PathRes::TyAlias(_, provider_ty)) = resolved
+    | hir::analysis::name_resolution::PathRes::TyAlias(_, provider_ty, _)) = resolved
     else {
         return Err(error(
             path_range,
@@ -2094,8 +2090,7 @@ fn prepared_view(
         .to(db.compilation_settings().platform(db));
     output
         .generation_inputs()
-        .set_requests(&mut output)
-        .to(requests.to_vec());
+        .set_requests_by_target(&mut output, requests);
     output
 }
 
