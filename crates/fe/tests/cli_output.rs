@@ -7491,6 +7491,68 @@ fn test_cli_workspace_reports_a_dependency_target_mismatch_before_any_provider_r
 }
 
 #[test]
+fn test_cli_check_workspace_reports_the_generation_errors_of_every_member() {
+    // Members `a` and `b` each name a type that is not a provider, `c` has a
+    // type error, and `d` has a working header and a type error of its own.
+    // Each is reported, and the exit code is the one of any failed check.
+    let temp = tempdir().unwrap();
+    fs::write(
+        temp.path().join("fe.toml"),
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"a\", \"b\", \"c\", \"d\"]\n",
+    )
+    .unwrap();
+    let header_source = |provider: &str| {
+        format!("struct {provider} {{}}\nstruct S {{ a: u256 }}\nimpl S with ({provider})\n")
+    };
+    let sources = [
+        ("a", header_source("NotAProviderA")),
+        ("b", header_source("NotAProviderB")),
+        ("c", "pub fn in_c() -> u256 { true }\n".to_string()),
+        (
+            "d",
+            "use core::derive::DeriveInherent\n\
+use core::meta::{Code, Item, Record}\n\
+struct Make {}\n\
+impl DeriveInherent for Make {\n\
+    const fn derive(_ record: Record) -> Code<Item> {\n\
+        quote { pub fn generated() -> u256 { 1 } }\n\
+    }\n\
+}\n\
+struct S { a: u256 }\n\
+impl S with (Make)\n\
+pub fn in_d() -> bool { S::generated() }\n"
+                .to_string(),
+        ),
+    ];
+    for (name, source) in sources {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+        fs::write(
+            temp.path().join(name).join("fe.toml"),
+            format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        fs::write(temp.path().join(name).join("src/lib.fe"), source).unwrap();
+    }
+
+    let (output, exit) = run_fe_main_in_dir(&["check"], temp.path());
+    assert_eq!(exit, 1, "{output}");
+    for provider in ["NotAProviderA", "NotAProviderB"] {
+        assert_eq!(
+            output
+                .matches(&format!("`{provider}` has no `impl DeriveInherent`"))
+                .count(),
+            1,
+            "the header error of {provider} is reported once:\n{output}"
+        );
+    }
+    assert_eq!(
+        output.matches("error[8-0000]").count(),
+        2,
+        "the type errors of c and of d, whose header is fine, are reported:\n{output}"
+    );
+}
+
+#[test]
 fn test_cli_check_locates_a_generation_error_by_line_and_column() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("bad_header.fe");
