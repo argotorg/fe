@@ -618,7 +618,12 @@ impl ImplTrait {
             .filter_map(|element| element.into_token())
             .filter(|token| !token.kind().is_trivia() && token.kind() != SK::Newline);
         tokens.find(|token| token.kind() == SK::AsKw)?;
-        tokens.next().filter(|token| token.kind() == SK::Ident)
+        let name = tokens.next().filter(|token| token.kind() == SK::Ident)?;
+        // `as with (P)` has no name: the `with` opens a provider header.
+        if name.text() == "with" && tokens.next().is_some_and(|t| t.kind() == SK::LParen) {
+            return None;
+        }
+        Some(name)
     }
 
     /// Returns the trait of the impl.

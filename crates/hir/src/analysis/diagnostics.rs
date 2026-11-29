@@ -29,7 +29,8 @@ use crate::{
     core::semantic::ZeroInvalidReason,
     hir_def::{
         AssocTyDecl, CallableDef, FieldIndex, GenericParamOwner, ModeMarker, PathKind, Trait,
-        TypeMode, params::FuncParamMode,
+        TypeMode,
+        params::{FuncParamMode, FuncParamName},
     },
     span::{DynLazySpan, LazySpan},
 };
@@ -4404,6 +4405,9 @@ impl DiagnosticVoucher for BodyDiag<'_> {
 
                 let mut notes = Vec::new();
                 if let Some((name, span)) = binding {
+                    // A recv arm's destructured field is bound under a name
+                    // made from its label; the author wrote the label.
+                    let name = FuncParamName::written_field_label(db, *name).unwrap_or(*name);
                     let name = name.data(db);
                     sub_diagnostics.push(SubDiagnostic {
                         style: LabelStyle::Secondary,

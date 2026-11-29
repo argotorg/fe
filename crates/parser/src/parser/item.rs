@@ -1030,7 +1030,11 @@ impl super::Parse for ImplScope {
             if !is_impl_trait {
                 parser.error("only trait impls can be named");
             }
-            if parser.bump_if(SyntaxKind::Ident) {
+            // `with` is an identifier to the lexer. Followed by `(` it opens the
+            // provider header, so the name is missing; it is not taken as the name.
+            let header_follows = parser.is_ident("with")
+                && parser.peek_n_non_trivia(2).get(1) == Some(&SyntaxKind::LParen);
+            if !header_follows && parser.bump_if(SyntaxKind::Ident) {
                 if matches!(
                     parser.current_kind(),
                     Some(SyntaxKind::Colon2 | SyntaxKind::Lt)
