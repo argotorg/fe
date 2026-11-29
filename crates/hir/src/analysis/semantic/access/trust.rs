@@ -65,10 +65,16 @@ pub(super) struct UnsafeTrust<'db> {
 }
 
 impl<'db> UnsafeTrust<'db> {
-    /// The trust for a walk from `top_mod`, if its ingot is a trust root.
+    /// The trust for a walk from `top_mod`, if its ingot is a trust root. A
+    /// walk from an embedded library reaches only `core` and `std`, which need
+    /// no trust, so it does not read the dependency graph.
     pub(super) fn for_root(db: &'db dyn HirAnalysisDb, top_mod: TopLevelMod<'db>) -> Option<Self> {
+        let base = top_mod.ingot(db).base(db);
+        if is_embedded_builtin(base) {
+            return None;
+        }
         db.dependency_graph()
-            .is_trust_root(db, top_mod.ingot(db).base(db))
+            .is_trust_root(db, base)
             .then(|| Self::for_build(db, top_mod))
     }
 

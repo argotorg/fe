@@ -147,11 +147,7 @@ macro_rules! impl_db_default {
                 db.options = Some(options);
                 let settings = $crate::compilation::CompilationSettings::default(&db);
                 db.settings = Some(settings);
-                db.generation = Some($crate::generation::GenerationInputs::new(
-                    &db,
-                    vec![],
-                    vec![],
-                ));
+                db.generation = Some($crate::generation::GenerationInputs::empty(&db));
                 db
             }
         }
