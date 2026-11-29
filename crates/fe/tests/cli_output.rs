@@ -8559,12 +8559,12 @@ fn provider_failures_are_reported_in_words_at_the_providers_own_code() {
     // reported at the call in the provider, not in the library.
     let (output, exit) = run_fe_main(&[
         "test",
-        &header_generation_fixture("provider_binder_of_another_variant.fe"),
+        &header_generation_fixture("provider_library_function_fails.fe"),
     ]);
     assert_ne!(exit, 0, "{output}");
     assert!(
-        output.contains("`.at` field belongs to another owner or variant")
-            && output.contains("provider_binder_of_another_variant.fe:11:")
+        output.contains("arithmetic overflow in const context")
+            && output.contains("provider_library_function_fails.fe:10:")
             && !output.contains("builtin-core:"),
         "expected the failure at the provider's call:\n{output}"
     );

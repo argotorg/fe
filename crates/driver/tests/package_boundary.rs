@@ -823,7 +823,7 @@ fn a_generated_inherent_constant_cannot_replace_a_trait_constant() {
 // ---- A header says an implementation exists, not what its members are --------
 
 const ASSOC_TYPE: &str = "use core::derive::{Derive, DeriveInherent}
-use core::meta::{Record, Code, Item, field, field_type, type_is}
+use core::meta::{Record, Code, Item}
 pub trait Tr {
     type Out = u64
     const fn f() -> u256
@@ -842,9 +842,8 @@ IMPL
 pub struct Observe {}
 impl DeriveInherent for Observe {
     const fn derive(_ record: Record) -> Code<Item> {
-        let wide: bool = type_is<u256>(field_type(field(record, 0)))
-        let n: u256 = if wide { 256 } else { 64 }
-        quote { pub const fn seen_width() -> u256 { ${n} } }
+        let n: usize = core::size_of<<S as Tr>::Out>()
+        quote { pub const fn seen_width() -> usize { ${n} } }
     }
 }
 pub struct Holder { pub x: <S as Tr>::Out }
@@ -854,8 +853,8 @@ impl Holder with (Observe)
 /// The trait gives `Out` a default, `u64`, and the generated implementation
 /// gives it another value, `u256`. While a provider runs, the header declares
 /// only that the implementation exists. The provider must not read the trait's
-/// default as the type of `S::Out`, since the final program gives the
-/// field another type.
+/// default as the type of `S::Out`, since the final program gives it another
+/// type.
 #[test]
 fn a_header_only_implementation_has_no_associated_type_for_a_provider() {
     let layout = Layout::new().ingot(
@@ -864,11 +863,8 @@ fn a_header_only_implementation_has_no_associated_type_for_a_provider() {
         &ASSOC_TYPE.replace("IMPL", "impl Tr for S with (P)"),
     );
     let cause = refused(&layout, "app");
-    assert!(
-        cause.contains("only declared by a written header"),
-        "{cause}"
-    );
-    assert!(cause.contains("S::Out"), "{cause}");
+    assert!(cause.contains("provider evaluation is blocked"), "{cause}");
+    assert!(cause.contains("app/src/lib.fe"), "{cause}");
 }
 
 /// A written implementation states its associated type, so the provider reads
@@ -878,7 +874,7 @@ fn a_written_implementation_has_its_associated_type_for_a_provider() {
     let written = "impl Tr for S {\n    type Out = u256\n    const fn f() -> u256 { 1 }\n}";
     let layout = Layout::new().ingot("app", &[], &ASSOC_TYPE.replace("IMPL", written));
     let prepared = accepted(&layout, "app");
-    assert_eq!(value(&prepared, "app", "seen_width"), "256");
+    assert_eq!(value(&prepared, "app", "seen_width"), "32");
     assert_eq!(errors(&prepared, "app"), "");
 }
 
@@ -982,6 +978,49 @@ pub fn run() -> u256 { with (P) { X::f() } }
     let label = pending.sub_diagnostics[0].message.clone();
     assert!(!label.contains("runtime context"), "{label}");
     assert!(label.contains("generated"), "{label}");
+}
+
+// ---- A fragment from a dependency is checked where it is spliced -------------
+
+/// A fragment that a dependency wrote has the type its own text gives it.
+/// Splicing it where the generated code needs another type is a type mismatch
+/// in the prepared ingot, as it is for a fragment written in the same file.
+#[test]
+fn a_type_error_in_a_fragment_from_a_dependency_is_reported_at_the_splice() {
+    let dependency = "use core::meta::{Code, Expr}
+pub const fn number() -> Code<Expr> { quote { 0 } }
+pub const fn flag() -> Code<Expr> { quote { true } }
+";
+    let app = |fragment: &str, result: &str| {
+        format!(
+            "use core::derive::{{Derive, DeriveInherent}}
+use core::meta::{{Code, Item, Record}}
+struct BadProvider {{}}
+impl DeriveInherent for BadProvider {{
+    const fn derive(_ r: Record) -> Code<Item> {{
+        let expr = frag::{fragment}()
+        quote {{
+            pub fn bad() -> {result} {{
+                ${{expr}}
+            }}
+        }}
+    }}
+}}
+pub struct Sample {{ pub x: u256 }}
+impl Sample with (BadProvider)
+"
+        )
+    };
+    for (fragment, result) in [("number", "bool"), ("flag", "u256")] {
+        let layout = Layout::new().ingot("frag", &[], dependency).ingot(
+            "app",
+            &[("frag", "frag")],
+            &app(fragment, result),
+        );
+        let prepared = accepted(&layout, "app");
+        let cause = errors(&prepared, "app");
+        assert!(cause.contains("type mismatch"), "{fragment}: {cause}");
+    }
 }
 
 // ---- Each ingot is sealed once, however many dependents read it ---------------
@@ -1178,7 +1217,7 @@ fn assert_member_refusal(cause: &str, name: &str) {
 }
 
 const TRAIT_CONST_IN_TYPE: &str = "use core::derive::{Derive, DeriveInherent}
-use core::meta::{Record, Code, Item, FieldQuery, field, field_type, query_field}
+use core::meta::{Record, Code, Item, field, field_type}
 pub trait Tr { const N: usize }
 pub struct X {}
 impl Tr for X { const N: usize = 2 }
@@ -1189,15 +1228,11 @@ impl DeriveInherent for Inh {
     }
 }
 impl X with (Inh)
-struct LenQ<A> {}
-impl<const K: usize> FieldQuery<usize> for LenQ<[u8; K]> {
-    const fn evaluate() -> usize { K }
-}
 pub struct Observe {}
 impl DeriveInherent for Observe {
     const fn derive(_ record: Record) -> Code<Item> {
-        let n: usize = query_field<LenQ, usize>(field_type(field(record, 0)))
-        quote { pub const fn seen_len() -> usize { ${n} } }
+        let ty = field_type(field(record, 0))
+        quote { pub const fn seen_len() -> usize { core::size_of<${ty}>() } }
     }
 }
 pub struct S { pub d: [u8; X::N] }

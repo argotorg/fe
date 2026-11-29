@@ -986,28 +986,6 @@ impl<'a, 'db> CtfeProjected<'a, 'db> {
 }
 
 impl<'db, 'body> CtfeMachine<'db, 'body> {
-    /// The refusal for a reflection that needs ground types when the field type
-    /// is not one. A projection through an implementation that a written
-    /// header only declares is not ground because the implementation's
-    /// members, and so the projection's value, are produced by generation.
-    fn ground_types_message(
-        &self,
-        reflection: &str,
-        scope: crate::hir_def::scope_graph::ScopeId<'db>,
-        field_ty: TyId<'db>,
-    ) -> String {
-        let mut message = format!("{reflection} requires concrete ground types");
-        if let Some(projection) =
-            crate::analysis::ty::trait_def::declared_only_projection(self.db, scope, field_ty)
-        {
-            message.push_str(&format!(
-                "; the field type contains `{}`, an associated type of an implementation that is only declared by a written header, so its value is produced by generation and unknown while a provider runs",
-                projection.pretty_print(self.db)
-            ));
-        }
-        message
-    }
-
     fn new(db: &'db dyn HirAnalysisDb, config: CtfeConfig) -> Self {
         Self {
             db,
@@ -1906,17 +1884,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 kind @ (CtfeExternIntrinsic::MetaFieldCount
                 | CtfeExternIntrinsic::MetaVariantCount
                 | CtfeExternIntrinsic::MetaVariant
-                | CtfeExternIntrinsic::MetaTypeIs
                 | CtfeExternIntrinsic::MetaField
                 | CtfeExternIntrinsic::MetaFieldType
                 | CtfeExternIntrinsic::MetaFieldTypes
                 | CtfeExternIntrinsic::MetaTypeRef
                 | CtfeExternIntrinsic::MetaFieldIsIndexed
-                | CtfeExternIntrinsic::MetaBinders
-                | CtfeExternIntrinsic::MetaBinderAt
                 | CtfeExternIntrinsic::MetaConstruct
                 | CtfeExternIntrinsic::MetaForEachField
-                | CtfeExternIntrinsic::MetaQueryField
                 | CtfeExternIntrinsic::MetaEmpty),
             ) => {
                 return self.eval_meta_extern_intrinsic(
@@ -2231,221 +2205,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .into());
                 };
                 Ok(CtfeConstValue::bool(field.is_event_indexed(self.db)))
-            }
-            CtfeExternIntrinsic::MetaBinders => {
-                let [arg, group] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let value = arg.materialize(self.db);
-                let SemConstValue::Meta {
-                    value: crate::core::meta::MetaValue::Record(input),
-                    ..
-                } = value.value(self.db)
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "binders requires a compiler-issued Record".into(),
-                    }
-                    .into());
-                };
-                let group = self
-                    .expect_int(group.clone(), origin)?
-                    .to_usize()
-                    .ok_or(CtfeError::OutOfBounds { origin })?;
-                let code = crate::core::meta::ItemCode::variant_binders(*input, group);
-                let value = SemConstId::new(
-                    self.db,
-                    SemConstValue::ItemCode {
-                        ty: result_ty,
-                        code,
-                    },
-                );
-                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
-                    .map_err(|message| CtfeError::InvalidOperation {
-                        origin,
-                        message: message.into(),
-                    })?;
-                Ok(CtfeConstValue::concrete(self.db, verified))
-            }
-            CtfeExternIntrinsic::MetaBinderAt => {
-                let [pattern, field] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let pattern = pattern.materialize(self.db);
-                let SemConstValue::ItemCode { code, .. } = pattern.value(self.db) else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "binder_at requires a compiler-issued binder pattern".into(),
-                    }
-                    .into());
-                };
-                let crate::core::meta::CodeData::VariantBinders { record, group } = code.data()
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "binder_at requires a compiler-issued binder pattern".into(),
-                    }
-                    .into());
-                };
-                let field_val = field.materialize(self.db);
-                let SemConstValue::Meta {
-                    value: crate::core::meta::MetaValue::Field(field_ref),
-                    ..
-                } = field_val.value(self.db)
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "binder_at requires a compiler-issued Field".into(),
-                    }
-                    .into());
-                };
-                if field_ref.record() != *record {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "`.at` field belongs to another owner or variant".into(),
-                    }
-                    .into());
-                }
-                let code = crate::core::meta::ItemCode::variant_binder_field(
-                    *record,
-                    *group,
-                    field_ref.index(),
-                );
-                let value = SemConstId::new(
-                    self.db,
-                    SemConstValue::ItemCode {
-                        ty: result_ty,
-                        code,
-                    },
-                );
-                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
-                    .map_err(|message| CtfeError::InvalidOperation {
-                        origin,
-                        message: message.into(),
-                    })?;
-                Ok(CtfeConstValue::concrete(self.db, verified))
-            }
-            CtfeExternIntrinsic::MetaTypeIs => {
-                let [arg] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let value = arg.materialize(self.db);
-                let SemConstValue::Meta {
-                    value: crate::core::meta::MetaValue::FieldType(field),
-                    ..
-                } = value.value(self.db)
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "type_is requires a compiler-issued FieldType".into(),
-                    }
-                    .into());
-                };
-                let key = instance.key(self.db);
-                let [target_ty] = key.subst(self.db).generic_args(self.db) else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                if !matches!(
-                    target_ty.data(self.db),
-                    crate::analysis::ty::ty_def::TyData::TyBase(
-                        crate::analysis::ty::ty_def::TyBase::Prim(
-                            crate::analysis::ty::ty_def::PrimTy::Bool
-                                | crate::analysis::ty::ty_def::PrimTy::U64
-                                | crate::analysis::ty::ty_def::PrimTy::U256
-                        )
-                    )
-                ) {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "type_is supports only bool, u64, and u256 candidates".into(),
-                    }
-                    .into());
-                }
-                let field_ty = field.ty(self.db);
-                if field_ty.has_invalid(self.db)
-                    || target_ty.has_invalid(self.db)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, field_ty)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, *target_ty)
-                {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: self.ground_types_message(
-                            "type_is",
-                            field.record().scope(),
-                            field_ty,
-                        ),
-                    }
-                    .into());
-                }
-                Ok(CtfeConstValue::bool(field_ty == *target_ty))
-            }
-            CtfeExternIntrinsic::MetaQueryField => {
-                let [arg] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let value = arg.materialize(self.db);
-                let SemConstValue::Meta {
-                    value: crate::core::meta::MetaValue::FieldType(field),
-                    ..
-                } = value.value(self.db)
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "query_field requires a compiler-issued FieldType".into(),
-                    }
-                    .into());
-                };
-                let key = instance.key(self.db);
-                let [family, query_result] = key.subst(self.db).generic_args(self.db) else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let field_ty = field.ty(self.db);
-                if field_ty.has_invalid(self.db)
-                    || family.has_invalid(self.db)
-                    || query_result.has_invalid(self.db)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, field_ty)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, *family)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, *query_result)
-                {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: self.ground_types_message(
-                            "query_field",
-                            field.record().scope(),
-                            field_ty,
-                        ),
-                    }
-                    .into());
-                }
-                let applied = TyId::app(self.db, *family, field_ty);
-                if applied.has_invalid(self.db)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, applied)
-                {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "query_field requires concrete ground types".into(),
-                    }
-                    .into());
-                }
-                let scope = field.record().scope();
-                let field_query_trait = crate::analysis::ty::corelib::resolve_core_trait(
-                    self.db,
-                    scope,
-                    &["meta", "FieldQuery"],
-                )
-                .ok_or_else(|| CtfeError::InvalidOperation {
-                    origin,
-                    message: "missing core::meta::FieldQuery trait".into(),
-                })?;
-                let callee = self.checked_reflection_callee(
-                    scope,
-                    field_query_trait,
-                    vec![applied, *query_result],
-                    "evaluate",
-                    "query_field",
-                    origin,
-                )?;
-                self.eval_reflection_callee(callee, vec![], origin)
             }
             CtfeExternIntrinsic::MetaConstruct | CtfeExternIntrinsic::MetaForEachField => {
                 use crate::core::meta::RecordFieldOutput;

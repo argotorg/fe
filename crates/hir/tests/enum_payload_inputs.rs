@@ -82,9 +82,9 @@ fn authored_payload_fields_preserve_owner_variant_order_names_and_types() {
 }
 
 #[test]
-fn selected_record_fieldtype_and_boolean_query_use_existing_verified_ctfe() {
+fn selected_record_and_fieldtype_use_existing_verified_ctfe() {
     let mut db = HirAnalysisTestDb::default();
-    let file = db.new_stand_alone("payload-provider.fe".into(), "use core::meta::{Record, FieldType, variant, field, field_type, type_is}\nenum Shape { Value(bool), Other(u256) }\npub struct Counterfeit { pub seal: bool }\nconst fn select(_ input: Record) -> Record { variant(input, 0) }\nconst fn inspect(_ input: Record) -> FieldType { field_type(field(input, 0)) }\nconst fn check(_ input: Record) -> bool { type_is<bool>(field_type(field(input, 0))) && !type_is<u256>(field_type(field(input, 0))) }\n");
+    let file = db.new_stand_alone("payload-provider.fe".into(), "use core::meta::{Record, FieldType, variant, field, field_type}\nenum Shape { Value(bool), Other(u256) }\npub struct Counterfeit { pub seal: bool }\nconst fn select(_ input: Record) -> Record { variant(input, 0) }\nconst fn inspect(_ input: Record) -> FieldType { field_type(field(input, 0)) }\n");
     let (module, _) = db.top_mod(file);
     db.assert_no_diags(module);
     let resolve = |name| resolve_lib_type_path(&db, module.scope(), name).unwrap();
@@ -122,17 +122,6 @@ fn selected_record_fieldtype_and_boolean_query_use_existing_verified_ctfe() {
     assert!(
         matches!(value.value(&db),SemConstValue::Meta {value:MetaValue::FieldType(field),..} if field.ty(&db)==TyId::bool(&db) && field.record().selected_variant()==Some(0))
     );
-    let outcome = eval("check", selected);
-    let EvalOutcome::Ready(value) = outcome else {
-        panic!("{outcome:?}")
-    };
-    assert!(matches!(
-        value.value(&db),
-        SemConstValue::Scalar {
-            value: fe_hir::analysis::semantic::SemConstScalar::Bool(true),
-            ..
-        }
-    ));
     let wrong = SemConstId::new(
         &db,
         SemConstValue::Meta {

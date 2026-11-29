@@ -554,6 +554,22 @@ impl<'db> AuthoredRecord<'db> {
         }
     }
 
+    /// The labels of the struct's fields, or of variant `variant`'s, named as
+    /// lowering names them: tuple struct fields by position. `None` when the
+    /// reference does not name fields that have labels: a tuple variant's
+    /// fields have none.
+    pub(super) fn field_labels(
+        &self,
+        db: &'db dyn HirDb,
+        variant: Option<usize>,
+    ) -> Option<Vec<Partial<IdentId<'db>>>> {
+        match self.fields(db, variant)? {
+            AuthoredFields::Unit => Some(Vec::new()),
+            AuthoredFields::Tuple(_) => None,
+            AuthoredFields::Named(labels) => Some(labels),
+        }
+    }
+
     /// Whether field `index` of the struct, or of variant `variant`, declares
     /// a type.
     pub(super) fn field_has_type(&self, variant: Option<usize>, index: usize) -> bool {
@@ -977,25 +993,12 @@ impl<'db> FileLowerCtxt<'db> {
         };
         let db = self.db();
         let record = self.authored_record(&field_ref.record);
-        match record.fields(db, field_ref.record.variant_index) {
-            Some(AuthoredFields::Named(names)) => match names.get(field_ref.index) {
-                Some(name) => *name,
-                None => {
-                    self.record_generation_error(
-                        range,
-                        "invalid field splice in record field label",
-                    );
-                    Partial::Absent
-                }
-            },
-            Some(AuthoredFields::Tuple(_)) => {
-                self.record_generation_error(
-                    range,
-                    "tuple variant field cannot be used as a named record field label",
-                );
-                Partial::Absent
-            }
-            _ => {
+        match record
+            .field_labels(db, field_ref.record.variant_index)
+            .and_then(|labels| labels.get(field_ref.index).copied())
+        {
+            Some(label) => label,
+            None => {
                 self.record_generation_error(range, "invalid field splice in record field label");
                 Partial::Absent
             }
@@ -1014,18 +1017,12 @@ impl<'db> FileLowerCtxt<'db> {
         };
         let db = self.db();
         let record = self.authored_record(&field_ref.record);
-        let res: Partial<FieldIndex<'db>> =
-            match record.fields(db, field_ref.record.variant_index) {
-                Some(AuthoredFields::Named(names)) => names
-                    .get(field_ref.index)
-                    .and_then(|name| name.to_opt())
-                    .map(FieldIndex::Ident)
-                    .into(),
-                Some(AuthoredFields::Tuple(_)) => Partial::Present(FieldIndex::Index(
-                    IntegerId::new(db, BigUint::from(field_ref.index)),
-                )),
-                _ => Partial::Absent,
-            };
+        let res: Partial<FieldIndex<'db>> = record
+            .field_labels(db, field_ref.record.variant_index)
+            .and_then(|labels| labels.get(field_ref.index).copied())
+            .and_then(|label| label.to_opt())
+            .map(FieldIndex::Ident)
+            .into();
         if res.to_opt().is_none() {
             self.record_generation_error(range, "invalid field splice in field projection");
         }
