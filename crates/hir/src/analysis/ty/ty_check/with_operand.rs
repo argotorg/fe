@@ -153,7 +153,7 @@ fn refused<'db>(diag: impl Into<FuncBodyDiag<'db>>, leaves_open: bool) -> Operan
 pub(super) fn is_with_operand_value<'db>(db: &'db dyn HirAnalysisDb, value: &PathRes<'db>) -> bool {
     use crate::hir_def::VariantKind;
     match value {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty)
+        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)
             if ty.const_ty_ty(db).is_none()
                 && (!matches!(value, PathRes::Ty(_)) || ty.tuple_struct_ctor_ty(db).is_none()) =>
         {
@@ -205,7 +205,7 @@ fn provider_type<'db>(
     let (ty, alias_scope) =
         match resolve_path(db, path, site.scope, site.assumptions, false).ok()? {
             PathRes::Ty(ty) => (ty, None),
-            PathRes::TyAlias(alias, ty) => (ty, Some(alias.alias.scope())),
+            PathRes::TyAlias(alias, ty, _) => (ty, Some(alias.alias.scope())),
             _ => return None,
         };
     for scope in [alias_scope, ty.as_scope(db)].into_iter().flatten() {
@@ -526,7 +526,7 @@ fn provider_or_value<'db>(
     };
     let (provider_ty, alias_scope) = match resolved {
         PathRes::Ty(ty) => (ty, None),
-        PathRes::TyAlias(alias, ty) => (ty, Some(alias.alias.scope())),
+        PathRes::TyAlias(alias, ty, _) => (ty, Some(alias.alias.scope())),
         res => return other(Some(res)),
     };
     // A local binding shadows a type of the same name, as it does in any

@@ -166,7 +166,7 @@ impl<'db> PathResError<'db> {
     pub(crate) fn is_independent_of_args(&self, db: &'db dyn HirAnalysisDb) -> bool {
         match &self.kind {
             PathResErrorKind::NotFound {
-                parent: Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty)),
+                parent: Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)),
                 ..
             } => !ty.has_invalid(db),
             PathResErrorKind::NotFound { .. }
@@ -334,7 +334,7 @@ impl<'db> PathResError<'db> {
             // `G<W>::mk`: the written arguments made the parent type invalid, so
             // the error is theirs, not the missing name's.
             PathResErrorKind::NotFound {
-                parent: Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty)),
+                parent: Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)),
                 ..
             } if let Some(parent) = self.failed_at.parent(db)
                 && parent.generic_args(db).is_given(db)
@@ -570,7 +570,7 @@ fn func_not_found_err<'db>(
     parent: Option<PathRes<'db>>,
 ) -> PathResDiag<'db> {
     match parent {
-        Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty)) if !ty.has_invalid(db) => {
+        Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) if !ty.has_invalid(db) => {
             PathResDiag::MethodNotFound {
                 primary: span,
                 method_name: ident,
@@ -818,7 +818,11 @@ fn path_name_bucket<'db>(
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum PathRes<'db> {
     Ty(TyId<'db>),
-    TyAlias(TyAlias<'db>, TyId<'db>),
+    /// A type alias, with its expansion and the arguments of all its
+    /// parameters (`TyAlias::instantiate`), unless it is unbound. Its
+    /// parameters' bounds are an obligation of the arguments, which the
+    /// expansion does not hold (`PathRequirements`).
+    TyAlias(TyAlias<'db>, TyId<'db>, Option<Vec<TyId<'db>>>),
     Func(TyId<'db>),
     FuncParam(ItemKind<'db>, u16),
     Trait(TraitInstId<'db>),
@@ -846,10 +850,16 @@ impl<'db> TyVisitable<'db> for PathRes<'db> {
     {
         match self {
             PathRes::Ty(ty)
-            | PathRes::TyAlias(_, ty)
+            | PathRes::TyAlias(_, ty, None)
             | PathRes::Func(ty)
             | PathRes::Const(_, ty)
             | PathRes::InherentConst(ty, ..) => ty.visit_with(visitor),
+            PathRes::TyAlias(_, ty, Some(args)) => {
+                ty.visit_with(visitor);
+                for arg in args {
+                    arg.visit_with(visitor);
+                }
+            }
             PathRes::EnumVariant(variant) => variant.ty.visit_with(visitor),
             PathRes::Trait(inst) | PathRes::TraitMethod(inst, _) => inst.visit_with(visitor),
             PathRes::Method(ty, candidate) => {
@@ -875,7 +885,15 @@ impl<'db> TyFoldable<'db> for PathRes<'db> {
     {
         match self {
             PathRes::Ty(ty) => PathRes::Ty(ty.fold_with(db, folder)),
-            PathRes::TyAlias(alias, ty) => PathRes::TyAlias(alias, ty.fold_with(db, folder)),
+            PathRes::TyAlias(alias, ty, args) => PathRes::TyAlias(
+                alias,
+                ty.fold_with(db, folder),
+                args.map(|args| {
+                    args.into_iter()
+                        .map(|arg| arg.fold_with(db, folder))
+                        .collect()
+                }),
+            ),
             PathRes::Func(ty) => PathRes::Func(ty.fold_with(db, folder)),
             PathRes::Const(const_, ty) => PathRes::Const(const_, ty.fold_with(db, folder)),
             PathRes::EnumVariant(variant) => PathRes::EnumVariant(ResolvedVariant {
@@ -907,7 +925,7 @@ impl<'db> PathRes<'db> {
     {
         match self {
             PathRes::Ty(ty) => PathRes::Ty(f(ty)),
-            PathRes::TyAlias(alias, ty) => PathRes::TyAlias(alias, f(ty)),
+            PathRes::TyAlias(alias, ty, args) => PathRes::TyAlias(alias, f(ty), args),
             PathRes::Func(ty) => PathRes::Func(f(ty)),
             PathRes::Const(const_, ty) => PathRes::Const(const_, f(ty)),
             PathRes::EnumVariant(v) => PathRes::EnumVariant(ResolvedVariant { ty: f(v.ty), ..v }),
@@ -935,7 +953,7 @@ impl<'db> PathRes<'db> {
                 let idx = impl_.const_index(db, *name)? as u16;
                 Some(ScopeId::ImplConst(*impl_, idx))
             }
-            PathRes::TyAlias(alias, _) => Some(alias.alias.scope()),
+            PathRes::TyAlias(alias, ..) => Some(alias.alias.scope()),
             PathRes::Trait(trait_) => Some(trait_.def(db).scope()),
             PathRes::TraitMethod(_inst, method) => Some(method.scope()),
             PathRes::EnumVariant(variant) => Some(ScopeId::Variant(variant.variant)),
@@ -1177,6 +1195,9 @@ pub(crate) fn resolve_path_with_minter<'db>(
     )
 }
 
+/// Like [`resolve_path_with_minter`], and `observer` sees each segment's
+/// resolution, in order, before the next segment is resolved from it. It may
+/// replace the resolution, which the lowering context records as resolved.
 pub(crate) fn resolve_path_with_observer_and_minter<'db, F>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
@@ -1187,7 +1208,7 @@ pub(crate) fn resolve_path_with_observer_and_minter<'db, F>(
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>>
 where
-    F: FnMut(PathId<'db>, &PathRes<'db>, Option<bool>),
+    F: FnMut(PathId<'db>, &mut PathRes<'db>, Option<bool>),
 {
     resolve_path_impl(
         db,
@@ -1274,7 +1295,7 @@ where
         false,
         true,
         true,
-        observer,
+        &mut |path, res: &mut PathRes<'db>, visible| observer(path, res, visible),
         lowering_cx,
     )
     .map(|(res, _)| res)
@@ -1556,7 +1577,7 @@ fn resolve_path_impl<'db, F>(
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, (PathRes<'db>, Option<AuthoredScope<'db>>)>
 where
-    F: FnMut(PathId<'db>, &PathRes<'db>, Option<bool>),
+    F: FnMut(PathId<'db>, &mut PathRes<'db>, Option<bool>),
 {
     let (parent_res, suffix_producer) = if let Some(parent) = path.parent(db) {
         let (res, producer) = resolve_path_impl(
@@ -1580,7 +1601,7 @@ where
     // Trait paths check the selected binding's visibility. Quoted module
     // paths also use the binding to find the producer for their suffix.
     let mut name_res = None;
-    let res = resolve_segment(
+    let mut res = resolve_segment(
         db,
         path,
         parent_res,
@@ -1612,8 +1633,8 @@ where
     let binding_visibility = name_res
         .zip(visibility_scope)
         .map(|(name, scope)| name.is_visible(db, scope));
+    observer(path, &mut res, binding_visibility);
     lowering_cx.record_resolution(path, &res);
-    observer(path, &res, binding_visibility);
     Ok((res, suffix_producer.or(authored_root).or(alias_producer)))
 }
 
@@ -1740,7 +1761,7 @@ fn resolve_segment<'db>(
     };
 
     match parent_res {
-        Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty)) => {
+        Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => {
             // Fast paths for qualified types `<A as Trait>::...`.
             //
             // NOTE: This must run before generic associated-const probing, otherwise
@@ -3209,7 +3230,8 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
                             path,
                         ));
                     }
-                    PathRes::TyAlias(alias.clone(), alias.instantiate(db, &args(), lowering_cx))
+                    let (ty, args) = alias.instantiate(db, &args(), lowering_cx, |_| None);
+                    PathRes::TyAlias(alias.clone(), ty, args)
                 }
 
                 ItemKind::Impl(impl_) => {
