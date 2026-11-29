@@ -387,9 +387,7 @@ pub fn prepare_file(
         range,
         cause,
     };
-    if !db.generation_inputs().functions(db).is_empty()
-        || !db.generation_inputs().requests(db).is_empty()
-    {
+    if !db.generation_inputs().is_empty(db) {
         return Err(error(
             parser::TextRange::empty(0.into()),
             "generation requires the authored input view; output is checked once".into(),
@@ -517,9 +515,7 @@ pub fn prepare_ingots(
     let Some(first) = roots.first() else {
         return Ok(None);
     };
-    if !db.generation_inputs().functions(db).is_empty()
-        || !db.generation_inputs().requests(db).is_empty()
-    {
+    if !db.generation_inputs().is_empty(db) {
         return Err(GenerationError {
             file: first.clone(),
             range: parser::TextRange::empty(0.into()),
@@ -578,7 +574,7 @@ pub fn prepare_ingots(
     // The last view is sufficient when its dependency closure includes all
     // generated output. Multiple unrelated roots may need a combined view.
     if let Some(output) = last
-        && output.generation_inputs().requests(&output).len() == total
+        && output.generation_inputs().request_count(&output) == total
     {
         return Ok(Some(output));
     }
@@ -1486,8 +1482,7 @@ fn prepared_view(
         .to(db.compilation_settings().platform(db));
     output
         .generation_inputs()
-        .set_requests(&mut output)
-        .to(requests.to_vec());
+        .set_requests_by_target(&mut output, requests);
     output
 }
 
