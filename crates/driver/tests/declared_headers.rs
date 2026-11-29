@@ -92,10 +92,10 @@ fn a_handwritten_twin_is_accepted() {
     assert_eq!(value_of(&output, "run"), "2");
 }
 
-/// The same through a provider that queries the
-/// fields' implementations: the query needs the fact, not the members.
+/// The same through a provider that calls a function bounded by the trait on
+/// the type of a field: the call needs the fact, not the members.
 const QUERY: &str = "use core::derive::{Derive, DeriveInherent}
-use core::meta::{Record, Code, Item, field, field_type, query_field, FieldQuery}
+use core::meta::{Record, Code, Item}
 trait Tag { const fn tag() -> u256 }
 struct TagP {}
 impl Derive<trait Tag> for TagP {
@@ -103,16 +103,13 @@ impl Derive<trait Tag> for TagP {
         quote { const fn tag() -> u256 { 7 } }
     }
 }
-struct Probe<T> {}
-impl<T: Tag> FieldQuery<u256> for Probe<T> {
-    const fn evaluate() -> u256 { 5 }
-}
+const fn needs_tag<T: Tag>() -> u256 { 5 }
 struct Inner { a: u256 }
 INNER
 struct ProbeP {}
 impl DeriveInherent for ProbeP {
     const fn derive(_ record: Record) -> Code<Item> {
-        let n = query_field<Probe, u256>(field_type(field(record, 0)))
+        let n = needs_tag<Inner>()
         quote { pub const fn probed() -> u256 { ${n} } }
     }
 }
@@ -122,9 +119,9 @@ const fn run() -> u256 { Outer::probed() + Inner::tag() }
 ";
 
 #[test]
-fn a_header_serves_a_provider_that_queries_the_field_type() {
+fn a_header_serves_a_provider_that_calls_a_function_bounded_by_the_trait() {
     let source = QUERY.replace("INNER", "impl Tag for Inner with (TagP)");
-    let output = prepare(&source).expect("the query needs only the fact");
+    let output = prepare(&source).expect("the call needs only the fact");
     assert_eq!(value_of(&output, "run"), "12");
 }
 

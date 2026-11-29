@@ -613,23 +613,20 @@ impl Pair with (Make)
 }
 
 #[test]
-fn generic_struct_within_with_fold_fields_and_field_type_splice() {
+fn generic_struct_within_with_a_loop_over_fields_and_field_type_splice() {
     let source = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Expr, Field, Item, Record, field, field_count, field_type}
+use core::meta::{Code, Expr, Item, Record, field, field_count, field_type}
 use core::ops::Ord
-use std::derive::{FieldStep, fold_fields}
 
-struct WithinStep {}
-impl FieldStep for WithinStep {
-    const fn unit() -> Code<Expr> {
-        quote { true }
+const fn within_body(_ record: Record) -> Code<Expr> {
+    var body: Code<Expr> = quote { true }
+    var i: usize = 0
+    while i < field_count(record) {
+        let f = field(record, i)
+        body = quote(min, max) { ${body} && self.${f} >= min && self.${f} <= max }
+        i += 1
     }
-
-    const fn step(_ acc: Code<Expr>, _ f: Field) -> Code<Expr> {
-        quote(min, max) {
-            ${acc} && self.${f} >= min && self.${f} <= max
-        }
-    }
+    body
 }
 
 pub struct Within {}
@@ -637,7 +634,7 @@ impl DeriveInherent for Within {
     const fn derive(_ record: Record) -> Code<Item> {
         let _ = field_count(record)
         let ty = field_type(field(record, 0))
-        let body = fold_fields<WithinStep>(record)
+        let body = within_body(record)
         quote(min, max) {
             pub fn within(self, _ min: ${ty}, _ max: ${ty}) -> bool {
                 ${body}
@@ -650,7 +647,7 @@ pub struct ConstWithin {}
 impl DeriveInherent for ConstWithin {
     const fn derive(_ record: Record) -> Code<Item> {
         let ty = field_type(field(record, 0))
-        let body = fold_fields<WithinStep>(record)
+        let body = within_body(record)
         quote(min, max) {
             pub const fn is_within(self, _ min: ${ty}, _ max: ${ty}) -> bool {
                 ${body}
@@ -720,291 +717,6 @@ const fn check_within() -> bool {
 }
 
 #[test]
-fn enum_eq_across_unit_tuple_record_and_generic_enums_with_hygienic_binders() {
-    let source = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Arm, Code, Expr, Item, Record, binders, empty, field, field_count, variant, variant_count}
-use core::ops::Eq
-
-pub struct EnumEq {}
-impl DeriveInherent for EnumEq {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let n = variant_count(record)
-
-        var arms = empty<Arm>()
-        var i: usize = 0
-        while i < n {
-            let v = variant(record, i)
-            let lhs = binders(v, 0)
-            let rhs = binders(v, 1)
-            let m = field_count(v)
-
-            var eq: Code<Expr> = quote { true }
-            var j: usize = 0
-            while j < m {
-                let f = field(v, j)
-                let part = quote { ${lhs.at(f)} == ${rhs.at(f)} }
-                eq = quote { ${eq} && ${part} }
-                j += 1
-            }
-
-            arms = quote(other) {
-                ${arms}
-                ${lhs} => match other {
-                    ${rhs} => ${eq}
-                    _ => false
-                }
-            }
-            i += 1
-        }
-
-        quote(other) {
-            pub fn eq(self, _ other: Self) -> bool {
-                match self {
-                    ${arms}
-                }
-            }
-        }
-    }
-}
-
-pub struct ConstEnumEq {}
-impl DeriveInherent for ConstEnumEq {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let n = variant_count(record)
-
-        var arms = empty<Arm>()
-        var i: usize = 0
-        while i < n {
-            let v = variant(record, i)
-            let lhs = binders(v, 0)
-            let rhs = binders(v, 1)
-            let m = field_count(v)
-
-            var eq: Code<Expr> = quote { true }
-            var j: usize = 0
-            while j < m {
-                let f = field(v, j)
-                let part = quote { ${lhs.at(f)} == ${rhs.at(f)} }
-                eq = quote { ${eq} && ${part} }
-                j += 1
-            }
-
-            arms = quote(other) {
-                ${arms}
-                ${lhs} => match other {
-                    ${rhs} => ${eq}
-                    _ => false
-                }
-            }
-            i += 1
-        }
-
-        quote(other) {
-            pub const fn is_eq(self, _ other: Self) -> bool {
-                match self {
-                    ${arms}
-                }
-            }
-        }
-    }
-}
-
-enum Direction {
-    North,
-    South,
-}
-impl Direction with (EnumEq)
-impl Direction with (ConstEnumEq)
-
-enum Shape {
-    Unit,
-    Scale(u256),
-    Box { w: u256, h: u256 },
-    Pair { other: u256, x: u256 },
-}
-impl Shape with (EnumEq)
-impl Shape with (ConstEnumEq)
-
-enum Envelope<T: Eq> {
-    Empty,
-    Value(T),
-    Pair { other: T, x: T },
-}
-impl<T: Eq> Envelope<T> with (EnumEq)
-
-enum Opt<T> {
-    Nothing,
-    Just(T),
-}
-impl<T> Opt<T> with (EnumEq)
-where
-    T: Eq
-
-fn check_generic_enums() -> bool {
-    let p1 = Envelope::Pair { other: 10 as u256, x: 20 as u256 }
-    let p2 = Envelope::Pair { other: 10 as u256, x: 20 as u256 }
-    let p3 = Envelope::Pair { other: 99 as u256, x: 20 as u256 }
-    let e1 = p1.eq(p2)
-    let e2 = !p1.eq(p3)
-    let j1: Opt<u256> = Opt::Just(7)
-    let j2: Opt<u256> = Opt::Just(7)
-    let n1: Opt<u256> = Opt::Nothing
-    let o1 = j1.eq(j2)
-    let o2 = !j1.eq(n1)
-    e1 && e2 && o1 && o2
-}
-
-const fn check_enums() -> bool {
-    let d1 = Direction::North.is_eq(Direction::North)
-    let d2 = !Direction::North.is_eq(Direction::South)
-    let s1 = Shape::Scale(7).is_eq(Shape::Scale(7))
-    let s2 = !Shape::Scale(7).is_eq(Shape::Scale(8))
-    let b1 = Shape::Box { w: 3, h: 4 }
-    let b2 = Shape::Box { w: 3, h: 4 }
-    let b3 = Shape::Box { w: 3, h: 4 }
-    let s3 = b1.is_eq(b2)
-    let s4 = !b3.is_eq(Shape::Unit)
-    let sp1 = Shape::Pair { other: 10, x: 20 }
-    let sp2 = Shape::Pair { other: 10, x: 20 }
-    let sp3 = Shape::Pair { other: 10, x: 20 }
-    let sp4 = Shape::Pair { other: 99, x: 20 }
-    let s5 = sp1.is_eq(sp2)
-    let s6 = !sp3.is_eq(sp4)
-    d1 && d2 && s1 && s2 && s3 && s4 && s5 && s6
-}
-"#;
-    let (db, file) = input(source);
-    let output = prepare_file(&db, file).unwrap().unwrap();
-    let output_file = output
-        .workspace()
-        .get(&output, &file.url(&db).unwrap())
-        .unwrap();
-    let module = output.top_mod(output_file);
-    let diags = output.run_on_top_mod(module);
-    assert!(diags.is_empty(), "{}", diags.format_diags(&output));
-    let function = module
-        .all_funcs(&output)
-        .iter()
-        .find(|f| {
-            f.name(&output)
-                .to_opt()
-                .is_some_and(|name| name.data(&output) == "check_enums")
-        })
-        .unwrap();
-    let owner = BodyOwner::Func(*function, None);
-    let result = eval_body_owner_const(
-        &output,
-        owner,
-        GenericSubst::for_body_owner(&output, owner, vec![]),
-    );
-    let EvalOutcome::Ready(value) = result else {
-        panic!("{result:?}")
-    };
-    assert!(matches!(
-        value.value(&output),
-        SemConstValue::Scalar {
-            value: SemConstScalar::Bool(true),
-            ..
-        }
-    ));
-}
-
-#[test]
-fn field_type_queries_and_abi_derive_helpers_evaluate_in_provider() {
-    let source = r#"use core::abi::AbiSize
-use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, FieldQuery, Item, Record, field, field_count, field_type, query_field, type_is}
-use std::derive::{AbiHeadSize, AbiIsDynamic, fold_fields}
-
-struct AbiFacts<T> {}
-impl<T: AbiSize> FieldQuery<(u256, bool)> for AbiFacts<T> {
-    const fn evaluate() -> (u256, bool) {
-        (<T as AbiSize>::HEAD_SIZE, <T as AbiSize>::IS_DYNAMIC)
-    }
-}
-
-pub struct InspectAbi {}
-impl DeriveInherent for InspectAbi {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let n = field_count(record)
-        var head_bytes: u256 = 0
-        var u256_fields: u256 = 0
-        var i: usize = 0
-        while i < n {
-            let f = field(record, i)
-            let ty = field_type(f)
-            let (field_head, _field_dyn) = query_field<AbiFacts, (u256, bool)>(ty)
-            head_bytes += field_head
-            if type_is<u256>(ty) {
-                u256_fields += 1
-            }
-            i += 1
-        }
-        let head_expr = fold_fields<AbiHeadSize>(record)
-        let dynamic_expr = fold_fields<AbiIsDynamic>(record)
-        quote {
-            pub const fn record_abi_summary() -> (u256, u256, u256, bool) {
-                (${head_bytes}, ${u256_fields}, ${head_expr}, ${dynamic_expr})
-            }
-        }
-    }
-}
-
-struct Packet {
-    id: u256,
-    ok: bool,
-    amount: u256,
-}
-impl Packet with (InspectAbi)
-
-const fn check_summary() -> u256 {
-    let (queried_bytes, u256_count, folded_bytes, dynamic) = Packet::record_abi_summary()
-    if !dynamic && queried_bytes == folded_bytes {
-        queried_bytes + u256_count
-    } else {
-        0
-    }
-}
-"#;
-    let (db, file) = input(source);
-    let output = prepare_file(&db, file).unwrap().unwrap();
-    let output_file = output
-        .workspace()
-        .get(&output, &file.url(&db).unwrap())
-        .unwrap();
-    let module = output.top_mod(output_file);
-    assert!(output.run_on_top_mod(module).is_empty());
-    let function = module
-        .all_funcs(&output)
-        .iter()
-        .find(|f| {
-            f.name(&output)
-                .to_opt()
-                .is_some_and(|name| name.data(&output) == "check_summary")
-        })
-        .unwrap();
-    let owner = BodyOwner::Func(*function, None);
-    let result = eval_body_owner_const(
-        &output,
-        owner,
-        GenericSubst::for_body_owner(&output, owner, vec![]),
-    );
-    let EvalOutcome::Ready(value) = result else {
-        panic!("{result:?}")
-    };
-    assert!(
-        matches!(
-            value.value(&output),
-            SemConstValue::Scalar {
-                value: SemConstScalar::Int { value },
-                ..
-            } if value.to_string() == "98"
-        ),
-        "expected 3 * 32 + 2 = 98, got {value:?}"
-    );
-}
-
-#[test]
 fn a_hidden_member_refusal_names_its_own_header_when_headers_share_a_provider() {
     // Both headers run the same provider, so the text of the hidden member
     // lies in a quotation that both requests hold. The refusal names the
@@ -1058,144 +770,6 @@ impl Acct with (Keys)
         "{}",
         err.cause
     );
-}
-
-#[test]
-fn quote_binder_hygiene_rejects_sibling_arm_after_match_nested_group_and_foreign_field() {
-    let sibling_arm = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, binders, field, variant}
-
-pub struct Bad {}
-impl DeriveInherent for Bad {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let v = variant(record, 0)
-        let lhs = binders(v, 0)
-        let f = field(v, 0)
-        quote {
-            pub fn check(self) -> bool {
-                match self {
-                    ${lhs} => true,
-                    _ => ${lhs.at(f)} == 0
-                }
-            }
-        }
-    }
-}
-
-enum Choice {
-    One(u256),
-    Two,
-}
-impl Choice with (Bad)
-"#;
-    let after_match = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, binders, field, variant}
-
-pub struct Bad {}
-impl DeriveInherent for Bad {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let v = variant(record, 0)
-        let lhs = binders(v, 0)
-        let f = field(v, 0)
-        quote {
-            pub fn check(self) -> bool {
-                let matched = match self {
-                    ${lhs} => true,
-                    _ => false
-                }
-                matched && ${lhs.at(f)} == 0
-            }
-        }
-    }
-}
-
-enum Choice {
-    One(u256),
-    Two,
-}
-impl Choice with (Bad)
-"#;
-    let same_group_nested = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, binders, field, variant}
-
-pub struct Bad {}
-impl DeriveInherent for Bad {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let v = variant(record, 0)
-        let outer = binders(v, 0)
-        let inner = binders(v, 0)
-        let f = field(v, 0)
-        quote(other) {
-            pub fn check(self, _ other: Self) -> bool {
-                match self {
-                    ${outer} => match other {
-                        ${inner} => ${outer.at(f)} == 0,
-                        _ => false
-                    },
-                    _ => false
-                }
-            }
-        }
-    }
-}
-
-enum Choice {
-    One(u256),
-    Two,
-}
-impl Choice with (Bad)
-"#;
-    let foreign_field = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, binders, field, variant}
-
-pub struct Bad {}
-impl DeriveInherent for Bad {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let v0 = variant(record, 0)
-        let v1 = variant(record, 1)
-        let lhs = binders(v0, 0)
-        let foreign = field(v1, 0)
-        let bad_expr = lhs.at(foreign)
-        quote {
-            pub fn check(self) -> bool {
-                match self {
-                    ${lhs} => ${bad_expr} == 0,
-                    _ => false
-                }
-            }
-        }
-    }
-}
-
-enum Choice {
-    One(u256),
-    Two(u256),
-}
-impl Choice with (Bad)
-"#;
-
-    for (source, expected) in [
-        (sibling_arm, "binder group is not bound in this scope"),
-        (after_match, "binder group is not bound in this scope"),
-        (
-            same_group_nested,
-            "binder group already bound in an enclosing pattern",
-        ),
-        (
-            foreign_field,
-            "`.at` field belongs to another owner or variant",
-        ),
-    ] {
-        let (db, file) = input(source);
-        let error = prepare_file(&db, file)
-            .err()
-            .expect("expected binder hygiene refusal");
-        assert!(
-            error.cause.contains(expected),
-            "expected `{expected}`, got `{}`",
-            error.cause
-        );
-    }
 }
 
 #[test]
@@ -1338,303 +912,6 @@ impl Pair with (BadOpen)
         error
             .cause
             .contains("quoted open name `missing_binder` has no enclosing binder"),
-        "{}",
-        error.cause
-    );
-}
-
-#[test]
-fn binder_hygiene_avoids_user_ident_collision_and_scopes_let_if_let_and_logical_or() {
-    let no_collision = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, binders, field, variant}
-
-pub struct MakeCheck {}
-impl DeriveInherent for MakeCheck {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let v = variant(record, 0)
-        let lhs = binders(v, 0)
-        let f = field(v, 0)
-        quote {
-            pub const fn extract(self) -> u256 {
-                let __fe_binder_0_0: u256 = 100
-                match self {
-                    ${lhs} => ${lhs.at(f)} + __fe_binder_0_0,
-                    _ => 0
-                }
-            }
-        }
-    }
-}
-
-enum CollisionEnum {
-    Val { __fe_binder_0_0: u256 },
-    Empty,
-}
-impl CollisionEnum with (MakeCheck)
-
-const fn check_collision() -> u256 {
-    let v = CollisionEnum::Val { __fe_binder_0_0: 42 }
-    v.extract()
-}
-"#;
-    let (db, file) = input(no_collision);
-    let output = prepare_file(&db, file).unwrap().unwrap();
-    let output_file = output
-        .workspace()
-        .get(&output, &file.url(&db).unwrap())
-        .unwrap();
-    let module = output.top_mod(output_file);
-    let diags = output.run_on_top_mod(module);
-    assert!(diags.is_empty(), "{}", diags.format_diags(&output));
-
-    let let_init_leak = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, binders, field, variant}
-
-pub struct Bad {}
-impl DeriveInherent for Bad {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let v = variant(record, 0)
-        let lhs = binders(v, 0)
-        let f = field(v, 0)
-        quote {
-            pub fn check(self) -> bool {
-                let ${lhs} = ${lhs.at(f)}
-                true
-            }
-        }
-    }
-}
-
-enum Single {
-    One(u256),
-}
-impl Single with (Bad)
-"#;
-    let if_let_else_leak = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, binders, field, variant}
-
-pub struct Bad {}
-impl DeriveInherent for Bad {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let v = variant(record, 0)
-        let lhs = binders(v, 0)
-        let f = field(v, 0)
-        quote {
-            pub fn check(self) -> bool {
-                if let ${lhs} = self {
-                    ${lhs.at(f)} == 0
-                } else {
-                    ${lhs.at(f)} == 0
-                }
-            }
-        }
-    }
-}
-
-enum Choice {
-    One(u256),
-    Two,
-}
-impl Choice with (Bad)
-"#;
-    let while_let_after_leak = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, binders, field, variant}
-
-pub struct Bad {}
-impl DeriveInherent for Bad {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let v = variant(record, 0)
-        let lhs = binders(v, 0)
-        let f = field(v, 0)
-        quote {
-            pub fn check(self) -> bool {
-                while let ${lhs} = self {
-                    break
-                }
-                ${lhs.at(f)} == 0
-            }
-        }
-    }
-}
-
-enum Choice {
-    One(u256),
-    Two,
-}
-impl Choice with (Bad)
-"#;
-    for source in [let_init_leak, if_let_else_leak, while_let_after_leak] {
-        let (db, file) = input(source);
-        let error = prepare_file(&db, file)
-            .err()
-            .expect("expected binder scope refusal");
-        assert!(
-            error
-                .cause
-                .contains("binder group is not bound in this scope"),
-            "got `{}`",
-            error.cause
-        );
-    }
-}
-
-#[test]
-fn query_field_evaluate_and_transitive_callee_enforce_access_checks() {
-    let bad_query_field = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, FieldQuery, Item, Record, field, field_type, query_field}
-
-struct NonCopy {
-    v: u256,
-}
-
-const fn consume(_ x: own NonCopy) -> u256 {
-    x.v
-}
-
-struct BadQuery<T> {}
-impl<T> FieldQuery<u256> for BadQuery<T> {
-    const fn evaluate() -> u256 {
-        let x = NonCopy { v: 1 }
-        let a = consume(x)
-        let b = consume(x)
-        a + b
-    }
-}
-
-pub struct Inspect {}
-impl DeriveInherent for Inspect {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let ty = field_type(field(r, 0))
-        let v = query_field<BadQuery, u256>(ty)
-        quote {
-            pub const fn out() -> u256 {
-                ${v}
-            }
-        }
-    }
-}
-
-struct Pair {
-    a: u256,
-}
-impl Pair with (Inspect)
-"#;
-    let (db, file) = input(bad_query_field);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("FieldQuery::evaluate with move conflict must be refused");
-    assert!(
-        error
-            .cause
-            .contains("invalid body in const evaluation context")
-            || error.cause.contains("move conflict"),
-        "{}",
-        error.cause
-    );
-
-    let bad_transitive_helper = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, field_count}
-
-struct NonCopy {
-    v: usize,
-}
-
-const fn consume(_ x: own NonCopy) -> usize {
-    x.v
-}
-
-const fn transitive_bad() -> usize {
-    let x = NonCopy { v: 1 }
-    consume(x) + consume(x)
-}
-
-pub struct Inspect {}
-impl DeriveInherent for Inspect {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let n = field_count(r) + transitive_bad()
-        quote {
-            pub const fn out() -> usize {
-                ${n}
-            }
-        }
-    }
-}
-
-struct Pair {
-    a: u256,
-}
-impl Pair with (Inspect)
-"#;
-    let (db, file) = input(bad_transitive_helper);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("transitive callee with move conflict must be refused");
-    assert!(
-        error.cause.contains("move conflict") && error.cause.contains("16-0002"),
-        "{}",
-        error.cause
-    );
-}
-
-#[test]
-fn a_constant_read_by_a_field_query_is_checked_like_a_called_function() {
-    // `evaluate` reads a constant whose initializer calls a function with a
-    // move conflict. The constant is not a callee, but evaluating it runs the
-    // function, so the query is refused as it is when `evaluate` calls the
-    // function directly.
-    let bad_constant = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, FieldQuery, Item, Record, field, field_type, query_field}
-
-struct NonCopy {
-    v: u256,
-}
-
-const fn consume(_ x: own NonCopy) -> u256 {
-    x.v
-}
-
-const fn bad() -> u256 {
-    let x = NonCopy { v: 1 }
-    let a = consume(x)
-    let b = consume(x)
-    a + b
-}
-
-const K: u256 = bad()
-
-struct Q<T> {}
-impl<T> FieldQuery<u256> for Q<T> {
-    const fn evaluate() -> u256 {
-        K
-    }
-}
-
-pub struct Inspect {}
-impl DeriveInherent for Inspect {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let ty = field_type(field(r, 0))
-        let v = query_field<Q, u256>(ty)
-        quote {
-            pub const fn out() -> u256 {
-                ${v}
-            }
-        }
-    }
-}
-
-struct Pair {
-    a: u256,
-}
-impl Pair with (Inspect)
-"#;
-    let (db, file) = input(bad_constant);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("a constant whose initializer calls an invalid function must be refused");
-    assert!(
-        error
-            .cause
-            .contains("invalid body in const evaluation context"),
         "{}",
         error.cause
     );
@@ -2337,28 +1614,6 @@ const fn observe() -> u256 { m() }
 }
 
 #[test]
-fn reflected_field_query_family_rejects_named_implementations() {
-    let (db, file) = input(
-        r#"
-use core::meta::FieldQuery
-struct Query<T> {}
-impl<T> FieldQuery<u256> for Query<T> as Alternate {
-    const fn evaluate() -> u256 { 7 }
-}
-"#,
-    );
-    let diagnostics = db.run_on_top_mod(db.top_mod(file)).format_diags(&db);
-    assert!(
-        diagnostics.contains("error[5-0005]: `FieldQuery` cannot have a named implementation"),
-        "{diagnostics}"
-    );
-    assert!(
-        diagnostics.contains("`query_field` evaluates it outside every `with`, so no choice made with `with` reaches it"),
-        "{diagnostics}"
-    );
-}
-
-#[test]
 fn reflected_field_init_rejects_named_implementations() {
     let (db, file) = input(
         r#"
@@ -2453,39 +1708,6 @@ fn quotation_provider_preserves_master_destructured_function_parameters() {
         SemConstValue::Scalar { value: SemConstScalar::Int { value }, .. }
         if value.to_string() == "42"
     ));
-}
-
-#[test]
-fn canonical_field_queries_allow_only_ordinary_implementations() {
-    let prefix = "struct Family<T> {}\n";
-    for (header, expected_error) in [
-        ("impl core::meta::FieldQuery<usize> for Family<u256>", false),
-        (
-            "impl core::meta::FieldQuery<usize> for Family<u256> as Named",
-            true,
-        ),
-    ] {
-        let (db, file) = input(&format!(
-            "{prefix}{header} {{ const fn evaluate() -> usize {{ 42 }} }}"
-        ));
-        let diagnostics = db.run_on_top_mod(db.top_mod(file)).format_diags(&db);
-        if expected_error {
-            assert!(
-                diagnostics.contains("`FieldQuery` cannot have a named implementation"),
-                "{diagnostics}"
-            );
-        } else {
-            assert!(diagnostics.is_empty(), "{diagnostics}");
-        }
-    }
-    let (db, file) = input(
-        "mod core { pub mod meta { pub trait FieldQuery<R> { const fn evaluate() -> R } } }\nstruct Family {}\nimpl ingot::core::meta::FieldQuery<usize> for Family as Named { const fn evaluate() -> usize { 42 } }\n",
-    );
-    let diagnostics = db.run_on_top_mod(db.top_mod(file)).format_diags(&db);
-    assert!(
-        diagnostics.is_empty(),
-        "a same-spelling user trait remains eligible: {diagnostics}"
-    );
 }
 
 #[test]
@@ -2746,120 +1968,6 @@ impl Pair with (Make)
         "unexpected error cause: {}",
         error.cause
     );
-}
-
-#[test]
-fn field_query_body_warnings_remain_nonfatal_but_errors_refuse() {
-    let source = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Record, Code, Item, FieldQuery, field, field_type, query_field}
-struct Cell { word: u256 }
-impl Cell { const fn get_mut(mut self) -> mut u256 { mut self.word } }
-struct Query<T> {}
-impl<T> FieldQuery<u256> for Query<T> {
-    const fn evaluate() -> u256 {
-        var cell = Cell { word: 0 }
-        var w = cell.get_mut()
-        w += 1
-        7
-    }
-}
-struct Target { word: u256 }
-struct Make {}
-impl DeriveInherent for Make {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let n = query_field<Query, u256>(field_type(field(record, 0)))
-        quote { pub const fn value() -> u256 { ${n} } }
-    }
-}
-impl Target with (Make)
-"#;
-    for source in [
-        source.to_owned(),
-        source.replace("var w = cell.get_mut()", "let w = mut cell.get_mut()"),
-    ] {
-        let (db, file) = input(&source);
-        let output = prepare_file(&db, file)
-            .expect("lawful query body must evaluate")
-            .unwrap();
-        let output_file = output
-            .workspace()
-            .get(&output, &file.url(&db).unwrap())
-            .unwrap();
-        let diagnostics = output.run_on_top_mod(output.top_mod(output_file));
-        assert!(!diagnostics.has_errors(&output));
-        if source.contains("var w") {
-            assert!(
-                diagnostics
-                    .format_diags(&output)
-                    .contains("warning[8-0121]")
-            );
-        }
-        assert_generated_integer(&output, output_file, "value", "7");
-    }
-    let invalid = source.replace("word: 0", "word: true");
-    let (db, file) = input(&invalid);
-    assert!(
-        prepare_file(&db, file).is_err(),
-        "query body errors must refuse evaluation"
-    );
-    assert!(db.generation_inputs().functions(&db).is_empty());
-}
-
-#[test]
-fn cross_file_spliced_fragment_type_errors_keep_source_spans() {
-    let std_fold_mismatch = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record}
-use std::derive::{AbiHeadSize, fold_fields}
-
-struct BadProvider {}
-impl DeriveInherent for BadProvider {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let expr = fold_fields<AbiHeadSize>(r)
-        quote {
-            pub fn bad() -> bool {
-                ${expr}
-            }
-        }
-    }
-}
-
-pub struct Sample {
-    pub x: u256,
-}
-impl Sample with (BadProvider)
-"#;
-    let (db, file) = input(std_fold_mismatch);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("type error in cross-file stdlib spliced expression must refuse output");
-    assert!(error.cause.contains("type mismatch"), "{}", error.cause);
-
-    let std_is_dynamic_mismatch = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record}
-use std::derive::{AbiIsDynamic, fold_fields}
-
-struct BadProvider {}
-impl DeriveInherent for BadProvider {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let expr = fold_fields<AbiIsDynamic>(r)
-        quote {
-            pub fn bad() -> u256 {
-                ${expr}
-            }
-        }
-    }
-}
-
-pub struct Sample {
-    pub x: u256,
-}
-impl Sample with (BadProvider)
-"#;
-    let (db, file) = input(std_is_dynamic_mismatch);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("type error in cross-file stdlib boolean splice must refuse output");
-    assert!(error.cause.contains("type mismatch"), "{}", error.cause);
 }
 
 #[test]
@@ -3344,38 +2452,29 @@ impl S with (P)
 fn note_fixtures_packet_inspect_abi_and_generic_box2_within_work_as_inherent_headers() {
     let packet_source = r#"use core::abi::AbiSize
 use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, FieldQuery, Item, Record, field, field_count, field_type, query_field, type_is}
-use std::derive::{AbiHeadSize, AbiIsDynamic, fold_fields}
+use core::meta::{Code, Expr, Item, Record, field, field_count, field_type}
 
-struct AbiFacts<T> {}
-impl<T: AbiSize> FieldQuery<(u256, bool)> for AbiFacts<T> {
-    const fn evaluate() -> (u256, bool) {
-        (<T as AbiSize>::HEAD_SIZE, <T as AbiSize>::IS_DYNAMIC)
-    }
+const fn is_dynamic<T: AbiSize>() -> bool {
+    <T as AbiSize>::IS_DYNAMIC
 }
 
 struct InspectAbi {}
 impl DeriveInherent for InspectAbi {
     const fn derive(_ record: Record) -> Code<Item> {
-        let n = field_count(record)
-        var head_bytes: u256 = 0
-        var u256_fields: u256 = 0
+        var field_total: u256 = 0
+        var head_expr: Code<Expr> = quote { 0 }
+        var dynamic_expr: Code<Expr> = quote { false }
         var i: usize = 0
-        while i < n {
-            let f = field(record, i)
-            let ty = field_type(f)
-            let (field_head, _field_dyn) = query_field<AbiFacts, (u256, bool)>(ty)
-            head_bytes += field_head
-            if type_is<u256>(ty) {
-                u256_fields += 1
-            }
+        while i < field_count(record) {
+            let ty = field_type(field(record, i))
+            field_total += 1
+            head_expr = quote { ${head_expr} + core::abi::abi_field_head_size<${ty}>() }
+            dynamic_expr = quote { ${dynamic_expr} || is_dynamic<${ty}>() }
             i += 1
         }
-        let head_expr = fold_fields<AbiHeadSize>(record)
-        let dynamic_expr = fold_fields<AbiIsDynamic>(record)
         quote {
-            const fn record_abi_summary() -> (u256, u256, u256, bool) {
-                (${head_bytes}, ${u256_fields}, ${head_expr}, ${dynamic_expr})
+            const fn record_abi_summary() -> (u256, u256, bool) {
+                (${field_total}, ${head_expr}, ${dynamic_expr})
             }
         }
     }
@@ -3386,13 +2485,12 @@ struct Packet {
     ok: bool,
     amount: u256,
 }
-
 impl Packet with (InspectAbi)
 
 const fn check_summary() -> u256 {
-    let (queried_bytes, u256_count, folded_bytes, dynamic) = Packet::record_abi_summary()
-    if !dynamic && queried_bytes == folded_bytes {
-        queried_bytes + u256_count
+    let (field_count, head_bytes, dynamic) = Packet::record_abi_summary()
+    if !dynamic {
+        head_bytes + field_count
     } else {
         0
     }
@@ -3408,24 +2506,21 @@ const fn check_summary() -> u256 {
         .unwrap();
     let module = output.top_mod(output_file);
     assert!(!output.run_on_top_mod(module).has_errors(&output));
-    assert_generated_integer(&output, output_file, "check_summary", "98");
+    assert_generated_integer(&output, output_file, "check_summary", "99");
 
     let within_source = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Expr, Field, Item, Record, field, field_count, field_type}
+use core::meta::{Code, Expr, Item, Record, field, field_count, field_type}
 use core::ops::Ord
-use std::derive::{FieldStep, fold_fields}
 
-struct WithinStep {}
-impl FieldStep for WithinStep {
-    const fn unit() -> Code<Expr> {
-        quote { true }
+const fn within_body(_ record: Record) -> Code<Expr> {
+    var body: Code<Expr> = quote { true }
+    var i: usize = 0
+    while i < field_count(record) {
+        let f = field(record, i)
+        body = quote(min, max) { ${body} && self.${f} >= min && self.${f} <= max }
+        i += 1
     }
-
-    const fn step(_ acc: Code<Expr>, _ f: Field) -> Code<Expr> {
-        quote(min, max) {
-            ${acc} && self.${f} >= min && self.${f} <= max
-        }
-    }
+    body
 }
 
 pub struct Within {}
@@ -3433,7 +2528,7 @@ impl DeriveInherent for Within {
     const fn derive(_ record: Record) -> Code<Item> {
         let _ = field_count(record)
         let ty = field_type(field(record, 0))
-        let body = fold_fields<WithinStep>(record)
+        let body = within_body(record)
         quote(min, max) {
             pub fn within(self, _ min: ${ty}, _ max: ${ty}) -> bool {
                 ${body}
@@ -3446,7 +2541,7 @@ pub struct ConstWithin {}
 impl DeriveInherent for ConstWithin {
     const fn derive(_ record: Record) -> Code<Item> {
         let ty = field_type(field(record, 0))
-        let body = fold_fields<WithinStep>(record)
+        let body = within_body(record)
         quote(min, max) {
             pub const fn is_within(self, _ min: ${ty}, _ max: ${ty}) -> bool {
                 ${body}
@@ -3527,31 +2622,33 @@ const fn check_within() -> u256 {
 }
 
 #[test]
-fn struct_eq_enum_eq_and_abi_size_in_inherent_header_form() {
+fn struct_eq_enum_shape_and_abi_size_in_inherent_header_form() {
     let source = r#"use core::abi::{AbiSize, dynamic_payload_size}
 use core::derive::{Derive, DeriveInherent}
 use core::meta::{
-    Arm, Code, Expr, Field, Item, Record, binders, empty, field, field_count, field_type, variant,
-    variant_count,
+    Code, Expr, Item, Record, field, field_count, field_type, variant, variant_count,
 }
 use core::ops::Eq
-use std::derive::{AbiHeadSize, AbiIsDynamic, FieldStep, fold_fields}
 
-struct EqStep {}
-impl FieldStep for EqStep {
-    const fn unit() -> Code<Expr> {
-        quote { true }
-    }
+const fn is_dynamic<T: AbiSize>() -> bool {
+    <T as AbiSize>::IS_DYNAMIC
+}
 
-    const fn step(_ acc: Code<Expr>, _ f: Field) -> Code<Expr> {
-        quote(other) { ${acc} && self.${f} == other.${f} }
+const fn eq_body(_ record: Record) -> Code<Expr> {
+    var body: Code<Expr> = quote { true }
+    var i: usize = 0
+    while i < field_count(record) {
+        let f = field(record, i)
+        body = quote(other) { ${body} && self.${f} == other.${f} }
+        i += 1
     }
+    body
 }
 
 pub struct StructEq {}
 impl DeriveInherent for StructEq {
     const fn derive(_ record: Record) -> Code<Item> {
-        let body = fold_fields<EqStep>(record)
+        let body = eq_body(record)
         quote(other) {
             pub fn eq(self, _ other: Self) -> bool {
                 ${body}
@@ -3563,7 +2660,7 @@ impl DeriveInherent for StructEq {
 pub struct ConstStructEq {}
 impl DeriveInherent for ConstStructEq {
     const fn derive(_ record: Record) -> Code<Item> {
-        let body = fold_fields<EqStep>(record)
+        let body = eq_body(record)
         quote(other) {
             pub const fn eq(self, _ other: Self) -> bool {
                 ${body}
@@ -3572,98 +2669,42 @@ impl DeriveInherent for ConstStructEq {
     }
 }
 
-pub struct EnumEq {}
-impl DeriveInherent for EnumEq {
+pub struct EnumShape {}
+impl DeriveInherent for EnumShape {
     const fn derive(_ record: Record) -> Code<Item> {
         let n = variant_count(record)
-        var arms = empty<Arm>()
+        var total: usize = 0
         var i: usize = 0
         while i < n {
-            let v = variant(record, i)
-            let lhs = binders(v, 0)
-            let rhs = binders(v, 1)
-            let m = field_count(v)
-            var eq: Code<Expr> = quote { true }
-            var j: usize = 0
-            while j < m {
-                let f = field(v, j)
-                eq = quote { ${eq} && ${lhs.at(f)} == ${rhs.at(f)} }
-                j += 1
-            }
-            arms = quote(other) {
-                ${arms}
-                ${lhs} => match other {
-                    ${rhs} => ${eq}
-                    _ => false
-                }
-            }
+            total += field_count(variant(record, i))
             i += 1
         }
-        quote(other) {
-            pub fn eq(self, _ other: Self) -> bool {
-                match self {
-                    ${arms}
-                }
+        quote {
+            pub const VARIANTS: usize = ${n}
+            pub const PAYLOAD_FIELDS: usize = ${total}
+
+            pub const fn describe(self) -> usize {
+                Self::VARIANTS * 100 + Self::PAYLOAD_FIELDS
             }
         }
-    }
-}
-
-pub struct ConstEnumEq {}
-impl DeriveInherent for ConstEnumEq {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let n = variant_count(record)
-        var arms = empty<Arm>()
-        var i: usize = 0
-        while i < n {
-            let v = variant(record, i)
-            let lhs = binders(v, 0)
-            let rhs = binders(v, 1)
-            let m = field_count(v)
-            var eq: Code<Expr> = quote { true }
-            var j: usize = 0
-            while j < m {
-                let f = field(v, j)
-                eq = quote { ${eq} && ${lhs.at(f)} == ${rhs.at(f)} }
-                j += 1
-            }
-            arms = quote(other) {
-                ${arms}
-                ${lhs} => match other {
-                    ${rhs} => ${eq}
-                    _ => false
-                }
-            }
-            i += 1
-        }
-        quote(other) {
-            pub const fn eq(self, _ other: Self) -> bool {
-                match self {
-                    ${arms}
-                }
-            }
-        }
-    }
-}
-
-struct AbiPayloadSize {}
-impl FieldStep for AbiPayloadSize {
-    const fn unit() -> Code<Expr> {
-        quote { 0 }
-    }
-
-    const fn step(_ acc: Code<Expr>, _ f: Field) -> Code<Expr> {
-        let ty = field_type(f)
-        quote { ${acc} + dynamic_payload_size<${ty}>(self.${f}) }
     }
 }
 
 pub struct StructAbiSize {}
 impl DeriveInherent for StructAbiSize {
     const fn derive(_ record: Record) -> Code<Item> {
-        let head = fold_fields<AbiHeadSize>(record)
-        let is_dyn = fold_fields<AbiIsDynamic>(record)
-        let payload = fold_fields<AbiPayloadSize>(record)
+        var head: Code<Expr> = quote { 0 }
+        var is_dyn: Code<Expr> = quote { false }
+        var payload: Code<Expr> = quote { 0 }
+        var i: usize = 0
+        while i < field_count(record) {
+            let f = field(record, i)
+            let ty = field_type(f)
+            head = quote { ${head} + core::abi::abi_field_head_size<${ty}>() }
+            is_dyn = quote { ${is_dyn} || is_dynamic<${ty}>() }
+            payload = quote { ${payload} + dynamic_payload_size<${ty}>(self.${f}) }
+            i += 1
+        }
         quote {
             pub const HEAD_SIZE: u256 = ${head}
             pub const IS_DYNAMIC: bool = ${is_dyn}
@@ -3686,7 +2727,7 @@ pub enum Choice<T> {
     One(T),
     Both { left: T, right: bool },
 }
-impl<T: Eq> Choice<T> with (EnumEq)
+impl<T> Choice<T> with (EnumShape)
 
 pub struct ConstPair {
     pub a: u256,
@@ -3699,7 +2740,7 @@ pub enum ConstChoice {
     One(u256),
     Both { left: u256, right: bool },
 }
-impl ConstChoice with (ConstEnumEq)
+impl ConstChoice with (EnumShape)
 
 pub struct TwoWords {
     pub a: u256,
@@ -3710,20 +2751,17 @@ impl TwoWords with (StructAbiSize)
 fn check_generic_inherent_size() -> bool {
     let p1 = Pair { a: 7 as u256, b: true }
     let p2 = Pair { a: 7 as u256, b: true }
-    let c1 = Choice::Both { left: 10 as u256, right: false }
-    let c2 = Choice::Both { left: 10 as u256, right: false }
+    let c = Choice::Both { left: 10 as u256, right: false }
     let w = TwoWords { a: 1, b: true }
-    p1.eq(p2) && c1.eq(c2) && w.payload_size() == 64
+    p1.eq(p2) && c.describe() == 303 && w.payload_size() == 64
 }
 
 const fn check_inherent_size() -> u256 {
     let p1 = ConstPair { a: 7, b: true }
     let p2 = ConstPair { a: 7, b: true }
     let p3 = ConstPair { a: 8, b: true }
-    let c1 = ConstChoice::Both { left: 10, right: false }
-    let c2 = ConstChoice::Both { left: 10, right: false }
-    let c3 = ConstChoice::One(10)
-    if p1.eq(p2) && !p1.eq(p3) && c1.eq(c2) && !c1.eq(c3) && !TwoWords::IS_DYNAMIC {
+    let c = ConstChoice::One(10)
+    if p1.eq(p2) && !p1.eq(p3) && c.describe() == 303 && !TwoWords::IS_DYNAMIC {
         TwoWords::HEAD_SIZE
     } else {
         0
@@ -3732,7 +2770,7 @@ const fn check_inherent_size() -> u256 {
 "#;
     let (db, file) = input(source);
     let output = prepare_file(&db, file)
-        .expect("StructEq, EnumEq, and StructAbiSize must prepare as inherent headers")
+        .expect("StructEq, EnumShape, and StructAbiSize must prepare as inherent headers")
         .expect("output view");
     let output_file = output
         .workspace()
@@ -3754,7 +2792,7 @@ const fn check_inherent_size() -> u256 {
 #[test]
 fn an_enum_payload_and_a_struct_field_read_an_associated_type_alike() {
     const PROBES: &str = r#"use core::derive::Derive
-use core::meta::{Record, Code, Item, variant, field, field_type, type_is}
+use core::meta::{Record, Code, Item, variant, field, field_type}
 
 trait Has { type Out }
 struct A {}
@@ -3769,16 +2807,14 @@ struct EnumP {}
 impl Derive<trait Probe> for EnumP {
     const fn derive(_ r: Record) -> Code<Item> {
         let ty = field_type(field(variant(r, 0), 0))
-        let n: usize = if type_is<u256>(ty) { 1 } else { 0 }
-        quote { const fn probe() -> usize { ${n} } }
+        quote { const fn probe() -> usize { core::size_of<${ty}>() } }
     }
 }
 struct StructP {}
 impl Derive<trait Probe> for StructP {
     const fn derive(_ r: Record) -> Code<Item> {
         let ty = field_type(field(r, 0))
-        let n: usize = if type_is<u256>(ty) { 1 } else { 0 }
-        quote { const fn probe() -> usize { ${n} } }
+        quote { const fn probe() -> usize { core::size_of<${ty}>() } }
     }
 }
 
@@ -3796,8 +2832,8 @@ const fn struct_probe() -> usize { <S<A> as Probe>::probe() }
         .workspace()
         .get(&output, &file.url(&db).unwrap())
         .unwrap();
-    assert_generated_integer(&output, output_file, "enum_probe", "1");
-    assert_generated_integer(&output, output_file, "struct_probe", "1");
+    assert_generated_integer(&output, output_file, "enum_probe", "32");
+    assert_generated_integer(&output, output_file, "struct_probe", "32");
 }
 
 #[test]
@@ -4748,33 +3784,6 @@ const fn check_maybe() -> u256 {
     let module = output.top_mod(output_file);
     assert!(!output.run_on_top_mod(module).has_errors(&output));
     assert_generated_integer(&output, output_file, "check_maybe", "1");
-}
-
-#[test]
-fn binders_of_a_tuple_struct_bind_by_position() {
-    let source = "use core::derive::DeriveInherent
-use core::meta::{Code, Item, Record, binders, field}
-struct Tup {}
-impl DeriveInherent for Tup {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let b = binders(record, 0)
-        let f = field(record, 1)
-        quote { pub const fn second(self) -> u256 { match self { ${b} => ${b.at(f)} } } }
-    }
-}
-struct T2(u256, u256)
-impl T2 with (Tup)
-const fn run() -> u256 { T2(3, 4).second() }
-";
-    let (db, file) = input(source);
-    let output = prepare_file(&db, file)
-        .unwrap_or_else(|error| panic!("{error}"))
-        .expect("a prepared view");
-    let output_file = output
-        .workspace()
-        .get(&output, &file.url(&db).unwrap())
-        .unwrap();
-    assert_generated_integer(&output, output_file, "run", "4");
 }
 
 #[test]

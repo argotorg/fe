@@ -172,15 +172,6 @@ pub enum FrozenCode {
     Empty {
         kind: FrozenCodeKind,
     },
-    VariantBinders {
-        record: FrozenRecordRef,
-        group: usize,
-    },
-    VariantBinderField {
-        record: FrozenRecordRef,
-        group: usize,
-        field_index: usize,
-    },
     /// A value of `record`, a struct or a selected variant, built from one
     /// initializer per field in declaration order. Lowering writes the
     /// record's own constructor: `R { .. }`, `R(..)`, `E::V { .. }`,
