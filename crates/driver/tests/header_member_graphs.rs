@@ -1113,6 +1113,6 @@ const EXPECTED_MOD_EDGES: &str = r####"    edges:
       self -> mod helper
 "####;
 
-const EXPECTED_RECORD_HOLE: &str = r####"record after the header: an implementation for a reflected record must be generated in the record's module
+const EXPECTED_RECORD_HOLE: &str = r####"record after the header: a header that generates an implementation for a reflected record must come after the record's declaration
 record before the header: prepared: true
 "####;
