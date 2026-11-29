@@ -1402,6 +1402,14 @@ fn run_scip(path: &Utf8PathBuf, output: &Utf8PathBuf) {
     if had_init_diagnostics {
         eprintln!("Warning: ingot had initialization diagnostics");
     }
+    // Index the program that generation produces, so that the members a header
+    // publishes and their references are covered, as in `fe check`.
+    if let Err(error) =
+        driver::generation::prepare_ingots_in_place(&mut db, std::slice::from_ref(&ingot_url))
+    {
+        eprintln!("Error preparing generated code: {}", error.located(&db));
+        std::process::exit(1);
+    }
 
     let result =
         semantic_indexing::scip_batch::generate_scip(&db, &ingot_url).unwrap_or_else(|e| {
