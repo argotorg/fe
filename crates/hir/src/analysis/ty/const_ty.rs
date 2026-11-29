@@ -1984,7 +1984,7 @@ pub(crate) fn evaluate_const_ty<'db>(
         let use_scope = use_item.map_or(body.scope(), ScopeId::Item);
         if let Ok(resolved_path) = resolve_path(db, path, body.scope(), assumptions, true) {
             match resolved_path {
-                PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => {
+                PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
                     if let TyData::ConstTy(const_ty) = ty.data(db) {
                         if let ConstTyData::TyParam(..) = const_ty.data(db)
                             && let Some(arg) = capture_subst().and_then(|subst| {
@@ -2215,10 +2215,10 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
             expr,
             message: message.clone(),
         },
-        CtfeError::Panicked { code, .. } => InvalidCause::ConstEvalPanicked {
+        CtfeError::Aborted { abort, .. } => InvalidCause::ConstEvalAborted {
             body,
             expr,
-            code: *code,
+            abort: *abort,
         },
         CtfeError::DivisionByZero { .. } => InvalidCause::ConstEvalDivisionByZero { body, expr },
         CtfeError::OutOfBounds { .. } => InvalidCause::ConstEvalOutOfBounds { body, expr },
@@ -2292,7 +2292,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         }
         CtfeError::NotConstEvaluable { origin }
         | CtfeError::AssertionFailed { origin, .. }
-        | CtfeError::Panicked { origin, .. }
+        | CtfeError::Aborted { origin, .. }
         | CtfeError::InvalidOperation { origin, .. }
         | CtfeError::InvalidBorrow { origin }
         | CtfeError::InvalidProviderUse { origin }

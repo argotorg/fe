@@ -5,7 +5,7 @@ use super::{
     shape::Shape,
     trait_def::TraitInstId,
     ty_check::{RecordLike, TraitOps},
-    ty_def::{BorrowKind, Kind, TyData, TyId},
+    ty_def::{BorrowKind, ConstAbort, Kind, TyData, TyId},
 };
 use crate::visitor::prelude::*;
 use crate::{analysis::HirAnalysisDb, hir_def::Trait};
@@ -21,7 +21,6 @@ use crate::{
     hir_def::TypeAlias,
 };
 use either::Either;
-use ruint::aliases::U256;
 use salsa::SalsaValue;
 use smallvec1::SmallVec;
 use thin_vec::ThinVec;
@@ -282,9 +281,9 @@ pub enum TyLowerDiag<'db> {
         span: DynLazySpan<'db>,
         message: Option<String>,
     },
-    ConstEvalPanicked {
+    ConstEvalAborted {
         span: DynLazySpan<'db>,
-        code: U256,
+        abort: ConstAbort<'db>,
     },
     ConstEvalNonConstCall(DynLazySpan<'db>),
     ConstEvalDivisionByZero(DynLazySpan<'db>),
@@ -466,7 +465,7 @@ impl TyLowerDiag<'_> {
             Self::InvalidConstTyExpr(_) => 15,
             Self::ConstEvalUnsupported(_) => 23,
             Self::ConstEvalAssertionFailed { .. } => 36,
-            Self::ConstEvalPanicked { .. } => 72,
+            Self::ConstEvalAborted { .. } => 72,
             Self::ConstEvalNonConstCall(_) => 24,
             Self::ConstEvalDivisionByZero(_) => 25,
             Self::ConstEvalOutOfBounds(_) => 50,
@@ -843,6 +842,13 @@ pub enum BodyDiag<'db> {
         call: DynLazySpan<'db>,
         fault: Box<TyDiagCollection<'db>>,
     },
+    /// A constant in a field's type fails to evaluate for the generic
+    /// arguments of this initializer, as `[u256; N - 1]` does at `N = 0`.
+    /// `fault` is the evaluation failure, reported at the constant.
+    FieldTypeConstFault {
+        field: DynLazySpan<'db>,
+        fault: Box<TyDiagCollection<'db>>,
+    },
     WhereConstPredicateFailed(DynLazySpan<'db>),
     WhereTypeBoundMissing(DynLazySpan<'db>),
     GenericConstPredicateUnsupported(DynLazySpan<'db>),
@@ -866,7 +872,10 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         from: TyId<'db>,
         to: TyId<'db>,
-        hint: Option<String>,
+        /// Whether both sides are integers, so that `as` refused the cast
+        /// only for possibly losing information.
+        lossy: bool,
+        note: String,
     },
 
     AccessedFieldNotFound {
@@ -1622,6 +1631,7 @@ impl<'db> BodyDiag<'db> {
             Self::ConstDependencyMustBeKnown { .. } => 90,
             Self::ConstEvaluationFailed { .. } => 89,
             Self::CallReturnTypeConstFault { .. } => 96,
+            Self::FieldTypeConstFault { .. } => 163,
             Self::WhereConstPredicateFailed(..) => 91,
             Self::GenericConstPredicateUnsupported(..) => 92,
             Self::RecursiveConstRequirement(..) => 94,
