@@ -378,7 +378,6 @@ pub(crate) enum CtfeExternIntrinsic {
     MetaTypeRef,
     MetaVariantCount,
     MetaVariant,
-    MetaTypeIs,
     MetaQueryField,
     MetaEmpty,
     SizeOf,
@@ -449,8 +448,6 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::MetaVariantCount)
     } else if lib_func_matches(db, func, "core::meta::variant") {
         Some(CtfeExternIntrinsic::MetaVariant)
-    } else if lib_func_matches(db, func, "core::meta::type_is") {
-        Some(CtfeExternIntrinsic::MetaTypeIs)
     } else if lib_func_matches(db, func, "core::meta::query_field") {
         Some(CtfeExternIntrinsic::MetaQueryField)
     } else if lib_func_matches(db, func, "core::meta::empty") {

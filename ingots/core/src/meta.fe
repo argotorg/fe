@@ -51,9 +51,6 @@ extern {
     pub const fn field_type(_ field: Field) -> FieldType
     /// Preserve this type's identity when splicing it into generated code.
     pub const fn type_ref<T>() -> TypeRef
-    /// Test for bool, u64 or u256 (including aliases). Other candidate types
-    /// are unsupported, not false. This is not general reflected equality.
-    pub const fn type_is<T>(_ ty: FieldType) -> bool
     /// Apply F to the actual field type and evaluate its checked FieldQuery<R>
     /// implementation. This operation grants no new reflection authority.
     pub const fn query_field<F: * -> *, R>(_ ty: FieldType) -> R

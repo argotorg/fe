@@ -55,7 +55,6 @@ The returned code is the body of the implementation that the header names: funct
 
 - For a struct: `field_count(record)`, `field(record, i)` for the `i`-th field in declaration order, and `field_type(field)` for its type.
 - For an enum: `variant_count(record)` and `variant(record, i)`, which returns the record of one variant's payload. The field functions then apply to that record. `field_count` of a whole enum is refused with `field_count requires a struct; a whole enum has no selected payload`, and `variant_count` of a struct with `variant_count requires a whole authored enum`.
-- `type_is<T>(ty)` tells whether a field type is `T`, for `T` one of `bool`, `u64` and `u256`. Any other `T` is refused with `type_is supports only bool, u64, and u256 candidates`.
 - `query_field<F, R>(ty)` asks the trait system about a field type `T`: it evaluates `FieldQuery<R>::evaluate()` of `F<T>`. With `impl<T: Weight> FieldQuery<usize> for Weigh<T> { const fn evaluate() -> usize { T::weight() } }`, the call `query_field<Weigh, usize>(ty)` returns the `weight()` of the field type.
 
 `std::derive::fold_fields<S>(record)` folds the fields of a struct, or of an enum payload, in declaration order into one expression. The step type `S` implements `FieldStep`: `unit()` is the code for a record without fields, and `step(acc, field)` extends the code `acc` that was built from the earlier fields.

@@ -1901,7 +1901,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 kind @ (CtfeExternIntrinsic::MetaFieldCount
                 | CtfeExternIntrinsic::MetaVariantCount
                 | CtfeExternIntrinsic::MetaVariant
-                | CtfeExternIntrinsic::MetaTypeIs
                 | CtfeExternIntrinsic::MetaField
                 | CtfeExternIntrinsic::MetaFieldType
                 | CtfeExternIntrinsic::MetaTypeRef
@@ -2161,60 +2160,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         message: message.into(),
                     })?;
                 Ok(CtfeConstValue::concrete(self.db, verified))
-            }
-            CtfeExternIntrinsic::MetaTypeIs => {
-                let [arg] = args else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                let value = arg.materialize(self.db);
-                let SemConstValue::Meta {
-                    value: crate::core::meta::MetaValue::FieldType(field),
-                    ..
-                } = value.value(self.db)
-                else {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "type_is requires a compiler-issued FieldType".into(),
-                    }
-                    .into());
-                };
-                let key = instance.key(self.db);
-                let [target_ty] = key.subst(self.db).generic_args(self.db) else {
-                    return Err(CtfeError::NotConstEvaluable { origin }.into());
-                };
-                if !matches!(
-                    target_ty.data(self.db),
-                    crate::analysis::ty::ty_def::TyData::TyBase(
-                        crate::analysis::ty::ty_def::TyBase::Prim(
-                            crate::analysis::ty::ty_def::PrimTy::Bool
-                                | crate::analysis::ty::ty_def::PrimTy::U64
-                                | crate::analysis::ty::ty_def::PrimTy::U256
-                        )
-                    )
-                ) {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: "type_is supports only bool, u64, and u256 candidates".into(),
-                    }
-                    .into());
-                }
-                let field_ty = field.ty(self.db);
-                if field_ty.has_invalid(self.db)
-                    || target_ty.has_invalid(self.db)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, field_ty)
-                    || !crate::analysis::ty::const_ty::ty_is_fully_ground(self.db, *target_ty)
-                {
-                    return Err(CtfeError::InvalidOperation {
-                        origin,
-                        message: self.ground_types_message(
-                            "type_is",
-                            field.record().scope(),
-                            field_ty,
-                        ),
-                    }
-                    .into());
-                }
-                Ok(CtfeConstValue::bool(field_ty == *target_ty))
             }
             CtfeExternIntrinsic::MetaQueryField => {
                 let [arg] = args else {

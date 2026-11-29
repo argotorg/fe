@@ -296,13 +296,12 @@ fn forged_field_and_field_type_carriers_are_refused_by_reflection_intrinsics() {
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(
         "forged-field-carriers.fe".into(),
-        r#"use core::meta::{Field, FieldQuery, FieldType, type_is, query_field, field_type}
+        r#"use core::meta::{Field, FieldQuery, FieldType, query_field, field_type}
 struct Ask<T> {}
 impl<T> FieldQuery<usize> for Ask<T> {
     const fn evaluate() -> usize { 1 }
 }
 const fn check_ft(_ f: Field) -> FieldType { field_type(f) }
-const fn check_ti(_ ft: FieldType) -> bool { type_is<u256>(ft) }
 const fn check_qf(_ ft: FieldType) -> usize { query_field<Ask, usize>(ft) }
 "#,
     );
@@ -314,11 +313,6 @@ const fn check_qf(_ ft: FieldType) -> usize { query_field<Ask, usize>(ft) }
             "check_ft",
             "core::meta::Field",
             "field_type requires a compiler-issued Field",
-        ),
-        (
-            "check_ti",
-            "core::meta::FieldType",
-            "type_is requires a compiler-issued FieldType",
         ),
         (
             "check_qf",

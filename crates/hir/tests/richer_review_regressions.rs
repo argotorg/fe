@@ -83,7 +83,7 @@ fn output_request(source: &str, plan: FrozenGenerationRequest) -> String {
     diagnostics
 }
 
-const PRELUDE: &str = "use core::meta::{Code, Item, Record, Expr, Pat, field, field_type, type_is, field_count, variant_count, variant}\nstruct Pair { value: u256 }\n";
+const PRELUDE: &str = "use core::meta::{Code, Item, Record, Expr, Pat, field, field_type, field_count, variant_count, variant}\nstruct Pair { value: u256 }\n";
 
 #[test]
 fn item_constants_and_nested_impl_members_are_not_dropped() {
@@ -118,7 +118,7 @@ fn opened_names_require_a_lexically_enclosing_binder_at_each_use() {
 }
 
 #[test]
-fn reflection_rejects_wrong_record_kinds_and_unsupported_type_is_candidates() {
+fn reflection_rejects_wrong_record_kinds() {
     for (target, expression, expected) in [
         (
             "Pair",
@@ -135,16 +135,6 @@ fn reflection_rejects_wrong_record_kinds_and_unsupported_type_is_candidates() {
             "variant_count(variant(record, 0))",
             "variant_count requires a whole",
         ),
-        (
-            "Pair",
-            "if type_is<Pair>(field_type(field(record, 0))) { 1 } else { 0 }",
-            "type_is supports only bool, u64, and u256",
-        ),
-        (
-            "Pair",
-            "if type_is<u8>(field_type(field(record, 0))) { 1 } else { 0 }",
-            "type_is supports only bool, u64, and u256",
-        ),
     ] {
         let source = format!(
             "{PRELUDE} enum Choice {{ One(u256) }}\n const fn make(_ record: Record) -> Code<Item> {{ let n: usize = {expression}\n quote {{ fn result() -> usize {{ ${{n}} }} }} }}"
@@ -152,10 +142,6 @@ fn reflection_rejects_wrong_record_kinds_and_unsupported_type_is_candidates() {
         let error = request(&source, target).unwrap_err();
         assert!(error.contains(expected), "{error}");
     }
-    let source = format!(
-        "{PRELUDE} type Count = u256\n const fn make(_ record: Record) -> Code<Item> {{ let yes = type_is<Count>(field_type(field(record, 0)))\n quote {{ fn result() -> bool {{ ${{yes}} }} }} }}"
-    );
-    assert!(output(&source, "Pair").is_empty());
 }
 
 #[test]

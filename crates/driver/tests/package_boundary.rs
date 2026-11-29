@@ -745,7 +745,7 @@ fn a_generated_inherent_constant_cannot_replace_a_trait_constant() {
 // ---- A header says an implementation exists, not what its members are --------
 
 const ASSOC_TYPE: &str = "use core::derive::{Derive, DeriveInherent}
-use core::meta::{Record, Code, Item, field, field_type, type_is}
+use core::meta::{Record, Code, Item}
 pub trait Tr {
     type Out = u64
     const fn f() -> u256
@@ -764,9 +764,8 @@ IMPL
 pub struct Observe {}
 impl DeriveInherent for Observe {
     const fn derive(_ record: Record) -> Code<Item> {
-        let wide: bool = type_is<u256>(field_type(field(record, 0)))
-        let n: u256 = if wide { 256 } else { 64 }
-        quote { pub const fn seen_width() -> u256 { ${n} } }
+        let n: usize = core::size_of<<S as Tr>::Out>()
+        quote { pub const fn seen_width() -> usize { ${n} } }
     }
 }
 pub struct Holder { pub x: <S as Tr>::Out }
@@ -776,8 +775,8 @@ impl Holder with (Observe)
 /// The trait gives `Out` a default, `u64`, and the generated implementation
 /// gives it another value, `u256`. While a provider runs, the header declares
 /// only that the implementation exists. The provider must not read the trait's
-/// default as the type of `S::Out`, since the final program gives the
-/// field another type.
+/// default as the type of `S::Out`, since the final program gives it another
+/// type.
 #[test]
 fn a_header_only_implementation_has_no_associated_type_for_a_provider() {
     let layout = Layout::new().ingot(
@@ -786,11 +785,8 @@ fn a_header_only_implementation_has_no_associated_type_for_a_provider() {
         &ASSOC_TYPE.replace("IMPL", "impl Tr for S with (P)"),
     );
     let cause = refused(&layout, "app");
-    assert!(
-        cause.contains("only declared by a written header"),
-        "{cause}"
-    );
-    assert!(cause.contains("S::Out"), "{cause}");
+    assert!(cause.contains("provider evaluation is blocked"), "{cause}");
+    assert!(cause.contains("app/src/lib.fe"), "{cause}");
 }
 
 /// A written implementation states its associated type, so the provider reads
@@ -800,7 +796,7 @@ fn a_written_implementation_has_its_associated_type_for_a_provider() {
     let written = "impl Tr for S {\n    type Out = u256\n    const fn f() -> u256 { 1 }\n}";
     let layout = Layout::new().ingot("app", &[], &ASSOC_TYPE.replace("IMPL", written));
     let prepared = accepted(&layout, "app");
-    assert_eq!(value(&prepared, "app", "seen_width"), "256");
+    assert_eq!(value(&prepared, "app", "seen_width"), "32");
     assert_eq!(errors(&prepared, "app"), "");
 }
 

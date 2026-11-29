@@ -720,101 +720,6 @@ const fn check_within() -> bool {
 }
 
 #[test]
-fn field_type_queries_and_abi_derive_helpers_evaluate_in_provider() {
-    let source = r#"use core::abi::AbiSize
-use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, FieldQuery, Item, Record, field, field_count, field_type, query_field, type_is}
-use std::derive::{AbiHeadSize, AbiIsDynamic, fold_fields}
-
-struct AbiFacts<T> {}
-impl<T: AbiSize> FieldQuery<(u256, bool)> for AbiFacts<T> {
-    const fn evaluate() -> (u256, bool) {
-        (<T as AbiSize>::HEAD_SIZE, <T as AbiSize>::IS_DYNAMIC)
-    }
-}
-
-pub struct InspectAbi {}
-impl DeriveInherent for InspectAbi {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let n = field_count(record)
-        var head_bytes: u256 = 0
-        var u256_fields: u256 = 0
-        var i: usize = 0
-        while i < n {
-            let f = field(record, i)
-            let ty = field_type(f)
-            let (field_head, _field_dyn) = query_field<AbiFacts, (u256, bool)>(ty)
-            head_bytes += field_head
-            if type_is<u256>(ty) {
-                u256_fields += 1
-            }
-            i += 1
-        }
-        let head_expr = fold_fields<AbiHeadSize>(record)
-        let dynamic_expr = fold_fields<AbiIsDynamic>(record)
-        quote {
-            pub const fn record_abi_summary() -> (u256, u256, u256, bool) {
-                (${head_bytes}, ${u256_fields}, ${head_expr}, ${dynamic_expr})
-            }
-        }
-    }
-}
-
-struct Packet {
-    id: u256,
-    ok: bool,
-    amount: u256,
-}
-impl Packet with (InspectAbi)
-
-const fn check_summary() -> u256 {
-    let (queried_bytes, u256_count, folded_bytes, dynamic) = Packet::record_abi_summary()
-    if !dynamic && queried_bytes == folded_bytes {
-        queried_bytes + u256_count
-    } else {
-        0
-    }
-}
-"#;
-    let (db, file) = input(source);
-    let output = prepare_file(&db, file).unwrap().unwrap();
-    let output_file = output
-        .workspace()
-        .get(&output, &file.url(&db).unwrap())
-        .unwrap();
-    let module = output.top_mod(output_file);
-    assert!(output.run_on_top_mod(module).is_empty());
-    let function = module
-        .all_funcs(&output)
-        .iter()
-        .find(|f| {
-            f.name(&output)
-                .to_opt()
-                .is_some_and(|name| name.data(&output) == "check_summary")
-        })
-        .unwrap();
-    let owner = BodyOwner::Func(*function, None);
-    let result = eval_body_owner_const(
-        &output,
-        owner,
-        GenericSubst::for_body_owner(&output, owner, vec![]),
-    );
-    let EvalOutcome::Ready(value) = result else {
-        panic!("{result:?}")
-    };
-    assert!(
-        matches!(
-            value.value(&output),
-            SemConstValue::Scalar {
-                value: SemConstScalar::Int { value },
-                ..
-            } if value.to_string() == "98"
-        ),
-        "expected 3 * 32 + 2 = 98, got {value:?}"
-    );
-}
-
-#[test]
 fn a_hidden_member_refusal_names_its_own_header_when_headers_share_a_provider() {
     // Both headers run the same provider, so the text of the hidden member
     // lies in a quotation that both requests hold. The refusal names the
@@ -2855,7 +2760,7 @@ impl S with (P)
 fn note_fixtures_packet_inspect_abi_and_generic_box2_within_work_as_inherent_headers() {
     let packet_source = r#"use core::abi::AbiSize
 use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, FieldQuery, Item, Record, field, field_count, field_type, query_field, type_is}
+use core::meta::{Code, FieldQuery, Item, Record, field, field_count, field_type, query_field}
 use std::derive::{AbiHeadSize, AbiIsDynamic, fold_fields}
 
 struct AbiFacts<T> {}
@@ -2870,23 +2775,21 @@ impl DeriveInherent for InspectAbi {
     const fn derive(_ record: Record) -> Code<Item> {
         let n = field_count(record)
         var head_bytes: u256 = 0
-        var u256_fields: u256 = 0
+        var field_total: u256 = 0
         var i: usize = 0
         while i < n {
             let f = field(record, i)
             let ty = field_type(f)
             let (field_head, _field_dyn) = query_field<AbiFacts, (u256, bool)>(ty)
             head_bytes += field_head
-            if type_is<u256>(ty) {
-                u256_fields += 1
-            }
+            field_total += 1
             i += 1
         }
         let head_expr = fold_fields<AbiHeadSize>(record)
         let dynamic_expr = fold_fields<AbiIsDynamic>(record)
         quote {
             const fn record_abi_summary() -> (u256, u256, u256, bool) {
-                (${head_bytes}, ${u256_fields}, ${head_expr}, ${dynamic_expr})
+                (${head_bytes}, ${field_total}, ${head_expr}, ${dynamic_expr})
             }
         }
     }
@@ -2901,9 +2804,9 @@ struct Packet {
 impl Packet with (InspectAbi)
 
 const fn check_summary() -> u256 {
-    let (queried_bytes, u256_count, folded_bytes, dynamic) = Packet::record_abi_summary()
+    let (queried_bytes, field_count, folded_bytes, dynamic) = Packet::record_abi_summary()
     if !dynamic && queried_bytes == folded_bytes {
-        queried_bytes + u256_count
+        queried_bytes + field_count
     } else {
         0
     }
@@ -2919,7 +2822,7 @@ const fn check_summary() -> u256 {
         .unwrap();
     let module = output.top_mod(output_file);
     assert!(!output.run_on_top_mod(module).has_errors(&output));
-    assert_generated_integer(&output, output_file, "check_summary", "98");
+    assert_generated_integer(&output, output_file, "check_summary", "99");
 
     let within_source = r#"use core::derive::{Derive, DeriveInherent}
 use core::meta::{Code, Expr, Field, Item, Record, field, field_count, field_type}
@@ -3208,7 +3111,7 @@ const fn check_inherent_size() -> u256 {
 #[test]
 fn an_enum_payload_and_a_struct_field_read_an_associated_type_alike() {
     const PROBES: &str = r#"use core::derive::Derive
-use core::meta::{Record, Code, Item, variant, field, field_type, type_is}
+use core::meta::{Record, Code, Item, variant, field, field_type}
 
 trait Has { type Out }
 struct A {}
@@ -3223,16 +3126,14 @@ struct EnumP {}
 impl Derive<trait Probe> for EnumP {
     const fn derive(_ r: Record) -> Code<Item> {
         let ty = field_type(field(variant(r, 0), 0))
-        let n: usize = if type_is<u256>(ty) { 1 } else { 0 }
-        quote { const fn probe() -> usize { ${n} } }
+        quote { const fn probe() -> usize { core::size_of<${ty}>() } }
     }
 }
 struct StructP {}
 impl Derive<trait Probe> for StructP {
     const fn derive(_ r: Record) -> Code<Item> {
         let ty = field_type(field(r, 0))
-        let n: usize = if type_is<u256>(ty) { 1 } else { 0 }
-        quote { const fn probe() -> usize { ${n} } }
+        quote { const fn probe() -> usize { core::size_of<${ty}>() } }
     }
 }
 
@@ -3250,8 +3151,8 @@ const fn struct_probe() -> usize { <S<A> as Probe>::probe() }
         .workspace()
         .get(&output, &file.url(&db).unwrap())
         .unwrap();
-    assert_generated_integer(&output, output_file, "enum_probe", "1");
-    assert_generated_integer(&output, output_file, "struct_probe", "1");
+    assert_generated_integer(&output, output_file, "enum_probe", "32");
+    assert_generated_integer(&output, output_file, "struct_probe", "32");
 }
 
 #[test]
