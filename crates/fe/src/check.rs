@@ -387,7 +387,16 @@ fn check_workspace(
         .iter()
         .map(|member| member.url.clone())
         .collect::<Vec<_>>();
-    if prepare_generation(db, &roots, report) {
+    if let Err(error) = driver::generation::prepare_ingots_in_place(db, &roots) {
+        // The combined preparation stops at its first error, so the members
+        // are prepared and checked one by one to report what each has.
+        report_generation_error(db, &error, report);
+        let first = error.located(db);
+        let urls = members
+            .into_iter()
+            .map(|member| member.url)
+            .collect::<Vec<_>>();
+        check_members_separately(db, &urls, first, dump_mir, report);
         return true;
     }
 
@@ -400,6 +409,48 @@ fn check_workspace(
     }
 
     has_errors
+}
+
+/// Check each member of a workspace on its own after the preparation of all of
+/// them failed with `first`, which is already reported. A member whose own
+/// preparation fails reports its error and is not checked, as a single ingot is
+/// not; so does a member that depends on one. Another member is checked in its
+/// own prepared view, or in the authored one when it generates nothing. An
+/// error that several members share, such as one of a common dependency, is
+/// reported once.
+fn check_members_separately(
+    db: &mut DriverDataBase,
+    members: &[Url],
+    first: String,
+    dump_mir: bool,
+    report: Option<&ReportContext>,
+) {
+    let mut reported = vec![first];
+    let mut seen = HashSet::new();
+    for member in members {
+        match driver::generation::prepare_ingots(db, std::slice::from_ref(member)) {
+            Err(error) => {
+                let text = error.located(db);
+                if !reported.contains(&text) {
+                    eprintln!("{text}");
+                    reported.push(text);
+                }
+            }
+            Ok(Some(mut view)) => {
+                check_ingot_and_dependencies(&mut view, member, dump_mir, report, &mut seen);
+            }
+            Ok(None) => {
+                check_ingot_and_dependencies(db, member, dump_mir, report, &mut seen);
+            }
+        }
+    }
+    if let Some(report) = report {
+        let text = reported
+            .iter()
+            .map(|text| format!("{text}\n"))
+            .collect::<String>();
+        write_report_file(report, "errors/generation.txt", &text);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

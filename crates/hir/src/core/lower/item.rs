@@ -892,10 +892,14 @@ fn merge_target_record_generics<'db>(
     // Generated code is lowered after its record, in the record's own module, so
     // the header copies the record's lowered binders.
     let Some(item) = ctxt.local_record_item(&record_ref) else {
-        ctxt.record_generation_error(
-            hole.syntax().text_range(),
-            "an implementation for a reflected record must be generated in the record's module",
-        );
+        // The record is in this module but its declaration is lowered after the
+        // header that generates the implementation, or it is in another module.
+        let message = if ctxt.record_is_in_this_module(&record_ref) {
+            "a header that generates an implementation for a reflected record must come after the record's declaration"
+        } else {
+            "an implementation for a reflected record must be generated in the record's module"
+        };
+        ctxt.record_generation_error(hole.syntax().text_range(), message);
         return (explicit_params, explicit_where);
     };
     // A reference at actual arguments names the record at those arguments: the

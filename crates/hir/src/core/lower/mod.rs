@@ -1397,11 +1397,11 @@ impl<'db> FileLowerCtxt<'db> {
         &self,
         record_ref: &common::generation::FrozenRecordRef,
     ) -> Option<ItemKind<'db>> {
-        let db = self.db();
-        if module_at(db, self.top_mod().ingot(db), &record_ref.target_file)? != self.top_mod() {
+        if !self.record_is_in_this_module(record_ref) {
             return None;
         }
         if self.builder.is_header_graph() {
+            let db = self.db();
             // The graph of a header's members holds no declarations: those of
             // the module that lowering had entered before the header's members
             // are the ones it could see.
@@ -1440,6 +1440,16 @@ impl<'db> FileLowerCtxt<'db> {
                 .map(|name| IdentId::new(db, name.text().to_string()))
                 .into(),
         )
+    }
+
+    /// Whether the record is declared in the module being lowered, whether or
+    /// not its declaration has been lowered yet.
+    pub(super) fn record_is_in_this_module(
+        &self,
+        record_ref: &common::generation::FrozenRecordRef,
+    ) -> bool {
+        let db = self.db();
+        module_at(db, self.top_mod().ingot(db), &record_ref.target_file) == Some(self.top_mod())
     }
 
     pub(super) fn lower_field_hole_ident(
