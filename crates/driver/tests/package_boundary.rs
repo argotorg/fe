@@ -800,6 +800,49 @@ fn a_written_implementation_has_its_associated_type_for_a_provider() {
     assert_eq!(errors(&prepared, "app"), "");
 }
 
+// ---- A fragment from a dependency is checked where it is spliced -------------
+
+/// A fragment that a dependency wrote has the type its own text gives it.
+/// Splicing it where the generated code needs another type is a type mismatch
+/// in the prepared ingot, as it is for a fragment written in the same file.
+#[test]
+fn a_type_error_in_a_fragment_from_a_dependency_is_reported_at_the_splice() {
+    let dependency = "use core::meta::{Code, Expr}
+pub const fn number() -> Code<Expr> { quote { 0 } }
+pub const fn flag() -> Code<Expr> { quote { true } }
+";
+    let app = |fragment: &str, result: &str| {
+        format!(
+            "use core::derive::{{Derive, DeriveInherent}}
+use core::meta::{{Code, Item, Record}}
+struct BadProvider {{}}
+impl DeriveInherent for BadProvider {{
+    const fn derive(_ r: Record) -> Code<Item> {{
+        let expr = frag::{fragment}()
+        quote {{
+            pub fn bad() -> {result} {{
+                ${{expr}}
+            }}
+        }}
+    }}
+}}
+pub struct Sample {{ pub x: u256 }}
+impl Sample with (BadProvider)
+"
+        )
+    };
+    for (fragment, result) in [("number", "bool"), ("flag", "u256")] {
+        let layout = Layout::new().ingot("frag", &[], dependency).ingot(
+            "app",
+            &[("frag", "frag")],
+            &app(fragment, result),
+        );
+        let prepared = accepted(&layout, "app");
+        let cause = errors(&prepared, "app");
+        assert!(cause.contains("type mismatch"), "{fragment}: {cause}");
+    }
+}
+
 // ---- Each ingot is sealed once, however many dependents read it ---------------
 
 /// A diamond: the base generates, two middle ingots read the base's output in

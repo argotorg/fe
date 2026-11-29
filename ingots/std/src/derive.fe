@@ -1,5 +1,4 @@
-use core::abi::AbiSize
-use core::meta::{Code, Expr, Field, Record, field, field_count, field_type}
+use core::meta::{Code, Expr, Field, Record, field, field_count}
 
 /// One step of a fold over the fields of a record, written as code.
 ///
@@ -24,34 +23,4 @@ pub const fn fold_fields<S: FieldStep>(_ record: Record) -> Code<Expr> {
         i += 1
     }
     acc
-}
-
-/// Whether the ABI encoding of `T` has a dynamic part.
-pub const fn abi_is_dynamic<T: AbiSize>() -> bool {
-    <T as AbiSize>::IS_DYNAMIC
-}
-
-/// Sum of the fields' head sizes: the head size of an ABI record. A dynamic
-/// field counts as the one word that points to its tail.
-pub struct AbiHeadSize {}
-impl FieldStep for AbiHeadSize {
-    const fn unit() -> Code<Expr> {
-        quote { 0 }
-    }
-    const fn step(_ acc: Code<Expr>, _ field: Field) -> Code<Expr> {
-        let ty = field_type(field)
-        quote { ${acc} + core::abi::abi_field_head_size<${ty}>() }
-    }
-}
-
-/// Whether any field is dynamic: whether the ABI record is dynamic.
-pub struct AbiIsDynamic {}
-impl FieldStep for AbiIsDynamic {
-    const fn unit() -> Code<Expr> {
-        quote { false }
-    }
-    const fn step(_ acc: Code<Expr>, _ field: Field) -> Code<Expr> {
-        let ty = field_type(field)
-        quote { ${acc} || ingot::derive::abi_is_dynamic<${ty}>() }
-    }
 }

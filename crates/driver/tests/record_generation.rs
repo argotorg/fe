@@ -1950,63 +1950,6 @@ impl Pair with (Make)
 }
 
 #[test]
-fn cross_file_spliced_fragment_type_errors_keep_source_spans() {
-    let std_fold_mismatch = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record}
-use std::derive::{AbiHeadSize, fold_fields}
-
-struct BadProvider {}
-impl DeriveInherent for BadProvider {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let expr = fold_fields<AbiHeadSize>(r)
-        quote {
-            pub fn bad() -> bool {
-                ${expr}
-            }
-        }
-    }
-}
-
-pub struct Sample {
-    pub x: u256,
-}
-impl Sample with (BadProvider)
-"#;
-    let (db, file) = input(std_fold_mismatch);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("type error in cross-file stdlib spliced expression must refuse output");
-    assert!(error.cause.contains("type mismatch"), "{}", error.cause);
-
-    let std_is_dynamic_mismatch = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record}
-use std::derive::{AbiIsDynamic, fold_fields}
-
-struct BadProvider {}
-impl DeriveInherent for BadProvider {
-    const fn derive(_ r: Record) -> Code<Item> {
-        let expr = fold_fields<AbiIsDynamic>(r)
-        quote {
-            pub fn bad() -> u256 {
-                ${expr}
-            }
-        }
-    }
-}
-
-pub struct Sample {
-    pub x: u256,
-}
-impl Sample with (BadProvider)
-"#;
-    let (db, file) = input(std_is_dynamic_mismatch);
-    let error = prepare_file(&db, file)
-        .err()
-        .expect("type error in cross-file stdlib boolean splice must refuse output");
-    assert!(error.cause.contains("type mismatch"), "{}", error.cause);
-}
-
-#[test]
 fn inherent_provider_headers_evaluate_derive_inherent() {
     let source = r#"use core::derive::{Derive, DeriveInherent}
 use core::ops::Ord
@@ -2484,21 +2427,28 @@ impl S with (P)
 
 #[test]
 fn note_fixtures_packet_inspect_abi_and_generic_box2_within_work_as_inherent_headers() {
-    let packet_source = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Item, Record, field_count}
-use std::derive::{AbiHeadSize, AbiIsDynamic, fold_fields}
+    let packet_source = r#"use core::abi::AbiSize
+use core::derive::{Derive, DeriveInherent}
+use core::meta::{Code, Expr, Item, Record, field, field_count, field_type}
+
+const fn is_dynamic<T: AbiSize>() -> bool {
+    <T as AbiSize>::IS_DYNAMIC
+}
 
 struct InspectAbi {}
 impl DeriveInherent for InspectAbi {
     const fn derive(_ record: Record) -> Code<Item> {
         var field_total: u256 = 0
+        var head_expr: Code<Expr> = quote { 0 }
+        var dynamic_expr: Code<Expr> = quote { false }
         var i: usize = 0
         while i < field_count(record) {
+            let ty = field_type(field(record, i))
             field_total += 1
+            head_expr = quote { ${head_expr} + core::abi::abi_field_head_size<${ty}>() }
+            dynamic_expr = quote { ${dynamic_expr} || is_dynamic<${ty}>() }
             i += 1
         }
-        let head_expr = fold_fields<AbiHeadSize>(record)
-        let dynamic_expr = fold_fields<AbiIsDynamic>(record)
         quote {
             const fn record_abi_summary() -> (u256, u256, bool) {
                 (${field_total}, ${head_expr}, ${dynamic_expr})
@@ -2656,10 +2606,14 @@ fn struct_eq_enum_shape_and_abi_size_in_inherent_header_form() {
     let source = r#"use core::abi::{AbiSize, dynamic_payload_size}
 use core::derive::{Derive, DeriveInherent}
 use core::meta::{
-    Code, Expr, Field, Item, Record, field_count, field_type, variant, variant_count,
+    Code, Expr, Field, Item, Record, field, field_count, field_type, variant, variant_count,
 }
 use core::ops::Eq
-use std::derive::{AbiHeadSize, AbiIsDynamic, FieldStep, fold_fields}
+use std::derive::{FieldStep, fold_fields}
+
+const fn is_dynamic<T: AbiSize>() -> bool {
+    <T as AbiSize>::IS_DYNAMIC
+}
 
 struct EqStep {}
 impl FieldStep for EqStep {
@@ -2732,8 +2686,15 @@ impl FieldStep for AbiPayloadSize {
 pub struct StructAbiSize {}
 impl DeriveInherent for StructAbiSize {
     const fn derive(_ record: Record) -> Code<Item> {
-        let head = fold_fields<AbiHeadSize>(record)
-        let is_dyn = fold_fields<AbiIsDynamic>(record)
+        var head: Code<Expr> = quote { 0 }
+        var is_dyn: Code<Expr> = quote { false }
+        var i: usize = 0
+        while i < field_count(record) {
+            let ty = field_type(field(record, i))
+            head = quote { ${head} + core::abi::abi_field_head_size<${ty}>() }
+            is_dyn = quote { ${is_dyn} || is_dynamic<${ty}>() }
+            i += 1
+        }
         let payload = fold_fields<AbiPayloadSize>(record)
         quote {
             pub const HEAD_SIZE: u256 = ${head}
