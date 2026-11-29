@@ -7528,6 +7528,44 @@ fn test_cli_workspace_reports_a_dependency_target_mismatch_before_any_provider_r
 }
 
 #[test]
+fn test_cli_check_names_the_written_field_of_a_recv_arm_in_a_mutable_borrow_error() {
+    // `p: Inner { mut x }` binds the field under a made-up name. The note on
+    // the refused `mut x` names the field the arm wrote.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("recv_nested_mut.fe");
+    fs::write(
+        &path,
+        "#[abi]\n\
+pub struct Inner { pub x: u256 }\n\
+\n\
+msg M {\n\
+    #[selector = 1]\n\
+    Put { p: Inner } -> u256,\n\
+}\n\
+pub contract C {\n\
+    recv M {\n\
+        Put { p: Inner { mut x } } -> u256 {\n\
+            x += 1\n\
+            x\n\
+        }\n\
+    }\n\
+}\n",
+    )
+    .unwrap();
+    let (output, exit) = run_fe_main(&["check", path.to_str().unwrap()]);
+    assert_eq!(exit, 1, "{output}");
+    assert!(
+        output.contains("error[8-0066]: mutable borrow requires a mutable place"),
+        "{output}"
+    );
+    assert!(
+        output.contains("`p` does not provide mutable access"),
+        "{output}"
+    );
+    assert!(!output.contains('%'), "a made-up name is shown:\n{output}");
+}
+
+#[test]
 fn test_cli_check_locates_a_generation_error_by_line_and_column() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("bad_header.fe");
