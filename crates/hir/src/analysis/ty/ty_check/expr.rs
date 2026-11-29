@@ -1569,10 +1569,13 @@ impl<'db> TyChecker<'db> {
             }
 
             // Unify the literal's type variable with the target leaf type, or
-            // with `u256` for a target no literal converts to, so it doesn't
+            // with a word for a target no literal converts to, so it doesn't
             // remain unresolved and report a spurious "type annotation needed".
+            // A negated literal takes the signed word, which holds it.
             let leaf_or_word = if to_leaf.is_integral(self.db) {
                 to_leaf
+            } else if negative {
+                TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::I256)))
             } else {
                 TyId::u256(self.db)
             };
