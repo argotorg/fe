@@ -3534,3 +3534,165 @@ fn a_field_type_that_is_a_parameter_takes_the_header_argument() {
         "an integer is not a `Marker`, so the call is refused"
     );
 }
+
+/// A provider whose output writes `impl ${record}` inside a function, so the
+/// header of the generated implementation copies the record's binders.
+fn block_impl_provider() -> &'static str {
+    "use core::derive::DeriveInherent
+use core::meta::{Code, Item, Record}
+
+struct P {}
+impl DeriveInherent for P {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote {
+            pub fn f() -> u256 {
+                impl ${record} {
+                    pub fn g() -> u256 { 1 }
+                }
+                0
+            }
+        }
+    }
+}
+"
+}
+
+#[test]
+fn a_header_before_its_record_is_told_to_follow_the_declaration() {
+    // The record is declared later in the same module, so the message names
+    // the order. The same program with the record first is accepted.
+    for (header, record) in [
+        ("impl S<u256> with (P)", "struct S<T> { a: T }"),
+        ("impl S with (P)", "struct S { a: u256 }"),
+    ] {
+        let before = format!("{}\n{header}\n{record}\n", block_impl_provider());
+        let (db, file) = input(&before);
+        let error = prepare_file(&db, file)
+            .err()
+            .expect("a header before its record is refused");
+        assert!(
+            error
+                .cause
+                .contains("must come after the record's declaration")
+                && !error.cause.contains("in the record's module"),
+            "{header}: {}",
+            error.cause
+        );
+
+        let after = format!("{}\n{record}\n{header}\n", block_impl_provider());
+        let (db, file) = input(&after);
+        prepare_file(&db, file)
+            .unwrap_or_else(|error| panic!("{header}: {error}"))
+            .expect("a prepared view");
+    }
+}
+
+/// A provider in `m` splices a sub-quotation into a generated function. The
+/// quotation declares `Thing` as a block-local item, and `m` has a record
+/// `Thing` too.
+fn sub_quote_with_block_local_thing(block: &str) -> String {
+    format!(
+        "use core::derive::DeriveInherent
+use core::meta::{{Code, Expr, Item, Record}}
+
+mod m {{
+    use core::meta::{{Code, Expr}}
+    pub struct Thing {{ pub y: bool }}
+    pub const fn make() -> Thing {{ Thing {{ y: true }} }}
+    pub const fn expr() -> Code<Expr> {{
+        quote {{
+            {block}
+        }}
+    }}
+}}
+
+struct P {{}}
+impl DeriveInherent for P {{
+    const fn derive(_ record: Record) -> Code<Item> {{
+        let e = m::expr()
+        quote {{ pub const fn f() -> u256 {{ ${{e}} }} }}
+    }}
+}}
+
+struct S {{ a: u256 }}
+impl S with (P)
+
+const fn observe() -> u256 {{ S::f() }}
+"
+    )
+}
+
+fn assert_sub_quote_value(source: &str, expected: &str) {
+    let (db, file) = input(source);
+    let output = prepare_file(&db, file)
+        .unwrap_or_else(|error| panic!("{error}"))
+        .expect("a prepared view");
+    let output_file = output
+        .workspace()
+        .get(&output, &file.url(&db).unwrap())
+        .unwrap();
+    assert_generated_integer(&output, output_file, "observe", expected);
+}
+
+#[test]
+fn a_block_local_function_does_not_capture_a_type_path_of_a_sub_quote() {
+    // `Thing` in the annotation is a type, so it is the record of `m`; the
+    // function `Thing` is a value and answers only the call.
+    assert_sub_quote_value(
+        &sub_quote_with_block_local_thing(
+            "{
+                const fn Thing() -> u256 { 7 }
+                let t: Thing = make()
+                Thing()
+            }",
+        ),
+        "7",
+    );
+
+    // The same body written at the producer's level, with no quotation.
+    let handwritten = "pub struct Thing { pub y: bool }
+const fn make() -> Thing { Thing { y: true } }
+const fn observe() -> u256 {
+    const fn Thing() -> u256 { 7 }
+    let t: Thing = make()
+    Thing()
+}
+";
+    let (db, file) = input(handwritten);
+    assert_generated_integer(&db, file, "observe", "7");
+}
+
+#[test]
+fn a_block_local_record_still_answers_the_type_paths_of_a_sub_quote() {
+    // `Thing` is declared as a record in the block, so the annotation, the
+    // record literal and the pattern name that record, not the record of `m`.
+    assert_sub_quote_value(
+        &sub_quote_with_block_local_thing(
+            "{
+                struct Thing { x: u256 }
+                let t: Thing = Thing { x: 5 }
+                let Thing { x } = t
+                x
+            }",
+        ),
+        "5",
+    );
+}
+
+#[test]
+fn a_parameter_does_not_capture_a_type_path_of_a_sub_quote() {
+    // A parameter is a value: `Thing` in the return type is still the record
+    // of `m`, and `Thing` in the body is the parameter.
+    assert_sub_quote_value(
+        &sub_quote_with_block_local_thing(
+            "{
+                const fn id(_ Thing: u256) -> u256 {
+                    let t: Thing = make()
+                    Thing
+                }
+                id(9)
+            }",
+        ),
+        "9",
+    );
+}

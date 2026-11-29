@@ -912,9 +912,7 @@ impl<'db> FileLowerCtxt<'db> {
         &self,
         record_ref: &common::generation::FrozenRecordRef,
     ) -> Option<ItemKind<'db>> {
-        let db = self.db();
-        let file = db.workspace().get(db, &record_ref.target_file)?;
-        (map_file_to_mod_impl(db, file) == self.top_mod())
+        self.record_is_in_this_module(record_ref)
             .then(|| self.builder.find_item_by_range(record_ref.target_range))
             .flatten()
     }
@@ -943,6 +941,18 @@ impl<'db> FileLowerCtxt<'db> {
                 .map(|name| IdentId::new(db, name.text().to_string()))
                 .into(),
         )
+    }
+
+    /// Whether the record is declared in the module being lowered, whether or
+    /// not its declaration has been lowered yet.
+    pub(super) fn record_is_in_this_module(
+        &self,
+        record_ref: &common::generation::FrozenRecordRef,
+    ) -> bool {
+        let db = self.db();
+        db.workspace()
+            .get(db, &record_ref.target_file)
+            .is_some_and(|file| map_file_to_mod_impl(db, file) == self.top_mod())
     }
 
     pub(super) fn lower_field_hole_ident(
