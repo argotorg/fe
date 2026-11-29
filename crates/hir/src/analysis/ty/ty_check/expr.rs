@@ -2250,8 +2250,8 @@ impl<'db> TyChecker<'db> {
             provider_ty,
         ) {
             Ok(Some(hints)) => Ok(hints),
-            // No `Derive` implementation can serve the type: the operand is
-            // an ordinary effect value.
+            // No `Derive` implementation is written for the type: the operand
+            // is an ordinary effect value.
             Ok(None) => return false,
             Err(problem) => Err(problem),
         };

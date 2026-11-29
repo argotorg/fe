@@ -700,6 +700,97 @@ fn test_cli_build_emit_abi_writes_json_artifact() {
     assert_eq!(function["outputs"][0]["type"], "uint256");
 }
 
+/// The program of `single_files/shadowed_std_contract.fe` without its `std`
+/// module: an event, a message, a child contract and a contract that emits and
+/// creates.
+const FULL_CONTRACT_PROGRAM: &str = r#"#[event]
+struct Ev {
+    #[indexed]
+    a: u256,
+}
+
+msg M {
+    #[selector = sol("ping(uint256)")]
+    Ping { x: u256 } -> u256,
+}
+
+pub contract Child {
+    init() {}
+}
+
+pub contract C uses (log: mut Log, create: mut Create) {
+    recv M {
+        Ping { x } -> u256 uses (mut log, mut create) {
+            log.emit(Ev { a: x })
+            let _child = create.create<Child>(value: Wei::zero(), args: ())
+            x
+        }
+    }
+}
+"#;
+
+#[test]
+fn test_cli_build_shadowed_std_matches_unshadowed() {
+    let shadowed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/single_files/shadowed_std_contract.fe");
+    let shadowed_source = fs::read_to_string(&shadowed).expect("read shadowed fixture");
+    assert!(shadowed_source.contains("mod std {"));
+    let temp = tempdir().expect("tempdir");
+    let mut outputs = Vec::new();
+    for (name, source) in [
+        ("control", FULL_CONTRACT_PROGRAM),
+        ("shadowed", shadowed_source.as_str()),
+    ] {
+        let file = temp.path().join(format!("{name}.fe"));
+        fs::write(&file, source).expect("write source");
+        let out_dir = temp.path().join(format!("{name}-out"));
+        let (output, exit_code) = run_fe_main(&[
+            "build",
+            "--standalone",
+            "--emit",
+            "abi,bytecode,runtime-bytecode",
+            "--out-dir",
+            out_dir.to_str().expect("out dir utf8"),
+            file.to_str().expect("source path utf8"),
+        ]);
+        assert_eq!(
+            exit_code, 0,
+            "fe build of the {name} program failed:\n{output}"
+        );
+        outputs.push(out_dir);
+    }
+    for artifact in [
+        "C.abi.json",
+        "C.bin",
+        "C.runtime.bin",
+        "Child.abi.json",
+        "Child.bin",
+        "Child.runtime.bin",
+    ] {
+        let control = fs::read(outputs[0].join(artifact))
+            .unwrap_or_else(|error| panic!("control is missing {artifact}: {error}"));
+        let shadowed = fs::read(outputs[1].join(artifact))
+            .unwrap_or_else(|error| panic!("shadowed build is missing {artifact}: {error}"));
+        assert_eq!(control, shadowed, "{artifact} differs");
+    }
+    let abi = fs::read_to_string(outputs[1].join("C.abi.json")).expect("read ABI");
+    assert!(abi.contains("\"ping\""), "{abi}");
+    assert!(abi.contains("\"Ev\""), "{abi}");
+}
+
+#[test]
+fn test_cli_test_effect_with_shadowed_std() {
+    let temp = tempdir().expect("tempdir");
+    let file = temp.path().join("shadowed_std_test_effect.fe");
+    fs::write(
+        &file,
+        "// A module named `std` in the file does not stand for the library where a\n// test takes its root effect.\nmod std { pub struct Fake {} }\n#[test]\nfn t() uses (ctx: Ctx) {\n    assert!(ctx.block_number() >= 0)\n}\n",
+    )
+    .expect("write source");
+    let (output, exit_code) = run_fe_main(&["test", "--jobs", "1", file.to_str().expect("utf8")]);
+    assert_eq!(exit_code, 0, "fe test failed:\n{output}");
+}
+
 #[test]
 fn test_cli_build_emit_sizes_accounts_for_every_code_byte() {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -77,6 +77,47 @@ fn check_formatting_keeps_meaning(db: &mut DriverDataBase, fixture: &Fixture) {
     );
 }
 
+// An `#[indexed]` event field whose type has no `TopicValue` implementation is
+// reported once, at the field, and not inside the library's event provider.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn event_indexed_field_without_topic_value_is_reported_at_the_field() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/ty_check/topic_value.fe"
+    );
+    let source = "\
+enum Color { Red, Blue }
+
+#[event]
+struct Painted {
+    #[indexed]
+    c: Color,
+    x: u256,
+}
+";
+    let diags = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert_eq!(diags.matches("error[").count(), 1, "{diags}");
+    assert!(
+        diags.contains("error[10-0013]: unsupported ABI field type"),
+        "{diags}"
+    );
+    assert!(diags.contains("topic_value.fe:6:8"), "{diags}");
+    assert!(
+        diags.contains("^^^^^ `Color` does not implement `TopicValue`"),
+        "{diags}"
+    );
+    assert!(!diags.contains("derive/event.fe"), "{diags}");
+    assert!(!diags.contains("6-0003"), "{diags}");
+
+    // A type that implements `TopicValue` is accepted.
+    let accepted = format!(
+        "{source}\nimpl std::evm::TopicValue for Color {{\n    fn as_topic(self) -> u256 {{ 0 }}\n}}\n"
+    );
+    let diags = diagnostics(&mut DriverDataBase::default(), path, &accepted);
+    assert!(!diags.contains("error["), "{diags}");
+}
+
 // Natively, `main` and the functions that C calls or that call C must have
 // signatures native code can compile. The EVM has no such functions to check.
 #[cfg(not(target_arch = "wasm32"))]

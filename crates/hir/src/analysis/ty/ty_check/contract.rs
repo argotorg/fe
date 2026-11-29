@@ -60,7 +60,7 @@ fn implements_msg_variant<'db>(
     scope: ScopeId<'db>,
     ty: TyId<'db>,
 ) -> bool {
-    let Some(abi) = resolve_sol_abi_ty(db, scope, PredicateListId::empty_list(db)) else {
+    let Some(abi) = resolve_sol_abi_ty(db, scope) else {
         return false;
     };
     msg_variant_impl(db, scope, ty, abi).is_some()
@@ -125,7 +125,7 @@ fn check_recv_variant_param_types_decodable<'db>(
     assumptions: PredicateListId<'db>,
     diags: &mut Vec<FuncBodyDiag<'db>>,
 ) {
-    let Some(sol_ty) = resolve_sol_abi_ty(db, contract.scope(), assumptions) else {
+    let Some(sol_ty) = resolve_sol_abi_ty(db, contract.scope()) else {
         return;
     };
     let Some(decode_trait) = resolve_core_trait(db, contract.scope(), &["abi", "Decode"]) else {
@@ -626,7 +626,7 @@ pub fn check_contract_recv_blocks<'db>(
     // We use TyId to handle type aliases correctly.
     let mut seen_handlers = FxHashMap::<TyId<'db>, DynLazySpan<'db>>::default();
 
-    let abi = resolve_sol_abi_ty(db, contract.scope(), PredicateListId::empty_list(db));
+    let abi = resolve_sol_abi_ty(db, contract.scope());
 
     for (idx, recv) in contract.recvs(db).data(db).iter().enumerate() {
         let recv_span = contract.span().recv(idx);

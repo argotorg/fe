@@ -295,26 +295,7 @@ fn std_evm_contract_trait_def<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
 ) -> Option<Trait<'db>> {
-    use crate::analysis::name_resolution::resolve_path;
-    use common::ingot::IngotKind;
-
-    let scope = ingot.root_mod(db).scope();
-    let assumptions = PredicateListId::empty_list(db);
-
-    let std_root = if ingot.kind(db) == IngotKind::Std {
-        IdentId::make_ingot(db)
-    } else {
-        IdentId::new(db, "std".to_string())
-    };
-
-    let path = crate::hir_def::PathId::from_ident(db, std_root)
-        .push_ident(db, IdentId::new(db, "evm".to_string()))
-        .push_ident(db, IdentId::new(db, "Contract".to_string()));
-
-    match resolve_path(db, path, scope, assumptions, false).ok()? {
-        crate::analysis::name_resolution::PathRes::Trait(inst) => Some(inst.def(db)),
-        _ => None,
-    }
+    super::corelib::resolve_lib_trait_path(db, ingot.root_mod(db).scope(), "std::evm::Contract")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]

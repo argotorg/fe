@@ -7,7 +7,7 @@ use crate::analysis::{
         abi_ty::{is_composite_event_ty, is_dynamic_event_ty},
         adt_def::AdtRef,
         corelib::{resolve_core_trait, resolve_lib_trait_path, resolve_lib_type_path},
-        missing_event_field_traits,
+        indexed_field_lacks_topic_value, missing_event_field_traits,
         trait_def::TraitInstId,
         trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
         ty_lower::lower_hir_ty,
@@ -320,6 +320,9 @@ fn semantic_field_type_errors<'db>(
             } else {
                 Vec::new()
             };
+            let missing_topic_value = context == AbiFieldContext::Event
+                && field.is_event_indexed
+                && indexed_field_lacks_topic_value(db, scope, assumptions, resolved_ty);
             // Otherwise the type needs a Solidity name only. The generated code of
             // an error reports types that cannot be encoded.
             let kind = if resolved_ty.is_tuple(db) {
@@ -329,6 +332,8 @@ fn semantic_field_type_errors<'db>(
                     abi_size: missing_codec.contains(&"AbiSize"),
                     encode: missing_codec.contains(&"Encode<Sol>"),
                 }
+            } else if missing_topic_value {
+                AbiFieldDiagnosticKind::MissingTopicValue
             } else if !resolved_ty.has_invalid(db)
                 && let (Some(sol_ty), Some(abi_size), Some(encode), Some(sol_compat)) = traits
                 && implements(abi_size, vec![resolved_ty])

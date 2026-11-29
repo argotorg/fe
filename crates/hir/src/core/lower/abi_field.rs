@@ -16,6 +16,9 @@ pub enum AbiFieldDiagnosticKind {
     /// A data field of an event whose type lacks an ABI trait that the
     /// event provider needs of it: `AbiSize`, `Encode<Sol>`, or both.
     MissingCodec { abi_size: bool, encode: bool },
+    /// An `#[indexed]` field of an event whose type does not implement
+    /// `TopicValue`, which the event provider calls to form its topic.
+    MissingTopicValue,
 }
 
 /// Diagnostics for unsupported field types in ABI-bearing structs.
