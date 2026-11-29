@@ -613,23 +613,20 @@ impl Pair with (Make)
 }
 
 #[test]
-fn generic_struct_within_with_fold_fields_and_field_type_splice() {
+fn generic_struct_within_with_a_loop_over_fields_and_field_type_splice() {
     let source = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Expr, Field, Item, Record, field, field_count, field_type}
+use core::meta::{Code, Expr, Item, Record, field, field_count, field_type}
 use core::ops::Ord
-use std::derive::{FieldStep, fold_fields}
 
-struct WithinStep {}
-impl FieldStep for WithinStep {
-    const fn unit() -> Code<Expr> {
-        quote { true }
+const fn within_body(_ record: Record) -> Code<Expr> {
+    var body: Code<Expr> = quote { true }
+    var i: usize = 0
+    while i < field_count(record) {
+        let f = field(record, i)
+        body = quote(min, max) { ${body} && self.${f} >= min && self.${f} <= max }
+        i += 1
     }
-
-    const fn step(_ acc: Code<Expr>, _ f: Field) -> Code<Expr> {
-        quote(min, max) {
-            ${acc} && self.${f} >= min && self.${f} <= max
-        }
-    }
+    body
 }
 
 pub struct Within {}
@@ -637,7 +634,7 @@ impl DeriveInherent for Within {
     const fn derive(_ record: Record) -> Code<Item> {
         let _ = field_count(record)
         let ty = field_type(field(record, 0))
-        let body = fold_fields<WithinStep>(record)
+        let body = within_body(record)
         quote(min, max) {
             pub fn within(self, _ min: ${ty}, _ max: ${ty}) -> bool {
                 ${body}
@@ -650,7 +647,7 @@ pub struct ConstWithin {}
 impl DeriveInherent for ConstWithin {
     const fn derive(_ record: Record) -> Code<Item> {
         let ty = field_type(field(record, 0))
-        let body = fold_fields<WithinStep>(record)
+        let body = within_body(record)
         quote(min, max) {
             pub const fn is_within(self, _ min: ${ty}, _ max: ${ty}) -> bool {
                 ${body}
@@ -2486,21 +2483,18 @@ const fn check_summary() -> u256 {
     assert_generated_integer(&output, output_file, "check_summary", "99");
 
     let within_source = r#"use core::derive::{Derive, DeriveInherent}
-use core::meta::{Code, Expr, Field, Item, Record, field, field_count, field_type}
+use core::meta::{Code, Expr, Item, Record, field, field_count, field_type}
 use core::ops::Ord
-use std::derive::{FieldStep, fold_fields}
 
-struct WithinStep {}
-impl FieldStep for WithinStep {
-    const fn unit() -> Code<Expr> {
-        quote { true }
+const fn within_body(_ record: Record) -> Code<Expr> {
+    var body: Code<Expr> = quote { true }
+    var i: usize = 0
+    while i < field_count(record) {
+        let f = field(record, i)
+        body = quote(min, max) { ${body} && self.${f} >= min && self.${f} <= max }
+        i += 1
     }
-
-    const fn step(_ acc: Code<Expr>, _ f: Field) -> Code<Expr> {
-        quote(min, max) {
-            ${acc} && self.${f} >= min && self.${f} <= max
-        }
-    }
+    body
 }
 
 pub struct Within {}
@@ -2508,7 +2502,7 @@ impl DeriveInherent for Within {
     const fn derive(_ record: Record) -> Code<Item> {
         let _ = field_count(record)
         let ty = field_type(field(record, 0))
-        let body = fold_fields<WithinStep>(record)
+        let body = within_body(record)
         quote(min, max) {
             pub fn within(self, _ min: ${ty}, _ max: ${ty}) -> bool {
                 ${body}
@@ -2521,7 +2515,7 @@ pub struct ConstWithin {}
 impl DeriveInherent for ConstWithin {
     const fn derive(_ record: Record) -> Code<Item> {
         let ty = field_type(field(record, 0))
-        let body = fold_fields<WithinStep>(record)
+        let body = within_body(record)
         quote(min, max) {
             pub const fn is_within(self, _ min: ${ty}, _ max: ${ty}) -> bool {
                 ${body}
@@ -2606,30 +2600,29 @@ fn struct_eq_enum_shape_and_abi_size_in_inherent_header_form() {
     let source = r#"use core::abi::{AbiSize, dynamic_payload_size}
 use core::derive::{Derive, DeriveInherent}
 use core::meta::{
-    Code, Expr, Field, Item, Record, field, field_count, field_type, variant, variant_count,
+    Code, Expr, Item, Record, field, field_count, field_type, variant, variant_count,
 }
 use core::ops::Eq
-use std::derive::{FieldStep, fold_fields}
 
 const fn is_dynamic<T: AbiSize>() -> bool {
     <T as AbiSize>::IS_DYNAMIC
 }
 
-struct EqStep {}
-impl FieldStep for EqStep {
-    const fn unit() -> Code<Expr> {
-        quote { true }
+const fn eq_body(_ record: Record) -> Code<Expr> {
+    var body: Code<Expr> = quote { true }
+    var i: usize = 0
+    while i < field_count(record) {
+        let f = field(record, i)
+        body = quote(other) { ${body} && self.${f} == other.${f} }
+        i += 1
     }
-
-    const fn step(_ acc: Code<Expr>, _ f: Field) -> Code<Expr> {
-        quote(other) { ${acc} && self.${f} == other.${f} }
-    }
+    body
 }
 
 pub struct StructEq {}
 impl DeriveInherent for StructEq {
     const fn derive(_ record: Record) -> Code<Item> {
-        let body = fold_fields<EqStep>(record)
+        let body = eq_body(record)
         quote(other) {
             pub fn eq(self, _ other: Self) -> bool {
                 ${body}
@@ -2641,7 +2634,7 @@ impl DeriveInherent for StructEq {
 pub struct ConstStructEq {}
 impl DeriveInherent for ConstStructEq {
     const fn derive(_ record: Record) -> Code<Item> {
-        let body = fold_fields<EqStep>(record)
+        let body = eq_body(record)
         quote(other) {
             pub const fn eq(self, _ other: Self) -> bool {
                 ${body}
@@ -2671,31 +2664,21 @@ impl DeriveInherent for EnumShape {
     }
 }
 
-struct AbiPayloadSize {}
-impl FieldStep for AbiPayloadSize {
-    const fn unit() -> Code<Expr> {
-        quote { 0 }
-    }
-
-    const fn step(_ acc: Code<Expr>, _ f: Field) -> Code<Expr> {
-        let ty = field_type(f)
-        quote { ${acc} + dynamic_payload_size<${ty}>(self.${f}) }
-    }
-}
-
 pub struct StructAbiSize {}
 impl DeriveInherent for StructAbiSize {
     const fn derive(_ record: Record) -> Code<Item> {
         var head: Code<Expr> = quote { 0 }
         var is_dyn: Code<Expr> = quote { false }
+        var payload: Code<Expr> = quote { 0 }
         var i: usize = 0
         while i < field_count(record) {
-            let ty = field_type(field(record, i))
+            let f = field(record, i)
+            let ty = field_type(f)
             head = quote { ${head} + core::abi::abi_field_head_size<${ty}>() }
             is_dyn = quote { ${is_dyn} || is_dynamic<${ty}>() }
+            payload = quote { ${payload} + dynamic_payload_size<${ty}>(self.${f}) }
             i += 1
         }
-        let payload = fold_fields<AbiPayloadSize>(record)
         quote {
             pub const HEAD_SIZE: u256 = ${head}
             pub const IS_DYNAMIC: bool = ${is_dyn}

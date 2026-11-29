@@ -56,31 +56,24 @@ The returned code is the body of the implementation that the header names: funct
 - For a struct: `field_count(record)`, `field(record, i)` for the `i`-th field in declaration order, and `field_type(field)` for its type.
 - For an enum: `variant_count(record)` and `variant(record, i)`, which returns the record of one variant's payload. The field functions then apply to that record. `field_count` of a whole enum is refused with `field_count requires a struct; a whole enum has no selected payload`, and `variant_count` of a struct with `variant_count requires a whole authored enum`.
 
-`std::derive::fold_fields<S>(record)` folds the fields of a struct, or of an enum payload, in declaration order into one expression. The step type `S` implements `FieldStep`: `unit()` is the code for a record without fields, and `step(acc, field)` extends the code `acc` that was built from the earlier fields.
-
 ## Writing code
 
 `quote { .. }` makes code a value of type `Code<K>`. The kind `K` is `Item` for functions, constants, associated types and implementations, and `Expr`, `Pat`, `Arm` or `Where` for the fragments that are put together into them. `${..}` splices a value, a field or other code into a template. In an expression, `quote` followed by `{`, or by a parenthesized list of names and `{`, is always a quotation. A struct named `quote` cannot be built with the record literal `quote { x: 42 }`, which is read as a quotation, so it is constructed another way or renamed.
 
 ```fe
 use core::derive::{Derive, DeriveInherent}
-use core::meta::{Record, Code, Item, Expr, Field}
-use std::derive::{FieldStep, fold_fields}
-
-struct EqStep {}
-impl FieldStep for EqStep {
-    const fn unit() -> Code<Expr> {
-        quote { true }
-    }
-    const fn step(_ acc: Code<Expr>, _ f: Field) -> Code<Expr> {
-        quote(other) { ${acc} && self.${f} == other.${f} }
-    }
-}
+use core::meta::{Record, Code, Item, Expr, field, field_count}
 
 pub struct StructEq {}
 impl DeriveInherent for StructEq {
     const fn derive(_ record: Record) -> Code<Item> {
-        let body = fold_fields<EqStep>(record)
+        var body: Code<Expr> = quote { true }
+        var i: usize = 0
+        while i < field_count(record) {
+            let f = field(record, i)
+            body = quote(other) { ${body} && self.${f} == other.${f} }
+            i += 1
+        }
         quote(other) {
             pub fn same(self, _ other: Self) -> bool {
                 ${body}
@@ -99,7 +92,7 @@ fn points_are_compared_field_by_field() {
 }
 ```
 
-`EqStep` builds `true && self.x == other.x && self.y == other.y` for `Point`, and `StructEq` places it in the body of `same`. `impl Point with (StructEq)` is an inherent header: the generated function becomes a member of `Point`.
+The loop of `StructEq` builds `true && self.x == other.x && self.y == other.y` for `Point`, and the quotation of `derive` places it in the body of `same`. `impl Point with (StructEq)` is an inherent header: the generated function becomes a member of `Point`.
 
 A name in a template resolves where the template is written, not where the request is. A provider can therefore call its own helper functions from any module:
 
@@ -140,7 +133,7 @@ fn the_template_calls_the_helper_next_to_the_provider() {
 
 What a template can use is decided the same way. Generated code that a provider of another package wrote can use the public items of the package that asked for it, the fields and variants of the requested record, and what the same package generated; other private and `pub(ingot)` items of the asking package are not visible to it, whether the generated code names them by a method call, a field or a path such as `Self::hidden(self)`, or in a generic argument such as `Packed<Self::K>`. The `pub(ingot)` items of the provider's own package stay visible to the code it generates.
 
-A name that a template takes from the place where it is spliced is listed in parentheses, as in `quote(other) { .. }`. In `inherent_fold.fe` both the template of `step` and the template of `derive` list `other`. Without the list the name is not found in the template that uses it:
+A name that a template takes from the place where it is spliced is listed in parentheses, as in `quote(other) { .. }`. In the example above, both the template in the loop and the template of `derive` list `other`. Without the list the name is not found in the template that uses it:
 
 ```
 undefined variable `other`
