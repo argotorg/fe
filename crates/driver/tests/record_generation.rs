@@ -3533,3 +3533,55 @@ fn a_field_type_that_is_a_parameter_takes_the_header_argument() {
         "an integer is not a `Marker`, so the call is refused"
     );
 }
+
+/// A provider whose output writes `impl ${record}` inside a function, so the
+/// header of the generated implementation copies the record's binders.
+fn block_impl_provider() -> &'static str {
+    "use core::derive::DeriveInherent
+use core::meta::{Code, Item, Record}
+
+struct P {}
+impl DeriveInherent for P {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote {
+            pub fn f() -> u256 {
+                impl ${record} {
+                    pub fn g() -> u256 { 1 }
+                }
+                0
+            }
+        }
+    }
+}
+"
+}
+
+#[test]
+fn a_header_before_its_record_is_told_to_follow_the_declaration() {
+    // The record is declared later in the same module, so the message names
+    // the order. The same program with the record first is accepted.
+    for (header, record) in [
+        ("impl S<u256> with (P)", "struct S<T> { a: T }"),
+        ("impl S with (P)", "struct S { a: u256 }"),
+    ] {
+        let before = format!("{}\n{header}\n{record}\n", block_impl_provider());
+        let (db, file) = input(&before);
+        let error = prepare_file(&db, file)
+            .err()
+            .expect("a header before its record is refused");
+        assert!(
+            error
+                .cause
+                .contains("must come after the record's declaration")
+                && !error.cause.contains("in the record's module"),
+            "{header}: {}",
+            error.cause
+        );
+
+        let after = format!("{}\n{record}\n{header}\n", block_impl_provider());
+        let (db, file) = input(&after);
+        prepare_file(&db, file)
+            .unwrap_or_else(|error| panic!("{header}: {error}"))
+            .expect("a prepared view");
+    }
+}
