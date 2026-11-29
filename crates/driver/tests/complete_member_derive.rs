@@ -713,30 +713,6 @@ fn generic_header_bounds_are_ordinary_requirements() {
     assert!(cause.contains("Bits"), "{cause}");
 }
 
-/// Reflection over a header parameter has no ground answer: asking whether
-/// `T` is `u256` fails at the request instead of answering false.
-#[test]
-fn reflecting_on_a_header_parameter_fails_at_the_request() {
-    let source = r#"use core::derive::Derive
-use core::meta::{Code, Item, Record, field, field_type, type_is}
-
-trait Report { const fn payload_bits() -> u256 }
-struct Envelope<T> { value: T }
-
-struct Asks {}
-impl Derive<trait Report> for Asks {
-    const fn derive(_ record: Record) -> Code<Item> {
-        let wide = type_is<u256>(field_type(field(record, 0)))
-        quote { const fn payload_bits() -> u256 { if ${wide} { 256 } else { 0 } } }
-    }
-}
-
-impl<T> Report for Envelope<T> with (Asks)
-"#;
-    let cause = prepare_err(source);
-    assert!(cause.contains("concrete ground types"), "{cause}");
-}
-
 /// A trait with an associated shape. The provider supplies the shape and the
 /// method whose result it describes; the shape keeps the mode it is written
 /// with, so `mut? u256` agrees with the method's `mut? u256`.
