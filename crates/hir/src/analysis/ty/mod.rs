@@ -527,10 +527,41 @@ pub(crate) fn missing_event_field_traits<'db>(
     .collect()
 }
 
+/// Whether `ty`, the type of an `#[indexed]` event field, has to implement
+/// `TopicValue` and does not: the event provider's output calls `as_topic` on
+/// the field. Dynamic and composite types are refused for their own reason
+/// and never reach the provider, so they are not judged here.
+pub(crate) fn indexed_field_lacks_topic_value<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> bool {
+    if ty.has_invalid(db)
+        || abi_ty::is_dynamic_event_ty(db, ty)
+        || abi_ty::is_composite_event_ty(db, ty)
+    {
+        return false;
+    }
+    let Some(topic_value) = corelib::resolve_lib_trait_path(db, scope, "std::evm::TopicValue")
+    else {
+        return false;
+    };
+    let solve_cx = TraitSolveCx::new(db, scope, Tier::All).with_assumptions(assumptions);
+    matches!(
+        is_goal_satisfiable(
+            db,
+            solve_cx,
+            trait_def::TraitInstId::new_simple(db, topic_value, vec![ty]),
+        ),
+        GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
+    )
+}
+
 /// The `#[event]` structs of the module with a field that the event
-/// provider's output cannot handle: an indexed field that has no topic form,
-/// or a data field without the ABI traits the provider needs. Each is
-/// reported at the field.
+/// provider's output cannot handle: an indexed field that has no topic form
+/// (dynamic, composite, or without `TopicValue`), or a data field without the
+/// ABI traits the provider needs. Each is reported at the field.
 #[salsa::tracked(returns(ref))]
 fn events_with_unsupported_fields<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -562,6 +593,12 @@ fn events_with_unsupported_fields<'db>(
                 if field.is_event_indexed {
                     abi_ty::is_dynamic_event_ty(db, field_ty)
                         || abi_ty::is_composite_event_ty(db, field_ty)
+                        || indexed_field_lacks_topic_value(
+                            db,
+                            event_struct.scope(),
+                            assumptions,
+                            field_ty,
+                        )
                 } else {
                     !missing_event_field_traits(db, event_struct.scope(), assumptions, field_ty)
                         .is_empty()
