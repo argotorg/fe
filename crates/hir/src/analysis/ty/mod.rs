@@ -7,11 +7,12 @@ use crate::analysis::ty::trait_resolution::{
 use crate::analysis::ty::ty_check::EffectParamOwner;
 use crate::core::adt_lower::lower_adt;
 use crate::core::hir_def::{
-    GenericParamOwner, IdentId, ItemKind, PathId, TopLevelMod, Trait, TypeAlias,
+    GenericParamOwner, HirIngot, IdentId, ItemKind, TopLevelMod, Trait, TypeAlias,
     scope_graph::{ScopeGraph, ScopeId},
 };
 use adt_def::{AdtDef, AdtRef};
 use common::compilation::Target;
+use common::ingot::Ingot;
 use diagnostics::{DefConflictError, TraitLowerDiag, TyLowerDiag};
 use fold::{TyFoldable, TyFolder};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,7 +22,6 @@ use trait_resolution::constraint::super_trait_cycle;
 use ty_def::{BorrowKind, InvalidCause, TyData, TyId};
 use ty_lower::{collect_generic_params, lower_hir_ty, lower_type_alias};
 
-use crate::analysis::name_resolution::{PathRes, resolve_path};
 use crate::analysis::semantic::ConstUsePolicy;
 use crate::analysis::{
     HirAnalysisDb, analysis_pass::ModuleAnalysisPass, diagnostics::DiagnosticVoucher,
@@ -80,9 +80,36 @@ pub use provider::{
     RootProviderSiteKind, provider_semantics, registered_root_providers,
 };
 
-const EVM_TARGET_TY_PATH: &[&str] = &["std", "evm", "EvmTarget"];
-const NATIVE_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "native", "Host"];
-const WASM_ROOT_EFFECT_TY_PATH: &[&str] = &["std", "wasm", "Host"];
+const EVM_TARGET_TY_PATH: &str = "std::evm::EvmTarget";
+const NATIVE_ROOT_EFFECT_TY_PATH: &str = "std::native::Host";
+const WASM_ROOT_EFFECT_TY_PATH: &str = "std::wasm::Host";
+
+/// The types of the fields before a projected field, in declaration order,
+/// as the tree that `core::ops::Field` documents: `()` for none, `(A,)` for
+/// one, and `(L, R)` for the fields of `L` followed by those of `R`. Two or
+/// more fields split where the tree of the first fields is also the tree
+/// that a later field of the same record has before it, so that the trees
+/// of a record's fields share their subtrees: after `n - p` fields, where
+/// `p` is the largest power of two dividing `n`, or in halves when `n` is a
+/// power of two. The depth grows with the logarithm of the field count.
+pub fn fields_before_ty<'db>(db: &'db dyn HirAnalysisDb, tys: &[TyId<'db>]) -> TyId<'db> {
+    match tys {
+        [] => TyId::unit(db),
+        [ty] => TyId::tuple_with_elems(db, &[*ty]),
+        _ => {
+            let split = field_tree_split(tys.len());
+            let left = fields_before_ty(db, &tys[..split]);
+            let right = fields_before_ty(db, &tys[split..]);
+            TyId::tuple_with_elems(db, &[left, right])
+        }
+    }
+}
+
+pub(crate) fn field_tree_split(n: usize) -> usize {
+    debug_assert!(n >= 2);
+    let low = 1 << n.trailing_zeros();
+    if low == n { n / 2 } else { n - low }
+}
 
 pub fn ty_is_borrow<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -178,6 +205,30 @@ pub fn state_index_tys<'db>(
         Some(normalize::normalize_ty(db, projected, scope, assumptions))
     };
     Some((assoc("Key")?, assoc("Entry")?))
+}
+
+/// The type whose fields `h.f` names for an `h: ty` that has no visible
+/// field `f`: `<ty as core::ops::Project>::Target`, when `ty` implements it.
+pub fn project_target_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    ty: TyId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    let ty = normalize::normalize_ty(db, ty, scope, assumptions);
+    let project = corelib::resolve_core_trait(db, scope, &["ops", "Project"])?;
+    let inst = trait_def::TraitInstId::new_simple(db, project, vec![ty]);
+    if !goal_holds(
+        db,
+        TraitSolveCx::new(db, scope, Tier::All).with_assumptions(assumptions),
+        inst,
+    ) {
+        return None;
+    }
+    let target = inst
+        .trait_ref(db)
+        .project_assoc_ty(db, IdentId::new(db, "Target".to_string()))?;
+    Some(normalize::normalize_ty(db, target, scope, assumptions))
 }
 
 #[salsa::tracked(returns(copy))]
@@ -435,7 +486,83 @@ fn local_implementation_name_conflicts<'db>(
 
 pub struct BodyAnalysisPass {}
 
-fn events_with_indexed_dynamic_fields<'db>(
+/// The ABI traits of `ty` that an `#[event]` data field needs, which the
+/// event provider's output requires of it and `ty` does not implement:
+/// `AbiSize` and `Encode<Sol>`, from `push_record_field` and
+/// `abi_field_head_size` in `std/src/derive`.
+pub(crate) fn missing_event_field_traits<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> Vec<&'static str> {
+    if ty.has_invalid(db) {
+        return Vec::new();
+    }
+    let (Some(sol_ty), Some(abi_size), Some(encode)) = (
+        corelib::resolve_lib_type_path(db, scope, "std::abi::Sol"),
+        corelib::resolve_core_trait(db, scope, &["abi", "AbiSize"]),
+        corelib::resolve_core_trait(db, scope, &["abi", "Encode"]),
+    ) else {
+        return Vec::new();
+    };
+    let solve_cx = TraitSolveCx::new(db, scope, Tier::All).with_assumptions(assumptions);
+    [
+        ("AbiSize", abi_size, vec![ty]),
+        ("Encode<Sol>", encode, vec![ty, sol_ty]),
+    ]
+    .into_iter()
+    .filter(|(_, trait_, args)| {
+        matches!(
+            is_goal_satisfiable(
+                db,
+                solve_cx,
+                trait_def::TraitInstId::new_simple(db, *trait_, args.clone()),
+            ),
+            GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
+        )
+    })
+    .map(|(name, ..)| name)
+    .collect()
+}
+
+/// Whether `ty`, the type of an `#[indexed]` event field, has to implement
+/// `TopicValue` and does not: the event provider's output calls `as_topic` on
+/// the field. Dynamic and composite types are refused for their own reason
+/// and never reach the provider, so they are not judged here.
+pub(crate) fn indexed_field_lacks_topic_value<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> bool {
+    if ty.has_invalid(db)
+        || abi_ty::is_dynamic_event_ty(db, ty)
+        || abi_ty::is_composite_event_ty(db, ty)
+    {
+        return false;
+    }
+    let Some(topic_value) = corelib::resolve_lib_trait_path(db, scope, "std::evm::TopicValue")
+    else {
+        return false;
+    };
+    let solve_cx = TraitSolveCx::new(db, scope, Tier::All).with_assumptions(assumptions);
+    matches!(
+        is_goal_satisfiable(
+            db,
+            solve_cx,
+            trait_def::TraitInstId::new_simple(db, topic_value, vec![ty]),
+        ),
+        GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
+    )
+}
+
+/// The `#[event]` structs of the module with a field that the event
+/// provider's output cannot handle: an indexed field that has no topic form
+/// (dynamic, composite, or without `TopicValue`), or a data field without the
+/// ABI traits the provider needs. Each is reported at the field.
+#[salsa::tracked(returns(ref))]
+fn events_with_unsupported_fields<'db>(
     db: &'db dyn HirAnalysisDb,
     top_mod: TopLevelMod<'db>,
 ) -> FxHashSet<EventDesugared> {
@@ -460,12 +587,22 @@ fn events_with_indexed_dynamic_fields<'db>(
         };
         let assumptions = crate::semantic::constraints_for(db, event_struct.into());
         if event_struct.hir_fields(db).data(db).iter().any(|field| {
-            field.is_event_indexed
-                && field.type_ref().to_opt().is_some_and(|field_ty| {
-                    let field_ty = lower_hir_ty(db, field_ty, event_struct.scope(), assumptions);
+            field.type_ref().to_opt().is_some_and(|field_ty| {
+                let field_ty = lower_hir_ty(db, field_ty, event_struct.scope(), assumptions);
+                if field.is_event_indexed {
                     abi_ty::is_dynamic_event_ty(db, field_ty)
                         || abi_ty::is_composite_event_ty(db, field_ty)
-                })
+                        || indexed_field_lacks_topic_value(
+                            db,
+                            event_struct.scope(),
+                            assumptions,
+                            field_ty,
+                        )
+                } else {
+                    !missing_event_field_traits(db, event_struct.scope(), assumptions, field_ty)
+                        .is_empty()
+                }
+            })
         }) {
             events.insert(event_origin.clone());
         }
@@ -605,23 +742,181 @@ pub(crate) fn abi_struct_field_checks<'db>(
     checks
 }
 
+/// The ordinary checker reports these failures at the declaration or field.
+/// The driver can leave its codec requests unprepared until the source is valid.
+pub fn abi_short_form_has_authored_errors<'db>(
+    db: &'db dyn HirAnalysisDb,
+    request: crate::hir_def::ImplTrait<'db>,
+) -> bool {
+    let HirOrigin::Desugared(
+        origin @ (DesugaredOrigin::AbiStruct(_)
+        | DesugaredOrigin::Msg(_)
+        | DesugaredOrigin::Event(_)),
+    ) = request.origin(db)
+    else {
+        return false;
+    };
+    generated_abi_reported_at_source(db, request.top_mod(db), AbiFieldCheck::CodecAdmission)
+        .contains(origin)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+enum AbiFieldCheck {
+    CodecAdmission,
+    Diagnostics,
+}
+
 /// Origins of generated ABI code whose failures are reported at the source
 /// struct or msg variant instead: at its fields, or at its recursive type.
+/// This is the module's part of `abi_short_form_exclusions`.
+#[salsa::tracked(returns(ref))]
 fn generated_abi_reported_at_source<'db>(
     db: &'db dyn HirAnalysisDb,
     top_mod: TopLevelMod<'db>,
-) -> FxHashSet<&'db DesugaredOrigin> {
+    check: AbiFieldCheck,
+) -> FxHashSet<DesugaredOrigin> {
+    abi_short_form_exclusions(db, top_mod.ingot(db), check)
+        .iter()
+        .filter(|exclusion| exclusion.top_mod == top_mod)
+        .map(|exclusion| exclusion.origin.clone())
+        .collect()
+}
+
+/// The origins in `top_mod` that a short-form request must not run its
+/// provider for, before containment is considered: the structs, msg variants
+/// and events with a field reported at the source.
+#[salsa::tracked(returns(ref))]
+fn directly_reported_at_source<'db>(
+    db: &'db dyn HirAnalysisDb,
+    top_mod: TopLevelMod<'db>,
+    check: AbiFieldCheck,
+) -> FxHashSet<DesugaredOrigin> {
     let msg_variants = top_mod.all_structs(db).iter().filter_map(|&struct_| {
         let HirOrigin::Desugared(origin @ DesugaredOrigin::Msg(_)) = struct_.origin(db) else {
             return None;
         };
-        msg_selector::msg_variant_reported_at_source(db, struct_).then_some(origin)
+        msg_selector::msg_variant_reported_at_source(db, struct_, check).then_some(origin)
     });
+    let invalid_events = events_with_unsupported_fields(db, top_mod)
+        .iter()
+        .cloned()
+        .map(DesugaredOrigin::Event);
     abi_struct_field_checks(db, top_mod)
         .reported_at_source
         .iter()
         .chain(msg_variants)
+        .cloned()
+        .chain(invalid_events)
         .collect()
+}
+
+/// A short-form request that `abi_short_form_exclusions` excludes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+struct ShortFormExclusion<'db> {
+    top_mod: TopLevelMod<'db>,
+    origin: DesugaredOrigin,
+}
+
+/// The short-form requests of an ingot (`#[abi]` structs, msg variants and
+/// events) whose provider must not run, each with its module: the ones with
+/// a field reported at the source, and the ones that contain such a request's
+/// target in a field type, however deeply. In the input view a declared
+/// header counts as an implementor, so the field check alone admits a struct
+/// whose field type is excluded; its provider's output would then fail
+/// inside `std/src/derive`, away from the user's code.
+#[salsa::tracked(returns(ref))]
+fn abi_short_form_exclusions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    check: AbiFieldCheck,
+) -> Vec<ShortFormExclusion<'db>> {
+    let mut excluded: FxHashSet<(TopLevelMod<'db>, DesugaredOrigin)> = FxHashSet::default();
+    // The requests not yet excluded, with the structs their fields mention.
+    let mut pending = Vec::new();
+    for &top_mod in ingot.all_modules(db) {
+        excluded.extend(
+            directly_reported_at_source(db, top_mod, check)
+                .iter()
+                .map(|origin| (top_mod, origin.clone())),
+        );
+        for &struct_ in top_mod.all_structs(db) {
+            let HirOrigin::Desugared(
+                origin @ (DesugaredOrigin::AbiStruct(_)
+                | DesugaredOrigin::Msg(_)
+                | DesugaredOrigin::Event(_)),
+            ) = struct_.origin(db)
+            else {
+                continue;
+            };
+            if excluded.contains(&(top_mod, origin.clone())) {
+                continue;
+            }
+            let contained = structs_in_fields(db, struct_);
+            if !contained.is_empty() {
+                pending.push((top_mod, origin.clone(), contained));
+            }
+        }
+    }
+    loop {
+        let (hit, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, _, contained)| {
+            contained.iter().any(|inner| {
+                matches!(
+                    inner.origin(db),
+                    HirOrigin::Desugared(inner_origin)
+                        if excluded.contains(&(inner.top_mod(db), inner_origin.clone()))
+                )
+            })
+        });
+        if hit.is_empty() {
+            break;
+        }
+        excluded.extend(
+            hit.into_iter()
+                .map(|(top_mod, origin, _)| (top_mod, origin)),
+        );
+        pending = rest;
+    }
+    excluded
+        .into_iter()
+        .map(|(top_mod, origin)| ShortFormExclusion { top_mod, origin })
+        .collect()
+}
+
+/// The structs that the field types of `struct_` mention.
+fn structs_in_fields<'db>(
+    db: &'db dyn HirAnalysisDb,
+    struct_: crate::hir_def::Struct<'db>,
+) -> Vec<crate::hir_def::Struct<'db>> {
+    struct Collector<'db> {
+        db: &'db dyn HirAnalysisDb,
+        structs: Vec<crate::hir_def::Struct<'db>>,
+    }
+    impl<'db> visitor::TyVisitor<'db> for Collector<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_adt(&mut self, adt: AdtDef<'db>) {
+            if let AdtRef::Struct(inner) = adt.adt_ref(self.db)
+                && !self.structs.contains(&inner)
+            {
+                self.structs.push(inner);
+            }
+        }
+    }
+
+    let assumptions = crate::semantic::constraints_for(db, struct_.into());
+    let mut collector = Collector {
+        db,
+        structs: Vec::new(),
+    };
+    for field in struct_.hir_fields(db).data(db) {
+        if let Some(hir_ty) = field.type_ref().to_opt() {
+            let field_ty = lower_hir_ty(db, hir_ty, struct_.scope(), assumptions);
+            visitor::TyVisitable::visit_with(&field_ty, &mut collector);
+        }
+    }
+    collector.structs
 }
 
 /// The generated `SolCompat` impl of an `#[abi]` struct with a field that has
@@ -649,17 +944,14 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
     ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
         // Check function and const bodies; contract-specific analysis is handled separately.
         let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
-        let indexed_dynamic_events = events_with_indexed_dynamic_fields(db, top_mod);
-        let reported_at_source = generated_abi_reported_at_source(db, top_mod);
+        let reported_at_source =
+            generated_abi_reported_at_source(db, top_mod, AbiFieldCheck::Diagnostics);
         let keep = |origin: &DesugaredOrigin| !reported_at_source.contains(origin);
         for func in top_mod
             .all_funcs(db)
             .iter()
             // Generated ABI body failures are diagnosed once at their source declarations.
             .filter(|func| match func.origin(db) {
-                HirOrigin::Desugared(origin @ DesugaredOrigin::Event(event)) => {
-                    !indexed_dynamic_events.contains(event) && keep(origin)
-                }
                 HirOrigin::Desugared(origin) => keep(origin),
                 _ => true,
             })
@@ -1003,7 +1295,7 @@ pub fn resolve_contract_root_effect_ty<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    let target_ty = resolve_ty_path(db, EVM_TARGET_TY_PATH, scope, assumptions)?;
+    let target_ty = corelib::resolve_lib_type_path(db, scope, EVM_TARGET_TY_PATH)?;
     let target_trait = corelib::resolve_core_trait(db, scope, &["contracts", "Target"])?;
     let inst_target = trait_def::TraitInstId::new_simple(db, target_trait, vec![target_ty]);
     let root_ident = IdentId::new(db, "RootEffect".to_owned());
@@ -1017,36 +1309,17 @@ pub fn resolve_contract_root_effect_ty<'db>(
 
 /// The type entries take their target capabilities from: `std::native::Host`
 /// for native `main` and tests, `std::wasm::Host` for WebAssembly exports and
-/// tests, else the contracts' root effect.
+/// tests, else the contracts' root effect. Built-in libraries (core, std)
+/// register none.
 pub fn resolve_func_root_effect_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
     match db.compilation_settings().target(db) {
-        Target::Native => resolve_ty_path(db, NATIVE_ROOT_EFFECT_TY_PATH, scope, assumptions),
+        Target::Native => corelib::resolve_lib_type_path(db, scope, NATIVE_ROOT_EFFECT_TY_PATH),
         Target::Evm => resolve_contract_root_effect_ty(db, scope, assumptions),
-        Target::Wasm => resolve_ty_path(db, WASM_ROOT_EFFECT_TY_PATH, scope, assumptions),
-    }
-}
-
-fn resolve_ty_path<'db>(
-    db: &'db dyn HirAnalysisDb,
-    segments: &[&str],
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Option<TyId<'db>> {
-    match resolve_path(
-        db,
-        PathId::from_segments(db, segments),
-        scope,
-        assumptions,
-        false,
-    )
-    .ok()?
-    {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
-        _ => None,
+        Target::Wasm => corelib::resolve_lib_type_path(db, scope, WASM_ROOT_EFFECT_TY_PATH),
     }
 }
 
@@ -1152,7 +1425,8 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
         db: &'db dyn HirAnalysisDb,
         top_mod: TopLevelMod<'db>,
     ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
-        let reported_at_source = generated_abi_reported_at_source(db, top_mod);
+        let reported_at_source =
+            generated_abi_reported_at_source(db, top_mod, AbiFieldCheck::Diagnostics);
         // A file with parse errors is not prepared; its headers are not
         // reported as unprepared beside the parse errors.
         let parse_errors = !crate::lower::parse_file_impl(db, top_mod).errors.is_empty();
@@ -1164,6 +1438,12 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
                 HirOrigin::Desugared(origin) => {
                     !reported_at_source.contains(origin)
                         && !is_inapplicable_sol_compat_impl(db, top_mod, **impl_trait)
+                        // A file with parse errors is not prepared, so the
+                        // implementations that its short forms (`msg`,
+                        // `#[abi]`, `#[event]`, `#[error]`) rely on do not
+                        // exist; what is written on top of them is not judged
+                        // beside the parse errors.
+                        && !(parse_errors && !matches!(origin, DesugaredOrigin::Use(_)))
                 }
                 _ => true,
             })

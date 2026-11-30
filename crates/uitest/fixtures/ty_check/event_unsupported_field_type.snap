@@ -3,30 +3,10 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/event_unsupported_field_type.fe
 ---
-error[6-0003]: trait bound is not satisfied
-    ┌─ event_unsupported_field_type.fe:4:1
-    │
-  4 │ ╭ #[event]
-  5 │ │ struct Bad {
-  6 │ │     value: Opaque,
-  7 │ │ }
-    │ ╰─^ `(Opaque)` doesn't implement `Encode<Sol>`
-    │
-    ┌─ src/evm/effects.fe:404:14
-    │
-404 │     where T: Encode<Sol> + AbiSize
-    │              ----------- required by this bound on `encode_abi_payload`
-
-error[6-0003]: trait bound is not satisfied
-    ┌─ event_unsupported_field_type.fe:4:1
-    │
-  4 │ ╭ #[event]
-  5 │ │ struct Bad {
-  6 │ │     value: Opaque,
-  7 │ │ }
-    │ ╰─^ `(Opaque)` doesn't implement `AbiSize`
-    │
-    ┌─ src/evm/effects.fe:404:28
-    │
-404 │     where T: Encode<Sol> + AbiSize
-    │                            ------- required by this bound on `encode_abi_payload`
+error[10-0012]: unsupported ABI field type
+  ┌─ event_unsupported_field_type.fe:6:12
+  │
+6 │     value: Opaque,
+  │            ^^^^^^ `Opaque` does not implement `AbiSize`, `Encode<Sol>`
+  │
+  = the fields of an event must implement `AbiSize` and `Encode<Sol>`, as ABI types and `#[abi]` structs do

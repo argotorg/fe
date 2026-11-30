@@ -8,9 +8,10 @@ use fe_driver::{DriverDataBase, db::DiagnosticsCollection};
 use hir::Ingot;
 use hir::analysis::name_resolution::Tier;
 use hir::analysis::ty::{
-    corelib::{resolve_core_trait, resolve_lib_type_path},
+    corelib::{resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path},
+    provider::registered_root_providers,
     trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
-    ty_check::check_func_body,
+    ty_check::{EffectParamSite, check_func_body},
 };
 use hir::hir_def::{
     Expr, HirIngot, ItemKind, LitKind, Partial, Pat,
@@ -273,6 +274,35 @@ fn solver_proves_core_abi_traits_for_u256_and_sol() {
             other => panic!("expected `{label}` to be satisfiable, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn library_functions_register_no_root_provider() {
+    let mut db = release_profile_db();
+    let url = Url::parse("file:///library_functions_register_no_root_provider.fe").unwrap();
+    let src = "pub fn f() {}\n";
+
+    let file = db.workspace().touch(&mut db, url, Some(src.to_string()));
+    let top_mod = db.top_mod(file);
+    let diags = db.run_on_top_mod(top_mod);
+    assert!(
+        diags.is_empty(),
+        "unexpected diagnostics: {}",
+        diags.format_diags(&db)
+    );
+
+    let std_func = resolve_lib_func_path(&db, top_mod.scope(), "std::evm::crypto::create2_address")
+        .expect("missing std function");
+    assert!(
+        registered_root_providers(&db, EffectParamSite::Func(std_func, None)).is_empty(),
+        "a function of std must register no root provider"
+    );
+
+    let user_func = top_mod.all_funcs(&db)[0];
+    assert!(
+        !registered_root_providers(&db, EffectParamSite::Func(user_func, None)).is_empty(),
+        "a user function registers the target's root provider"
+    );
 }
 
 #[test]
@@ -1106,12 +1136,18 @@ fn compiler_code_resolves_a_deciding_trait_only_through_the_helper() {
         // ABI checks of written fields and messages, where an absent `Encode`
         // is an error.
         ("hir/src/analysis/analysis_pass.rs", "Encode", 1),
-        ("hir/src/analysis/ty/mod.rs", "Encode", 1),
+        ("hir/src/analysis/ty/mod.rs", "Encode", 2),
         ("hir/src/analysis/ty/msg_selector.rs", "Encode", 1),
+        // The bounds of a `ref` field read in place by a recv arm, where an
+        // absent `Copy` is an error.
+        ("hir/src/core/semantic/mod.rs", "Copy", 1),
         // The `impl Encode<Sol>` that `#[error]`, `msg` and `#[abi]` write.
+        // The last two lower both the provider header and its legacy counterpart.
         ("hir/src/core/lower/error.rs", "Encode", 1),
-        ("hir/src/core/lower/msg.rs", "Encode", 1),
-        ("hir/src/core/lower/abi_struct.rs", "Encode", 1),
+        ("hir/src/core/lower/msg.rs", "Encode", 2),
+        ("hir/src/core/lower/abi_struct.rs", "Encode", 2),
+        // The declared input bound on the generated record Part implementation.
+        ("hir/src/core/lower/abi_struct.rs", "Copy", 1),
         // A parser test of a trait bound.
         ("parser/src/ast/item.rs", "Encode", 1),
         // The names of the wrapping operator traits that `mode_op` hands to
@@ -1209,29 +1245,34 @@ const LIBRARY_TRAIT_RESOLUTIONS: &[(&str, &str, &str, usize, Reason, &str)] = {
         ("hir/src/analysis/semantic/access/implicit.rs", "resolve_core_trait", "&[\"abi\", \"Decode\"]", 1, Unique, "the trust walk follows the instance that the contract lowering selects, and none where that is an error"),
         ("hir/src/analysis/semantic/access/implicit.rs", "resolve_core_trait", "&[\"contracts\", \"ContractHost\"]", 1, Unique, "the trust walk follows the instance that the contract lowering selects, and none where that is an error"),
         ("hir/src/analysis/semantic/access/implicit.rs", "core_method_callee_key", "&[\"ops\", \"Drop\"]", 1, Identity, "the `drop` call of drop glue that the trust walk follows, after its presence was decided"),
+        ("hir/src/analysis/semantic/ctfe/machine.rs", "resolve_core_trait", "&[\"meta\", \"FieldInit\"]", 1, Unique, "the initializer of each field is selected or an error"),
         ("hir/src/analysis/semantic/instance/const_ref.rs", "resolve_core_trait", "trait_path", 1, HandedOn, "the core method lookup; its callers pass the path written out"),
         ("hir/src/analysis/semantic/instance/semantic.rs", "presence_trait", "\"core::abi::Encode\"", 1, Deciding, "whether a panic off the EVM reverts with its value or traps"),
         ("hir/src/analysis/semantic/instance/semantic.rs", "presence_trait", "\"core::error::ErrorVariant\"", 1, Deciding, "whether an error type prefixes its revert data"),
         ("hir/src/analysis/semantic/instance/semantic.rs", "resolve_core_trait", "&[\"abi\", \"AbiSize\"]", 1, Identity, "the supertrait of `Encode`, asked with it"),
+        ("hir/src/analysis/semantic/lower/body.rs", "resolve_core_trait", "&[\"ops\", \"ProjectField\"]", 1, Identity, "recognises the selected projector of an explicit call"),
         ("hir/src/analysis/ty/abi_ty.rs", "resolve_lib_trait_path", "\"std::abi::SolCompat\"", 1, Unique, "an enum's ABI type name: absent is an error, two are ambiguous"),
         ("hir/src/analysis/ty/abi_ty.rs", "resolve_lib_trait_path", "\"core::AsBytes\"", 1, Unique, "an enum's ABI type name: absent is an error, two are ambiguous"),
         ("hir/src/analysis/ty/adt_def.rs", "presence_trait", "\"core::marker::Pinned\"", 1, Deciding, "whether a type is pinned to a state space"),
         ("hir/src/analysis/ty/clearable.rs", "resolve_core_trait", "&[\"marker\", \"Clearable\"]", 1, Structural, "the compiler writes `Clearable` and a package cannot"),
         ("hir/src/analysis/ty/closure.rs", "presence_trait", "path", 1, HandedOn, "`Fn` and `FnMut`, named in the caller"),
         ("hir/src/analysis/ty/corelib.rs", "resolve_lib_trait", "path_id", 1, HandedOn, "the cached end of the library accessors"),
+        ("hir/src/analysis/ty/corelib.rs", "resolve_lib_trait_path", "\"core::meta::FieldInit\"", 1, Identity, "recognises core's own trait"),
         ("hir/src/analysis/ty/corelib.rs", "resolve_lib_trait_path", "\"std::evm::Contract\"", 1, Identity, "recognises the metadata methods of the trait"),
         ("hir/src/analysis/ty/corelib.rs", "resolve_lib_trait_path", "path", 3, HandedOn, "the helper of `presence_trait` and the sealed EVM capability lists"),
         ("hir/src/analysis/ty/corelib.rs", "resolve_lib_trait_path", "EVM_CAPABILITY_SEAL", 2, Sealed, "the private seal of std's EVM capabilities"),
         ("hir/src/analysis/ty/drop_glue.rs", "resolve_core_trait", "&[\"ops\", \"Drop\"]", 1, Identity, "which function of `Drop` is `drop`, after its presence was decided"),
         ("hir/src/analysis/ty/drop_glue.rs", "presence_trait", "\"core::ops::Drop\"", 1, Deciding, "whether a type has drop glue"),
         ("hir/src/analysis/ty/evidence.rs", "resolve_core_trait", "&[\"marker\", \"Clearable\"]", 1, Structural, "the deferred proof regression checks the compiler's structural `Clearable` proof"),
-        ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"abi\", \"AbiSize\"]", 1, ErrorOnly, "ABI checks of `msg` and `#[abi]` fields"),
+        ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"abi\", \"AbiSize\"]", 2, ErrorOnly, "ABI checks of `msg` and `#[abi]` fields and of the data fields of `#[event]`"),
         ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"abi\", \"AbiSpan\"]", 1, ErrorOnly, "ABI checks of `msg` and `#[abi]` fields"),
-        ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"abi\", \"Encode\"]", 1, ErrorOnly, "ABI checks of `msg` and `#[abi]` fields"),
+        ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"abi\", \"Encode\"]", 2, ErrorOnly, "ABI checks of `msg` and `#[abi]` fields and of the data fields of `#[event]`"),
         ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"abi\", \"Decode\"]", 1, ErrorOnly, "ABI checks of `msg` and `#[abi]` fields"),
         ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"contracts\", \"Target\"]", 1, Structural, "the default root effect of std's own types"),
         ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"marker\", \"Copy\"]", 2, Test, "tests of `ty_is_copy`"),
+        ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"ops\", \"Project\"]", 1, AuthoredFirst, "projection applies when no visible written field answers"),
         ("hir/src/analysis/ty/mod.rs", "resolve_lib_trait_path", "\"std::abi::SolCompat\"", 2, ErrorOnly, "ABI checks of `msg` and `#[abi]` fields"),
+        ("hir/src/analysis/ty/mod.rs", "resolve_lib_trait_path", "\"std::evm::TopicValue\"", 1, ErrorOnly, "the check that an `#[indexed]` event field has a topic form"),
         ("hir/src/analysis/ty/mod.rs", "presence_trait", "\"core::marker::Snapshot\"", 1, Deciding, "whether a type is a snapshot"),
         ("hir/src/analysis/ty/mod.rs", "presence_trait", "\"core::ops::StateIndex\"", 1, Deciding, "whether a type indexes state"),
         ("hir/src/analysis/ty/mod.rs", "presence_trait", "\"core::marker::Copy\"", 1, Deciding, "whether a value is copied or moved"),
@@ -1249,9 +1290,12 @@ const LIBRARY_TRAIT_RESOLUTIONS: &[(&str, &str, &str, usize, Reason, &str)] = {
         ("hir/src/analysis/ty/trait_def.rs", "resolve_core_trait", "&[\"marker\", \"Snapshot\"]", 1, Identity, "checks of written named implementations"),
         ("hir/src/analysis/ty/trait_def.rs", "resolve_core_trait", "&[\"marker\", \"Copy\"]", 1, Identity, "checks of written named implementations"),
         ("hir/src/analysis/ty/trait_def.rs", "resolve_core_trait", "&[\"ops\", \"Drop\"]", 1, Identity, "checks of written named implementations"),
+        ("hir/src/analysis/ty/trait_def.rs", "resolve_lib_trait_path", "\"std::evm::Contract\"", 1, Structural, "the compiler supplies `Contract` for every contract"),
         ("hir/src/analysis/ty/trait_resolution/generation.rs", "resolve_core_trait", "&[\"derive\", \"Derive\"]", 1, Identity, "the request machinery"),
+        ("hir/src/analysis/ty/unsafe_check.rs", "resolve_core_trait", "&[\"ops\", \"ProjectField\"]", 1, Identity, "recognises the selected projector of a field selection, to find the field of the projected target"),
         ("hir/src/analysis/ty/ty_check/contract.rs", "resolve_core_trait", "&[\"abi\", \"Decode\"]", 1, ErrorOnly, "a recv message must decode"),
         ("hir/src/analysis/ty/ty_check/expr.rs", "resolve_core_trait", "&[\"ops\", \"Drop\"]", 1, Identity, "a direct call of `drop`, after its presence was decided"),
+        ("hir/src/analysis/ty/ty_check/expr.rs", "resolve_core_trait", "&[\"ops\", \"ProjectField\"]", 1, AuthoredFirst, "the trait call for the checked field descriptor"),
         ("hir/src/analysis/ty/ty_check/expr.rs", "resolve_core_trait", "&op.trait_path_segments()", 1, AuthoredFirst, "operator traits"),
         ("hir/src/analysis/ty/ty_check/expr.rs", "resolve_core_trait", "&UnOp::Minus.trait_path_segments()", 1, AuthoredFirst, "the trait named in the diagnostic for unary negation"),
         ("hir/src/analysis/ty/ty_check/expr.rs", "presence_trait", "&format!(\"core::{}\", mode_op.trait_path_segments().join(\"::\"))", 1, HandedOn, "the wrapping operator traits, named in `ModeOp::triple`"),
@@ -1261,7 +1305,13 @@ const LIBRARY_TRAIT_RESOLUTIONS: &[(&str, &str, &str, usize, Reason, &str)] = {
         ("hir/src/analysis/ty/ty_check/stmt.rs", "presence_trait", "&format!(\"core::iter::{name}\")", 1, HandedOn, "`Driver` and `Producer`, named in the caller"),
         ("hir/src/core/meta.rs", "resolve_core_trait", "&[\"derive\", \"Derive\"]", 1, Identity, "the written trait derive protocol"),
         ("hir/src/core/meta.rs", "resolve_core_trait", "&[\"derive\", \"DeriveInherent\"]", 1, Identity, "the written inherent derive protocol"),
+        ("hir/src/core/semantic/mod.rs", "resolve_core_trait", "&[\"contracts\", \"ContractHost\"]", 1, Unique, "the input type that a recv arm reads in place"),
+        ("hir/src/core/semantic/mod.rs", "resolve_core_trait", "&[\"abi\", \"AbiSize\"]", 1, ErrorOnly, "a `ref` field of a recv arm needs the message size and the heads before it"),
+        ("hir/src/core/semantic/mod.rs", "resolve_core_trait", "&[\"marker\", \"Copy\"]", 1, ErrorOnly, "a `ref` field of a recv arm needs a copyable input"),
+        ("hir/src/core/semantic/mod.rs", "resolve_lib_trait_path", "\"std::abi::AbiFields\"", 1, ErrorOnly, "a `ref` field of a recv arm needs the message read field by field"),
+        ("hir/src/core/semantic/mod.rs", "resolve_lib_trait_path", "\"std::abi::HeadsBefore\"", 1, ErrorOnly, "a `ref` field of a recv arm needs the sizes of the heads before it"),
         ("hir/src/core/semantic/mod.rs", "resolve_lib_trait_path", "\"core::message::MsgVariant\"", 2, Unique, "the implementation for the ABI of a recv block is selected, or an arm that names none is an error"),
+        ("hir/src/core/semantic/mod.rs", "resolve_lib_trait_path", "\"std::abi::Part\"", 1, ErrorOnly, "a `ref` field of a recv arm must be readable where it lies"),
         ("hir/src/core/semantic/storage_layout.rs", "presence_trait", "\"std::evm::SolPacked\"", 1, Deciding, "how many bits a stored value packs into"),
         ("hir/src/core/semantic/storage_layout.rs", "resolve_lib_trait_path", "\"std::evm::sol_slot::SolValueType\"", 1, Sealed, "a `pub(ingot)` marker of std that no other package can name"),
         ("hir/src/diagnosable.rs", "resolve_core_trait", "&[\"marker\", \"Copy\"]", 5, Identity, "checks of written implementations"),

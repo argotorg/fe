@@ -549,20 +549,13 @@ fn check_single_file(
 
     // Try to get the file and check it for errors
     if let Some(file) = db.workspace().get(db, &file_url) {
-        match driver::generation::prepare_file(db, file) {
-            Ok(Some(prepared)) => {
-                *db = prepared;
-            }
-            Ok(None) => {}
+        let file = match driver::generation::prepare_file_in_place(db, file) {
+            Ok(file) => file,
             Err(error) => {
                 report_generation_error(db, &error, report);
                 return true;
             }
-        }
-        let file = db
-            .workspace()
-            .get(db, &file_url)
-            .expect("prepared source file");
+        };
         let top_mod = db.top_mod(file);
         let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &file_url);
         let mut has_errors = false;

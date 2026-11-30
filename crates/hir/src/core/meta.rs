@@ -180,6 +180,10 @@ pub enum MetaValue<'db> {
     Record(RecordInput<'db>),
     Field(RecordField<'db>),
     FieldType(RecordField<'db>),
+    FieldTypes {
+        record: RecordInput<'db>,
+        ty: TyId<'db>,
+    },
     TypeRef {
         ty: TyId<'db>,
         scope: crate::hir_def::scope_graph::ScopeId<'db>,
@@ -189,7 +193,7 @@ pub enum MetaValue<'db> {
 impl<'db> MetaValue<'db> {
     pub(crate) fn scope(self) -> crate::hir_def::scope_graph::ScopeId<'db> {
         match self {
-            Self::Record(record) => record.scope(),
+            Self::Record(record) | Self::FieldTypes { record, .. } => record.scope(),
             Self::Field(field) | Self::FieldType(field) => field.record().scope(),
             Self::TypeRef { scope, .. } => scope,
         }
@@ -200,7 +204,7 @@ impl<'db> MetaValue<'db> {
             Self::Record(_) => "core::meta::Record",
             Self::Field(_) => "core::meta::Field",
             Self::FieldType(_) => "core::meta::FieldType",
-            Self::TypeRef { .. } => "core::meta::TypeRef",
+            Self::TypeRef { .. } | Self::FieldTypes { .. } => "core::meta::TypeRef",
         }
     }
 }
@@ -531,6 +535,40 @@ impl<'db> RecordInput<'db> {
         })
     }
 
+    pub(crate) fn field_type_tree(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<TyId<'db>, RecordInputError> {
+        let fields = match (self.owner, self.variant_index) {
+            (RecordOwner::Struct(_), None) => self.ty.field_types(db),
+            (RecordOwner::Enum(_), Some(_)) => (0..self.field_count(db)?)
+                .map(|index| {
+                    RecordField {
+                        record: self,
+                        index,
+                    }
+                    .ty(db)
+                })
+                .collect(),
+            _ => return Err(RecordInputError::WholeEnumHasNoFields),
+        };
+        Ok(crate::analysis::ty::fields_before_ty(db, &fields))
+    }
+
+    fn over_its_declared_parameters(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<Self, &'static str> {
+        let adt = self
+            .ty
+            .adt_def(db)
+            .ok_or("field type splice has no authored record")?;
+        Ok(Self {
+            ty: TyId::foldl(db, TyId::adt(db, adt), adt.params(db)),
+            ..self
+        })
+    }
+
     pub fn freeze(
         self,
         db: &'db dyn HirAnalysisDb,
@@ -605,6 +643,13 @@ impl<'db> RecordField<'db> {
                 VariantKind::Tuple(_) | VariantKind::Unit => None,
             },
             _ => None,
+        }
+    }
+
+    pub fn is_event_indexed(self, db: &'db dyn HirAnalysisDb) -> bool {
+        match self.record.owner {
+            RecordOwner::Struct(s) => s.hir_fields(db).data(db)[self.index].is_event_indexed,
+            RecordOwner::Enum(_) => false,
         }
     }
 
@@ -842,6 +887,50 @@ impl QuoteHoleNode {
 pub const MAX_QUOTE_TEMPLATE_BYTES: usize = 4096;
 pub const MAX_QUOTE_HOLES: usize = 64;
 pub const MAX_GENERATED_AST_NODES: usize = 4096;
+const MAX_REFLECTED_TYPE_NODES: usize = 4096;
+
+struct QuoteBudget {
+    ast_nodes: usize,
+    type_nodes: usize,
+}
+
+impl QuoteBudget {
+    fn new() -> Self {
+        Self {
+            ast_nodes: MAX_GENERATED_AST_NODES,
+            type_nodes: MAX_REFLECTED_TYPE_NODES,
+        }
+    }
+
+    fn charge_ast(&mut self, cost: usize) -> Result<(), &'static str> {
+        self.ast_nodes = self
+            .ast_nodes
+            .checked_sub(cost)
+            .ok_or("generated code tree exceeds the expanded AST node limit of 4096")?;
+        Ok(())
+    }
+
+    /// Frozen type applications store each occurrence, even when the input
+    /// types share interned nodes. Count each occurrence across all type holes.
+    fn charge_type<'db>(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+    ) -> Result<(), &'static str> {
+        use crate::analysis::ty::ty_def::TyData;
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            self.type_nodes = self
+                .type_nodes
+                .checked_sub(1)
+                .ok_or("generated code tree exceeds the reflected type node limit of 4096")?;
+            if let TyData::TyApp(left, right) = ty.data(db) {
+                pending.extend([*left, *right]);
+            }
+        }
+        Ok(())
+    }
+}
 
 fn producer_block_range(quote: &ast::QuoteExpr) -> Option<parser::TextRange> {
     let block = quote.syntax().ancestors().find_map(ast::BlockExpr::cast)?;
@@ -1050,7 +1139,8 @@ impl HoleSlot {
                 ..
             } if record.variant_index().is_none() => Some(HoleClass::Record),
             SemConstValue::Meta {
-                value: MetaValue::FieldType(_) | MetaValue::TypeRef { .. },
+                value:
+                    MetaValue::FieldType(_) | MetaValue::TypeRef { .. } | MetaValue::FieldTypes { .. },
                 ..
             } => Some(HoleClass::FieldTypeOrRef),
             _ => None,
@@ -1272,6 +1362,35 @@ pub enum CodeData<'db> {
     Empty {
         kind: common::generation::FrozenCodeKind,
     },
+    /// One checked expression per field in declaration order.
+    RecordFields {
+        record: RecordInput<'db>,
+        inits: Box<[crate::analysis::semantic::SemConstId<'db>]>,
+        output: RecordFieldOutput,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub enum RecordFieldOutput {
+    Value,
+    Statements,
+}
+
+impl RecordFieldOutput {
+    pub(crate) fn operation(self) -> &'static str {
+        match self {
+            Self::Value => "construct",
+            Self::Statements => "for_each_field",
+        }
+    }
+
+    fn nodes(self, field_count: usize) -> usize {
+        match self {
+            Self::Value => 1 + field_count,
+            // The block, one statement per field, and the unit tail.
+            Self::Statements => 3 + field_count,
+        }
+    }
 }
 
 /// A checked code template in the existing producer
@@ -1288,6 +1407,20 @@ impl<'db> ItemCode<'db> {
         }
     }
 
+    pub fn record_fields(
+        record: RecordInput<'db>,
+        inits: Box<[crate::analysis::semantic::SemConstId<'db>]>,
+        output: RecordFieldOutput,
+    ) -> Self {
+        Self {
+            data: CodeData::RecordFields {
+                record,
+                inits,
+                output,
+            },
+        }
+    }
+
     pub fn data(&self) -> &CodeData<'db> {
         &self.data
     }
@@ -1295,6 +1428,7 @@ impl<'db> ItemCode<'db> {
     pub fn kind(&self) -> common::generation::FrozenCodeKind {
         match &self.data {
             CodeData::Template { kind, .. } | CodeData::Empty { kind } => *kind,
+            CodeData::RecordFields { .. } => common::generation::FrozenCodeKind::Expr,
         }
     }
 
@@ -1342,6 +1476,7 @@ impl<'db> ItemCode<'db> {
     pub fn holes(&self) -> &[crate::analysis::semantic::SemConstId<'db>] {
         match &self.data {
             CodeData::Template { holes, .. } => holes,
+            CodeData::RecordFields { inits, .. } => inits,
             _ => &[],
         }
     }
@@ -1452,19 +1587,39 @@ impl<'db> ItemCode<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> Result<common::generation::FrozenCode, &'static str> {
         self.validate(db)?;
-        let mut remaining_nodes = MAX_GENERATED_AST_NODES;
-        self.freeze_with_budget(db, &mut remaining_nodes)
+        self.freeze_with_budget(db, &mut QuoteBudget::new())
     }
 
     fn freeze_with_budget(
         &self,
         db: &'db dyn HirAnalysisDb,
-        remaining_nodes: &mut usize,
+        budget: &mut QuoteBudget,
     ) -> Result<common::generation::FrozenCode, &'static str> {
         use crate::analysis::semantic::SemConstValue;
         use common::generation::{FrozenCode, FrozenHoleValue};
         match &self.data {
             CodeData::Empty { kind } => Ok(FrozenCode::Empty { kind: *kind }),
+            CodeData::RecordFields {
+                record,
+                inits,
+                output,
+            } => {
+                budget.charge_ast(output.nodes(inits.len()))?;
+                let fields = inits
+                    .iter()
+                    .map(|init| match init.value(db) {
+                        SemConstValue::ItemCode { code, .. } => code.freeze_with_budget(db, budget),
+                        _ => Err("field traversal requires Code<Expr> fragments"),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(match output {
+                    RecordFieldOutput::Value => FrozenCode::Construct {
+                        record: record.freeze(db)?,
+                        fields,
+                    },
+                    RecordFieldOutput::Statements => FrozenCode::FieldStatements { fields },
+                })
+            }
             CodeData::Template {
                 kind, key, holes, ..
             } => {
@@ -1480,10 +1635,7 @@ impl<'db> ItemCode<'db> {
                     .descendants()
                     .take(MAX_GENERATED_AST_NODES + 1)
                     .count();
-                if node_count > *remaining_nodes {
-                    return Err("generated code tree exceeds the expanded AST node limit of 4096");
-                }
-                *remaining_nodes -= node_count;
+                budget.charge_ast(node_count)?;
                 let producer_block = producer_block_range(&quote);
                 let producer_module = quote
                     .syntax()
@@ -1504,17 +1656,32 @@ impl<'db> ItemCode<'db> {
                                 Ok(FrozenHoleValue::Field(field.freeze(db)?))
                             }
                             MetaValue::TypeRef { ty, .. } => {
+                                budget.charge_type(db, *ty)?;
                                 Ok(FrozenHoleValue::Type(freeze_ty(db, *ty)?))
+                            }
+                            MetaValue::FieldTypes { record, ty } => {
+                                budget.charge_type(db, *ty)?;
+                                // The declared shape can keep symbolic field types.
+                                // An applied record needs its instantiated type tree:
+                                // equal normalized leaves can still have different binders.
+                                if record.ty() == record.over_its_declared_parameters(db)?.ty() {
+                                    let count = record
+                                        .field_count(db)
+                                        .map_err(|_| "field types require a struct or selected variant")?;
+                                    Ok(FrozenHoleValue::FieldTypes {
+                                        record: record.freeze(db)?,
+                                        count,
+                                    })
+                                } else {
+                                    Ok(FrozenHoleValue::Type(freeze_ty(db, *ty)?))
+                                }
                             }
                             MetaValue::FieldType(field) => {
                                 let record = field.record();
-                                let adt = record.ty().adt_def(db)
-                                    .ok_or("field type splice has no authored record")?;
-                                let identity = RecordInput {
-                                    ty: TyId::foldl(db, TyId::adt(db, adt), adt.params(db)),
-                                    ..record
+                                let authored_field = RecordField {
+                                    record: record.over_its_declared_parameters(db)?,
+                                    index: field.index(),
                                 };
-                                let authored_field = RecordField { record: identity, index: field.index() };
                                 // A type written without the record's parameters keeps its
                                 // written form. A type over them is the declared field type,
                                 // which lowering instantiates at the arguments of the
@@ -1525,22 +1692,25 @@ impl<'db> ItemCode<'db> {
                                 if field.ty(db) != authored_field.ty(db)
                                     && !field.ty(db).has_param(db)
                                 {
-                                    return Ok(FrozenHoleValue::Type(freeze_ty(
+                                    let ty = crate::analysis::ty::normalize::normalize_ty(
                                         db,
-                                        crate::analysis::ty::normalize::normalize_ty(
-                                            db,
-                                            field.ty(db),
-                                            record.scope(),
-                                            crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
-                                        ),
-                                    )?));
+                                        field.ty(db),
+                                        record.scope(),
+                                        crate::analysis::ty::trait_resolution::PredicateListId::empty_list(db),
+                                    );
+                                    budget.charge_type(db, ty)?;
+                                    return Ok(FrozenHoleValue::Type(freeze_ty(db, ty)?));
                                 }
+                                // The reference to the field is spelled out as the
+                                // field's type where it is lowered, so it costs the
+                                // nodes of that type.
+                                budget.charge_type(db, field.ty(db))?;
                                 Ok(FrozenHoleValue::FieldType(field.freeze(db)?))
                             }
                         },
-                        SemConstValue::ItemCode { code, .. } => Ok(FrozenHoleValue::Code(
-                            code.freeze_with_budget(db, remaining_nodes)?,
-                        )),
+                        SemConstValue::ItemCode { code, .. } => {
+                            Ok(FrozenHoleValue::Code(code.freeze_with_budget(db, budget)?))
+                        }
                         _ => Err("unsupported quotation splice value"),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1570,6 +1740,7 @@ impl<'db> ItemCode<'db> {
                 .url(db)
                 .ok_or("generation target has no source URL")?,
             request_impl: None,
+            request_slot: None,
             code: self.freeze(db)?,
         })
     }
@@ -1593,19 +1764,46 @@ impl<'db> ItemCode<'db> {
     }
 
     pub(crate) fn validate(&self, db: &'db dyn HirAnalysisDb) -> Result<(), &'static str> {
-        let mut remaining_nodes = MAX_GENERATED_AST_NODES;
-        self.validate_with_budget(db, &mut remaining_nodes)
+        self.validate_with_budget(db, &mut QuoteBudget::new())
     }
 
     fn validate_with_budget(
         &self,
         db: &'db dyn HirAnalysisDb,
-        remaining_nodes: &mut usize,
+        budget: &mut QuoteBudget,
     ) -> Result<(), &'static str> {
         use crate::analysis::semantic::SemConstValue;
         use common::generation::FrozenCodeKind;
         match &self.data {
             CodeData::Empty { .. } => return Ok(()),
+            CodeData::RecordFields {
+                record,
+                inits,
+                output,
+            } => {
+                record.validate(db)?;
+                match record.field_count(db) {
+                    Ok(count) if count == inits.len() => {}
+                    Ok(_) => return Err("field expression count differs from its record"),
+                    Err(_) => {
+                        return Err("field traversal requires a struct or a selected variant");
+                    }
+                }
+                budget.charge_ast(output.nodes(inits.len()))?;
+                for init in inits.iter() {
+                    crate::analysis::semantic::consts::verify_sem_const_shape(db, *init)?;
+                    match init.value(db) {
+                        SemConstValue::ItemCode { code, .. }
+                            if code.kind() == FrozenCodeKind::Expr
+                                && !matches!(code.data(), CodeData::Empty { .. }) =>
+                        {
+                            code.validate_with_budget(db, budget)?;
+                        }
+                        _ => return Err("field traversal requires Code<Expr> fragments"),
+                    }
+                }
+                return Ok(());
+            }
             CodeData::Template { .. } => {}
         }
         let CodeData::Template {
@@ -1636,10 +1834,7 @@ impl<'db> ItemCode<'db> {
             .descendants()
             .take(MAX_GENERATED_AST_NODES + 1)
             .count();
-        if node_count > *remaining_nodes {
-            return Err("generated code tree exceeds the expanded AST node limit of 4096");
-        }
-        *remaining_nodes -= node_count;
+        budget.charge_ast(node_count)?;
 
         let all_code_hole_block = matches!(
             *kind,
@@ -1649,13 +1844,27 @@ impl<'db> ItemCode<'db> {
         for (syntax_hole, value) in syntax_holes.iter().zip(holes.iter()) {
             crate::analysis::semantic::consts::verify_sem_const_shape(db, *value)?;
             if !all_code_hole_block {
-                hole_slot(&quote, syntax_hole, *kind)?.admits_value(value.value(db))?;
+                let slot = hole_slot(&quote, syntax_hole, *kind)?;
+                slot.admits_value(value.value(db))?;
+                // A type hole spends the quotation's node limit on the type it
+                // splices, whichever form of reflected type carries it.
+                if slot == HoleSlot::Type
+                    && let SemConstValue::Meta { value: meta, .. } = value.value(db)
+                {
+                    match meta {
+                        MetaValue::TypeRef { ty, .. } | MetaValue::FieldTypes { ty, .. } => {
+                            budget.charge_type(db, *ty)?;
+                        }
+                        MetaValue::FieldType(field) => budget.charge_type(db, field.ty(db))?,
+                        MetaValue::Record(_) | MetaValue::Field(_) => {}
+                    }
+                }
             }
 
             match value.value(db) {
                 SemConstValue::Scalar { .. } | SemConstValue::Meta { .. } => {}
                 SemConstValue::ItemCode { code, .. } => {
-                    code.validate_with_budget(db, remaining_nodes)?;
+                    code.validate_with_budget(db, budget)?;
                 }
                 _ => {
                     return Err(
@@ -2479,43 +2688,58 @@ pub fn authored_derive_request<'db>(
         })
 }
 
-/// The header syntax of an implementation, read from the module it was
-/// written in: a generated implementation is written in its producer's quote.
-fn impl_trait_syntax<'db>(
+/// The identity of a derive request: the module it was written in, the range of
+/// its header, and the slot of a short form (`None` for a written header). A
+/// generated implementation is written in its producer's quote and has none.
+type RequestKey<'db> = (
+    crate::hir_def::TopLevelMod<'db>,
+    parser::TextRange,
+    Option<u8>,
+);
+
+/// The key of an implementation that is a derive request, read from the module
+/// it was written in.
+fn request_key<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: crate::hir_def::ImplTrait<'db>,
-) -> Option<(crate::hir_def::TopLevelMod<'db>, ast::ImplTrait)> {
+) -> Option<RequestKey<'db>> {
+    if let Some((range, slot)) = implementation.short_form_derive_site(db) {
+        return Some((implementation.scope().syntax_top_mod(db), range, Some(slot)));
+    }
     let HirOrigin::Raw(ptr) = implementation.origin(db) else {
         return None;
     };
     let module = implementation.scope().syntax_top_mod(db);
     let root = crate::core::lower::top_mod_ast(db, module);
-    Some((module, ptr.to_node(root.syntax())))
+    let ast = ptr.to_node(root.syntax());
+    ast.derive_provider()
+        .is_some()
+        .then(|| (module, ast.syntax().text_range(), None))
 }
 
 /// A header-only request is not an implementation before its output plan exists:
 /// preparation has not given it members yet, and a program is not accepted
 /// until it has. The header is still a fact. In the input view of a
 /// preparation, which sets `declared_headers`, lookup treats it as an
-/// implementor whose members are unavailable, so admission and providers can
-/// rely on its existence and cannot run it. Everywhere else it is no
+/// implementor whose generated members are unavailable, so admission and
+/// providers can rely on the header and its authored members. Everywhere else it is no
 /// implementation and supplies no proof.
 pub(crate) fn is_unfulfilled_derive_request(
     db: &dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'_>,
 ) -> bool {
-    let Some((module, ast)) = impl_trait_syntax(db, request) else {
+    let Some((module, range, slot)) = request_key(db, request) else {
         return false;
     };
     // A plan only fulfils a header written in its target file; a quoted header
     // has no authored identity to prepare against and stays unfulfilled.
-    ast.derive_provider().is_some()
-        && !(module == request.top_mod(db)
-            && common::generation::file_generation(db, module.file(db))
-                .as_ref()
-                .is_some_and(|generation| {
-                    generation.members.contains_key(&ast.syntax().text_range())
-                }))
+    !(module == request.top_mod(db)
+        && common::generation::file_generation(db, module.file(db))
+            .as_ref()
+            .is_some_and(|generation| match slot {
+                None => generation.members.contains_key(&range),
+                Some(slot) => generation.slots.contains_key(&(range, slot)),
+            }))
 }
 
 /// Whether `request` is a header that lookup must not treat as an implementor:

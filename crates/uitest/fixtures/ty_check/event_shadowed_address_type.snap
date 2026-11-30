@@ -3,14 +3,10 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/event_shadowed_address_type.fe
 ---
-error[6-0003]: trait bound is not satisfied
-   ┌─ event_shadowed_address_type.fe:5:1
-   │
- 5 │ ╭ #[event]
- 6 │ │ struct BadEvent {
- 7 │ │     #[indexed]
- 8 │ │     from: Address,
- 9 │ │     #[indexed]
-10 │ │     to: std::evm::Address,
-11 │ │ }
-   │ ╰─^ `Address` doesn't implement `TopicValue`
+error[10-0013]: unsupported ABI field type
+  ┌─ event_shadowed_address_type.fe:8:11
+  │
+8 │     from: Address,
+  │           ^^^^^^^ `Address` does not implement `TopicValue`
+  │
+  = an indexed field of an event is stored as a topic and must implement `TopicValue`, as one-word types such as integers, `bool` and addresses do

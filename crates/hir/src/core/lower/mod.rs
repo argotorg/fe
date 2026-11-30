@@ -14,9 +14,9 @@ use self::{item::lower_module_items, scope_builder::ScopeGraphBuilder};
 use crate::{
     HirDb, LowerHirDb,
     hir_def::{
-        AttrListId, AuthoredLocator, AuthoredScope, Body, ExprId, Func, IdentId, ImplTrait,
-        IntegerId, ItemKind, LitKind, ModuleTree, Partial, PathId, StringId, TopLevelMod,
-        TrackedItemId, TrackedItemVariant, Use, Visibility,
+        AttrListId, AuthoredLocator, AuthoredScope, Body, ExprId, Func, HirIngot, IdentId,
+        ImplTrait, IntegerId, ItemKind, LitKind, ModuleTree, Partial, PathId, StringId,
+        TopLevelMod, TrackedItemId, TrackedItemVariant, Use, Visibility,
         authored::ScopedDeriveDemandId,
         module_tree_impl,
         scope_graph::{ScopeGraph, ScopeId},
@@ -53,6 +53,7 @@ mod pat;
 mod path;
 mod payable;
 mod scope_builder;
+mod short_form;
 mod stmt;
 mod types;
 mod use_tree;
@@ -466,6 +467,14 @@ pub(super) enum RecordSyntax {
     MsgVariant(ast::MsgVariant),
 }
 
+/// The fields of a struct or of one enum variant, named as lowering names
+/// them: tuple struct fields by position, tuple variant fields by count.
+pub(super) enum AuthoredFields<'db> {
+    Unit,
+    Tuple(usize),
+    Named(Vec<Partial<IdentId<'db>>>),
+}
+
 impl<'db> AuthoredRecord<'db> {
     pub(super) fn name(&self, db: &'db dyn HirDb) -> Partial<IdentId<'db>> {
         let name = match &self.syntax {
@@ -492,34 +501,40 @@ impl<'db> AuthoredRecord<'db> {
         e.variants()?.into_iter().nth(index)
     }
 
-    /// The labels of the struct's fields, or of variant `variant`'s, named as
-    /// lowering names them: tuple struct fields by position. `None` when the
-    /// reference does not name fields that have labels: a tuple variant's
-    /// fields have none.
-    pub(super) fn field_labels(
+    /// Whether the record is a struct declared with positional fields.
+    pub(super) fn is_tuple_struct(&self) -> bool {
+        matches!(&self.syntax, RecordSyntax::Struct(s)
+            if s.fields().is_some_and(|fields| fields.is_tuple()))
+    }
+
+    /// The struct's fields, or variant `variant`'s; `None` when the reference
+    /// does not name fields of this record.
+    pub(super) fn fields(
         &self,
         db: &'db dyn HirDb,
         variant: Option<usize>,
-    ) -> Option<Vec<Partial<IdentId<'db>>>> {
+    ) -> Option<AuthoredFields<'db>> {
         let labels = |fields: Vec<ast::RecordFieldDef>, is_tuple: bool| {
-            fields
-                .into_iter()
-                .enumerate()
-                .map(|(index, field)| {
-                    if is_tuple {
-                        Partial::Present(IdentId::new(db, index.to_string()))
-                    } else {
-                        field
-                            .name()
-                            .map(|name| IdentId::new(db, name.text().to_string()))
-                            .into()
-                    }
-                })
-                .collect()
+            AuthoredFields::Named(
+                fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, field)| {
+                        if is_tuple {
+                            Partial::Present(IdentId::new(db, index.to_string()))
+                        } else {
+                            field
+                                .name()
+                                .map(|name| IdentId::new(db, name.text().to_string()))
+                                .into()
+                        }
+                    })
+                    .collect(),
+            )
         };
         let named = |list: Option<ast::RecordFieldDefList>| {
             let Some(list) = list else {
-                return Vec::new();
+                return AuthoredFields::Named(Vec::new());
             };
             let is_tuple = list.is_tuple();
             labels(list.into_iter().collect(), is_tuple)
@@ -529,12 +544,28 @@ impl<'db> AuthoredRecord<'db> {
             (RecordSyntax::MsgVariant(v), None) => {
                 Some(labels(v.params().into_iter().flatten().collect(), false))
             }
-            (RecordSyntax::Enum(_), Some(index)) => match self.variant(index)?.kind() {
-                ast::VariantKind::Unit => Some(Vec::new()),
-                ast::VariantKind::Tuple(_) => None,
-                ast::VariantKind::Record(fields) => Some(named(Some(fields))),
-            },
+            (RecordSyntax::Enum(_), Some(index)) => Some(match self.variant(index)?.kind() {
+                ast::VariantKind::Unit => AuthoredFields::Unit,
+                ast::VariantKind::Tuple(tuple) => AuthoredFields::Tuple(tuple.into_iter().count()),
+                ast::VariantKind::Record(fields) => named(Some(fields)),
+            }),
             _ => None,
+        }
+    }
+
+    /// The labels of the struct's fields, or of variant `variant`'s, named as
+    /// lowering names them: tuple struct fields by position. `None` when the
+    /// reference does not name fields that have labels: a tuple variant's
+    /// fields have none.
+    pub(super) fn field_labels(
+        &self,
+        db: &'db dyn HirDb,
+        variant: Option<usize>,
+    ) -> Option<Vec<Partial<IdentId<'db>>>> {
+        match self.fields(db, variant)? {
+            AuthoredFields::Unit => Some(Vec::new()),
+            AuthoredFields::Tuple(_) => None,
+            AuthoredFields::Named(labels) => Some(labels),
         }
     }
 
@@ -1071,15 +1102,35 @@ impl<'db> FileLowerCtxt<'db> {
     }
 
     /// The path naming the builtin ingot `name` of `kind`, `core` or `std`,
-    /// from the file: `ingot` within that ingot.
+    /// from the file: `ingot` within that ingot, and otherwise the root of
+    /// the dependency of that kind, bound where the path is written. Bound,
+    /// it does not depend on what a module of the file declares: a user
+    /// `mod std` cannot take the place of the library. Without such a
+    /// dependency the path is the plain name, which then fails to resolve.
     pub(super) fn builtin_ingot_path(&self, kind: IngotKind, name: &str) -> PathId<'db> {
         let db = self.db();
-        let root = if self.top_mod().ingot(db).kind(db) == kind {
-            IdentId::make_ingot(db)
-        } else {
-            IdentId::new(db, name.to_string())
-        };
-        PathId::from_ident(db, root)
+        let own = self.top_mod().ingot(db);
+        if own.kind(db) == kind {
+            return PathId::from_ident(db, IdentId::make_ingot(db));
+        }
+        let display = IdentId::new(db, name.to_string());
+        let library = own
+            .resolved_external_ingots(db)
+            .iter()
+            .find_map(|(dependency, ingot)| {
+                (*dependency == display && ingot.kind(db) == kind).then_some(*ingot)
+            });
+        match library {
+            Some(library) => PathId::new(
+                db,
+                crate::hir_def::PathKind::BoundIngot {
+                    scope: AuthoredScope::producer(db, library.root_mod(db), None, None),
+                    display,
+                },
+                None,
+            ),
+            None => PathId::from_ident(db, display),
+        }
     }
 
     pub(super) fn insert_synthetic_prelude_use(&mut self) {

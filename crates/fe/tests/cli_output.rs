@@ -700,6 +700,97 @@ fn test_cli_build_emit_abi_writes_json_artifact() {
     assert_eq!(function["outputs"][0]["type"], "uint256");
 }
 
+/// The program of `single_files/shadowed_std_contract.fe` without its `std`
+/// module: an event, a message, a child contract and a contract that emits and
+/// creates.
+const FULL_CONTRACT_PROGRAM: &str = r#"#[event]
+struct Ev {
+    #[indexed]
+    a: u256,
+}
+
+msg M {
+    #[selector = sol("ping(uint256)")]
+    Ping { x: u256 } -> u256,
+}
+
+pub contract Child {
+    init() {}
+}
+
+pub contract C uses (log: mut Log, create: mut Create) {
+    recv M {
+        Ping { x } -> u256 uses (mut log, mut create) {
+            log.emit(Ev { a: x })
+            let _child = create.create<Child>(value: Wei::zero(), args: ())
+            x
+        }
+    }
+}
+"#;
+
+#[test]
+fn test_cli_build_shadowed_std_matches_unshadowed() {
+    let shadowed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/single_files/shadowed_std_contract.fe");
+    let shadowed_source = fs::read_to_string(&shadowed).expect("read shadowed fixture");
+    assert!(shadowed_source.contains("mod std {"));
+    let temp = tempdir().expect("tempdir");
+    let mut outputs = Vec::new();
+    for (name, source) in [
+        ("control", FULL_CONTRACT_PROGRAM),
+        ("shadowed", shadowed_source.as_str()),
+    ] {
+        let file = temp.path().join(format!("{name}.fe"));
+        fs::write(&file, source).expect("write source");
+        let out_dir = temp.path().join(format!("{name}-out"));
+        let (output, exit_code) = run_fe_main(&[
+            "build",
+            "--standalone",
+            "--emit",
+            "abi,bytecode,runtime-bytecode",
+            "--out-dir",
+            out_dir.to_str().expect("out dir utf8"),
+            file.to_str().expect("source path utf8"),
+        ]);
+        assert_eq!(
+            exit_code, 0,
+            "fe build of the {name} program failed:\n{output}"
+        );
+        outputs.push(out_dir);
+    }
+    for artifact in [
+        "C.abi.json",
+        "C.bin",
+        "C.runtime.bin",
+        "Child.abi.json",
+        "Child.bin",
+        "Child.runtime.bin",
+    ] {
+        let control = fs::read(outputs[0].join(artifact))
+            .unwrap_or_else(|error| panic!("control is missing {artifact}: {error}"));
+        let shadowed = fs::read(outputs[1].join(artifact))
+            .unwrap_or_else(|error| panic!("shadowed build is missing {artifact}: {error}"));
+        assert_eq!(control, shadowed, "{artifact} differs");
+    }
+    let abi = fs::read_to_string(outputs[1].join("C.abi.json")).expect("read ABI");
+    assert!(abi.contains("\"ping\""), "{abi}");
+    assert!(abi.contains("\"Ev\""), "{abi}");
+}
+
+#[test]
+fn test_cli_test_effect_with_shadowed_std() {
+    let temp = tempdir().expect("tempdir");
+    let file = temp.path().join("shadowed_std_test_effect.fe");
+    fs::write(
+        &file,
+        "// A module named `std` in the file does not stand for the library where a\n// test takes its root effect.\nmod std { pub struct Fake {} }\n#[test]\nfn t() uses (ctx: Ctx) {\n    assert!(ctx.block_number() >= 0)\n}\n",
+    )
+    .expect("write source");
+    let (output, exit_code) = run_fe_main(&["test", "--jobs", "1", file.to_str().expect("utf8")]);
+    assert_eq!(exit_code, 0, "fe test failed:\n{output}");
+}
+
 #[test]
 fn test_cli_build_emit_sizes_accounts_for_every_code_byte() {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3936,7 +4027,9 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "abi_decode_field_names",
     "abi_decode_input_len_bound",
     "abi_dynamic_payload",
+    "abi_encoded_cost",
     "abi_nested_msg_decode_bounds",
+    "abi_record_view_calldata",
     "abi_signed_int_boundary",
     "abi_struct",
     "abi_unpadded_dynamic_payload",
@@ -3996,7 +4089,9 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "event_dyn_array_u256",
     "event_dyn_string",
     "event_dynamic_mixed",
+    "event_in_function_module",
     "event_many_fields",
+    "event_wide_fields",
     "event_zero_fields",
     "evm_init_code_hash",
     "factory",
@@ -4072,6 +4167,9 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "recv_arm_variant_paths",
     "recv_fallback",
     "recv_field_patterns",
+    "recv_ref_fields",
+    "recv_ref_fields_wide",
+    "recv_ref_nested",
     "recv_short_calldata_selector_guard",
     "reentrancy_mutex",
     "reentrancy_mutex_storage_map",
@@ -5600,6 +5698,54 @@ fn broken( {\n",
 }
 
 #[test]
+fn test_cli_check_reports_parse_and_type_errors_beside_a_short_form() {
+    // A file with `#[abi]`, `#[event]` or `msg` and a parse error is checked
+    // like a file without them, as for a derive header: the parse error and
+    // the type error are both reported, and generation is skipped for the
+    // file, so no raw generation line and no report of an unprepared header
+    // appears.
+    let tail = "fn bad() -> u256 { true }\nfn broken( {\n";
+    let sources = [
+        (
+            "abi",
+            format!("#[abi]\npub struct Good {{ pub a: u256 }}\n{tail}"),
+        ),
+        (
+            "event",
+            format!(
+                "#[event]\nstruct Ev {{\n    #[indexed]\n    a: u256,\n    b: bool,\n}}\n{tail}"
+            ),
+        ),
+        (
+            "msg",
+            format!("msg M {{\n    #[selector = 1]\n    Run {{ a: u256 }} -> u256,\n}}\n{tail}"),
+        ),
+    ];
+    let temp = tempdir().expect("tempdir");
+    for (name, text) in sources {
+        let source = temp.path().join(format!("{name}_with_parse_error.fe"));
+        fs::write(&source, text).expect("write source");
+        let source = source.to_str().expect("UTF-8 source path");
+        for args in [
+            vec!["check", source],
+            vec!["check", "--recovery-mode", source],
+        ] {
+            let (output, exit_code) = run_fe_main(&args);
+            assert_ne!(exit_code, 0, "{name} {args:?}: expected errors:\n{output}");
+            assert!(
+                output.contains("error[1-0001]") && output.contains("error[8-0000]"),
+                "{name} {args:?}: expected the parse error and the type error:\n{output}"
+            );
+            assert!(
+                !output.contains("authored parse errors")
+                    && !output.contains("derive header was not prepared"),
+                "{name} {args:?}: generation reported a cascade:\n{output}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_cli_lsif_indexes_the_members_a_header_generates() {
     // `S::arity` is written in a quotation and published into `S` by the
     // header. The index covers it and the call that names it, as `fe check`
@@ -5764,6 +5910,34 @@ fn test_cli_test_unsafe_trust_follows_the_codec_a_dispatcher_runs() {
         output.contains("call reaches unsafe code in `u`, which is not allowed to use it")
             && output.contains("init(w: WI)"),
         "unexpected diagnostics:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_follows_the_reads_of_an_in_place_arm() {
+    // A `recv` arm that names a field with `ref` reads it with `Part::read`
+    // of the field's type in the dispatcher, and no call names it. `u` wrote
+    // the unsafe code of that implementation, and nothing trusts `u`.
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_in_place_arm");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected a trust error:\n{output}");
+    assert_eq!(
+        output
+            .matches("call reaches unsafe code in `u`, which is not allowed to use it")
+            .count(),
+        1,
+        "one error for the arm:\n{output}"
+    );
+    assert!(
+        output.contains("Get { ref r }"),
+        "the error names the arm:\n{output}"
+    );
+    assert!(
+        output.contains(
+            "to trust `u`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml"
+        ),
+        "unexpected remedy:\n{output}"
     );
 }
 
@@ -7505,6 +7679,44 @@ fn test_cli_workspace_reports_a_dependency_target_mismatch_before_any_provider_r
         );
         assert!(!output.contains("NotAProvider"), "{command}: {output}");
     }
+}
+
+#[test]
+fn test_cli_check_names_the_written_field_of_a_recv_arm_in_a_mutable_borrow_error() {
+    // `p: Inner { mut x }` binds the field under a made-up name. The note on
+    // the refused `mut x` names the field the arm wrote.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("recv_nested_mut.fe");
+    fs::write(
+        &path,
+        "#[abi]\n\
+pub struct Inner { pub x: u256 }\n\
+\n\
+msg M {\n\
+    #[selector = 1]\n\
+    Put { p: Inner } -> u256,\n\
+}\n\
+pub contract C {\n\
+    recv M {\n\
+        Put { p: Inner { mut x } } -> u256 {\n\
+            x += 1\n\
+            x\n\
+        }\n\
+    }\n\
+}\n",
+    )
+    .unwrap();
+    let (output, exit) = run_fe_main(&["check", path.to_str().unwrap()]);
+    assert_eq!(exit, 1, "{output}");
+    assert!(
+        output.contains("error[8-0066]: mutable borrow requires a mutable place"),
+        "{output}"
+    );
+    assert!(
+        output.contains("`p` does not provide mutable access"),
+        "{output}"
+    );
+    assert!(!output.contains('%'), "a made-up name is shown:\n{output}");
 }
 
 #[test]

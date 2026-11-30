@@ -147,6 +147,11 @@ pub enum FrozenHoleValue {
     Field(FrozenFieldRef),
     /// A field's declared type, over the record's own parameters.
     FieldType(FrozenFieldRef),
+    /// Ordered field types as written on a record over its own parameters.
+    FieldTypes {
+        record: FrozenRecordRef,
+        count: usize,
+    },
     /// A ground type: the instantiated type of a field of a record with
     /// actual arguments.
     Type(FrozenTy),
@@ -166,6 +171,18 @@ pub enum FrozenCode {
     Empty {
         kind: FrozenCodeKind,
     },
+    /// A value of `record`, a struct or a selected variant, built from one
+    /// initializer per field in declaration order. Lowering writes the
+    /// record's own constructor: `R { .. }`, `R(..)`, `E::V { .. }`,
+    /// `E::V(..)` or `E::V`.
+    Construct {
+        record: FrozenRecordRef,
+        fields: Vec<FrozenCode>,
+    },
+    /// An ordered, unit-valued block of checked expressions.
+    FieldStatements {
+        fields: Vec<FrozenCode>,
+    },
 }
 
 /// A checked scoped output binds one lexical opening and ground goal to a
@@ -182,6 +199,9 @@ pub struct FrozenGenerationRequest {
     pub scoped_impl: Option<FrozenScopedImpl>,
     /// Authored derive header receiving this generated method.
     pub request_impl: Option<TextRange>,
+    /// The slot of a short form (`#[abi]`, `#[error]`) whose attribute is at
+    /// `request_impl`; `None` for a written header.
+    pub request_slot: Option<u8>,
     pub code: FrozenCode,
 }
 
@@ -219,9 +239,10 @@ impl GenerationInputs {
             .new(db)
     }
 
-    /// Replaces the plans of the requests by the file kind they target. The
-    /// builtin fields are only written when they change, since writing a
-    /// high-durability input invalidates every query.
+    /// Replaces the plans of the requests by the file kind they target. Each
+    /// field is only written when it changes, so the queries that do not read
+    /// a changed field keep their memos; writing a high-durability input
+    /// invalidates every query.
     pub fn set_requests_by_target(
         self,
         db: &mut dyn InputDb,
@@ -236,7 +257,9 @@ impl GenerationInputs {
                 .with_durability(Durability::HIGH)
                 .to(builtin);
         }
-        self.set_requests(db).to(other);
+        if *self.requests(db) != other {
+            self.set_requests(db).to(other);
+        }
     }
 
     /// Whether there are no plans.
@@ -264,7 +287,11 @@ impl GenerationInputs {
 pub struct FileGeneration {
     pub functions: Vec<FrozenFunctionTemplate>,
     pub items: Vec<FrozenGenerationRequest>,
+    /// The output of each written header, by the range of the header.
     pub members: FxHashMap<TextRange, FrozenGenerationRequest>,
+    /// The output of each short form (`#[abi]`, `#[error]`), by the range of its
+    /// attribute and its slot.
+    pub slots: FxHashMap<(TextRange, u8), FrozenGenerationRequest>,
 }
 
 fn collect_by_file(
@@ -281,10 +308,17 @@ fn collect_by_file(
     }
     for plan in requests {
         let output = files.entry(plan.target_file.clone()).or_default();
-        if let Some(range) = plan.request_impl {
-            output.members.entry(range).or_insert_with(|| plan.clone());
-        } else {
-            output.items.push(plan.clone());
+        match (plan.request_impl, plan.request_slot) {
+            (Some(range), Some(slot)) => {
+                output
+                    .slots
+                    .entry((range, slot))
+                    .or_insert_with(|| plan.clone());
+            }
+            (Some(range), None) => {
+                output.members.entry(range).or_insert_with(|| plan.clone());
+            }
+            (None, _) => output.items.push(plan.clone()),
         }
     }
     files
@@ -342,6 +376,7 @@ mod tests {
             target_file,
             scoped_impl: None,
             request_impl,
+            request_slot: None,
             code: FrozenCode::Empty { kind },
         };
         let first_members = plan(first_url, Some(range), FrozenCodeKind::Item);
@@ -371,6 +406,35 @@ mod tests {
     }
 
     #[test]
+    fn a_short_form_is_filed_by_slot_and_is_not_a_written_header() {
+        let mut db = TestDatabase::default();
+        let url = Url::parse("file:///short.fe").unwrap();
+        let file = db.workspace().touch(&mut db, url.clone(), None);
+        let range = TextRange::empty(1.into());
+        let plan = |request_slot, kind| FrozenGenerationRequest {
+            target_file: url.clone(),
+            scoped_impl: None,
+            request_impl: Some(range),
+            request_slot,
+            code: FrozenCode::Empty { kind },
+        };
+        let header = plan(None, FrozenCodeKind::Item);
+        let first = plan(Some(0), FrozenCodeKind::Expr);
+        let second = plan(Some(1), FrozenCodeKind::Pat);
+        db.generation_inputs().set_requests(&mut db).to(vec![
+            first.clone(),
+            second.clone(),
+            header.clone(),
+        ]);
+
+        let output = file_generation(&db, file).as_ref().unwrap();
+        assert_eq!(output.members[&range], header);
+        assert_eq!(output.slots[&(range, 0)], first);
+        assert_eq!(output.slots[&(range, 1)], second);
+        assert!(output.items.is_empty());
+    }
+
+    #[test]
     fn builtin_plans_are_kept_apart_and_still_reach_their_file() {
         let mut db = TestDatabase::default();
         let builtin_url = Url::parse("builtin-core:/src/lib.fe").unwrap();
@@ -381,6 +445,7 @@ mod tests {
         let plan = |target_file| FrozenGenerationRequest {
             target_file,
             request_impl: None,
+            request_slot: None,
             scoped_impl: None,
             code: FrozenCode::Empty {
                 kind: FrozenCodeKind::Item,

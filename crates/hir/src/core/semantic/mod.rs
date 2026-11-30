@@ -26,9 +26,12 @@ mod storage_layout;
 pub mod symbol;
 use crate::analysis::HirAnalysisDb;
 use crate::analysis::name_resolution::Tier;
+use crate::analysis::semantic::{SemanticInstanceKey, generated_callee_key};
 use crate::analysis::ty::AddressSpace;
 use crate::analysis::ty::closure::closure_effect_requirements;
-use crate::analysis::ty::corelib::{resolve_lib_func_path, resolve_lib_trait_path};
+use crate::analysis::ty::corelib::{
+    resolve_core_trait, resolve_lib_func_path, resolve_lib_trait_path,
+};
 use crate::analysis::ty::diagnostics::{ContractFieldLayoutIssue, ImplDiag, TyLowerDiag};
 use crate::analysis::ty::effects::rows::RowKey;
 use crate::analysis::ty::fold::TyFoldable;
@@ -1846,11 +1849,10 @@ impl<'db> RecvArmView<'db> {
             return Vec::new();
         }
 
-        let assumptions = PredicateListId::empty_list(db);
         let recv = self.recv(db);
         let contract = recv.contract(db);
 
-        let Some(sol_ty) = resolve_sol_abi_ty(db, contract.scope(), assumptions) else {
+        let Some(sol_ty) = resolve_sol_abi_ty(db, contract.scope()) else {
             return Vec::new();
         };
 
@@ -1872,6 +1874,332 @@ impl<'db> RecvArmView<'db> {
             hir_arm.body,
         )
         .unwrap_or_default()
+    }
+
+    /// How the dispatcher of this arm reads the message (see
+    /// `RecvArmReading`). The arm's type check asks it before it checks the
+    /// pattern, so it decides by the pattern's syntax and the message's types
+    /// alone.
+    #[salsa::tracked(returns(ref))]
+    pub fn reading(self, db: &'db dyn HirAnalysisDb) -> RecvArmReading<'db> {
+        use crate::analysis::ty::trait_resolution::{GoalSatisfiability, is_goal_satisfiable};
+
+        let Some(hir_arm) = self.arm(db) else {
+            return RecvArmReading::default();
+        };
+        if hir_arm.is_fallback(db) {
+            return RecvArmReading::default();
+        }
+        let variant_ty = self.variant_ty(db);
+        let Some(variant_struct) = variant_struct_from_ty(db, variant_ty) else {
+            return RecvArmReading::default();
+        };
+        // Not `arg_bindings`: that asks `abi_info`, which evaluates the
+        // selector, and the arm's type check must not wait for it.
+        let bindings =
+            compute_arg_bindings(db, variant_struct, variant_ty, hir_arm.pat, hir_arm.body)
+                .unwrap_or_default();
+        // The marker of a name that a field binds; `None` for a pattern that
+        // binds no name (`_`).
+        let name_marker = |pat: PatId| match pat.data(db, hir_arm.body) {
+            Partial::Present(Pat::Path(Partial::Present(path), marker))
+                if path.as_ident(db).is_some() =>
+            {
+                Some(*marker)
+            }
+            _ => None,
+        };
+        // How the dispatcher reads each field the pattern names. This is the
+        // one place that decides it: `decoded` and `fields` below are both
+        // derived from it, so they cannot disagree.
+        //
+        // The record pattern of a well-formed arm has only names or patterns
+        // that bind no name as its fields: `lower_field_lets` has bound every
+        // nested pattern that binds a name by a plain name of its own and
+        // moved the pattern into a `let` of the body. A nested pattern that
+        // binds a name (`FieldRead::Nested`) is therefore reached only by an
+        // arm the parser has already rejected, a tuple-form arm that is kept
+        // for recovery, and such an arm keeps the reading it was given before.
+        let read_of = |pat: PatId| match name_marker(pat) {
+            Some(BindingMarker::Ref) => FieldRead::InPlace,
+            Some(_) => FieldRead::Named,
+            None if pat_binds_name(db, hir_arm.body, pat) => FieldRead::Nested,
+            None => FieldRead::Unread,
+        };
+        let reads: Vec<(&ArgBinding<'db>, FieldRead)> = bindings
+            .iter()
+            .map(|binding| (binding, read_of(binding.pat)))
+            .collect();
+        let in_place = reads.iter().any(|(_, read)| *read == FieldRead::InPlace);
+        let field_tys = variant_ty.field_types(db);
+        // The fields the arm decodes in full: every field of a message that is
+        // read whole, else the fields bound by a plain name or by a pattern
+        // that binds a name. A `ref` name reads its field where it lies and a
+        // field that binds no name is not read.
+        let decoded: Vec<u32> = if in_place {
+            reads
+                .iter()
+                .filter(|(_, read)| matches!(read, FieldRead::Named | FieldRead::Nested))
+                .map(|(binding, _)| binding.tuple_index)
+                .collect()
+        } else {
+            (0..field_tys.len() as u32).collect()
+        };
+        // The fields the dispatcher reads one by one, each by a name.
+        let fields = reads
+            .iter()
+            .filter(|(_, read)| matches!(read, FieldRead::InPlace | FieldRead::Named))
+            .map(|(binding, read)| RecvFieldReading {
+                pat: binding.pat,
+                tuple_index: binding.tuple_index,
+                field_ty: binding.ty,
+                before_ty: crate::analysis::ty::fields_before_ty(
+                    db,
+                    &field_tys[..binding.tuple_index as usize],
+                ),
+                in_place: *read == FieldRead::InPlace,
+                binding_ty: binding.ty,
+            })
+            .collect::<Vec<_>>();
+        if !in_place {
+            return RecvArmReading {
+                in_place: false,
+                input_ty: None,
+                fields,
+                decoded,
+                failures: Vec::new(),
+            };
+        }
+
+        let mut reading = RecvArmReading {
+            in_place: true,
+            input_ty: None,
+            fields,
+            decoded,
+            failures: Vec::new(),
+        };
+        let invalid = TyId::invalid(db, InvalidCause::Other);
+        // A `ref` name that cannot be read in place has the invalid type, so
+        // its uses report nothing more.
+        let unreadable = |reading: &mut RecvArmReading<'db>| {
+            for field in reading.fields.iter_mut().filter(|field| field.in_place) {
+                field.binding_ty = invalid;
+            }
+        };
+
+        let contract = self.contract(db);
+        let scope = contract.scope();
+        let assumptions = PredicateListId::empty_list(db);
+        let recv = self.recv(db);
+        let site = EffectParamSite::ContractRecvArm {
+            contract,
+            recv_idx: recv.recv_idx(db),
+            arm_idx: self.arm_idx(db),
+        };
+        let (Some(host), Some(abi), Some(host_trait)) = (
+            registered_root_providers(db, site).first(),
+            resolve_sol_abi_ty(db, scope),
+            resolve_core_trait(db, scope, &["contracts", "ContractHost"]),
+        ) else {
+            // The contract's lowering reports a missing host, as for a whole arm.
+            unreadable(&mut reading);
+            return reading;
+        };
+        let host_inst = TraitInstId::new_simple(db, host_trait, vec![host.provider_ty]);
+        let input_ty = normalize_ty(
+            db,
+            TyId::assoc_ty(
+                db,
+                host_inst.trait_ref(db),
+                IdentId::new(db, "Input".to_string()),
+            ),
+            scope,
+            assumptions,
+        );
+        reading.input_ty = Some(input_ty);
+
+        let solve_cx = TraitSolveCx::new(db, scope, Tier::All);
+        let satisfied = |trait_, args: Vec<TyId<'db>>| {
+            matches!(
+                is_goal_satisfiable(db, solve_cx, TraitInstId::new_simple(db, trait_, args)),
+                GoalSatisfiability::Satisfied(_)
+            )
+        };
+        let (Some(abi_fields), Some(part), Some(abi_size), Some(heads_before), Some(copy)) = (
+            resolve_lib_trait_path(db, scope, "std::abi::AbiFields"),
+            resolve_lib_trait_path(db, scope, "std::abi::Part"),
+            resolve_core_trait(db, scope, &["abi", "AbiSize"]),
+            resolve_lib_trait_path(db, scope, "std::abi::HeadsBefore"),
+            resolve_core_trait(db, scope, &["marker", "Copy"]),
+        ) else {
+            unreadable(&mut reading);
+            return reading;
+        };
+        let Some(first_in_place) = reading
+            .fields
+            .iter()
+            .find(|field| field.in_place)
+            .map(|field| field.pat)
+        else {
+            unreadable(&mut reading);
+            return reading;
+        };
+        if !satisfied(abi_fields, vec![variant_ty]) {
+            reading.failures.push(RecvReadingFailure::NotFieldwise {
+                pat: first_in_place,
+                variant_ty,
+            });
+            unreadable(&mut reading);
+            return reading;
+        }
+        // `std::abi::message_args` needs the message's size and a copyable
+        // input; each read below needs the sizes of the heads before it.
+        for (trait_, ty) in [(abi_size, variant_ty), (copy, input_ty)] {
+            if !satisfied(trait_, vec![ty]) {
+                reading.failures.push(RecvReadingFailure::BoundNotMet {
+                    pat: first_in_place,
+                    bound: TraitInstId::new_simple(db, trait_, vec![ty]),
+                });
+            }
+        }
+        if !reading.failures.is_empty() {
+            unreadable(&mut reading);
+            return reading;
+        }
+        let part_of = IdentId::new(db, "Of".to_string());
+        for field in reading.fields.iter_mut().filter(|field| field.in_place) {
+            let inst = TraitInstId::new_simple(db, part, vec![field.field_ty, input_ty, abi]);
+            if !satisfied(part, vec![field.field_ty, input_ty, abi]) {
+                reading.failures.push(RecvReadingFailure::FieldNotPart {
+                    pat: field.pat,
+                    field_ty: field.field_ty,
+                    input_ty,
+                    abi_ty: abi,
+                });
+                field.binding_ty = invalid;
+            } else if !satisfied(abi_size, vec![field.field_ty]) {
+                reading.failures.push(RecvReadingFailure::BoundNotMet {
+                    pat: field.pat,
+                    bound: TraitInstId::new_simple(db, abi_size, vec![field.field_ty]),
+                });
+                field.binding_ty = invalid;
+            } else {
+                field.binding_ty = normalize_ty(
+                    db,
+                    TyId::assoc_ty(db, inst.trait_ref(db), part_of),
+                    scope,
+                    assumptions,
+                );
+            }
+        }
+        // Where a field's head lies is the sum of the sizes of the heads
+        // before it, for a field read in place and for one decoded in full.
+        let mut unsized_before = FxHashSet::default();
+        for binding in &bindings {
+            let read = reading
+                .fields
+                .iter()
+                .any(|field| field.pat == binding.pat && field.in_place)
+                || reading.decoded.contains(&binding.tuple_index);
+            if !read {
+                continue;
+            }
+            let earlier = &field_tys[..binding.tuple_index as usize];
+            let before_ty = crate::analysis::ty::fields_before_ty(db, earlier);
+            if satisfied(heads_before, vec![before_ty]) {
+                continue;
+            }
+            // `HeadsBefore` holds when every earlier field has a size.
+            let bound = match earlier.iter().find(|ty| !satisfied(abi_size, vec![**ty])) {
+                Some(ty) => TraitInstId::new_simple(db, abi_size, vec![*ty]),
+                None => TraitInstId::new_simple(db, heads_before, vec![before_ty]),
+            };
+            if unsized_before.insert(bound) {
+                reading.failures.push(RecvReadingFailure::BoundNotMet {
+                    pat: binding.pat,
+                    bound,
+                });
+            }
+        }
+        if reading
+            .failures
+            .iter()
+            .any(|failure| matches!(failure, RecvReadingFailure::BoundNotMet { .. }))
+        {
+            unreadable(&mut reading);
+        }
+        reading
+    }
+
+    /// The instances the dispatcher of this arm runs to read the message
+    /// (see `RecvArmInput`), or why it cannot. The arm's type check, the
+    /// trust walk and the lowering of the contract read the same plan.
+    #[salsa::tracked(returns(ref))]
+    pub fn input(self, db: &'db dyn HirAnalysisDb) -> Result<RecvArmInput<'db>, String> {
+        let contract = self.contract(db);
+        let scope = contract.scope();
+        let assumptions = PredicateListId::empty_list(db);
+        let Some(abi) = resolve_sol_abi_ty(db, scope) else {
+            return Err("missing std::abi::Sol".to_string());
+        };
+        let info = self.abi_info(db, abi);
+        if info.is_fallback || info.args_ty == TyId::unit(db) {
+            return Ok(RecvArmInput::None);
+        }
+        let recv = self.recv(db);
+        let site = EffectParamSite::ContractRecvArm {
+            contract,
+            recv_idx: recv.recv_idx(db),
+            arm_idx: self.arm_idx(db),
+        };
+        let Some(host) = registered_root_providers(db, site).first() else {
+            return Err(format!(
+                "contract `{}` recv arm has no registered root provider",
+                contract
+                    .name(db)
+                    .to_opt()
+                    .map_or("<unnamed>", |name| name.data(db))
+            ));
+        };
+        let host_ty = host.provider_ty;
+        let reading = self.reading(db);
+        let key = |path: &str, args: &[TyId<'db>]| -> Result<SemanticInstanceKey<'db>, String> {
+            let func = resolve_lib_func_path(db, scope, path)
+                .ok_or_else(|| format!("missing required {path}"))?;
+            generated_callee_key(db, scope, assumptions, func, None, args).map_err(|error| {
+                let name = func
+                    .name(db)
+                    .to_opt()
+                    .map_or("<unnamed>", |name| name.data(db));
+                format!("failed to finalize generated call to `{name}`: {error:?}")
+            })
+        };
+        if !reading.in_place {
+            return Ok(RecvArmInput::Whole {
+                decode: key(
+                    "core::contracts::decode_runtime_args",
+                    &[host_ty, abi, info.args_ty],
+                )?,
+            });
+        }
+        let Some(input_ty) = reading.input_ty.filter(|_| reading.failures.is_empty()) else {
+            return Err("recv arm reads in place but its reads are not valid".to_string());
+        };
+        let args = key("std::abi::message_args", &[host_ty, abi, info.args_ty])?;
+        let mut reads = Vec::with_capacity(reading.fields.len());
+        for field in &reading.fields {
+            let path = if field.in_place {
+                "std::abi::message_part"
+            } else {
+                "std::abi::message_field"
+            };
+            let read = key(
+                path,
+                &[input_ty, info.args_ty, abi, field.field_ty, field.before_ty],
+            )?;
+            reads.push((field.tuple_index, read));
+        }
+        Ok(RecvArmInput::InPlace { args, reads })
     }
 
     #[salsa::tracked]
@@ -1908,6 +2236,81 @@ pub struct ArgBinding<'db> {
     pub pat: PatId,
     pub tuple_index: u32,
     pub ty: TyId<'db>,
+}
+
+/// How the dispatcher of a recv arm reads the message, decided by the arm's
+/// pattern: in place when the pattern names a field with `ref`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, SalsaValue)]
+pub struct RecvArmReading<'db> {
+    pub in_place: bool,
+    /// `<H as core::contracts::ContractHost>::Input` of the arm's host `H`,
+    /// when the arm reads in place and has a host.
+    pub input_ty: Option<TyId<'db>>,
+    /// One entry for each field the pattern binds by a name, in the pattern's
+    /// order. `RecvArmView::input` plans one read for each entry and no other,
+    /// and so do the trust walk and the dispatcher built from it. A pattern
+    /// that binds a name inside a field is bound by a plain name of its own
+    /// before it gets here (see `BodyCtxt::lower_field_lets`).
+    pub fields: Vec<RecvFieldReading<'db>>,
+    /// The tuple indices of the fields the arm decodes in full, so that each
+    /// needs `Decode<Sol>`: all fields of a message read whole; else the
+    /// fields bound by a plain name or by a pattern that binds a name. A field
+    /// read with `ref`, or bound to no name, is not decoded.
+    pub decoded: Vec<u32>,
+    /// Why a `ref` field cannot be read in place; the arm's type check
+    /// reports them.
+    pub failures: Vec<RecvReadingFailure<'db>>,
+}
+
+/// How the dispatcher reads one field that a recv arm binds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub struct RecvFieldReading<'db> {
+    pub pat: PatId,
+    pub tuple_index: u32,
+    pub field_ty: TyId<'db>,
+    /// The types of the fields before this one, as `core::ops::Field` holds
+    /// them.
+    pub before_ty: TyId<'db>,
+    /// Bound by `ref name`: read where it lies.
+    pub in_place: bool,
+    /// `<F as std::abi::Part<I, A>>::Of` for a `ref` name, else `field_ty`.
+    pub binding_ty: TyId<'db>,
+}
+
+/// Why a `ref` field of a recv arm cannot be read in place.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub enum RecvReadingFailure<'db> {
+    /// The message's type does not implement `std::abi::AbiFields`; reported
+    /// at the first `ref` name.
+    NotFieldwise { pat: PatId, variant_ty: TyId<'db> },
+    /// The field's type does not implement `std::abi::Part<I, A>`; reported
+    /// at its `ref` name.
+    FieldNotPart {
+        pat: PatId,
+        field_ty: TyId<'db>,
+        input_ty: TyId<'db>,
+        abi_ty: TyId<'db>,
+    },
+    /// A trait that reading the message in place relies on is not
+    /// implemented: the size of the message or of a field, or the copy of the
+    /// input; reported at the field the read is for.
+    BoundNotMet { pat: PatId, bound: TraitInstId<'db> },
+}
+
+/// The instances the dispatcher of a recv arm runs to read the message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+pub enum RecvArmInput<'db> {
+    /// No payload: a fallback arm.
+    None,
+    /// `core::contracts::decode_runtime_args<H, Sol, V>`; each bound field is
+    /// taken from its value.
+    Whole { decode: SemanticInstanceKey<'db> },
+    /// `std::abi::message_args<H, Sol, V>`, then one read for each bound
+    /// field, in the pattern's order.
+    InPlace {
+        args: SemanticInstanceKey<'db>,
+        reads: Vec<(u32, SemanticInstanceKey<'db>)>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
@@ -2768,6 +3171,41 @@ fn contract_effect_resolutions_canonical<'db>(
         .collect()
 }
 
+/// How the dispatcher of a recv arm reads one field that the arm's pattern
+/// names (see `RecvArmView::reading`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldRead {
+    /// Bound by `ref name`: read where it lies.
+    InPlace,
+    /// Bound by a plain name: decoded in full.
+    Named,
+    /// Bound by a nested pattern that binds a name: decoded in full. A
+    /// well-formed arm has none (see `RecvArmView::reading`).
+    Nested,
+    /// Bound to no name (`_`, `..`, or a nested pattern without a name): not
+    /// read.
+    Unread,
+}
+
+/// Whether `pat` binds a name, whatever its marker: a name, or a pattern with
+/// one inside. `_`, `..`, literals and paths that are not a single name bind
+/// none.
+fn pat_binds_name<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>, pat: PatId) -> bool {
+    match pat.data(db, body) {
+        Partial::Present(Pat::Path(Partial::Present(path), _)) => path.as_ident(db).is_some(),
+        Partial::Present(Pat::Tuple(pats) | Pat::PathTuple(_, pats)) => {
+            pats.iter().any(|pat| pat_binds_name(db, body, *pat))
+        }
+        Partial::Present(Pat::Record(_, fields)) => fields
+            .iter()
+            .any(|field| pat_binds_name(db, body, field.pat)),
+        Partial::Present(Pat::Or(left, right)) => {
+            pat_binds_name(db, body, *left) || pat_binds_name(db, body, *right)
+        }
+        _ => false,
+    }
+}
+
 fn compute_arg_bindings<'db>(
     db: &'db dyn HirAnalysisDb,
     variant_struct: Struct<'db>,
@@ -2820,30 +3258,14 @@ fn compute_arg_bindings<'db>(
     Some(bindings)
 }
 
-/// The ABI of a `recv` block and of a `msg` block: `std::abi::Sol`, as seen
-/// from `scope`.
+/// The ABI of a `recv` block and of a `msg` block: `std::abi::Sol`, found in
+/// the std ingot (the ingot of `scope` when that is std, else its dependency
+/// `std`), never by a name in the user's scope.
 pub(crate) fn resolve_sol_abi_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
-    use crate::analysis::name_resolution::{PathRes, resolve_path};
-
-    let ingot = scope.ingot(db);
-    let std_root = if ingot.kind(db) == IngotKind::Std {
-        IdentId::make_ingot(db)
-    } else {
-        IdentId::new(db, "std".to_string())
-    };
-
-    let sol_path = PathId::from_ident(db, std_root)
-        .push_ident(db, IdentId::new(db, "abi".to_string()))
-        .push_ident(db, IdentId::new(db, "Sol".to_string()));
-
-    match resolve_path(db, sol_path, scope, assumptions, false).ok()? {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => Some(ty),
-        _ => None,
-    }
+    crate::analysis::ty::corelib::resolve_lib_type_path(db, scope, "std::abi::Sol")
 }
 
 /// The implementation of `MsgVariant<abi>` that gives `variant_ty` its

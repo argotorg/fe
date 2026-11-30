@@ -295,26 +295,7 @@ fn std_evm_contract_trait_def<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
 ) -> Option<Trait<'db>> {
-    use crate::analysis::name_resolution::resolve_path;
-    use common::ingot::IngotKind;
-
-    let scope = ingot.root_mod(db).scope();
-    let assumptions = PredicateListId::empty_list(db);
-
-    let std_root = if ingot.kind(db) == IngotKind::Std {
-        IdentId::make_ingot(db)
-    } else {
-        IdentId::new(db, "std".to_string())
-    };
-
-    let path = crate::hir_def::PathId::from_ident(db, std_root)
-        .push_ident(db, IdentId::new(db, "evm".to_string()))
-        .push_ident(db, IdentId::new(db, "Contract".to_string()));
-
-    match resolve_path(db, path, scope, assumptions, false).ok()? {
-        crate::analysis::name_resolution::PathRes::Trait(inst) => Some(inst.def(db)),
-        _ => None,
-    }
+    super::corelib::resolve_lib_trait_path(db, ingot.root_mod(db).scope(), "std::evm::Contract")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -909,6 +890,11 @@ impl<'db> ResolvedMethodInstance<'db> {
 
 /// Returns all implementors for the given `ty` whose constraints are fully proven,
 /// in `tier` of the table of `ingot`; the constraints are proved in the same tier.
+///
+/// With `declaring_const`, only implementors of a trait that declares a
+/// constant of that name are returned. An implementation of any other trait is
+/// skipped before its where-clauses are proved, which is the costly step: the
+/// result is the same list as filtering afterwards.
 pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
@@ -916,6 +902,7 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
     ty: Canonical<TyId<'db>>,
     assumptions: PredicateListId<'db>,
     choices: Option<super::trait_resolution::ChosenImpls<'db>>,
+    declaring_const: Option<IdentId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
@@ -929,6 +916,7 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
         assumptions,
         choices,
         false,
+        declaring_const,
     )
 }
 
@@ -954,6 +942,7 @@ pub(crate) fn impls_for_trait_inst_with_possible_constraints<'db>(
         assumptions,
         None,
         true,
+        None,
     )
 }
 
@@ -968,6 +957,7 @@ fn impls_with_constraint_mode<'db>(
     assumptions: PredicateListId<'db>,
     choices: Option<super::trait_resolution::ChosenImpls<'db>>,
     allow_needs_confirmation: bool,
+    declaring_const: Option<IdentId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let tier = tier.in_ingot(db, ingot);
     let solve_cx = TraitSolveCx::new(db, ingot.root_mod(db).scope(), tier)
@@ -993,6 +983,15 @@ fn impls_with_constraint_mode<'db>(
         .into_iter()
         .filter(|impl_| {
             if !impl_self_ty_may_match(db, impl_.self_ty(db), ty) {
+                return false;
+            }
+            // Decided before anything is unified or proved: an implementation
+            // of a trait without the constant cannot answer, whether or not
+            // its where-clauses hold, and proving them can be expensive for a
+            // blanket implementation.
+            if let Some(name) = declaring_const
+                && impl_.trait_(db).def(db).const_(db, name).is_none()
+            {
                 return false;
             }
             let snapshot = table.snapshot();
@@ -1127,11 +1126,6 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
     resolved: ResolvedImplInstance<'db>,
     const_name: IdentId<'db>,
 ) -> Option<SelectedConstBody<'db>> {
-    // A written header does not say what the implementation's constants are,
-    // and the trait's default is not a stand-in.
-    if resolved.selected().members_unknown(db) {
-        return None;
-    }
     let explicit = match resolved.selected().origin(db) {
         ImplementorOrigin::Hir(impl_trait) => impl_trait
             .assoc_consts(db)
@@ -1159,6 +1153,11 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
         ImplementorOrigin::Assumption => return None,
     };
     explicit.or_else(|| {
+        // A short form may supply a constant in its authored header.
+        // A still-pending member cannot borrow the trait's default.
+        if resolved.selected().members_unknown(db) {
+            return None;
+        }
         let inst = resolved.trait_inst();
         let trait_ = inst.def(db);
         let constant = trait_.const_(db, const_name)?;
@@ -1240,6 +1239,8 @@ pub enum UnchoosableReason {
     /// revert carries. `Pinned` and `ErrorVariant` have no methods and their
     /// outputs must agree, so a named implementation of them could not differ.
     Presence,
+    /// `core::meta::FieldInit` runs outside lexical implementation openings.
+    FieldInit,
 }
 
 /// The name of the trait of a named implementation that no use can choose,
@@ -1253,6 +1254,12 @@ pub(crate) fn unchoosable_named_trait<'db>(
     candidate: ImplementorId<'db>,
 ) -> Option<(IdentId<'db>, UnchoosableReason)> {
     let def = candidate.trait_(db).def(db);
+    match super::corelib::reflection_callback_trait(db, def) {
+        Some(super::corelib::ReflectionCallback::FieldInit) => {
+            return Some((def.name(db).to_opt()?, UnchoosableReason::FieldInit));
+        }
+        None => {}
+    }
     let scope = implementation.scope();
     let by_presence = [
         super::corelib::resolve_core_trait(db, scope, &["marker", "Copy"]),

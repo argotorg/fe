@@ -172,6 +172,31 @@ fn presence_traits_of<'db>(
         .collect()
 }
 
+/// The traits of core whose methods a reflection primitive calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReflectionCallback {
+    /// `core::meta::FieldInit`, called by `construct`.
+    FieldInit,
+}
+
+/// Reflection callbacks are evaluated without a lexical named opening. Their
+/// canonical protocols therefore have only ordinary implementations; unrelated
+/// user traits with the same spelling retain the usual named-implementation
+/// behavior.
+pub(crate) fn reflection_callback_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+) -> Option<ReflectionCallback> {
+    if trait_.scope().top_mod(db).ingot(db).kind(db) != IngotKind::Core {
+        return None;
+    }
+    if resolve_lib_trait_path(db, trait_.scope(), "core::meta::FieldInit") == Some(trait_) {
+        Some(ReflectionCallback::FieldInit)
+    } else {
+        None
+    }
+}
+
 /// Returns `true` if `func` is the library function at the fully-qualified
 /// `core::...` or `std::...` path.
 ///
@@ -364,7 +389,11 @@ pub(crate) enum CtfeExternIntrinsic {
     MetaFieldCount,
     MetaField,
     MetaFieldType,
+    MetaFieldTypes,
     MetaTypeRef,
+    MetaFieldIsIndexed,
+    MetaConstruct,
+    MetaForEachField,
     MetaVariantCount,
     MetaVariant,
     MetaEmpty,
@@ -430,8 +459,16 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::MetaField)
     } else if lib_func_matches(db, func, "core::meta::field_type") {
         Some(CtfeExternIntrinsic::MetaFieldType)
+    } else if lib_func_matches(db, func, "core::meta::field_types") {
+        Some(CtfeExternIntrinsic::MetaFieldTypes)
     } else if lib_func_matches(db, func, "core::meta::type_ref") {
         Some(CtfeExternIntrinsic::MetaTypeRef)
+    } else if lib_func_matches(db, func, "core::meta::field_is_indexed") {
+        Some(CtfeExternIntrinsic::MetaFieldIsIndexed)
+    } else if lib_func_matches(db, func, "core::meta::construct") {
+        Some(CtfeExternIntrinsic::MetaConstruct)
+    } else if lib_func_matches(db, func, "core::meta::for_each_field") {
+        Some(CtfeExternIntrinsic::MetaForEachField)
     } else if lib_func_matches(db, func, "core::meta::variant_count") {
         Some(CtfeExternIntrinsic::MetaVariantCount)
     } else if lib_func_matches(db, func, "core::meta::variant") {

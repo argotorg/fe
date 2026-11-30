@@ -1,26 +1,24 @@
 use hir::analysis::name_resolution::Tier;
 use std::collections::HashSet;
 
-use common::ingot::IngotKind;
 use driver::DriverDataBase;
 use hir::{
-    analysis::{
-        name_resolution::{PathRes, resolve_path},
-        ty::{
-            abi_ty::{self, AbiComponent, AbiTypeDesc, ParsedFunctionSignature},
-            adt_def::AdtRef,
-            binder::Binder,
-            corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
-            normalize::normalize_from_assumptions,
-            trait_def::TraitInstId,
-            trait_resolution::{PredicateListId, TraitSolveCx},
-            ty_check::{BodyOwner, check_body},
-            ty_def::{BorrowKind, TyBase, TyData, TyId},
+    analysis::ty::{
+        abi_ty::{self, AbiComponent, AbiTypeDesc, ParsedFunctionSignature},
+        adt_def::AdtRef,
+        binder::Binder,
+        corelib::{
+            RuntimeBuiltinFuncKind, resolve_lib_trait_path, resolve_lib_type_path,
+            runtime_builtin_func_kind,
         },
+        normalize::normalize_from_assumptions,
+        trait_def::TraitInstId,
+        trait_resolution::{PredicateListId, TraitSolveCx},
+        ty_check::{BodyOwner, check_body},
+        ty_def::{BorrowKind, TyBase, TyData, TyId},
     },
     hir_def::{
-        Contract, FieldDefListId, Func, GenericParamOwner, IdentId, PathId, Struct, Trait,
-        scope_graph::ScopeId,
+        Contract, FieldDefListId, Func, GenericParamOwner, Struct, Trait, scope_graph::ScopeId,
     },
 };
 use serde::Serialize;
@@ -573,34 +571,6 @@ fn variant_has_canonical_json_abi_shape(db: &DriverDataBase, struct_: Struct<'_>
     )
 }
 
-fn resolve_lib_trait_path<'db>(
-    db: &'db DriverDataBase,
-    scope: ScopeId<'db>,
-    path: &str,
-) -> Option<Trait<'db>> {
-    let mut segments = path.split("::");
-    let root = segments.next()?;
-
-    let ingot = scope.ingot(db);
-    let mut path = if (ingot.kind(db) == IngotKind::Std && root == "std")
-        || (ingot.kind(db) == IngotKind::Core && root == "core")
-    {
-        PathId::from_ident(db, IdentId::make_ingot(db))
-    } else {
-        PathId::from_str(db, root)
-    };
-
-    for segment in segments {
-        path = path.push_str(db, segment);
-    }
-
-    let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, path, scope, assumptions, true).ok()? {
-        PathRes::Trait(inst) => Some(inst.def(db)),
-        _ => None,
-    }
-}
-
 fn init_params_to_abi_params(
     db: &DriverDataBase,
     contract: hir::hir_def::Contract<'_>,
@@ -773,25 +743,8 @@ fn resolve_sol_abi_ty<'db>(
     db: &'db DriverDataBase,
     scope: ScopeId<'db>,
 ) -> Result<TyId<'db>, String> {
-    let ingot = scope.ingot(db);
-    let std_root = if ingot.kind(db) == IngotKind::Std {
-        IdentId::make_ingot(db)
-    } else {
-        IdentId::new(db, "std".to_string())
-    };
-
-    let sol_path = PathId::from_ident(db, std_root)
-        .push_ident(db, IdentId::new(db, "abi".to_string()))
-        .push_ident(db, IdentId::new(db, "Sol".to_string()));
-
-    let assumptions = PredicateListId::empty_list(db);
-    match resolve_path(db, sol_path, scope, assumptions, false) {
-        Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => Ok(ty),
-        Ok(other) => Err(format!(
-            "expected `std::abi::Sol` to resolve to a type, got `{other:?}`"
-        )),
-        Err(err) => Err(format!("failed to resolve `std::abi::Sol`: {err:?}")),
-    }
+    resolve_lib_type_path(db, scope, "std::abi::Sol")
+        .ok_or_else(|| "failed to resolve `std::abi::Sol` in the std library".to_string())
 }
 
 /// Derive ABI state mutability from the effective recv-arm effect requirement set.
@@ -828,7 +781,16 @@ mod tests {
         let file_path = temp.path().join("test.fe");
         let url = url::Url::from_file_path(&file_path).expect("file path to url");
         let mut db = DriverDataBase::default();
-        let file = db.workspace().touch(&mut db, url, Some(code.to_string()));
+        let file = db
+            .workspace()
+            .touch(&mut db, url.clone(), Some(code.to_string()));
+        let db = driver::generation::prepare_file(&db, file)
+            .map_err(|error| error.to_string())?
+            .unwrap_or(db);
+        let file = db
+            .workspace()
+            .get(&db, &url)
+            .expect("the prepared view keeps the source file");
         let top_mod = db.top_mod(file);
         let contract = top_mod
             .all_contracts(&db)
@@ -1037,7 +999,7 @@ pub contract Foo {
 use std::abi::sol
 
 const PING: u32 = {
-    let x = sol("ping()");
+    let x = sol("ping()")
     x
 }
 
@@ -1068,8 +1030,8 @@ pub contract Foo {
 use std::abi::sol
 
 const PING: u32 = {
-    let x = sol("ping()");
-    let y = x;
+    let x = sol("ping()")
+    let y = x
     y
 }
 
@@ -2120,5 +2082,52 @@ pub contract EncodeMsgAbiProbe {
             "EncodeMsgAbiProbe",
         );
         assert!(entries.iter().any(|e| e["name"] == "probe"));
+    }
+
+    #[test]
+    fn in_place_and_whole_arms_have_equal_entries() {
+        // How an arm reads its message does not show in the interface: the
+        // entries come from the variant and its selector.
+        let code = |name: &str, pattern: &str| {
+            format!(
+                r#"use std::abi::sol
+use std::evm::Address
+
+#[abi]
+pub struct Inner {{ pub x: u256, pub y: bool }}
+
+msg Shop {{
+    #[selector = sol("buy(bool,(uint256,bool)[],address,bytes)")]
+    Buy {{ flag: bool, items: std::abi::DynArray<Inner>, who: Address, note: std::abi::Bytes }} -> u256,
+}}
+
+pub contract {name} {{
+    recv Shop {{
+        Buy {pattern} -> u256 {{
+            items[1].x
+        }}
+    }}
+}}
+"#
+            )
+        };
+        let whole = generate_test_abi(
+            &code("Whole", "{ flag: _, items, who: _, note: _ }"),
+            "Whole",
+        )
+        .expect("generate abi of the whole arm");
+        let in_place = generate_test_abi(
+            &code("InPlace", "{ flag: _, ref items, who: _, note: _ }"),
+            "InPlace",
+        )
+        .expect("generate abi of the in-place arm");
+        assert_eq!(whole, in_place);
+        let entries: Vec<Value> = serde_json::from_str(&in_place).expect("parse abi json");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["type"] == "function" && entry["name"] == "buy"),
+            "the arm's entry is listed: {in_place}"
+        );
     }
 }

@@ -1,3 +1,6 @@
+#[path = "common/prepared_source.rs"]
+mod prepared_source;
+
 use std::collections::BTreeSet;
 
 use common::{
@@ -28,13 +31,12 @@ fn run_ty_check(db: &mut DriverDataBase, fixture: &Fixture) {
 
 /// The diagnostics of a program checked as a standalone file.
 fn diagnostics(db: &mut DriverDataBase, path: &str, content: &str) -> String {
-    let file = db.workspace().touch(
+    prepared_source::diagnostics(
         db,
         Url::from_file_path(path).expect("path should be absolute"),
-        Some(content.to_string()),
-    );
-    let top_mod = db.top_mod(file);
-    db.run_on_top_mod(top_mod).format_diags(db)
+        content,
+        |db, file| db.run_on_top_mod(db.top_mod(file)).format_diags(db),
+    )
 }
 
 /// The error headlines of a program checked as a standalone file, in order.
@@ -73,6 +75,47 @@ fn check_formatting_keeps_meaning(db: &mut DriverDataBase, fixture: &Fixture) {
         error_headlines(db, fixture.path(), &formatted),
         "formatting changed the errors:\n{formatted}"
     );
+}
+
+// An `#[indexed]` event field whose type has no `TopicValue` implementation is
+// reported once, at the field, and not inside the library's event provider.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn event_indexed_field_without_topic_value_is_reported_at_the_field() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/ty_check/topic_value.fe"
+    );
+    let source = "\
+enum Color { Red, Blue }
+
+#[event]
+struct Painted {
+    #[indexed]
+    c: Color,
+    x: u256,
+}
+";
+    let diags = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert_eq!(diags.matches("error[").count(), 1, "{diags}");
+    assert!(
+        diags.contains("error[10-0013]: unsupported ABI field type"),
+        "{diags}"
+    );
+    assert!(diags.contains("topic_value.fe:6:8"), "{diags}");
+    assert!(
+        diags.contains("^^^^^ `Color` does not implement `TopicValue`"),
+        "{diags}"
+    );
+    assert!(!diags.contains("derive/event.fe"), "{diags}");
+    assert!(!diags.contains("6-0003"), "{diags}");
+
+    // A type that implements `TopicValue` is accepted.
+    let accepted = format!(
+        "{source}\nimpl std::evm::TopicValue for Color {{\n    fn as_topic(self) -> u256 {{ 0 }}\n}}\n"
+    );
+    let diags = diagnostics(&mut DriverDataBase::default(), path, &accepted);
+    assert!(!diags.contains("error["), "{diags}");
 }
 
 // Natively, `main` and the functions that C calls or that call C must have

@@ -29,7 +29,8 @@ use crate::{
     core::semantic::ZeroInvalidReason,
     hir_def::{
         AssocTyDecl, CallableDef, FieldIndex, GenericParamOwner, ModeMarker, PathKind, Trait,
-        TypeMode, params::FuncParamMode,
+        TypeMode,
+        params::{FuncParamMode, FuncParamName},
     },
     span::{DynLazySpan, LazySpan},
 };
@@ -866,6 +867,10 @@ impl DiagnosticVoucher for crate::AbiFieldDiagnostic {
             ) => 4,
             (AbiFieldDiagnosticKind::MissingSolCompat, AbiFieldContext::Event) => 11,
             (AbiFieldDiagnosticKind::MissingSolCompat, AbiFieldContext::Error) => 7,
+            (AbiFieldDiagnosticKind::MissingCodec { .. }, AbiFieldContext::Event) => 12,
+            (AbiFieldDiagnosticKind::MissingCodec { .. }, AbiFieldContext::Error) => 8,
+            (AbiFieldDiagnosticKind::MissingTopicValue, AbiFieldContext::Event) => 13,
+            (AbiFieldDiagnosticKind::MissingTopicValue, AbiFieldContext::Error) => 9,
         };
         let ty = &self.ty;
         let (message, label, note) = match self.kind {
@@ -885,6 +890,26 @@ impl DiagnosticVoucher for crate::AbiFieldDiagnostic {
                 format!("`{ty}` does not implement `SolCompat`"),
                 format!(
                     "the signature of {field_context} names the Solidity type of each field, which `std::abi::SolCompat` provides"
+                ),
+            ),
+            AbiFieldDiagnosticKind::MissingCodec { abi_size, encode } => {
+                let missing = [(abi_size, "AbiSize"), (encode, "Encode<Sol>")]
+                    .into_iter()
+                    .filter_map(|(missing, name)| missing.then_some(name))
+                    .format("`, `");
+                (
+                    "unsupported ABI field type",
+                    format!("`{ty}` does not implement `{missing}`"),
+                    format!(
+                        "the fields of {field_context} must implement `AbiSize` and `Encode<Sol>`, as ABI types and `#[abi]` structs do"
+                    ),
+                )
+            }
+            AbiFieldDiagnosticKind::MissingTopicValue => (
+                "unsupported ABI field type",
+                format!("`{ty}` does not implement `TopicValue`"),
+                format!(
+                    "an indexed field of {field_context} is stored as a topic and must implement `TopicValue`, as one-word types such as integers, `bool` and addresses do"
                 ),
             ),
         };
@@ -4348,6 +4373,9 @@ impl DiagnosticVoucher for BodyDiag<'_> {
 
                 let mut notes = Vec::new();
                 if let Some((name, span)) = binding {
+                    // A recv arm's destructured field is bound under a name
+                    // made from its label; the author wrote the label.
+                    let name = FuncParamName::written_field_label(db, *name).unwrap_or(*name);
                     let name = name.data(db);
                     sub_diagnostics.push(SubDiagnostic {
                         style: LabelStyle::Secondary,
@@ -4532,6 +4560,71 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         span: primary.resolve(db),
                     }],
                     notes: vec![fix.to_string()],
+                    error_code,
+                }
+            }
+
+            Self::RecvArmMessageNotFieldwise {
+                primary,
+                variant_ty,
+            } => {
+                let variant = variant_ty.pretty_print(db);
+                CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: format!(
+                        "this arm reads its message where it lies, but `{variant}` is not read field by field"
+                    ),
+                    sub_diagnostics: vec![SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: format!("`{variant}` does not implement `std::abi::AbiFields`"),
+                        span: primary.resolve(db),
+                    }],
+                    notes: vec![format!(
+                        "a `ref` field reads the message in place, which needs its encoding to be the tuple of its fields; `msg` variants and `#[abi]` structs have it, and a hand-written message states `impl AbiFields for {variant} {{}}`"
+                    )],
+                    error_code,
+                }
+            }
+
+            Self::RecvArmRefFieldNotReadable {
+                primary,
+                field_ty,
+                input_ty,
+                abi_ty,
+            } => {
+                let field = field_ty.pretty_print(db);
+                CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: "a `ref` field cannot be read where it lies".to_string(),
+                    sub_diagnostics: vec![SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: format!(
+                            "`{field}` does not implement `std::abi::Part<{}, {}>`",
+                            input_ty.pretty_print(db),
+                            abi_ty.pretty_print(db)
+                        ),
+                        span: primary.resolve(db),
+                    }],
+                    notes: vec![format!(
+                        "declare `{field}` with `#[abi]`, or bind the field by its plain name to decode it"
+                    )],
+                    error_code,
+                }
+            }
+
+            Self::RecvArmReadBoundNotMet { primary, bound } => {
+                let goal = bound.pretty_print(db, true);
+                CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: "this arm reads its message where it lies, which needs a trait that is not implemented".to_string(),
+                    sub_diagnostics: vec![SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: format!("`{goal}` is not satisfied"),
+                        span: primary.resolve(db),
+                    }],
+                    notes: vec![
+                        "an arm that names a field with `ref` locates each field it reads by the sizes of the fields before it (`AbiSize`), and needs a copyable input; bind every field by a plain name to decode the whole message instead".to_string(),
+                    ],
                     error_code,
                 }
             }
@@ -6481,6 +6574,9 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
                 Severity::Error,
                 format!("`{}` cannot have a named implementation", name.data(db)),
                 match reason {
+                    crate::analysis::ty::trait_def::UnchoosableReason::FieldInit => {
+                        "`construct` evaluates it outside every `with`, so no choice made with `with` reaches it"
+                    }
                     crate::analysis::ty::trait_def::UnchoosableReason::Presence => {
                         "the compiler uses whether a type implements it, not a choice made with `with`"
                     }
