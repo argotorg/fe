@@ -4,6 +4,7 @@
 //! They are not a context, a proof record, or a second reflection database.
 //! Output publication must happen after provider evaluation has finished.
 
+use common::ingot::{Ingot, Stage};
 use parser::ast::{self, prelude::*};
 use salsa::SalsaValue;
 
@@ -2390,13 +2391,14 @@ pub fn freeze_generation_request<'db>(
 /// twin of lowering's `TypeId::thaw`, for a scoped demand's target.
 fn thaw_ty<'db>(
     db: &'db dyn HirAnalysisDb,
+    from: Ingot<'db>,
     frozen: &common::generation::FrozenTy,
 ) -> Result<TyId<'db>, String> {
     use crate::analysis::ty::ty_def::{PrimTy, TyBase, TyData};
     use common::generation::FrozenTy;
     let args = |args: &[common::generation::FrozenGenericArg]| {
         args.iter()
-            .map(|arg| thaw_generic_arg(db, arg))
+            .map(|arg| thaw_generic_arg(db, from, arg))
             .collect::<Result<Vec<_>, _>>()
     };
     let base = |prim: PrimTy| TyId::new(db, TyData::TyBase(TyBase::Prim(prim)));
@@ -2404,7 +2406,7 @@ fn thaw_ty<'db>(
         FrozenTy::Declared {
             decl,
             args: decl_args,
-        } => TyId::foldl(db, thaw_decl(db, decl)?, &args(decl_args)?),
+        } => TyId::foldl(db, thaw_decl(db, from, decl)?, &args(decl_args)?),
         FrozenTy::Primitive {
             name,
             args: prim_args,
@@ -2418,16 +2420,16 @@ fn thaw_ty<'db>(
         FrozenTy::Tuple(elems) => {
             let elems = elems
                 .iter()
-                .map(|elem| thaw_ty(db, elem))
+                .map(|elem| thaw_ty(db, from, elem))
                 .collect::<Result<Vec<_>, _>>()?;
             TyId::foldl(db, base(PrimTy::Tuple(elems.len())), &elems)
         }
         FrozenTy::Array { elem, len } => TyId::foldl(
             db,
             base(PrimTy::Array),
-            &[thaw_ty(db, elem)?, thaw_const(db, len)?],
+            &[thaw_ty(db, from, elem)?, thaw_const(db, len)?],
         ),
-        FrozenTy::Ptr(pointee) => TyId::ptr_to(db, thaw_ty(db, pointee)?),
+        FrozenTy::Ptr(pointee) => TyId::ptr_to(db, thaw_ty(db, from, pointee)?),
         FrozenTy::Never => TyId::never(db),
         FrozenTy::HeaderParam(_) => {
             return Err("a scoped demand names no derive header parameters".into());
@@ -2437,10 +2439,11 @@ fn thaw_ty<'db>(
 
 fn thaw_generic_arg<'db>(
     db: &'db dyn HirAnalysisDb,
+    from: Ingot<'db>,
     arg: &common::generation::FrozenGenericArg,
 ) -> Result<TyId<'db>, String> {
     match arg {
-        common::generation::FrozenGenericArg::Type(ty) => thaw_ty(db, ty),
+        common::generation::FrozenGenericArg::Type(ty) => thaw_ty(db, from, ty),
         common::generation::FrozenGenericArg::Const(value) => thaw_const(db, value),
     }
 }
@@ -2487,17 +2490,16 @@ fn thaw_const<'db>(
     ))
 }
 
-/// The struct or enum written at `decl` in this view.
+/// The struct or enum written at `decl`, in the module that `from` sees at its
+/// URL.
 fn thaw_decl<'db>(
     db: &'db dyn HirAnalysisDb,
+    from: Ingot<'db>,
     decl: &common::generation::FrozenDeclRef,
 ) -> Result<TyId<'db>, String> {
     use crate::analysis::ty::adt_def::AdtRef;
-    let file = db
-        .workspace()
-        .get(db, &decl.file)
+    let module = crate::lower::module_at(db, from, &decl.file)
         .ok_or("a scoped target argument names a declaration outside the provider's input files")?;
-    let module = crate::lower::map_file_to_mod_impl(db, file);
     let written_at = |origin: Option<ast::SyntaxNodePtr>| {
         origin.is_some_and(|pointer| pointer.text_range() == decl.range)
     };
@@ -2529,6 +2531,7 @@ fn thaw_decl<'db>(
 /// opening table. Provider type and proofs are never reconstructed from text.
 pub fn rebind_generation_request<'db>(
     db: &'db dyn HirAnalysisDb,
+    from: Ingot<'db>,
     demand: &common::generation::ScopedDeriveDemand,
 ) -> Result<crate::analysis::ty::trait_resolution::generation::GenerationRequest<'db>, String> {
     use crate::analysis::ty::{
@@ -2536,11 +2539,8 @@ pub fn rebind_generation_request<'db>(
         trait_def::TraitInstId,
         trait_resolution::generation::{GenerationRequest, provider_opening_at},
     };
-    let trait_file = db
-        .workspace()
-        .get(db, &demand.trait_ref.file)
+    let trait_module = crate::lower::module_at(db, from, &demand.trait_ref.file)
         .ok_or("requested trait file is missing")?;
-    let trait_module = crate::lower::map_file_to_mod_impl(db, trait_file);
     let trait_root = crate::lower::top_mod_ast(db, trait_module);
     let trait_ = trait_module
         .all_traits(db)
@@ -2553,11 +2553,8 @@ pub fn rebind_generation_request<'db>(
             pointer.to_node(trait_root.syntax()).syntax().text_range() == demand.trait_ref.range
         })
         .ok_or("requested trait declaration is missing")?;
-    let target_file = db
-        .workspace()
-        .get(db, &demand.target.target_file)
+    let target_module = crate::lower::module_at(db, from, &demand.target.target_file)
         .ok_or("requested target file is missing")?;
-    let target_module = crate::lower::map_file_to_mod_impl(db, target_file);
     let target_root = crate::lower::top_mod_ast(db, target_module);
     let target = match demand.target.owner_kind {
         common::generation::FrozenRecordOwnerKind::Struct => target_module
@@ -2583,7 +2580,7 @@ pub fn rebind_generation_request<'db>(
             .map(AdtRef::Enum),
     }
     .ok_or("requested target declaration is missing")?;
-    let opening = provider_opening_at(db, &demand.opening, trait_)
+    let opening = provider_opening_at(db, from, &demand.opening, trait_)
         .ok_or("request has no unique checked authored provider opening")?;
     let mode = match demand.mode {
         common::generation::ScopedDeriveMode::Ref => crate::hir_def::ModeMarker::None,
@@ -2594,12 +2591,12 @@ pub fn rebind_generation_request<'db>(
         .args
         .iter()
         .flatten()
-        .map(|arg| thaw_generic_arg(db, arg))
+        .map(|arg| thaw_generic_arg(db, from, arg))
         .collect::<Result<Vec<_>, _>>()?;
     let target = TyId::foldl(db, TyId::adt(db, target.as_adt(db)), &args);
     let mut args = vec![target];
     for arg in &demand.trait_args {
-        args.push(thaw_generic_arg(db, arg)?);
+        args.push(thaw_generic_arg(db, from, arg)?);
     }
     let goal = TraitInstId::new_simple(db, trait_, args).with_mode(db, mode);
     let request = GenerationRequest::new(db, opening, goal);
@@ -2619,7 +2616,8 @@ pub fn scoped_derive_implementation<'db>(
 ) -> Option<crate::analysis::ty::trait_def::ImplementorId<'db>> {
     use crate::analysis::ty::trait_resolution::generation::GenerationRequest;
     let demand = freeze_generation_request(db, GenerationRequest::new(db, opening, goal)).ok()?;
-    let implementation = crate::lower::prepared_scoped_item(db, &demand)?;
+    let implementation =
+        crate::lower::prepared_scoped_item_in(db, opening.scope(db).top_mod(db), &demand)?;
     crate::analysis::ty::trait_lower::lower_impl_trait(db, implementation)
 }
 
@@ -2719,36 +2717,28 @@ fn request_key<'db>(
 
 /// A header-only request is not an implementation before its output plan exists:
 /// preparation has not given it members yet, and a program is not accepted
-/// until it has. The header is still a fact. In the input view of a
-/// preparation, which sets `declared_headers`, lookup treats it as an
-/// implementor whose generated members are unavailable, so admission and
-/// providers can rely on the header and its authored members. Everywhere else it is no
-/// implementation and supplies no proof.
+/// until it has. The header is still a fact. In the provider-input stage of its
+/// ingot, lookup treats it as an implementor whose generated members are
+/// unavailable, so admission and providers can rely on the header and its
+/// authored members. Everywhere else it is no implementation and supplies no
+/// proof.
 pub(crate) fn is_unfulfilled_derive_request(
     db: &dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'_>,
 ) -> bool {
-    let Some((module, range, slot)) = request_key(db, request) else {
-        return false;
-    };
-    // A plan only fulfils a header written in its target file; a quoted header
-    // has no authored identity to prepare against and stays unfulfilled.
-    !(module == request.top_mod(db)
-        && common::generation::file_generation(db, module.file(db))
-            .as_ref()
-            .is_some_and(|generation| match slot {
-                None => generation.members.contains_key(&range),
-                Some(slot) => generation.slots.contains_key(&(range, slot)),
-            }))
+    // A plan only fulfils a header written in its target file. A quoted header
+    // has no authored identity to prepare against and no request key, so it is
+    // never unfulfilled.
+    request_key(db, request).is_some() && crate::lower::trait_header_plan(db, request).is_none()
 }
 
 /// Whether `request` is a header that lookup must not treat as an implementor:
-/// a header-only request outside the input view of a preparation.
+/// a header-only request outside the provider-input stage of its ingot.
 pub(crate) fn is_pending_derive_request(
     db: &dyn HirAnalysisDb,
     request: crate::hir_def::ImplTrait<'_>,
 ) -> bool {
-    is_unfulfilled_derive_request(db, request) && !db.generation_inputs().declared_headers(db)
+    is_unfulfilled_derive_request(db, request) && request.top_mod(db).stage(db) == Stage::Prepared
 }
 
 /// Explicit inherent derive request, `impl Type with (Provider)`: the provider
@@ -2800,14 +2790,7 @@ pub(crate) fn is_unfulfilled_inherent_derive_request(
     db: &dyn HirAnalysisDb,
     request: crate::hir_def::Impl<'_>,
 ) -> bool {
-    let HirOrigin::Raw(ptr) = request.origin(db) else {
-        return false;
-    };
-    let module = request.scope().syntax_top_mod(db);
-    let range = ptr.syntax_node_ptr().text_range();
-    request.derive_provider(db).is_some()
-        && !(module == request.top_mod(db)
-            && common::generation::file_generation(db, module.file(db))
-                .as_ref()
-                .is_some_and(|generation| generation.members.contains_key(&range)))
+    matches!(request.origin(db), HirOrigin::Raw(_))
+        && request.derive_provider(db).is_some()
+        && crate::lower::inherent_header_plan(db, request).is_none()
 }

@@ -3,6 +3,7 @@
 use common::{
     generation::{ScopedDeriveDemand, ScopedDeriveOpeningKey},
     indexmap::IndexSet,
+    ingot::Ingot,
 };
 use salsa::SalsaValue;
 
@@ -501,10 +502,11 @@ pub fn admission_demands<'db>(
 /// reconstructed by the preparation driver.
 pub fn provider_opening_at<'db>(
     db: &'db dyn HirAnalysisDb,
+    from: Ingot<'db>,
     key: &ScopedDeriveOpeningKey,
     offered_trait: Trait<'db>,
 ) -> Option<ProviderOpening<'db>> {
-    super::super::ty_check::provider_opening_at(db, key, offered_trait)
+    super::super::ty_check::provider_opening_at(db, from, key, offered_trait)
 }
 
 /// Pending requests take precedence over provisional diagnostics. A caller

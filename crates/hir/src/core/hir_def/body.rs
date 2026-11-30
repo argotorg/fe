@@ -13,7 +13,7 @@ use salsa::SalsaValue;
 use super::{
     Cond, CondId, Expr, ExprId, Func, ItemKind, Partial, Pat, PatId, Stmt, StmtId, TopLevelMod,
     TrackedItemId,
-    scope_graph::{ScopeGraph, ScopeId},
+    scope_graph::{GraphOwner, ScopeGraph, ScopeId},
 };
 use crate::{
     HirDb,
@@ -156,8 +156,14 @@ impl<'db> Body<'db> {
             Some(func) => func_body_graph_impl(db, func)
                 .as_ref()
                 .expect("a lazily lowered body has a scope graph"),
-            None => self.top_mod(db).scope_graph(db),
+            None => self.graph_owner(db).graph(db),
         }
+    }
+
+    /// The graph that holds the scopes of this body's item, when the body is
+    /// lowered with its module or with the members of a derive header.
+    pub(in crate::core) fn graph_owner(self, db: &'db dyn HirDb) -> GraphOwner<'db> {
+        self.id(db).owner(db)
     }
 
     /// Find the function that contains this body.

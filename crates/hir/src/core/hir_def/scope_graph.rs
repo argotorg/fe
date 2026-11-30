@@ -31,7 +31,10 @@ pub struct ScopeGraph<'db> {
     /// The scopes in the graph.
     pub scopes: IndexMap<ScopeId<'db>, Scope<'db>>,
     /// The all unresolved uses in the graph, this is used in name resolution.
-    pub unresolved_uses: FxHashSet<Use<'db>>,
+    /// They are in the order the items were lowered, which is source order, so
+    /// that the order of ambiguous candidates does not depend on how ids were
+    /// allocated.
+    pub unresolved_uses: Vec<Use<'db>>,
     /// The diagnostics reported while lowering the graph's items.
     pub lower_diagnostics: Vec<LowerDiagnostic>,
     /// Producer top-level modules referenced by cross-file quotations in this graph.
@@ -45,6 +48,63 @@ pub struct ScopeGraph<'db> {
     /// Scoped demands and the implementation items lowered for them.
     pub(crate) scoped_implementations:
         Vec<(super::authored::ScopedDeriveDemandId<'db>, ImplTrait<'db>)>,
+    /// Every derive header written in this graph, with where its generated
+    /// members belong among what lowering reported and among the header's
+    /// edges.
+    pub(crate) header_slots: Vec<HeaderSlot<'db>>,
+}
+
+/// The scope graph that holds an item's scope: the graph of its module, or the
+/// graph of the members that the provider of a derive header generated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SalsaValue)]
+pub enum GraphOwner<'db> {
+    Module(TopLevelMod<'db>),
+    /// A written trait header, `impl Tr for T with (P)`, or a short-form slot.
+    TraitHeader(ImplTrait<'db>),
+    /// A written inherent header, `impl T with (P)`.
+    InherentHeader(Impl<'db>),
+}
+
+impl<'db> GraphOwner<'db> {
+    /// The graph this owner names.
+    pub fn graph(self, db: &'db dyn HirDb) -> &'db ScopeGraph<'db> {
+        match self {
+            GraphOwner::Module(top_mod) => top_mod.scope_graph(db),
+            GraphOwner::TraitHeader(_) | GraphOwner::InherentHeader(_) => {
+                &crate::lower::header_members(db, self)
+                    .expect("an item owned by a header lives in the graph of its members")
+                    .graph
+            }
+        }
+    }
+}
+
+/// A derive header written in its module, and where its generated members
+/// were spliced when the module was lowered: how many diagnostics, scopes and
+/// edges of the header's scope preceded them, and the key its plan is filed
+/// under (the range of the header, and the slot of a short form).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
+pub struct HeaderSlot<'db> {
+    pub diagnostics: usize,
+    pub scopes: usize,
+    pub edges: usize,
+    pub key: (parser::TextRange, Option<u8>),
+    pub owner: GraphOwner<'db>,
+}
+
+impl<'db> ScopeEdge<'db> {
+    /// The scope this edge reaches as a child, if it is a child edge.
+    pub fn child(&self) -> Option<ScopeId<'db>> {
+        match self.kind {
+            EdgeKind::Lex(_)
+            | EdgeKind::Super(_)
+            | EdgeKind::Ingot(_)
+            | EdgeKind::SelfTy(_)
+            | EdgeKind::Self_(_) => None,
+
+            _ => Some(self.dest),
+        }
+    }
 }
 
 impl<'db> ScopeGraph<'db> {
@@ -64,15 +124,7 @@ impl<'db> ScopeGraph<'db> {
 
     /// Returns the direct child scopes of the given `scope`
     pub fn children(&self, scope: ScopeId<'db>) -> impl Iterator<Item = ScopeId<'db>> + '_ {
-        self.edges(scope).iter().filter_map(|edge| match edge.kind {
-            EdgeKind::Lex(_)
-            | EdgeKind::Super(_)
-            | EdgeKind::Ingot(_)
-            | EdgeKind::SelfTy(_)
-            | EdgeKind::Self_(_) => None,
-
-            _ => Some(edge.dest),
-        })
+        self.edges(scope).iter().filter_map(ScopeEdge::child)
     }
 
     /// Returns the all edges outgoing from the given `scope`.
@@ -292,11 +344,23 @@ impl<'db> ScopeId<'db> {
     pub fn scope_graph(self, db: &'db dyn HirDb) -> &'db ScopeGraph<'db> {
         match self {
             ScopeId::Item(ItemKind::Body(body)) | ScopeId::Block(body, _) => body.scope_graph(db),
-            _ => self.top_mod(db).scope_graph(db),
+            // The constants that a header's provider generated follow the written
+            // ones, in the graph of the generated members.
+            ScopeId::ImplConst(impl_, idx) if idx as usize >= impl_.authored_consts(db).len() => {
+                GraphOwner::InherentHeader(impl_).graph(db)
+            }
+            _ => self.item().graph_owner(db).graph(db),
         }
     }
 
+    /// The edges of this scope. A derive header's edges include those to the
+    /// members its provider generated, which its own graph does not hold.
     pub fn edges(self, db: &'db dyn HirDb) -> &'db IndexSet<ScopeEdge<'db>> {
+        if let ScopeId::Item(item) = self
+            && let Some(members) = crate::lower::header_members_of_item(db, item)
+        {
+            return &members.header_edges;
+        }
         self.scope_graph(db).edges(self)
     }
 
@@ -355,7 +419,10 @@ impl<'db> ScopeId<'db> {
             return Some(publication);
         }
         let mut super_dest = None;
-        for edge in self.edges(db) {
+        // The edges of the graph itself hold every lexical and `super` edge, in
+        // the order of [`Self::edges`]; asking for a header's generated members
+        // here would make the query that lowers them wait for itself.
+        for edge in &self.data(db).edges {
             if let EdgeKind::Lex(_) = edge.kind {
                 return Some(edge.dest);
             }
@@ -389,12 +456,12 @@ impl<'db> ScopeId<'db> {
 
     /// Returns the direct child items of the given `scope`.
     pub fn child_items(self, db: &'db dyn HirDb) -> impl Iterator<Item = ItemKind<'db>> + 'db {
-        self.scope_graph(db).child_items(self)
+        self.children(db).filter_map(|child| child.to_item())
     }
 
     /// Returns the direct child scopes of the given `scope`
     pub fn children(self, db: &'db dyn HirDb) -> impl Iterator<Item = ScopeId<'db>> + 'db {
-        self.scope_graph(db).children(self)
+        self.edges(db).iter().filter_map(ScopeEdge::child)
     }
 
     /// Returns all items visible in this scope for the specified domain(s).
@@ -546,6 +613,67 @@ impl<'db> ScopeId<'db> {
             Some(name)
         }
     }
+}
+
+/// All item scopes of a module in depth-first order, whichever graph holds
+/// them: the module's own, or the graph of the members that a derive header's
+/// provider generated. The order is that of [`ScopeGraph::items_dfs`] over a
+/// graph that held every member itself. Lazily lowered function bodies are
+/// left out.
+pub fn module_items_dfs<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+) -> impl Iterator<Item = ItemKind<'db>> + 'db {
+    module_items(db, top_mod).iter().copied()
+}
+
+#[salsa::tracked(returns(ref))]
+fn module_items<'db>(db: &'db dyn HirDb, top_mod: TopLevelMod<'db>) -> Vec<ItemKind<'db>> {
+    // A module with no generated members is held by its own graph alone, and
+    // the walk of that graph is the walk below.
+    if crate::lower::module_header_members(db, top_mod).is_empty() {
+        return top_mod.scope_graph(db).items_dfs().collect();
+    }
+    let root = ScopeId::Item(ItemKind::TopMod(top_mod));
+    let graphs: FxHashSet<ScopeId<'db>> = crate::lower::module_graphs(db, top_mod)
+        .into_iter()
+        .map(|graph| graph.root)
+        .collect();
+    let mut visited = FxHashSet::<ScopeId<'db>>::default();
+    let mut stack = vec![root];
+    let mut items = Vec::new();
+    while let Some(scope) = stack.pop() {
+        visited.insert(scope);
+        for edge in scope.edges(db).iter().rev() {
+            let dest = edge.dest;
+            if visited.contains(&dest)
+                || !matches!(dest, ScopeId::Item(_) | ScopeId::Block(..))
+                || !is_in_module_graphs(db, top_mod, &graphs, dest)
+            {
+                continue;
+            }
+            stack.push(dest);
+        }
+        if let Some(item) = scope.to_item() {
+            items.push(item);
+        }
+    }
+    items
+}
+
+/// Whether `scope` is held by one of the graphs of `top_mod`, given by their
+/// roots (see `lower::module_graphs`).
+fn is_in_module_graphs<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+    graphs: &FxHashSet<ScopeId<'db>>,
+    scope: ScopeId<'db>,
+) -> bool {
+    if scope.top_mod(db) != top_mod {
+        return false;
+    }
+    let graph = scope.scope_graph(db);
+    graphs.contains(&graph.root) && graph.scopes.contains_key(&scope)
 }
 
 struct ScopeGraphItemIterDfs<'db, 'a> {

@@ -299,7 +299,7 @@ fn collect_auto_import_completions<'db>(
     for item in ingot
         .all_modules(db)
         .iter()
-        .flat_map(|top_mod| top_mod.scope_graph(db).items_dfs())
+        .flat_map(|top_mod| hir::hir_def::scope_graph::module_items_dfs(db, *top_mod))
     {
         // Only include items visible from the current scope
         let item_scope = ScopeId::from_item(item);

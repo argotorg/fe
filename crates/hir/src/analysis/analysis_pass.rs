@@ -235,7 +235,7 @@ fn lower_diagnostics<'db>(
     db: &'db dyn HirAnalysisDb,
     top_mod: TopLevelMod<'db>,
 ) -> impl Iterator<Item = &'db LowerDiagnostic> {
-    top_mod.scope_graph(db).lower_diagnostics.iter()
+    crate::lower::module_lower_diagnostics(db, top_mod).iter()
 }
 
 // Syntactic non-path field types are rejected during event/error lowering so we

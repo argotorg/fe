@@ -209,7 +209,7 @@ pub fn ingot_has_generated_items<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'
     ingot
         .files(db)
         .iter()
-        .any(|(_, file)| common::generation::file_generation(db, file).is_some())
+        .any(|(_, file)| common::generation::plans_for(db, file, ingot.stage(db)).is_some())
 }
 
 /// Whether generation published an item into a module of `ingot`: a
@@ -218,11 +218,9 @@ pub fn ingot_has_generated_items<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'
 #[salsa::tracked]
 pub fn ingot_publishes_items<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> bool {
     ingot.files(db).iter().any(|(_, file)| {
-        common::generation::file_generation(db, file)
-            .as_ref()
-            .is_some_and(|generation| {
-                !generation.functions.is_empty() || !generation.items.is_empty()
-            })
+        common::generation::plans_for(db, file, ingot.stage(db)).is_some_and(|generation| {
+            !generation.functions.is_empty() || !generation.items.is_empty()
+        })
     })
 }
 
@@ -756,8 +754,6 @@ impl<'db, 'a> NameResolver<'db, 'a> {
         // 1. Look for the name in the current scope.
         let mut found_scopes = FxHashSet::default();
         let scope = query.scope(self.db);
-        let s_graph = scope.scope_graph(self.db);
-
         {
             // Edges only need the query's name and whether lexical scopes apply.
             let name = query.name(self.db);
@@ -793,7 +789,7 @@ impl<'db, 'a> NameResolver<'db, 'a> {
                     scope,
                     ScopeId::Block(..) | ScopeId::Item(ItemKind::Mod(_) | ItemKind::TopMod(_))
                 );
-            for edge in s_graph.edges(scope) {
+            for edge in scope.edges(self.db) {
                 if only_lex && !matches!(edge.kind, EdgeKind::Lex(_)) {
                     continue;
                 }

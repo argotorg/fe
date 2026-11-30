@@ -2104,7 +2104,6 @@ pub const fn result() -> u8 { Target::score() }
 
 fn assert_authored_view(db: &DriverDataBase, files: &[(&str, &str)]) {
     assert_authored_unchanged(db, files);
-    assert!(!db.generation_inputs().declared_headers(db));
 }
 
 /// The file sets of `edits_and_restores_agree_with_fresh_preparation`, each
@@ -2174,7 +2173,6 @@ fn in_place_preparation_agrees_with_a_copy() {
             copied.generation_inputs().requests(&copied),
             "frozen requests at step {index}"
         );
-        assert!(!in_place.generation_inputs().declared_headers(&in_place));
         assert_eq!(
             ingot_errors(&in_place, "app/"),
             ingot_errors(&copied, "app/"),

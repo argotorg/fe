@@ -1,7 +1,7 @@
 use common::{
     file::File,
     generation::ScopedDeriveDemand,
-    ingot::{Ingot, IngotKind},
+    ingot::{Ingot, IngotKind, Stage},
 };
 use num_bigint::BigUint;
 use num_traits::Num;
@@ -14,12 +14,12 @@ use self::{item::lower_module_items, scope_builder::ScopeGraphBuilder};
 use crate::{
     HirDb, LowerHirDb,
     hir_def::{
-        AttrListId, AuthoredLocator, AuthoredScope, Body, ExprId, Func, HirIngot, IdentId,
+        AttrListId, AuthoredLocator, AuthoredScope, Body, ExprId, Func, HirIngot, IdentId, Impl,
         ImplTrait, IntegerId, ItemKind, LitKind, ModuleTree, Partial, PathId, StringId,
         TopLevelMod, TrackedItemId, TrackedItemVariant, Use, Visibility,
         authored::ScopedDeriveDemandId,
         module_tree_impl,
-        scope_graph::{ScopeGraph, ScopeId},
+        scope_graph::{EdgeKind, GraphOwner, HeaderSlot, ScopeEdge, ScopeGraph, ScopeId},
         use_tree::{UsePathId, UsePathSegment},
     },
     span::HirOrigin,
@@ -118,7 +118,14 @@ pub(super) fn lower_is_unsafe(owner: &impl ItemModifierOwner) -> bool {
 /// any parsing or lowering.
 /// To perform the actual lowering, use [`scope_graph`] instead.
 pub fn map_file_to_mod(db: &dyn LowerHirDb, file: File) -> TopLevelMod<'_> {
-    map_file_to_mod_impl(db, file)
+    map_file_to_mod_impl(db, file, Stage::Prepared)
+}
+
+/// The module of `file` in `stage`. Consumers read the `Prepared` stage
+/// through [`map_file_to_mod`]; the preparation driver also reads the
+/// `ProviderInput` stage of the ingot it prepares.
+pub fn map_file_to_mod_in(db: &dyn LowerHirDb, file: File, stage: Stage) -> TopLevelMod<'_> {
+    map_file_to_mod_impl(db, file, stage)
 }
 
 /// Returns the scope graph of the given top-level module.
@@ -266,12 +273,352 @@ fn raw_origin<T: AstNode<Language = parser::FeLang>>(
     }
 }
 
+/// The members that the provider of a derive header generated, lowered into a
+/// scope graph of their own. The graph is rooted at the header's scope and
+/// holds the generated items, and the constants of an inherent header; the
+/// header itself, and everything authored, stays in its module's graph.
+#[derive(Debug, Clone, PartialEq, Eq, salsa::SalsaValue)]
+pub struct HeaderMembers<'db> {
+    pub graph: ScopeGraph<'db>,
+    /// The header's associated types as accessors show them: the written
+    /// ones, the generated ones, then the outputs of a callable trait's
+    /// sugar that the provider did not write. Trait headers only.
+    pub types: Vec<crate::hir_def::AssocTyDef<'db>>,
+    /// The header's associated constants: the written ones, then the
+    /// generated ones.
+    pub consts: Vec<crate::hir_def::AssocConstDef<'db>>,
+    /// The edges of the header's scope as accessors show them: those of the
+    /// module's graph, with the edges to the generated members where they
+    /// were spliced.
+    pub header_edges: common::indexmap::IndexSet<crate::hir_def::scope_graph::ScopeEdge<'db>>,
+}
+
+/// The generated members of the derive header that `owner` names, if it is one
+/// and preparation produced them.
+///
+/// Only an implementation written as a derive header can have members, and
+/// the item itself shows that. Every other implementation answers here without
+/// reaching the query, so that asking for the edges of an ordinary
+/// implementation scope records no dependency on one.
+pub(crate) fn header_members<'db>(
+    db: &'db dyn HirDb,
+    owner: GraphOwner<'db>,
+) -> Option<&'db HeaderMembers<'db>> {
+    match owner {
+        GraphOwner::Module(_) => None,
+        GraphOwner::TraitHeader(header) => {
+            if header.derive_provider(db).is_none() && header.short_form_derive_site(db).is_none() {
+                return None;
+            }
+            trait_header_members_impl(db, header).as_ref()
+        }
+        GraphOwner::InherentHeader(header) => {
+            header.derive_provider(db)?;
+            inherent_header_members_impl(db, header).as_ref()
+        }
+    }
+}
+
+/// The generated members of `item`, when it is a derive header that has them.
+pub(crate) fn header_members_of_item<'db>(
+    db: &'db dyn HirDb,
+    item: ItemKind<'db>,
+) -> Option<&'db HeaderMembers<'db>> {
+    match item {
+        ItemKind::ImplTrait(header) => header_members(db, GraphOwner::TraitHeader(header)),
+        ItemKind::Impl(header) => header_members(db, GraphOwner::InherentHeader(header)),
+        _ => None,
+    }
+}
+
+/// The plan that preparation gave a derive header, and where lowering the
+/// module placed the header: the one decision of which plan fulfils a header.
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderPlan<'db> {
+    pub slot: &'db HeaderSlot<'db>,
+    pub request: &'db common::generation::FrozenGenerationRequest,
+}
+
+/// The slot lowering recorded for `owner`, a derive header written in the
+/// graph of `top_mod`.
+fn module_header_slot<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+    owner: GraphOwner<'db>,
+) -> Option<&'db HeaderSlot<'db>> {
+    scope_graph_impl(db, top_mod)
+        .header_slots
+        .iter()
+        .find(|slot| slot.owner == owner)
+}
+
+/// The plan of a trait header: a header written in its target file, whose
+/// plan is filed under the key lowering recorded. Anything else, a
+/// non-header, a quoted header or a header without a plan, has none.
+pub(crate) fn trait_header_plan<'db>(
+    db: &'db dyn HirDb,
+    header: ImplTrait<'db>,
+) -> Option<HeaderPlan<'db>> {
+    if header.derive_provider(db).is_none() && header.short_form_derive_site(db).is_none() {
+        return None;
+    }
+    if !matches!(
+        ItemKind::from(header).graph_owner(db),
+        GraphOwner::Module(_)
+    ) {
+        return None;
+    }
+    let top_mod = header.top_mod(db);
+    let generation = module_plans(db, top_mod)?;
+    let slot = module_header_slot(db, top_mod, GraphOwner::TraitHeader(header))?;
+    let request = match slot.key {
+        (range, None) => generation.members.get(&range)?,
+        (range, Some(site)) => generation.slots.get(&(range, site))?,
+    };
+    Some(HeaderPlan { slot, request })
+}
+
+/// The plan of an inherent header, found as for a trait header.
+pub(crate) fn inherent_header_plan<'db>(
+    db: &'db dyn HirDb,
+    header: Impl<'db>,
+) -> Option<HeaderPlan<'db>> {
+    header.derive_provider(db)?;
+    if !matches!(
+        ItemKind::from(header).graph_owner(db),
+        GraphOwner::Module(_)
+    ) {
+        return None;
+    }
+    let top_mod = header.top_mod(db);
+    let generation = module_plans(db, top_mod)?;
+    let slot = module_header_slot(db, top_mod, GraphOwner::InherentHeader(header))?;
+    let request = generation.members.get(&slot.key.0)?;
+    Some(HeaderPlan { slot, request })
+}
+
+#[salsa::tracked]
+fn trait_header_members_impl<'db>(
+    db: &'db dyn HirDb,
+    header: ImplTrait<'db>,
+) -> Option<HeaderMembers<'db>> {
+    let plan = trait_header_plan(db, header)?;
+    let top_mod = header.top_mod(db);
+    let mut ctxt = FileLowerCtxt::enter_header_members(
+        db,
+        top_mod,
+        header.into(),
+        header.members_root_id(db),
+        plan.slot.scopes,
+    );
+    let mut generated_types = Vec::new();
+    let mut generated_consts = Vec::new();
+    item::lower_trait_derive_members(
+        &mut ctxt,
+        &plan.request.code,
+        plan.slot.key.0,
+        &mut generated_types,
+        &mut generated_consts,
+    );
+
+    // The written types, the generated ones, then the outputs of a callable
+    // trait's sugar that the provider did not write.
+    let authored = header.authored_types(db);
+    let start = header
+        .modifiers(db)
+        .out_type_start
+        .map_or(authored.len(), usize::from)
+        .min(authored.len());
+    let (explicit, outs) = authored.split_at(start);
+    let mut types = explicit.to_vec();
+    types.extend(generated_types.iter().copied());
+    types.extend(
+        outs.iter()
+            .filter(|out| {
+                !generated_types
+                    .iter()
+                    .any(|defined| defined.name == out.name)
+            })
+            .copied(),
+    );
+    let mut consts = header.authored_consts(db).clone();
+    consts.extend(generated_consts);
+    Some(finish_header_members(
+        db, top_mod, plan.slot, ctxt, types, consts,
+    ))
+}
+
+#[salsa::tracked]
+fn inherent_header_members_impl<'db>(
+    db: &'db dyn HirDb,
+    header: Impl<'db>,
+) -> Option<HeaderMembers<'db>> {
+    let plan = inherent_header_plan(db, header)?;
+    let top_mod = header.top_mod(db);
+    let mut ctxt = FileLowerCtxt::enter_header_members(
+        db,
+        top_mod,
+        header.into(),
+        header.members_root_id(db),
+        plan.slot.scopes,
+    );
+    let mut generated_consts = Vec::new();
+    item::lower_inherent_header_members(
+        &mut ctxt,
+        &plan.request.code,
+        plan.slot.key.0,
+        &mut generated_consts,
+    );
+    ctxt.builder
+        .add_generated_impl_consts(header, &generated_consts);
+
+    let mut consts = header.authored_consts(db).clone();
+    consts.extend(generated_consts);
+    Some(finish_header_members(
+        db,
+        top_mod,
+        plan.slot,
+        ctxt,
+        Vec::new(),
+        consts,
+    ))
+}
+
+/// Builds the graph of a header's members from its lowering context and
+/// computes the lists and edges that accessors show for the header.
+fn finish_header_members<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+    slot: &HeaderSlot<'db>,
+    mut ctxt: FileLowerCtxt<'db>,
+    types: Vec<crate::hir_def::AssocTyDef<'db>>,
+    consts: Vec<crate::hir_def::AssocConstDef<'db>>,
+) -> HeaderMembers<'db> {
+    ctxt.builder.apply_quoted_function_origins();
+    let mut graph = ctxt.build();
+    // A member whose producer is in another module is linked to it as the
+    // module's graph links a generated item.
+    for (item, producer) in std::mem::take(&mut graph.foreign_origins) {
+        let edge = ScopeEdge {
+            dest: resolve_authored_scope(db, producer),
+            kind: EdgeKind::lex(),
+        };
+        let scope = graph
+            .scopes
+            .get_mut(&item)
+            .expect("a generated member has a scope in its graph");
+        // External edges precede the item's own edges, as lowering orders them.
+        scope.edges = std::iter::once(edge)
+            .chain(std::mem::take(&mut scope.edges))
+            .collect();
+    }
+    let header_edges = header_edges(db, top_mod, slot, &graph);
+    HeaderMembers {
+        graph,
+        types,
+        consts,
+        header_edges,
+    }
+}
+
+/// The edges of a derive header's scope with those to its generated members
+/// where lowering the module would have put them: after the edges to what the
+/// header wrote, before the edges that follow its members (the bodies of a
+/// provider's constant arguments, its parameters, constants and `Self`).
+fn header_edges<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+    slot: &HeaderSlot<'db>,
+    graph: &ScopeGraph<'db>,
+) -> common::indexmap::IndexSet<ScopeEdge<'db>> {
+    let header = graph.root;
+    let own: Vec<_> = scope_graph_impl(db, top_mod)
+        .edges(header)
+        .iter()
+        .cloned()
+        .collect();
+    let spliced = slot.edges;
+    let self_ty = own
+        .iter()
+        .position(|edge| matches!(edge.kind, EdgeKind::SelfTy(_)))
+        .expect("a header has its `Self` edge");
+    let (constants, members): (Vec<_>, Vec<_>) = graph
+        .edges(header)
+        .iter()
+        .cloned()
+        .partition(|edge| matches!(edge.dest, ScopeId::ImplConst(..)));
+    own[..spliced]
+        .iter()
+        .chain(&members)
+        .chain(&own[spliced..self_ty])
+        .chain(&constants)
+        .chain(&own[self_ty..])
+        .cloned()
+        .collect()
+}
+
+/// The derive headers written in the graph of `top_mod` that have generated
+/// members, with their slots, in the order lowering reached them.
+pub(crate) fn module_header_members<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+) -> Vec<(&'db HeaderSlot<'db>, &'db HeaderMembers<'db>)> {
+    scope_graph_impl(db, top_mod)
+        .header_slots
+        .iter()
+        .filter_map(|slot| header_members(db, slot.owner).map(|members| (slot, members)))
+        .collect()
+}
+
+/// The scope graphs that hold the scopes of a module: its own, and those of
+/// the generated members of its derive headers.
+pub(crate) fn module_graphs<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+) -> Vec<&'db ScopeGraph<'db>> {
+    std::iter::once(top_mod.scope_graph(db))
+        .chain(
+            module_header_members(db, top_mod)
+                .into_iter()
+                .map(|(_, members)| &members.graph),
+        )
+        .collect()
+}
+
+/// The diagnostics reported while lowering `top_mod`: those of its graph, with
+/// those of each derive header's members at the place where lowering reached
+/// them.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn module_lower_diagnostics<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+) -> Vec<LowerDiagnostic> {
+    let graph = scope_graph_impl(db, top_mod);
+    let mut headers: Vec<_> = module_header_members(db, top_mod)
+        .into_iter()
+        .map(|(slot, members)| (slot.diagnostics, members))
+        .collect();
+    // Equal slots keep the order of their headers.
+    headers.sort_by_key(|(at, _)| *at);
+    let mut headers = headers.into_iter().peekable();
+    let mut diagnostics = Vec::with_capacity(graph.lower_diagnostics.len());
+    for (index, diagnostic) in graph.lower_diagnostics.iter().enumerate() {
+        while let Some((_, members)) = headers.next_if(|(at, _)| *at <= index) {
+            diagnostics.extend(members.graph.lower_diagnostics.iter().cloned());
+        }
+        diagnostics.push(diagnostic.clone());
+    }
+    for (_, members) in headers {
+        diagnostics.extend(members.graph.lower_diagnostics.iter().cloned());
+    }
+    diagnostics
+}
+
 pub fn generation_lowering_errors<'db>(
     db: &'db dyn LowerHirDb,
     top_mod: TopLevelMod<'db>,
 ) -> Vec<GenerationLoweringError> {
-    scope_graph_impl(db, top_mod)
-        .lower_diagnostics
+    module_lower_diagnostics(db, top_mod)
         .iter()
         .filter_map(|diagnostic| match diagnostic {
             LowerDiagnostic::Generation(error) => Some(error.clone()),
@@ -280,22 +627,32 @@ pub fn generation_lowering_errors<'db>(
         .collect()
 }
 
-/// Finds the one prepared item installed for this frozen demand.
+/// Finds the one prepared item installed for this frozen demand, in the
+/// `Prepared` module of the file that holds its opening.
 pub fn prepared_scoped_item<'db>(
     db: &'db dyn HirDb,
     demand: &ScopedDeriveDemand,
 ) -> Option<ImplTrait<'db>> {
+    let file = db.workspace().get(db, &demand.opening.file)?;
+    prepared_scoped_item_in(db, map_file_to_mod_impl(db, file, Stage::Prepared), demand)
+}
+
+/// The prepared item installed for this frozen demand in `module`.
+pub(crate) fn prepared_scoped_item_in<'db>(
+    db: &'db dyn HirDb,
+    module: TopLevelMod<'db>,
+    demand: &ScopedDeriveDemand,
+) -> Option<ImplTrait<'db>> {
     let demand = ScopedDeriveDemandId::new(db, demand.clone());
-    prepared_scoped_item_impl(db, demand)
+    prepared_scoped_item_impl(db, module, demand)
 }
 
 #[salsa::tracked(returns(copy))]
 fn prepared_scoped_item_impl<'db>(
     db: &'db dyn HirDb,
+    module: TopLevelMod<'db>,
     demand: ScopedDeriveDemandId<'db>,
 ) -> Option<ImplTrait<'db>> {
-    let file = db.workspace().get(db, &demand.demand(db).opening.file)?;
-    let module = map_file_to_mod_impl(db, file);
     let mut items = scope_graph_impl(db, module)
         .scoped_implementations
         .iter()
@@ -310,7 +667,11 @@ pub fn module_tree<'db>(db: &'db dyn LowerHirDb, ingot: Ingot<'db>) -> &'db Modu
 }
 
 #[salsa::tracked(returns(copy))]
-pub(crate) fn map_file_to_mod_impl<'db>(db: &'db dyn HirDb, file: File) -> TopLevelMod<'db> {
+pub(crate) fn map_file_to_mod_impl<'db>(
+    db: &'db dyn HirDb,
+    file: File,
+    stage: Stage,
+) -> TopLevelMod<'db> {
     let path = file.path(db);
     let path = path.as_ref().unwrap_or_else(|| {
         panic!(
@@ -323,7 +684,36 @@ pub(crate) fn map_file_to_mod_impl<'db>(db: &'db dyn HirDb, file: File) -> TopLe
     });
     let name = path.file_stem().unwrap();
     let mod_name = IdentId::new(db, name.to_string());
-    TopLevelMod::new(db, mod_name, file)
+    TopLevelMod::new(db, mod_name, file, stage)
+}
+
+/// The module that `url` names for the ingot `from`, the one place a URL
+/// becomes a module. A file of `from`'s own ingot is a module of `from`'s
+/// stage, a file of an ingot `from` depends on is a `Prepared` module, and
+/// any other file is not reachable from `from`: it names no module.
+pub(crate) fn module_at<'db>(
+    db: &'db dyn HirDb,
+    from: Ingot<'db>,
+    url: &url::Url,
+) -> Option<TopLevelMod<'db>> {
+    let file = db.workspace().get(db, url)?;
+    let ingot = file.containing_ingot(db)?;
+    if ingot == from.with_stage(db, Stage::Prepared) {
+        Some(map_file_to_mod_impl(db, file, from.stage(db)))
+    } else if from.transitive_dependencies(db).contains(&ingot) {
+        Some(map_file_to_mod_impl(db, file, Stage::Prepared))
+    } else {
+        None
+    }
+}
+
+/// The plans that a module reads: none for a module of the `ProviderInput`
+/// stage. A plan enters the analysis of a module here and nowhere else.
+pub(crate) fn module_plans<'db>(
+    db: &'db dyn HirDb,
+    top_mod: TopLevelMod<'db>,
+) -> Option<&'db common::generation::FileGeneration> {
+    common::generation::plans_for(db, top_mod.file(db), top_mod.stage(db))
 }
 
 #[salsa::tracked]
@@ -451,6 +841,14 @@ pub(super) struct FileLowerCtxt<'db> {
     /// The derive header, trait or inherent, whose members are being lowered:
     /// the only binders a frozen type may name.
     pub(super) derive_header: Option<parser::TextRange>,
+}
+
+/// Where the members of a derive header belong among what lowering has
+/// reported and added to the header's scope.
+pub(super) struct HeaderMarker {
+    diagnostics: usize,
+    scopes: usize,
+    edges: usize,
 }
 
 /// An authored record named by a frozen reference: its reference, bound by
@@ -632,6 +1030,68 @@ impl<'db> FileLowerCtxt<'db> {
         }
     }
 
+    /// A context that lowers the members of the derive header `header` into a
+    /// graph of their own.
+    fn enter_header_members(
+        db: &'db dyn HirDb,
+        top_mod: TopLevelMod<'db>,
+        header: ItemKind<'db>,
+        root_id: TrackedItemId<'db>,
+        visible_scopes: usize,
+    ) -> Self {
+        Self {
+            builder: ScopeGraphBuilder::enter_header_members(
+                db,
+                top_mod,
+                header,
+                root_id,
+                visible_scopes,
+            ),
+            next_impl_idx: 0,
+            next_impl_trait_idx: 0,
+            next_static_assert_idx: 0,
+            diagnostics: Vec::new(),
+            next_quote_frame_id: 0,
+            quote_frames: Vec::new(),
+            derive_header: None,
+        }
+    }
+
+    /// Where an implementation's generated members belong, if it is a derive
+    /// header: what lowering has reported and added to its scope so far.
+    pub(super) fn header_marker(&self) -> HeaderMarker {
+        HeaderMarker {
+            diagnostics: self.diagnostics.len(),
+            scopes: self.builder.scope_count(),
+            edges: self.builder.current_scope_edge_count(),
+        }
+    }
+
+    /// Records the place of the generated members of `owner`, an implementation
+    /// that was just created, when it is a derive header written in this
+    /// module: `key` is where its plan is filed, `None` for an implementation
+    /// that is no request. A header lowered from a quotation has no plan.
+    pub(super) fn record_header_slot(
+        &mut self,
+        marker: HeaderMarker,
+        owner: GraphOwner<'db>,
+        key: Option<(parser::TextRange, Option<u8>)>,
+    ) {
+        let Some(key) = key else {
+            return;
+        };
+        if !self.quote_frames.is_empty() {
+            return;
+        }
+        self.builder.push_header_slot(HeaderSlot {
+            diagnostics: marker.diagnostics,
+            scopes: marker.scopes,
+            edges: marker.edges,
+            key,
+            owner,
+        });
+    }
+
     fn enter_func_body(db: &'db dyn HirDb, func: Func<'db>) -> Self {
         Self {
             builder: ScopeGraphBuilder::enter_func_body(db, func),
@@ -780,11 +1240,8 @@ impl<'db> FileLowerCtxt<'db> {
         quote_range: parser::TextRange,
     ) -> (TopLevelMod<'db>, ast::QuoteExpr) {
         let db = self.db();
-        let file = db
-            .workspace()
-            .get(db, quote_file)
+        let quote_top_mod = module_at(db, self.top_mod().ingot(db), quote_file)
             .expect("validated frozen quote file exists in workspace");
-        let quote_top_mod = map_file_to_mod_impl(db, file);
         let quote = top_mod_ast(db, quote_top_mod)
             .syntax()
             .descendants()
@@ -850,11 +1307,8 @@ impl<'db> FileLowerCtxt<'db> {
 
     fn authored_record_at(&self, file: &url::Url, range: parser::TextRange) -> AuthoredRecord<'db> {
         let db = self.db();
-        let file = db
-            .workspace()
-            .get(db, file)
+        let top_mod = module_at(db, self.top_mod().ingot(db), file)
             .expect("validated frozen record file exists in workspace");
-        let top_mod = map_file_to_mod_impl(db, file);
         let syntax = top_mod_ast(db, top_mod)
             .syntax()
             .descendants()
@@ -943,9 +1397,26 @@ impl<'db> FileLowerCtxt<'db> {
         &self,
         record_ref: &common::generation::FrozenRecordRef,
     ) -> Option<ItemKind<'db>> {
-        self.record_is_in_this_module(record_ref)
-            .then(|| self.builder.find_item_by_range(record_ref.target_range))
-            .flatten()
+        if !self.record_is_in_this_module(record_ref) {
+            return None;
+        }
+        if self.builder.is_header_graph() {
+            let db = self.db();
+            // The graph of a header's members holds no declarations: those of
+            // the module that lowering had entered before the header's members
+            // are the ones it could see.
+            return scope_builder::find_record_by_range(
+                db,
+                self.top_mod(),
+                scope_graph_impl(db, self.top_mod())
+                    .scopes
+                    .keys()
+                    .copied()
+                    .take(self.builder.visible_module_scopes().unwrap_or(0)),
+                record_ref.target_range,
+            );
+        }
+        self.builder.find_item_by_range(record_ref.target_range)
     }
 
     /// The authored trait a frozen reference names, and its name.
@@ -954,11 +1425,8 @@ impl<'db> FileLowerCtxt<'db> {
         reference: &common::generation::FrozenTraitRef,
     ) -> (AuthoredScope<'db>, Partial<IdentId<'db>>) {
         let db = self.db();
-        let file = db
-            .workspace()
-            .get(db, &reference.file)
+        let top_mod = module_at(db, self.top_mod().ingot(db), &reference.file)
             .expect("validated frozen trait file exists in workspace");
-        let top_mod = map_file_to_mod_impl(db, file);
         let trait_ = top_mod_ast(db, top_mod)
             .syntax()
             .descendants()
@@ -981,9 +1449,7 @@ impl<'db> FileLowerCtxt<'db> {
         record_ref: &common::generation::FrozenRecordRef,
     ) -> bool {
         let db = self.db();
-        db.workspace()
-            .get(db, &record_ref.target_file)
-            .is_some_and(|file| map_file_to_mod_impl(db, file) == self.top_mod())
+        module_at(db, self.top_mod().ingot(db), &record_ref.target_file) == Some(self.top_mod())
     }
 
     pub(super) fn lower_field_hole_ident(

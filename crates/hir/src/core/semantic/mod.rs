@@ -4436,7 +4436,7 @@ pub fn ingot_growing_cycles<'db>(
     let adts: Vec<_> = ingot
         .all_modules(db)
         .iter()
-        .flat_map(|top_mod| top_mod.scope_graph(db).items_dfs())
+        .flat_map(|top_mod| crate::hir_def::scope_graph::module_items_dfs(db, *top_mod))
         .filter_map(AdtRef::try_from_item)
         .map(|adt| lower_adt(db, adt))
         .collect();

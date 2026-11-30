@@ -175,7 +175,13 @@ impl<'db> ImportResolver<'db> {
             .ingot
             .module_tree(db)
             .all_modules()
-            .flat_map(|top_mod| top_mod.scope_graph(db).unresolved_uses.iter().copied())
+            .flat_map(|top_mod| {
+                // A `use` in the body of a generated member is in the graph of
+                // its header's members.
+                crate::lower::module_graphs(db, top_mod)
+                    .into_iter()
+                    .flat_map(|graph| graph.unresolved_uses.iter().copied())
+            })
             .collect();
         let index: FxHashMap<_, _> = uses
             .iter()

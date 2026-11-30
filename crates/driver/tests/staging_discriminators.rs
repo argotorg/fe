@@ -159,3 +159,26 @@ fn generation_channels_see_each_other_symmetrically() {
         assert!(cause.contains(RULE), "{name}: {cause}");
     }
 }
+
+const FAULTY: &str = "struct Faulty {}\nimpl Derive<trait Score> for Faulty {\n    const fn derive(_ record: Record) -> Code<Item> {\n        let zero: u256 = 0\n        let fault = 1 / zero\n        quote { const fn score() -> u256 { ${fault} } }\n    }\n}\n";
+const ILL_TYPED: &str = "struct IllTyped {}\nimpl Derive<trait Seed> for IllTyped {\n    const fn derive(_ record: Record) -> Code<Item> {\n        let wrong: u256 = true\n        quote { const fn seed() -> u256 { 1 } }\n    }\n}\n";
+
+/// Every opening of a round is checked before any provider of the round runs:
+/// an ill-typed provider refuses the program, and a provider that would fault
+/// when run never runs, whichever opening is written first.
+#[test]
+fn a_refused_opening_stops_every_provider_of_its_round() {
+    let program = |first: &str, second: &str| {
+        format!("{PRELUDE}{FAULTY}{ILL_TYPED}const fn run() -> u256 {{ {first} + {second} }}\n")
+    };
+    let faulty = "with (Faulty) { Pair::score() }";
+    let ill_typed = "with (IllTyped) { Token::seed() }";
+    let forward = fresh(&program(faulty, ill_typed)).expect_err("an opening is refused");
+    let swapped = fresh(&program(ill_typed, faulty)).expect_err("an opening is refused");
+    assert_eq!(forward, swapped);
+    assert_eq!(
+        forward,
+        "authored provider body diagnostics: type mismatch; expected `u256`, but `bool` is given\nerror[8-0000]: type mismatch\n   ┌─ staging-discriminators.fe:18:27\n   │\n18 │         let wrong: u256 = true\n   │                           ^^^^ expected `u256`, but `bool` is given\n\n"
+    );
+    assert!(!forward.contains("division by zero"), "{forward}");
+}

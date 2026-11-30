@@ -12,6 +12,7 @@ use crate::{
         AttrListId, Body, BodyKind, CompBinOp, EffectParamListId, FuncParamListId, GenericArg,
         GenericArgListId, GenericParamListId, IdentId, ModeMarker, Partial, PathId, QuoteChain,
         TraitRefId, TupleTypeId, TypeBound, TypeId, WhereClauseId, item::*, params::KindBound,
+        scope_graph::GraphOwner,
     },
     lower::msg::lower_msg_as_mod,
     span::HirOrigin,
@@ -1026,65 +1027,13 @@ impl<'db> Impl<'db> {
             }
         }
 
-        let db = ctxt.db();
-        let file = ctxt.top_mod().file(db);
-        let header_range = ast.syntax().text_range();
-        let plan = common::generation::file_generation(db, file)
-            .as_ref()
-            .and_then(|generation| generation.members.get(&header_range));
-        if let Some(plan) = plan {
-            // The members of an inherent header: functions and constants of the
-            // header's type, under its binders and requirements, as for the
-            // members of a trait header.
-            let mut lower_member =
-                |ctxt: &mut FileLowerCtxt<'db>, member: super::generated::QuotedMember| {
-                    let what = match member.item_kind() {
-                        Some(ast::ItemKind::Func(func)) => {
-                            validate_func_attrs(
-                                ctxt,
-                                func.attr_list(),
-                                FuncKind::Associated,
-                                func.sig().name().map(|name| name.text().to_string()),
-                            );
-                            let generated = Func::lower_ast(ctxt, func);
-                            ctxt.defer_generated_member_origin(generated.into());
-                            return;
-                        }
-                        Some(ast::ItemKind::Const(c)) => {
-                            validate_spliced_const(ctxt, &c);
-                            consts.push(AssocConstDef::lower_quoted_const(ctxt, c));
-                            return;
-                        }
-                        Some(ast::ItemKind::Impl(_) | ast::ItemKind::ImplTrait(_)) => "an `impl`",
-                        Some(ast::ItemKind::TypeAlias(_)) => "a `type`",
-                        Some(ast::ItemKind::Struct(_)) => "a `struct`",
-                        Some(ast::ItemKind::Enum(_)) => "an `enum`",
-                        Some(ast::ItemKind::Trait(_)) => "a `trait`",
-                        Some(ast::ItemKind::Mod(_)) => "a `mod`",
-                        Some(ast::ItemKind::Use(_)) => "a `use`",
-                        Some(ast::ItemKind::Contract(_)) => "a `contract`",
-                        Some(ast::ItemKind::Msg(_)) => "a `msg`",
-                        Some(ast::ItemKind::Extern(_)) => "an `extern`",
-                        Some(ast::ItemKind::StaticAssert(_)) => "a static assertion",
-                        None => match member {
-                            super::generated::QuotedMember::Shape(_) => "a `shape`",
-                            super::generated::QuotedMember::Item(_) => "an item",
-                        },
-                    };
-                    let loc = ctxt.current_quote_location();
-                    let file = ctxt.top_mod().file(ctxt.db());
-                    ctxt.file_scoped_error(
-                        file,
-                        header_range,
-                        format!(
-                            "A member of an inherent header must be a function or a constant; the quotation at {loc} writes {what}"
-                        ),
-                    );
-                };
-            let enclosing = ctxt.derive_header.replace(header_range);
-            super::generated::lower_derive_members(ctxt, &plan.code, &mut lower_member);
-            ctxt.derive_header = enclosing;
-        }
+        // The members of a derive header are lowered with the header's own
+        // graph (`lower_inherent_header_members`); lowering records where
+        // they belong among what this graph holds.
+        let header_marker = ctxt.header_marker();
+        let header_key = ast
+            .derive_provider()
+            .map(|_| (ast.syntax().text_range(), None));
 
         let derive_provider = ast
             .derive_provider()
@@ -1101,8 +1050,69 @@ impl<'db> Impl<'db> {
             ctxt.top_mod(),
             origin,
         );
+        ctxt.record_header_slot(header_marker, GraphOwner::InherentHeader(impl_), header_key);
         ctxt.leave_item_scope(impl_)
     }
+}
+
+/// Lower the members that the provider of an inherent header wrote, into the
+/// scope the context has entered: functions and constants of the header's
+/// type, under its binders and requirements, as for the members of a trait
+/// header.
+pub(super) fn lower_inherent_header_members<'db>(
+    ctxt: &mut FileLowerCtxt<'db>,
+    code: &common::generation::FrozenCode,
+    header_range: parser::TextRange,
+    consts: &mut Vec<AssocConstDef<'db>>,
+) {
+    let mut lower_member = |ctxt: &mut FileLowerCtxt<'db>,
+                            member: super::generated::QuotedMember| {
+        let what = match member.item_kind() {
+            Some(ast::ItemKind::Func(func)) => {
+                validate_func_attrs(
+                    ctxt,
+                    func.attr_list(),
+                    FuncKind::Associated,
+                    func.sig().name().map(|name| name.text().to_string()),
+                );
+                let generated = Func::lower_ast(ctxt, func);
+                ctxt.defer_generated_member_origin(generated.into());
+                return;
+            }
+            Some(ast::ItemKind::Const(c)) => {
+                validate_spliced_const(ctxt, &c);
+                consts.push(AssocConstDef::lower_quoted_const(ctxt, c));
+                return;
+            }
+            Some(ast::ItemKind::Impl(_) | ast::ItemKind::ImplTrait(_)) => "an `impl`",
+            Some(ast::ItemKind::TypeAlias(_)) => "a `type`",
+            Some(ast::ItemKind::Struct(_)) => "a `struct`",
+            Some(ast::ItemKind::Enum(_)) => "an `enum`",
+            Some(ast::ItemKind::Trait(_)) => "a `trait`",
+            Some(ast::ItemKind::Mod(_)) => "a `mod`",
+            Some(ast::ItemKind::Use(_)) => "a `use`",
+            Some(ast::ItemKind::Contract(_)) => "a `contract`",
+            Some(ast::ItemKind::Msg(_)) => "a `msg`",
+            Some(ast::ItemKind::Extern(_)) => "an `extern`",
+            Some(ast::ItemKind::StaticAssert(_)) => "a static assertion",
+            None => match member {
+                super::generated::QuotedMember::Shape(_) => "a `shape`",
+                super::generated::QuotedMember::Item(_) => "an item",
+            },
+        };
+        let loc = ctxt.current_quote_location();
+        let file = ctxt.top_mod().file(ctxt.db());
+        ctxt.file_scoped_error(
+                file,
+                header_range,
+                format!(
+                    "A member of an inherent header must be a function or a constant; the quotation at {loc} writes {what}"
+                ),
+            );
+    };
+    let enclosing = ctxt.derive_header.replace(header_range);
+    super::generated::lower_derive_members(ctxt, code, &mut lower_member);
+    ctxt.derive_header = enclosing;
 }
 
 impl<'db> Trait<'db> {
@@ -1388,17 +1398,17 @@ impl<'db> ImplTrait<'db> {
 
         // The authored header owns ordinary impl identity; its provider
         // supplies every member, admitted by the same conformance checks as a
-        // handwritten body.
-        let db = ctxt.db();
-        let file = ctxt.top_mod().file(db);
-        let header = ast.syntax().text_range();
-        let plan = common::generation::file_generation(db, file)
-            .as_ref()
-            .and_then(|generation| generation.members.get(&header));
-        if let Some(plan) = plan {
-            lower_trait_derive_members(ctxt, &plan.code, header, &mut types, &mut consts);
-        }
+        // handwritten body. The members are lowered with the header's own
+        // graph (`lower_trait_derive_members`); lowering records where they
+        // belong among what this graph holds.
+        let header_marker = ctxt.header_marker();
+        let header_key = ast
+            .derive_provider()
+            .map(|_| (ast.syntax().text_range(), None));
 
+        // A written output whose name the provider writes too is dropped when
+        // the members are joined, so only the written types are compared here.
+        let out_type_start = types.len();
         out_types.retain(|out_type: &AssocTyDef| {
             !types.iter().any(|defined| defined.name == out_type.name)
         });
@@ -1431,9 +1441,15 @@ impl<'db> ImplTrait<'db> {
                 derive_trait_ref: derive_provider.and(written_trait_ref.to_opt()),
                 short_form_derive_site: None,
                 quote_chain,
+                out_type_start: Some(out_type_start as u16),
             },
             ctxt.top_mod(),
             origin,
+        );
+        ctxt.record_header_slot(
+            header_marker,
+            GraphOwner::TraitHeader(impl_trait),
+            header_key,
         );
         ctxt.leave_item_scope(impl_trait)
     }

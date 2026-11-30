@@ -263,10 +263,8 @@ impl<'db> SymbolView<'db> {
         let ScopeId::Item(item) = self.scope else {
             return Vec::new();
         };
-        let scope = ScopeId::from_item(item);
-        let scope_graph = scope.scope_graph(db);
-        scope_graph
-            .children(scope)
+        ScopeId::from_item(item)
+            .children(db)
             .filter(|child| matches!(child, ScopeId::GenericParam(..)))
             .collect()
     }
@@ -518,16 +516,12 @@ fn item_children<'db>(db: &'db dyn HirDb, item: ItemKind<'db>) -> Vec<SymbolView
             }
         }
         ItemKind::Mod(m) => {
-            let scope = m.scope();
-            let scope_graph = scope.scope_graph(db);
-            for child_item in scope_graph.child_items(scope) {
+            for child_item in m.scope().child_items(db) {
                 children.push(SymbolView::from_item(child_item));
             }
         }
         ItemKind::TopMod(tm) => {
-            let scope = ScopeId::Item(ItemKind::TopMod(tm));
-            let scope_graph = tm.scope_graph(db);
-            for child_item in scope_graph.child_items(scope) {
+            for child_item in ScopeId::Item(ItemKind::TopMod(tm)).child_items(db) {
                 children.push(SymbolView::from_item(child_item));
             }
         }

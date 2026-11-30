@@ -1471,8 +1471,7 @@ impl<'db> Contract<'db> {
 
         // Get child items (init function, etc.)
         let scope = ScopeId::from_item(self.into());
-        let scope_graph = scope.scope_graph(db);
-        for item in scope_graph.child_items(scope) {
+        for item in scope.child_items(db) {
             if let ItemKind::Func(func) = item {
                 result.push('\n');
                 indent_lines(&mut result, &func.pretty_print(db), 1);

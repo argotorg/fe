@@ -5128,3 +5128,129 @@ fn the_embedded_libraries_hold_no_derive_header() {
         }
     }
 }
+
+// ---- The package's own output stays out of reach of its providers -----------
+
+const COUNT_LIB: &str = "pub trait Count {
+    const N: u256
+}
+
+pub const fn count_of<T: Count>() -> u256 {
+    <T as Count>::N
+}
+";
+
+const COUNT_APP: &str = "use core::derive::Derive
+use core::meta::{Code, Item, Record}
+use lib::{Count, count_of}
+
+pub struct A {}
+pub struct B {}
+
+pub trait Measure {
+    const fn size() -> u256
+}
+
+struct SetsN {}
+impl Derive<trait Count> for SetsN {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote { const N: u256 = 7 }
+    }
+}
+impl Count for A with (SetsN)
+
+struct ReadsN {}
+impl Derive<trait Measure> for ReadsN {
+    const fn derive(_ record: Record) -> Code<Item> {
+        READ
+        quote { const fn size() -> u256 { ${n} } }
+    }
+}
+impl Measure for B with (ReadsN)
+
+pub const fn run() -> u256 { B::size() }
+";
+
+/// A provider reads what a package generated neither directly nor through
+/// generic code of a dependency: `count_of<A>` is instantiated at a type of
+/// the provider's own package, and `A: Count` is solved against the header
+/// that has no members while a provider runs.
+#[test]
+fn a_provider_cannot_read_its_packages_output_through_dependency_generic_code() {
+    let layout = Layout::new().ingot("lib", &[], COUNT_LIB).ingot(
+        "app",
+        &[("lib", "lib")],
+        &COUNT_APP.replace("READ", "let n = count_of<A>()"),
+    );
+    assert_eq!(
+        refused(&layout, "app"),
+        "file:///tmp/fe-package-boundary/lib/src/lib.fe:87..102: this constant is read through an implementation that is only declared by a written header; its members are produced by generation and cannot be read while a provider evaluates"
+    );
+    // The control: the provider reads a value that no generation produced.
+    let layout = Layout::new().ingot("lib", &[], COUNT_LIB).ingot(
+        "app",
+        &[("lib", "lib")],
+        &COUNT_APP.replace("READ", "let n: u256 = 7"),
+    );
+    let prepared = accepted(&layout, "app");
+    assert_eq!(value(&prepared, "app", "run"), "7");
+}
+
+/// A derive header of a dependency that preparation skipped, because its
+/// declaration has authored errors, is seen by the dependent's providers
+/// today as an implementor whose members are unknown. The pin records the
+/// outcome for a dependent that uses the dependency's type in its own `#[abi]`
+/// declaration.
+#[test]
+fn a_dependencys_skipped_short_form_is_seen_by_its_dependent() {
+    let lib = "#[abi]\npub struct S { pub x: Missing }\n";
+    let app = "#[abi]\npub struct T { pub s: lib::S }\n";
+    let layout = Layout::new()
+        .ingot("lib", &[], lib)
+        .ingot("app", &[("lib", "lib")], app);
+    match prepare(&layout, "app") {
+        Err(cause) => {
+            assert_eq!(cause, "nothing to prepare");
+            let authored = layout.db();
+            assert_eq!(
+                errors(&authored, "app"),
+                "error[18-0004]: unsupported `#[abi]` struct field type\n  ┌─ src/lib.fe:2:23\n  │\n2 │ pub struct T { pub s: lib::S }\n  │                       ^^^^^^ `S` does not implement `AbiSpan<Sol>`, `Encode<Sol>`, `Decode<Sol>`\n  │\n  = `#[abi]` struct fields must implement `AbiSize`, `AbiSpan<Sol>`, `Encode<Sol>` and `Decode<Sol>`, as ABI types and other `#[abi]` structs do\n\n"
+            );
+            assert_eq!(
+                errors(&authored, "lib"),
+                "error[2-0002]: `Missing` is not found\n  ┌─ src/lib.fe:1:1\n  │\n1 │ ╭ #[abi]\n2 │ │ pub struct S { pub x: Missing }\n  │ ╰───────────────────────────────^ `Missing` is not found\n\n"
+            );
+        }
+        Ok(_) => panic!("preparation produced a program"),
+    }
+}
+
+/// The skip is per header: a second `#[abi]` struct of the dependent that does
+/// not use the dependency's skipped type keeps its generated codec, and only
+/// the declaration that uses the type is reported. `needs_codec` is accepted
+/// only when `U` implements `Encode<Sol>`.
+#[test]
+fn a_dependencys_skipped_short_form_skips_only_the_headers_that_use_it() {
+    let lib = "#[abi]\npub struct S { pub x: Missing }\n";
+    let app = "use core::abi::Encode
+use std::abi::Sol
+#[abi]
+pub struct T { pub s: lib::S }
+#[abi]
+pub struct U { pub y: u256 }
+fn needs_codec<X: Encode<Sol>>(_ x: X) {}
+pub fn uses_codec(u: U) { needs_codec(u) }
+";
+    let layout = Layout::new()
+        .ingot("lib", &[], lib)
+        .ingot("app", &[("lib", "lib")], app);
+    let prepared = accepted(&layout, "app");
+    assert_eq!(
+        errors(&prepared, "app"),
+        "error[18-0004]: unsupported `#[abi]` struct field type\n  ┌─ src/lib.fe:4:23\n  │\n4 │ pub struct T { pub s: lib::S }\n  │                       ^^^^^^ `S` does not implement `AbiSpan<Sol>`, `Encode<Sol>`, `Decode<Sol>`\n  │\n  = `#[abi]` struct fields must implement `AbiSize`, `AbiSpan<Sol>`, `Encode<Sol>` and `Decode<Sol>`, as ABI types and other `#[abi]` structs do\n\n"
+    );
+    assert_eq!(
+        errors(&prepared, "lib"),
+        "error[2-0002]: `Missing` is not found\n  ┌─ src/lib.fe:1:1\n  │\n1 │ ╭ #[abi]\n2 │ │ pub struct S { pub x: Missing }\n  │ ╰───────────────────────────────^ `Missing` is not found\n\n"
+    );
+}

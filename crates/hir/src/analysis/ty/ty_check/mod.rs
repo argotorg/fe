@@ -73,6 +73,7 @@ pub use callable::{
     CallParam, Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
 };
 use common::indexmap::IndexMap;
+use common::ingot::Ingot;
 use cranelift_entity::{PrimaryMap, SecondaryMap, entity_impl, packed_option::PackedOption};
 use ena::unify::InPlace;
 pub use env::{
@@ -1397,11 +1398,11 @@ pub(crate) fn module_body_owners<'db>(
 
 pub(crate) fn provider_opening_at<'db>(
     db: &'db dyn HirAnalysisDb,
+    from: Ingot<'db>,
     key: &common::generation::ScopedDeriveOpeningKey,
     offered_trait: crate::hir_def::Trait<'db>,
 ) -> Option<super::trait_resolution::generation::ProviderOpening<'db>> {
-    let file = db.workspace().get(db, &key.file)?;
-    let module = crate::lower::map_file_to_mod_impl(db, file);
+    let module = crate::lower::module_at(db, from, &key.file)?;
     let mut retained = None;
     for owner in module_body_owners(db, module) {
         let typed = &infer_body(db, owner).1;

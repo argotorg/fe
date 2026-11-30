@@ -2,7 +2,7 @@
 //! emitted source string. Provider evaluation has completed before this query.
 use super::FileLowerCtxt;
 use crate::hir_def::{Const, Func, Impl, ImplTrait, ItemKind, QuotedPathOrigin, TopLevelMod};
-use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, file_generation};
+use common::generation::{FrozenCode, FrozenCodeKind, FrozenHoleValue, module_generation_for};
 use parser::ast::{self, prelude::*};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -44,7 +44,7 @@ impl<'db> ActiveQuoteFrame<'db> {
 pub(super) fn append_functions<'db>(ctxt: &mut FileLowerCtxt<'db>) {
     let db = ctxt.db();
     let top_mod = ctxt.top_mod();
-    let Some(generation) = file_generation(db, top_mod.file(db)) else {
+    let Some(generation) = module_generation_for(db, top_mod.file(db), top_mod.stage(db)) else {
         return;
     };
     let root = super::top_mod_ast(db, top_mod);
@@ -440,6 +440,7 @@ fn lower_scoped_derive<'db>(
             derive_trait_ref: None,
             short_form_derive_site: None,
             quote_chain: None,
+            out_type_start: None,
         },
         ctxt.top_mod(),
         crate::span::HirOrigin::synthetic(),

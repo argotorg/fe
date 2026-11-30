@@ -1,12 +1,13 @@
-//! Immutable output-view inputs. No semantic context or proof authority lives
-//! here: source identity uses existing file URLs and authored syntax ranges.
+//! The plans the `Prepared` stage reads (see `Stage`). No semantic context or
+//! proof authority lives here: source identity uses existing file URLs and
+//! authored syntax ranges.
 
 use parser::TextRange;
 use rustc_hash::FxHashMap;
 use salsa::{Durability, Setter};
 use url::Url;
 
-use crate::{InputDb, file::File, stdlib::is_embedded_builtin};
+use crate::{InputDb, file::File, ingot::Stage, stdlib::is_embedded_builtin};
 
 /// One authored lexical provider operand. Ranges belong to unchanged source
 /// text in a preparation transaction; semantic IDs never cross database views.
@@ -223,17 +224,12 @@ pub struct GenerationInputs {
     pub functions: Vec<FrozenFunctionTemplate>,
     #[returns(ref)]
     pub requests: Vec<FrozenGenerationRequest>,
-    /// Whether an explicit derive header, `impl Trait for T with (Provider)`,
-    /// counts as the fact that the implementation exists although preparation
-    /// has not produced its members. The input view of a preparation sets it;
-    /// the authored view and the prepared view leave it off.
-    pub declared_headers: bool,
 }
 
 impl GenerationInputs {
     /// Inputs without plans.
     pub fn empty(db: &dyn InputDb) -> Self {
-        GenerationInputs::builder(vec![], vec![], vec![], vec![], false)
+        GenerationInputs::builder(vec![], vec![], vec![], vec![])
             .builtin_functions_durability(Durability::HIGH)
             .builtin_requests_durability(Durability::HIGH)
             .new(db)
@@ -340,18 +336,66 @@ fn builtin_generation_by_file(
     collect_by_file(inputs.builtin_functions(db), inputs.builtin_requests(db))
 }
 
-/// Backdate an unchanged file's output when another file is prepared. A
-/// builtin file reads only the high-durability plans.
-#[salsa::tracked(returns(ref))]
-pub fn file_generation(db: &dyn InputDb, file: File) -> Option<FileGeneration> {
-    let url = file.url(db)?;
+/// The plans a file of `url` reads: a builtin file reads only the
+/// high-durability plans.
+fn plans_by_file<'db>(db: &'db dyn InputDb, url: &Url) -> &'db FxHashMap<Url, FileGeneration> {
     let inputs = db.generation_inputs();
-    let by_file = if is_embedded_builtin(&url) {
+    if is_embedded_builtin(url) {
         builtin_generation_by_file(db, inputs)
     } else {
         generation_by_file(db, inputs)
-    };
-    by_file.get(&url).cloned()
+    }
+}
+
+/// Backdate an unchanged file's output when another file is prepared. A
+/// builtin file reads only the high-durability plans.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn file_generation(db: &dyn InputDb, file: File) -> Option<FileGeneration> {
+    let url = file.url(db)?;
+    plans_by_file(db, &url).get(&url).cloned()
+}
+
+/// What a file's generation adds to its module graph: module-level functions
+/// and items. The members of a derive header are not among them, so that a
+/// change to a header's output leaves this value, and the lowering of the
+/// module, as they were.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleGeneration {
+    pub functions: Vec<FrozenFunctionTemplate>,
+    pub items: Vec<FrozenGenerationRequest>,
+}
+
+/// The module-level part of a file's generation, `None` when it has none.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn file_module_generation(db: &dyn InputDb, file: File) -> Option<ModuleGeneration> {
+    let url = file.url(db)?;
+    let generation = plans_by_file(db, &url).get(&url)?;
+    (!generation.functions.is_empty() || !generation.items.is_empty()).then(|| ModuleGeneration {
+        functions: generation.functions.clone(),
+        items: generation.items.clone(),
+    })
+}
+
+/// The plans a module of `stage` reads. The `ProviderInput` stage reads none:
+/// a provider runs against authored text only. This is the one place a plan
+/// enters the analysis of a module.
+pub fn plans_for(db: &dyn InputDb, file: File, stage: Stage) -> Option<&FileGeneration> {
+    match stage {
+        Stage::ProviderInput => None,
+        Stage::Prepared => file_generation(db, file).as_ref(),
+    }
+}
+
+/// The module-level plans a module of `stage` reads; see [`plans_for`].
+pub fn module_generation_for(
+    db: &dyn InputDb,
+    file: File,
+    stage: Stage,
+) -> Option<&ModuleGeneration> {
+    match stage {
+        Stage::ProviderInput => None,
+        Stage::Prepared => file_module_generation(db, file).as_ref(),
+    }
 }
 
 #[cfg(test)]

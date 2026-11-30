@@ -1,0 +1,4 @@
+use lib::S
+
+#[test]
+fn reads_what_the_provider_generated() { assert(S::answer() == 42) }
