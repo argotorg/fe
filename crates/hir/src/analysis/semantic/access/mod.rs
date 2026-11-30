@@ -49,6 +49,7 @@ use crate::{
             root_semantic_instance_key,
         },
         ty::{
+            drop_glue::{adt_drop_impl, ty_has_drop_glue},
             provider::AddressSpace,
             ty_check::{BodyOwner, ReturnProjectionStep},
         },
@@ -57,7 +58,7 @@ use crate::{
 };
 
 use self::{
-    check::access_components,
+    check::{access_components, drop_components},
     place::Step,
     trust::{UnsafeTrust, UntrustedUnsafeUse},
 };
@@ -562,6 +563,8 @@ fn contract_bodies<'db>(
 /// - for each entry of a place it names, the collection's
 ///   `StateIndex::locate` and, for a collection that packs its elements
 ///   into lanes, its codec's `get` and `set`;
+/// - for each value it drops, the `Drop::drop` of each part of it whose
+///   type implements `Drop`;
 /// - the bodies of a contract whose code it embeds to create it: a
 ///   high-level contract's, named by a `Contract` metadata builtin's type
 ///   argument, or a manual contract root named by a code region.
@@ -584,6 +587,8 @@ fn generated_callees<'db>(
     let scope = instance.key(db).owner(db).scope();
     let assumptions = instance.assumptions(db);
     let mut callees = Vec::new();
+    // Each type's drop is followed once, whichever drop reaches it first.
+    let mut dropped = FxHashSet::default();
     for statement in body.blocks.iter().flat_map(|block| &block.statements) {
         let mut visit = |place: &NPlace<'db>| {
             for (idx, projection) in place.path.iter().enumerate() {
@@ -643,15 +648,57 @@ fn generated_callees<'db>(
                     );
                 }
             }
-            NStatementKind::Store { destination, .. }
-            | NStatementKind::Drop {
-                target: NDropTarget::Place(destination),
-            } => visit(destination),
-            NStatementKind::End { .. }
-            | NStatementKind::CheckIndex { .. }
-            | NStatementKind::Drop {
-                target: NDropTarget::Value(_),
-            } => {}
+            NStatementKind::Store { destination, .. } => visit(destination),
+            NStatementKind::Drop { target } => {
+                let ty = match target {
+                    NDropTarget::Place(place) => {
+                        visit(place);
+                        place.ty
+                    }
+                    NDropTarget::Value(value) => body.values[value.index()].ty,
+                };
+                // Destroying a value runs the `drop` of each part whose type
+                // implements `Drop`, and that `drop` destroys its `self`
+                // field by field.
+                let mut parts = vec![instance.normalized_ty(db, ty)];
+                while let Some(ty) = parts.pop() {
+                    if !dropped.insert(ty) || !ty_has_drop_glue(db, ty) {
+                        continue;
+                    }
+                    if ty
+                        .adt_def(db)
+                        .is_some_and(|adt| adt_drop_impl(db, adt.adt_ref(db)).is_some())
+                    {
+                        callees.extend(
+                            core_method_callee_key(
+                                db,
+                                scope,
+                                assumptions,
+                                &["ops", "Drop"],
+                                "drop",
+                                vec![ty],
+                            )
+                            .ok()
+                            .map(|key| (key, statement.origin)),
+                        );
+                    }
+                    // An array's elements share their type.
+                    if ty.is_array(db)
+                        && let Some(len) = ty.array_len(db)
+                    {
+                        parts.extend(
+                            (len > 0).then(|| instance.normalized_ty(db, ty.generic_args(db)[0])),
+                        );
+                    } else {
+                        parts.extend(
+                            drop_components(db, instance, ty)
+                                .into_iter()
+                                .map(|(_, ty)| ty),
+                        );
+                    }
+                }
+            }
+            NStatementKind::End { .. } | NStatementKind::CheckIndex { .. } => {}
         }
     }
     callees

@@ -475,4 +475,74 @@ mod tests {
         );
         assert!(!formatted.contains("internal"), "{formatted}");
     }
+
+    /// The root's own analysis, which checks each dependency body it
+    /// reaches, formatted.
+    fn reached_diagnostics(db: &DriverDataBase, root_url: &Url) -> String {
+        let root_file = db.workspace().get(db, root_url).unwrap();
+        db.format_complete_diagnostics(&db.mir_diagnostics_for_top_mod(db.top_mod(root_file)))
+    }
+
+    /// Asserts that the analysis of each well-typed root, which reaches the
+    /// dependency only through what the root is named after, reports
+    /// `error`, which the dependency's own analysis reports.
+    fn assert_reached(dependency: &str, error: &str, roots: &[(&str, &str)]) {
+        let (db, _) = db_with_source_dependency("", "dep", dependency);
+        let dependency_url = Url::parse("file:///dependency/src/lib.fe").unwrap();
+        let own = reached_diagnostics(&db, &dependency_url);
+        assert!(own.contains(error), "{own}");
+        let missed: Vec<_> = roots
+            .iter()
+            .filter_map(|(through, root)| {
+                let (db, root_url) = db_with_source_dependency(root, "dep", dependency);
+                let root_file = db.workspace().get(&db, &root_url).unwrap();
+                let hir = db.run_on_top_mod(db.top_mod(root_file));
+                assert!(hir.is_empty(), "{through}: {}", hir.format_diags(&db));
+                let diagnostics = reached_diagnostics(&db, &root_url);
+                (!diagnostics.contains(error)).then(|| format!("{through}:\n{diagnostics}"))
+            })
+            .collect();
+        assert!(missed.is_empty(), "not reached through {missed:#?}");
+    }
+
+    // A dependency whose `Drop::drop` passes type checking and moves a value
+    // twice.
+    const DROP_MOVES_TWICE: &str = "use core::ops::Drop\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub struct Bad { token: Token }\nimpl Drop for Bad {\n    fn drop(own self) {\n        take(self.token)\n        take(self.token)\n    }\n}\npub fn make() -> Bad { Bad { token: Token { id: 1 } } }\npub fn peek(_ bad: Bad) -> u256 { 0 }\n";
+
+    #[test]
+    fn reached_dependency_drop_is_analyzed() {
+        assert_reached(
+            DROP_MOVES_TWICE,
+            "move conflict in `fn drop`",
+            &[
+                ("a binding", "fn root() { let bad = dep::make() }"),
+                (
+                    "a field",
+                    "struct Holder { bad: dep::Bad }\nfn root() { let holder = Holder { bad: dep::make() } }",
+                ),
+                (
+                    "a variant",
+                    "enum Slot { Full(dep::Bad), Empty }\nfn root() { let slot = Slot::Full(dep::make()) }",
+                ),
+                (
+                    "an element",
+                    "fn root() { let bads = [dep::make(), dep::make()] }",
+                ),
+                (
+                    "a tuple",
+                    "fn root() { let pair: (dep::Bad, u256) = (dep::make(), 1) }",
+                ),
+                (
+                    "a capture",
+                    "fn root() {\n    let bad = dep::make()\n    let peek = || dep::peek(bad)\n}",
+                ),
+                // An array's elements are followed once, not once each: a
+                // list of this array's elements would not fit in memory.
+                (
+                    "a long array",
+                    "fn root(_ bads: own [dep::Bad; 576460752303423488]) {}",
+                ),
+            ],
+        );
+    }
 }
