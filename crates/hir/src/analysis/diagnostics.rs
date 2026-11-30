@@ -6412,6 +6412,28 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 span.resolve(db),
                 error_code,
             ),
+
+            Self::SelfDefinedAssocTy(span, ty) => {
+                let (kind, name) = match ty.data(db) {
+                    TyData::AssocTy(assoc) => (
+                        if assoc.is_shape(db) { "shape" } else { "type" },
+                        format!(
+                            "<{} as {}>::{}",
+                            assoc.trait_.self_ty(db).pretty_print(db),
+                            assoc.trait_.as_predicate(db).pretty_print(db, false),
+                            assoc.name.data(db)
+                        ),
+                    ),
+                    _ => ("type", ty.pretty_print(db).to_string()),
+                };
+                primary_diag(
+                    severity,
+                    format!("associated {kind} is defined by itself"),
+                    format!("`{name}` is given a {kind} that contains it"),
+                    span.resolve(db),
+                    error_code,
+                )
+            }
         }
     }
 }
