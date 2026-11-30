@@ -1,0 +1,39 @@
+trait Source { type Out }
+struct Item {}
+impl Source for Item { type Out = u8 }
+struct Item16 {}
+impl Source for Item16 { type Out = u16 }
+struct Wrap<T> {}
+
+// The headers coincide wherever `T::Out` is `u8`, as it is for `Item`.
+trait Output<A, B> {}
+impl<T> Output<u8, T> for Wrap<T> {}
+impl<T: Source> Output<T::Out, T> for Wrap<T> {}
+
+// The same pair in the other order.
+trait Swapped<A, B> {}
+impl<T: Source> Swapped<T::Out, T> for Wrap<T> {}
+impl<T> Swapped<u8, T> for Wrap<T> {}
+
+// No type here has `Out = u32`, but another package may declare one.
+trait Later<A, B> {}
+impl<T> Later<u32, T> for Wrap<T> {}
+impl<T: Source> Later<T::Out, T> for Wrap<T> {}
+
+// The headers coincide wherever `T::N` is 3.
+trait HasN { const N: usize }
+struct Z {}
+impl HasN for Z { const N: usize = 3 }
+trait Sized3<A> {}
+impl<T: HasN> Sized3<[u8; T::N]> for Wrap<T> {}
+impl<T> Sized3<[u8; 3]> for Wrap<T> {}
+
+// Accepted: the bound fixes `T::Out` to `u16`.
+trait Bounded<A, B> {}
+impl<T> Bounded<u8, T> for Wrap<T> {}
+impl<T: Source<Out = u16>> Bounded<T::Out, T> for Wrap<T> {}
+
+// Accepted: the receiver is concrete and `Item16::Out` is `u16`.
+trait Fixed<A> {}
+impl Fixed<u8> for Wrap<Item16> {}
+impl<T: Source> Fixed<T::Out> for Wrap<T> {}

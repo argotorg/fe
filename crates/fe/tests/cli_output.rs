@@ -6299,6 +6299,96 @@ fn test_cli_check_overlap_sees_the_checking_ingots_implementations() {
     assert_eq!(exit_code, 0, "{output}");
 }
 
+#[test]
+fn test_cli_check_refuses_ordinary_headers_that_may_overlap() {
+    // Two ordinary implementations whose headers differ only at an unresolved
+    // associated type overlap wherever that type is the other header's
+    // argument, as `Item::Out = u8` makes it here.
+    let temp = tempdir().expect("tempdir");
+    let overlapping = temp.path().join("overlapping.fe");
+    fs::write(
+        &overlapping,
+        r#"trait Source { type Out }
+struct Item {}
+impl Source for Item { type Out = u8 }
+
+struct Wrap<T> {}
+trait Output<A, B> { fn make() -> u256 }
+impl<T> Output<u8, T> for Wrap<T> { fn make() -> u256 { 1 } }
+impl<T: Source> Output<T::Out, T> for Wrap<T> { fn make() -> u256 { 2 } }
+
+#[test]
+fn which() { assert(<Wrap<Item> as Output<u8, Item>>::make() == 1) }
+"#,
+    )
+    .expect("write fixture");
+    let (output, exit_code) = run_fe_main(&["check", overlapping.to_str().expect("utf8")]);
+    assert_ne!(exit_code, 0, "{output}");
+    assert!(output.contains("5-0001"), "{output}");
+    assert!(output.contains("the headers may overlap"), "{output}");
+    assert!(!output.contains("runtime call requires"), "{output}");
+
+    // With only the projection implementation, the goal has one answer.
+    let single = temp.path().join("single.fe");
+    fs::write(
+        &single,
+        r#"trait Source { type Out }
+struct Wrap<T> {}
+trait Output<A, B> {
+    type Result
+    fn make() -> Self::Result
+}
+struct Item {}
+impl Source for Item { type Out = u8 }
+
+impl<T: Source> Output<T::Out, T> for Wrap<T> {
+    type Result = u256
+    fn make() -> u256 { 2 }
+}
+#[test]
+fn which() { assert(<Wrap<Item> as Output<u8, Item>>::make() == 2) }
+"#,
+    )
+    .expect("write fixture");
+    let (output, exit_code) = run_fe_main(&["test", "--jobs", "1", single.to_str().expect("utf8")]);
+    assert_eq!(exit_code, 0, "{output}");
+}
+
+#[test]
+fn test_cli_check_reports_a_goal_two_upstream_implementations_answer() {
+    // The library declares two implementations of one trait whose headers
+    // meet where its `Source` trait has an implementation. The library is
+    // accepted because `Source` has no implementation yet; refusing it is a
+    // separate rule.
+    let library = fe_test_runner_fixture_dir("downstream_overlap_vendor/lib");
+    let (output, exit_code) = run_fe_main(&["check", library.to_str().expect("utf8")]);
+    assert_eq!(exit_code, 0, "{output}");
+
+    // A package that implements `Source` for its own type makes both
+    // implementations answer a closed goal. That is reported at `fe check`,
+    // not in code generation.
+    let overlapping = fe_test_runner_fixture_dir("downstream_overlap");
+    let (output, exit_code) = run_fe_main(&["check", overlapping.to_str().expect("utf8")]);
+    assert_ne!(exit_code, 0, "{output}");
+    assert!(output.contains("error[8-0027]"), "{output}");
+    assert!(
+        output.contains("ambiguous trait implementation"),
+        "{output}"
+    );
+    assert_eq!(
+        output.matches("candidate implementation").count(),
+        2,
+        "{output}"
+    );
+    assert!(!output.contains("runtime call requires"), "{output}");
+
+    // Where the output type keeps the headers apart, the goal has one answer.
+    let disjoint = fe_test_runner_fixture_dir("downstream_overlap_disjoint");
+    let (output, exit_code) =
+        run_fe_main(&["test", "--jobs", "1", disjoint.to_str().expect("utf8")]);
+    assert_eq!(exit_code, 0, "{output}");
+}
+
 /// Runs `fe` and fails the test, killing the process, if it has not finished
 /// within `limit`. A compiler that does not stop is the failure under test.
 fn run_fe_main_within(args: &[&str], limit: std::time::Duration) -> (String, i32) {
