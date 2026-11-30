@@ -317,6 +317,7 @@ pub fn state_index_lanes<'db>(
     };
     let bits = super::const_ty::const_ty_from_resolved_trait_const(
         db,
+        solve_cx,
         resolved,
         IdentId::new(db, "BITS".to_string()),
     )?

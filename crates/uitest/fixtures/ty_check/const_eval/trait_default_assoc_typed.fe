@@ -1,0 +1,39 @@
+// A trait's default constant typed by an associated type is evaluated at the
+// type the implementation binds: a constant item gets a value of that type,
+// and arithmetic overflows it as it would written there.
+trait Typed {
+    type X
+    const D: Self::X = 1 / 1
+    const NEG: Self::X = -3
+    const BIG: Self::X = 200 + 100
+}
+
+struct A {}
+struct B {}
+
+impl Typed for A {
+    type X = u256
+}
+
+impl Typed for B {
+    type X = i16
+}
+
+const VALUE: u256 = A::D
+const NEG: i16 = B::NEG
+const BIG: i16 = B::BIG
+
+struct Narrow {}
+
+impl Typed for Narrow {
+    type X = u8
+}
+
+const SMALL: u8 = Narrow::BIG
+
+fn narrow(_ x: u8) -> u256 {
+    match x {
+        Narrow::BIG => 1
+        _ => 0
+    }
+}

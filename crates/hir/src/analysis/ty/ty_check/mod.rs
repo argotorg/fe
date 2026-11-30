@@ -374,10 +374,11 @@ pub fn check_trait_const_default_bodies<'db>(
         if flags.contains(TyFlags::HAS_PARAM) {
             // A declared type mentioning `Self` or generic params (`const C:
             // T = 1`) types the default per instantiation: impl overrides are
-            // checked with the impl's bindings, and the value is retyped at
-            // use sites. Mismatches against the rigid param are expected
-            // here; instantiation-independent errors (unresolved names, bad
-            // calls, ...) still must surface.
+            // checked with the impl's bindings, and an inherited default that
+            // fails here is inferred at the type its selection gives
+            // (`selected_assoc_const_body_template`). Mismatches against the
+            // rigid param are expected here; instantiation-independent errors
+            // (unresolved names, bad calls, ...) still must surface.
             diags.extend(
                 body_diags
                     .iter()
@@ -540,7 +541,7 @@ pub(super) fn unevaluated_const_bodies<'db>(
 
 /// Whether a default-body diagnostic could be an artifact of checking
 /// against a rigid generic param instead of a per-instantiation type.
-fn diag_depends_on_param_instantiation<'db>(
+pub(crate) fn diag_depends_on_param_instantiation<'db>(
     db: &'db dyn HirAnalysisDb,
     diag: &FuncBodyDiag<'db>,
 ) -> bool {
@@ -4469,7 +4470,8 @@ impl<'db> ConstRef<'db> {
             return None;
         };
         let resolved = instantiated_selection(db, evidence, use_.solve_cx(db), use_.inst())?;
-        let (body, ty, subst) = selected_assoc_const_body_template(db, resolved, use_.name())?;
+        let (body, ty, subst) =
+            selected_assoc_const_body_template(db, use_.solve_cx(db), resolved, use_.name())?;
         let default = use_
             .inst()
             .def(db)
