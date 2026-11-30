@@ -1,4 +1,4 @@
-use std::mem;
+use std::{collections::BTreeMap, mem};
 
 use cranelift_entity::EntityRef;
 use num_bigint::BigInt;
@@ -85,7 +85,7 @@ pub(crate) fn lower_to_smir_with_call_sites<'a, 'db>(
     instance: SemanticInstance<'db>,
     template_owner: BodyOwner<'db>,
     typed_body: &'db TypedBody<'db>,
-    call_sites: &'a [Option<CallSiteLowering<'db>>],
+    call_sites: &'a BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &'a [Option<ForLoopCallSites<'db>>],
     binding_role_mode: BindingRoleMode,
 ) -> SemanticBody<'db> {
@@ -241,7 +241,7 @@ pub(super) struct SmirLowerCtxt<'a, 'db> {
     pub(super) template_owner: BodyOwner<'db>,
     pub(super) typed_body: &'db TypedBody<'db>,
     pub(super) body: Body<'db>,
-    pub(super) call_sites: &'a [Option<CallSiteLowering<'db>>],
+    pub(super) call_sites: &'a BTreeMap<ExprId, CallSiteLowering<'db>>,
     pub(super) for_loop_call_sites: &'a [Option<ForLoopCallSites<'db>>],
     pub(super) binding_role_mode: BindingRoleMode,
     pub(super) assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
@@ -300,7 +300,7 @@ enum BlockReach {
 
 struct SmirLowerInputs<'a, 'db> {
     body: Body<'db>,
-    call_sites: &'a [Option<CallSiteLowering<'db>>],
+    call_sites: &'a BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &'a [Option<ForLoopCallSites<'db>>],
     binding_role_mode: BindingRoleMode,
 }
@@ -2232,8 +2232,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             });
         let call_site = self
             .call_sites
-            .get(expr.index())
-            .and_then(|site| site.as_ref())
+            .get(&expr)
             .unwrap_or_else(|| panic!("`unwrap` on a sum shape has no panic callee: {expr:?}"));
         let callee = call_site
             .callee
@@ -2360,8 +2359,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     fn emit_call(&mut self, expr: ExprId, ty: TyId<'db>, mut args: Vec<SOperand>) -> SValueId {
         let call_site = self
             .call_sites
-            .get(expr.index())
-            .and_then(|site| site.as_ref())
+            .get(&expr)
             .unwrap_or_else(|| panic!("call lowering plan missing semantic callee for {expr:?}"));
         let callee = call_site
             .callee

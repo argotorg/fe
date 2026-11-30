@@ -57,7 +57,7 @@ use crate::{
             ty_check::{BodyOwner, ReturnProjectionStep},
         },
     },
-    hir_def::{Contract, ExprId, ItemKind, StmtId, TopLevelMod},
+    hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
 use self::{
@@ -501,49 +501,43 @@ fn collect_semantic_access_with_blocked<'db>(
                             .map(|diag| Box::new(*diag) as Box<dyn DiagnosticVoucher + 'db>),
                     );
                 }
-                let callees: Vec<_> =
-                    match call {
-                        Some(call) => instance
-                            .callees(db)
-                            .iter()
-                            .map(|callee| callee.key)
-                            .chain(
-                                generated_callees(db, instance)
-                                    .into_iter()
-                                    .map(|(key, _)| key),
-                            )
-                            .map(|key| (key, call.clone()))
-                            .collect(),
-                        None => {
-                            let at = |origin| SemanticDiagnosticSpan::Origin { owner, origin };
-                            let calls = instance.call_sites(db).iter().enumerate().filter_map(
-                                |(idx, site)| {
-                                    Some((
-                                        site.as_ref()?.callee?.key,
-                                        at(SemOrigin::Expr(ExprId::new(idx))),
-                                    ))
-                                },
-                            );
-                            let loops = instance
-                                .for_loop_call_sites(db)
-                                .iter()
-                                .enumerate()
-                                .flat_map(|(idx, sites)| {
-                                    sites.iter().flat_map(move |sites| {
-                                        sites.sites.iter().filter_map(move |site| {
-                                            Some((
-                                                site.callee?.key,
-                                                at(SemOrigin::Stmt(StmtId::new(idx))),
-                                            ))
-                                        })
-                                    })
-                                });
-                            let generated = generated_callees(db, instance)
+                let callees: Vec<_> = match call {
+                    Some(call) => instance
+                        .callees(db)
+                        .iter()
+                        .map(|callee| callee.key)
+                        .chain(
+                            generated_callees(db, instance)
                                 .into_iter()
-                                .map(|(key, origin)| (key, at(origin)));
-                            calls.chain(loops).chain(generated).collect()
-                        }
-                    };
+                                .map(|(key, _)| key),
+                        )
+                        .map(|key| (key, call.clone()))
+                        .collect(),
+                    None => {
+                        let at = |origin| SemanticDiagnosticSpan::Origin { owner, origin };
+                        let calls = instance.call_sites(db).iter().filter_map(|(&expr, site)| {
+                            Some((site.callee?.key, at(SemOrigin::Expr(expr))))
+                        });
+                        let loops = instance
+                            .for_loop_call_sites(db)
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(idx, sites)| {
+                                sites.iter().flat_map(move |sites| {
+                                    sites.sites.iter().filter_map(move |site| {
+                                        Some((
+                                            site.callee?.key,
+                                            at(SemOrigin::Stmt(StmtId::new(idx))),
+                                        ))
+                                    })
+                                })
+                            });
+                        let generated = generated_callees(db, instance)
+                            .into_iter()
+                            .map(|(key, origin)| (key, at(origin)));
+                        calls.chain(loops).chain(generated).collect()
+                    }
+                };
                 pending.extend(
                     callees
                         .into_iter()
@@ -632,35 +626,24 @@ fn generated_callees<'db>(
         })
         .collect();
     let env = instance.key(db).impl_env(db);
-    callees.extend(
-        instance
-            .call_sites(db)
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, site)| {
-                let callee = site.as_ref()?.callee?.key;
-                let BodyOwner::Func(func, _) = callee.owner(db) else {
-                    return None;
-                };
-                let &[ty] = callee.subst(db).generic_args(db) else {
-                    return None;
-                };
-                if runtime_builtin_func_kind(db, func)
-                    != Some(RuntimeBuiltinFuncKind::PanicWithValue)
-                    || ty.has_param(db)
-                {
-                    return None;
-                }
-                let key = panic_payload_revert_key(
-                    db,
-                    env.normalization_scope(db),
-                    env.assumptions(db),
-                    ty,
-                )
+    callees.extend(instance.call_sites(db).iter().filter_map(|(&expr, site)| {
+        let callee = site.callee?.key;
+        let BodyOwner::Func(func, _) = callee.owner(db) else {
+            return None;
+        };
+        let &[ty] = callee.subst(db).generic_args(db) else {
+            return None;
+        };
+        if runtime_builtin_func_kind(db, func) != Some(RuntimeBuiltinFuncKind::PanicWithValue)
+            || ty.has_param(db)
+        {
+            return None;
+        }
+        let key =
+            panic_payload_revert_key(db, env.normalization_scope(db), env.assumptions(db), ty)
                 .ok()??;
-                Some((key, SemOrigin::Expr(ExprId::new(idx))))
-            }),
-    );
+        Some((key, SemOrigin::Expr(expr)))
+    }));
     // Only the EVM builds contracts.
     if db.compilation_settings().target(db) == Target::Evm {
         let owner = instance.key(db).owner(db);

@@ -31,8 +31,7 @@ fn first_callee_key<'db>(
 ) -> SemanticInstanceKey<'db> {
     SemanticInstance::new(db, key)
         .call_sites(db)
-        .iter()
-        .flatten()
+        .values()
         .find_map(|site| site.callee)
         .expect("missing semantic callee")
         .key
