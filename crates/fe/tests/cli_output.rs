@@ -6354,6 +6354,41 @@ fn which() { assert(<Wrap<Item> as Output<u8, Item>>::make() == 2) }
     assert_eq!(exit_code, 0, "{output}");
 }
 
+#[test]
+fn test_cli_check_reports_a_goal_two_upstream_implementations_answer() {
+    // The library declares two implementations of one trait whose headers
+    // meet where its `Source` trait has an implementation. The library is
+    // accepted because `Source` has no implementation yet; refusing it is a
+    // separate rule.
+    let library = fe_test_runner_fixture_dir("downstream_overlap_vendor/lib");
+    let (output, exit_code) = run_fe_main(&["check", library.to_str().expect("utf8")]);
+    assert_eq!(exit_code, 0, "{output}");
+
+    // A package that implements `Source` for its own type makes both
+    // implementations answer a closed goal. That is reported at `fe check`,
+    // not in code generation.
+    let overlapping = fe_test_runner_fixture_dir("downstream_overlap");
+    let (output, exit_code) = run_fe_main(&["check", overlapping.to_str().expect("utf8")]);
+    assert_ne!(exit_code, 0, "{output}");
+    assert!(output.contains("error[8-0027]"), "{output}");
+    assert!(
+        output.contains("ambiguous trait implementation"),
+        "{output}"
+    );
+    assert_eq!(
+        output.matches("candidate implementation").count(),
+        2,
+        "{output}"
+    );
+    assert!(!output.contains("runtime call requires"), "{output}");
+
+    // Where the output type keeps the headers apart, the goal has one answer.
+    let disjoint = fe_test_runner_fixture_dir("downstream_overlap_disjoint");
+    let (output, exit_code) =
+        run_fe_main(&["test", "--jobs", "1", disjoint.to_str().expect("utf8")]);
+    assert_eq!(exit_code, 0, "{output}");
+}
+
 /// Runs `fe` and fails the test, killing the process, if it has not finished
 /// within `limit`. A compiler that does not stop is the failure under test.
 fn run_fe_main_within(args: &[&str], limit: std::time::Duration) -> (String, i32) {

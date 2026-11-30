@@ -5489,6 +5489,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 primary,
                 cands,
                 required_by,
+                implementations,
             } => {
                 let mut sub_diagnostics = vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -5504,14 +5505,33 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     });
                 }
 
-                let mut sorted: Vec<_> = cands.iter().copied().collect();
-                sorted.sort_by_key(|a| a.pretty_print(db, false));
-                for cand in sorted {
-                    sub_diagnostics.push(SubDiagnostic {
-                        style: LabelStyle::Secondary,
-                        message: format!("candidate: {}", cand.pretty_print(db, false)),
-                        span: primary.resolve(db), // TODO cand span??
-                    });
+                if implementations.is_empty() {
+                    let mut sorted: Vec<_> = cands.iter().copied().collect();
+                    sorted.sort_by_key(|a| a.pretty_print(db, false));
+                    for cand in sorted {
+                        sub_diagnostics.push(SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message: format!("candidate: {}", cand.pretty_print(db, false)),
+                            span: primary.resolve(db), // TODO cand span??
+                        });
+                    }
+                } else {
+                    // The candidates would repeat one instance; each
+                    // implementation that answers it is labelled instead, in
+                    // source order so that declaration order does not change
+                    // the text.
+                    let mut spans: Vec<_> = implementations
+                        .iter()
+                        .map(|implementation| implementation.span().ty().resolve(db))
+                        .collect();
+                    spans.sort();
+                    for span in spans {
+                        sub_diagnostics.push(SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message: "candidate implementation".to_string(),
+                            span,
+                        });
+                    }
                 }
 
                 CompleteDiagnostic {
