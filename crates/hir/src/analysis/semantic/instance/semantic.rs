@@ -470,7 +470,9 @@ fn provisional_for_loop_call_sites<'db>(
         };
     };
     let assumptions = semantic_instance_base_assumptions_for_key(db, instance.key(db));
-    let mut sites = vec![None; body.stmts(db).len()];
+    // The table runs to the body's last `for` loop, so a body without one has
+    // none.
+    let mut sites = Vec::new();
     let mut diagnostic = None;
     let (regions, region) = (
         closure_regions(db, body),
@@ -482,6 +484,9 @@ fn provisional_for_loop_call_sites<'db>(
         };
         if regions.stmt(stmt) != region {
             continue;
+        }
+        if sites.len() <= stmt.index() {
+            sites.resize(stmt.index() + 1, None);
         }
         sites[stmt.index()] = Some(ForLoopCallSites {
             sites: plan.calls.each_ref().map(|call| {
@@ -3220,6 +3225,32 @@ pub contract C {
         );
         assert_eq!(sources, bindings);
         bindings.len()
+    }
+
+    #[test]
+    fn for_loop_call_site_tables_end_at_the_last_loop() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "for_loop_tables.fe".into(),
+            "fn plain(x: u256) -> u256 {\n    let y = x + 1\n    y\n}\n\n\
+             fn looped(values: [u256; 3]) -> u256 {\n    var total: u256 = 0\n    \
+             for value in values {\n        total += value\n    }\n    total\n}",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let instance = |name| {
+            SemanticInstance::new(
+                &db,
+                identity_semantic_instance_key(
+                    &db,
+                    BodyOwner::Func(find_func(&db, module, name), None),
+                ),
+            )
+        };
+        assert!(instance("plain").for_loop_call_sites(&db).is_empty());
+        let looped = instance("looped").for_loop_call_sites(&db);
+        assert!(looped.last().is_some_and(Option::is_some));
+        assert_eq!(looped.iter().flatten().count(), 1);
     }
 
     #[test]
