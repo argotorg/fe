@@ -799,7 +799,7 @@ fn utf8_path_buf(path: &std::path::Path, fallback: &Utf8Path) -> Utf8PathBuf {
 mod tests {
     use super::*;
     use crate::{ResolutionHandler, Resolver};
-    use std::process::Command;
+    use test_utils::git::{commit_all, git};
 
     struct EchoHandler;
 
@@ -815,33 +815,6 @@ mod tests {
         }
     }
 
-    fn git(repo: &Utf8Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(repo.as_std_path())
-            .args(args)
-            .status()
-            .expect("git command");
-        assert!(status.success(), "git command failed: {args:?}");
-    }
-
-    fn git_output(repo: &Utf8Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(repo.as_std_path())
-            .args(args)
-            .output()
-            .expect("git output");
-        assert!(output.status.success(), "git output failed: {args:?}");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    fn git_commit(repo: &Utf8Path, message: &str) -> String {
-        git(repo, &["add", "."]);
-        git(repo, &["commit", "-m", message]);
-        git_output(repo, &["rev-parse", "HEAD"])
-    }
-
     #[test]
     fn full_checkout_creates_marker_and_materializes_root() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -850,10 +823,8 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -876,8 +847,6 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::create_dir_all(remote_repo.join("ingots/core").as_std_path()).unwrap();
         fs::write(
             remote_repo.join("ingots/core/fe.toml").as_std_path(),
@@ -885,7 +854,7 @@ mod tests {
         )
         .unwrap();
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -918,8 +887,6 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::create_dir_all(remote_repo.join("workspace/ingots/core").as_std_path()).unwrap();
         fs::write(
             remote_repo.join("workspace/fe.toml").as_std_path(),
@@ -933,7 +900,7 @@ mod tests {
             "[ingot]\nname=\"core\"\nversion=\"0.1.0\"\n",
         )
         .unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -974,8 +941,6 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::create_dir_all(remote_repo.join("workspace/ingots/core").as_std_path()).unwrap();
         fs::write(
             remote_repo.join("workspace/fe.toml").as_std_path(),
@@ -995,7 +960,7 @@ mod tests {
         )
         .unwrap();
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -1032,8 +997,6 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::create_dir_all(remote_repo.join("ingots/core").as_std_path()).unwrap();
         fs::create_dir_all(remote_repo.join("ingots/utils").as_std_path()).unwrap();
         fs::write(
@@ -1046,7 +1009,7 @@ mod tests {
             "[ingot]\nname=\"utils\"\nversion=\"0.1.0\"\n",
         )
         .unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -1106,8 +1069,6 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::create_dir_all(remote_repo.join("ingots/core").as_std_path()).unwrap();
         fs::write(
             remote_repo.join("ingots/core/fe.toml").as_std_path(),
@@ -1115,7 +1076,7 @@ mod tests {
         )
         .unwrap();
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -1146,10 +1107,8 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -1231,10 +1190,8 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -1260,10 +1217,8 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -1293,10 +1248,8 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -1323,14 +1276,12 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::create_dir_all(remote_repo.join("a").as_std_path()).unwrap();
         fs::create_dir_all(remote_repo.join("b").as_std_path()).unwrap();
         fs::write(remote_repo.join("a/a.txt").as_std_path(), "a\n").unwrap();
         fs::write(remote_repo.join("b/b.txt").as_std_path(), "b\n").unwrap();
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -1371,14 +1322,12 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
 
         fs::write(remote_repo.join("root.txt").as_std_path(), "v1\n").unwrap();
-        let rev1 = git_commit(&remote_repo, "v1");
+        let rev1 = commit_all(&remote_repo, "v1");
 
         fs::write(remote_repo.join("root.txt").as_std_path(), "v2\n").unwrap();
-        let _rev2 = git_commit(&remote_repo, "v2");
+        let _rev2 = commit_all(&remote_repo, "v2");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
@@ -1403,10 +1352,8 @@ mod tests {
         fs::create_dir_all(remote_repo.as_std_path()).unwrap();
 
         git(&remote_repo, &["init"]);
-        git(&remote_repo, &["config", "user.email", "fe@example.com"]);
-        git(&remote_repo, &["config", "user.name", "fe"]);
         fs::write(remote_repo.join("root.txt").as_std_path(), "root\n").unwrap();
-        let rev = git_commit(&remote_repo, "initial");
+        let rev = commit_all(&remote_repo, "initial");
 
         let source = Url::from_directory_path(remote_repo.as_std_path()).unwrap();
         let checkout_root = root.join("cache");
