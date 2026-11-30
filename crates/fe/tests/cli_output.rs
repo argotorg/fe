@@ -471,6 +471,66 @@ fn test_cli_check_assoc_item_ignores_traits_of_dependencies_not_in_scope() {
 }
 
 #[test]
+fn test_cli_check_workspace_checks_each_member_whole() {
+    // `app` reaches only `dep::once`, so its check does not analyze
+    // `dep::twice`: `dep`'s own check, as a member, must. A type error in
+    // `dep`, which `app`'s check reports as its dependency's, is reported
+    // once.
+    let moves_twice = "pub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub fn twice() {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n}\npub fn once() {\n    take(Token { id: 1 })\n}\n";
+    // Members check in path order: `adep` before `app`, `dep` after.
+    for (dep, error, dep_dir) in [
+        (
+            moves_twice.to_string(),
+            "move conflict in `fn twice`",
+            "dep",
+        ),
+        (
+            moves_twice.to_string(),
+            "move conflict in `fn twice`",
+            "adep",
+        ),
+        (
+            format!("{moves_twice}fn broken() -> u256 {{ dep_missing }}\n"),
+            "undefined variable `dep_missing`",
+            "dep",
+        ),
+        (
+            format!("{moves_twice}fn broken() -> u256 {{ dep_missing }}\n"),
+            "undefined variable `dep_missing`",
+            "adep",
+        ),
+    ] {
+        let temp = tempdir().expect("tempdir");
+        let write = |path: &str, text: &str| {
+            let path = temp.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+            fs::write(path, text).expect("write fixture");
+        };
+        write(
+            "fe.toml",
+            &format!(
+                "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [{{ path = \"app\", name = \"app\" }}, {{ path = \"{dep_dir}\", name = \"dep\" }}]\n"
+            ),
+        );
+        write(
+            "app/fe.toml",
+            &format!(
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = {{ path = \"../{dep_dir}\" }}\n"
+            ),
+        );
+        write("app/src/lib.fe", "pub fn root() { dep::once() }\n");
+        write(
+            &format!("{dep_dir}/fe.toml"),
+            "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        );
+        write(&format!("{dep_dir}/src/lib.fe"), &dep);
+        let (output, exit_code) = run_fe_check(temp.path().to_str().expect("utf8 path"));
+        assert_eq!(exit_code, 1, "{output}");
+        assert_eq!(output.matches(error).count(), 1, "{output}");
+    }
+}
+
+#[test]
 fn test_cli_check_unresolved_record_init_path_reports_error_instead_of_panicking() {
     let temp = tempdir().expect("tempdir");
     let file = temp.path().join("unresolved_record_init_path.fe");

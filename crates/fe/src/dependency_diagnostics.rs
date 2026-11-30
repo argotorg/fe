@@ -22,6 +22,7 @@ pub(crate) struct DependencyIssues<'db> {
 pub(crate) struct CompilationDiagnostics<'db> {
     pub(crate) hir: DiagnosticsCollection<'db>,
     pub(crate) dependencies: DependencyIssues<'db>,
+    /// The analysis of the roots' bodies, in the roots' ingot.
     pub(crate) mir: Vec<CompleteDiagnostic>,
 }
 
@@ -30,7 +31,6 @@ enum DependencyIssue<'db> {
     Diagnostics {
         url: Url,
         hir: DiagnosticsCollection<'db>,
-        mir: Vec<CompleteDiagnostic>,
     },
     /// The analysis of the dependency's bodies the roots reach.
     Reached {
@@ -51,14 +51,7 @@ impl DependencyIssue<'_> {
             DependencyIssue::MissingSourceFiles(url) => {
                 let _ = writeln!(out, "Error: Could not find source files for ingot {url}");
             }
-            DependencyIssue::Diagnostics { hir, mir, .. } => {
-                if !hir.is_empty() {
-                    out.push_str(&hir.format_diags(db));
-                }
-                if !mir.is_empty() {
-                    out.push_str(&db.format_complete_diagnostics(mir));
-                }
-            }
+            DependencyIssue::Diagnostics { hir, .. } => out.push_str(&hir.format_diags(db)),
             DependencyIssue::Reached { mir, .. } => {
                 out.push_str(&db.format_complete_diagnostics(mir));
             }
@@ -90,7 +83,7 @@ impl<'db> DependencyIssues<'db> {
             .iter()
             .map(|(_, url)| url.clone())
             .collect::<VecDeque<_>>();
-        let mut dependencies = Vec::new();
+        let mut issues = Vec::new();
         while let Some(dependency_url) = pending.pop_front() {
             if !seen.insert(dependency_url.clone()) {
                 continue;
@@ -107,33 +100,21 @@ impl<'db> DependencyIssues<'db> {
                 continue;
             }
             if !ingot_has_source_files(db, ingot) {
-                dependencies.push(Err(dependency_url));
+                issues.push(DependencyIssue::MissingSourceFiles(dependency_url));
                 continue;
             }
+            // A dependency's bodies are analyzed where the compilation reaches them, by the
+            // MIR analysis of the compilation's roots: analyzing every body of every dependency, tests
+            // included, takes several times the memory and time of the rest of a build. A
+            // body nothing reaches is analyzed when its own ingot is checked or built.
             let hir = db.run_on_ingot(ingot);
-            dependencies.push(Ok((dependency_url, ingot, hir)));
+            if !hir.is_empty() {
+                issues.push(DependencyIssue::Diagnostics {
+                    url: dependency_url,
+                    hir,
+                });
+            }
         }
-
-        let hir_has_errors = dependencies.iter().any(|dependency| match dependency {
-            Ok((_, _, hir)) => hir.has_errors(db),
-            Err(_) => true,
-        });
-        let issues =
-            dependencies
-                .into_iter()
-                .filter_map(|dependency| match dependency {
-                    Err(url) => Some(DependencyIssue::MissingSourceFiles(url)),
-                    Ok((url, ingot, hir)) => {
-                        let mir = if hir_has_errors {
-                            Vec::new()
-                        } else {
-                            db.mir_diagnostics_for_ingot(ingot)
-                        };
-                        (!hir.is_empty() || !mir.is_empty())
-                            .then_some(DependencyIssue::Diagnostics { url, hir, mir })
-                    }
-                })
-                .collect();
         Self { issues }
     }
 
@@ -179,11 +160,7 @@ impl<'db> DependencyIssues<'db> {
         }
         let issues = by_ingot
             .into_iter()
-            .map(|(url, hir)| DependencyIssue::Diagnostics {
-                url,
-                hir,
-                mir: Vec::new(),
-            })
+            .map(|(url, hir)| DependencyIssue::Diagnostics { url, hir })
             .collect();
         Self { issues }
     }
@@ -219,6 +196,7 @@ impl<'db> CompilationDiagnostics<'db> {
     ) -> Self {
         Self::finish(
             db,
+            top_mod.ingot(db),
             db.run_on_top_mod(top_mod),
             || DependencyIssues::collect_all(db, ingot_url),
             || db.mir_diagnostics_for_top_mod(top_mod),
@@ -230,6 +208,7 @@ impl<'db> CompilationDiagnostics<'db> {
         let ingot_url = ingot.base(db);
         Self::finish(
             db,
+            ingot,
             db.run_on_ingot(ingot),
             || DependencyIssues::collect_all(db, ingot_url),
             || db.mir_diagnostics_for_ingot(ingot),
@@ -245,6 +224,7 @@ impl<'db> CompilationDiagnostics<'db> {
         let ingot_url = ingot.base(db);
         Self::finish(
             db,
+            ingot,
             db.run_on_ingot(ingot),
             || DependencyIssues::collect(db, ingot_url, seen),
             || db.mir_diagnostics_for_ingot(ingot),
@@ -258,6 +238,7 @@ impl<'db> CompilationDiagnostics<'db> {
 
     fn finish(
         db: &'db DriverDataBase,
+        ingot: Ingot<'db>,
         hir: DiagnosticsCollection<'db>,
         dependencies: impl FnOnce() -> DependencyIssues<'db>,
         mir: impl FnOnce() -> Vec<CompleteDiagnostic>,
@@ -281,7 +262,8 @@ impl<'db> CompilationDiagnostics<'db> {
         }
 
         let mir = mir();
-        let builtins = DependencyIssues::collect_reached_builtins(db, &roots(), &mir);
+        let roots = roots();
+        let builtins = DependencyIssues::collect_reached_builtins(db, &roots, &mir);
         if !builtins.is_empty() {
             return Self {
                 hir,
@@ -289,6 +271,7 @@ impl<'db> CompilationDiagnostics<'db> {
                 mir: Vec::new(),
             };
         }
+        let (mir, dependencies) = split_reached(db, ingot, mir);
         Self {
             hir,
             dependencies,
@@ -450,36 +433,48 @@ mod tests {
 
     use super::{CompilationDiagnostics, CompileError};
 
+    /// An ingot's directory, name and files, each a path and its source.
+    type IngotSources<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+    /// A database of ingots, each under `file:///{directory}/`, where each
+    /// depends on the next.
+    fn db_with_ingots(ingots: &[IngotSources<'_>]) -> DriverDataBase {
+        let mut db = DriverDataBase::default();
+        for (index, (directory, name, files)) in ingots.iter().enumerate().rev() {
+            let base = Url::parse(&format!("file:///{directory}/")).unwrap();
+            let dependencies = ingots
+                .get(index + 1)
+                .map_or_else(String::new, |(next, name, _)| {
+                    format!("\n[dependencies]\n{name} = {{ path = \"../{next}\" }}\n")
+                });
+            base.touch(
+                &mut db,
+                "fe.toml".into(),
+                Some(format!(
+                    "[ingot]\nname = \"{name}\"\nversion = \"1.0.0\"\n{dependencies}"
+                )),
+            );
+            for (path, source) in *files {
+                base.touch(&mut db, (*path).into(), Some(source.to_string()));
+            }
+        }
+        db
+    }
+
     fn db_with_source_dependency(
         root_source: &str,
         dependency_name: &str,
         dependency_source: &str,
     ) -> (DriverDataBase, Url) {
-        let mut db = DriverDataBase::default();
-        let dependency_base = Url::parse("file:///dependency/").unwrap();
-        dependency_base.touch(
-            &mut db,
-            "fe.toml".into(),
-            Some(format!(
-                "[ingot]\nname = \"{dependency_name}\"\nversion = \"1.0.0\"\n"
-            )),
-        );
-        dependency_base.touch(
-            &mut db,
-            "src/lib.fe".into(),
-            Some(dependency_source.to_string()),
-        );
-
-        let root_base = Url::parse("file:///root/").unwrap();
-        root_base.touch(
-            &mut db,
-            "fe.toml".into(),
-            Some(format!(
-                "[ingot]\nname = \"root\"\nversion = \"1.0.0\"\n\n[dependencies]\n{dependency_name} = {{ path = \"../dependency\" }}\n"
-            )),
-        );
-        root_base.touch(&mut db, "src/lib.fe".into(), Some(root_source.to_string()));
-        (db, root_base.join("src/lib.fe").unwrap())
+        let db = db_with_ingots(&[
+            ("root", "root", &[("src/lib.fe", root_source)]),
+            (
+                "dependency",
+                dependency_name,
+                &[("src/lib.fe", dependency_source)],
+            ),
+        ]);
+        (db, Url::parse("file:///root/src/lib.fe").unwrap())
     }
 
     fn collect<'db>(db: &'db DriverDataBase, root_url: &Url) -> CompilationDiagnostics<'db> {
@@ -512,6 +507,167 @@ mod tests {
         assert!(diagnostics.mir.is_empty());
         assert!(formatted.contains("Dependency: dep (version: 1.0.0)"));
         assert!(formatted.contains("expected expression"));
+    }
+
+    // A dependency whose `twice` passes type checking and moves a value twice.
+    const MOVES_TWICE: &str = "pub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub fn twice() {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n}\npub fn once() {\n    take(Token { id: 1 })\n}\n";
+
+    #[test]
+    fn unreached_dependency_body_is_not_analyzed() {
+        let (db, root_url) =
+            db_with_source_dependency("fn root() { dep::once() }", "dep", MOVES_TWICE);
+        let diagnostics = collect(&db, &root_url);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.dependencies.is_empty());
+        assert!(diagnostics.mir.is_empty());
+    }
+
+    #[test]
+    fn reached_dependency_body_error_is_reported() {
+        let (db, root_url) =
+            db_with_source_dependency("fn root() { dep::twice() }", "dep", MOVES_TWICE);
+        let diagnostics = collect(&db, &root_url);
+        let formatted = diagnostics.dependencies.format(&db);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.mir.is_empty());
+        // The diagnostic is the dependency's, presented under its name.
+        assert!(formatted.contains("Dependency: dep (version: 1.0.0)\nURL: file:///dependency/\n"));
+        assert!(formatted.contains("move conflict in `fn twice`"));
+    }
+
+    // The dependency is analyzed whole as the root of its own compilation.
+    #[test]
+    fn dependency_body_error_is_reported_from_its_own_ingot() {
+        let (db, _) = db_with_source_dependency("fn root() {}", "dep", MOVES_TWICE);
+        let dependency_url = Url::parse("file:///dependency/src/lib.fe").unwrap();
+        let diagnostics = collect(&db, &dependency_url);
+        let formatted = db.format_complete_diagnostics(&diagnostics.mir);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.dependencies.is_empty());
+        assert!(diagnostics.mir_has_errors());
+        assert!(formatted.contains("move conflict in `fn twice`"));
+    }
+
+    #[test]
+    fn root_and_reached_dependency_errors_are_both_reported() {
+        let (db, root_url) = db_with_source_dependency(
+            "struct Coin { id: u256 }\nfn spend(_ coin: own Coin) {}\nfn root_twice() {\n    let coin = Coin { id: 1 }\n    spend(coin)\n    spend(coin)\n}\nfn root() { dep::twice() }\n",
+            "dep",
+            MOVES_TWICE,
+        );
+        let diagnostics = collect(&db, &root_url);
+        let own = db.format_complete_diagnostics(&diagnostics.mir);
+        let dependencies = diagnostics.dependencies.format(&db);
+
+        assert!(own.contains("move conflict in `fn root_twice`"), "{own}");
+        assert!(!own.contains("fn twice`"), "{own}");
+        assert!(dependencies.contains("Dependency: dep"), "{dependencies}");
+        assert!(
+            dependencies.contains("move conflict in `fn twice`"),
+            "{dependencies}"
+        );
+        assert!(!dependencies.contains("root_twice"), "{dependencies}");
+    }
+
+    /// `root` depends on `mid`, which depends on `leaf`.
+    fn db_with_transitive_dependency(root: &str, leaf: &str) -> (DriverDataBase, Url) {
+        let db = db_with_ingots(&[
+            ("root", "root", &[("src/lib.fe", root)]),
+            (
+                "mid",
+                "mid",
+                &[(
+                    "src/lib.fe",
+                    "pub fn call_twice() { leaf::twice() }\npub fn call_once() { leaf::once() }\n",
+                )],
+            ),
+            ("leaf", "leaf", &[("src/lib.fe", leaf)]),
+        ]);
+        (db, Url::parse("file:///root/src/lib.fe").unwrap())
+    }
+
+    #[test]
+    fn unreached_transitive_dependency_body_is_not_analyzed() {
+        let (db, root_url) =
+            db_with_transitive_dependency("fn root() { mid::call_once() }", MOVES_TWICE);
+        let diagnostics = collect(&db, &root_url);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.dependencies.is_empty());
+        assert!(diagnostics.mir.is_empty());
+    }
+
+    #[test]
+    fn reached_transitive_dependency_body_error_is_reported() {
+        let (db, root_url) =
+            db_with_transitive_dependency("fn root() { mid::call_twice() }", MOVES_TWICE);
+        let diagnostics = collect(&db, &root_url);
+        let formatted = diagnostics.dependencies.format(&db);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.mir.is_empty());
+        assert!(
+            formatted.contains("Dependency: leaf (version: 1.0.0)\nURL: file:///leaf/\n"),
+            "{formatted}"
+        );
+        assert!(!formatted.contains("Dependency: mid"), "{formatted}");
+        assert!(
+            formatted.contains("move conflict in `fn twice`"),
+            "{formatted}"
+        );
+    }
+
+    #[test]
+    fn transitive_dependency_type_error_is_reported() {
+        let (db, root_url) = db_with_transitive_dependency(
+            "fn root() { mid::call_once() }",
+            &format!("{MOVES_TWICE}fn broken() {{ leaf_missing + }}\n"),
+        );
+        let diagnostics = collect(&db, &root_url);
+        let formatted = diagnostics.dependencies.format(&db);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.mir.is_empty());
+        assert!(formatted.contains("Dependency: leaf"), "{formatted}");
+        assert!(formatted.contains("expected expression"), "{formatted}");
+    }
+
+    #[test]
+    fn reached_dependency_errors_are_reported_across_modules() {
+        let unreached = "struct Coin { id: u256 }\nfn spend(_ coin: own Coin) {}\npub fn unreached() {\n    let coin = Coin { id: 1 }\n    spend(coin)\n    spend(coin)\n}\n";
+        let db = db_with_ingots(&[
+            (
+                "root",
+                "root",
+                &[
+                    ("src/lib.fe", "fn root() {}\n"),
+                    ("src/caller.fe", "fn caller() { dep::moves::twice() }\n"),
+                    ("src/other.fe", "fn other() { dep::moves::once() }\n"),
+                ],
+            ),
+            (
+                "dependency",
+                "dep",
+                &[
+                    ("src/lib.fe", ""),
+                    ("src/moves.fe", MOVES_TWICE),
+                    ("src/unreached.fe", unreached),
+                ],
+            ),
+        ]);
+        let root_url = Url::parse("file:///root/").unwrap();
+        let ingot = db.workspace().containing_ingot(&db, root_url).unwrap();
+        let diagnostics = CompilationDiagnostics::for_ingot(&db, ingot);
+        let formatted = diagnostics.dependencies.format(&db);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.mir.is_empty());
+        assert!(formatted.contains("Dependency: dep"), "{formatted}");
+        assert!(formatted.contains("src/moves.fe"), "{formatted}");
+        assert_eq!(formatted.matches("move conflict").count(), 1, "{formatted}");
     }
 
     #[test]
