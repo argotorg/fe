@@ -85,9 +85,8 @@ impl<'db> RuntimeInstance<'db> {
         runtime_exit_behavior(db, self.key(db))
     }
 
-    #[salsa::tracked]
-    pub fn body(self, db: &'db dyn MirDb) -> RuntimeBody<'db> {
-        expect_lowered_runtime_body(db, self).body(db).clone()
+    pub fn body(self, db: &'db dyn MirDb) -> &'db RuntimeBody<'db> {
+        expect_lowered_runtime_body(db, self).body(db)
     }
 
     #[salsa::tracked]
