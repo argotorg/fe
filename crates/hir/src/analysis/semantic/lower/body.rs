@@ -196,6 +196,39 @@ fn owner_effect_bindings_for_mode<'db>(
     }
 }
 
+/// The bindings a body of `owner` receives at entry, in order: its inputs, a
+/// recv arm's fields and its effects.
+pub(crate) fn entry_bindings<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    owner: BodyOwner<'db>,
+    typed_body: &TypedBody<'db>,
+    binding_role_mode: BindingRoleMode,
+) -> Vec<LocalBinding<'db>> {
+    let mut bindings = typed_body.input_bindings().to_vec();
+    if let BodyOwner::ContractRecvArm {
+        contract,
+        recv_idx,
+        arm_idx,
+    } = owner
+    {
+        let recv = crate::semantic::RecvView::new(db, contract, recv_idx);
+        let arm = crate::semantic::RecvArmView::new(db, recv, arm_idx);
+        bindings.extend(
+            arm.arg_bindings(db)
+                .iter()
+                .filter_map(|binding| typed_body.pat_binding(binding.pat)),
+        );
+    }
+    bindings.extend(owner_effect_bindings_for_mode(
+        db,
+        instance,
+        owner,
+        binding_role_mode,
+    ));
+    bindings
+}
+
 /// What a `for` loop holds of a base (`lower_loop_base`).
 enum LoopBase<'db> {
     Value(SValueId),
@@ -403,24 +436,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     }
 
     fn collect_binding_locals(&mut self) {
-        for &binding in self.typed_body.input_bindings() {
-            self.alloc_entry_binding_local(binding);
-        }
-        if let BodyOwner::ContractRecvArm {
-            contract,
-            recv_idx,
-            arm_idx,
-        } = self.template_owner
-        {
-            let recv = crate::semantic::RecvView::new(self.db, contract, recv_idx);
-            let arm = crate::semantic::RecvArmView::new(self.db, recv, arm_idx);
-            for binding in arm.arg_bindings(self.db) {
-                if let Some(binding) = self.typed_body.pat_binding(binding.pat) {
-                    self.alloc_entry_binding_local(binding);
-                }
-            }
-        }
-        for binding in self.owner_effect_bindings() {
+        for binding in entry_bindings(
+            self.db,
+            self.instance,
+            self.template_owner,
+            self.typed_body,
+            self.binding_role_mode,
+        ) {
             self.alloc_entry_binding_local(binding);
         }
         if let BodyOwner::Closure { def, .. } = self.template_owner
@@ -566,15 +588,6 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             BindingRoleMode::Final => self.instance.binding_ty(self.db, binding),
             BindingRoleMode::Provisional => self.instance.provisional_binding_ty(self.db, binding),
         }
-    }
-
-    fn owner_effect_bindings(&self) -> Vec<LocalBinding<'db>> {
-        owner_effect_bindings_for_mode(
-            self.db,
-            self.instance,
-            self.template_owner,
-            self.binding_role_mode,
-        )
     }
 
     fn binding_role(&self, binding: LocalBinding<'db>) -> SemanticLocalRole<'db> {

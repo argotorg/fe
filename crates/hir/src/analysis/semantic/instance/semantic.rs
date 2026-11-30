@@ -3117,8 +3117,8 @@ where
 mod tests {
     use super::*;
     use crate::{
-        analysis::semantic::identity_semantic_instance_key,
-        test_db::{HirAnalysisTestDb, find_func},
+        analysis::semantic::{identity_semantic_instance_key, lower::entry_bindings},
+        test_db::{HirAnalysisTestDb, find_contract, find_func},
     };
 
     #[test]
@@ -3147,6 +3147,79 @@ mod tests {
             ),
         );
         assert_plain_call_plans(&db, instance);
+    }
+
+    #[test]
+    fn provisional_entry_locals_are_the_entry_bindings() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "entry_bindings.fe".into(),
+            r#"
+struct Counter { value: u256 }
+
+fn bump(n: u256) uses (counter: mut Counter) {
+    counter.value = n
+}
+
+msg M {
+    #[selector = 1]
+    Set { v: u256, w: u256 } -> u256,
+}
+
+pub contract C {
+    mut counter: Counter,
+
+    recv M {
+        Set { v, w } -> u256 uses (mut counter) {
+            counter.value = v
+            w
+        }
+    }
+}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        // `n` and `counter`; `v`, `w` and `counter`.
+        for (owner, count) in [
+            (BodyOwner::Func(find_func(&db, module, "bump"), None), 2),
+            (
+                BodyOwner::ContractRecvArm {
+                    contract: find_contract(&db, module, "C"),
+                    recv_idx: 0,
+                    arm_idx: 0,
+                },
+                3,
+            ),
+        ] {
+            let instance = SemanticInstance::new(&db, identity_semantic_instance_key(&db, owner));
+            assert_eq!(provisional_entry_bindings(&db, instance), count);
+        }
+    }
+
+    /// Checks that `entry_bindings` lists the provisional body's entry
+    /// locals, and counts them.
+    #[salsa::tracked(returns(copy))]
+    fn provisional_entry_bindings<'db>(
+        db: &'db dyn HirAnalysisDb,
+        instance: SemanticInstance<'db>,
+    ) -> usize {
+        let raw = instance.provisional_body(db);
+        let sources: Vec<_> = raw
+            .entry_locals
+            .iter()
+            .filter_map(|local| raw.locals[local.index()].source)
+            .collect();
+        let key = instance.key(db);
+        let bindings = entry_bindings(
+            db,
+            instance,
+            key.owner(db),
+            key.typed_body(db),
+            BindingRoleMode::Provisional,
+        );
+        assert_eq!(sources, bindings);
+        bindings.len()
     }
 
     #[test]
