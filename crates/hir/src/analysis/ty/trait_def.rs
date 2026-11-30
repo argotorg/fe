@@ -899,6 +899,11 @@ impl<'db> ResolvedMethodInstance<'db> {
 
 /// Returns all implementors for the given `ty` whose constraints are fully proven,
 /// in `tier` of the table of `ingot`; the constraints are proved in the same tier.
+///
+/// With `declaring_const`, only implementors of a trait that declares a
+/// constant of that name are returned. An implementation of any other trait is
+/// skipped before its where-clauses are proved, which is the costly step: the
+/// result is the same list as filtering afterwards.
 pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
@@ -906,6 +911,7 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
     ty: Canonical<TyId<'db>>,
     assumptions: PredicateListId<'db>,
     choices: Option<super::trait_resolution::ChosenImpls<'db>>,
+    declaring_const: Option<IdentId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
@@ -919,6 +925,7 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
         assumptions,
         choices,
         false,
+        declaring_const,
     )
 }
 
@@ -944,6 +951,7 @@ pub(crate) fn impls_for_trait_inst_with_possible_constraints<'db>(
         assumptions,
         None,
         true,
+        None,
     )
 }
 
@@ -1150,6 +1158,7 @@ fn impls_with_constraint_mode<'db>(
     assumptions: PredicateListId<'db>,
     choices: Option<super::trait_resolution::ChosenImpls<'db>>,
     allow_needs_confirmation: bool,
+    declaring_const: Option<IdentId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let tier = tier.in_ingot(db, ingot);
     let solve_cx = TraitSolveCx::new(db, ingot.root_mod(db).scope(), tier)
@@ -1175,6 +1184,15 @@ fn impls_with_constraint_mode<'db>(
         .into_iter()
         .filter(|impl_| {
             if !impl_self_ty_may_match(db, impl_.self_ty(db), ty) {
+                return false;
+            }
+            // Decided before anything is unified or proved: an implementation
+            // of a trait without the constant cannot answer, whether or not
+            // its where-clauses hold, and proving them can be expensive for a
+            // blanket implementation.
+            if let Some(name) = declaring_const
+                && impl_.trait_(db).def(db).const_(db, name).is_none()
+            {
                 return false;
             }
             let snapshot = table.snapshot();
