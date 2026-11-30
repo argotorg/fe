@@ -5394,6 +5394,12 @@ impl<'db> TypedBody<'db> {
         Arc::make_mut(&mut self.tables)
     }
 
+    /// Whether `self` and `other` share one allocation of their tables.
+    #[cfg(test)]
+    pub(crate) fn shares_tables(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.tables, &other.tables)
+    }
+
     /// Replaces the assumptions the body's evidence names with `bound`'s
     /// proofs of them: an instance's own.
     pub(crate) fn bind_evidence(&mut self, db: &'db dyn HirAnalysisDb, bound: EvidenceList<'db>) {
@@ -5913,20 +5919,29 @@ impl<'db> TypedBody<'db> {
         db: &'db dyn HirAnalysisDb,
         mut normalize: impl FnMut(Shape<'db>) -> Shape<'db>,
     ) -> Self {
+        // An opaque part is one input, a value of the shape at its mode.
+        let known: Vec<_> = self
+            .tables
+            .param_products
+            .iter()
+            .map(|(_, _, product)| {
+                product
+                    .leaves(db)
+                    .iter()
+                    .any(|(access, ty)| access.is_none() && ty.as_shape_value(db).is_some())
+                    .then(|| normalize(product.clone()))
+                    .filter(|known| known != product)
+            })
+            .collect();
+        // The tables stay shared unless a shape changes.
+        if known.iter().all(Option::is_none) {
+            return self;
+        }
         let tables = self.tables_mut();
-        for (site, idx, product) in &mut tables.param_products {
-            // An opaque part is one input, a value of the shape at its mode.
-            let has_opaque = product
-                .leaves(db)
-                .iter()
-                .any(|(access, ty)| access.is_none() && ty.as_shape_value(db).is_some());
-            if !has_opaque {
+        for ((site, idx, product), known) in tables.param_products.iter_mut().zip(known) {
+            let Some(known) = known else {
                 continue;
-            }
-            let known = normalize(product.clone());
-            if known == *product {
-                continue;
-            }
+            };
             let part_of = |input: &LocalBinding<'db>| {
                 matches!(*input, LocalBinding::ParamPart { site: part_site, idx: part_idx, .. }
                     if part_site == *site && part_idx == *idx)

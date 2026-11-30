@@ -3149,6 +3149,41 @@ mod tests {
         assert_plain_call_plans(&db, instance);
     }
 
+    #[test]
+    fn instances_without_generic_args_share_template_tables() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "shared_tables.fe".into(),
+            "fn plain(x: u256) -> u256 { x + 1 }\n\
+             fn generic<T>(x: T) -> T { x }",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let instance_of = |name, args| {
+            let owner = BodyOwner::Func(find_func(&db, module, name), None);
+            let subst = GenericSubst::for_body_owner(&db, owner, args);
+            let key = SemanticInstanceKey::of(
+                &db,
+                owner,
+                subst,
+                EffectProviderSubst::empty(&db),
+                root_impl_env(&db, owner, subst),
+                EvidenceList::none(&db),
+            );
+            (owner, key)
+        };
+        let (plain, plain_key) = instance_of("plain", Vec::new());
+        assert!(
+            plain_key
+                .typed_body(&db)
+                .shares_tables(&typed_body_template(&db, plain).body)
+        );
+        let (generic, generic_key) = instance_of("generic", vec![TyId::u256(&db)]);
+        let instantiated = generic_key.typed_body(&db);
+        assert!(!instantiated.shares_tables(&typed_body_template(&db, generic).body));
+        assert_eq!(instantiated.result_ty(), TyId::u256(&db));
+    }
+
     #[salsa::tracked]
     fn assert_plain_call_plans<'db>(db: &'db dyn HirAnalysisDb, instance: SemanticInstance<'db>) {
         let assumptions = instance.assumptions(db);
