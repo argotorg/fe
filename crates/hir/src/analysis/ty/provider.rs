@@ -1,4 +1,5 @@
 use crate::analysis::name_resolution::Tier;
+use common::ingot::IngotKind;
 use salsa::SalsaValue;
 
 use crate::{
@@ -109,6 +110,9 @@ impl RootProviderRegistration<'_> {
     }
 }
 
+/// The root providers registered for `site`: the target's root effect for a
+/// function or contract of a user ingot. Built-in libraries (core, std)
+/// register none.
 pub fn registered_root_providers<'db>(
     db: &'db dyn HirAnalysisDb,
     site: EffectParamSite<'db>,
@@ -157,6 +161,12 @@ fn registered_root_providers_for_scope<'db>(
     site_kind: RootProviderSiteKind,
     scope: ScopeId<'db>,
 ) -> Vec<RootProviderRegistration<'db>> {
+    // Library code is never an entry: the target's capabilities reach it only
+    // through what its callers pass, so a built-in library registers no root
+    // provider.
+    if matches!(scope.ingot(db).kind(db), IngotKind::Core | IngotKind::Std) {
+        return Vec::new();
+    }
     let assumptions = PredicateListId::empty_list(db);
     let provider_ty = match site_kind {
         RootProviderSiteKind::Func => resolve_func_root_effect_ty(db, scope, assumptions),

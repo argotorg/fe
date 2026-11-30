@@ -8,9 +8,10 @@ use fe_driver::{DriverDataBase, db::DiagnosticsCollection};
 use hir::Ingot;
 use hir::analysis::name_resolution::Tier;
 use hir::analysis::ty::{
-    corelib::{resolve_core_trait, resolve_lib_type_path},
+    corelib::{resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path},
+    provider::registered_root_providers,
     trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
-    ty_check::check_func_body,
+    ty_check::{EffectParamSite, check_func_body},
 };
 use hir::hir_def::{
     Expr, HirIngot, ItemKind, LitKind, Partial, Pat,
@@ -273,6 +274,35 @@ fn solver_proves_core_abi_traits_for_u256_and_sol() {
             other => panic!("expected `{label}` to be satisfiable, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn library_functions_register_no_root_provider() {
+    let mut db = release_profile_db();
+    let url = Url::parse("file:///library_functions_register_no_root_provider.fe").unwrap();
+    let src = "pub fn f() {}\n";
+
+    let file = db.workspace().touch(&mut db, url, Some(src.to_string()));
+    let top_mod = db.top_mod(file);
+    let diags = db.run_on_top_mod(top_mod);
+    assert!(
+        diags.is_empty(),
+        "unexpected diagnostics: {}",
+        diags.format_diags(&db)
+    );
+
+    let std_func = resolve_lib_func_path(&db, top_mod.scope(), "std::evm::crypto::create2_address")
+        .expect("missing std function");
+    assert!(
+        registered_root_providers(&db, EffectParamSite::Func(std_func, None)).is_empty(),
+        "a function of std must register no root provider"
+    );
+
+    let user_func = top_mod.all_funcs(&db)[0];
+    assert!(
+        !registered_root_providers(&db, EffectParamSite::Func(user_func, None)).is_empty(),
+        "a user function registers the target's root provider"
+    );
 }
 
 #[test]
@@ -1238,6 +1268,7 @@ const LIBRARY_TRAIT_RESOLUTIONS: &[(&str, &str, &str, usize, Reason, &str)] = {
         ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"marker\", \"Copy\"]", 2, Test, "tests of `ty_is_copy`"),
         ("hir/src/analysis/ty/mod.rs", "resolve_core_trait", "&[\"ops\", \"Project\"]", 1, AuthoredFirst, "projection applies when no visible written field answers"),
         ("hir/src/analysis/ty/mod.rs", "resolve_lib_trait_path", "\"std::abi::SolCompat\"", 2, ErrorOnly, "ABI checks of `msg` and `#[abi]` fields"),
+        ("hir/src/analysis/ty/mod.rs", "resolve_lib_trait_path", "\"std::evm::TopicValue\"", 1, ErrorOnly, "the check that an `#[indexed]` event field has a topic form"),
         ("hir/src/analysis/ty/mod.rs", "presence_trait", "\"core::marker::Snapshot\"", 1, Deciding, "whether a type is a snapshot"),
         ("hir/src/analysis/ty/mod.rs", "presence_trait", "\"core::ops::StateIndex\"", 1, Deciding, "whether a type indexes state"),
         ("hir/src/analysis/ty/mod.rs", "presence_trait", "\"core::marker::Copy\"", 1, Deciding, "whether a value is copied or moved"),
@@ -1255,6 +1286,7 @@ const LIBRARY_TRAIT_RESOLUTIONS: &[(&str, &str, &str, usize, Reason, &str)] = {
         ("hir/src/analysis/ty/trait_def.rs", "resolve_core_trait", "&[\"marker\", \"Snapshot\"]", 1, Identity, "checks of written named implementations"),
         ("hir/src/analysis/ty/trait_def.rs", "resolve_core_trait", "&[\"marker\", \"Copy\"]", 1, Identity, "checks of written named implementations"),
         ("hir/src/analysis/ty/trait_def.rs", "resolve_core_trait", "&[\"ops\", \"Drop\"]", 1, Identity, "checks of written named implementations"),
+        ("hir/src/analysis/ty/trait_def.rs", "resolve_lib_trait_path", "\"std::evm::Contract\"", 1, Structural, "the compiler supplies `Contract` for every contract"),
         ("hir/src/analysis/ty/trait_resolution/generation.rs", "resolve_core_trait", "&[\"derive\", \"Derive\"]", 1, Identity, "the request machinery"),
         ("hir/src/analysis/ty/unsafe_check.rs", "resolve_core_trait", "&[\"ops\", \"ProjectField\"]", 1, Identity, "recognises the selected projector of a field selection, to find the field of the projected target"),
         ("hir/src/analysis/ty/ty_check/contract.rs", "resolve_core_trait", "&[\"abi\", \"Decode\"]", 1, ErrorOnly, "a recv message must decode"),
