@@ -1,0 +1,5 @@
+pub trait Source { type Out }
+pub struct Wrap<T> {}
+pub trait Output<A, B> { fn make() -> u256 }
+impl<T> Output<u8, T> for Wrap<T> { fn make() -> u256 { 1 } }
+impl<T: Source> Output<T::Out, T> for Wrap<T> { fn make() -> u256 { 2 } }
