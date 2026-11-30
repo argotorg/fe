@@ -2636,11 +2636,11 @@ fn select_assoc_const_candidate<'db>(
                 receiver.canonical(),
                 assumptions,
                 choices,
+                Some(name),
             ) {
+                // Only implementations of a trait that declares `name` are
+                // returned.
                 let declared = candidate.trait_(db);
-                if declared.def(db).const_(db, name).is_none() {
-                    continue;
-                }
                 // Candidate discovery proves applicability but returns the impl's
                 // binder. Recover its arguments from this receiver before the
                 // selected trait instance leaves the inference context.
@@ -3023,6 +3023,7 @@ fn find_associated_type_in_mode<'db>(
                     tier,
                     canonical_ty,
                     assumptions,
+                    None,
                     None,
                 ) {
                     let impl_ = match const_bodies {
