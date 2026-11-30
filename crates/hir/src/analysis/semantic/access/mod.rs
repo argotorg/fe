@@ -34,8 +34,8 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget, SemanticInstance,
-            SemanticInstanceKey, core_method_callee_key,
+            SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
+            SemanticInstance, SemanticInstanceKey, core_method_callee_key,
             diagnostics::{
                 BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
                 SemanticNormalizationFailure,
@@ -565,6 +565,8 @@ fn contract_bodies<'db>(
 ///   into lanes, its codec's `get` and `set`;
 /// - for each value it drops, the `Drop::drop` of each part of it whose
 ///   type implements `Drop`;
+/// - for each constant it names, the constant's body, which compile-time
+///   evaluation runs;
 /// - the bodies of a contract whose code it embeds to create it: a
 ///   high-level contract's, named by a `Contract` metadata builtin's type
 ///   argument, or a manual contract root named by a code region.
@@ -586,7 +588,20 @@ fn generated_callees<'db>(
     let body = admitted.body(db);
     let scope = instance.key(db).owner(db).scope();
     let assumptions = instance.assumptions(db);
-    let mut callees = Vec::new();
+    // Admission folds constants, so they are found before it.
+    let mut callees: Vec<_> = instance
+        .body(db)
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            SStmtKind::Assign {
+                expr: SExpr::Const(SConst::Ref(constant)),
+                ..
+            } => Some((constant.instance(db), stmt.origin)),
+            _ => None,
+        })
+        .collect();
     // Each type's drop is followed once, whichever drop reaches it first.
     let mut dropped = FxHashSet::default();
     for statement in body.blocks.iter().flat_map(|block| &block.statements) {

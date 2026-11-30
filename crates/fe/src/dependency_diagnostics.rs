@@ -545,4 +545,37 @@ mod tests {
             ],
         );
     }
+
+    // A dependency whose `const fn` passes type checking and moves a value
+    // twice, which compile-time evaluation runs without complaint.
+    const CONST_MOVES_TWICE: &str = "pub struct Token { id: u256 }\nconst fn take(_ token: own Token) {}\nconst fn moves_twice() -> usize {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n    1\n}\npub const BAD: usize = moves_twice()\npub struct Holder {}\nimpl Holder {\n    pub const BAD: usize = moves_twice()\n}\n";
+
+    #[test]
+    fn reached_dependency_const_is_analyzed() {
+        assert_reached(
+            CONST_MOVES_TWICE,
+            "move conflict in `fn moves_twice`",
+            &[
+                ("a const", "fn root() -> usize { dep::BAD }"),
+                (
+                    "an associated const",
+                    "fn root() -> usize { dep::Holder::BAD }",
+                ),
+            ],
+        );
+    }
+
+    // A constant typed by a parameter, whose body moves a value twice only on
+    // a path that a generic caller's own check cannot take.
+    #[test]
+    fn generic_dependency_const_is_analyzed() {
+        assert_reached(
+            "pub struct Token { id: usize }\nconst fn take(_ t: own Token) {}\nconst fn moves_twice() -> usize {\n    let t = Token { id: 1 }\n    take(t)\n    take(t)\n    1\n}\npub struct Wrap<const N: usize> {}\nimpl<const N: usize> Wrap<N> {\n    pub const BAD: [u8; N] = {\n        if N == 1 {\n            let _ = moves_twice()\n        }\n        [0; N]\n    }\n}\n",
+            "move conflict in `fn moves_twice`",
+            &[(
+                "a generic root",
+                "pub fn expose<const N: usize>() -> [u8; N] { dep::Wrap<N>::BAD }",
+            )],
+        );
+    }
 }
