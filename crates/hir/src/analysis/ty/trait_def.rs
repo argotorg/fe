@@ -1253,7 +1253,7 @@ pub(crate) fn impls_for_ty<'db>(
     impls_for_ty_in_tier(db, ingot, tier.in_ingot(db, ingot), ty)
 }
 
-#[salsa::tracked]
+#[salsa::tracked(cycle_initial = impls_for_ty_in_tier_cycle_initial)]
 fn impls_for_ty_in_tier<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
@@ -1289,6 +1289,20 @@ fn impls_for_ty_in_tier<'db>(
         })
         .map(|implementor| complete_impl_trait(db, implementor))
         .collect()
+}
+
+/// Recovery for an implementation lookup that is part of its own cycle, for
+/// example through a header constant such as `Arr<{ K }>`. An implementation
+/// whose header is still inside the cycle is not a candidate until the cycle
+/// converges, as for `lower_impl_trait_header`.
+fn impls_for_ty_in_tier_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _ingot: Ingot<'db>,
+    _tier: Tier,
+    _ty: Canonical<TyId<'db>>,
+) -> Vec<ImplementorId<'db>> {
+    Vec::new()
 }
 
 /// The body that gives a constant its value for a selected implementation.
