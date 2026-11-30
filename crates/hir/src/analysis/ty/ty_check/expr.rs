@@ -6345,6 +6345,7 @@ impl<'db> TyChecker<'db> {
                         primary: expr.span(self.body()).into(),
                         cands,
                         required_by: None,
+                        implementations: thin_vec::ThinVec::new(),
                     });
                     return ExprProp::invalid(self.db);
                 }
