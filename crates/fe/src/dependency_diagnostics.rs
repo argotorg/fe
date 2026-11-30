@@ -578,4 +578,34 @@ mod tests {
             )],
         );
     }
+
+    // A dependency whose implementation of its trait for the EVM root effect
+    // passes type checking and moves a value twice.
+    const ROOT_EFFECT_MOVES_TWICE: &str = "use std::evm::Evm\npub trait Probe {\n    fn probe(self) -> u256\n}\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\nimpl Probe for Evm {\n    fn probe(self) -> u256 {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        0\n    }\n}\n";
+
+    #[test]
+    fn reached_dependency_root_effect_is_analyzed() {
+        assert_reached(
+            ROOT_EFFECT_MOVES_TWICE,
+            "move conflict in `fn probe`",
+            &[
+                (
+                    "a test",
+                    "#[test]\nfn root() uses (probe: dep::Probe) {\n    let _ = probe.probe()\n}",
+                ),
+                (
+                    "main",
+                    "pub fn main() uses (probe: dep::Probe) {\n    let _ = probe.probe()\n}",
+                ),
+                (
+                    "a manual contract root",
+                    "#[contract_runtime(Probed)]\nfn root() uses (probe: dep::Probe) {\n    let _ = probe.probe()\n}",
+                ),
+                (
+                    "a contract",
+                    "msg ProbeMsg {\n    #[selector = 0x01]\n    Probe {} -> u256,\n}\npub contract Probed {\n    recv ProbeMsg {\n        Probe {} -> u256 uses (probe: dep::Probe) {\n            probe.probe()\n        }\n    }\n}",
+                ),
+            ],
+        );
+    }
 }

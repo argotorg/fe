@@ -435,11 +435,31 @@ fn collect_semantic_access_with_blocked<'db>(
         }
     }
     // Each instance carries the call in the module's own code that reached
-    // it, `None` for the module's own bodies.
+    // it, `None` for the module's own bodies. A build enters an entry with
+    // the target's root effect providing its effects, which may select other
+    // implementations than its identity instance does.
     let mut pending: VecDeque<_> = owners
         .into_iter()
-        .map(|owner| {
-            let key = identity_semantic_instance_key(db, owner);
+        .flat_map(|owner| {
+            let entry = match owner {
+                BodyOwner::Func(func, None) => {
+                    func.is_main_entry(db)
+                        || func.is_test(db)
+                        || func.is_exported(db)
+                        || func.manual_contract_root_attr(db).is_some()
+                }
+                BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => true,
+                BodyOwner::Func(..)
+                | BodyOwner::Const(_)
+                | BodyOwner::AnonConstBody { .. }
+                | BodyOwner::Closure { .. } => false,
+            };
+            let root = entry
+                .then(|| root_semantic_instance_key(db, owner).ok())
+                .flatten();
+            iter::once(identity_semantic_instance_key(db, owner)).chain(root)
+        })
+        .map(|key| {
             (
                 SemanticInstance::new(db, key),
                 None::<SemanticDiagnosticSpan>,
