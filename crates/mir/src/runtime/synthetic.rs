@@ -1,6 +1,6 @@
 use common::compilation::Target;
 use cranelift_entity::EntityRef;
-use hir::analysis::semantic::SemOrigin;
+use hir::analysis::semantic::{SemOrigin, SemanticInstance, trait_method_callee_key};
 use hir::analysis::ty::AddressSpace;
 use hir::{
     analysis::ty::{
@@ -48,7 +48,7 @@ use crate::{
                 top_level_class_for_ty_in_env,
             },
         },
-        package::resolve_trait_runtime_instance,
+        package::runtime_instance_for_semantic,
     },
 };
 
@@ -1666,7 +1666,11 @@ fn resolve_sol_decoder_new<'db>(
     let abi_ty = sol_abi_ty(db, scope)?;
     let abi_trait = resolve_core_trait(db, scope, &["abi", "Abi"])?;
     let inst = TraitInstId::new_simple(db, abi_trait, vec![abi_ty]);
-    resolve_trait_runtime_instance(db, scope, inst, "decoder_new", vec![]).ok()
+    let key = trait_method_callee_key(db, scope, inst, "decoder_new", &[]).ok()?;
+    Some(runtime_instance_for_semantic(
+        db,
+        SemanticInstance::new(db, key),
+    ))
 }
 
 fn sol_abi_ty<'db>(

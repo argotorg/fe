@@ -630,4 +630,53 @@ mod tests {
             ],
         );
     }
+
+    // A dependency whose ABI codecs pass type checking and move a value
+    // twice.
+    const CODECS_MOVE_TWICE: &str = "use core::abi::{AbiDecoder, AbiFrame, AbiSize, ByteInput, Decode, Encode}\nuse std::abi::Sol\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub struct Arg {}\nimpl AbiSize for Arg {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Decode<Sol> for Arg {\n    fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        Arg {}\n    }\n}\nimpl Encode<Sol> for Arg {\n    fn encode(self, _ out: AbiFrame) {\n        out.store_word(at: 0, value: 1)\n    }\n}\npub struct Ret {}\nimpl AbiSize for Ret {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Decode<Sol> for Ret {\n    fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {\n        Ret {}\n    }\n}\nimpl Encode<Sol> for Ret {\n    fn encode(self, _ out: AbiFrame) {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        out.store_word(at: 0, value: 1)\n    }\n}\n";
+
+    #[test]
+    fn reached_dependency_contract_codec_is_analyzed() {
+        assert_reached(
+            CODECS_MOVE_TWICE,
+            "move conflict in `fn encode`",
+            &[(
+                "a recv result",
+                "msg ProbeMsg {\n    #[selector = 0x01]\n    Get {} -> dep::Ret,\n}\npub contract Probed {\n    recv ProbeMsg {\n        Get {} -> dep::Ret {\n            dep::Ret {}\n        }\n    }\n}",
+            )],
+        );
+        assert_reached(
+            CODECS_MOVE_TWICE,
+            "move conflict in `fn decode_payload`",
+            &[
+                (
+                    "a recv argument",
+                    "msg ProbeMsg {\n    #[selector = 0x01]\n    Put { arg: dep::Arg },\n}\npub contract Probed {\n    recv ProbeMsg {\n        Put { arg } {}\n    }\n}",
+                ),
+                (
+                    "an init argument",
+                    "pub contract Probed {\n    init(arg: dep::Arg) {}\n}",
+                ),
+            ],
+        );
+        // A message the dependency declares decodes its fields with the
+        // dependency's `Decode`, which neither the root's own items nor its
+        // recv arm's calls name.
+        assert_reached(
+            &format!(
+                "{CODECS_MOVE_TWICE}pub msg ProbeMsg {{\n    #[selector = 0x01]\n    Put {{ arg: Arg }},\n}}\npub contract Probed {{\n    recv ProbeMsg {{\n        Put {{ arg }} {{}}\n    }}\n}}\n"
+            ),
+            "move conflict in `fn decode_payload`",
+            &[
+                (
+                    "a recv argument of a dependency's message",
+                    "pub contract Root {\n    recv dep::ProbeMsg {\n        Put { arg } {}\n    }\n}",
+                ),
+                (
+                    "a recv argument of a dependency's contract",
+                    "use std::evm::{Create, Evm}\nfn root() uses (evm: mut Evm) {\n    let _ = evm.create2<dep::Probed>(value: Wei::zero(), args: (), salt: 0)\n}",
+                ),
+            ],
+        );
+    }
 }

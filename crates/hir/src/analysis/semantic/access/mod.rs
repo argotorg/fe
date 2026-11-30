@@ -18,7 +18,7 @@ mod trust;
 
 use std::{collections::VecDeque, fmt, iter};
 
-use common::diagnostics::CompleteDiagnostic;
+use common::{compilation::Target, diagnostics::CompleteDiagnostic};
 use cranelift_entity::EntityRef;
 use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
@@ -35,7 +35,8 @@ use crate::{
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
             SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
-            SemanticInstance, SemanticInstanceKey, core_method_callee_key,
+            SemanticInstance, SemanticInstanceKey, contract_init_decode_key,
+            core_method_callee_key,
             diagnostics::{
                 BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
                 SemanticNormalizationFailure,
@@ -46,7 +47,8 @@ use crate::{
                 NStatementKind, NormalizedBody, SemanticBodyAdmission, normalize_semantic_body,
                 runtime_semantic_body_admission, semantic_body_admission,
             },
-            panic_payload_revert_key, root_semantic_instance_key,
+            panic_payload_revert_key, recv_arm_decode_args_key, recv_arm_return_value_key,
+            root_semantic_instance_key,
         },
         ty::{
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
@@ -591,6 +593,9 @@ fn contract_bodies<'db>(
 /// - for each `panic_with_value` of a concrete payload, the function that
 ///   reverts with it (a generic payload's is found in each concrete
 ///   instance);
+/// - for a contract's init, the `Decode` of its arguments, and for a recv
+///   arm, the `decode_runtime_args` that decodes its message and the
+///   `ContractHost::return_value` that encodes its result;
 /// - the bodies of a contract whose code it embeds to create it: a
 ///   high-level contract's, named by a `Contract` metadata builtin's type
 ///   argument, or a manual contract root named by a code region.
@@ -656,6 +661,36 @@ fn generated_callees<'db>(
                 Some((key, SemOrigin::Expr(ExprId::new(idx))))
             }),
     );
+    // Only the EVM builds contracts.
+    if db.compilation_settings().target(db) == Target::Evm {
+        let owner = instance.key(db).owner(db);
+        let boundary = match owner {
+            BodyOwner::ContractInit { contract } => vec![contract_init_decode_key(db, contract)],
+            BodyOwner::ContractRecvArm {
+                contract,
+                recv_idx,
+                arm_idx,
+            } => contract
+                .recv(db, recv_idx)
+                .and_then(|recv| recv.arm(db, arm_idx))
+                .map_or_else(Vec::new, |arm| {
+                    vec![
+                        recv_arm_decode_args_key(db, arm),
+                        recv_arm_return_value_key(db, arm),
+                    ]
+                }),
+            BodyOwner::Func(..)
+            | BodyOwner::Const(_)
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::Closure { .. } => Vec::new(),
+        };
+        callees.extend(
+            boundary
+                .into_iter()
+                .filter_map(|key| key.ok().flatten())
+                .map(|key| (key, SemOrigin::Body(owner))),
+        );
+    }
     // Each type's drop is followed once, whichever drop reaches it first.
     let mut dropped = FxHashSet::default();
     for statement in body.blocks.iter().flat_map(|block| &block.statements) {
