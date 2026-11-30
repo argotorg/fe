@@ -8,9 +8,10 @@ use fe_driver::{DriverDataBase, db::DiagnosticsCollection};
 use hir::Ingot;
 use hir::analysis::name_resolution::Tier;
 use hir::analysis::ty::{
-    corelib::{resolve_core_trait, resolve_lib_type_path},
+    corelib::{resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path},
+    provider::registered_root_providers,
     trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
-    ty_check::check_func_body,
+    ty_check::{EffectParamSite, check_func_body},
 };
 use hir::hir_def::{
     Expr, HirIngot, ItemKind, LitKind, Partial, Pat,
@@ -273,6 +274,35 @@ fn solver_proves_core_abi_traits_for_u256_and_sol() {
             other => panic!("expected `{label}` to be satisfiable, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn library_functions_register_no_root_provider() {
+    let mut db = release_profile_db();
+    let url = Url::parse("file:///library_functions_register_no_root_provider.fe").unwrap();
+    let src = "pub fn f() {}\n";
+
+    let file = db.workspace().touch(&mut db, url, Some(src.to_string()));
+    let top_mod = db.top_mod(file);
+    let diags = db.run_on_top_mod(top_mod);
+    assert!(
+        diags.is_empty(),
+        "unexpected diagnostics: {}",
+        diags.format_diags(&db)
+    );
+
+    let std_func = resolve_lib_func_path(&db, top_mod.scope(), "std::evm::crypto::create2_address")
+        .expect("missing std function");
+    assert!(
+        registered_root_providers(&db, EffectParamSite::Func(std_func, None)).is_empty(),
+        "a function of std must register no root provider"
+    );
+
+    let user_func = top_mod.all_funcs(&db)[0];
+    assert!(
+        !registered_root_providers(&db, EffectParamSite::Func(user_func, None)).is_empty(),
+        "a user function registers the target's root provider"
+    );
 }
 
 #[test]
