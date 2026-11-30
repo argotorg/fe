@@ -16,12 +16,15 @@ pub use wasm::{
 #[cfg(feature = "wasm")]
 pub use wasm_tests::{WasmTestModule, emit_test_wasm};
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    slice,
+};
 
 #[cfg(feature = "cranelift")]
 use lower_runtime::{HostState, NativePanics};
 
-use common::ingot::Ingot;
+use common::{diagnostics::CompleteDiagnostic, ingot::Ingot};
 use driver::DriverDataBase;
 #[cfg(feature = "cranelift")]
 use hir::analysis::ty::ty_def::{PrimTy, TyBase, TyData, TyId};
@@ -97,6 +100,25 @@ impl std::fmt::Display for LowerError {
 }
 
 impl std::error::Error for LowerError {}
+
+impl LowerError {
+    /// The analysis diagnostic of a body that lowering refused.
+    pub fn diagnostic(&self) -> Option<&CompleteDiagnostic> {
+        match self {
+            LowerError::RuntimeLower(err) => err.diagnostic(),
+            LowerError::Unsupported(_) | LowerError::Internal(_) => None,
+        }
+    }
+
+    /// The error as text: a refused body's diagnostic as analysis errors are
+    /// formatted, or else the error's message.
+    pub fn format(&self, db: &DriverDataBase) -> String {
+        match self.diagnostic() {
+            Some(diagnostic) => db.format_complete_diagnostics(slice::from_ref(diagnostic)),
+            None => self.to_string(),
+        }
+    }
+}
 
 impl From<mir::LowerError> for LowerError {
     fn from(err: mir::LowerError) -> Self {

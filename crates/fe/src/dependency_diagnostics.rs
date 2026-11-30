@@ -32,12 +32,19 @@ enum DependencyIssue<'db> {
         hir: DiagnosticsCollection<'db>,
         mir: Vec<CompleteDiagnostic>,
     },
+    /// The analysis of the dependency's bodies the roots reach.
+    Reached {
+        url: Url,
+        mir: Vec<CompleteDiagnostic>,
+    },
 }
 
 impl DependencyIssue<'_> {
     fn format(&self, db: &DriverDataBase, out: &mut String) {
         let url = match self {
-            Self::MissingSourceFiles(url) | Self::Diagnostics { url, .. } => url,
+            Self::MissingSourceFiles(url)
+            | Self::Diagnostics { url, .. }
+            | Self::Reached { url, .. } => url,
         };
         append_dependency_header(db, url, out);
         match self {
@@ -51,6 +58,9 @@ impl DependencyIssue<'_> {
                 if !mir.is_empty() {
                     out.push_str(&db.format_complete_diagnostics(mir));
                 }
+            }
+            DependencyIssue::Reached { mir, .. } => {
+                out.push_str(&db.format_complete_diagnostics(mir));
             }
         }
         if !out.ends_with('\n') {
@@ -287,6 +297,130 @@ impl<'db> CompilationDiagnostics<'db> {
     }
 }
 
+/// Splits the analysis diagnostics of a compilation of `root`'s code: an
+/// error in a dependency body the compilation reaches is the dependency's,
+/// and the rest are the root's own.
+fn split_reached<'db>(
+    db: &'db DriverDataBase,
+    root: Ingot<'db>,
+    mir: Vec<CompleteDiagnostic>,
+) -> (Vec<CompleteDiagnostic>, DependencyIssues<'db>) {
+    let mut own = Vec::new();
+    let mut reached = BTreeMap::<Url, Vec<CompleteDiagnostic>>::new();
+    for diag in mir {
+        match diag
+            .primary_span()
+            .map(|span| db.top_mod(span.file).ingot(db))
+        {
+            Some(ingot) if ingot != root => {
+                reached
+                    .entry(ingot.base(db).clone())
+                    .or_default()
+                    .push(diag);
+            }
+            _ => own.push(diag),
+        }
+    }
+    let issues = reached
+        .into_iter()
+        .map(|(url, mir)| DependencyIssue::Reached { url, mir })
+        .collect();
+    (own, DependencyIssues { issues })
+}
+
+/// Writes an error that lowering `root`'s code met to standard error. A body
+/// that lowering refused because it fails its analysis is written as the
+/// analysis's errors are, under its dependency if it is in one; any other
+/// error follows `context`.
+pub(crate) fn emit_lowering_error<'db>(
+    db: &'db DriverDataBase,
+    root: Ingot<'db>,
+    context: &str,
+    err: &codegen::LowerError,
+) {
+    let Some(diagnostic) = err.diagnostic() else {
+        eprintln!("Error: {context}: {err}");
+        return;
+    };
+    let (own, dependencies) = split_reached(db, root, vec![diagnostic.clone()]);
+    db.emit_complete_diagnostics(&own);
+    if !dependencies.is_empty() {
+        eprint!("{}", dependencies.format(db));
+    }
+}
+
+/// Formats an error that lowering `root`'s code met: a body that lowering
+/// refused because it fails its analysis as the analysis's errors are
+/// formatted, under its dependency if it is in one, and any other error as
+/// it displays.
+pub(crate) fn format_lowering_error<'db>(
+    db: &'db DriverDataBase,
+    root: Ingot<'db>,
+    err: &codegen::LowerError,
+) -> String {
+    let Some(diagnostic) = err.diagnostic() else {
+        return err.to_string();
+    };
+    let (own, dependencies) = split_reached(db, root, vec![diagnostic.clone()]);
+    let mut out = db.format_complete_diagnostics(&own);
+    if !dependencies.is_empty() {
+        out.push_str(&dependencies.format(db));
+    }
+    out
+}
+
+/// Why a driver could not compile code: lowering failed, or a step after it.
+pub(crate) enum CompileError {
+    Lowering(codegen::LowerError),
+    Other(String),
+}
+
+impl From<codegen::LowerError> for CompileError {
+    fn from(err: codegen::LowerError) -> Self {
+        Self::Lowering(err)
+    }
+}
+
+impl From<mir::LowerError> for CompileError {
+    fn from(err: mir::LowerError) -> Self {
+        Self::Lowering(err.into())
+    }
+}
+
+impl From<String> for CompileError {
+    fn from(err: String) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl CompileError {
+    /// The error as `format_lowering_error` formats a body lowering
+    /// refused, which needs no context, or else after `context`.
+    pub(crate) fn format<'db>(
+        &self,
+        db: &'db DriverDataBase,
+        root: Ingot<'db>,
+        context: &str,
+    ) -> String {
+        match self {
+            Self::Lowering(err) if err.diagnostic().is_some() => {
+                format_lowering_error(db, root, err)
+            }
+            Self::Lowering(err) => format!("{context}: {err}"),
+            Self::Other(err) => format!("{context}: {err}"),
+        }
+    }
+
+    /// Writes the error to standard error, as `emit_lowering_error` does.
+    #[cfg(any(feature = "sp1", feature = "wasm"))]
+    pub(crate) fn emit<'db>(&self, db: &'db DriverDataBase, root: Ingot<'db>, context: &str) {
+        match self {
+            Self::Lowering(err) => emit_lowering_error(db, root, context, err),
+            Self::Other(err) => eprintln!("Error: {context}: {err}"),
+        }
+    }
+}
+
 fn ingot_modules<'db>(db: &'db DriverDataBase, ingot: Ingot<'db>) -> Vec<TopLevelMod<'db>> {
     hir::lower::module_tree(db, ingot).all_modules().collect()
 }
@@ -314,7 +448,7 @@ mod tests {
     use driver::DriverDataBase;
     use url::Url;
 
-    use super::CompilationDiagnostics;
+    use super::{CompilationDiagnostics, CompileError};
 
     fn db_with_source_dependency(
         root_source: &str,
@@ -678,5 +812,33 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    // A compilation reports an error in a body it reaches before lowering
+    // anything. Lowering checks each body it lowers all the same, and
+    // refuses one that fails: the refusal is printed as the body's error,
+    // under its dependency, with no other context.
+    #[test]
+    fn refused_dependency_body_is_formatted_under_its_dependency() {
+        let (db, root_url) = db_with_source_dependency(
+            "pub contract Probed {\n    init(arg: dep::Arg) {}\n}",
+            "dep",
+            CODECS_MOVE_TWICE,
+        );
+        let root_file = db.workspace().get(&db, &root_url).unwrap();
+        let top_mod = db.top_mod(root_file);
+        let err = codegen::emit_module_sonatina_ir(&db, top_mod)
+            .expect_err("lowering refuses `Arg`'s `decode_payload`");
+        let formatted =
+            CompileError::from(err).format(&db, top_mod.ingot(&db), "Failed to compile");
+        for expected in [
+            "Dependency: dep (version: 1.0.0)",
+            "move conflict in `fn decode_payload`",
+            "src/lib.fe:14:14",
+        ] {
+            assert!(formatted.contains(expected), "{formatted}");
+        }
+        assert!(!formatted.contains("Failed to compile"), "{formatted}");
+        assert!(!formatted.contains("MIR lowering failed"), "{formatted}");
     }
 }

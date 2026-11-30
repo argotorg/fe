@@ -1,4 +1,6 @@
-use common::{compilation::Target, indexmap::IndexMap, ingot::IngotKind};
+use common::{
+    compilation::Target, diagnostics::CompleteDiagnostic, indexmap::IndexMap, ingot::IngotKind,
+};
 use hir::analysis::ty::AddressSpace;
 use hir::semantic::{RecvArmAbiInfo, RecvArmView};
 use hir::{
@@ -65,12 +67,26 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum LowerError {
     Unsupported(String),
+    /// A body fails the analysis that lowering requires; the analysis's
+    /// diagnostic.
+    Analysis(CompleteDiagnostic),
+}
+
+impl LowerError {
+    /// The analysis diagnostic of a body that lowering refused.
+    pub fn diagnostic(&self) -> Option<&CompleteDiagnostic> {
+        match self {
+            LowerError::Analysis(diagnostic) => Some(diagnostic),
+            LowerError::Unsupported(_) => None,
+        }
+    }
 }
 
 impl std::fmt::Display for LowerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LowerError::Unsupported(message) => write!(f, "{message}"),
+            LowerError::Analysis(diagnostic) => write!(f, "{}", diagnostic.message),
         }
     }
 }
@@ -2756,6 +2772,7 @@ fn wrap_runtime_lowering_error<'db>(
             "MIR lowering failed: unsupported while lowering `{}`: {message}",
             runtime_instance_display_name(db, instance)
         )),
+        LowerError::Analysis(_) => err,
     }
 }
 

@@ -13,7 +13,9 @@ use mir::build_runtime_package;
 use url::Url;
 
 use crate::BuildBackend;
-use crate::dependency_diagnostics::CompilationDiagnostics;
+use crate::dependency_diagnostics::{
+    CompilationDiagnostics, emit_lowering_error, format_lowering_error,
+};
 use crate::report::{
     copy_input_into_report, create_dir_all_utf8, create_report_staging_dir, enable_panic_report,
     normalize_report_out_path, tar_gz_dir, write_report_meta,
@@ -504,7 +506,12 @@ fn dump_module_mir(db: &DriverDataBase, top_mod: TopLevelMod<'_>) {
             println!("=== Runtime Package for module ===");
             print!("{package:#?}");
         }
-        Err(err) => eprintln!("failed to build runtime package: {err}"),
+        Err(err) => emit_lowering_error(
+            db,
+            top_mod.ingot(db),
+            "failed to build runtime package",
+            &err.into(),
+        ),
     }
 }
 
@@ -539,7 +546,7 @@ fn write_check_artifacts(db: &DriverDataBase, top_mod: TopLevelMod<'_>, report: 
             write_report_file(
                 report,
                 "artifacts/runtime_package_error.txt",
-                &format!("{err}"),
+                &format_lowering_error(db, top_mod.ingot(db), &err.into()),
             );
         }
     }
