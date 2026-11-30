@@ -1,0 +1,44 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/impl_trait_conflict_open_header.fe
+---
+error[5-0001]: conflicting trait implementations
+   ┌─ impl_trait_conflict_open_header.fe:10:27
+   │
+10 │ impl<T> Output<u8, T> for Wrap<T> {}
+   │                           ^^^^^^^ this trait implementation
+11 │ impl<T: Source> Output<T::Out, T> for Wrap<T> {}
+   │                                       ------- conflicts with this trait implementation
+   │
+   = the headers may overlap: an unresolved associated type or constant keeps them from being proved disjoint
+
+error[5-0001]: conflicting trait implementations
+   ┌─ impl_trait_conflict_open_header.fe:15:40
+   │
+15 │ impl<T: Source> Swapped<T::Out, T> for Wrap<T> {}
+   │                                        ^^^^^^^ this trait implementation
+16 │ impl<T> Swapped<u8, T> for Wrap<T> {}
+   │                            ------- conflicts with this trait implementation
+   │
+   = the headers may overlap: an unresolved associated type or constant keeps them from being proved disjoint
+
+error[5-0001]: conflicting trait implementations
+   ┌─ impl_trait_conflict_open_header.fe:20:27
+   │
+20 │ impl<T> Later<u32, T> for Wrap<T> {}
+   │                           ^^^^^^^ this trait implementation
+21 │ impl<T: Source> Later<T::Out, T> for Wrap<T> {}
+   │                                      ------- conflicts with this trait implementation
+   │
+   = the headers may overlap: an unresolved associated type or constant keeps them from being proved disjoint
+
+error[5-0001]: conflicting trait implementations
+   ┌─ impl_trait_conflict_open_header.fe:28:38
+   │
+28 │ impl<T: HasN> Sized3<[u8; T::N]> for Wrap<T> {}
+   │                                      ^^^^^^^ this trait implementation
+29 │ impl<T> Sized3<[u8; 3]> for Wrap<T> {}
+   │                             ------- conflicts with this trait implementation
+   │
+   = the headers may overlap: an unresolved associated type or constant keeps them from being proved disjoint

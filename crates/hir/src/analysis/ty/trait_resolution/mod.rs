@@ -35,8 +35,9 @@ mod table_solver;
 
 pub(in crate::analysis::ty) use component_walk::component_path_goal;
 pub(crate) use table_solver::{
-    answering_assumption, assumption_matcher, common_choice_goal, match_chosen_header,
-    match_header_args, match_header_args_possible, match_prepared_header, match_prepared_type,
+    answering_assumption, assumption_matcher, common_choice_goal, header_may_be_open,
+    match_chosen_header, match_header_args, match_header_args_possible, match_prepared_header,
+    match_prepared_type,
 };
 
 pub(crate) const TRAIT_SOLVER_ROOT_ANSWER_LIMIT: usize = 2;

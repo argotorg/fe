@@ -1788,6 +1788,7 @@ pub enum TraitLowerDiag<'db> {
     ConflictTraitImpl {
         primary: ImplTrait<'db>,
         conflict_with: ImplTrait<'db>,
+        possible: bool,
     },
     ExternalTraitForExternalType(ImplTrait<'db>),
     UnsafeLocalBoundBlanketImpl(ImplTrait<'db>),

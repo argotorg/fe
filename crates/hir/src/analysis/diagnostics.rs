@@ -6440,6 +6440,7 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
             Self::ConflictTraitImpl {
                 primary,
                 conflict_with,
+                possible,
             } => CompleteDiagnostic {
                 severity: Severity::Error,
                 message: "conflicting trait implementations".to_string(),
@@ -6455,7 +6456,14 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
                         span: conflict_with.span().ty().resolve(db),
                     },
                 ],
-                notes: vec![],
+                notes: if *possible {
+                    vec![
+                        "the headers may overlap: an unresolved associated type or constant keeps them from being proved disjoint"
+                            .to_string(),
+                    ]
+                } else {
+                    vec![]
+                },
                 error_code,
             },
 

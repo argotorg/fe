@@ -189,6 +189,15 @@ fn has_open_const<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     open.open
 }
 
+/// Whether a header argument holds an unresolved projection or a constant
+/// whose value is not known, so that failing to unify does not prove the
+/// header disjoint from another.
+pub(crate) fn header_may_be_open<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId<'db>) -> bool {
+    inst.args(db)
+        .iter()
+        .any(|&ty| ty.has_projection(db) || has_open_const(db, ty))
+}
+
 fn compare_headers<'db, U: UnificationStore<'db>>(
     db: &'db dyn HirAnalysisDb,
     table: &mut UnificationTableBase<'db, U>,
