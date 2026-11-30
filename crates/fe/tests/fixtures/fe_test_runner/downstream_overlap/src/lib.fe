@@ -1,0 +1,5 @@
+use lib::{Source, Wrap, Output}
+struct Mine {}
+impl Source for Mine { type Out = u8 }
+#[test]
+fn which() { assert(<Wrap<Mine> as Output<u8, Mine>>::make() == 1) }

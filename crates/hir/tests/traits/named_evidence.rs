@@ -2706,6 +2706,9 @@ fn named_outputs_agree_at_the_overlap_under_both_declarations_bounds() {
                 "named implementation changes a type-readable associated constant",
             ),
         ] {
+            // `Extra` holds for `Item` only through a choice, so the two ordinary
+            // implementations stay disjoint to ordinary coherence; the named one is
+            // still compared with the second at their common application.
             let source = format!(
                 r#"
 trait Source {{ type Out }}
@@ -2717,7 +2720,7 @@ impl<T: Source + Extra> Output<{projected}> for Wrap<T> {{ {changed} }}
 impl<T: Source<Out = u8>> Output<{projected}> for Wrap<T> as Named {{ {agreed} }}
 struct Item {{}}
 impl Source for Item {{ type Out = u8 }}
-impl Extra for Item {{}}
+impl Extra for Item as FakeExtra {{}}
 "#
             );
             let mut db = HirAnalysisTestDb::default();
@@ -2732,6 +2735,27 @@ impl Extra for Item {{}}
             assert!(
                 diagnostics(&source.replace(changed, agreed)).is_empty(),
                 "{source}"
+            );
+
+            // With an ordinary `impl Extra for Item`, the two ordinary
+            // implementations overlap and both facts are reported.
+            let coherent_extra = source.replace(
+                "impl Extra for Item as FakeExtra {}",
+                "impl Extra for Item {}",
+            );
+            let mut db = HirAnalysisTestDb::default();
+            let file = db.new_stand_alone("overlapping_outputs.fe".into(), &coherent_extra);
+            let (module, _) = db.top_mod(file);
+            let mut messages = fe_hir::analysis::initialize_analysis_pass()
+                .run_on_module(&db, module)
+                .into_iter()
+                .map(|diagnostic| diagnostic.to_complete(&db).message)
+                .collect::<Vec<_>>();
+            messages.sort();
+            assert_eq!(
+                messages,
+                vec!["conflicting trait implementations", expected],
+                "{coherent_extra}"
             );
         }
     }
