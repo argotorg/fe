@@ -787,6 +787,10 @@ fn all_unmapped_observability(
     }
 }
 
+/// Lowers `package` to a Sonatina module. Its instructions carry no
+/// frontend origins: those are recorded only for the trace views, by
+/// `emit_observable_module_trace_facts` and
+/// `emit_observable_ingot_trace_facts`.
 pub fn compile_runtime_package_sonatina(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
@@ -1700,6 +1704,7 @@ impl<'db> IsolatedObjectCompiler<'db, '_> {
             self.db,
             &isolated,
             &external_code,
+            self.trace_owner.is_some(),
         )?;
         debug_ensure_module_sonatina_ir_valid(&module)?;
         // Each isolated module has its own IDs. Keep pre/post-opt facts and

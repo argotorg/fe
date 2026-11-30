@@ -197,10 +197,14 @@ pub(super) fn compile_runtime_package_sonatina(
 /// resolve to that data. The embedded object's functions are not part of this
 /// module, so module-wide optimizations over the embedding object cannot change
 /// the code that gets embedded.
+///
+/// With `origins`, each instruction records the runtime MIR statement it
+/// lowers, for trace views.
 pub(super) fn compile_runtime_package_sonatina_with_external_code(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
     external_code: &[((String, mir::RuntimeSectionName), Vec<u8>)],
+    origins: bool,
 ) -> Result<Module, LowerError> {
     let isa = super::create_evm_isa();
     let builder = ModuleBuilder::new(ModuleCtx::new(&isa));
@@ -212,6 +216,7 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
         &[],
         &[],
         NativePanics::Trap,
+        origins,
     )?;
     lowerer.declare_functions()?;
     lowerer.lower_const_regions()?;
@@ -323,6 +328,7 @@ where
         fixed_symbols,
         adapters,
         panics,
+        false,
     )?;
     lowerer.declare_functions()?;
     lowerer.lower_const_regions()?;
@@ -353,9 +359,13 @@ struct ModuleLowerer<'db, 'a, I: 'static> {
     /// Exports that a wrapper stands in for: private, under their own symbol.
     adapted: FxHashSet<mir::RuntimeInstance<'db>>,
     panics: NativePanics,
+    /// Whether each instruction records the runtime MIR statement it lowers
+    /// (its frontend origin). Only trace views read them.
+    origins: bool,
 }
 
 impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         db: &'db DriverDataBase,
         builder: ModuleBuilder,
@@ -364,6 +374,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         fixed_symbols: &[(RuntimeInstance<'db>, &str)],
         adapters: &[WasmAdapter<'db>],
         panics: NativePanics,
+        origins: bool,
     ) -> Result<Self, LowerError> {
         // HIR and MIR lay memory out with the compilation target's `usize`,
         // so the backend's addresses must be as wide.
@@ -442,6 +453,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             const_bytes: FxHashMap::default(),
             adapted: adapters.iter().map(|adapter| adapter.instance).collect(),
             panics,
+            origins,
         })
     }
 
@@ -1621,10 +1633,12 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     )
                     .wrap(err)
                 })?;
-                self.attach_origin_to_new_insts(
-                    watermark,
-                    self.runtime_stmt_origin(block_id, stmt_idx),
-                );
+                if self.module.origins {
+                    self.attach_origin_to_new_insts(
+                        watermark,
+                        self.runtime_stmt_origin(block_id, stmt_idx),
+                    );
+                }
                 if matches!(lowered, Lowered::Terminated) {
                     self.pending_enum_proof = None;
                     terminated = true;
@@ -1648,9 +1662,16 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 )
                 .wrap(err)
             })?;
-            self.attach_origin_to_new_insts(watermark, self.runtime_terminator_origin(block_id));
+            if self.module.origins {
+                self.attach_origin_to_new_insts(
+                    watermark,
+                    self.runtime_terminator_origin(block_id),
+                );
+            }
         }
-        self.attribute_single_user_shared_helpers();
+        if self.module.origins {
+            self.attribute_single_user_shared_helpers();
+        }
         self.fb.seal_all();
         self.drop_dead_index_accesses();
         self.fb.finish();
@@ -1715,6 +1736,10 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         &mut self,
         build: impl FnOnce(&mut Self) -> Result<BlockId, LowerError>,
     ) -> Result<BlockId, LowerError> {
+        // A helper's instructions are tracked only to attribute them.
+        if !self.module.origins {
+            return build(self);
+        }
         let watermark = self.inst_watermark();
         let block = build(self)?;
         let insts = (watermark..self.fb.func.dfg.num_insts())
@@ -1735,6 +1760,9 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
 
     /// Record that the statement currently being lowered jumps to `block`.
     fn request_shared_helper(&mut self, block: BlockId) {
+        if !self.module.origins {
+            return;
+        }
         let &index = self
             .shared_helper_index_by_block
             .get(&block)
