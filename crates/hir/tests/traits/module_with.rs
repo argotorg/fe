@@ -2190,3 +2190,34 @@ pub contract Receiver {{
     assert!(diagnostics(&source("")).is_empty());
     assert!(diagnostics(&source("impl Gate for u256 {}")).is_empty());
 }
+
+/// The constant reads the operand's trait through a method call, which looks up
+/// the implementations of its receiver's type, instead of through a path that
+/// reads an associated constant. The implementation header `Arr<{ K }>` needs
+/// the value of `K`, and `K` needs the implementations of `Arr<70>`: the lookup
+/// that meets itself ends the cycle, and the operand is refused as for a path.
+#[test]
+fn a_header_constant_that_asks_its_own_operand_by_a_method_call_is_refused_at_the_operand() {
+    let source = r#"
+pub struct Arr<const N: u256> {}
+pub trait Size { const fn size(self) -> u256 }
+pub impl Size for Arr<70> as S70 { const fn size(self) -> u256 { 70 } }
+pub mod outer {
+    use super::*
+    with (S70)
+    pub mod m {
+        use super::*
+        with (<Arr<70> as Size>)
+        pub const K: u256 = Arr<70> {}.size()
+        impl Size for Arr<{ K }> { const fn size(self) -> u256 { 100 } }
+    }
+}
+"#;
+    assert_eq!(
+        located(source),
+        [
+            ("2-0022".to_string(), "<Arr<70> as Size>".to_string()),
+            ("8-0138".to_string(), "Arr<{ K }>".to_string()),
+        ]
+    );
+}
