@@ -3,12 +3,13 @@
 use crate::{
     analysis::ty::{
         method_cmp::{compare_impl_method, method_param_correspondence},
+        normalize::normalize_ty,
         trait_lower::{
             ImplSelfKey, collect_trait_impls, complete_impl_trait, complete_selected_impl,
             lower_impl_trait_header,
         },
         trait_resolution::{GoalSatisfiability, PredicateListId, Selection},
-        ty_check::BodyOwner,
+        ty_check::{BodyOwner, diag_depends_on_param_instantiation, infer_body},
     },
     hir_def::{
         Body, Contract, Func, GenericParamOwner, HirIngot, IdentId, ImplTrait, ModeMarker, Trait,
@@ -788,6 +789,15 @@ pub(crate) fn impls_for_ty<'db>(
 /// Returns the selected body, its declared template type, and the checked
 /// substitution over the body's owner. Explicit impl bodies use impl
 /// arguments; inherited defaults use trait arguments.
+///
+/// An inherited default is inferred as the trait checks it, against its
+/// declared type over the trait's parameters, when that check passes. Its
+/// declaration check defers a mismatch with a parameter (`const D: Self::X =
+/// 1`: an integer is no `Self::X`) to each selection. Such a default is
+/// inferred against the declared type as the selection, normalized in its
+/// context, gives it, if that names no parameter and no inference variable:
+/// `u256` where `X = u256`. The body's own types stay over the trait's
+/// parameters, and the substitution instantiates them once.
 pub fn assoc_const_body_template_for_trait_inst<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
@@ -799,11 +809,12 @@ pub fn assoc_const_body_template_for_trait_inst<'db>(
         Selection::Ambiguous(_ambiguous) => return None,
         Selection::NotFound => return None,
     };
-    selected_assoc_const_body_template(db, resolved, const_name)
+    selected_assoc_const_body_template(db, solve_cx, resolved, const_name)
 }
 
 pub(crate) fn selected_assoc_const_body_template<'db>(
     db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
     resolved: ResolvedImplInstance<'db>,
     const_name: IdentId<'db>,
 ) -> Option<(Body<'db>, TyId<'db>, CompleteSubst<'db>)> {
@@ -833,9 +844,34 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
         let inst = resolved.trait_inst();
         let trait_ = inst.def(db);
         let constant = trait_.const_(db, const_name)?;
+        let body = constant.default_body(db)?;
+        let declared = constant.ty(db)?;
+        let owner = BodyOwner::AnonConstBody {
+            body,
+            expected: declared,
+        };
+        let ty = if !(declared.has_param(db) || declared.has_projection(db))
+            || !infer_body(db, owner)
+                .0
+                .iter()
+                .any(|diag| diag_depends_on_param_instantiation(db, diag))
+        {
+            declared
+        } else {
+            let selected = normalize_ty(
+                db,
+                constant.ty_binder(db)?.instantiate(db, inst.args(db)),
+                solve_cx.normalization_scope_for_trait_inst(db, inst),
+                solve_cx.assumptions(),
+            );
+            if selected.has_param(db) || selected.has_var(db) {
+                return None;
+            }
+            selected
+        };
         Some((
-            constant.default_body(db)?,
-            constant.ty(db)?,
+            body,
+            ty,
             CompleteSubst::for_owner(db, trait_.into(), inst.args(db).to_vec()).ok()?,
         ))
     })

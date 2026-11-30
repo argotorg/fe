@@ -1,0 +1,19 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/trait_default_assoc_typed.fe
+---
+error[3-0034]: arithmetic overflow in const context
+  ┌─ trait_default_assoc_typed.fe:8:26
+  │
+8 │     const BIG: Self::X = 200 + 100
+  │                          ^^^^^^^^^ checked arithmetic overflowed during const evaluation
+
+error[3-0073]: arithmetic overflow in const context
+   ┌─ trait_default_assoc_typed.fe:36:9
+   │
+ 8 │     const BIG: Self::X = 200 + 100
+   │                          --------- checked arithmetic overflowed during const evaluation
+   ·
+36 │         Narrow::BIG => 1
+   │         ^^^^^^^^^^^ while evaluating this

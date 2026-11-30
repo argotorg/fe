@@ -1,0 +1,73 @@
+// A trait's default constant whose body checks against its declared type
+// over the trait's parameters keeps that typing, and one that doesn't is
+// typed as each implementation selects it.
+trait Arr<const N: usize> {
+    const ZERO: [u8; N] = [0; N]
+}
+
+trait Typed {
+    type X
+    const BASE: Self::X
+    const PAIR: (Self::X, Self::X) = (Self::BASE, Self::BASE)
+    const SAME: Self::X = Self::BASE
+}
+
+trait Gen<T> {
+    const C: T = 7
+}
+
+struct A {}
+struct B {}
+
+impl Arr<4> for A {}
+
+impl Typed for A {
+    type X = usize
+    const BASE: usize = 3
+}
+
+impl Gen<u8> for A {}
+
+impl<U> Gen<U> for B {}
+
+const ZERO: [u8; 4] = A::ZERO
+const SAME: usize = A::SAME
+const SEVEN: u8 = <A as Gen<u8>>::C
+
+fn zero() -> [u8; 4] {
+    A::ZERO
+}
+
+fn pair() -> (usize, usize) {
+    A::PAIR
+}
+
+fn seven() -> u8 {
+    <A as Gen<u8>>::C
+}
+
+fn matches_seven(_ x: u8) -> u256 {
+    match x {
+        A::C => 1
+        _ => 0
+    }
+}
+
+fn matches_generic(_ x: u256) -> u256 {
+    match x {
+        <B as Gen<u256>>::C => 1
+        _ => 0
+    }
+}
+
+#[test]
+fn defaults_over_trait_parameters() {
+    let z = zero()
+    assert!(z[0] == 0 && z[3] == 0 && ZERO[2] == 0)
+    let p = pair()
+    assert!(p.0 == 3 && p.1 == 3)
+    assert!(SAME == 3 && A::SAME == 3)
+    assert!(SEVEN == 7 && seven() == 7)
+    assert!(matches_seven(7) == 1 && matches_seven(6) == 0)
+    assert!(matches_generic(7) == 1 && matches_generic(6) == 0)
+}
