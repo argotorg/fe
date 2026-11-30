@@ -153,10 +153,7 @@ fn semantic_ctfe_preserves_const_and_anonymous_result_modes() {
         let expected = const_.ty(&db);
         for owner in [
             BodyOwner::Const(const_),
-            BodyOwner::AnonConstBody {
-                body: const_.body(&db).to_opt().unwrap(),
-                expected,
-            },
+            BodyOwner::anon_const(const_.body(&db).to_opt().unwrap(), expected),
         ] {
             let result =
                 eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));

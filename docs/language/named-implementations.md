@@ -278,12 +278,13 @@ It does not cover constants written inside a type, nor `where` conditions on a
 struct, an enum, an implementation or a trait: those are facts about a type and
 use the ordinary choice.
 
-Operands are implementations only: a named implementation (`Name`,
+An operand is an implementation: a named implementation (`Name`,
 `path::Name`, `Name<Args>`) or an ordinary one opened as `<Type as Trait>`.
 Names are looked up in the scope of the module, with the visibility rules of a
 block operand. A value, an effect provider or a type is refused with 2-0021
-(`with (Item)` reports that `Item` is a type, not an implementation).
-Values and providers are written in a `with` block. An operand whose
+(`with (Item)` reports that `Item` is a type, not an implementation). The one
+other operand is a keyed value, `Key = value`, described below; a provider
+without a key is written in a `with` block. An operand whose
 implementation needs a value that is checked under its own module's frame is
 refused at the operand (2-0022). As in a block, a choice is a candidate and
 never an assumption: a chosen implementation whose conditions fail is an
@@ -357,8 +358,116 @@ declares `with (Twice)`, where `Twice` is a named `Encode<Sol>` for the return
 type, encodes its return value with `Twice`; the same contract in a module
 without the declaration uses the ordinary encoder.
 
+### Supplying a value for an effect
+
+A keyed operand `Key = value` supplies an immutable value for the effect `Key`.
+It answers the `uses` requirements of the calls written in the bodies of the
+module and of its child modules, when no caller or block provides them:
+
+```fe
+trait Policy { fn amount(self) -> u64 }
+struct Configuration { offset: u64 }
+impl Policy for Configuration { fn amount(self) -> u64 { self.offset } }
+
+trait Host { fn record(mut self, _ value: u64) }
+struct Recorder { last: u64 }
+impl Host for Recorder { fn record(mut self, _ value: u64) { self.last = value } }
+
+fn process(_ input: u64) uses (config: Policy, host: mut Host) {
+    host.record(input + config.amount())
+}
+
+mod configured {
+    use super::{Configuration, Host, Policy, Recorder, process}
+    const OFFSET: u64 = 7
+    with (Policy = Configuration { offset: OFFSET })
+
+    pub fn run(_ recorder: mut Recorder) {
+        with (Host = mut recorder) { process(6) }
+    }
+}
+```
+
+After `configured::run(mut recorder)`, `recorder.last` is 13. The module gives
+the `Policy` that `process` asks for, and the caller gives the mutable `Host`.
+
+The key names a type or a trait, as the key of a block's `with (Key = value)`
+does. The value is an expression that is evaluated at compile time, in the
+module that declares it, under that module's frame, so the names in it are the
+module's own (`OFFSET` above is the module's constant). The value is checked
+once, where it is written, and the key is checked against its type as a block
+checks it. A value that does not type check, does not evaluate at compile time
+or does not answer its key is refused at the declaration, whether or not
+anything uses it. A requirement is matched with the key as it is stored, so a
+key written `Compute` answers a requirement `Compute<Item = u256>` when the
+value's type implements that.
+
+A module's value is what a `with (Key = value)` block around each body of the
+module would provide, and it is the farthest provider. A provider that the
+caller gives, through a `uses` parameter, or that a block gives, wins. When no
+such provider answers, the value of the module that writes the call answers,
+and a child module's own value wins over its parent's. In `configured`, a
+function whose `uses` clause declares `Policy` is given the value by its
+caller, and a function that does not declare it, and calls `process`, is given
+the module's. A call through a generic helper that forwards the requirement
+therefore takes the value of the module that makes the call:
+
+```fe
+mod owner {
+    use super::{Configuration, Host, Policy, process}
+    with (Policy = Configuration { offset: 7 })
+
+    pub fn helper<H: Host>(_ h: mut H) uses (config: Policy) {
+        with (Host = mut h) { process(6) }
+    }
+}
+mod caller {
+    use super::{Configuration, Policy, Recorder}
+    with (Policy = Configuration { offset: 100 })
+
+    pub fn run(_ r: mut Recorder) { super::owner::helper(mut r) }
+}
+```
+
+`caller::run` records 106, and a call of `helper` from `owner` records 13.
+
+The refusals are these.
+
+- A requirement that is `mut` is not answered by a module's value, which is
+  immutable: the call is refused with 8-0037, as for any provider that is not
+  mutable.
+- A key that names neither a type nor a trait is refused at the declaration
+  with 8-0051, and two keys of one declaration that are the same key once
+  their types are normalized (`Policy<u8>` and `Policy<<W as Assoc>::Item>`
+  where `Item` is `u8`) with 8-0159.
+- A value whose type does not implement the key's trait is refused at the
+  value with 8-0075 (8-0076 for a type key), where it is written and not where
+  a body uses it. The implementation that answers is judged as in a block, so a
+  named implementation of the same declaration whose prerequisite fails is
+  refused the same way, and the prerequisites of an ordinary implementation
+  must hold.
+
+The value answers the calls written in the module's bodies, the `init` and
+`recv` bodies of its contracts included. It never answers a `uses` clause: the
+`uses` clause of a function is answered by its callers, and that of a contract
+names an effect that the runtime provides (8-0053).
+
+The value of a constant is one value, and reads no module's value: a `const`
+item, a `static_assert` condition, a `where` condition, the initializer of an
+associated constant and a constant written in a type are refused with 8-0036
+when they ask for an effect that only a module's value would give. A `const fn`
+that a constant calls reads the value of its module.
+
+The value is computed in the declaring module, but the implementation that
+answers its trait key, with its prerequisites, is chosen where the value is
+used, as for a block: a `with (Loud)` around the call, or in the module of the
+call, changes which implementation of the key's trait the value is given to.
+
 Limits:
 
+- A keyed value is not a frame: it chooses no implementation, and a program
+  whose only module-level `with` lines are keyed values is not subject to the
+  coarse refusal of unfollowed routes described next.
 - The frame is built from names alone, before any constant of the module is
   evaluated. An operand is therefore chosen when its trait has a method of
   the called name and its self type can match, and it is refused if that
@@ -379,9 +488,11 @@ Limits:
   signature of a framed module, takes the ordinary value: the default
   `Array<const N: u256 = { Item::price() }>` is `Array<100>` in the signature
   of a function of `shop`, not `Array<70>`.
-- The language server does not resolve the names in a module's `with`: hover,
-  go to definition and rename do not apply to them, and the formatter keeps
-  the operands on one line.
+- A value is evaluated at compile time. A value that needs runtime state, and
+  every requirement that is `mut`, still takes a provider from the caller.
+- The language server does not resolve the names in a module's `with`, the key
+  and the value of a keyed operand included: hover, go to definition and rename
+  do not apply to them, and the formatter keeps the operands on one line.
 
 ## Indexed storage
 

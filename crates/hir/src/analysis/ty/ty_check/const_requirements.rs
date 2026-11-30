@@ -1488,7 +1488,7 @@ fn anon_const_position_check<'db>(
     expected: TyId<'db>,
 ) -> RequirementCheck<'db> {
     use crate::analysis::ty::const_ty::{ConstBodyFailure, const_body_failure};
-    let owner = BodyOwner::AnonConstBody { body, expected };
+    let owner = BodyOwner::anon_const(body, expected);
     let (diags, typed) = infer_body(db, owner);
     if diags_allow_evaluation(db, diags) {
         let mut check = check_body_requirements(db, owner, typed);
@@ -2129,7 +2129,7 @@ pub(crate) fn type_admission_instances<'db>(
                     match entry {
                         WrittenEntry::ConstBodies(bodies, _) => {
                             for &(body, expected) in bodies {
-                                let owner = BodyOwner::AnonConstBody { body, expected };
+                                let owner = BodyOwner::anon_const(body, expected);
                                 if diags_allow_evaluation(db, &infer_body(db, owner).0) {
                                     instances.push(const_body_instance(
                                         db,
@@ -2579,11 +2579,14 @@ fn written_types_query<'db>(
             with: crate::hir_def::WithItem<'db>,
         ) {
             for (idx, operand) in with.operands(self.db).iter().enumerate() {
-                let Some(path) = operand.to_opt() else {
+                let Some(path) = operand.path.to_opt() else {
                     continue;
                 };
-                let mut operand_ctxt =
-                    VisitorCtxt::new(self.db, ctxt.scope(), with.span().operands().operand(idx));
+                let mut operand_ctxt = VisitorCtxt::new(
+                    self.db,
+                    ctxt.scope(),
+                    with.span().operands().operand(idx).path(),
+                );
                 walk_path(self, &mut operand_ctxt, path);
             }
         }
@@ -3169,7 +3172,7 @@ fn type_choice_read<'db>(
             }
         }
         fn body(&mut self, body: Body<'db>, expected: TyId<'db>, capture: &ConstCaptureEnv<'db>) {
-            let typed = &infer_body(self.db, BodyOwner::AnonConstBody { body, expected }).1;
+            let typed = &infer_body(self.db, BodyOwner::anon_const(body, expected)).1;
             self.demands.extend(typed.generation_demands());
             if self.cx.choices().is_none() && !typed.has_chosen_impls() {
                 return;

@@ -4271,6 +4271,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "module_with_entry_return",
     "module_with_panic",
     "module_with_storage",
+    "module_with_value_contract",
     "msg_array_arg",
     "msg_enum_field",
     "msg_multiple_dynamic_bytes",
@@ -6472,6 +6473,28 @@ fn test_cli_test_cross_ingot_create2() {
     );
 }
 
+/// A module's value for an effect row reaches the bodies of the module, and the
+/// implementation chosen next to it keeps its prerequisites, when the trait,
+/// the choice and the value's type are declared in another ingot.
+#[test]
+fn test_cli_test_module_value_through_rows_of_another_ingot() {
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/fe_test_runner/module_value_rows");
+    let fixture_dir_str = fixture_dir.to_str().expect("fixture dir utf8");
+
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir_str]);
+    assert_eq!(exit_code, 0, "fe test failed:\n{output}");
+    assert!(
+        output
+            .contains("a_cross_package_row_keeps_the_selected_prerequisite_and_caller_owned_host"),
+        "expected the cross-package row test, got:\n{output}"
+    );
+    assert!(
+        output.contains("1 passed"),
+        "expected 1 passed test, got:\n{output}"
+    );
+}
+
 /// Regression test: `fe test` must discover tests in non-root modules of an
 /// ingot even when `lib.fe` itself contains no `#[test]` functions.
 #[test]
@@ -7405,6 +7428,20 @@ fn test_cli_module_frame_choice_with_an_unmet_prerequisite_is_refused_by_check_a
     };
     assert!(error(&checked).contains("16-0024"), "{checked}");
     assert_eq!(error(&checked), error(&built));
+}
+
+// A module's value answers the calls written in the bodies of the module, and
+// never a `uses` clause. The `uses` clause of a contract names root effects,
+// which the runtime provides, so a module's value does not answer one (8-0053).
+// The bodies of the contract do read the value (`module_with_value_contract`).
+#[test]
+fn test_cli_module_value_does_not_answer_a_contract_effect_key() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/module_with_contract_effect_key.fe");
+    let (output, exit) = run_fe_main(&["check", path.to_str().unwrap()]);
+    assert_eq!(exit, 1, "{output}");
+    assert!(output.contains("8-0053"), "{output}");
+    assert_eq!(output.matches("error[").count(), 1, "{output}");
 }
 
 // A program that names no implementation is unaffected by the checks that read

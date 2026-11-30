@@ -315,7 +315,7 @@ impl<'db> TyFoldable<'db> for SemanticInstanceKey<'db> {
             super::ty_check::BodyOwner::AnonConstBody { body, expected } => {
                 super::ty_check::BodyOwner::AnonConstBody {
                     body,
-                    expected: expected.fold_with(db, folder),
+                    expected: expected.map(|ty| ty.fold_with(db, folder)),
                 }
             }
             owner => owner,
@@ -702,7 +702,7 @@ impl<'db> TyFoldable<'db> for EffectArg<'db> {
         F: TyFolder<'db>,
     {
         match self {
-            EffectArg::With(_) => self,
+            EffectArg::With(_) | EffectArg::Constant(_) => self,
             EffectArg::Binding(binding) => EffectArg::Binding(binding.fold_with(db, folder)),
         }
     }

@@ -1438,7 +1438,8 @@ fn resolve_provider_specializations<'db>(
                         ..provider
                     })
                     .unwrap_or(specialization.provider.clone()),
-                crate::analysis::ty::ty_check::EffectProviderProvenance::Expr { .. } => {
+                crate::analysis::ty::ty_check::EffectProviderProvenance::Expr { .. }
+                | crate::analysis::ty::ty_check::EffectProviderProvenance::Constant => {
                     specialization.provider.clone()
                 }
             };
@@ -1559,7 +1560,7 @@ fn semantic_const_key_for_inherent_const<'db>(
     };
     Some(SemanticInstanceKey::with_evidence_policy(
         db,
-        BodyOwner::AnonConstBody { body, expected: ty },
+        BodyOwner::anon_const(body, ty),
         GenericSubst::for_owner(db, use_.impl_().into(), impl_args),
         EffectProviderSubst::empty(db),
         ImplEnv::new(db, use_.origin_scope(), use_.assumptions(), vec![]),

@@ -20,6 +20,30 @@ use fe_hir::{
 use num_traits::ToPrimitive;
 use url::Url;
 
+/// The value of the `const fn` `name` of the program, an integer.
+fn evaluated_int(source: &str, name: &str) -> usize {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("module_with.fe".into(), source);
+    let (module, _) = db.top_mod(file);
+    let owner = BodyOwner::Func(find_func(&db, module, name), None);
+    let evaluated =
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+    let detail = format!("{evaluated:?}");
+    let value = evaluated
+        .into_ready()
+        .unwrap_or_else(|| panic!("{name} did not evaluate: {detail}"));
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = value.value(&db)
+    else {
+        panic!("{name} was not an integer: {:?}", value.value(&db));
+    };
+    value
+        .to_usize()
+        .unwrap_or_else(|| panic!("{name} is out of range"))
+}
+
 /// The program has no diagnostics, and each named `const fn` evaluates to its
 /// value.
 fn values(source: &str, expected: &[(&str, usize)]) {
@@ -28,21 +52,7 @@ fn values(source: &str, expected: &[(&str, usize)]) {
     let (module, _) = db.top_mod(file);
     db.assert_no_diags(module);
     for &(name, expected) in expected {
-        let owner = BodyOwner::Func(find_func(&db, module, name), None);
-        let evaluated =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
-        let detail = format!("{evaluated:?}");
-        let value = evaluated
-            .into_ready()
-            .unwrap_or_else(|| panic!("{name} did not evaluate: {detail}"));
-        let SemConstValue::Scalar {
-            value: SemConstScalar::Int { value },
-            ..
-        } = value.value(&db)
-        else {
-            panic!("{name} was not an integer: {:?}", value.value(&db));
-        };
-        assert_eq!(value.to_usize(), Some(expected), "{name}");
+        assert_eq!(evaluated_int(source, name), expected, "{name}");
     }
 }
 
@@ -91,6 +101,67 @@ fn a_declaration_lowers_to_one_item_with_its_operands() {
         declarations[0].pretty_print(&db),
         "with (Discount, <Item as Pick>)"
     );
+}
+
+#[test]
+fn an_effect_recipe_reads_constants_from_its_declaring_module() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "module_effect_recipe.fe".into(),
+        r#"
+const SEED: u256 = 13
+trait Configure {}
+mod configured {
+    use super::Configure
+    struct Configuration { offset: u256 }
+    impl Configure for Configuration {}
+    const SEED: u256 = 7
+    with (Configure = Configuration { offset: SEED })
+}
+"#,
+    );
+    let (root, _) = db.top_mod(file);
+    db.assert_no_diags(root);
+    let module = root
+        .children_non_nested(&db)
+        .find_map(|item| match item {
+            ItemKind::Mod(module) => Some(module),
+            _ => None,
+        })
+        .expect("configured module");
+    let declaration = module
+        .scope()
+        .child_items(&db)
+        .find_map(|item| match item {
+            ItemKind::With(declaration) => Some(declaration),
+            _ => None,
+        })
+        .expect("module's with declaration");
+    let [recipe] = declaration.operands(&db).as_slice() else {
+        panic!("expected a single parsed operand");
+    };
+    let body = recipe.value.expect("owned value computation");
+    let owner = BodyOwner::AnonConstBody {
+        body,
+        expected: None,
+    };
+    let evaluated =
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+    let value = evaluated.into_ready().expect("compile-time configuration");
+    let SemConstValue::Struct { fields, .. } = value.value(&db) else {
+        panic!("the recipe should infer and evaluate its record type");
+    };
+    let [offset] = fields.as_ref() else {
+        panic!("expected the configuration offset field");
+    };
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = offset.value(&db)
+    else {
+        panic!("expected an integer from the provider");
+    };
+    assert_eq!(value.to_usize(), Some(7));
 }
 
 #[test]
@@ -394,6 +465,342 @@ mod c {
     ));
     // One for each of `a` and `b`; a child's declaration is another frame.
     assert_eq!(codes, ["8-0160", "8-0160"]);
+}
+
+#[test]
+fn unused_module_value_with_the_same_resolved_key_is_refused_at_its_declaration() {
+    let codes = diagnostics(
+        r#"
+pub struct Settings { pub value: u64 }
+pub trait Configured { fn read(self) -> u64 }
+impl Configured for Settings {
+    fn read(self) -> u64 { self.value }
+}
+
+mod example {
+    use super::{Configured, Settings}
+    with (Configured = Settings { value: 7 }, super::Configured = Settings { value: 13 })
+    pub fn inspect() -> u64 { 23 }
+}
+"#,
+    );
+    assert_eq!(codes, vec!["8-0159"]);
+}
+
+#[test]
+fn a_repeated_module_value_key_is_refused_once_and_the_first_value_answers() {
+    // The second value repeats the key. It is reported at the declaration
+    // only; a call is answered by the first value, as a block keeps the first
+    // binding of a key.
+    let program = |first: u64, second: u64| {
+        format!(
+            r#"
+trait Lookup {{ const fn get(ref self) -> u64 }}
+struct Table {{ x: u64 }}
+impl Lookup for Table {{ const fn get(ref self) -> u64 {{ self.x }} }}
+const fn read() -> u64 uses (table: Lookup) {{ table.get() }}
+mod m {{
+    use super::{{Lookup, Table, read}}
+    with (Lookup = Table {{ x: {first} }}, Lookup = Table {{ x: {second} }})
+    pub const fn answer() -> u64 {{ read() }}
+}}
+const fn through() -> u64 {{ m::answer() }}
+"#
+        )
+    };
+    let source = program(7, 9);
+    assert_eq!(diagnostics(&source), vec!["8-0159"]);
+    assert_eq!(evaluated_int(&source, "through"), 7);
+}
+
+#[test]
+fn an_unused_module_effect_key_must_name_a_type_or_trait() {
+    for key in ["Unknown", "function"] {
+        let source = format!(
+            r#"
+struct Settings {{ offset: u64 }}
+fn function() {{}}
+with ({key} = Settings {{ offset: 7 }})
+"#,
+        );
+        assert_eq!(diagnostics(&source), vec!["8-0051"], "{key}");
+    }
+}
+
+/// The requirement that a keyed operand answers, and the types around it.
+const VALUES: &str = r#"
+trait Policy { fn amount(self) -> u64 }
+struct Configuration { offset: u64 }
+impl Policy for Configuration { fn amount(self) -> u64 { self.offset } }
+trait Host { fn record(mut self, _ value: u64) }
+struct Recorder { last: u64 }
+impl Host for Recorder { fn record(mut self, _ value: u64) { self.last = value } }
+fn process(_ input: u64) uses (config: Policy, host: mut Host) {
+    host.record(input + config.amount())
+}
+trait Named { fn name(self) -> u64 }
+struct Plain {}
+struct Wrapper<T> { inner: T }
+"#;
+
+#[test]
+fn a_mut_requirement_is_not_answered_by_a_module_value() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+mod m {{
+    use super::{{Configuration, Host, Policy, Recorder, process}}
+    with (Policy = Configuration {{ offset: 7 }}, Host = Recorder {{ last: 0 }})
+    pub fn run() {{ process(6) }}
+}}
+"#
+    ));
+    assert_eq!(codes, vec!["8-0037"]);
+}
+
+#[test]
+fn a_module_value_that_does_not_answer_its_key_is_refused_at_the_value() {
+    let cases = [
+        // Directly.
+        (
+            "impl<T: Named> Policy for Wrapper<T> { fn amount(self) -> u64 { self.inner.name() } }",
+            "with (Policy = Wrapper<Plain> { inner: Plain {} })",
+            "pub fn run(_ recorder: mut Recorder) { with (Host = mut recorder) { process(6) } }",
+        ),
+        // Through a helper that forwards the requirement.
+        (
+            "impl<T: Named> Policy for Wrapper<T> { fn amount(self) -> u64 { self.inner.name() } }",
+            "with (Policy = Wrapper<Plain> { inner: Plain {} })",
+            "pub fn helper<H: Host>(_ h: mut H) uses (config: Policy) { with (Host = mut h) { process(6) } }
+             pub fn run(_ recorder: mut Recorder) { helper(mut recorder) }",
+        ),
+        // With a named implementation in the same line, whose prerequisite
+        // fails.
+        (
+            "impl<T: Named> Policy for Wrapper<T> as Chosen { fn amount(self) -> u64 { self.inner.name() } }",
+            "with (Chosen, Policy = Wrapper<Plain> { inner: Plain {} })",
+            "pub fn run(_ recorder: mut Recorder) { with (Host = mut recorder) { process(6) } }",
+        ),
+    ];
+    for (implementation, declaration, body) in cases {
+        let codes = diagnostics(&format!(
+            r#"{VALUES}
+{implementation}
+mod m {{
+    use super::*
+    {declaration}
+    {body}
+}}
+"#
+        ));
+        assert_eq!(codes, vec!["8-0075"], "{declaration} {body}");
+    }
+}
+
+#[test]
+fn a_module_value_whose_prerequisite_holds_answers_its_key() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+impl Named for Plain {{ fn name(self) -> u64 {{ 4 }} }}
+impl<T: Named> Policy for Wrapper<T> {{ fn amount(self) -> u64 {{ self.inner.name() }} }}
+mod m {{
+    use super::*
+    with (Policy = Wrapper<Plain> {{ inner: Plain {{}} }})
+    pub fn run(_ recorder: mut Recorder) {{ with (Host = mut recorder) {{ process(6) }} }}
+}}
+"#
+    ));
+    assert_eq!(codes, Vec::<String>::new());
+}
+
+#[test]
+fn module_value_keys_are_compared_after_normalization() {
+    let program = |second: &str| {
+        format!(
+            r#"
+trait Assoc {{ type Item }}
+struct W {{}}
+impl Assoc for W {{ type Item = u8 }}
+trait Policy<T> {{ fn amount(self) -> u64 }}
+struct First {{}}
+struct Second {{}}
+impl Policy<u8> for First {{ fn amount(self) -> u64 {{ 1 }} }}
+impl Policy<u8> for Second {{ fn amount(self) -> u64 {{ 2 }} }}
+mod m {{
+    use super::*
+    with (Policy<u8> = First {{}}, {second} = Second {{}})
+}}
+"#
+        )
+    };
+    // Two spellings of one key are one key.
+    for second in ["Policy<<W as Assoc>::Item>", "Policy<u8>"] {
+        assert_eq!(diagnostics(&program(second)), vec!["8-0159"], "{second}");
+    }
+    let other =
+        program("Policy<u16>").replace("impl Policy<u8> for Second", "impl Policy<u16> for Second");
+    assert_eq!(diagnostics(&other), Vec::<String>::new());
+}
+
+#[test]
+fn a_module_value_is_checked_where_it_is_written() {
+    // A value that does not type check or evaluate is refused at the
+    // declaration, whether or not a body asks for it.
+    for (value, code) in [
+        ("Configuration { offset: true }", "8-0000"),
+        ("Configuration { offset: runtime() }", "3-0024"),
+    ] {
+        let codes = diagnostics(&format!(
+            r#"{VALUES}
+fn runtime() -> u64 {{ 1 }}
+mod m {{
+    use super::*
+    with (Policy = {value})
+}}
+"#
+        ));
+        assert_eq!(codes, vec![code], "{value}");
+    }
+}
+
+#[test]
+fn a_refused_module_value_that_is_used_reports_once() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+fn read() -> u64 uses (config: Policy) {{ config.amount() }}
+mod m {{
+    use super::*
+    with (Policy = Configuration {{ offset: true }})
+    pub fn a() -> u64 {{ read() }}
+}}
+"#
+    ));
+    assert_eq!(codes, vec!["8-0000"]);
+}
+
+#[test]
+fn an_unused_module_value_that_does_not_answer_its_key_is_refused() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+struct Other {{ v: u64 }}
+mod m {{
+    use super::*
+    with (Policy = Other {{ v: 1 }})
+}}
+"#
+    ));
+    assert_eq!(codes, vec!["8-0075"]);
+}
+
+/// A key that a block resolves is resolved the same way at a module: the
+/// generic trait `P` written without its argument is judged against the
+/// value's type, as in a block (8-0075 for both, not 8-0051).
+#[test]
+fn a_generic_trait_key_without_arguments_resolves_as_in_a_block() {
+    let program = |use_: &str| {
+        format!(
+            r#"
+trait P<T> {{ fn amount(self) -> u64 }}
+struct A {{}}
+impl P<u8> for A {{ fn amount(self) -> u64 {{ 1 }} }}
+{use_}
+"#
+        )
+    };
+    let block = diagnostics(&program("fn block() -> u64 { with (P = A {}) { 1 } }"));
+    let module = diagnostics(&program(
+        "mod m {\n    use super::{A, P}\n    with (P = A {})\n}",
+    ));
+    assert_eq!(block, vec!["8-0075"]);
+    assert_eq!(module, block);
+}
+
+/// A key that leaves an argument to the type of its value is refused by the
+/// check of the key (8-0076) before keys are compared, in a module as in a
+/// block, so a repeated one has no stored key to equal.
+#[test]
+fn repeated_keys_with_an_omitted_argument_are_checked_as_in_a_block() {
+    let codes = diagnostics(
+        r#"
+struct W<T> { v: T }
+mod dup {
+    use super::W
+    with (W = W<u8> { v: 4 }, W = W<u8> { v: 5 })
+}
+"#,
+    );
+    assert_eq!(codes, vec!["8-0076", "8-0076"]);
+}
+
+#[test]
+fn a_constant_does_not_read_a_module_value() {
+    let lookup = r#"
+trait Lookup { const fn get(ref self) -> u64 }
+struct Table { x: u64 }
+impl Lookup for Table { const fn get(ref self) -> u64 { self.x } }
+const fn read() -> u64 uses (table: Lookup) { table.get() }
+"#;
+    for constant in ["pub const SEED: u64 = read()", "static_assert(read() == 7)"] {
+        let codes = diagnostics(&format!(
+            r#"{lookup}
+mod m {{
+    use super::{{Lookup, Table, read}}
+    with (Lookup = Table {{ x: 7 }})
+    {constant}
+}}
+"#
+        ));
+        assert_eq!(codes, vec!["8-0036"], "{constant}");
+    }
+    // A `const fn` that the constant calls reads the module's value.
+    values(
+        &format!(
+            r#"{lookup}
+mod m {{
+    use super::{{Lookup, Table, read}}
+    with (Lookup = Table {{ x: 7 }})
+    pub const fn helper() -> u64 {{ read() }}
+}}
+const fn through() -> u64 {{ m::helper() }}
+"#
+        ),
+        &[("through", 7)],
+    );
+}
+
+#[test]
+fn a_value_body_does_not_read_its_own_key() {
+    let codes = diagnostics(&format!(
+        r#"{VALUES}
+fn read() -> u64 uses (config: Policy) {{ config.amount() }}
+mod m {{
+    use super::*
+    with (Policy = Configuration {{ offset: read() }})
+    pub fn run() -> u64 {{ read() }}
+}}
+"#
+    ));
+    assert_eq!(codes, vec!["8-0036"]);
+}
+
+#[test]
+fn a_module_value_that_reaches_itself_is_refused() {
+    let codes = diagnostics(
+        r#"
+trait Lookup { const fn get(ref self) -> u64 }
+struct Table { x: u64 }
+impl Lookup for Table { const fn get(ref self) -> u64 { self.x } }
+const fn read() -> u64 uses (table: Lookup) { table.get() }
+mod m {
+    use super::{Lookup, Table, read}
+    const fn seed() -> u64 { read() }
+    with (Lookup = Table { x: seed() })
+    pub fn run() -> u64 { read() }
+}
+"#,
+    );
+    // The value is computed while the body that calls `seed` is checked, so the
+    // loop is reported as an evaluation that cannot be done, not as a cycle.
+    assert_eq!(codes, vec!["3-0073"]);
 }
 
 #[test]
@@ -1781,6 +2188,45 @@ fn demand() -> u256 { go() }
     assert!(report.contains("error[16-0019]"), "{report}");
     assert!(diagnostics(chain).is_empty());
     let report = access_report(chain);
+    assert!(!report.contains("error["), "{report}");
+}
+
+/// A keyed value supplies an effect and chooses no implementation, so it does
+/// not make a frame visible: the route of the pinned limit above is read as it
+/// is without a declaration.
+#[test]
+fn a_module_value_alone_does_not_make_a_frame_visible() {
+    let source = r#"
+pub trait Chain {
+    type Next: Chain
+    fn v() -> u256
+}
+pub struct End {}
+impl Chain for End {
+    type Next = End
+    fn v() -> u256 { 0 }
+}
+pub struct L<T> {}
+impl<T: Chain> Chain for L<T> {
+    type Next = T
+    fn v() -> u256 { T::v() + 1 }
+}
+pub trait Holder { type Out: Chain }
+pub struct Bx<T> {}
+impl<T: Chain> Holder for Bx<T> { type Out = L<L<L<L<L<T>>>>> }
+fn g<H: Holder<Out = L<L<L<L<L<End>>>>>>>() -> u256 { <H::Out as Chain>::v() }
+fn go() -> u256 { g<Bx<End>>() }
+fn demand() -> u256 { go() }
+pub trait Cfg {}
+pub struct Settings {}
+impl Cfg for Settings {}
+mod m {
+    use super::*
+    with (Cfg = Settings {})
+}
+"#;
+    assert!(diagnostics(source).is_empty());
+    let report = access_report(source);
     assert!(!report.contains("error["), "{report}");
 }
 

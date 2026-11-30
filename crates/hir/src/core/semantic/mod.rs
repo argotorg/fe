@@ -3735,10 +3735,7 @@ pub(crate) fn get_variant_selector_info<'db>(
     let expected_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::U32)));
     let value = match eval_body_owner_const(
         db,
-        crate::analysis::ty::ty_check::BodyOwner::AnonConstBody {
-            body,
-            expected: expected_ty,
-        },
+        crate::analysis::ty::ty_check::BodyOwner::anon_const(body, expected_ty),
         GenericSubst::none(db),
     ) {
         EvalOutcome::Ready(value) => match value.value(db) {

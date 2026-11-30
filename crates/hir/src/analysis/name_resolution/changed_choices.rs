@@ -946,10 +946,7 @@ impl<'db> TyVisitor<'db> for NamedTraits<'db> {
                     const_ty
                         .data(self.db)
                         .unevaluated_owner(expected)
-                        .unwrap_or(BodyOwner::AnonConstBody {
-                            body: *body,
-                            expected,
-                        }),
+                        .unwrap_or(BodyOwner::anon_const(*body, expected)),
                 ),
                 // The type of the expression is not known here, so inference
                 // cannot be asked; the body is read as written.

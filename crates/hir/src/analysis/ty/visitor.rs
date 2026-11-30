@@ -307,7 +307,11 @@ impl<'db> TyVisitable<'db> for SemanticInstanceKey<'db> {
         V: TyVisitor<'db> + ?Sized,
     {
         let db = visitor.db();
-        if let super::ty_check::BodyOwner::AnonConstBody { expected, .. } = self.owner(db) {
+        if let super::ty_check::BodyOwner::AnonConstBody {
+            expected: Some(expected),
+            ..
+        } = self.owner(db)
+        {
             expected.visit_with(visitor);
         }
         self.subst(db).generic_args(db).visit_with(visitor);
@@ -468,7 +472,7 @@ impl<'db> TyVisitable<'db> for EffectArg<'db> {
         V: TyVisitor<'db> + ?Sized,
     {
         match self {
-            EffectArg::With(_) => {}
+            EffectArg::With(_) | EffectArg::Constant(_) => {}
             EffectArg::Binding(binding) => binding.visit_with(visitor),
         }
     }

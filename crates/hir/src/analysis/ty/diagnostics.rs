@@ -834,6 +834,13 @@ pub enum BodyDiag<'db> {
         given: TyId<'db>,
     },
 
+    /// The key of a module's keyed `with` operand names neither a type nor a
+    /// trait.
+    InvalidWithEffectKey {
+        primary: DynLazySpan<'db>,
+        key: PathId<'db>,
+    },
+
     /// Two keyed bindings of one `with` provide one key.
     DuplicateWithKey {
         primary: DynLazySpan<'db>,
@@ -1727,7 +1734,7 @@ impl<'db> BodyDiag<'db> {
             Self::ExplicitLabelExpectedInRecord { .. } => 10,
             Self::MissingRecordFields { .. } => 11,
             Self::UndefinedVariable(..) | Self::UnknownWithOperand { .. } => 12,
-            Self::InvalidEffectKey { .. } => 51,
+            Self::InvalidEffectKey { .. } | Self::InvalidWithEffectKey { .. } => 51,
             Self::ContractRootEffectTraitNotImplemented { .. } => 53,
             Self::ContractRootEffectTypeNotZeroSized { .. } => 54,
             Self::EntryEffectNotProvided { .. } => 153,

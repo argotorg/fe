@@ -293,7 +293,7 @@ pub fn check_anon_const_body<'db>(
     body: Body<'db>,
     expected: TyId<'db>,
 ) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
-    check_body(db, BodyOwner::AnonConstBody { body, expected })
+    check_body(db, BodyOwner::anon_const(body, expected))
 }
 
 /// A body that an associated constant keeps, with the type its position
@@ -317,7 +317,7 @@ impl<'db> AssocConstBody<'db> {
             name,
             body,
             expected,
-            owner: BodyOwner::AnonConstBody { body, expected },
+            owner: BodyOwner::anon_const(body, expected),
         }
     }
 
@@ -504,10 +504,7 @@ pub fn check_impl_trait_const_bodies<'db>(
             diags.extend(
                 const_body_ctfe_diags_with_context(
                     db,
-                    BodyOwner::AnonConstBody {
-                        body,
-                        expected: expected_ty,
-                    },
+                    BodyOwner::anon_const(body, expected_ty),
                     body,
                     expected_ty,
                     policy,
@@ -1159,10 +1156,7 @@ pub fn check_static_assert<'db>(
     assert_: StaticAssert<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
     let (condition, expected) = static_assert_body(db, assert_);
-    let owner = BodyOwner::AnonConstBody {
-        body: condition,
-        expected,
-    };
+    let owner = BodyOwner::anon_const(condition, expected);
     let (body_diags, typed_body) = check_anon_const_body(db, condition, expected);
     if !diags_allow_evaluation(db, body_diags) {
         return body_diags.clone();
@@ -1273,7 +1267,7 @@ fn eval_static_assert_comparison_operand<'db>(
     if expected.has_invalid(db) {
         return None;
     }
-    let owner = BodyOwner::AnonConstBody { body, expected };
+    let owner = BodyOwner::anon_const(body, expected);
     let body_diags = &check_anon_const_body(db, body, expected).0;
     if !diags_allow_evaluation(db, body_diags) {
         return None;
@@ -1347,15 +1341,13 @@ pub(crate) fn module_body_owners<'db>(
     for &item in module.all_items(db) {
         owners.extend(BodyOwner::const_predicates_of(db, item));
         if let Some(owner) = GenericParamOwner::from_item_opt(item) {
-            owners.extend(generic_default_body_checks(db, owner).map(|checked| {
-                BodyOwner::AnonConstBody {
-                    body: checked.body,
-                    expected: checked.expected,
-                }
-            }));
+            owners.extend(
+                generic_default_body_checks(db, owner)
+                    .map(|checked| BodyOwner::anon_const(checked.body, checked.expected)),
+            );
         }
         for (body, expected) in const_requirements::written_const_bodies_of(db, item) {
-            let anon = BodyOwner::AnonConstBody { body, expected };
+            let anon = BodyOwner::anon_const(body, expected);
             if !owners.contains(&anon) {
                 owners.push(anon);
             }
@@ -1363,7 +1355,7 @@ pub(crate) fn module_body_owners<'db>(
     }
     for &assert_ in module.all_static_asserts(db) {
         let (body, expected) = static_assert_body(db, assert_);
-        owners.push(BodyOwner::AnonConstBody { body, expected });
+        owners.push(BodyOwner::anon_const(body, expected));
     }
     let mut index = 0;
     while index < owners.len() {
@@ -1375,10 +1367,7 @@ pub(crate) fn module_body_owners<'db>(
         for (nested, expected) in
             const_requirements::written_const_bodies_of(db, ItemKind::Body(body))
         {
-            let anon = BodyOwner::AnonConstBody {
-                body: nested,
-                expected,
-            };
+            let anon = BodyOwner::anon_const(nested, expected);
             if !owners.contains(&anon) {
                 owners.push(anon);
             }
@@ -1387,10 +1376,7 @@ pub(crate) fn module_body_owners<'db>(
         for (nested, expected, _) in
             const_requirements::expression_const_bodies(db, owner, body, typed)
         {
-            let anon = BodyOwner::AnonConstBody {
-                body: nested,
-                expected,
-            };
+            let anon = BodyOwner::anon_const(nested, expected);
             if !owners.contains(&anon) {
                 owners.push(anon);
             }
@@ -1479,9 +1465,7 @@ pub(crate) fn checked_body_diags<'db>(
     match owner {
         BodyOwner::Func(func, _) => check_func_body(db, func).0.clone(),
         BodyOwner::Const(const_) => check_const_body(db, const_).0.clone(),
-        BodyOwner::AnonConstBody { body, expected } => {
-            check_anon_const_body(db, body, expected).0.clone()
-        }
+        BodyOwner::AnonConstBody { .. } => check_body(db, owner).0.clone(),
         BodyOwner::InheritedConst { .. } => check_body(db, owner).0,
         BodyOwner::ContractInit { contract } => {
             contract::check_contract_init_body(db, contract).0.clone()
@@ -1742,7 +1726,7 @@ pub(crate) fn const_body_ctfe_diags<'db>(
     expected: TyId<'db>,
     policy: ConstUsePolicy,
 ) -> Vec<FuncBodyDiag<'db>> {
-    let owner = BodyOwner::AnonConstBody { body, expected };
+    let owner = BodyOwner::anon_const(body, expected);
     const_body_ctfe_diags_with_context(db, owner, body, expected, policy, None)
 }
 
@@ -3835,8 +3819,13 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn new_internal(db: &'db dyn HirAnalysisDb, env: TyCheckEnv<'db>, expected: TyId<'db>) -> Self {
-        let table = UnificationTable::new(db);
+    fn new_internal(
+        db: &'db dyn HirAnalysisDb,
+        env: TyCheckEnv<'db>,
+        expected: Option<TyId<'db>>,
+    ) -> Self {
+        let mut table = UnificationTable::new(db);
+        let expected = expected.unwrap_or_else(|| table.new_var(TyVarSort::General, &Kind::Star));
         // A shape whose impl is known is the parts it lists. A result
         // reported where it is declared has no yields to check.
         let projection_shape = match env.owner() {
@@ -5242,6 +5231,9 @@ pub enum EffectArg<'db> {
     With(ExprId),
     /// The caller's own effect binding.
     Binding(LocalBinding<'db>),
+    /// The value of a module's keyed `with` operand, evaluated at compile
+    /// time and materialized for this call.
+    Constant(crate::analysis::semantic::SemConstId<'db>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
@@ -5428,7 +5420,7 @@ impl<'db> ConstRef<'db> {
         evidence.bounds = Some(BoundEvidence {
             schema: BoundSchemaId::new(
                 db,
-                BoundOwner::Body(BodyOwner::AnonConstBody { body, expected }),
+                BoundOwner::Body(BodyOwner::anon_const(body, expected)),
                 signature,
             ),
             entries: recorded.proofs,
@@ -5477,7 +5469,7 @@ impl<'db> ConstRef<'db> {
         evidence.bounds = Some(BoundEvidence {
             schema: BoundSchemaId::new(
                 db,
-                BoundOwner::Body(BodyOwner::AnonConstBody { body, expected }),
+                BoundOwner::Body(BodyOwner::anon_const(body, expected)),
                 signature,
             ),
             entries: recorded.proofs,
@@ -7624,6 +7616,7 @@ impl<'db> TypedBody<'db> {
                             seen,
                             visited_locals,
                         ),
+                        EffectArg::Constant(_) => None,
                     }
                 }
             }?;

@@ -77,6 +77,8 @@ pub enum EffectProviderProvenance<'db> {
         owner: BodyOwner<'db>,
         expr: ExprId,
     },
+    /// A module's value.
+    Constant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
@@ -237,7 +239,7 @@ impl<'db> TyFoldable<'db> for EffectProviderProvenance<'db> {
                     binding: binding.fold_with(db, folder),
                 }
             }
-            EffectProviderProvenance::Expr { .. } => self,
+            EffectProviderProvenance::Expr { .. } | EffectProviderProvenance::Constant => self,
         }
     }
 }

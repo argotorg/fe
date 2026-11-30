@@ -1,8 +1,19 @@
 //! A module's `with` declaration: the outermost choice frame of every body
 //! written in the module and its child modules. Its operands go through the
 //! operand classifier that a block `with` uses (`with_operand`), at the
-//! module's scope, so a name means the same in both forms. A module adds no
-//! values or providers: those are written in a block.
+//! module's scope, so a name means the same in both forms. A provider that is
+//! not a keyed value is written in a block.
+//!
+//! A keyed operand `Key = value` is not part of the frame. It supplies an
+//! immutable value for the effect `Key` to the bodies of the module and its
+//! child modules, which effect resolution reads after every provider that a
+//! caller or a block gives (`module_values`). The value and its key are
+//! checked where it is written (`value_check`), and `module_with_check`
+//! reports them. The key is stored there, as a block stores the key of a keyed
+//! binding, and a query is matched with the stored key. The value is computed
+//! as a constant is, where a call that it answers is checked.
+//! A value whose stored key repeats an earlier value's is reported (8-0159) and
+//! answers nothing, so the first value of a key answers, as in a block.
 //!
 //! The frame is built from names and deferred lowering only (`module_choices`).
 //! Each operand is an entry that knows the trait it can answer. Its
@@ -25,9 +36,14 @@ use crate::{
                 resolve_path_with_minter,
             },
         },
+        semantic::{ConstUsePolicy, GenericSubst, SemConstId, eval_body_owner_const},
         ty::{
             const_ty::LoweringContext,
             diagnostics::{BodyDiag, FuncBodyDiag, TraitConstraintDiag, TyDiagCollection},
+            effects::{
+                EffectPatternKey, StoredEffectKey,
+                elaborate::build_barrier_pattern_for_key_in_scope,
+            },
             trait_def::TraitInstId,
             trait_lower::lower_impl_trait_header,
             trait_resolution::{
@@ -37,15 +53,15 @@ use crate::{
             ty_def::{TyData, TyId},
         },
     },
-    hir_def::{HirIngot, ItemKind, PathId, PathKind, Trait, WithItem, scope_graph::ScopeId},
+    hir_def::{Body, HirIngot, ItemKind, PathId, PathKind, Trait, WithItem, scope_graph::ScopeId},
     span::{DynLazySpan, path::LazyPathSpan},
 };
 
-use super::BodyOwner;
 use super::with_operand::{
     BareName, OperandClass, OperandList, OperandMeaning, OperandSite, OperandValues,
     classify_with_operand,
 };
+use super::{BodyOwner, TyChecker, check_body, const_body_ctfe_diags_with_context};
 
 /// The frame of a module: its parent's, extended by its own declaration.
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
@@ -187,14 +203,17 @@ fn module_choices_query<'db>(
             choices: outer,
         };
     };
-    // An operand that the parser dropped, or that names no implementation,
-    // has no entry.
+    // An operand that the parser dropped, that supplies a value, or that names
+    // no implementation, has no entry.
     let entries: Vec<_> = declaration
         .operands(db)
         .iter()
         .enumerate()
         .map(|(index, operand)| {
-            let (trait_, self_ty) = operand_header(db, scope, operand.to_opt()?)?;
+            if operand.value.is_some() {
+                return None;
+            }
+            let (trait_, self_ty) = operand_header(db, scope, operand.path.to_opt()?)?;
             Some(DeclaredOperand::new(
                 db,
                 declaration,
@@ -247,7 +266,7 @@ fn classify_operand<'db>(
     path: PathId<'db>,
     outer: Option<ChosenImpls<'db>>,
 ) -> OperandMeaning<'db> {
-    let operand_span = with.span().operands().operand(index);
+    let operand_span = with.span().operands().operand(index).path();
     let site = OperandSite {
         scope,
         assumptions: PredicateListId::empty_list(db),
@@ -296,7 +315,7 @@ fn refusal_diags<'db>(
     path: PathId<'db>,
     meaning: OperandMeaning<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    let operand_span = with.span().operands().operand(index);
+    let operand_span = with.span().operands().operand(index).path();
     let silent = is_silent(db, scope, &meaning);
     match meaning {
         OperandMeaning::Named { .. } | OperandMeaning::Opening { .. } => Vec::new(),
@@ -355,6 +374,7 @@ pub(crate) fn declared_choice<'db>(
     let module = module_choices(db, scope);
     let outer = frame_with(db, module.outer, &module.entries[..index]);
     let path = with.operands(db)[index]
+        .path
         .to_opt()
         .expect("an operand with an entry has a path");
     let none = |diags| DeclaredChoice {
@@ -389,7 +409,11 @@ pub(crate) fn declared_choice<'db>(
         if let Some(earlier_choice) = declared_choice(db, *earlier).choice
             && let Some((goal, possible)) = common_choice_goal(db, cx, earlier_choice, entry)
         {
-            let span = with.span().operands().operand(earlier.index(db) as usize);
+            let span = with
+                .span()
+                .operands()
+                .operand(earlier.index(db) as usize)
+                .path();
             return DeclaredChoice {
                 duplicate_of: Some((span.into(), goal, possible)),
                 ..none(Vec::new())
@@ -414,7 +438,8 @@ fn operand_cycle<'db>(
         .with(db)
         .span()
         .operands()
-        .operand(operand.index(db) as usize);
+        .operand(operand.index(db) as usize)
+        .path();
     PathResDiag::OperandNeedsOwnFrame(span.into()).into()
 }
 
@@ -458,12 +483,17 @@ fn module_with_check_query<'db>(
     // The position of the next entry in the frame.
     let mut position = module.outer.map_or(0, |outer| outer.items(db).len());
 
+    let mut keys: Vec<(StoredEffectKey<'db>, DynLazySpan<'db>)> = Vec::new();
     for (index, operand) in with.operands(db).iter().enumerate() {
-        let Some(path) = operand.to_opt() else {
+        let Some(path) = operand.path.to_opt() else {
             // The parser reported it.
             continue;
         };
-        let span: DynLazySpan<'db> = with.span().operands().operand(index).into();
+        let span: DynLazySpan<'db> = with.span().operands().operand(index).path().into();
+        if let Some(body) = operand.value {
+            diags.extend(value_diags(db, with, index, path, body, &mut keys));
+            continue;
+        }
         let Some(operand) = module.entries[index] else {
             // No entry: the operand names no implementation, and is
             // classified as a block would.
@@ -514,6 +544,233 @@ fn module_with_check_query<'db>(
     diags
 }
 
+/// A keyed operand `Key = value` of a module's declaration.
+#[salsa::interned]
+struct ValueOperand<'db> {
+    with: WithItem<'db>,
+    #[returns(copy)]
+    index: u32,
+}
+
+/// A keyed operand that is admitted: the body that computes the value, the
+/// type of the value, and the key it answers, as the key of a block's keyed
+/// binding with this value is stored.
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+pub(crate) struct CheckedValue<'db> {
+    pub owner: BodyOwner<'db>,
+    pub ty: TyId<'db>,
+    pub key: StoredEffectKey<'db>,
+}
+
+/// What the value of a keyed operand is, when the operand is admitted.
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+pub(crate) struct ValueCheck<'db> {
+    /// `None`: the operand is refused, and `diags` says why.
+    pub value: Option<CheckedValue<'db>>,
+    pub diags: Vec<FuncBodyDiag<'db>>,
+}
+
+/// The type that a type key, as written without omitted arguments, gives its
+/// value: it gives the literals of the value their type, as the key of a
+/// block's keyed binding does when it is matched with the value's type.
+fn written_type_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    path: PathId<'db>,
+) -> Option<TyId<'db>> {
+    match written_key(db, scope, path)? {
+        EffectPatternKey::Type(pattern) if pattern.slots.entries.is_empty() => {
+            Some(pattern.carrier)
+        }
+        _ => None,
+    }
+}
+
+/// The key as written, resolved as a block resolves it. It finds the values
+/// that can answer a query; the key of a value is `CheckedValue::key`.
+fn written_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    path: PathId<'db>,
+) -> Option<EffectPatternKey<'db>> {
+    build_barrier_pattern_for_key_in_scope(db, scope, PredicateListId::empty_list(db), path)
+}
+
+/// Checks the value of a keyed operand where it is written, under the frame
+/// of its module: its body, and its type against the key, as a block checks
+/// `with (Key = value)`. The key is judged once, here. Where the value is used,
+/// the query is matched with the stored key.
+#[salsa::tracked(returns(ref))]
+fn value_check<'db>(db: &'db dyn HirAnalysisDb, operand: ValueOperand<'db>) -> ValueCheck<'db> {
+    let with = operand.with(db);
+    let index = operand.index(db) as usize;
+    let scope = module_of(db, with.scope());
+    let operand = with.operands(db)[index];
+    let (Some(path), Some(body)) = (operand.path.to_opt(), operand.value) else {
+        unreachable!("a keyed operand has a path and a value");
+    };
+    let refused = |diags| ValueCheck { value: None, diags };
+    let owner = BodyOwner::AnonConstBody {
+        body,
+        expected: written_type_key(db, scope, path),
+    };
+    let (diags, typed) = check_body(db, owner);
+    let ty = typed.expr_ty(db, body.expr(db));
+    if !diags.is_empty() || ty.has_invalid(db) {
+        return refused(diags);
+    }
+    let Ok(mut checker) = TyChecker::new(db, owner) else {
+        return refused(Vec::new());
+    };
+    let key_span = with.span().operands().operand(index).path().into();
+    match checker.module_value_key(path, key_span, owner, ty, body.span().into()) {
+        Ok(key) => ValueCheck {
+            value: Some(CheckedValue { owner, ty, key }),
+            diags: Vec::new(),
+        },
+        Err(diags) => refused(diags),
+    }
+}
+
+/// The diagnostics of one keyed operand of the declaration `with`: the value's
+/// own errors and its key (8-0051, 8-0075, 8-0076), a key that an earlier
+/// operand has (8-0159, compared as stored keys are, with `keys` the earlier
+/// ones), and a value that does not evaluate at compile time.
+fn value_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    with: WithItem<'db>,
+    index: usize,
+    path: PathId<'db>,
+    body: Body<'db>,
+    keys: &mut Vec<(StoredEffectKey<'db>, DynLazySpan<'db>)>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let span: DynLazySpan<'db> = with.span().operands().operand(index).path().into();
+    let check = value_check(db, ValueOperand::new(db, with, index as u32));
+    let mut diags = check.diags.clone();
+    let Some(value) = &check.value else {
+        return diags;
+    };
+    match keys.iter().find(|(earlier, _)| *earlier == value.key) {
+        Some((_, first)) => diags.push(
+            BodyDiag::DuplicateWithKey {
+                primary: span,
+                first: first.clone(),
+                key: path,
+            }
+            .into(),
+        ),
+        None => keys.push((value.key.clone(), span)),
+    }
+    diags.extend(const_body_ctfe_diags_with_context(
+        db,
+        value.owner,
+        body,
+        value.ty,
+        ConstUsePolicy::RequireValue,
+        None,
+    ));
+    diags
+}
+
+/// The value that the body of a module's keyed operand computes at compile
+/// time. The declaration has reported a body that does not compute one.
+pub(crate) fn module_value_constant<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Option<SemConstId<'db>> {
+    eval_body_owner_const(db, owner, GenericSubst::none(db)).into_ready()
+}
+
+/// A value that a module supplies for an effect key.
+pub(crate) struct ModuleValue<'db> {
+    /// The key as written. It only finds the values that can answer a query.
+    written: EffectPatternKey<'db>,
+    operand: ValueOperand<'db>,
+    /// The earlier values of the declaration whose written key is of the same
+    /// trait or type family. A value with the same stored key as one of them
+    /// repeats it (`repeats_earlier`).
+    earlier: Vec<ValueOperand<'db>>,
+}
+
+/// Whether two keys as written are of the same trait or type family, so that a
+/// query one can answer, the other can too.
+fn same_family<'db>(a: &EffectPatternKey<'db>, b: &EffectPatternKey<'db>) -> bool {
+    match (a, b) {
+        (EffectPatternKey::Type(a), EffectPatternKey::Type(b)) => a.family == b.family,
+        (EffectPatternKey::Trait(a), EffectPatternKey::Trait(b)) => a.def == b.def,
+        _ => false,
+    }
+}
+
+impl<'db> ModuleValue<'db> {
+    /// Whether the value can answer `query`: its key is of the query's trait
+    /// or of the query's type family. Whether it does is judged against the
+    /// stored key, which a written key without the bindings of an associated
+    /// type does not have.
+    pub(crate) fn may_answer(&self, query: &EffectPatternKey<'db>) -> bool {
+        same_family(query, &self.written)
+    }
+
+    /// The value checked where it is written.
+    pub(crate) fn check(&self, db: &'db dyn HirAnalysisDb) -> &'db ValueCheck<'db> {
+        value_check(db, self.operand)
+    }
+
+    /// Whether an earlier value of the declaration has the same stored key
+    /// (8-0159). The first value of a key is the one that answers, as the first
+    /// binding of a key in a block is; a later one answers nothing. A value that
+    /// is refused is not a repeat. Only earlier values of the same family are
+    /// checked, which a reader of this value has checked already.
+    pub(crate) fn repeats_earlier(&self, db: &'db dyn HirAnalysisDb) -> bool {
+        let Some(mine) = &self.check(db).value else {
+            return false;
+        };
+        self.earlier.iter().any(|earlier| {
+            value_check(db, *earlier)
+                .value
+                .as_ref()
+                .is_some_and(|checked| checked.key == mine.key)
+        })
+    }
+}
+
+/// The values that the declaration of `module`, a module scope, supplies. A
+/// parent's values are not included. A value whose key is not a type or
+/// trait, as a block resolves it, is refused where it is written and answers
+/// nothing.
+pub(crate) fn module_values<'db>(
+    db: &'db dyn HirAnalysisDb,
+    module: ScopeId<'db>,
+) -> Vec<ModuleValue<'db>> {
+    let Some(with) = declaration_of(db, module) else {
+        return Vec::new();
+    };
+    let mut values: Vec<ModuleValue<'db>> = Vec::new();
+    for (index, operand) in with.operands(db).iter().enumerate() {
+        if operand.value.is_none() {
+            continue;
+        }
+        let Some(written) = operand
+            .path
+            .to_opt()
+            .and_then(|path| written_key(db, module, path))
+        else {
+            continue;
+        };
+        let earlier = values
+            .iter()
+            .filter(|value| same_family(&value.written, &written))
+            .map(|value| value.operand)
+            .collect();
+        values.push(ModuleValue {
+            written,
+            operand: ValueOperand::new(db, with, index as u32),
+            earlier,
+        });
+    }
+    values
+}
+
 /// The module that `scope` is in: `scope` itself for a module.
 pub(crate) fn module_of<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> ScopeId<'db> {
     match scope {
@@ -552,11 +809,12 @@ pub(crate) fn frame_may_answer<'db>(
 /// The frame a body starts with: the frame of the module that writes it. An
 /// anonymous constant starts with it when it is a value of its module: a
 /// static assertion's condition, the initializer of an associated constant (a
-/// trait's default included), the value of a constant, or a `where` condition
-/// on a function. The default of a trait's constant belongs to the module of
-/// the trait. One written inside a type (a const argument, an array length, a
-/// parameter default) or in the `where` clause of a type, an implementation or
-/// a trait is a part of the type, which is never decided by a choice.
+/// trait's default included), the value of a constant, the value of a keyed
+/// operand of a module's `with`, or a `where` condition on a function. The
+/// default of a trait's constant belongs to the module of the trait. One
+/// written inside a type (a const argument, an array length, a parameter
+/// default) or in the `where` clause of a type, an implementation or a trait is
+/// a part of the type, which is never decided by a choice.
 pub(crate) fn body_frame<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
@@ -566,6 +824,10 @@ pub(crate) fn body_frame<'db>(
             let value_of_module = matches!(
                 body.scope().parent_item(db),
                 Some(ItemKind::StaticAssert(_))
+            ) || matches!(
+                body.scope().parent_item(db),
+                Some(ItemKind::With(with))
+                    if with.operands(db).iter().any(|operand| operand.value == Some(body))
             ) || owner.is_assoc_const_initializer(db)
                 || owner.is_func_const_predicate(db)
                 || matches!(
@@ -581,24 +843,29 @@ pub(crate) fn body_frame<'db>(
     }
 }
 
-/// Whether a module-level `with` is visible from `ingot`: some module of the
-/// ingot or of a transitive dependency declares one. It reads HIR items only
-/// (no frame is built and nothing is lowered or evaluated), so it cannot take
-/// part in a query cycle. A program for which it is false has no frame that
-/// could choose an implementation, and every decision that turns on a route
-/// the agreement check does not follow stays as it is without frames. If the
-/// core or std ingot ever declares a module-level `with`, it is true for every
-/// program, since every ingot depends on them.
+/// Whether a module-level `with` that chooses implementations is visible from
+/// `ingot`: some module of the ingot or of a transitive dependency declares
+/// one with an operand that is not a keyed value, which supplies a value and
+/// chooses nothing. It reads HIR items only (no frame is built and nothing is
+/// lowered or evaluated), so it cannot take part in a query cycle. A program
+/// for which it is false has no frame that could choose an implementation, and
+/// every decision that turns on a route the agreement check does not follow
+/// stays as it is without frames. If the core or std ingot ever declares a
+/// module-level `with`, it is true for every program, since every ingot
+/// depends on them.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn frames_visible<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> bool {
     std::iter::once(ingot)
         .chain(ingot.transitive_dependencies(db).iter().copied())
         .any(|ingot| {
             ingot.all_modules(db).iter().any(|module| {
-                module
-                    .scope_graph(db)
-                    .items_dfs()
-                    .any(|item| matches!(item, ItemKind::With(_)))
+                module.scope_graph(db).items_dfs().any(|item| match item {
+                    ItemKind::With(with) => with
+                        .operands(db)
+                        .iter()
+                        .any(|operand| operand.value.is_none()),
+                    _ => false,
+                })
             })
         })
 }

@@ -13,6 +13,7 @@ use crate::{
 };
 use common::indexmap::IndexMap;
 use rustc_hash::FxHashSet;
+use salsa::SalsaValue;
 use smallvec1::SmallVec;
 
 use crate::core::semantic::{
@@ -104,7 +105,7 @@ pub struct EffectQuery<'db> {
     pub key: EffectPatternKey<'db>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub enum StoredEffectKey<'db> {
     Type(StoredTypeKey<'db>),
     Trait(StoredTraitKey<'db>),
@@ -116,7 +117,7 @@ pub enum ForwardedEffectKey<'db> {
     Trait(ForwardedTraitKey<'db>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub struct StoredTypeKey<'db> {
     pub carrier: TyId<'db>,
     pub family: EffectFamily<'db>,
@@ -128,7 +129,7 @@ pub struct ForwardedTypeKey<'db> {
     pub family: EffectFamily<'db>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub struct StoredTraitKey<'db> {
     pub def: Trait<'db>,
     pub args_no_self: SmallVec<[TyId<'db>; 2]>,
@@ -166,7 +167,7 @@ pub enum KeyedEffectEntry<'db, P> {
     Barrier(EffectPatternKey<'db>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum EffectFamily<'db> {
     Type(TyId<'db>),
     Trait(Trait<'db>),

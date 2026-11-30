@@ -1,0 +1,60 @@
+struct Config { bias: u64 }
+struct Token {}
+struct Pair<A, B> {}
+
+trait Policy {
+    uses E
+    fn bias() -> u64 uses E
+}
+
+impl Policy for Token {
+    uses E = (configuration: Config)
+    fn bias() -> u64 uses E { configuration.bias + 1 }
+}
+
+impl Policy for Token as Selected {
+    uses E = (configuration: Config)
+    fn bias() -> u64 uses E { configuration.bias + 5 }
+}
+
+impl<A: Policy, B: Policy> Policy for Pair<A, B> {
+    uses E = (A::E, B::E)
+    fn bias() -> u64 uses E { A::bias() * 100 + B::bias() }
+}
+
+fn read<P: Policy>() -> u64 uses P::E { P::bias() }
+
+fn direct<A: Policy, B: Policy>() -> u64 uses (A::E, B::E) {
+    A::bias() * 100 + B::bias()
+}
+
+mod configured {
+    use super::{Config, Pair, Policy, Selected, Token, direct, read}
+    with (Config = Config { bias: 7 })
+
+    fn direct_left<P: Policy>() -> u64 uses P::E {
+        with (Selected) { direct<P, Token>() }
+    }
+
+    fn direct_right<P: Policy>() -> u64 uses P::E {
+        with (Selected) { direct<Token, P>() }
+    }
+
+    fn nested_left<P: Policy>() -> u64 uses P::E {
+        with (Selected) { read<Pair<P, Token>>() }
+    }
+
+    fn nested_right<P: Policy>() -> u64 uses P::E {
+        with (Selected) { read<Pair<Token, P>>() }
+    }
+
+    #[test]
+    fn collapsed_policy_arguments_keep_their_separate_proofs() {
+        with (<Token as Policy>) {
+            assert!(direct_left<Token>() == 812)
+            assert!(direct_right<Token>() == 1208)
+            assert!(nested_left<Token>() == 812)
+            assert!(nested_right<Token>() == 1208)
+        }
+    }
+}

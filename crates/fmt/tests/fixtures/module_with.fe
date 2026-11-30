@@ -1,4 +1,4 @@
-with(A,m::B ,C<u8>,  <S as T>)
+with(A,m::B ,C<u8>,  <S as T>, Key=Settings{ offset:7 })
 mod inner {
     with ( D )
     fn f() {}

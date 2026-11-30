@@ -2251,10 +2251,10 @@ pub(crate) fn evaluate_const_ty<'db>(
     let owner = const_ty
         .data(db)
         .unevaluated_owner(validated.body_expected_ty)
-        .unwrap_or(super::ty_check::BodyOwner::AnonConstBody {
+        .unwrap_or(super::ty_check::BodyOwner::anon_const(
             body,
-            expected: validated.body_expected_ty,
-        });
+            validated.body_expected_ty,
+        ));
     let key = SemanticInstanceKey::of(
         db,
         owner,
@@ -2607,10 +2607,7 @@ pub(crate) fn const_body_resolution_reenters<'db>(
     let mut visited = FxHashSet::default();
     visited.insert(start_body);
     let mut frontier = vec![(
-        BodyOwner::AnonConstBody {
-            body: start_body,
-            expected: start_expected,
-        },
+        BodyOwner::anon_const(start_body, start_expected),
         start_capture.clone(),
     )];
     while let Some((owner, capture)) = frontier.pop() {
@@ -2620,10 +2617,7 @@ pub(crate) fn const_body_resolution_reenters<'db>(
                 ConstRef::Const(const_) => const_.body(db).to_opt().map(|next_body| {
                     let ty = const_.ty(db);
                     (
-                        BodyOwner::AnonConstBody {
-                            body: next_body,
-                            expected: ty,
-                        },
+                        BodyOwner::anon_const(next_body, ty),
                         ty,
                         ConstCaptureEnv::Empty,
                     )
@@ -3548,10 +3542,7 @@ impl<'db> ConstTyData<'db> {
                 implementation: *implementation,
                 body: *body,
             },
-            None => BodyOwner::AnonConstBody {
-                body: *body,
-                expected: check_ty,
-            },
+            None => BodyOwner::anon_const(*body, check_ty),
         })
     }
 }

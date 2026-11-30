@@ -2,6 +2,6 @@ with (A)
 
 mod inner {
     use super::A
-    with (A, m::B, C<u8>, <S as T>,)
+    with (A, m::B, C<u8>, <S as T>, Configure = Configuration { offset: 7 },)
     fn f() {}
 }

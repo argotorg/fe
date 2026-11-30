@@ -691,8 +691,9 @@ impl StaticAssert {
 }
 
 ast_node! {
-    /// `with (A, m::B, C<u8>, <S as T>)`: a module's declaration of the
-    /// implementations its bodies are checked under.
+    /// `with (A, m::B, C<u8>, <S as T>, Key = value)`: a module's declaration
+    /// of the implementations its bodies are checked under and the values it
+    /// supplies for effects.
     pub struct WithItem,
     SK::WithItem,
 }
@@ -709,7 +710,7 @@ ast_node! {
     /// The operands of a module's `with` declaration.
     pub struct WithItemList,
     SK::WithItemList,
-    IntoIterator<Item=super::Path>
+    IntoIterator<Item=super::WithParam>
 }
 
 ast_node! {

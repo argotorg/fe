@@ -1,0 +1,46 @@
+use row_policy::{CodecPolicy, Config, Gate, Ready, SelectedPolicy, WirePolicy, read}
+
+trait Host { fn record(mut self, _ value: u64) }
+pub struct Recorder { last: u64 }
+impl Host for Recorder {
+    fn record(mut self, _ value: u64) { self.last = value }
+}
+
+mod configured {
+    use super::{CodecPolicy, Config, Gate, Host, Ready, Recorder, SelectedPolicy, WirePolicy, read}
+    with (<Ready as Gate>, SelectedPolicy, Config = Config::new(7))
+
+    pub fn request(_ recorder: mut Recorder) {
+        with (Host = mut recorder) {
+            relay()
+        }
+    }
+
+    fn relay() uses (host: mut Host) {
+        host.record(read<WirePolicy<Ready>>())
+    }
+
+    pub mod child {
+        use super::{CodecPolicy, Host, Ready, Recorder, WirePolicy, read}
+        with (<WirePolicy<Ready> as CodecPolicy>)
+
+        pub fn request(_ recorder: mut Recorder) {
+            with (Host = mut recorder) {
+                relay()
+            }
+        }
+
+        fn relay() uses (host: mut Host) {
+            host.record(read<WirePolicy<Ready>>())
+        }
+    }
+}
+
+#[test]
+fn a_cross_package_row_keeps_the_selected_prerequisite_and_caller_owned_host() {
+    var recorder = Recorder { last: 0 }
+    configured::request(mut recorder)
+    assert!(recorder.last == 12)
+    configured::child::request(mut recorder)
+    assert!(recorder.last == 8)
+}

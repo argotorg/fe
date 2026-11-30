@@ -1,0 +1,6 @@
+[ingot]
+name = "row_request"
+version = "0.1.0"
+
+[dependencies]
+row_policy = { path = "../policy" }

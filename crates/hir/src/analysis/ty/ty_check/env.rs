@@ -1037,7 +1037,16 @@ impl<'db> TyCheckEnv<'db> {
         self.owner
     }
 
-    pub(super) fn compute_expected_return(&self) -> TyId<'db> {
+    /// The type the body's value is checked against; `None` leaves it to
+    /// inference.
+    pub(super) fn compute_expected_return(&self) -> Option<TyId<'db>> {
+        match self.owner {
+            BodyOwner::AnonConstBody { expected: None, .. } => None,
+            _ => Some(self.declared_return()),
+        }
+    }
+
+    fn declared_return(&self) -> TyId<'db> {
         match self.owner {
             BodyOwner::Func(func, _) => {
                 let rt = func.return_ty(self.db);
@@ -1058,13 +1067,10 @@ impl<'db> TyCheckEnv<'db> {
                     TyId::invalid(self.db, InvalidCause::Other)
                 }
             }
-            BodyOwner::AnonConstBody { expected, .. } => {
-                if expected.is_star_kind(self.db) {
-                    expected
-                } else {
-                    TyId::invalid(self.db, InvalidCause::Other)
-                }
-            }
+            BodyOwner::AnonConstBody { expected, .. } => match expected {
+                Some(expected) if expected.is_star_kind(self.db) => expected,
+                _ => TyId::invalid(self.db, InvalidCause::Other),
+            },
             BodyOwner::InheritedConst {
                 implementation,
                 body,
@@ -2781,6 +2787,7 @@ impl<'db> ProvidedEffect<'db> {
         match self.origin {
             EffectOrigin::Param(binding) => Some(binding),
             EffectOrigin::With { binding, .. } => binding,
+            EffectOrigin::ModuleValue { .. } => None,
         }
     }
 }
@@ -2794,6 +2801,8 @@ pub(crate) enum EffectOrigin<'db> {
         value_expr: ExprId,
         binding: Option<LocalBinding<'db>>,
     },
+    /// A module's value for the key, as the body that computes it.
+    ModuleValue { owner: BodyOwner<'db> },
 }
 
 impl<'db> EffectOrigin<'db> {
@@ -2802,6 +2811,9 @@ impl<'db> EffectOrigin<'db> {
         match self {
             Self::Param(binding) => binding.def_span_in_body(db, body),
             Self::With { value_expr, .. } => value_expr.span(body).into(),
+            Self::ModuleValue { owner } => owner
+                .body(db)
+                .map_or_else(DynLazySpan::invalid, |body| body.span().into()),
         }
     }
 }

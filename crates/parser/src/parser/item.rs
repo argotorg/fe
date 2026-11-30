@@ -1264,32 +1264,42 @@ impl super::Parse for WithItemListScope {
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         if parser.peek_n_non_trivia(2).as_slice() == [SyntaxKind::LParen, SyntaxKind::RParen] {
-            parser.error("a module's `with` declaration names at least one implementation");
+            parser.error("a module's `with` declaration needs at least one operand");
         }
         parse_list(
             parser,
             false,
             SyntaxKind::WithItemList,
             (SyntaxKind::LParen, SyntaxKind::RParen),
-            |parser| {
-                const OPERAND: &str = "a module's `with` names implementations: `Name`, `path::Name`, `Name<Args>` or `<Type as Trait>`";
-                if !parser
-                    .current_kind()
-                    .is_some_and(super::path::is_path_segment)
-                {
-                    parser.error_msg_on_current_token(OPERAND);
-                    return Ok(());
-                }
-                parser.parse_or_recover(PathScope::default())?;
-                if !matches!(
-                    parser.current_kind(),
-                    Some(SyntaxKind::Comma | SyntaxKind::RParen)
-                ) {
-                    parser.error_msg_on_current_token(OPERAND);
-                }
-                Ok(())
-            },
+            |parser| parser.parse(WithItemOperandScope::default()),
         )
+    }
+}
+
+define_scope! { WithItemOperandScope, WithParam }
+impl super::Parse for WithItemOperandScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
+        const OPERAND: &str = "a module's `with` names implementations (`Name`, `path::Name`, `Name<Args>` or `<Type as Trait>`) or supplies a value (`Key = value`)";
+        if !parser
+            .current_kind()
+            .is_some_and(super::path::is_path_segment)
+        {
+            parser.error_msg_on_current_token(OPERAND);
+            return Ok(());
+        }
+        parser.parse_or_recover(PathScope::default())?;
+        if parser.bump_if(SyntaxKind::Eq) {
+            return parse_expr(parser);
+        }
+        if !matches!(
+            parser.current_kind(),
+            Some(SyntaxKind::Comma | SyntaxKind::RParen)
+        ) {
+            parser.error_msg_on_current_token(OPERAND);
+        }
+        Ok(())
     }
 }
 

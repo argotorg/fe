@@ -481,10 +481,9 @@ fn collect_semantic_access_with_blocked<'db>(
             ItemKind::Const(const_) => owners.push(BodyOwner::Const(*const_)),
             ItemKind::Contract(contract) => owners.extend(contract_bodies(db, *contract)),
             // A static assertion is evaluated when its package is checked.
-            ItemKind::StaticAssert(assert_) => owners.push(BodyOwner::AnonConstBody {
-                body: assert_.condition(db),
-                expected: TyId::bool(db),
-            }),
+            ItemKind::StaticAssert(assert_) => {
+                owners.push(BodyOwner::anon_const(assert_.condition(db), TyId::bool(db)))
+            }
             ItemKind::Mod(_)
             | ItemKind::Struct(_)
             | ItemKind::Enum(_)

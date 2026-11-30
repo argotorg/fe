@@ -1349,10 +1349,7 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
             .and_then(|constant| {
                 let template = constant.ty(db)?;
                 Some(SelectedConstBody {
-                    owner: BodyOwner::AnonConstBody {
-                        body: constant.value_body(db)?,
-                        expected: template,
-                    },
+                    owner: BodyOwner::anon_const(constant.value_body(db)?, template),
                     template,
                     subst: CompleteSubst::for_owner(
                         db,
@@ -1400,10 +1397,7 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
             });
         }
         Some(SelectedConstBody {
-            owner: BodyOwner::AnonConstBody {
-                body,
-                expected: declared,
-            },
+            owner: BodyOwner::anon_const(body, declared),
             template: declared,
             subst: CompleteSubst::for_owner(db, trait_.into(), inst.args(db).to_vec()).ok()?,
         })

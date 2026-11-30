@@ -1152,8 +1152,9 @@ pub fn walk_static_assert<'db, V>(
 }
 
 /// Visits nothing: the operands of a module's `with` declaration name
-/// implementations, and the path visitors would resolve them as types and
-/// values.
+/// implementations or effect keys, and the path visitors would resolve them as
+/// types and values. The values of keyed operands are bodies that the
+/// declaration's checks read.
 pub fn walk_with_item<'db, V>(
     _visitor: &mut V,
     _ctxt: &mut VisitorCtxt<'db, LazyWithItemSpan<'db>>,

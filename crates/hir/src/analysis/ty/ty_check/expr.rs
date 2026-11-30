@@ -26,6 +26,7 @@ use super::{
         TraitObligation, TraitObligationOrigin, TyCheckEnv, hir_param,
     },
     merged_borrow_provider,
+    module_with::{module_of, module_value_constant, module_values},
     path::ResolvedPathInBody,
     single_field_newtype_ty,
     stmt::ForLoopCall,
@@ -36,7 +37,7 @@ use super::{
     },
 };
 use crate::analysis::place::{Place, PlaceBase};
-use crate::analysis::semantic::{RuntimeSizeError, runtime_size_bytes};
+use crate::analysis::semantic::{RuntimeSizeError, runtime_size_bytes, sem_const_ty};
 use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::{
     AddressSpace,
@@ -65,7 +66,7 @@ use crate::analysis::ty::{
         instantiate_trait_effect_key,
         match_::{
             KeyMatchCommit, apply_key_match_commit, instantiate_trait_pattern_in,
-            instantiate_trait_pattern_in_with_bindings,
+            instantiate_trait_pattern_in_with_bindings, query_matches_witness,
         },
         normalize_effect_identity_trait, place_effect_provider_param_index_map,
         rows::{RowExpansion, RowKey, RowPath, expand_rows},
@@ -3339,6 +3340,10 @@ impl<'db> TyChecker<'db> {
                     let arg = match provider.origin {
                         EffectOrigin::With { value_expr, .. } => EffectArg::With(value_expr),
                         EffectOrigin::Param(binding) => EffectArg::Binding(binding),
+                        EffectOrigin::ModuleValue { owner } => EffectArg::Constant(
+                            module_value_constant(self.db, owner)
+                                .expect("a value that answers a call is computed"),
+                        ),
                     };
                     // A type key's provider is the place it names, or a
                     // temporary; a trait key's is the provider as it is.
@@ -3379,6 +3384,7 @@ impl<'db> TyChecker<'db> {
                         (None, EffectArg::Binding(binding)) => {
                             self.concrete_borrow_provider_for_binding(binding)
                         }
+                        (None, EffectArg::Constant(_)) => Some(AddressSpace::Memory),
                     }
                     .or_else(|| self.concrete_borrow_provider_for_capability_ty(provider.ty))
                     // A temporary lies in memory.
@@ -3609,6 +3615,7 @@ impl<'db> TyChecker<'db> {
         match provider.origin {
             EffectOrigin::With { value_expr, .. } => self.env.expr_place(value_expr),
             EffectOrigin::Param(binding) => Some(Place::new(PlaceBase::Binding(binding))),
+            EffectOrigin::ModuleValue { .. } => None,
         }
     }
 
@@ -3748,7 +3755,121 @@ impl<'db> TyChecker<'db> {
                 }
             }
         }
+        // No provider of the caller or of a block answers: the values that
+        // modules supply, the nearest module first. The value of a constant
+        // is one value in itself, and reads no module's; a `const fn` that it
+        // calls does.
+        if self.env.owner().is_constant_value() {
+            return EffectResolution::Missing;
+        }
+        self.module_value_for_key(&query.key)
+    }
+
+    /// The value that the module of this body or one of its parents supplies
+    /// for `query`: what a `with` block around the body, written in that
+    /// module, would provide. The nearest module with a value for the key
+    /// answers, and a value that is refused answers nothing: its declaration
+    /// reports it. A value is matched by the key it was stored under where it
+    /// was checked, and its value is the one computed there.
+    fn module_value_for_key(&mut self, query: &EffectPatternKey<'db>) -> EffectResolution<'db> {
+        let db = self.db;
+        let mut module = Some(module_of(db, self.env.scope()));
+        while let Some(scope) = module {
+            let mut viable = SmallVec::new();
+            for value in module_values(db, scope) {
+                if !value.may_answer(query) {
+                    continue;
+                }
+                let Some(checked) = &value.check(db).value else {
+                    return EffectResolution::BlockedByBarrier;
+                };
+                // A value that repeats an earlier key answers nothing.
+                if value.repeats_earlier(db) {
+                    continue;
+                }
+                // The key is searched before the value is computed.
+                let Some(key_match) = query_matches_witness(self, query, &checked.key, checked.ty)
+                else {
+                    continue;
+                };
+                let Some(constant) = module_value_constant(db, checked.owner) else {
+                    return EffectResolution::BlockedByBarrier;
+                };
+                if matches!(constant.value(db), SemConstValue::Description(_)) {
+                    return EffectResolution::BlockedByBarrier;
+                }
+                let provider = ProvidedEffect {
+                    origin: EffectOrigin::ModuleValue {
+                        owner: checked.owner,
+                    },
+                    ty: sem_const_ty(db, constant),
+                    is_mut: false,
+                };
+                viable.push(EffectEvidence {
+                    provider,
+                    target_ty: match &checked.key {
+                        StoredEffectKey::Type(stored) => Some(stored.carrier),
+                        StoredEffectKey::Trait(_) => None,
+                    },
+                    commit: EffectCommitPlan {
+                        key_match: Some(key_match),
+                        trait_solutions: SmallVec::new(),
+                    },
+                });
+            }
+            if !viable.is_empty() {
+                return choose_effect_evidence(viable);
+            }
+            module = scope.parent_module(db);
+        }
         EffectResolution::Missing
+    }
+
+    /// The key that a module's value of type `ty` is stored under: what the
+    /// key `key_path` of a block's `with (Key = value)` is checked against
+    /// the value's type to give, or the diagnostics that refuse the value.
+    /// `key_span` is the key and `value_span` the value.
+    pub(super) fn module_value_key(
+        &mut self,
+        key_path: PathId<'db>,
+        key_span: DynLazySpan<'db>,
+        owner: BodyOwner<'db>,
+        ty: TyId<'db>,
+        value_span: DynLazySpan<'db>,
+    ) -> Result<StoredEffectKey<'db>, Vec<FuncBodyDiag<'db>>> {
+        let names_key = build_barrier_pattern_for_with_key(self, key_path).is_some()
+            || build_conservative_same_family_barrier_pattern_in_scope(
+                self.db,
+                self.env.scope(),
+                self.env.assumptions(),
+                key_path,
+            )
+            .is_some();
+        let provider = ProvidedEffect {
+            origin: EffectOrigin::ModuleValue { owner },
+            ty,
+            is_mut: false,
+        };
+        let witness = names_key
+            .then(|| self.validate_keyed_with(key_path, provider, value_span, true))
+            .and_then(Result::ok);
+        match witness {
+            Some((witness, _)) => Ok(witness.key),
+            None => {
+                let mut diags = std::mem::take(&mut self.diags);
+                // A key that is refused is never silent.
+                if diags.is_empty() {
+                    diags.push(
+                        BodyDiag::InvalidWithEffectKey {
+                            primary: key_span,
+                            key: key_path,
+                        }
+                        .into(),
+                    );
+                }
+                Err(diags)
+            }
+        }
     }
 
     fn evaluate_unkeyed_type_provider(
@@ -3841,7 +3962,7 @@ impl<'db> TyChecker<'db> {
                         EffectOrigin::With { value_expr, .. } => self
                             .ref_maybe_mut_callee(value_expr)
                             .map(ReadOnlyProvider::Call),
-                        EffectOrigin::Param(_) => None,
+                        EffectOrigin::Param(_) | EffectOrigin::ModuleValue { .. } => None,
                     }),
                 split: self
                     .split_demand
@@ -3911,6 +4032,7 @@ impl<'db> TyChecker<'db> {
                 owner,
                 expr: value_expr,
             },
+            (None, EffectOrigin::ModuleValue { .. }) => EffectProviderProvenance::Constant,
         };
         let target_ty = provider_target_ty.map(|ty| self.table.fold_ty(self.db, ty));
         let existing = match binding {

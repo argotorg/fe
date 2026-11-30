@@ -1,0 +1,308 @@
+// A module's `with (Key = value)` supplies an immutable value for the effect
+// `Key` to the functions of the module and its child modules whose `uses`
+// asks for it, as a `with (Key = value)` block around each body would. A value
+// that a caller or a block gives is nearer and wins, and a child module's own
+// value applies at first use.
+trait Policy { fn amount(self) -> u64 }
+struct Configuration { offset: u64 }
+impl Policy for Configuration { fn amount(self) -> u64 { self.offset } }
+
+trait Host { fn record(mut self, _ value: u64) }
+struct Recorder { last: u64 }
+impl Host for Recorder { fn record(mut self, _ value: u64) { self.last = value } }
+
+fn process(_ input: u64) uses (config: Policy, host: mut Host) {
+    host.record(input + config.amount())
+}
+
+struct Limit { max: u64 }
+fn clamp(_ value: u64) -> u64 uses (limit: Limit) { limit.max + value }
+
+mod direct {
+    use super::{Configuration, Host, Policy, Recorder, process}
+    const OFFSET: u64 = 7
+    with (Policy = Configuration { offset: OFFSET })
+
+    pub fn run(_ recorder: mut Recorder) {
+        with (Host = mut recorder) { process(6) }
+    }
+}
+
+// A generic helper that forwards the requirement keeps the value of the module
+// that calls it. A value of the caller's block is nearer than the module's.
+mod forwarded {
+    use super::{Configuration, Host, Policy, Recorder, process}
+    with (Policy = Configuration { offset: 7 })
+
+    pub fn helper<H: Host>(_ h: mut H) uses (config: Policy) {
+        with (Host = mut h) { process(6) }
+    }
+    pub fn run(_ recorder: mut Recorder) {
+        helper(mut recorder)
+    }
+    pub fn block_wins(_ recorder: mut Recorder) {
+        with (Policy = Configuration { offset: 12 }, Host = mut recorder) { process(6) }
+    }
+}
+
+// The value is checked against the key's trait, with the prerequisites of the
+// implementation that answers.
+trait Named { fn name(self) -> u64 }
+struct Plain {}
+impl Named for Plain { fn name(self) -> u64 { 4 } }
+struct Wrapper<T> { inner: T }
+impl<T: Named> Policy for Wrapper<T> {
+    fn amount(self) -> u64 { self.inner.name() }
+}
+mod prerequisite {
+    use super::{Host, Plain, Policy, Recorder, Wrapper, process}
+    with (Policy = Wrapper<Plain> { inner: Plain {} })
+
+    pub fn run(_ recorder: mut Recorder) {
+        with (Host = mut recorder) { process(6) }
+    }
+}
+
+// A forwarding call takes the value of the module that makes the call. A
+// function that does not declare the requirement uses its own module's.
+mod owner {
+    use super::{Configuration, Host, Policy, Recorder, process}
+    with (Policy = Configuration { offset: 7 })
+
+    pub fn helper<H: Host>(_ h: mut H) uses (config: Policy) {
+        with (Host = mut h) { process(6) }
+    }
+    pub fn own_default<H: Host>(_ h: mut H) {
+        with (Host = mut h) { process(6) }
+    }
+}
+mod caller {
+    use super::{Configuration, Policy, Recorder}
+    with (Policy = Configuration { offset: 100 })
+
+    pub fn via_forwarding(_ r: mut Recorder) {
+        super::owner::helper(mut r)
+    }
+    pub fn via_own_default(_ r: mut Recorder) {
+        super::owner::own_default(mut r)
+    }
+}
+
+// A child module inherits the value of its parent, and its own value applies
+// to its own bodies.
+mod parent {
+    use super::{Configuration, Host, Policy, Recorder, process}
+    with (Policy = Configuration { offset: 1 })
+
+    pub fn run(_ recorder: mut Recorder) {
+        with (Host = mut recorder) { process(6) }
+    }
+    pub mod inherits {
+        use super::super::{Host, Recorder, process}
+        pub fn run(_ recorder: mut Recorder) {
+            with (Host = mut recorder) { process(6) }
+        }
+    }
+    pub mod overrides {
+        use super::super::{Configuration, Host, Policy, Recorder, process}
+        with (Policy = Configuration { offset: 20 })
+        pub fn run(_ recorder: mut Recorder) {
+            with (Host = mut recorder) { process(6) }
+        }
+        pub fn helper<H: Host>(_ h: mut H) uses (config: Policy) {
+            with (Host = mut h) { process(6) }
+        }
+        pub fn block_wins(_ recorder: mut Recorder) {
+            with (Policy = Configuration { offset: 12 }, Host = mut recorder) { process(6) }
+        }
+    }
+    // A requirement that a child module's function declares is supplied by
+    // its caller, here the parent.
+    pub fn calls_helper(_ recorder: mut Recorder) {
+        overrides::helper(mut recorder)
+    }
+}
+
+// A type key is supplied the same way.
+mod limited {
+    use super::{Limit, clamp}
+    with (Limit = Limit { max: 10 })
+
+    pub fn run() -> u64 { clamp(5) }
+}
+
+// The block twin of `direct`, and of `limited`.
+fn block_policy(_ recorder: mut Recorder) {
+    with (Policy = Configuration { offset: 7 }, Host = mut recorder) { process(6) }
+}
+fn block_limit() -> u64 {
+    with (Limit = Limit { max: 10 }) { clamp(5) }
+}
+
+#[test]
+fn a_module_value_answers_a_direct_call() {
+    var recorder = Recorder { last: 0 }
+    direct::run(mut recorder)
+    assert!(recorder.last == 13)
+}
+
+#[test]
+fn a_module_value_is_kept_through_a_forwarding_helper() {
+    var recorder = Recorder { last: 0 }
+    forwarded::run(mut recorder)
+    assert!(recorder.last == 13)
+    with (Policy = Configuration { offset: 12 }) {
+        forwarded::helper(mut recorder)
+    }
+    assert!(recorder.last == 18)
+}
+
+#[test]
+fn a_block_value_is_nearer_than_the_module_value() {
+    var recorder = Recorder { last: 0 }
+    forwarded::block_wins(mut recorder)
+    assert!(recorder.last == 18)
+}
+
+#[test]
+fn the_prerequisites_of_the_implementation_that_answers_hold() {
+    var recorder = Recorder { last: 0 }
+    prerequisite::run(mut recorder)
+    assert!(recorder.last == 10)
+}
+
+#[test]
+fn the_value_that_answers_is_the_one_of_the_module_that_calls() {
+    var recorder = Recorder { last: 0 }
+    caller::via_forwarding(mut recorder)
+    assert!(recorder.last == 106)
+    caller::via_own_default(mut recorder)
+    assert!(recorder.last == 13)
+}
+
+#[test]
+fn a_child_module_inherits_and_overrides() {
+    var recorder = Recorder { last: 0 }
+    parent::run(mut recorder)
+    assert!(recorder.last == 7)
+    parent::inherits::run(mut recorder)
+    assert!(recorder.last == 7)
+    parent::overrides::run(mut recorder)
+    assert!(recorder.last == 26)
+    parent::calls_helper(mut recorder)
+    assert!(recorder.last == 7)
+    parent::overrides::block_wins(mut recorder)
+    assert!(recorder.last == 18)
+}
+
+#[test]
+fn a_module_value_equals_its_block_twin() {
+    var module_recorder = Recorder { last: 0 }
+    var block_recorder = Recorder { last: 0 }
+    direct::run(mut module_recorder)
+    block_policy(mut block_recorder)
+    assert!(module_recorder.last == block_recorder.last)
+    assert!(limited::run() == block_limit())
+    assert!(limited::run() == 15)
+}
+
+// The value of a module is computed under the frame of its module, and may
+// call a function that reads another value of the module.
+trait Base { const fn base() -> u64 }
+struct Unit {}
+impl Base for Unit { const fn base() -> u64 { 1 } }
+impl Base for Unit as Big { const fn base() -> u64 { 100 } }
+mod framed {
+    use super::{Base, Big, Limit, Unit, clamp}
+    with (Big, Limit = Limit { max: Unit::base() })
+
+    pub fn run() -> u64 { clamp(0) }
+}
+
+trait Lookup { const fn get(ref self) -> u64 }
+struct Table { x: u64 }
+impl Lookup for Table { const fn get(ref self) -> u64 { self.x } }
+const fn read() -> u64 uses (table: Lookup) { table.get() }
+mod siblings {
+    use super::{Limit, Lookup, Table, clamp, read}
+    const fn seed() -> u64 { read() + 1 }
+    with (Lookup = Table { x: 7 }, Limit = Limit { max: seed() })
+
+    pub fn run() -> u64 { clamp(0) }
+    // A constant reads no module value; a `const fn` that it calls does.
+    const fn helper() -> u64 { read() }
+    pub const VIA: u64 = helper()
+}
+
+// A key written without the binding of an associated type answers a
+// requirement that has one, as the key of a block does.
+trait Compute { type Item
+ fn get(self) -> u64 }
+struct Source {}
+impl Compute for Source { type Item = u256
+ fn get(self) -> u64 { 9 } }
+fn compute() -> u64 uses (c: Compute<Item = u256>) { c.get() }
+mod bound {
+    use super::{Compute, Source, compute}
+    with (Compute = Source {})
+
+    pub fn run() -> u64 { compute() }
+}
+fn block_compute() -> u64 { with (Compute = Source {}) { compute() } }
+
+// The implementation that answers the trait key of a value, and its
+// prerequisites, are chosen where the value is used, as for a block.
+trait Naming { fn name(self) -> u64 }
+struct Thing {}
+impl Naming for Thing { fn name(self) -> u64 { 4 } }
+impl Naming for Thing as Loud { fn name(self) -> u64 { 40 } }
+struct Boxed<T> { inner: T }
+impl<T: Naming> Policy for Boxed<T> { fn amount(self) -> u64 { self.inner.name() } }
+fn amount() -> u64 uses (config: Policy) { config.amount() }
+mod chosen {
+    use super::{Boxed, Loud, Policy, Thing, amount}
+    with (Policy = Boxed<Thing> { inner: Thing {} })
+
+    pub fn here() -> u64 { amount() }
+    pub fn in_block() -> u64 { with (Loud) { amount() } }
+    pub mod child {
+        use super::super::{Loud, amount}
+        with (Loud)
+
+        pub fn there() -> u64 { amount() }
+    }
+}
+fn chosen_twin() -> u64 {
+    with (Policy = Boxed<Thing> { inner: Thing {} }) {
+        with (Loud) { amount() }
+    }
+}
+
+#[test]
+fn a_value_is_computed_under_the_frame_of_its_module() {
+    assert!(framed::run() == 100)
+}
+
+#[test]
+fn a_value_reads_a_sibling_value_through_a_function() {
+    assert!(siblings::run() == 8)
+}
+
+#[test]
+fn a_constant_reaches_a_module_value_only_through_a_const_fn() {
+    assert!(siblings::VIA == 7)
+}
+
+#[test]
+fn a_key_without_an_associated_binding_answers_like_a_block() {
+    assert!(bound::run() == 9)
+    assert!(bound::run() == block_compute())
+}
+
+#[test]
+fn the_implementation_answering_a_value_is_chosen_where_it_is_used() {
+    assert!(chosen::here() == 4)
+    assert!(chosen::in_block() == 40)
+    assert!(chosen::child::there() == 40)
+    assert!(chosen::in_block() == chosen_twin())
+}
