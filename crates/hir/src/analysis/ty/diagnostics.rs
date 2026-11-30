@@ -1850,6 +1850,9 @@ pub enum TraitConstraintDiag<'db> {
     ConcreteTypeBound(DynLazySpan<'db>, TyId<'db>),
 
     ConstTyBound(DynLazySpan<'db>, TyId<'db>),
+
+    /// An associated type is bound to a type that contains it.
+    SelfDefinedAssocTy(DynLazySpan<'db>, TyId<'db>),
 }
 
 impl TraitConstraintDiag<'_> {
@@ -1862,6 +1865,7 @@ impl TraitConstraintDiag<'_> {
             Self::InfiniteBoundRecursion(..) => 4,
             Self::ConcreteTypeBound(..) => 5,
             Self::ConstTyBound(..) => 6,
+            Self::SelfDefinedAssocTy(..) => 7,
         }
     }
 }
