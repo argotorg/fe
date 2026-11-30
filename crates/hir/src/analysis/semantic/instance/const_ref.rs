@@ -504,6 +504,18 @@ pub fn core_method_callee_key<'db>(
     generated_callee_key(db, scope, assumptions, func, Some(trait_inst), &[])
 }
 
+/// Why the compiler cannot make a call the source does not spell out.
+#[derive(Clone, Debug)]
+pub enum GeneratedCallError<'db> {
+    /// A `core` or `std` item the call needs is missing, by its path.
+    MissingItem(&'static str),
+    /// The callee cannot be instantiated for the call.
+    Callee {
+        func: Func<'db>,
+        error: Box<MethodArgMapError<'db>>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn semantic_callee_key_with_assumptions<'db>(
     db: &'db dyn HirAnalysisDb,

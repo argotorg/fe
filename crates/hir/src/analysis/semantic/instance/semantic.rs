@@ -24,7 +24,8 @@ use crate::{
             closure::closure_regions,
             corelib::{
                 ContractMetadataKind, RuntimeBuiltinFuncKind, contract_metadata_kind,
-                resolve_core_trait, resolve_lib_type_path, runtime_builtin_func_kind,
+                resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path,
+                runtime_builtin_func_kind,
             },
             effects::{
                 EffectKeyKind, instantiate_trait_effect_key, place_effect_provider_param_index_map,
@@ -75,9 +76,9 @@ use std::cell::LazyCell;
 use thin_vec::ThinVec;
 
 use super::{
-    EffectProviderSubst, GenericSubst, ImplEnv,
+    EffectProviderSubst, GeneratedCallError, GenericSubst, ImplEnv,
     const_ref::{body_effect, is_ground, root_impl_env},
-    instantiate_typed_body, provisional_semantic_callee_key,
+    generated_callee_key, instantiate_typed_body, provisional_semantic_callee_key,
     semantic_callee_key_with_effect_providers, typed_body_template,
 };
 
@@ -1953,7 +1954,7 @@ fn instance_calls<'db>(
 }
 
 /// Whether `panic_with_value` can revert with a `ty`, as Sol-encoded data.
-pub fn panic_payload_encodable<'db>(
+fn panic_payload_encodable<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
@@ -1973,6 +1974,49 @@ pub fn panic_payload_encodable<'db>(
         .is_some_and(|encode| satisfied(TraitInstId::new_simple(db, encode, vec![ty, abi])))
         && resolve_core_trait(db, scope, &["abi", "AbiSize"])
             .is_some_and(|size| satisfied(TraitInstId::new_simple(db, size, vec![ty])))
+}
+
+/// The function `panic_with_value` reverts through with a `ty` payload,
+/// called where `scope` and `assumptions` hold: `std::evm::revert_error` for
+/// a Sol `ErrorVariant`, else `std::evm::revert`. `None` where it calls
+/// none: outside the EVM, a payload that has no encoding traps.
+pub fn panic_payload_revert_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> Result<Option<SemanticInstanceKey<'db>>, GeneratedCallError<'db>> {
+    if db.compilation_settings().target(db) != Target::Evm
+        && !panic_payload_encodable(db, scope, assumptions, ty)
+    {
+        return Ok(None);
+    }
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    let error_variant = resolve_lib_type_path(db, scope, "std::abi::Sol")
+        .zip(resolve_core_trait(db, scope, &["error", "ErrorVariant"]))
+        .is_some_and(|(abi, error_variant)| {
+            matches!(
+                is_goal_satisfiable(
+                    db,
+                    solve_cx,
+                    TraitInstId::new_simple(db, error_variant, vec![ty, abi])
+                ),
+                GoalSatisfiability::Satisfied(_)
+            )
+        });
+    let path = if error_variant {
+        "std::evm::revert_error"
+    } else {
+        "std::evm::revert"
+    };
+    let func =
+        resolve_lib_func_path(db, scope, path).ok_or(GeneratedCallError::MissingItem(path))?;
+    generated_callee_key(db, scope, assumptions, func, None, &[ty])
+        .map(Some)
+        .map_err(|error| GeneratedCallError::Callee {
+            func,
+            error: Box::new(error),
+        })
 }
 
 /// The type `callee` panics with, called from `instance`, that can't be

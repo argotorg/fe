@@ -608,4 +608,26 @@ mod tests {
             ],
         );
     }
+
+    // A dependency whose `Encode`s of its panic payloads, a zero-sized one
+    // and one with a field, pass type checking and move a value twice.
+    const ENCODE_MOVES_TWICE: &str = "use core::abi::{AbiFrame, AbiSize, Encode}\nuse std::abi::Sol\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub struct Oops {}\nimpl AbiSize for Oops {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Encode<Sol> for Oops {\n    fn encode(self, _ out: AbiFrame) {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        out.store_word(at: 0, value: 1)\n    }\n}\npub struct Coded { pub code: u256 }\nimpl AbiSize for Coded {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Encode<Sol> for Coded {\n    fn encode(self, _ out: AbiFrame) {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        out.store_word(at: 0, value: self.code)\n    }\n}\n";
+
+    #[test]
+    fn reached_dependency_panic_payload_is_analyzed() {
+        assert_reached(
+            ENCODE_MOVES_TWICE,
+            "move conflict in `fn encode`",
+            &[
+                (
+                    "a zero-sized panic payload",
+                    "fn root() { core::panic_with_value(dep::Oops {}) }",
+                ),
+                (
+                    "a panic payload",
+                    "fn root() { core::panic_with_value(dep::Coded { code: 1 }) }",
+                ),
+            ],
+        );
+    }
 }

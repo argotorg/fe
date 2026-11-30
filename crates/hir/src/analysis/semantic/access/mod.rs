@@ -46,9 +46,10 @@ use crate::{
                 NStatementKind, NormalizedBody, SemanticBodyAdmission, normalize_semantic_body,
                 runtime_semantic_body_admission, semantic_body_admission,
             },
-            root_semantic_instance_key,
+            panic_payload_revert_key, root_semantic_instance_key,
         },
         ty::{
+            corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
             drop_glue::{adt_drop_impl, ty_has_drop_glue},
             provider::AddressSpace,
             ty_check::{BodyOwner, ReturnProjectionStep},
@@ -587,6 +588,9 @@ fn contract_bodies<'db>(
 ///   type implements `Drop`;
 /// - for each constant it names, the constant's body, which compile-time
 ///   evaluation runs;
+/// - for each `panic_with_value` of a concrete payload, the function that
+///   reverts with it (a generic payload's is found in each concrete
+///   instance);
 /// - the bodies of a contract whose code it embeds to create it: a
 ///   high-level contract's, named by a `Contract` metadata builtin's type
 ///   argument, or a manual contract root named by a code region.
@@ -622,6 +626,36 @@ fn generated_callees<'db>(
             _ => None,
         })
         .collect();
+    let env = instance.key(db).impl_env(db);
+    callees.extend(
+        instance
+            .call_sites(db)
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, site)| {
+                let callee = site.as_ref()?.callee?.key;
+                let BodyOwner::Func(func, _) = callee.owner(db) else {
+                    return None;
+                };
+                let &[ty] = callee.subst(db).generic_args(db) else {
+                    return None;
+                };
+                if runtime_builtin_func_kind(db, func)
+                    != Some(RuntimeBuiltinFuncKind::PanicWithValue)
+                    || ty.has_param(db)
+                {
+                    return None;
+                }
+                let key = panic_payload_revert_key(
+                    db,
+                    env.normalization_scope(db),
+                    env.assumptions(db),
+                    ty,
+                )
+                .ok()??;
+                Some((key, SemOrigin::Expr(ExprId::new(idx))))
+            }),
+    );
     // Each type's drop is followed once, whichever drop reaches it first.
     let mut dropped = FxHashSet::default();
     for statement in body.blocks.iter().flat_map(|block| &block.statements) {

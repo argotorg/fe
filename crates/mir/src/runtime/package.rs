@@ -4,13 +4,13 @@ use hir::semantic::{RecvArmAbiInfo, RecvArmView};
 use hir::{
     analysis::{
         semantic::{
-            ManualContractSection, RootSemanticInstanceError, SemanticInstance,
+            GeneratedCallError, ManualContractSection, RootSemanticInstanceError, SemanticInstance,
             generated_callee_key, root_semantic_instance_key, same_owner_effect_binding,
         },
         ty::{
             const_ty::ConstTyData,
             corelib::{resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path},
-            trait_def::{MethodArgMapError, TraitInstId},
+            trait_def::TraitInstId,
             trait_resolution::PredicateListId,
             ty_check::{BodyOwner, EffectParamSite, LocalBinding},
             ty_def::{TyData, TyId},
@@ -2128,7 +2128,15 @@ fn resolve_decode_runtime_args_instance<'db>(
         None,
         &[host_ty, sol_abi_ty(db, scope)?, msg_ty],
     )
-    .map_err(|error| generated_call_error(db, func, error))?;
+    .map_err(|error| {
+        generated_call_error(
+            db,
+            GeneratedCallError::Callee {
+                func,
+                error: Box::new(error),
+            },
+        )
+    })?;
     let semantic = SemanticInstance::new(db, key);
     Ok(runtime_instance_for_semantic_with_visible_param_overrides(
         db,
@@ -2170,7 +2178,15 @@ pub(crate) fn resolve_trait_runtime_instance<'db>(
         Some(inst),
         &own_args,
     )
-    .map_err(|error| generated_call_error(db, func, error))?;
+    .map_err(|error| {
+        generated_call_error(
+            db,
+            GeneratedCallError::Callee {
+                func,
+                error: Box::new(error),
+            },
+        )
+    })?;
     Ok(runtime_instance_for_semantic(
         db,
         SemanticInstance::new(db, key),
@@ -2179,16 +2195,18 @@ pub(crate) fn resolve_trait_runtime_instance<'db>(
 
 pub(crate) fn generated_call_error<'db>(
     db: &'db dyn MirDb,
-    func: Func<'db>,
-    error: MethodArgMapError<'db>,
+    error: GeneratedCallError<'db>,
 ) -> LowerError {
-    let name = func
-        .name(db)
-        .to_opt()
-        .map_or("<unnamed>", |name| name.data(db));
-    LowerError::Unsupported(format!(
-        "failed to finalize generated call to `{name}`: {error:?}"
-    ))
+    LowerError::Unsupported(match error {
+        GeneratedCallError::MissingItem(path) => format!("missing {path}"),
+        GeneratedCallError::Callee { func, error } => {
+            let name = func
+                .name(db)
+                .to_opt()
+                .map_or("<unnamed>", |name| name.data(db));
+            format!("failed to finalize generated call to `{name}`: {error:?}")
+        }
+    })
 }
 
 fn sol_abi_ty<'db>(
