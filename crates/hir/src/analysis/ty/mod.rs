@@ -1340,7 +1340,8 @@ pub fn resolve_contract_root_effect_ty<'db>(
 
 /// The type entries take their target capabilities from: `std::native::Host`
 /// for native `main` and tests, `std::wasm::Host` for WebAssembly exports and
-/// tests, else the contracts' root effect.
+/// tests, else the contracts' root effect. Built-in libraries (core, std)
+/// register none.
 pub fn resolve_func_root_effect_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
