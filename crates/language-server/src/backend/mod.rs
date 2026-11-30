@@ -1,14 +1,19 @@
-use async_lsp::ClientSocket;
+use async_lsp::{ClientSocket, lsp_types::Diagnostic};
+use common::{InputDb, ingot::IngotKind};
 use driver::DriverDataBase;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 use url::Url;
 
 use crate::virtual_files::{VirtualFiles, materialize_builtins};
+
+/// Test hook: the next preparation for this url panics.
+#[cfg(test)]
+pub(crate) static FORCE_PREPARATION_PANIC: Mutex<Option<Url>> = Mutex::new(None);
 
 /// Failure modes for work dispatched via [`Backend::spawn_on_workers`].
 ///
@@ -39,9 +44,20 @@ impl std::fmt::Display for WorkerError {
 
 impl std::error::Error for WorkerError {}
 
+type PreparedViews =
+    FxHashMap<Url, Result<Option<DriverDataBase>, driver::generation::GenerationError>>;
+type DiagnosticsByFile = FxHashMap<Url, Vec<Diagnostic>>;
+
 pub struct Backend {
     pub(super) client: ClientSocket,
     pub(super) db: DriverDataBase,
+    /// Prepared views, keyed by standalone file URL or by package base URL.
+    /// The authored `db` continues to index every file in the workspace and
+    /// receives edits; any edit clears every view.
+    prepared_views: Mutex<PreparedViews>,
+    /// The most recent nonempty diagnostics from each analysis root. A
+    /// package can report a diagnostic in one of its dependencies.
+    diagnostics_by_root: Mutex<FxHashMap<Url, DiagnosticsByFile>>,
     pub(super) workers: tokio::runtime::Runtime,
     pub(super) virtual_files: Option<VirtualFiles>,
     pub(super) readonly_warnings: FxHashSet<Url>,
@@ -81,6 +97,8 @@ impl Backend {
         Self {
             client,
             db,
+            prepared_views: Mutex::new(FxHashMap::default()),
+            diagnostics_by_root: Mutex::new(FxHashMap::default()),
             workers,
             virtual_files,
             readonly_warnings: FxHashSet::default(),
@@ -142,6 +160,146 @@ impl Backend {
         self.virtual_files.as_mut()
     }
 
+    /// Return the checked output view for a file: its standalone view, the one
+    /// prepared view of its package, or the authored workspace when nothing
+    /// is generated. Generation failures are kept for diagnostics; semantic
+    /// requests can use the authored view while an edit is incomplete.
+    pub fn try_analysis_db_for_url(
+        &self,
+        url: &Url,
+    ) -> Result<DriverDataBase, driver::generation::GenerationError> {
+        let Some(file) = self.db.workspace().get(&self.db, url) else {
+            return Ok(self.db.clone());
+        };
+        let Some(ingot) = file.containing_ingot(&self.db) else {
+            return Ok(self.db.clone());
+        };
+        // Standalone files are prepared one at a time; every file of a package
+        // shares the view prepared for that package and its dependencies.
+        let (key, standalone) = match ingot.kind(&self.db) {
+            IngotKind::StandAlone => (url.clone(), true),
+            // The embedded libraries carry no requests; a package that calls
+            // itself `core` or `std` is prepared like any other.
+            _ if common::stdlib::is_embedded_builtin(ingot.base(&self.db)) => {
+                return Ok(self.db.clone());
+            }
+            IngotKind::Local | IngotKind::External | IngotKind::Core | IngotKind::Std => {
+                (ingot.base(&self.db).clone(), false)
+            }
+        };
+        if let Some(view) = self.prepared_views.lock().unwrap().get(&key) {
+            return (*view)
+                .clone()
+                .map(|prepared| prepared.unwrap_or_else(|| self.db.clone()));
+        }
+        // Preparation runs the providers of the package. A panic in it fails
+        // the request that asked for the view, as a generation error, and not
+        // the server. Salsa's cancellation is a panic too and goes on.
+        let prepared = panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if FORCE_PREPARATION_PANIC
+                .lock()
+                .unwrap()
+                .take_if(|forced| *forced == *url)
+                .is_some()
+            {
+                panic!("__test_induced_preparation_panic__");
+            }
+            if standalone {
+                driver::generation::prepare_file(&self.db, file)
+            } else {
+                driver::generation::prepare_ingots(&self.db, std::slice::from_ref(&key))
+            }
+        }));
+        let result = match prepared {
+            Ok(result) => result,
+            Err(payload) => {
+                if payload.is::<salsa::Cancelled>() {
+                    panic::resume_unwind(payload);
+                }
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("<non-string panic>");
+                tracing::error!("preparing the view of {url} panicked: {message}");
+                Err(driver::generation::GenerationError {
+                    file: url.clone(),
+                    range: parser::TextRange::empty(0.into()),
+                    cause: format!("generation panicked: {message}"),
+                })
+            }
+        };
+        self.prepared_views
+            .lock()
+            .unwrap()
+            .insert(key, result.clone());
+        result.map(|prepared| prepared.unwrap_or_else(|| self.db.clone()))
+    }
+
+    pub fn analysis_db_for_url(&self, url: &Url) -> DriverDataBase {
+        self.try_analysis_db_for_url(url)
+            .unwrap_or_else(|_| self.db.clone())
+    }
+
+    pub fn invalidate_analysis_views(&self) {
+        self.prepared_views.lock().unwrap().clear();
+    }
+
+    /// Replace the affected analysis roots' diagnostics and return one
+    /// publication per touched file. A dependency's own empty report must
+    /// leave diagnostics from its consumers in place.
+    pub(super) fn update_diagnostics(
+        &self,
+        mut affected_files: FxHashSet<Url>,
+        updates: Vec<(Url, DiagnosticsByFile)>,
+    ) -> DiagnosticsByFile {
+        let workspace = self.db.workspace();
+        let mut saved = self.diagnostics_by_root.lock().unwrap();
+        saved.retain(|root, files| {
+            let still_indexed = if root.path().ends_with('/') {
+                root.join("fe.toml")
+                    .ok()
+                    .is_some_and(|config| workspace.get(&self.db, &config).is_some())
+            } else {
+                workspace.get(&self.db, root).is_some()
+            };
+            if !still_indexed {
+                affected_files.extend(files.keys().cloned());
+            }
+            still_indexed
+        });
+        for (root, mut files) in updates {
+            affected_files.extend(files.keys().cloned());
+            if let Some(previous) = saved.remove(&root) {
+                affected_files.extend(previous.into_keys());
+            }
+            files.retain(|_, diagnostics| !diagnostics.is_empty());
+            if !files.is_empty() {
+                saved.insert(root, files);
+            }
+        }
+        let mut batch: DiagnosticsByFile = affected_files
+            .into_iter()
+            .map(|url| (url, Vec::new()))
+            .collect();
+        // The order of the roots decides the order of a file's diagnostics.
+        let mut roots: Vec<_> = saved.iter().collect();
+        roots.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+        for (_, files) in roots {
+            for (url, diagnostics) in files {
+                if let Some(combined) = batch.get_mut(url) {
+                    for diagnostic in diagnostics {
+                        if !combined.contains(diagnostic) {
+                            combined.push(diagnostic.clone());
+                        }
+                    }
+                }
+            }
+        }
+        batch
+    }
+
     pub fn supports_definition_link(&self) -> bool {
         self.definition_link_support
     }
@@ -169,8 +327,19 @@ impl Backend {
         F: FnOnce(&DriverDataBase) -> T + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_on_workers_with_db(self.db.clone(), f)
+    }
+
+    pub fn spawn_on_workers_with_db<F, T>(
+        &self,
+        db: DriverDataBase,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T, WorkerError>> + 'static
+    where
+        F: FnOnce(&DriverDataBase) -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let (tx, rx) = futures::channel::oneshot::channel();
-        let db = self.db.clone();
         self.workers.handle().spawn_blocking(move || {
             // catch_unwind the actual work so a panic inside `f` becomes a
             // logged, observable error instead of a dropped tx that looks like
@@ -217,9 +386,10 @@ fn normalize_file_uri(uri: Url) -> Url {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, WorkerError, normalize_file_uri};
+    use super::{Backend, FORCE_PREPARATION_PANIC, WorkerError, normalize_file_uri};
     use async_lsp::MainLoop;
     use async_lsp::router::Router;
+    use common::InputDb;
     use url::Url;
 
     #[test]
@@ -244,6 +414,40 @@ mod tests {
     fn test_backend() -> Backend {
         let (_main_loop, client_socket) = MainLoop::new_server(|_client| Router::<()>::new(()));
         Backend::new(client_socket, None, None, None)
+    }
+
+    /// A panic while a view is prepared fails the request that asked for the
+    /// view, not the server: the request gets the generation error, and the
+    /// next request is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_panic_in_preparation_fails_one_request() {
+        let mut backend = test_backend();
+        let url = Url::parse("file:///tmp/fe-preparation-panic.fe").unwrap();
+        backend.db.workspace().touch(
+            &mut backend.db,
+            url.clone(),
+            Some("fn f() -> u256 { 1 }\n".to_string()),
+        );
+        *FORCE_PREPARATION_PANIC.lock().unwrap() = Some(url.clone());
+
+        let Err(error) = backend.try_analysis_db_for_url(&url) else {
+            panic!("the induced panic is reported as a generation error");
+        };
+        assert_eq!(error.file, url);
+        assert!(
+            error.cause.contains("__test_induced_preparation_panic__"),
+            "unexpected cause: {}",
+            error.cause
+        );
+
+        // The failure belongs to the request: after the views are dropped, the
+        // same file is prepared again and answered.
+        backend.invalidate_analysis_views();
+        assert!(backend.try_analysis_db_for_url(&url).is_ok());
+
+        tokio::task::spawn_blocking(move || drop(backend))
+            .await
+            .unwrap();
     }
 
     /// Regression test: `spawn_on_workers` must `catch_unwind` inside the
@@ -313,5 +517,49 @@ mod tests {
         tokio::task::spawn_blocking(move || drop(backend))
             .await
             .expect("backend drop task panicked");
+    }
+
+    /// The diagnostics published for a file that several roots report do not
+    /// depend on the order in which the roots were saved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn diagnostics_of_several_roots_are_published_in_a_stable_order() {
+        use async_lsp::lsp_types::Diagnostic;
+        use rustc_hash::{FxHashMap, FxHashSet};
+
+        let shared = Url::parse("file:///tmp/shared.fe").unwrap();
+        let roots: Vec<Url> = (0..9)
+            .map(|index| Url::parse(&format!("file:///tmp/root-{index}/src/lib.fe")).unwrap())
+            .collect();
+        let publish = |order: &[Url]| {
+            let backend = test_backend();
+            let updates = order
+                .iter()
+                .map(|root| {
+                    let diagnostic = Diagnostic {
+                        message: root.to_string(),
+                        ..Diagnostic::default()
+                    };
+                    let files: FxHashMap<_, _> =
+                        [(shared.clone(), vec![diagnostic])].into_iter().collect();
+                    (root.clone(), files)
+                })
+                .collect();
+            let batch = backend.update_diagnostics(FxHashSet::from_iter([shared.clone()]), updates);
+            let messages: Vec<String> = batch[&shared]
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone())
+                .collect();
+            (backend, messages)
+        };
+        let (forward_backend, forward) = publish(&roots);
+        let reversed: Vec<Url> = roots.iter().rev().cloned().collect();
+        let (reverse_backend, reverse) = publish(&reversed);
+        assert_eq!(forward, reverse);
+        tokio::task::spawn_blocking(move || {
+            drop(forward_backend);
+            drop(reverse_backend);
+        })
+        .await
+        .unwrap();
     }
 }

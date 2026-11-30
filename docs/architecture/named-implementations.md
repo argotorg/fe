@@ -150,8 +150,9 @@ premise can change when the element becomes packed.
 
 - Type normalization does not read evidence, so a type cannot depend on a
   choice.
-- Compiler-generated ordinary implementations do not serve as output
-  representatives and are not compared.
+- Compiler-provided ordinary implementations do not serve as output
+  representatives and are not compared. A written ordinary derive header
+  participates after its provider has prepared the associated members.
 - There are no evidence values or `prove` expressions in the language. The
   `Constraint` kind and trait families (`trait Name`) describe goals as type
   arguments and have no values.

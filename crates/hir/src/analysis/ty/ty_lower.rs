@@ -1,13 +1,14 @@
 use crate::core::hir_def::{
-    Body, CallableDef, Expr, GenericArg, GenericArgListId, GenericParam, GenericParamOwner,
-    GenericParamView, IdentId, ItemKind, KindBound as HirKindBound, Partial, PathId, Stmt,
-    TypeAlias as HirTypeAlias, TypeBound, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
-    scope_graph::ScopeId,
+    AuthoredFieldType, Body, CallableDef, Expr, GenericArg, GenericArgListId, GenericParam,
+    GenericParamOwner, GenericParamView, IdentId, ItemKind, KindBound as HirKindBound, Partial,
+    PathId, Stmt, TypeAlias as HirTypeAlias, TypeBound, TypeId as HirTyId, TypeKind as HirTyKind,
+    TypeMode, scope_graph::ScopeId,
 };
 use salsa::SalsaValue;
 use smallvec::smallvec;
 
 use super::{
+    adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape_in_mode},
     assoc_const::{AssocConstUse, InherentConstUse},
     const_ty::{
         ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext,
@@ -106,7 +107,14 @@ fn lower_hir_ty_impl<'db>(
             TyId::app(db, array, len_ty)
         }
 
+        HirTyKind::Primitive(primitive, args) => {
+            let base = TyId::new(db, TyData::TyBase(super::ty_def::TyBase::from(*primitive)));
+            // Arguments of a frozen ground type, valid by construction.
+            let args = lower_generic_arg_list(db, *args, scope, assumptions, lowering_cx);
+            TyId::foldl(db, base, &args)
+        }
         HirTyKind::Never => TyId::never(db),
+        HirTyKind::AuthoredField(field) => lower_authored_field(db, *field, scope, lowering_cx),
     };
     // A `#[view]` type exists only behind accesses, never inside a value.
     match lowered.view_part(db) {
@@ -297,12 +305,116 @@ pub(crate) fn lower_opt_const_body<'db>(
             Partial::Present(body),
             None,
             None,
+            None,
             ConstCaptureEnv::identity_for_body(db, body),
             UnevaluatedConstPolicy::DeferValidation,
         );
     }
     lower_const_body_path(db, body, scope, assumptions, lowering_cx)
         .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None))
+}
+
+/// The self type of the derive header that holds `scope`: the type that an
+/// explicit derive request (`impl T for S with (P)`) asks the provider to write
+/// members for. The nearest enclosing header decides. The type is lowered as
+/// the header writes it, before any normalization.
+pub(crate) fn derive_header_self_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+) -> Option<TyId<'db>> {
+    let mut current = Some(scope);
+    while let Some(scope) = current {
+        match scope {
+            ScopeId::Item(ItemKind::Impl(impl_)) if impl_.derive_provider(db).is_some() => {
+                return Some(impl_.ty(db));
+            }
+            ScopeId::Item(ItemKind::ImplTrait(impl_)) if impl_.derive_provider(db).is_some() => {
+                return Some(impl_.declared_ty(db));
+            }
+            _ => {}
+        }
+        current = scope.parent(db);
+    }
+    None
+}
+
+/// The self type, as written, of the implementation that holds `scope` and is
+/// for `adt`: the nearest enclosing implementation or derive header whose self
+/// type is that record. Generated code reads the record's parameters through
+/// it: `impl<X> S<X> with (P)` gives `T := X` for `struct S<T>`, and a
+/// generated `impl ${record}` declares the record's parameters itself, so its
+/// self type is the record at its own parameters.
+fn record_self_ty_at<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    adt: AdtDef<'db>,
+) -> Option<TyId<'db>> {
+    let mut current = Some(scope);
+    while let Some(scope) = current {
+        let self_ty = match scope {
+            ScopeId::Item(ItemKind::Impl(impl_)) => Some(impl_.ty(db)),
+            ScopeId::Item(ItemKind::ImplTrait(impl_)) => Some(impl_.declared_ty(db)),
+            _ => None,
+        };
+        if let Some(self_ty) = self_ty
+            && self_ty.adt_ref(db) == Some(adt.adt_ref(db))
+        {
+            return Some(self_ty);
+        }
+        current = scope.parent(db);
+    }
+    None
+}
+
+/// The type of a field of a record, as generated code splices it
+/// (`${field_type(field(record, i))}`): the record's own lowered field type,
+/// with the record's parameters replaced by position with the arguments of the
+/// self type of the implementation around the splice (`record_self_ty_at`).
+/// The field type means what the record's declaration says, whatever the names
+/// around the splice are.
+///
+/// Where no such implementation exists, nothing says what the record's
+/// parameters stand for. A field type that mentions none of them (`u256`,
+/// `Id<T>` for `type Id<T> = u256`, `[u8; 3 + 1]`) means the same everywhere
+/// and is accepted; one that mentions a parameter is refused.
+fn lower_authored_field<'db>(
+    db: &'db dyn HirAnalysisDb,
+    field: AuthoredFieldType<'db>,
+    scope: ScopeId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> TyId<'db> {
+    let Some(adt) = field
+        .record(db)
+        .resolve(db)
+        .to_item()
+        .and_then(AdtRef::try_from_item)
+        .map(|adt_ref| adt_ref.as_adt(db))
+    else {
+        return TyId::invalid(db, InvalidCause::Other);
+    };
+    let variant = field.variant(db).unwrap_or(0);
+    let splice = |args: &[TyId<'db>]| {
+        instantiate_adt_field_shape_in_mode(
+            db,
+            adt,
+            variant,
+            field.index(db),
+            args,
+            lowering_cx.const_bodies(),
+        )
+    };
+    match record_self_ty_at(db, scope, adt) {
+        Some(self_ty) => splice(self_ty.generic_args(db)),
+        None => {
+            // Omitted arguments keep the record's own formals.
+            let declared = splice(&[]);
+            if declared.has_param(db) {
+                TyId::invalid(db, InvalidCause::FieldSpliceOutsideHeader)
+            } else {
+                declared
+            }
+        }
+    }
 }
 
 /// Whether lowering reads an anonymous constant as the constant, trait
@@ -416,7 +528,7 @@ fn lower_explicit_trait_family<'db>(
         path,
         scope,
         assumptions,
-        &mut |_, _| {},
+        &mut |_, _, _| {},
         lowering_cx,
     );
     let goal = match selected {

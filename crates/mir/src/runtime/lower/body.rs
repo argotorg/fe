@@ -15,24 +15,21 @@ use hir::analysis::{
             NPlaceBase, NRootKind, NStatement, NStatementId, NStatementKind, NSuccessor,
             NTerminator, NTerminatorKind, NValueDefinition, NValueId, ReadMode,
         },
-        panic_payload_encodable, reify_runtime_const_for_ty, runtime_size_bytes, sem_const_ty,
+        panic_payload_encodable, panic_payload_revert_key, reify_runtime_const_for_ty,
+        runtime_size_bytes, sem_const_ty,
     },
     ty::{
         const_expr::ConstExpr,
         const_ty::ConstTyData,
         corelib::{
-            RuntimeBuiltinFuncKind, concrete_usize, resolve_core_trait, resolve_lib_func_path,
-            resolve_lib_type_path, runtime_builtin_func_kind,
-        },
-        trait_def::TraitInstId,
-        trait_resolution::{
-            GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable,
+            RuntimeBuiltinFuncKind, concrete_usize, resolve_lib_func_path,
+            runtime_builtin_func_kind,
         },
         ty_check::{BodyOwner, LocalBinding},
         ty_def::{BorrowKind, TyId},
     },
 };
-use hir::hir_def::{ArithBinOp, BinOp, CompBinOp, Expr, Func, Partial, UnOp, scope_graph::ScopeId};
+use hir::hir_def::{ArithBinOp, BinOp, CompBinOp, Expr, Func, Partial, UnOp};
 use hir::projection::IndexSource;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -343,29 +340,11 @@ fn builtin_arg_ty<'db>(
     Some(body.normalized.value(value.value)?.ty)
 }
 
-fn panic_payload_is_error_variant<'db>(
-    db: &'db dyn MirDb,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-    value_ty: TyId<'db>,
-) -> bool {
-    let Some(abi_ty) = resolve_lib_type_path(db, scope, "std::abi::Sol") else {
-        return false;
-    };
-    let Some(error_variant_trait) = resolve_core_trait(db, scope, &["error", "ErrorVariant"])
-    else {
-        return false;
-    };
-    let error_variant = TraitInstId::new_simple(db, error_variant_trait, vec![value_ty, abi_ty]);
-    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    matches!(
-        is_goal_satisfiable(db, solve_cx, error_variant),
-        GoalSatisfiability::Satisfied(_)
-    )
-}
-
 fn expr_requires_runtime_eval_when_erased(expr: &NExpr<'_>) -> bool {
     match expr {
+        NExpr::ItemQuote { .. } => {
+            unreachable!("compile-time quotation passed runtime phase admission")
+        }
         NExpr::ArrayRepeat { .. } => false,
         // An operation that can panic runs even when its result is unused.
         NExpr::Unary { op, .. } => op.overflow() == Some(Overflow::Checked),
@@ -982,6 +961,9 @@ impl<'db> RmirEmitter<'db> {
                         )
                 });
             let read_from_current_slot = match expr {
+                NExpr::ItemQuote { .. } => {
+                    unreachable!("compile-time quotation passed runtime phase admission")
+                }
                 NExpr::Forward { src } | NExpr::StructuralRepack { value: src, .. } => {
                     self.semantic_body.operand_local(*src) == Some(dst)
                         && self.normalized_value_temps[src.value.index()].is_none()
@@ -1147,6 +1129,9 @@ impl<'db> RmirEmitter<'db> {
         };
 
         match expr {
+            NExpr::ItemQuote { .. } => {
+                unreachable!("compile-time quotation passed runtime phase admission")
+            }
             NExpr::Forward { src } | NExpr::StructuralRepack { value: src, .. } => {
                 let value = self.lower_semantic_operand_for_class(bb, *src, &dst_class);
                 let value = self.coerce_value_if_needed(bb, value, &dst_class);
@@ -1575,6 +1560,9 @@ impl<'db> RmirEmitter<'db> {
             );
         }
         match value.value(self.db) {
+            SemConstValue::Meta { .. } | SemConstValue::ItemCode { .. } => unreachable!(
+                "checked compile-time metadata has no normalized runtime representation"
+            ),
             SemConstValue::Tuple { .. }
             | SemConstValue::Struct { .. }
             | SemConstValue::Array { .. }
@@ -1897,6 +1885,9 @@ impl<'db> RmirEmitter<'db> {
         );
         let ty = self.const_lowering_ty(ty, target);
         match value.value(self.db) {
+            SemConstValue::Meta { .. } | SemConstValue::ItemCode { .. } => unreachable!(
+                "checked compile-time metadata has no normalized runtime representation"
+            ),
             SemConstValue::Tuple { elems, .. }
             | SemConstValue::Struct { fields: elems, .. }
             | SemConstValue::Array { elems, .. } => {
@@ -3247,20 +3238,9 @@ impl<'db> RmirEmitter<'db> {
     }
 
     fn resolve_panic_payload_revert(&self, value_ty: TyId<'db>) -> RuntimeInstance<'db> {
-        let key = self.current_semantic_key();
-        let impl_env = key.impl_env(self.db);
-        let scope = impl_env.normalization_scope(self.db);
-        let assumptions = impl_env.assumptions(self.db);
-        let func_path = if panic_payload_is_error_variant(self.db, scope, assumptions, value_ty) {
-            "std::evm::revert_error"
-        } else {
-            "std::evm::revert"
-        };
-        let func = resolve_lib_func_path(self.db, scope, func_path)
-            .unwrap_or_else(|| panic!("missing {func_path}"));
-        let semantic_key =
-            generated_callee_key(self.db, scope, assumptions, func, None, &[value_ty])
-                .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, func, error)));
+        let impl_env = self.current_semantic_key().impl_env(self.db);
+        let semantic_key = panic_payload_revert_key(self.db, impl_env, value_ty)
+            .expect("admission leaves only encodable panic payloads");
         runtime_instance_for_semantic(self.db, SemanticInstance::new(self.db, semantic_key))
     }
 
@@ -4835,6 +4815,9 @@ impl<'db> RmirEmitter<'db> {
             return false;
         };
         match expr {
+            NExpr::ItemQuote { .. } => {
+                unreachable!("compile-time quotation passed runtime phase admission")
+            }
             NExpr::Load { place, .. }
             | NExpr::Borrow { place, .. }
             | NExpr::MakeView { place, .. } => place == &dst_place,

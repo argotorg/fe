@@ -1,17 +1,28 @@
 mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
-pub(crate) use const_requirements::check_declared_type_requirements;
-pub use const_requirements::{EvaluationStop, RequirementFailure};
+pub use const_requirements::{
+    EvaluationStop, GroundBoundAdmissionCause, GroundTypeAdmissionError, GroundTypeAdmissionKind,
+    RequirementFailure, admit_adt_declaration, admit_ground_type_application,
+    admit_header_type_application,
+};
+pub(crate) use const_requirements::{
+    check_declared_type_requirements, retained_bound_requirements,
+};
 mod contract;
 mod effect_env;
 pub(crate) mod env;
 mod expr;
+mod inherited_const;
+pub(crate) use inherited_const::{default_checked_per_implementation, inherited_const_setup};
 mod owner;
 mod pat;
 mod path;
 mod projection;
 pub(crate) use projection::constructed_variant;
+mod use_target;
+pub(crate) use use_target::target_at;
+pub use use_target::{UseTarget, item_target};
 mod stmt;
 
 pub use self::contract::{
@@ -24,9 +35,9 @@ pub use self::contract::{
 pub(crate) use self::contract::{contract_field_slot, eval_msg_variant_selector};
 pub(crate) use self::env::{func_declared_bounds, func_signature};
 pub use self::path::RecordLike;
-use crate::analysis::name_resolution::{ResolvedVariant, is_scope_visible_from};
+use crate::analysis::name_resolution::Tier;
+use crate::analysis::name_resolution::{ResolvedVariant, Viewer};
 pub use crate::analysis::ty::AddressSpace;
-use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::const_check::const_body_language_failure;
 use crate::analysis::ty::corelib::resolve_lib_type_path;
 use crate::analysis::ty::fold::TyFoldable;
@@ -39,7 +50,7 @@ use crate::analysis::ty::trait_resolution::constraint::{
 };
 use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty};
 use crate::hir_def::{
-    CallArg, CallableDef, FieldParent, GenericArgListId, ImplTrait, ModeMarker, Trait,
+    CallArg, CallableDef, FieldParent, GenericArgListId, ImplTrait, ItemKind, ModeMarker, Trait,
     params::FuncParamMode, scope_graph::ScopeId,
 };
 use crate::{
@@ -68,6 +79,7 @@ pub use env::{
     PatBindingMode, PathReadSemantics,
 };
 use env::{ProvidedEffect, TyCheckEnv, func_param_bindings, func_row_components};
+use expr::MemberSite;
 pub(super) use expr::TraitOps;
 use num_traits::ToPrimitive;
 pub use owner::BodyOwner;
@@ -94,11 +106,14 @@ use super::{
     effects::{EffectKeyKind, ResolvedEffectKey, resolve_effect_key, rows::RowPath},
     evidence::{
         BoundEvidence, BoundOwner, BoundSchemaId, Evidence, EvidenceList, RefusedGoal, UseEvidence,
-        declared_bound_evidence, impl_const_bound_evidence, instantiated_selection,
+        declared_bound_evidence, impl_const_bound_evidence, inherited_const_bound_evidence,
+        instantiated_selection,
     },
     generic_defaults::{GenericDefault, default_assumptions, generic_default},
     instantiate_trait_self,
-    trait_def::{ImplementorOrigin, TraitInstId, selected_assoc_const_body_template},
+    trait_def::{
+        ImplementorOrigin, SelectedConstBody, TraitInstId, selected_assoc_const_body_template,
+    },
     trait_resolution::{
         ChosenImpls, GoalSatisfiability, PredicateListId, TraitSolveCompletion, TraitSolveCx,
         WellFormedness, check_goals_wf, check_trait_inst_wf_without_self, check_ty_wf,
@@ -113,7 +128,7 @@ use super::{
         lower_hir_ty_deferred,
     },
     unify::{InferenceKey, Snapshot, UnificationError, UnificationTable},
-    unsafe_check::check_unsafe_ops,
+    unsafe_check::{UnsafeOpSite, check_unsafe_ops},
 };
 use crate::analysis::semantic::SemanticCodeRegionRef;
 use crate::analysis::semantic::{
@@ -138,9 +153,9 @@ use crate::analysis::ty::{
     },
     registered_root_providers,
     ty_error::{
-        collect_hir_ty_diags, collect_ty_lower_errors, diag_from_invalid_cause,
+        collect_hir_ty_diags, collect_ty_lower_errors_by, diag_from_invalid_cause,
         emit_invalid_ty_error, normalization_limit_diag, path_arg_diags, path_generic_arg_diags,
-        qualified_path_wf_diags,
+        qualified_path_wf_diags_under_choices,
     },
 };
 use crate::analysis::{
@@ -165,7 +180,11 @@ pub fn check_func_body<'db>(
 ) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
     let mut bodies = BodyOwner::func_bodies(db, func).map(|owner| check_body(db, owner));
     let (mut diags, typed) = bodies.next().expect("a function has a body");
-    for diag in bodies.flat_map(|(diags, _)| diags) {
+    let mut other_diags = Vec::new();
+    for (mode_diags, _) in bodies {
+        other_diags.extend(mode_diags);
+    }
+    for diag in other_diags {
         // An effect the `ref` body's call misses at `ref` and the `mut`
         // body's at `mut` is missing at `mut?`.
         if let FuncBodyDiag::Body(BodyDiag::MissingEffect {
@@ -266,6 +285,155 @@ pub fn check_anon_const_body<'db>(
     check_body(db, BodyOwner::AnonConstBody { body, expected })
 }
 
+/// A body that an associated constant keeps, with the type its position
+/// checks it against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AssocConstBody<'db> {
+    pub(crate) name: Option<crate::hir_def::IdentId<'db>>,
+    pub(crate) body: Body<'db>,
+    pub(crate) expected: TyId<'db>,
+    owner: BodyOwner<'db>,
+}
+
+impl<'db> AssocConstBody<'db> {
+    /// A body that its position checks against `expected`.
+    fn anonymous(
+        name: Option<crate::hir_def::IdentId<'db>>,
+        body: Body<'db>,
+        expected: TyId<'db>,
+    ) -> Self {
+        Self {
+            name,
+            body,
+            expected,
+            owner: BodyOwner::AnonConstBody { body, expected },
+        }
+    }
+
+    pub(crate) fn owner(self) -> BodyOwner<'db> {
+        self.owner
+    }
+}
+
+/// The value bodies of an `impl Trait` block's constants. A body is checked
+/// against the trait's declared type for the constant, instantiated with the
+/// impl's trait arguments; a constant the trait does not declare falls back
+/// to its own header type.
+pub(crate) fn impl_trait_const_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> Vec<AssocConstBody<'db>> {
+    let Some(implementor) = lower_impl_trait(db, impl_trait) else {
+        return Vec::new();
+    };
+    let trait_hir = implementor.trait_def(db);
+    let trait_args = implementor.trait_(db).args(db);
+    impl_trait
+        .assoc_consts(db)
+        .filter_map(|constant| {
+            let body = constant.value_body(db)?;
+            let expected = constant
+                .name(db)
+                .and_then(|name| trait_hir.const_(db, name))
+                .and_then(|declared| declared.ty_binder(db))
+                .map(|binder| binder.instantiate(db, trait_args))
+                .or_else(|| constant.ty(db))?;
+            Some(AssocConstBody::anonymous(constant.name(db), body, expected))
+        })
+        .collect()
+}
+
+/// The value bodies of an inherent impl block's constants, each checked
+/// against its declared type.
+pub(crate) fn inherent_const_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: crate::hir_def::Impl<'db>,
+) -> Vec<AssocConstBody<'db>> {
+    implementation
+        .assoc_consts(db)
+        .filter_map(|constant| {
+            Some(AssocConstBody::anonymous(
+                constant.name(db),
+                constant.value_body(db)?,
+                constant.ty(db)?,
+            ))
+        })
+        .collect()
+}
+
+/// The default bodies of a trait's constants, each checked against its
+/// declared type.
+pub(crate) fn trait_default_const_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+) -> Vec<AssocConstBody<'db>> {
+    trait_
+        .assoc_consts(db)
+        .filter_map(|constant| {
+            Some(AssocConstBody::anonymous(
+                constant.name(db),
+                constant.default_body(db)?,
+                constant.ty(db)?,
+            ))
+        })
+        .collect()
+}
+
+/// The defaults that `implementation` inherits whose declared type mentions a
+/// parameter of the trait, each as the body checked for `implementation`.
+pub(crate) fn inherited_assoc_const_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+) -> Vec<AssocConstBody<'db>> {
+    inherited_const::inherited_const_bodies(db, implementation)
+        .into_iter()
+        .filter_map(|inherited| {
+            let setup = inherited_const_setup(db, implementation, inherited.body)?;
+            Some(AssocConstBody {
+                name: Some(inherited.name),
+                body: inherited.body,
+                expected: setup.expected,
+                owner: inherited.owner(implementation),
+            })
+        })
+        .collect()
+}
+
+/// The constant bodies that `item` holds as an associated-constant owner: the
+/// one list that the type checker's passes over these bodies, opening
+/// retention and the semantic access walk share. An implementation holds, after
+/// the values it writes, each default it inherits that is checked for it
+/// (`inherited_assoc_const_bodies`). A trait's default whose declared type
+/// mentions a parameter is held only when its own check has no diagnostics at
+/// all: a deferred mismatch is found through the implementations' bodies, which
+/// have no invalid type in them. What the semantic access walk finds in such a
+/// default when the parameter is abstract and depends on what an implementation
+/// makes of it is left to the implementations
+/// (`access_diag_depends_on_param_instantiation`).
+pub(crate) fn assoc_const_bodies_of<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<AssocConstBody<'db>> {
+    match item {
+        ItemKind::ImplTrait(impl_trait) => {
+            let mut bodies = impl_trait_const_bodies(db, impl_trait);
+            bodies.extend(inherited_assoc_const_bodies(db, impl_trait));
+            bodies
+        }
+        ItemKind::Impl(implementation) => inherent_const_bodies(db, implementation),
+        ItemKind::Trait(trait_) => trait_default_const_bodies(db, trait_)
+            .into_iter()
+            .filter(|constant| {
+                !(constant.expected.has_param(db) && !constant.expected.has_invalid(db))
+                    || check_anon_const_body(db, constant.body, constant.expected)
+                        .0
+                        .is_empty()
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Type-checks the value bodies of an `impl Trait` block's associated consts.
 /// Bodies are checked against the trait's declared type for the const
 /// (instantiated with the impl's trait args) so a wrong impl-side header
@@ -277,24 +445,20 @@ pub fn check_impl_trait_const_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    let generated_origin = match impl_trait.origin(db) {
-        crate::span::HirOrigin::Raw(_) => None,
-        crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Event(_)) => {
-            Some("generated `#[event]` implementation")
-        }
-        crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Error(_)) => {
-            Some("generated `#[error]` implementation")
-        }
-        crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::AbiStruct(_)) => {
-            Some("generated `#[abi]` implementation")
-        }
-        _ => return Vec::new(),
+    // A written implementation is checked and reports. A generated one is
+    // checked for the constants it holds but reports no body errors, except
+    // that a `msg` item is not checked at all.
+    let origin = impl_trait.origin(db);
+    let generated_origin = match origin.generated() {
+        None if matches!(origin, crate::span::HirOrigin::Raw(_)) => None,
+        Some(generated) => match generated.const_diag_label() {
+            Some(label) => Some((generated, label)),
+            None => return Vec::new(),
+        },
+        None => return Vec::new(),
     };
-    let Some(implementor) = lower_impl_trait(db, impl_trait) else {
-        return Vec::new();
-    };
-    let trait_hir = implementor.trait_def(db);
-    let trait_args = implementor.trait_(db).args(db);
+    let reports_body_errors =
+        generated_origin.is_none_or(|(generated, _)| generated.reports_body_errors());
     let policy = if generated_origin.is_some() {
         ConstUsePolicy::RequireValue
     } else {
@@ -304,49 +468,58 @@ pub fn check_impl_trait_const_bodies<'db>(
     };
 
     let mut diags = Vec::new();
-    for impl_const in impl_trait.assoc_consts(db) {
-        let Some(body) = impl_const.value_body(db) else {
-            continue;
-        };
-        let expected_ty = impl_const
-            .name(db)
-            .and_then(|name| trait_hir.const_(db, name))
-            .and_then(|c| c.ty_binder(db))
-            .map(|binder| binder.instantiate(db, trait_args))
-            .or_else(|| impl_const.ty(db));
-        let Some(expected_ty) = expected_ty else {
-            continue;
-        };
+    for AssocConstBody {
+        name,
+        body,
+        expected: expected_ty,
+        ..
+    } in impl_trait_const_bodies(db, impl_trait)
+    {
         if expected_ty.has_invalid(db) {
             continue;
         }
         let body_diags = &check_anon_const_body(db, body, expected_ty).0;
-        if generated_origin.is_none() {
+        if reports_body_errors {
             diags.extend(body_diags.iter().cloned());
         }
         if body_diags.is_empty() {
-            let context = generated_origin.map(|origin| ConstDiagContext {
-                const_name: impl_const.name(db).map_or_else(
+            let context = generated_origin.map(|(_, origin)| ConstDiagContext {
+                const_name: name.map_or_else(
                     || "<associated const>".to_string(),
                     |name| name.data(db).clone(),
                 ),
                 origin: origin.to_string(),
             });
             diags.extend(
-                const_body_ctfe_diags_with_context(db, body, expected_ty, policy, context)
-                    .into_iter()
-                    .filter(|diag| {
-                        // ImplTrait::diags_assoc_const_evaluability owns the
-                        // dedicated cycle diagnostic for these declarations.
-                        !matches!(
-                            diag,
-                            FuncBodyDiag::Ty(TyDiagCollection::Ty(
-                                TyLowerDiag::ConstEvalRecursiveConst(_)
-                            ))
-                        )
-                    }),
+                const_body_ctfe_diags_with_context(
+                    db,
+                    BodyOwner::AnonConstBody {
+                        body,
+                        expected: expected_ty,
+                    },
+                    body,
+                    expected_ty,
+                    policy,
+                    context,
+                )
+                .into_iter()
+                .filter(|diag| {
+                    // ImplTrait::diags_assoc_const_evaluability owns the
+                    // dedicated cycle diagnostic for these declarations.
+                    !matches!(
+                        diag,
+                        FuncBodyDiag::Ty(TyDiagCollection::Ty(
+                            TyLowerDiag::ConstEvalRecursiveConst(_)
+                        ))
+                    )
+                }),
             );
         }
+    }
+    // The defaults the implementation inherits whose declared type mentions a
+    // parameter of the trait are checked as the implementation's own.
+    if reports_body_errors {
+        diags.extend(inherited_const::check_inherited_defaults(db, impl_trait));
     }
     diags
 }
@@ -360,18 +533,17 @@ pub fn check_trait_const_default_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: Trait<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    if !matches!(trait_.origin(db), crate::span::HirOrigin::Raw(_)) {
+    if trait_.origin(db).generated().is_some() {
         return Vec::new();
     }
 
     let mut diags = Vec::new();
-    for trait_const in trait_.assoc_consts(db) {
-        let Some(body) = trait_const.default_body(db) else {
-            continue;
-        };
-        let Some(expected_ty) = trait_const.ty(db) else {
-            continue;
-        };
+    for AssocConstBody {
+        body,
+        expected: expected_ty,
+        ..
+    } in trait_default_const_bodies(db, trait_)
+    {
         let flags = expected_ty.flags(db);
         if flags.contains(TyFlags::HAS_INVALID) {
             continue;
@@ -416,17 +588,15 @@ pub fn check_generic_default_bodies<'db>(
     owner: GenericParamOwner<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
     let mut diags = Vec::new();
-    for view in owner.params(db) {
-        for checked in check_generic_default_body_types(db, owner, view.idx) {
-            diags.extend(checked.diagnostics.iter().cloned());
-            if checked.ctfe_ready {
-                diags.extend(const_body_ctfe_diags(
-                    db,
-                    checked.body,
-                    checked.expected,
-                    ConstUsePolicy::AllowDependent,
-                ));
-            }
+    for checked in generic_default_body_checks(db, owner) {
+        diags.extend(checked.diagnostics.iter().cloned());
+        if checked.ctfe_ready {
+            diags.extend(const_body_ctfe_diags(
+                db,
+                checked.body,
+                checked.expected,
+                ConstUsePolicy::AllowDependent,
+            ));
         }
     }
     diags
@@ -438,6 +608,17 @@ pub(crate) struct DefaultConstBodyCheck<'db> {
     pub(crate) expected: TyId<'db>,
     pub(crate) diagnostics: Vec<FuncBodyDiag<'db>>,
     pub(crate) ctfe_ready: bool,
+}
+
+/// Share the actual checked default bodies and their declared expected types
+/// with consumers of retained metadata. Do not rediscover defaults from syntax.
+fn generic_default_body_checks<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> impl Iterator<Item = &'db DefaultConstBodyCheck<'db>> + 'db {
+    owner
+        .params(db)
+        .flat_map(move |view| check_generic_default_body_types(db, owner, view.idx).iter())
 }
 
 /// Name/type checking stays separate from const execution so structural
@@ -559,6 +740,36 @@ fn diag_depends_on_param_instantiation<'db>(
     }
 }
 
+/// Whether an access diagnostic of the default of a trait's constant could be
+/// an artifact of walking it with the trait's parameter abstract, as
+/// `diag_depends_on_param_instantiation` decides it for a type diagnostic: the
+/// default is one that is checked per implementation, and the value the
+/// diagnostic is about has a type that mentions a parameter. A copy of a
+/// `Self::X`, which an implementation with a `Copy` `X` makes valid, is such a
+/// diagnostic; a copy of a value of a type that does not depend on the
+/// implementation is not.
+pub(crate) fn access_diag_depends_on_param_instantiation<'db>(
+    db: &'db dyn HirAnalysisDb,
+    diag: &crate::analysis::semantic::diagnostics::SemanticDiagnostic<'db>,
+) -> bool {
+    use crate::analysis::semantic::{SemOrigin, diagnostics::SemanticDiagnosticSpan};
+    let (SemanticDiagnosticSpan::Origin { owner, origin }
+    | SemanticDiagnosticSpan::OriginWithTemplateFallback { owner, origin, .. }) =
+        &diag.primary.span
+    else {
+        return false;
+    };
+    let (BodyOwner::AnonConstBody { body, .. }, SemOrigin::Expr(expr)) = (owner, origin) else {
+        return false;
+    };
+    let Some(ItemKind::Trait(trait_)) = body.scope().parent_item(db) else {
+        return false;
+    };
+    trait_.assoc_consts(db).any(|constant| {
+        constant.default_body(db) == Some(*body) && default_checked_per_implementation(db, constant)
+    }) && infer_body(db, *owner).1.expr_ty(db, *expr).has_param(db)
+}
+
 /// Ground predicates are declaration obligations. Ordinary generic functions
 /// and ADTs retain parameter-dependent predicates for substitution at uses.
 /// A failed or unsupported evaluation must never count as a satisfied condition.
@@ -583,17 +794,57 @@ pub(crate) fn check_where_const_predicates<'db>(
     if predicates.is_empty() {
         return diags;
     }
-    let generic_declaration = match owner {
+    let generic_declaration = generic_declaration_of(db, owner);
+    if !const_predicates_supported(db, owner, generic_declaration) {
+        diags.extend(
+            predicates
+                .iter()
+                .map(|body| BodyDiag::GenericConstPredicateUnsupported(body.span().into()).into()),
+        );
+        return diags;
+    }
+
+    for &body in &predicates {
+        let formation = const_requirements::check_predicate_formation(db, body);
+        if formation.well_formed().is_none() {
+            diags.extend(formation.diags.iter().cloned());
+            continue;
+        }
+        if predicate_awaits_uses(db, body, generic_declaration) {
+            continue;
+        }
+        let owner = BodyOwner::const_predicate(db, body);
+        let outcome = condition_outcome(db, owner, GenericSubst::none(db));
+        diags.extend(const_predicate_outcome_diag(db, body, outcome));
+    }
+    diags
+}
+
+/// The declaration whose generic parameters ordinary generic functions and
+/// ADTs keep their parameter-dependent predicates for.
+fn generic_declaration_of<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: WhereClauseOwner<'db>,
+) -> Option<GenericParamOwner<'db>> {
+    match owner {
         WhereClauseOwner::Func(func) if func.is_free_or_inherent(db) => {
             Some(GenericParamOwner::Func(func))
         }
         WhereClauseOwner::Struct(record) => Some(GenericParamOwner::Struct(record)),
         WhereClauseOwner::Enum(enum_) => Some(GenericParamOwner::Enum(enum_)),
         _ => None,
-    };
-    // Inherent method parameter lists include their impl's generic parameters.
-    // Requirement substitution reconciles their owners. Other generic contexts remain
-    // unsupported, including trait methods and nested generic declarations.
+    }
+}
+
+/// Whether the generic context of `owner` supports const predicates.
+/// Inherent method parameter lists include their impl's generic parameters.
+/// Requirement substitution reconciles their owners. Other generic contexts remain
+/// unsupported, including trait methods and nested generic declarations.
+fn const_predicates_supported<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: WhereClauseOwner<'db>,
+    generic_declaration: Option<GenericParamOwner<'db>>,
+) -> bool {
     let inherited_impl = match owner {
         WhereClauseOwner::Func(func) => func
             .scope()
@@ -609,35 +860,26 @@ pub(crate) fn check_where_const_predicates<'db>(
                 .is_none_or(|declaration| current != crate::hir_def::ItemKind::from(declaration))
             && Some(current) != inherited_impl
         {
-            diags.extend(
-                predicates.iter().map(|body| {
-                    BodyDiag::GenericConstPredicateUnsupported(body.span().into()).into()
-                }),
-            );
-            return diags;
+            return false;
         }
         item = current.scope().parent_item(db);
     }
+    true
+}
 
-    for &body in &predicates {
-        let formation = const_requirements::check_predicate_formation(db, body);
-        if formation.well_formed().is_none() {
-            diags.extend(formation.diags.iter().cloned());
-            continue;
-        }
-        if let Some(declaration) = generic_declaration
-            && !collect_generic_params(db, declaration)
-                .params(db)
-                .is_empty()
+/// Whether a predicate of a generic declaration is kept for substitution at
+/// the declaration's uses, rather than evaluated with the declaration.
+fn predicate_awaits_uses<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    generic_declaration: Option<GenericParamOwner<'db>>,
+) -> bool {
+    generic_declaration.is_some_and(|declaration| {
+        !collect_generic_params(db, declaration)
+            .params(db)
+            .is_empty()
             && const_requirements::predicate_may_depend_on_params(db, body)
-        {
-            continue;
-        }
-        let owner = BodyOwner::const_predicate(db, body);
-        let outcome = condition_outcome(db, owner, GenericSubst::none(db));
-        diags.extend(const_predicate_outcome_diag(db, body, outcome));
-    }
-    diags
+    })
 }
 
 /// What a boolean compile-time condition evaluated to. Only `True` holds: a
@@ -781,7 +1023,15 @@ pub(crate) fn invalid_effect_key_diags<'db>(
     let written = match key.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
             let path_span = span.clone().into_path_type().path();
-            let arg_diags = || path_arg_diags(db, *path, path_span.clone(), scope, assumptions);
+            let arg_diags = || {
+                path_arg_diags(
+                    db,
+                    *path,
+                    path_span.clone(),
+                    Viewer::written_in(db, scope),
+                    assumptions,
+                )
+            };
             match resolve_path(db, *path, scope, assumptions, false) {
                 Ok(PathRes::Ty(_) | PathRes::TyAlias(..)) => {
                     collect_hir_ty_diags(db, scope, key, span, assumptions)
@@ -853,13 +1103,21 @@ pub(crate) fn effect_key_wf_diag<'db>(
     ))
 }
 
+/// The declaration-owned condition and expected type used both for checking
+/// and for recovering the checked body's retained preparation metadata.
+fn static_assert_body<'db>(
+    db: &'db dyn HirAnalysisDb,
+    assert_: StaticAssert<'db>,
+) -> (Body<'db>, TyId<'db>) {
+    (assert_.condition(db), TyId::bool(db))
+}
+
 #[salsa::tracked]
 pub fn check_static_assert<'db>(
     db: &'db dyn HirAnalysisDb,
     assert_: StaticAssert<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    let condition = assert_.condition(db);
-    let expected = TyId::bool(db);
+    let (condition, expected) = static_assert_body(db, assert_);
     let owner = BodyOwner::AnonConstBody {
         body: condition,
         expected,
@@ -992,6 +1250,143 @@ pub fn check_body<'db>(
     (diags, typed)
 }
 
+/// The bodies of `module` that checking its items checks: function bodies in
+/// every mode, constants, contract initializers and receive arms, and the
+/// anonymous constant bodies of associated constants, const predicates,
+/// generic defaults and static assertions. Both opening retention and
+/// generation preparation read bodies through this one enumeration.
+pub(crate) fn module_body_owners<'db>(
+    db: &'db dyn HirAnalysisDb,
+    module: crate::hir_def::TopLevelMod<'db>,
+) -> Vec<BodyOwner<'db>> {
+    let mut owners = Vec::new();
+    for &function in module.all_funcs(db) {
+        owners.extend(BodyOwner::func_bodies(db, function));
+    }
+    for item in module.all_items(db) {
+        if let ItemKind::Const(constant) = item {
+            owners.push(BodyOwner::Const(*constant));
+        }
+    }
+    for &contract in module.all_contracts(db) {
+        owners.push(BodyOwner::ContractInit { contract });
+        for (recv_idx, recv) in contract.recvs(db).data(db).iter().enumerate() {
+            for arm_idx in 0..recv.arms.data(db).len() {
+                owners.push(BodyOwner::ContractRecvArm {
+                    contract,
+                    recv_idx: recv_idx as u32,
+                    arm_idx: arm_idx as u32,
+                });
+            }
+        }
+    }
+    for &implementation in module.all_impl_traits(db) {
+        owners.extend(
+            assoc_const_bodies_of(db, ItemKind::ImplTrait(implementation))
+                .into_iter()
+                .map(AssocConstBody::owner),
+        );
+    }
+    // Inherent associated constants use the same declared expected type as
+    // BodyAnalysisPass::run_on_module and check_anon_const_body.
+    for &implementation in module.all_impls(db) {
+        owners.extend(
+            inherent_const_bodies(db, implementation)
+                .into_iter()
+                .map(AssocConstBody::owner),
+        );
+    }
+    for &trait_ in module.all_traits(db) {
+        owners.extend(
+            trait_default_const_bodies(db, trait_)
+                .into_iter()
+                .map(AssocConstBody::owner),
+        );
+    }
+    for &item in module.all_items(db) {
+        owners.extend(BodyOwner::const_predicates_of(db, item));
+        if let Some(owner) = GenericParamOwner::from_item_opt(item) {
+            owners.extend(generic_default_body_checks(db, owner).map(|checked| {
+                BodyOwner::AnonConstBody {
+                    body: checked.body,
+                    expected: checked.expected,
+                }
+            }));
+        }
+        for (body, expected) in const_requirements::written_const_bodies_of(db, item) {
+            let anon = BodyOwner::AnonConstBody { body, expected };
+            if !owners.contains(&anon) {
+                owners.push(anon);
+            }
+        }
+    }
+    for &assert_ in module.all_static_asserts(db) {
+        let (body, expected) = static_assert_body(db, assert_);
+        owners.push(BodyOwner::AnonConstBody { body, expected });
+    }
+    let mut index = 0;
+    while index < owners.len() {
+        let owner = owners[index];
+        index += 1;
+        let Some(body) = owner.body(db) else {
+            continue;
+        };
+        for (nested, expected) in
+            const_requirements::written_const_bodies_of(db, ItemKind::Body(body))
+        {
+            let anon = BodyOwner::AnonConstBody {
+                body: nested,
+                expected,
+            };
+            if !owners.contains(&anon) {
+                owners.push(anon);
+            }
+        }
+        let typed = &infer_body(db, owner).1;
+        for (nested, expected, _) in
+            const_requirements::expression_const_bodies(db, owner, body, typed)
+        {
+            let anon = BodyOwner::AnonConstBody {
+                body: nested,
+                expected,
+            };
+            if !owners.contains(&anon) {
+                owners.push(anon);
+            }
+        }
+    }
+    owners
+}
+
+/// The diagnostics of `owner`'s checked body, requirement checks included. A
+/// closure is checked inline in its parent's body.
+pub(crate) fn checked_body_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    match owner {
+        BodyOwner::Func(func, _) => check_func_body(db, func).0.clone(),
+        BodyOwner::Const(const_) => check_const_body(db, const_).0.clone(),
+        BodyOwner::AnonConstBody { body, expected } => {
+            check_anon_const_body(db, body, expected).0.clone()
+        }
+        BodyOwner::InheritedConst { .. } => check_body(db, owner).0,
+        BodyOwner::ContractInit { contract } => {
+            contract::check_contract_init_body(db, contract).0.clone()
+        }
+        BodyOwner::ContractRecvArm {
+            contract,
+            recv_idx,
+            arm_idx,
+        } => contract::check_contract_recv_arm_body(db, contract, recv_idx, arm_idx)
+            .0
+            .clone(),
+        BodyOwner::Closure { def, .. } => BodyOwner::closure_parent(db, def)
+            .map(|parent| checked_body_diags(db, parent))
+            .unwrap_or_default(),
+    }
+}
+
 /// How the bindings of a pattern take what its source grants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AccessBinding {
@@ -1072,13 +1467,18 @@ fn infer_body_query<'db>(
         );
         return (Vec::new(), body);
     }
+    let signature = match owner {
+        BodyOwner::Func(function, mode) => signature_phase_diags(db, function, mode),
+        _ => Vec::new(),
+    };
     let Ok(mut checker) = TyChecker::new(db, owner) else {
         return (
-            Vec::new(),
+            signature.into_iter().map(Into::into).collect(),
             match owner {
                 BodyOwner::Func(func, mode) => typed_body_for_bodyless_func(db, func, mode),
                 BodyOwner::Const(_)
                 | BodyOwner::AnonConstBody { .. }
+                | BodyOwner::InheritedConst { .. }
                 | BodyOwner::ContractInit { .. }
                 | BodyOwner::ContractRecvArm { .. }
                 | BodyOwner::Closure { .. } => TypedBody::empty(db),
@@ -1086,9 +1486,14 @@ fn infer_body_query<'db>(
         );
     };
 
+    for diag in signature {
+        checker.push_diag(diag);
+    }
     checker.run();
-    let (mut diags, typed_body) = checker.finish();
-    diags.extend(check_unsafe_ops(db, owner, &typed_body));
+    let (mut diags, mut typed_body) = checker.finish();
+    let (unsafe_diags, discharged) = check_unsafe_ops(db, owner, &typed_body);
+    diags.extend(unsafe_diags);
+    typed_body.tables_mut().unsafe_ops = discharged;
     if let BodyOwner::Func(func, mode) = owner
         && func.is_const(db)
         && !func.is_extern(db)
@@ -1171,7 +1576,7 @@ pub(crate) fn inference_met_lowering_cycle<'db>(
 /// recursive const definition would be an unrecoverable salsa cycle through
 /// body checking instead of converging to a `RecursiveConst` error in the
 /// eval queries.
-#[salsa::tracked]
+#[salsa::tracked(cycle_initial = check_const_value_cycle_initial)]
 pub fn check_const_value<'db>(
     db: &'db dyn HirAnalysisDb,
     const_: Const<'db>,
@@ -1187,6 +1592,21 @@ pub fn check_const_value<'db>(
     }
 
     const_body_ctfe_diags(db, body, const_.ty(db), ConstUsePolicy::RequireValue)
+}
+
+fn check_const_value_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    const_: Const<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let span = const_
+        .body(db)
+        .to_opt()
+        .map(|body| body.span().into())
+        .unwrap_or_else(DynLazySpan::invalid);
+    vec![FuncBodyDiag::Ty(
+        TyLowerDiag::TypeLoweringCycle(span).into(),
+    )]
 }
 
 /// CTFE-validates an anonymous const body (a top-level `const` initializer or
@@ -1206,7 +1626,27 @@ pub(crate) fn const_body_ctfe_diags<'db>(
     expected: TyId<'db>,
     policy: ConstUsePolicy,
 ) -> Vec<FuncBodyDiag<'db>> {
-    const_body_ctfe_diags_with_context(db, body, expected, policy, None)
+    let owner = BodyOwner::AnonConstBody { body, expected };
+    const_body_ctfe_diags_with_context(db, owner, body, expected, policy, None)
+}
+
+/// The CTFE diagnostics of the default of a trait constant as `owner`, an
+/// implementation that inherits it, would hold it: the same as for a constant
+/// that the implementation writes.
+pub(super) fn inherited_const_ctfe_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    body: Body<'db>,
+    expected: TyId<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    const_body_ctfe_diags_with_context(
+        db,
+        owner,
+        body,
+        expected,
+        ConstUsePolicy::AllowDependent,
+        None,
+    )
 }
 
 struct ConstDiagContext {
@@ -1216,6 +1656,7 @@ struct ConstDiagContext {
 
 fn const_body_ctfe_diags_with_context<'db>(
     db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
     body: Body<'db>,
     expected: TyId<'db>,
     policy: ConstUsePolicy,
@@ -1224,7 +1665,6 @@ fn const_body_ctfe_diags_with_context<'db>(
     if expected.has_invalid(db) {
         return Vec::new();
     }
-    let owner = BodyOwner::AnonConstBody { body, expected };
     let mut diags = Vec::new();
     let require_value = match policy {
         ConstUsePolicy::AllowDependent => false,
@@ -1303,7 +1743,32 @@ fn const_body_ctfe_diags_with_context<'db>(
                     EvidenceList::none(db),
                 );
                 let semantic = SemanticInstance::new(db, key);
-                if reify_runtime_const_for_ty(db, semantic, expected, value).is_none() {
+                // A declared type that names a carrier through an associated
+                // type is the carrier, as its direct spelling is.
+                let declared = normalize_ty(
+                    db,
+                    expected,
+                    body.scope(),
+                    const_body_assumptions(db, body.scope()),
+                );
+                let has_meta_carrier =
+                    crate::core::meta::ty_contains_meta_carrier(db, declared).is_some();
+                let checked_metadata = has_meta_carrier
+                    && crate::core::meta::issued_metadata_leaves(db, value)
+                    && crate::analysis::semantic::sem_const_ty(db, value) == declared
+                    && crate::analysis::semantic::consts::verify_sem_const_shape(db, value).is_ok();
+                // A completely verified compile-time token is a known constant;
+                // it is intentionally never reified into a runtime seal value.
+                if has_meta_carrier && !checked_metadata {
+                    push_const_eval_diag(
+                        &mut diags,
+                        body,
+                        context,
+                        "compile-time metadata token must be compiler-issued",
+                    );
+                } else if !checked_metadata
+                    && reify_runtime_const_for_ty(db, semantic, expected, value).is_none()
+                {
                     push_const_eval_diag(
                         &mut diags,
                         body,
@@ -1479,13 +1944,16 @@ fn typed_body_for_bodyless_func<'db>(
             assumptions,
         ),
         refused_bound: None,
+        instance_bound: None,
         assumptions,
         pat_ty: SecondaryMap::new(),
         expr_ty: SecondaryMap::new(),
         yield_shapes: SecondaryMap::new(),
         place_entries: FxHashMap::default(),
         never_coercions: FxHashSet::default(),
+        cast_layers: FxHashMap::default(),
         unsafe_splits: FxHashSet::default(),
+        unsafe_ops: Vec::new(),
         product_args: FxHashSet::default(),
         value_calls: FxHashSet::default(),
         builtin_ops: FxHashMap::default(),
@@ -1496,6 +1964,7 @@ fn typed_body_for_bodyless_func<'db>(
         named_impl_operands: FxHashSet::default(),
         expr_choices: SecondaryMap::new(),
         const_refs: SecondaryMap::new(),
+        pat_const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
         semantic_expr_lowering: SecondaryMap::new(),
         record_init_lowering: SecondaryMap::new(),
@@ -1548,6 +2017,9 @@ pub struct TyChecker<'db> {
     ref_part_bindings: FxHashSet<PatId>,
     /// Names bound to a shape whole, which is reported where they bind.
     shape_bindings: FxHashSet<PatId>,
+    /// Bare pattern names that name a constant or unit variant, so bind
+    /// nothing.
+    matching_bare_pats: FxHashSet<PatId>,
     /// The missing effects of `mut?` calls at `ref`, reported once the calls'
     /// modes are final: the call, the effect's binding index in its callee,
     /// and the report.
@@ -1636,6 +2108,48 @@ fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
     let mut visitor = Computation { db, found: false };
     ty.visit_with(&mut visitor);
     visitor.found
+}
+
+/// A function that is not `const fn` runs at runtime, so no parameter type
+/// and no return type of it is compile-time-only. The one check for every
+/// function declaration, with a body or without (a trait method, an `extern`
+/// function).
+fn signature_phase_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    function: Func<'db>,
+    mode: Option<BorrowKind>,
+) -> Vec<BodyDiag<'db>> {
+    let mut diags = Vec::new();
+    if function.is_const(db) {
+        return diags;
+    }
+    let scope = function.scope();
+    let assumptions = env::func_signature(db, function, mode);
+    for (index, ty) in function.arg_tys(db).iter().enumerate() {
+        let ty = normalize_ty(db, ty.instantiate_identity(), scope, assumptions);
+        if let Some(meta) = crate::core::meta::ty_contains_meta_carrier(db, ty) {
+            diags.push(BodyDiag::CompileTimePhase {
+                primary: function.span().params().param(index).ty().into(),
+                message: format!(
+                    "`{}` is compile-time-only in a runtime parameter",
+                    meta.pretty_print(db)
+                ),
+                label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+            });
+        }
+    }
+    let return_ty = normalize_ty(db, function.return_ty(db), scope, assumptions);
+    if let Some(meta) = crate::core::meta::ty_contains_meta_carrier(db, return_ty) {
+        diags.push(BodyDiag::CompileTimePhase {
+            primary: function.span().ret_ty().into(),
+            message: format!(
+                "`{}` is compile-time-only in a runtime return type",
+                meta.pretty_print(db)
+            ),
+            label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+        });
+    }
+    diags
 }
 
 impl<'db> TyChecker<'db> {
@@ -1755,6 +2269,7 @@ impl<'db> TyChecker<'db> {
             }
             BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::InheritedConst { .. }
             | BodyOwner::ContractRecvArm { .. }
             | BodyOwner::Closure { .. } => {}
         }
@@ -1765,7 +2280,10 @@ impl<'db> TyChecker<'db> {
             BodyOwner::Func(func, _) => {
                 self.check_free_func_effect_list(func, func.effects(self.db))
             }
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(_)
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::InheritedConst { .. }
+            | BodyOwner::Closure { .. } => {}
             owner @ BodyOwner::ContractInit { contract } => {
                 self.check_contract_scoped_effect_list(owner, contract, owner.effects(self.db));
             }
@@ -1812,7 +2330,7 @@ impl<'db> TyChecker<'db> {
                 EffectParamOwner::Func(func),
                 idx,
                 &key,
-                TraitSolveCx::new(self.db, func.scope())
+                TraitSolveCx::new(self.db, func.scope(), Tier::All)
                     .with_assumptions(self.env.assumptions())
                     .with_choices(self.env.choices),
             ) {
@@ -1825,7 +2343,7 @@ impl<'db> TyChecker<'db> {
                     ResolvedEffectKey::Trait(schema) => !matches!(
                         is_goal_satisfiable(
                             self.db,
-                            TraitSolveCx::new(self.db, func.scope()),
+                            TraitSolveCx::new(self.db, func.scope(), Tier::All),
                             instantiate_trait_self(
                                 self.db,
                                 schema.into_trait_inst(self.db),
@@ -1869,7 +2387,10 @@ impl<'db> TyChecker<'db> {
                 EffectParamOwner::Func(func),
                 EffectParamSite::Func(func, mode),
             ),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {
+            BodyOwner::Const(_)
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::InheritedConst { .. }
+            | BodyOwner::Closure { .. } => {
                 unreachable!()
             }
             BodyOwner::ContractInit { contract } => (
@@ -1922,7 +2443,8 @@ impl<'db> TyChecker<'db> {
                     owner,
                     idx,
                     &key,
-                    TraitSolveCx::new(self.db, contract.scope()).with_assumptions(assumptions),
+                    TraitSolveCx::new(self.db, contract.scope(), Tier::All)
+                        .with_assumptions(assumptions),
                 ) {
                     self.push_diag(diag);
                     continue;
@@ -1940,7 +2462,7 @@ impl<'db> TyChecker<'db> {
                         if matches!(
                             is_goal_satisfiable(
                                 self.db,
-                                TraitSolveCx::new(self.db, contract.scope()),
+                                TraitSolveCx::new(self.db, contract.scope(), Tier::All),
                                 trait_req
                             ),
                             GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
@@ -2055,8 +2577,28 @@ impl<'db> TyChecker<'db> {
             }
         }
     }
-    fn finish(self) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
+    fn finish(mut self) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
+        self.check_open_name_binders();
         TyCheckerFinalizer::new(self).finish()
+    }
+
+    /// Reports an open name of a spliced quote that lowering found bound only
+    /// by bare pattern names, each of which names a constant or unit variant.
+    fn check_open_name_binders(&mut self) {
+        let body = self.body();
+        for binders in &body.source_map(self.db).open_name_binders {
+            if let Some(&innermost) = binders.pats.first()
+                && binders
+                    .pats
+                    .iter()
+                    .all(|pat| self.matching_bare_pats.contains(pat))
+            {
+                self.push_diag(BodyDiag::QuotedOpenNameUnbound {
+                    primary: innermost.span(body).into(),
+                    name: binders.name.clone(),
+                });
+            }
+        }
     }
 
     pub(crate) fn snapshot_state(&mut self) -> TyCheckerSnapshot<'db> {
@@ -2432,7 +2974,7 @@ impl<'db> TyChecker<'db> {
             return TraitObligationOutcome::Discharged;
         }
 
-        let solve_cx = TraitSolveCx::new(db, scope)
+        let solve_cx = TraitSolveCx::new(db, scope, Tier::All)
             .with_assumptions(assumptions)
             .with_choices(obligation.choices);
         let query = solve_cx.query(db, goal);
@@ -3192,6 +3734,7 @@ impl<'db> TyChecker<'db> {
             param_pattern_sites: FxHashMap::default(),
             ref_part_bindings: FxHashSet::default(),
             shape_bindings: FxHashSet::default(),
+            matching_bare_pats: FxHashSet::default(),
             missing_effects: Vec::new(),
             effect_providers: FxHashMap::default(),
             split_demand: None,
@@ -3237,7 +3780,14 @@ impl<'db> TyChecker<'db> {
         let annotated = arm
             .ret_ty
             .map(|hir_ty| self.lower_ty(hir_ty, arm_ret_span.clone(), true));
-        let variant_ret = contract::get_msg_variant_return_type(self.db, pat_ty, self.env.scope());
+        let variant_ret = crate::semantic::resolve_sol_abi_ty(
+            self.db,
+            self.env.scope(),
+            PredicateListId::empty_list(self.db),
+        )
+        .and_then(|abi| {
+            contract::get_msg_variant_return_type(self.db, pat_ty, abi, self.env.scope())
+        });
 
         let ret_ty = match (variant_ret, annotated) {
             (Some(var_ty), Some(annot_ty)) => {
@@ -3393,36 +3943,46 @@ impl<'db> TyChecker<'db> {
         span: LazyTySpan<'db>,
         star_kind_required: bool,
     ) -> TyId<'db> {
-        let ty = lower_hir_ty(self.db, hir_ty, self.env.scope(), self.env.assumptions());
+        let ty = lower_hir_ty(
+            self.db,
+            hir_ty,
+            self.env.scope(),
+            self.env.written_assumptions(),
+        );
+        let ty = self.env.instantiate_scope_ty(ty);
 
         // The written type reports its own errors (path resolution, visibility,
         // associated bindings), whether or not lowering produced an invalid type.
-        let diags = collect_ty_lower_errors(
-            self.db,
-            self.env.scope(),
-            hir_ty,
-            span.clone(),
-            self.env.assumptions(),
-        );
-        if !diags.is_empty() {
-            for d in diags {
-                self.push_diag(d);
+        // A default checked for an implementation reports them where the trait
+        // wrote it: they do not depend on the implementation.
+        if !self.env.is_instantiated_for_implementation() {
+            let diags = collect_ty_lower_errors_by(
+                self.db,
+                self.viewer(MemberSite::Current),
+                hir_ty,
+                span.clone(),
+                self.env.assumptions(),
+            );
+            if !diags.is_empty() {
+                for d in diags {
+                    self.push_diag(d);
+                }
+                // Avoid cascading kind errors for already-invalid types
+                return TyId::invalid(self.db, InvalidCause::Other);
             }
-            // Avoid cascading kind errors for already-invalid types
-            return TyId::invalid(self.db, InvalidCause::Other);
-        }
 
-        // A qualified path resolves to a type that no longer mentions the
-        // types written inside it, so check those where they are written.
-        for diag in qualified_path_wf_diags(
-            self.db,
-            self.env.scope(),
-            hir_ty,
-            span.clone(),
-            self.env.assumptions(),
-            self.env.solve_cx(),
-        ) {
-            self.push_diag(diag);
+            // A qualified path resolves to a type that no longer mentions the
+            // types written inside it, so check those where they are written.
+            for diag in qualified_path_wf_diags_under_choices(
+                self.db,
+                self.env.scope(),
+                hir_ty,
+                span.clone(),
+                self.env.assumptions(),
+                self.env.solve_cx(),
+            ) {
+                self.push_diag(diag);
+            }
         }
 
         if let Some(diag) = ty.emit_diag(self.db, span.clone().into()).or_else(|| {
@@ -4110,7 +4670,7 @@ impl<'db> TyChecker<'db> {
                 let Some(LocalBinding::Local { .. }) = self.env.pat_binding(pat) else {
                     return;
                 };
-                if let Some(ident) = path.as_ident(self.db) {
+                if let Some(ident) = path.local_ident(self.db) {
                     let current = self.env.current_block_idx();
                     if self.env.get_block(current).lookup_var(ident).is_none() {
                         let binding = LocalBinding::local(
@@ -4271,43 +4831,50 @@ impl<'db> TyChecker<'db> {
         span: LazyPathSpan<'db>,
         site: DynLazySpan<'db>,
         lowering_cx: &LoweringContext<'db>,
+        member_site: MemberSite,
     ) -> Result<PathRes<'db>, PathResError<'db>> {
         let db = self.db;
         let scope = self.env.scope();
-        let assumptions = self.env.assumptions();
+        let viewer = self.viewer(member_site);
+        // The names of the body resolve under its written bounds, and so do
+        // the arguments an alias named without them infers.
+        let assumptions = self.env.written_assumptions();
         let table = &mut self.table;
         let mut invisible = None;
         let mut requirements = PathRequirements::default();
-        let mut observe_segment = |path: PathId<'db>, reso: &mut PathRes<'db>| {
-            // An alias named without all its arguments infers the rest, as a
-            // generic type named without its arguments does.
-            if let PathRes::TyAlias(alias, ty, args) = reso
-                && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
-            {
-                let given = lower_generic_arg_list(
-                    db,
-                    path.generic_args(db),
-                    scope,
-                    assumptions,
-                    lowering_cx,
-                );
-                // A parameter whose declaration is invalid stands for itself.
-                (*ty, *args) = alias.instantiate(db, &given, lowering_cx, |param| {
-                    Some(if param.invalid_cause(db).is_some() {
-                        param
-                    } else {
-                        table.new_var_from_param(param)
-                    })
-                });
-            }
-            requirements.add(db, reso);
-            if invisible.is_some() {
-                return;
-            }
-            if !reso.is_visible_from(self.db, scope) {
-                invisible = Some((path, reso.name_span(self.db)));
-            }
-        };
+        let mut observe_segment =
+            |path: PathId<'db>, reso: &mut PathRes<'db>, quoted_visibility: Option<bool>| {
+                // An alias named without all its arguments infers the rest, as a
+                // generic type named without its arguments does.
+                if let PathRes::TyAlias(alias, ty, args) = reso
+                    && let Some(InvalidCause::UnboundTypeAliasParam { .. }) = ty.invalid_cause(db)
+                {
+                    let given = lower_generic_arg_list(
+                        db,
+                        path.generic_args(db),
+                        scope,
+                        assumptions,
+                        lowering_cx,
+                    );
+                    // A parameter whose declaration is invalid stands for itself.
+                    (*ty, *args) = alias.instantiate(db, &given, lowering_cx, |param| {
+                        Some(if param.invalid_cause(db).is_some() {
+                            param
+                        } else {
+                            table.new_var_from_param(param)
+                        })
+                    });
+                }
+                requirements.add(db, reso);
+                if invisible.is_some() {
+                    return;
+                }
+                if !quoted_visibility
+                    .unwrap_or_else(|| reso.is_segment_visible_to(db, path, viewer))
+                {
+                    invisible = Some((path, reso.name_span(db)));
+                }
+            };
 
         let res = resolve_path_with_observer_and_minter(
             db,
@@ -4345,8 +4912,8 @@ impl<'db> TyChecker<'db> {
             self.db,
             path,
             span.clone(),
-            scope,
-            self.env.assumptions(),
+            viewer,
+            self.env.written_assumptions(),
             call,
         );
         if arg_diags.is_empty()
@@ -4361,7 +4928,7 @@ impl<'db> TyChecker<'db> {
             return Err(PathResError::new(PathResErrorKind::InvalidGenericArg, path));
         }
 
-        let res = res?;
+        let res = self.env.instantiate_scope_res(res?);
         self.env.register_path_requirements(site, requirements);
         Ok(res.map_over_ty(|ty| self.instantiate_to_term(ty)))
     }
@@ -4570,7 +5137,12 @@ impl<'db> ConstRef<'db> {
     pub fn trait_const_body(
         self,
         db: &'db dyn HirAnalysisDb,
-    ) -> Option<(Body<'db>, TyId<'db>, CompleteSubst<'db>, EvidenceList<'db>)> {
+    ) -> Option<(
+        BodyOwner<'db>,
+        TyId<'db>,
+        CompleteSubst<'db>,
+        EvidenceList<'db>,
+    )> {
         let ConstRef::TraitConst { use_, evidence } = self else {
             return None;
         };
@@ -4580,17 +5152,37 @@ impl<'db> ConstRef<'db> {
             use_.solve_cx(db),
             use_.inst(),
         )?;
-        let (body, ty, subst) = selected_assoc_const_body_template(db, resolved, use_.name())?;
+        let SelectedConstBody {
+            owner,
+            template: ty,
+            subst,
+        } = selected_assoc_const_body_template(db, resolved, use_.name())?;
+        let body = owner.body(db)?;
         let default = use_
             .inst()
             .def(db)
             .const_(db, use_.name())
             .and_then(|constant| constant.default_body(db));
-        // The trait's default receives the use's proofs; an implementation's
-        // value receives them from the selection's proofs of its conditions.
-        let received = match (evidence.bound_proofs(), evidence.dispatch_proof()) {
-            (Some(bound), _) if default == Some(body) => bound,
-            (_, Some(selection))
+        // The trait's default of a constant whose type is closed receives the
+        // use's proofs. An implementation's value, and a default checked for
+        // the implementation that inherits it (the implementation's own, whose
+        // text the trait wrote), receive them from the selection's proofs of
+        // the implementation's conditions.
+        let received = match (owner, evidence.bound_proofs(), evidence.dispatch_proof()) {
+            (BodyOwner::AnonConstBody { .. }, Some(bound), _) if default == Some(body) => bound,
+            (BodyOwner::InheritedConst { implementation, .. }, _, Some(selection))
+                if matches!(selection.data(db), Evidence::Impl { .. }) =>
+            {
+                inherited_const_bound_evidence(
+                    db,
+                    implementation,
+                    body,
+                    selection,
+                    GenericSubst::complete(db, subst.clone()),
+                    use_.solve_cx(db).assumptions(),
+                )
+            }
+            (_, _, Some(selection))
                 if default != Some(body) && matches!(selection.data(db), Evidence::Impl { .. }) =>
             {
                 impl_const_bound_evidence(
@@ -4603,13 +5195,13 @@ impl<'db> ConstRef<'db> {
             }
             _ => EvidenceList::none(db),
         };
-        Some((body, ty, subst, received))
+        Some((owner, ty, subst, received))
     }
 
     /// Proves, in the use's context, the bounds the trait's default value
     /// body declares, instantiated for the use, as `declared_bound_evidence`
     /// records them. Return missing dictionaries when lexical selection requires
-    /// complete evidence, using the same validation as callable signatures.
+    /// complete evidence.
     pub(super) fn record_bound_evidence(
         &mut self,
         db: &'db dyn HirAnalysisDb,
@@ -4619,7 +5211,7 @@ impl<'db> ConstRef<'db> {
             return Self::record_inherent_bound_evidence(db, *use_, evidence, choices);
         }
         let ConstRef::TraitConst { use_, evidence, .. } = self else {
-            return Vec::new();
+            return Default::default();
         };
         let trait_ = use_.inst().def(db);
         let (Some(body), Ok(subst)) = (
@@ -4628,8 +5220,17 @@ impl<'db> ConstRef<'db> {
                 .and_then(|constant| constant.default_body(db)),
             CompleteSubst::for_owner(db, trait_.into(), use_.inst().args(db).to_vec()),
         ) else {
-            return Vec::new();
+            return Default::default();
         };
+        // A default whose declared type mentions a parameter of the trait is
+        // the implementation's own where it is read, and receives the
+        // implementation's proofs (`trait_const_body`).
+        if trait_
+            .const_(db, use_.name())
+            .is_some_and(|constant| default_checked_per_implementation(db, constant))
+        {
+            return Default::default();
+        }
         let declared = const_body_assumptions(db, body.scope());
         let signature = declared.extend_all_bounds(db);
         let recorded = declared_bound_evidence(
@@ -4783,11 +5384,13 @@ pub struct TypedBody<'db> {
     tables: Arc<TypedBodyTables<'db>>,
 }
 
-/// The field type of a transparent newtype, which a cast sees through: a
-/// one-element tuple, or a struct with one field visible from `scope`.
-pub(crate) fn transparent_newtype_field_ty<'db>(
+/// The field type of a one-field newtype: a one-element tuple or a struct
+/// with one field. Whether a cast may see through it depends on who wrote
+/// the cast, which only the type checker decides (`TyChecker::newtype_depth`),
+/// and records as the cast's `CastLayers`: lowering and the unsafe check read
+/// the layers and do not decide again.
+pub(crate) fn single_field_newtype_ty<'db>(
     db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
     ty: TyId<'db>,
 ) -> Option<TyId<'db>> {
     if !ty.is_tuple(db) && !ty.is_struct(db) {
@@ -4796,20 +5399,25 @@ pub(crate) fn transparent_newtype_field_ty<'db>(
     let [field_ty] = ty.field_types(db)[..] else {
         return None;
     };
-    (!has_invisible_newtype_field(db, scope, ty)).then_some(field_ty)
+    Some(field_ty)
 }
 
-/// Whether `ty` is a single-field struct whose field `scope` cannot see.
-pub(crate) fn has_invisible_newtype_field<'db>(
+/// The newtype layers that a cast sees through: how many the cast peels off
+/// the type of its operand, and how many it builds around the leaf of its
+/// target type. The type checker decides them with the viewer of the cast.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CastLayers {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+}
+
+/// `ty` and the field types it peels to, `layers` of them at most.
+pub(crate) fn newtype_chain<'db>(
     db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
     ty: TyId<'db>,
-) -> bool {
-    let Some(AdtRef::Struct(s)) = ty.adt_def(db).map(|adt| adt.adt_ref(db)) else {
-        return false;
-    };
-    ty.field_types(db).len() == 1
-        && !is_scope_visible_from(db, ScopeId::Field(FieldParent::Struct(s), 0), scope)
+    layers: usize,
+) -> impl Iterator<Item = TyId<'db>> + 'db {
+    iter::successors(Some(ty), move |ty| single_field_newtype_ty(db, *ty)).take(layers + 1)
 }
 
 /// Calls generated by a checked state-entry occurrence. Associated types
@@ -4867,6 +5475,10 @@ mod typed_body_tables {
         /// A closed goal the dictionaries an instance of the body received
         /// refuse; see `instance_evidence`.
         pub(super) refused_bound: Option<RefusedGoal<'db>>,
+        /// The proofs an instance of the body runs with, of the assumptions its
+        /// owner declares (`bind_evidence`). Empty for a body that is not an
+        /// instance, or whose instance receives none.
+        pub(super) instance_bound: Option<BoundEvidence<'db>>,
         pub(super) assumptions: PredicateListId<'db>,
         pub(super) pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
         pub(super) expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
@@ -4877,9 +5489,15 @@ mod typed_body_tables {
         /// The expressions of type `!` whose recorded type is the type their
         /// context expects.
         pub(super) never_coercions: FxHashSet<ExprId>,
+        /// The newtype layers that each cast sees through, as the type checker
+        /// decided them with the viewer of the cast.
+        pub(super) cast_layers: FxHashMap<ExprId, CastLayers>,
         /// The tuples that are unsafe splits: an `unsafe` block's tail tuple
         /// of accesses, granted by one session.
         pub(super) unsafe_splits: FxHashSet<ExprId>,
+        /// The unsafe operations that an `unsafe` block or `unsafe fn` allows,
+        /// as the unsafe checker found them.
+        pub(super) unsafe_ops: Vec<UnsafeOpSite>,
         /// The tuples passed to product parameters, a part each.
         pub(super) product_args: FxHashSet<ExprId>,
         /// The calls `f(..)` of callable values: the callee is the receiver
@@ -4902,6 +5520,7 @@ mod typed_body_tables {
         pub(super) expr_choices:
             SecondaryMap<ExprId, Option<crate::analysis::ty::trait_resolution::ChosenImpls<'db>>>,
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
+        pub(super) pat_const_refs: SecondaryMap<PatId, Option<ConstRef<'db>>>,
         pub(super) value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
         pub(super) semantic_expr_lowering: SecondaryMap<ExprId, Option<SemanticExprLowering<'db>>>,
         pub(super) record_init_lowering: SecondaryMap<ExprId, Option<RecordInitLowering<'db>>>,
@@ -5310,6 +5929,9 @@ impl<'db> TypedBody<'db> {
         for cref in self.tables.const_refs.values().flatten() {
             cref.visit_with(visitor);
         }
+        for cref in self.tables.pat_const_refs.values().flatten() {
+            cref.visit_with(visitor);
+        }
         for value_path in self.tables.value_path_refs.values().flatten() {
             value_path.visit_with(visitor);
         }
@@ -5382,6 +6004,10 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .flatten()
             .for_each(|shape| *shape = shape.clone().fold_with(db, folder));
         this.const_refs
+            .values_mut()
+            .flatten()
+            .for_each(|cref| *cref = (*cref).fold_with(db, folder));
+        this.pat_const_refs
             .values_mut()
             .flatten()
             .for_each(|cref| *cref = (*cref).fold_with(db, folder));
@@ -5468,6 +6094,7 @@ impl<'db> TypedBody<'db> {
             return;
         }
         let tables = self.tables_mut();
+        tables.instance_bound = Some(bound);
         for callable in tables
             .semantic_expr_lowering
             .values_mut()
@@ -5486,7 +6113,12 @@ impl<'db> TypedBody<'db> {
                 call.callable.bind_evidence(db, bound);
             }
         }
-        for const_ref in tables.const_refs.values_mut().flatten() {
+        for const_ref in tables
+            .const_refs
+            .values_mut()
+            .chain(tables.pat_const_refs.values_mut())
+            .flatten()
+        {
             if let ConstRef::TraitConst { evidence, .. }
             | ConstRef::InherentConst { evidence, .. } = const_ref
             {
@@ -5844,6 +6476,14 @@ impl<'db> TypedBody<'db> {
         self.tables.refused_bound
     }
 
+    /// The proofs the instance this body belongs to runs with, of the
+    /// assumptions its owner declares: what `bind_evidence` bound into the
+    /// body. `None` when the body is no instance or the instance receives
+    /// none.
+    pub(crate) fn instance_bound_evidence(&self) -> Option<BoundEvidence<'db>> {
+        self.tables.instance_bound
+    }
+
     pub(crate) fn with_refused_bound(mut self, refused: RefusedGoal<'db>) -> Self {
         self.tables_mut().refused_bound = Some(refused);
         self
@@ -5886,6 +6526,17 @@ impl<'db> TypedBody<'db> {
     /// is the type its context expects.
     pub fn is_never_coerced(&self, expr: ExprId) -> bool {
         self.tables.never_coercions.contains(&expr)
+    }
+
+    /// The newtype layers that the cast `expr` sees through. Lowering and the
+    /// unsafe check follow them, as the type checker decided them for the
+    /// writer of the cast.
+    pub(crate) fn cast_layers(&self, expr: ExprId) -> CastLayers {
+        self.tables
+            .cast_layers
+            .get(&expr)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn builtin_op(&self, expr: ExprId) -> Option<BuiltinOp> {
@@ -5950,6 +6601,20 @@ impl<'db> TypedBody<'db> {
 
     pub fn expr_const_ref(&self, expr: ExprId) -> Option<ConstRef<'db>> {
         self.tables.const_refs[expr]
+    }
+
+    /// The constant that the pattern `pat` names, as `Y::N` in
+    /// `match x { Y::N => .. }`. The pattern holds the constant's value, which
+    /// is evaluated where the pattern is checked; the reference is kept apart
+    /// from [`Self::const_refs`], which belong to expressions.
+    pub fn pat_const_ref(&self, pat: PatId) -> Option<ConstRef<'db>> {
+        self.tables.pat_const_refs[pat]
+    }
+
+    /// The unsafe operations of the body that an `unsafe` block or `unsafe fn`
+    /// allows. Build policy judges each by the package that wrote it.
+    pub fn discharged_unsafe_ops(&self) -> &[UnsafeOpSite] {
+        &self.tables.unsafe_ops
     }
 
     pub fn value_path_ref(&self, expr: ExprId) -> Option<ValuePathRef<'db>> {
@@ -6691,7 +7356,7 @@ impl<'db> TypedBody<'db> {
         };
         if let Some(method) = callable.selected_method(
             db,
-            TraitSolveCx::new(db, body.scope()).with_assumptions(self.assumptions()),
+            TraitSolveCx::new(db, body.scope(), Tier::All).with_assumptions(self.assumptions()),
         ) && let Some(body_func) = method.body()
         {
             func = body_func;
@@ -7287,7 +7952,7 @@ impl<'db> TypedBody<'db> {
             Expr::Closure { .. } => {
                 *saw_non_param = true;
             }
-            Expr::Lit(_) | Expr::Path(_) | Expr::UnsupportedMacroCall => {}
+            Expr::ItemQuote(_) | Expr::Lit(_) | Expr::Path(_) | Expr::UnsupportedMacroCall => {}
         }
     }
 
@@ -7534,6 +8199,7 @@ impl<'db> TypedBody<'db> {
                 PredicateListId::empty_list(db),
             ),
             refused_bound: None,
+            instance_bound: None,
             signature: PredicateListId::empty_list(db),
             assumptions: PredicateListId::empty_list(db),
             pat_ty: SecondaryMap::new(),
@@ -7541,7 +8207,9 @@ impl<'db> TypedBody<'db> {
             yield_shapes: SecondaryMap::new(),
             place_entries: FxHashMap::default(),
             never_coercions: FxHashSet::default(),
+            cast_layers: FxHashMap::default(),
             unsafe_splits: FxHashSet::default(),
+            unsafe_ops: Vec::new(),
             product_args: FxHashSet::default(),
             value_calls: FxHashSet::default(),
             builtin_ops: FxHashMap::default(),
@@ -7552,6 +8220,7 @@ impl<'db> TypedBody<'db> {
             named_impl_operands: FxHashSet::default(),
             expr_choices: SecondaryMap::new(),
             const_refs: SecondaryMap::new(),
+            pat_const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             semantic_expr_lowering: SecondaryMap::new(),
             record_init_lowering: SecondaryMap::new(),
@@ -7833,6 +8502,8 @@ struct TyCheckerFinalizer<'db> {
     direct_call_callees: FxHashSet<ExprId>,
     /// Literals a cast or negation already checked against its type.
     range_checked_literals: FxHashSet<ExprId>,
+    /// Whether the body runs at compile time.
+    compile_time: bool,
     /// The alias bounds that the body's paths require, with inference's
     /// arguments (`TyCheckEnv::register_path_requirements`).
     path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
@@ -7877,6 +8548,28 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
             let prop = self.body.expr_prop(self.db, expr);
             let span = ctxt.span().unwrap();
             self.check_unknown(prop.ty, span.clone().into(), false);
+            // A type that inference settled after the expression was checked
+            // may be compile-time-only, as in `let x: Option<Code<Expr>> =
+            // Option::None`.
+            if !self.compile_time
+                && self.body.body() == Some(ctxt.body())
+                && let Some(meta) = crate::core::meta::ty_contains_meta_carrier(
+                    self.db,
+                    normalize_ty(self.db, prop.ty, ctxt.body().scope(), self.assumptions),
+                )
+            {
+                self.diags.push(
+                    BodyDiag::CompileTimePhase {
+                        primary: span.clone().into(),
+                        message: format!(
+                            "`{}` is compile-time-only in a runtime expression",
+                            meta.pretty_print(self.db)
+                        ),
+                        label: BodyDiag::RUNTIME_CONTEXT_LABEL,
+                    }
+                    .into(),
+                );
+            }
             // A string literal only gets an oversized `String<N>` type through
             // inference fallback; report it here instead of leaving an invalid
             // literal type for constant evaluation to trip over.
@@ -8072,6 +8765,7 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
 impl<'db> TyCheckerFinalizer<'db> {
     fn new(mut checker: TyChecker<'db>) -> Self {
         let assumptions = checker.env.assumptions();
+        let compile_time = checker.is_compile_time_body();
         checker.resolve_deferred();
         checker.check_access_captures();
         for (_, _, diag) in std::mem::take(&mut checker.missing_effects) {
@@ -8117,6 +8811,7 @@ impl<'db> TyCheckerFinalizer<'db> {
             effect_provider_keys: checker.effect_provider_keys,
             direct_call_callees,
             range_checked_literals,
+            compile_time,
             path_bounds,
             diags: checker.diags,
         }
@@ -8137,7 +8832,8 @@ impl<'db> TyCheckerFinalizer<'db> {
         let Some(body) = self.body.body() else {
             return;
         };
-        let solve_cx = TraitSolveCx::new(db, body.scope()).with_assumptions(self.assumptions);
+        let solve_cx =
+            TraitSolveCx::new(db, body.scope(), Tier::All).with_assumptions(self.assumptions);
         let mut checked = FxHashSet::default();
         for (site, goal) in std::mem::take(&mut self.path_bounds) {
             if collect_flags(db, goal).contains(TyFlags::HAS_INVALID)
@@ -8395,7 +9091,7 @@ impl<'db> TyCheckerFinalizer<'db> {
             return;
         }
 
-        let solve_cx = TraitSolveCx::new(self.db, self.body.body().unwrap().scope());
+        let solve_cx = TraitSolveCx::new(self.db, self.body.body().unwrap().scope(), Tier::All);
         if let Some(diag) = ty.emit_wf_diag(self.db, solve_cx, self.assumptions, span) {
             self.diags.push(diag.into());
         }

@@ -1061,6 +1061,48 @@ pub fn walk_impl_trait<'db, V>(
     );
 }
 
+/// Walks the bounds of an implementation of a trait: its generic parameters
+/// and its `where` clause, and nothing else of it.
+pub fn walk_impl_trait_bounds<'db, V>(
+    visitor: &mut V,
+    ctxt: &mut VisitorCtxt<'db, LazyImplTraitSpan<'db>>,
+    impl_trait: ImplTrait<'db>,
+) where
+    V: Visitor<'db> + ?Sized,
+{
+    ctxt.with_new_ctxt(
+        |span| span.generic_params(),
+        |ctxt| visitor.visit_generic_param_list(ctxt, impl_trait.generic_params(ctxt.db)),
+    );
+
+    ctxt.with_new_ctxt(
+        |span| span.where_clause(),
+        |ctxt| visitor.visit_where_clause(ctxt, impl_trait.where_clause(ctxt.db)),
+    );
+}
+
+/// Walks the header of an implementation of a trait that names no bound: the
+/// type it is for and the arguments of its trait. The trait itself is not
+/// visited.
+pub fn walk_impl_trait_header<'db, V>(
+    visitor: &mut V,
+    ctxt: &mut VisitorCtxt<'db, LazyImplTraitSpan<'db>>,
+    impl_trait: ImplTrait<'db>,
+) where
+    V: Visitor<'db> + ?Sized,
+{
+    if let Some(trait_ref) = impl_trait.trait_ref(ctxt.db).to_opt() {
+        ctxt.with_new_ctxt(
+            |span| span.trait_ref(),
+            |ctxt| walk_trait_ref(visitor, ctxt, trait_ref),
+        );
+    }
+
+    if let Some(ty) = impl_trait.type_ref(ctxt.db).to_opt() {
+        ctxt.with_new_ctxt(|span| span.ty(), |ctxt| visitor.visit_ty(ctxt, ty));
+    }
+}
+
 pub fn walk_const<'db, V>(
     visitor: &mut V,
     ctxt: &mut VisitorCtxt<'db, LazyConstSpan<'db>>,
@@ -1283,6 +1325,11 @@ pub fn walk_expr<'db, V>(
             );
         }
 
+        Expr::ItemQuote(holes) => {
+            for hole in holes {
+                visit_node_in_body!(visitor, ctxt, hole, expr);
+            }
+        }
         Expr::UnsupportedMacroCall => {}
         Expr::Assert(call_args) => {
             ctxt.with_new_ctxt(
@@ -1962,7 +2009,10 @@ where
         0
     };
     match path.kind(ctxt.db) {
-        PathKind::Ident { .. } => {
+        PathKind::Ident { .. }
+        | PathKind::BoundIngot { .. }
+        | PathKind::BoundItem { .. }
+        | PathKind::InScope { .. } => {
             if let Some(ident) = path.ident(ctxt.db).to_opt() {
                 ctxt.with_new_ctxt(
                     |span| span.segment(idx).into_atom(),
@@ -2068,7 +2118,8 @@ pub fn walk_type<'db, V>(
                 );
             }
         }
-        TypeKind::Never => {}
+        // A spliced field type is written, and visited, in its record.
+        TypeKind::Primitive(..) | TypeKind::Never | TypeKind::AuthoredField(_) => {}
     }
 }
 
@@ -2284,6 +2335,7 @@ where
             ChainRoot::StaticAssert(assert_) => assert_.top_mod(self.db),
             ChainRoot::Use(use_) => use_.top_mod(self.db),
             ChainRoot::Body(body) => body.top_mod(self.db),
+            ChainRoot::AssocMember(member) => member.item().top_mod(self.db),
             ChainRoot::Stmt(_) | ChainRoot::Expr(_) | ChainRoot::Pat(_) => {
                 self.body().top_mod(self.db)
             }

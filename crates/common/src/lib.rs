@@ -5,6 +5,7 @@ pub mod config;
 pub mod dependencies;
 pub mod diagnostics;
 pub mod file;
+pub mod generation;
 pub mod graph;
 pub mod indexmap;
 pub mod ingot;
@@ -50,6 +51,7 @@ impl SalsaEventCounters {
 #[salsa::db]
 // Each database must implement InputDb explicitly with its own storage mechanism
 pub trait InputDb: salsa::Database {
+    fn generation_inputs(&self) -> generation::GenerationInputs;
     fn workspace(&self) -> Workspace;
     fn dependency_graph(&self) -> DependencyGraph;
     fn compiler_options(&self) -> CompilerOptions;
@@ -66,6 +68,9 @@ macro_rules! impl_input_db {
     ($db_type:ty) => {
         #[salsa::db]
         impl $crate::InputDb for $db_type {
+            fn generation_inputs(&self) -> $crate::generation::GenerationInputs {
+                self.generation.expect("Generation inputs not initialized")
+            }
             fn workspace(&self) -> $crate::file::Workspace {
                 self.index.clone().expect("Workspace not initialized")
             }
@@ -119,12 +124,20 @@ macro_rules! impl_db_default {
             }
 
             fn with_storage(storage: salsa::Storage<Self>) -> Self {
+                let mut db = Self::with_empty_workspace(storage);
+                $crate::stdlib::HasBuiltinCore::initialize_builtin_core(&mut db);
+                $crate::stdlib::HasBuiltinStd::initialize_builtin_std(&mut db);
+                db
+            }
+
+            fn with_empty_workspace(storage: salsa::Storage<Self>) -> Self {
                 let mut db = Self {
                     storage,
                     index: None,
                     graph: None,
                     options: None,
                     settings: None,
+                    generation: None,
                 };
                 let index = $crate::file::Workspace::default(&db);
                 db.index = Some(index);
@@ -134,8 +147,7 @@ macro_rules! impl_db_default {
                 db.options = Some(options);
                 let settings = $crate::compilation::CompilationSettings::default(&db);
                 db.settings = Some(settings);
-                $crate::stdlib::HasBuiltinCore::initialize_builtin_core(&mut db);
-                $crate::stdlib::HasBuiltinStd::initialize_builtin_std(&mut db);
+                db.generation = Some($crate::generation::GenerationInputs::empty(&db));
                 db
             }
         }
@@ -154,6 +166,7 @@ macro_rules! define_input_db {
             graph: Option<$crate::dependencies::DependencyGraph>,
             options: Option<$crate::options::CompilerOptions>,
             settings: Option<$crate::compilation::CompilationSettings>,
+            generation: Option<$crate::generation::GenerationInputs>,
         }
 
         #[salsa::db]

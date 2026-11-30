@@ -1,3 +1,4 @@
+use super::visibility_checker::is_scope_visible_to_lexical_writers;
 use crate::core::hir_def::{IdentId, Trait, scope_graph::ScopeId};
 use common::indexmap::{IndexMap, IndexSet};
 use rustc_hash::FxHashSet;
@@ -5,19 +6,23 @@ use thin_vec::ThinVec;
 
 use crate::analysis::{
     HirAnalysisDb,
-    name_resolution::{is_scope_visible_from, traits_in_scope::traits_available_for_selection},
+    name_resolution::{
+        Tier, authored_first_filling, is_scope_visible_from,
+        traits_in_scope::traits_available_for_selection,
+    },
     ty::{
         canonical::{Canonical, Canonicalized, Solution},
         closure::{CallableTrait, callable_insts},
-        fold::TyFoldable as _,
+        fold::{TyFoldable, TyFolder},
         method_table::{MethodProbe, ProbedMethod, probe_method},
         trait_def::{ImplementorId, TraitInstId, impls_for_trait_and_ty, impls_for_ty},
         trait_resolution::{
-            CanonicalGoalQuery, ChosenImpl, ChosenImpls, GoalSatisfiability, PredicateListId,
+            ChoiceEntry, ChosenImpl, ChosenImpls, GoalSatisfiability, PredicateListId,
             TraitSolveCx, goal_query_has_solution, is_goal_query_satisfiable,
         },
         ty_def::{TyData, TyId},
         unify::UnificationTable,
+        visitor::{TyVisitable, TyVisitor},
     },
 };
 use crate::hir_def::{CallableDef, Func};
@@ -27,6 +32,35 @@ pub enum MethodCandidate<'db> {
     InherentMethod(ProbedMethod<'db>),
     TraitMethod(TraitMethodCand<'db>),
     NeedsConfirmation(TraitMethodCand<'db>),
+}
+
+impl<'db> TyVisitable<'db> for MethodCandidate<'db> {
+    fn visit_with<V: TyVisitor<'db> + ?Sized>(&self, visitor: &mut V) {
+        match self {
+            MethodCandidate::InherentMethod(cand) => cand.visit_with(visitor),
+            MethodCandidate::TraitMethod(cand) | MethodCandidate::NeedsConfirmation(cand) => {
+                cand.inst.visit_with(visitor)
+            }
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for MethodCandidate<'db> {
+    fn super_fold_with<F: TyFolder<'db>>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self {
+        let fold = |cand: TraitMethodCand<'db>, folder: &mut F| TraitMethodCand {
+            inst: cand.inst.fold_with(db, folder),
+            method: cand.method,
+        };
+        match self {
+            MethodCandidate::InherentMethod(cand) => {
+                MethodCandidate::InherentMethod(cand.fold_with(db, folder))
+            }
+            MethodCandidate::TraitMethod(cand) => MethodCandidate::TraitMethod(fold(cand, folder)),
+            MethodCandidate::NeedsConfirmation(cand) => {
+                MethodCandidate::NeedsConfirmation(fold(cand, folder))
+            }
+        }
+    }
 }
 
 impl<'db> MethodCandidate<'db> {
@@ -106,6 +140,29 @@ pub struct AmbiguousTraitMethods<'db> {
     pub diagnostic_traits: ThinVec<TraitInstId<'db>>,
 }
 
+pub(crate) struct MethodSelectionOutcome<'db> {
+    pub(crate) result: Result<MethodCandidate<'db>, MethodSelectionError<'db>>,
+    /// The result is a candidate whose bounds are proven not to hold, kept only
+    /// so that its unmet bound is reported. Nothing applies to the receiver,
+    /// so a lower tier may still supply a method.
+    pub(crate) unsatisfied: bool,
+}
+
+impl<'db> MethodSelectionOutcome<'db> {
+    fn of(result: Result<MethodCandidate<'db>, MethodSelectionError<'db>>) -> Self {
+        Self {
+            result,
+            unsatisfied: false,
+        }
+    }
+
+    /// Whether a method applies to the receiver: one was found that is not
+    /// merely the diagnostic fallback of a proven unmet bound.
+    pub(crate) fn applies(&self) -> bool {
+        !matches!(self.result, Err(MethodSelectionError::NotFound)) && !self.unsatisfied
+    }
+}
+
 #[derive(Clone, Copy)]
 enum TraitCandidateCheck<'db> {
     Confirmed(TraitMethodCand<'db>),
@@ -123,6 +180,27 @@ pub(crate) fn select_method_candidate<'db>(
     choices: Option<ChosenImpls<'db>>,
     trait_: Option<Trait<'db>>,
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
+    select_method_candidate_with_choices(
+        db,
+        receiver,
+        method_name,
+        scope,
+        assumptions,
+        choices,
+        trait_,
+    )
+    .result
+}
+
+pub(crate) fn select_method_candidate_with_choices<'db>(
+    db: &'db dyn HirAnalysisDb,
+    receiver: &Canonicalized<'db, TyId<'db>>,
+    method_name: IdentId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    choices: Option<ChosenImpls<'db>>,
+    trait_: Option<Trait<'db>>,
+) -> MethodSelectionOutcome<'db> {
     let filter = trait_.map_or(TraitFilter::Any, TraitFilter::Trait);
     select_filtered_method(
         db,
@@ -139,6 +217,11 @@ pub(crate) fn select_method_candidate<'db>(
 /// of a core callable trait whose receiver is `self`, else `call_mut`
 /// of one whose receiver is `mut self`. Other methods named `call` do not
 /// make a type callable.
+///
+/// The order of the two is a preference between implementations. Every
+/// implementation counts: a generated implementation of `Fn` or `FnMut` is
+/// refused where it is requested (see `presence_decision`), so none competes
+/// with a written one.
 pub(crate) fn select_callable_value_method<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver: &Canonicalized<'db, TyId<'db>>,
@@ -148,7 +231,7 @@ pub(crate) fn select_callable_value_method<'db>(
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
     let select = |name: &str| {
         let name = IdentId::new(db, name.to_string());
-        select_filtered_method(
+        select_filtered_method_in(
             db,
             receiver,
             name,
@@ -156,7 +239,9 @@ pub(crate) fn select_callable_value_method<'db>(
             assumptions,
             choices,
             TraitFilter::CallableTraits,
+            Tier::All,
         )
+        .result
     };
     match select("call") {
         Err(MethodSelectionError::NotFound) => select("call_mut"),
@@ -172,10 +257,80 @@ fn select_filtered_method<'db>(
     assumptions: PredicateListId<'db>,
     choices: Option<ChosenImpls<'db>>,
     filter: TraitFilter<'db>,
-) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
+) -> MethodSelectionOutcome<'db> {
+    // Which method a name selects, inherent or of some trait, is one
+    // procedure. Inside the ingot that generates them, generated items only
+    // fill gaps: the procedure runs without them first, and again with them
+    // only if it found no method at all. A selection limited to one trait, as
+    // for a unary operator, is the same procedure over fewer candidates.
+    let select = |tier: Tier| {
+        select_filtered_method_in(
+            db,
+            receiver,
+            method_name,
+            scope,
+            assumptions,
+            choices,
+            filter,
+            tier,
+        )
+    };
+    authored_first_filling(
+        db,
+        scope.ingot(db),
+        select,
+        MethodSelectionOutcome::applies,
+        // A candidate whose bound is proven unmet is what the authored tier
+        // found, and its diagnostics are the answer, unless the generated
+        // items supply a method that applies.
+        |authored, full| {
+            if full.applies() || matches!(authored.result, Err(MethodSelectionError::NotFound)) {
+                full
+            } else {
+                authored
+            }
+        },
+    )
+}
+
+/// Selects a method in one `tier`, without falling back to the other. A
+/// longer lookup procedure that selects a method as one of its steps, such as
+/// the members of a type path, runs this inside its own tiers.
+pub(crate) fn select_method_candidate_in<'db>(
+    db: &'db dyn HirAnalysisDb,
+    receiver: &Canonicalized<'db, TyId<'db>>,
+    method_name: IdentId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    choices: Option<ChosenImpls<'db>>,
+    tier: Tier,
+) -> MethodSelectionOutcome<'db> {
+    select_filtered_method_in(
+        db,
+        receiver,
+        method_name,
+        scope,
+        assumptions,
+        choices,
+        TraitFilter::Any,
+        tier,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_filtered_method_in<'db>(
+    db: &'db dyn HirAnalysisDb,
+    receiver: &Canonicalized<'db, TyId<'db>>,
+    method_name: IdentId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    choices: Option<ChosenImpls<'db>>,
+    filter: TraitFilter<'db>,
+    tier: Tier,
+) -> MethodSelectionOutcome<'db> {
     let receiver_ty = receiver.original();
     if receiver_ty.is_ty_var(db) {
-        return Err(MethodSelectionError::ReceiverTypeMustBeKnown);
+        return MethodSelectionOutcome::of(Err(MethodSelectionError::ReceiverTypeMustBeKnown));
     }
 
     let candidates = assemble_method_candidates(
@@ -186,9 +341,9 @@ fn select_filtered_method<'db>(
         assumptions,
         choices,
         filter,
+        tier,
     );
-
-    let selector = MethodSelector {
+    MethodSelector {
         db,
         receiver,
         scope,
@@ -196,9 +351,10 @@ fn select_filtered_method<'db>(
         assumptions,
         choices,
         filter,
-    };
-
-    selector.select()
+        tier,
+        unsatisfied: Default::default(),
+    }
+    .select()
 }
 
 /// The methods a selection considers.
@@ -213,6 +369,7 @@ enum TraitFilter<'db> {
     CallableTraits,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_trait_method_candidates<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver: &Canonicalized<'db, TyId<'db>>,
@@ -221,6 +378,7 @@ pub(crate) fn select_trait_method_candidates<'db>(
     assumptions: PredicateListId<'db>,
     choices: Option<ChosenImpls<'db>>,
     trait_: Trait<'db>,
+    tier: Tier,
 ) -> Result<AmbiguousTraitMethods<'db>, MethodSelectionError<'db>> {
     let receiver_ty = receiver.original();
     if receiver_ty.is_ty_var(db) {
@@ -228,6 +386,7 @@ pub(crate) fn select_trait_method_candidates<'db>(
     }
 
     let filter = TraitFilter::Trait(trait_);
+    // The caller names the trait and decides which tier to ask.
     let candidates = assemble_method_candidates(
         db,
         receiver,
@@ -236,6 +395,7 @@ pub(crate) fn select_trait_method_candidates<'db>(
         assumptions,
         choices,
         filter,
+        tier,
     );
 
     let selector = MethodSelector {
@@ -246,6 +406,8 @@ pub(crate) fn select_trait_method_candidates<'db>(
         assumptions,
         choices,
         filter,
+        tier,
+        unsatisfied: Default::default(),
     };
 
     // Every candidate implements `trait_`, which the caller picked directly
@@ -259,6 +421,7 @@ pub(crate) fn select_trait_method_candidates<'db>(
     Ok(selector.trait_method_candidates(traits.iter().copied()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_method_candidates<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver: &Canonicalized<'db, TyId<'db>>,
@@ -267,6 +430,7 @@ fn assemble_method_candidates<'db>(
     assumptions: PredicateListId<'db>,
     choices: Option<ChosenImpls<'db>>,
     filter: TraitFilter<'db>,
+    tier: Tier,
 ) -> AssembledCandidates<'db> {
     CandidateAssembler {
         db,
@@ -276,6 +440,7 @@ fn assemble_method_candidates<'db>(
         assumptions,
         choices,
         filter,
+        tier,
         candidates: AssembledCandidates::default(),
     }
     .assemble()
@@ -294,6 +459,9 @@ struct CandidateAssembler<'db, 'a> {
     /// The implementations opened by the enclosing `with` blocks.
     choices: Option<ChosenImpls<'db>>,
     filter: TraitFilter<'db>,
+    /// Whether the methods and implementations generated in the ingot of
+    /// `scope` are candidates.
+    tier: Tier,
     candidates: AssembledCandidates<'db>,
 }
 
@@ -323,6 +491,7 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
         for method in probe_method(
             self.db,
             ingot,
+            self.tier,
             MethodProbe {
                 receiver: self.receiver.original(),
                 assumptions: self.assumptions,
@@ -360,10 +529,17 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                     .filter(|&ingot| ingot != scope_ingot),
             ];
             for ingot in search_ingots.into_iter().flatten() {
+                let tier = self.tier.for_table(self.db, scope_ingot, ingot);
                 let implementors = if let TraitFilter::Trait(trait_def) = self.filter {
-                    impls_for_trait_and_ty(self.db, ingot, trait_def, self.receiver.canonical())
+                    impls_for_trait_and_ty(
+                        self.db,
+                        ingot,
+                        tier,
+                        trait_def,
+                        self.receiver.canonical(),
+                    )
                 } else {
-                    impls_for_ty(self.db, ingot, self.receiver.canonical())
+                    impls_for_ty(self.db, ingot, tier, self.receiver.canonical())
                 };
                 for &imp in implementors {
                     self.insert_impl_trait_method_cand(imp);
@@ -378,7 +554,7 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
             .choices
             .map(|choices| choices.items(self.db).clone())
             .unwrap_or_default();
-        for choice in chosen {
+        for choice in chosen.into_iter().filter_map(ChoiceEntry::implementation) {
             self.insert_chosen_trait_method_cand(choice);
         }
 
@@ -488,6 +664,67 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
     }
 }
 
+/// Whether an implementation is a candidate for a receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImplementorCheck {
+    /// The receiver does not unify with the implementation's self type.
+    Rejected,
+    /// A condition of the implementation is proved not to hold.
+    Unsatisfied,
+    /// Every condition is proved or still open: the implementation is a
+    /// candidate that a later goal confirms.
+    NeedsConfirmation,
+    /// Every condition holds.
+    Confirmed,
+}
+
+/// Checks `receiver_ty` against `implementor`, an implementation instantiated
+/// in `table`, and confirms its conditions in `solve_cx`. A solution that the
+/// conditions determine is unified into `table`, so an instance built from
+/// `implementor` afterwards reflects it. This is how method selection and
+/// constant selection decide whether an implementation is a candidate.
+pub(crate) fn confirm_implementor<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    table: &mut UnificationTable<'db>,
+    receiver_ty: TyId<'db>,
+    implementor: ImplementorId<'db>,
+) -> ImplementorCheck {
+    let impl_ty = table.instantiate_to_term(implementor.self_ty(db));
+    let receiver_ty = table.instantiate_to_term(receiver_ty);
+    if table.unify(impl_ty, receiver_ty).is_err() {
+        return ImplementorCheck::Rejected;
+    }
+
+    let mut needs_confirmation = false;
+    for &constraint in implementor.constraints(db).list(db) {
+        let constraint = constraint.fold_with(db, &mut *table);
+        let query = solve_cx.query(db, constraint);
+        match is_goal_query_satisfiable(db, solve_cx, &query) {
+            GoalSatisfiability::Satisfied(solution) => {
+                // A unique solution can bind impl parameters that the self
+                // type doesn't determine (e.g. a trait argument fixed only
+                // by this bound). Unify it back into the table so the trait
+                // instance built from the implementation reflects those
+                // bindings instead of leaving them as unconstrained inference
+                // variables (which would drop the bound from the inferred
+                // method signature).
+                let solved = query.extract_solution(&mut *table, solution).inst;
+                let _ = table.unify(constraint, solved);
+            }
+            GoalSatisfiability::NeedsConfirmation { .. } | GoalSatisfiability::ContainsInvalid => {
+                needs_confirmation = true;
+            }
+            GoalSatisfiability::UnSat(_) => return ImplementorCheck::Unsatisfied,
+        }
+    }
+    if needs_confirmation {
+        ImplementorCheck::NeedsConfirmation
+    } else {
+        ImplementorCheck::Confirmed
+    }
+}
+
 struct MethodSelector<'db, 'a> {
     db: &'db dyn HirAnalysisDb,
     receiver: &'a Canonicalized<'db, TyId<'db>>,
@@ -496,23 +733,32 @@ struct MethodSelector<'db, 'a> {
     assumptions: PredicateListId<'db>,
     choices: Option<ChosenImpls<'db>>,
     filter: TraitFilter<'db>,
+    /// Whether the candidates are checked with the implementations generated
+    /// in the ingot of `scope`.
+    tier: Tier,
+    /// Requests that the probes of unconfirmed candidates stopped on.
+    /// Set when the result is a candidate with a proven unmet bound.
+    unsatisfied: std::cell::Cell<bool>,
 }
 
 impl<'db, 'a> MethodSelector<'db, 'a> {
     /// The context a candidate's conditions are confirmed in: the facts in
     /// scope, with the implementations opened by `with` as candidates.
     fn solve_cx(&self) -> TraitSolveCx<'db> {
-        TraitSolveCx::new(self.db, self.scope)
+        TraitSolveCx::new(self.db, self.scope, self.tier)
             .with_assumptions(self.assumptions)
             .with_choices(self.choices)
     }
 
-    fn select(self) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
-        if let Some(res) = self.select_inherent_method() {
-            return res;
+    fn select(self) -> MethodSelectionOutcome<'db> {
+        let result = match self.select_inherent_method() {
+            Some(res) => res,
+            None => self.select_trait_methods(),
+        };
+        MethodSelectionOutcome {
+            result,
+            unsatisfied: self.unsatisfied.get(),
         }
-
-        self.select_trait_methods()
     }
 
     fn select_inherent_method(
@@ -591,7 +837,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let checked = self.prune_inapplicable_trait_checks(checked);
 
         if checked.len() == 1 {
-            return Self::finalize_sole_check(checked[0].1);
+            return self.finalize_sole_check(checked[0].1);
         }
 
         let available_traits = self.available_traits();
@@ -619,7 +865,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 }
             }
 
-            1 => Self::finalize_sole_check(visible[0].1),
+            1 => self.finalize_sole_check(visible[0].1),
 
             _ => {
                 // Some candidates are equivalent after trait solving (e.g., an explicit
@@ -648,6 +894,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
 
                 if selected.is_empty() {
                     if unsatisfied.len() == 1 {
+                        self.unsatisfied.set(true);
                         return Ok(MethodCandidate::NeedsConfirmation(
                             *unsatisfied.iter().next().unwrap(),
                         ));
@@ -723,12 +970,16 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
     /// candidate is still surfaced as `NeedsConfirmation` so the unmet bound is
     /// reported downstream rather than as a bare "method not found".
     fn finalize_sole_check(
+        &self,
         check: TraitCandidateCheck<'db>,
     ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
         match check {
             TraitCandidateCheck::Confirmed(cand) => Ok(MethodCandidate::TraitMethod(cand)),
-            TraitCandidateCheck::NeedsConfirmation(cand)
-            | TraitCandidateCheck::Unsatisfied(cand) => {
+            TraitCandidateCheck::NeedsConfirmation(cand) => {
+                Ok(MethodCandidate::NeedsConfirmation(cand))
+            }
+            TraitCandidateCheck::Unsatisfied(cand) => {
+                self.unsatisfied.set(true);
                 Ok(MethodCandidate::NeedsConfirmation(cand))
             }
             TraitCandidateCheck::Rejected => Err(MethodSelectionError::NotFound),
@@ -932,38 +1183,15 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         implementor: ImplementorId<'db>,
         method: Func<'db>,
     ) -> TraitCandidateCheck<'db> {
-        let impl_ty = table.instantiate_to_term(implementor.self_ty(self.db));
-        let receiver_ty = table.instantiate_to_term(receiver_ty);
-        if table.unify(impl_ty, receiver_ty).is_err() {
+        let check = confirm_implementor(
+            self.db,
+            self.solve_cx(),
+            &mut table,
+            receiver_ty,
+            implementor,
+        );
+        if check == ImplementorCheck::Rejected {
             return TraitCandidateCheck::Rejected;
-        }
-
-        let solve_cx = self.solve_cx();
-        let mut needs_confirmation = false;
-        let mut unsatisfied = false;
-        for &constraint in implementor.constraints(self.db).list(self.db) {
-            let constraint = constraint.fold_with(self.db, &mut table);
-            let query = solve_cx.query(self.db, constraint);
-            match is_goal_query_satisfiable(self.db, solve_cx, &query) {
-                GoalSatisfiability::Satisfied(solution) => {
-                    // A unique solution can bind impl parameters that the self
-                    // type doesn't determine (e.g. a trait argument fixed only
-                    // by this bound). Unify it back into the table so the trait
-                    // instance built below reflects those bindings instead of
-                    // leaving them as unconstrained inference variables (which
-                    // would drop the bound from the inferred method signature).
-                    let solved = query.extract_solution(&mut table, solution).inst;
-                    let _ = table.unify(constraint, solved);
-                }
-                GoalSatisfiability::NeedsConfirmation { .. }
-                | GoalSatisfiability::ContainsInvalid => {
-                    needs_confirmation = true;
-                }
-                GoalSatisfiability::UnSat(_) => {
-                    unsatisfied = true;
-                    break;
-                }
-            }
         }
 
         let inst = implementor
@@ -974,12 +1202,11 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 .canonicalize_solution(self.db, &mut table, inst),
             method,
         );
-        if unsatisfied {
-            TraitCandidateCheck::Unsatisfied(cand)
-        } else if needs_confirmation {
-            TraitCandidateCheck::NeedsConfirmation(cand)
-        } else {
-            TraitCandidateCheck::Confirmed(cand)
+        match check {
+            ImplementorCheck::Rejected => unreachable!("returned above"),
+            ImplementorCheck::Unsatisfied => TraitCandidateCheck::Unsatisfied(cand),
+            ImplementorCheck::NeedsConfirmation => TraitCandidateCheck::NeedsConfirmation(cand),
+            ImplementorCheck::Confirmed => TraitCandidateCheck::Confirmed(cand),
         }
     }
 
@@ -995,7 +1222,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let mut table = UnificationTable::new(self.db);
         // Seed the table with receiver's canonical variables so that subsequent
         // canonicalization can safely probe them.
-        let _ = self.receiver.canonical().extract_identity(&mut table);
+        let receiver_ty = self.receiver.canonical().extract_identity(&mut table);
 
         // If the receiver is a type parameter (e.g. `D` in `fn f<D: Trait>(d: D)`),
         // prefer preserving any trait arguments coming from bounds rather than
@@ -1004,18 +1231,20 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         // whose signatures don't mention those args (e.g. `AbiDecoder<A>::read_word`).
         let receiver_is_ty_param = receiver_is_ty_param_like(self.db, self.receiver.original());
 
-        let query = CanonicalGoalQuery::new(self.db, inst, self.assumptions);
+        let solve_cx = self.solve_cx();
+        let query = solve_cx.query(self.db, inst);
         let inst = if receiver_is_ty_param {
             inst
         } else {
-            table.instantiate_with_fresh_vars(inst)
+            let inst = table.instantiate_with_fresh_vars(inst);
+            let inst_self_ty = table.instantiate_to_term(inst.self_ty(self.db));
+            let receiver_term = table.instantiate_to_term(receiver_ty);
+            let _ = table.unify(inst_self_ty, receiver_term);
+            inst.fold_with(self.db, &mut table)
         };
 
-        match is_goal_query_satisfiable(
-            self.db,
-            TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions),
-            &query,
-        ) {
+        let result = is_goal_query_satisfiable(self.db, solve_cx, &query);
+        match result {
             GoalSatisfiability::Satisfied(solution) => {
                 // Map back the solution to the current context.
                 let solution = query.extract_solution(&mut table, solution).inst;
@@ -1025,7 +1254,11 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                 let solution = if receiver_is_ty_param {
                     solution
                 } else {
-                    table.instantiate_with_fresh_vars(solution)
+                    let solution = table.instantiate_with_fresh_vars(solution);
+                    let sol_self_ty = table.instantiate_to_term(solution.self_ty(self.db));
+                    let receiver_term = table.instantiate_to_term(receiver_ty);
+                    let _ = table.unify(sol_self_ty, receiver_term);
+                    solution.fold_with(self.db, &mut table)
                 };
 
                 MethodCandidate::TraitMethod(TraitMethodCand::new(
@@ -1049,6 +1282,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
 
     fn is_inherent_method_visible(&self, def: CallableDef) -> bool {
         is_scope_visible_from(self.db, def.scope(), self.scope)
+            || is_scope_visible_to_lexical_writers(self.db, def.scope(), self.scope)
     }
 
     fn available_traits(&self) -> IndexSet<Trait<'db>> {
@@ -1066,6 +1300,7 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
                     self.choices
                         .iter()
                         .flat_map(|choices| choices.items(self.db))
+                        .filter_map(|entry| entry.implementation())
                         .map(|choice| choice.implementation().trait_def(self.db)),
                 ),
         )
@@ -1096,6 +1331,7 @@ impl<'db> AssembledCandidates<'db> {
 
 #[cfg(test)]
 mod tests {
+    use crate::analysis::name_resolution::Tier;
     use camino::Utf8PathBuf;
 
     use crate::{
@@ -1154,7 +1390,7 @@ fn test_it() {
         };
 
         let std_ingot = address.ingot(&db).expect("Address should come from std");
-        let impls = impls_for_ty(&db, std_ingot, Canonical::new(&db, address));
+        let impls = impls_for_ty(&db, std_ingot, Tier::All, Canonical::new(&db, address));
         let impl_trait_names: Vec<_> = impls
             .iter()
             .map(|imp| imp.trait_(&db).pretty_print(&db, false))

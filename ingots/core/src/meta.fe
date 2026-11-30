@@ -1,0 +1,59 @@
+use ingot::Copy
+
+/// An owner-authorized structural input or selected enum payload.
+/// These handles are issued by elaboration, not constructed by Fe code.
+pub struct Record { seal: bool }
+pub struct Field { seal: bool }
+pub struct FieldType { seal: bool }
+/// A checked type argument that can be spliced into type syntax.
+pub struct TypeRef { seal: bool }
+impl Copy for TypeRef {}
+impl Copy for Record {}
+impl Copy for Field {}
+impl Copy for FieldType {}
+
+/// Fe syntax held as a compile-time value, built by `quote { .. }`. `K` is its
+/// kind: `Expr`, `Pat`, `Arm`, `Item` or `Where`. A code value has no runtime
+/// representation; generation copies it into ordinary checked code.
+pub struct Code<K> { seal: bool }
+impl<K> Copy for Code<K> {}
+
+/// A pattern fragment.
+pub struct Pat {}
+/// A list of match arms, spliced into a quoted match.
+pub struct Arm {}
+
+/// An expression fragment.
+pub struct Expr {}
+/// A list of items: functions, constants and impls.
+pub struct Item {}
+/// A list of where predicates.
+pub struct Where {}
+
+extern {
+    /// Count variants of a whole compiler-issued enum input. Structs and
+    /// already selected payloads reject.
+    pub const fn variant_count(_ record: Record) -> usize
+    /// Select a variant payload in declaration order. It uses the same field
+    /// operations as a struct and retains its enum owner and variant index.
+    pub const fn variant(_ record: Record, _ index: usize) -> Record
+    /// Reflection accepts only compiler-issued struct inputs or selected enum
+    /// payloads. Whole enums reject until a payload is selected.
+    pub const fn field_count(_ record: Record) -> usize
+    pub const fn field(_ record: Record, _ index: usize) -> Field
+    pub const fn field_type(_ field: Field) -> FieldType
+    /// Preserve this type's identity when splicing it into generated code.
+    pub const fn type_ref<T>() -> TypeRef
+}
+
+/// The kinds of code that a fold starts from: `empty<K>()` takes only these.
+pub trait Seed {}
+impl Seed for Item {}
+impl Seed for Arm {}
+impl Seed for Where {}
+
+extern {
+    /// The empty fragment of kind `K`, the seed of a fold over items, arms or
+    /// where predicates.
+    pub const fn empty<K: Seed>() -> Code<K>
+}

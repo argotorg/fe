@@ -195,6 +195,8 @@ impl DiagnosticVoucher for SemanticDiagnostic<'_> {
             SemanticDiagnosticKind::UnencodablePanic => 18,
             SemanticDiagnosticKind::ConflictingDictionaries => 19,
             SemanticDiagnosticKind::ChoiceOutputDisagreement => 20,
+            SemanticDiagnosticKind::CompileTimePhase => 22,
+            SemanticDiagnosticKind::DeclaredOnlyImplementation => 23,
         };
         let severity = match self.kind {
             SemanticDiagnosticKind::DiscardedWrites => Severity::Warning,
@@ -227,13 +229,20 @@ impl SemanticDiagnosticKind {
         let name = checker_name(db, instance);
         let item = match instance.key(db).owner(db) {
             BodyOwner::Const(_) => format!("const {name}"),
-            BodyOwner::AnonConstBody { .. } => name,
+            BodyOwner::AnonConstBody { .. } | BodyOwner::InheritedConst { .. } => name,
             _ => format!("fn {name}"),
         };
         match self {
+            Self::CompileTimePhase => format!(
+                "compile-time-only body cannot be emitted at runtime: `{}`",
+                checker_name(db, instance)
+            ),
             Self::AccessConflict => format!("access conflict in `{item}`"),
             Self::MoveConflict => format!("move conflict in `{item}`"),
             Self::Internal => format!("internal access checking error in `{item}`"),
+            Self::DeclaredOnlyImplementation => format!(
+                "`{item}` goes through an implementation that a written header only declares"
+            ),
             Self::TransportViolation => format!("transport violation in `{item}`"),
             Self::StorageViolation => format!("storage violation in `{item}`"),
             Self::ProviderProvenanceConflict => {
@@ -330,7 +339,9 @@ pub(crate) fn checker_name<'db>(
             Partial::Present(name) => name.data(db).to_string(),
             Partial::Absent => "<const>".to_string(),
         },
-        BodyOwner::AnonConstBody { .. } => "<anon const>".to_string(),
+        BodyOwner::AnonConstBody { .. } | BodyOwner::InheritedConst { .. } => {
+            "<anon const>".to_string()
+        }
         BodyOwner::Closure { .. } => "<closure>".to_string(),
         BodyOwner::ContractInit { contract } => format!(
             "{}::__init__",
@@ -430,6 +441,10 @@ impl<'db> From<SemanticDiagnostic<'db>> for SemanticNormalizationFailure<'db> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum SemanticDiagnosticKind {
+    CompileTimePhase,
+    /// A call goes through an implementation that a written header declares and
+    /// preparation has not given members: there is no body to run.
+    DeclaredOnlyImplementation,
     AccessConflict,
     MoveConflict,
     Internal,

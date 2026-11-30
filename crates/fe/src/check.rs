@@ -267,8 +267,41 @@ fn check_ingot_url(
         return true;
     }
 
+    if prepare_generation(db, std::slice::from_ref(ingot_url), report) {
+        return true;
+    }
     let mut seen = HashSet::new();
     check_ingot_and_dependencies(db, ingot_url, dump_mir, report, &mut seen)
+}
+
+/// Check the program the selected ingots generate: replace the authored
+/// database with their one prepared view when they request generation.
+/// Returns whether preparation failed.
+fn prepare_generation(
+    db: &mut DriverDataBase,
+    roots: &[Url],
+    report: Option<&ReportContext>,
+) -> bool {
+    match driver::generation::prepare_ingots_in_place(db, roots) {
+        Ok(()) => false,
+        Err(error) => {
+            report_generation_error(db, &error, report);
+            true
+        }
+    }
+}
+
+/// Print a generation error where it is placed, and record it in the report.
+fn report_generation_error(
+    db: &DriverDataBase,
+    error: &driver::generation::GenerationError,
+    report: Option<&ReportContext>,
+) {
+    let text = error.located(db);
+    eprintln!("{text}");
+    if let Some(report) = report {
+        write_report_file(report, "errors/generation.txt", &format!("{text}\n"));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -329,26 +362,95 @@ fn check_workspace(
         }
     };
     let selected_member_paths: HashSet<Utf8PathBuf> = selected_member_paths.into_iter().collect();
+    let members = members
+        .into_iter()
+        .filter(|member| selected_member_paths.contains(&dir_path.join(member.path.as_str())))
+        .collect::<Vec<_>>();
 
-    let mut seen = HashSet::new();
+    // A dependency of another target is reported before any provider runs, as
+    // for a single ingot; the member is not prepared or checked.
     let mut has_errors = false;
+    let mut members_to_check = Vec::new();
     for member in members {
-        let member_path = dir_path.join(member.path.as_str());
-        if !selected_member_paths.contains(&member_path) {
-            continue;
-        }
-        let member_url = member.url;
-        if let Some(mismatch) = dependency_target_mismatch(db, &member_url) {
+        if let Some(mismatch) = dependency_target_mismatch(db, &member.url) {
             eprintln!("Error: {mismatch}");
             has_errors = true;
-            continue;
+        } else {
+            members_to_check.push(member);
         }
+    }
+    let members = members_to_check;
+
+    // One prepared view serves every selected member; a prepared view refuses
+    // a second preparation.
+    let roots = members
+        .iter()
+        .map(|member| member.url.clone())
+        .collect::<Vec<_>>();
+    if let Err(error) = driver::generation::prepare_ingots_in_place(db, &roots) {
+        // The combined preparation stops at its first error, so the members
+        // are prepared and checked one by one to report what each has.
+        report_generation_error(db, &error, report);
+        let first = error.located(db);
+        let urls = members
+            .into_iter()
+            .map(|member| member.url)
+            .collect::<Vec<_>>();
+        check_members_separately(db, &urls, first, dump_mir, report);
+        return true;
+    }
+
+    let mut seen = HashSet::new();
+    for member in members {
+        let member_url = member.url;
         let member_has_errors =
             check_ingot_and_dependencies(db, &member_url, dump_mir, report, &mut seen);
         has_errors |= member_has_errors;
     }
 
     has_errors
+}
+
+/// Check each member of a workspace on its own after the preparation of all of
+/// them failed with `first`, which is already reported. A member whose own
+/// preparation fails reports its error and is not checked, as a single ingot is
+/// not; so does a member that depends on one. Another member is checked in its
+/// own prepared view, or in the authored one when it generates nothing. An
+/// error that several members share, such as one of a common dependency, is
+/// reported once.
+fn check_members_separately(
+    db: &mut DriverDataBase,
+    members: &[Url],
+    first: String,
+    dump_mir: bool,
+    report: Option<&ReportContext>,
+) {
+    let mut reported = vec![first];
+    let mut seen = HashSet::new();
+    for member in members {
+        match driver::generation::prepare_ingots(db, std::slice::from_ref(member)) {
+            Err(error) => {
+                let text = error.located(db);
+                if !reported.contains(&text) {
+                    eprintln!("{text}");
+                    reported.push(text);
+                }
+            }
+            Ok(Some(mut view)) => {
+                check_ingot_and_dependencies(&mut view, member, dump_mir, report, &mut seen);
+            }
+            Ok(None) => {
+                check_ingot_and_dependencies(db, member, dump_mir, report, &mut seen);
+            }
+        }
+    }
+    if let Some(report) = report {
+        let text = reported
+            .iter()
+            .map(|text| format!("{text}\n"))
+            .collect::<String>();
+        write_report_file(report, "errors/generation.txt", &text);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,6 +549,20 @@ fn check_single_file(
 
     // Try to get the file and check it for errors
     if let Some(file) = db.workspace().get(db, &file_url) {
+        match driver::generation::prepare_file(db, file) {
+            Ok(Some(prepared)) => {
+                *db = prepared;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                report_generation_error(db, &error, report);
+                return true;
+            }
+        }
+        let file = db
+            .workspace()
+            .get(db, &file_url)
+            .expect("prepared source file");
         let top_mod = db.top_mod(file);
         let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &file_url);
         let mut has_errors = false;

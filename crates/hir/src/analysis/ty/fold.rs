@@ -146,6 +146,7 @@ impl<'db> TyFoldable<'db> for TyId<'db> {
                         ty,
                         template_ty,
                         const_def,
+                        inherited_by,
                         capture,
                         policy,
                     } => {
@@ -156,6 +157,7 @@ impl<'db> TyFoldable<'db> for TyId<'db> {
                             ty,
                             template_ty: *template_ty,
                             const_def: *const_def,
+                            inherited_by: *inherited_by,
                             capture,
                             policy: *policy,
                         }
@@ -249,6 +251,14 @@ where
             .unwrap_or_else(|| SemConstId::new(db, SemConstValue::Description(*term)));
     }
     let value = match value.value(db) {
+        SemConstValue::ItemCode { ty, code } => SemConstValue::ItemCode {
+            ty: folder.fold_ty(db, *ty),
+            code: code.clone(),
+        },
+        SemConstValue::Meta { ty, value } => SemConstValue::Meta {
+            ty: folder.fold_ty(db, *ty),
+            value: *value,
+        },
         SemConstValue::Unit => SemConstValue::Unit,
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
             ty: folder.fold_ty(db, *ty),

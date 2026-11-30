@@ -1,3 +1,4 @@
+use crate::analysis::name_resolution::Tier;
 use std::cell::OnceCell;
 
 use num_bigint::{BigInt, BigUint, Sign};
@@ -125,6 +126,8 @@ pub(crate) enum ConstBodyLowering {
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
     const_bodies: ConstBodyLowering,
+    /// Lexical candidate availability for value-tail method discovery only.
+    method_choices: Option<super::trait_resolution::ChosenImpls<'db>>,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
     impl_assoc_type: Option<ImplTrait<'db>>,
@@ -135,6 +138,10 @@ pub(crate) struct LoweringContext<'db> {
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
     recording_paused: std::cell::Cell<bool>,
+    /// Names are found in the authored tier only, with no fallback to the items
+    /// generated in the ingot. A bare identifier in a pattern is classified
+    /// this way: it is a constant only if authored items say so.
+    authored_names_only: bool,
 }
 
 impl<'db> LoweringContext<'db> {
@@ -152,11 +159,37 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
             const_bodies,
+            method_choices: None,
             impl_assoc_type: None,
             choices: None,
             resolutions: None,
             recording_paused: std::cell::Cell::new(false),
+            authored_names_only: false,
         }
+    }
+
+    /// Makes name lookups use the authored tier only (see
+    /// `authored_names_only`).
+    pub(crate) fn authored_names_only(mut self) -> Self {
+        self.authored_names_only = true;
+        self
+    }
+
+    pub(crate) fn names_are_authored_only(&self) -> bool {
+        self.authored_names_only
+    }
+
+    pub(crate) fn with_method_choices(
+        mut self,
+        choices: Option<super::trait_resolution::ChosenImpls<'db>>,
+    ) -> Self {
+        self.method_choices = choices;
+        self.choices = choices;
+        self
+    }
+
+    pub(crate) fn method_choices(&self) -> Option<super::trait_resolution::ChosenImpls<'db>> {
+        self.method_choices
     }
 
     /// Makes this lowering lower an associated type of `impl_trait`.
@@ -174,6 +207,7 @@ impl<'db> LoweringContext<'db> {
         choices: Option<super::trait_resolution::ChosenImpls<'db>>,
     ) -> Self {
         self.choices = choices;
+        self.method_choices = choices;
         self
     }
 
@@ -463,6 +497,8 @@ fn trait_inst_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId
 
 fn sem_const_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> bool {
     match value.value(db) {
+        SemConstValue::ItemCode { ty, .. } => ty_is_fully_ground(db, *ty),
+        SemConstValue::Meta { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Unit => true,
         SemConstValue::Scalar { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Description(term) => const_ty_is_fully_ground(db, *term),
@@ -955,7 +991,10 @@ fn const_ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId
             ty.is_some_and(|ty| ty_is_fully_ground(db, ty))
                 && match capture {
                     ConstCaptureEnv::Empty => true,
-                    ConstCaptureEnv::Identity(_) => false,
+                    // An identity capture reads its owner's formals without
+                    // spelling them; with no formals, such as the `4` in
+                    // `impl Report for Buf<4>`, the body depends on none.
+                    ConstCaptureEnv::Identity(domain) => !domain.has_formals(db),
                     ConstCaptureEnv::Bound(subst) => subst
                         .values()
                         .iter()
@@ -1124,6 +1163,7 @@ pub fn canonicalize_const_ty_for_mode<'db>(
             ty,
             template_ty,
             const_def,
+            inherited_by,
             capture,
             policy,
         } => ConstTyId::new(
@@ -1133,6 +1173,7 @@ pub fn canonicalize_const_ty_for_mode<'db>(
                 ty: ty.map(|ty| canonicalize_ty_for_mode(db, ty, env, mode)),
                 template_ty: *template_ty,
                 const_def: *const_def,
+                inherited_by: *inherited_by,
                 capture: match capture {
                     ConstCaptureEnv::Bound(subst) => ConstCaptureEnv::from_subst(
                         db,
@@ -1214,6 +1255,14 @@ fn canonicalize_sem_const_for_mode<'db>(
             .into_boxed_slice()
     };
     let value = match value.value(db) {
+        SemConstValue::ItemCode { ty, code } => SemConstValue::ItemCode {
+            ty: canonicalize(*ty),
+            code: code.clone(),
+        },
+        SemConstValue::Meta { ty, value } => SemConstValue::Meta {
+            ty: canonicalize(*ty),
+            value: *value,
+        },
         SemConstValue::Unit => SemConstValue::Unit,
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
             ty: canonicalize(*ty),
@@ -1474,17 +1523,23 @@ pub(crate) enum ConstBodyFailure<'db> {
 
 pub(crate) fn const_body_failure<'db>(
     db: &'db dyn HirAnalysisDb,
-    body: Body<'db>,
+    owner: BodyOwner<'db>,
     diags: &[FuncBodyDiag<'db>],
     typed_body: &super::ty_check::TypedBody<'db>,
 ) -> ConstBodyFailure<'db> {
+    let body = owner.body(db).expect("a constant owner has a body");
     if let Some((expected, given)) = diags.iter().find_map(|diag| match diag {
         FuncBodyDiag::Body(BodyDiag::TypeMismatch {
             expected, given, ..
         }) => Some((*expected, *given)),
         _ => None,
     }) {
-        if matches!(body.scope().parent_item(db), Some(ItemKind::ImplTrait(_))) {
+        // An implementation's conformance check reports its mismatched
+        // constants, and so does the check of a default for the
+        // implementation that inherits it.
+        if matches!(owner, BodyOwner::InheritedConst { .. })
+            || matches!(body.scope().parent_item(db), Some(ItemKind::ImplTrait(_)))
+        {
             return ConstBodyFailure::Elsewhere;
         }
         return ConstBodyFailure::AtType(InvalidCause::ConstTyMismatch { expected, given });
@@ -1547,13 +1602,13 @@ pub(crate) fn validate_unevaluated_const_ty<'db>(
     // (`check_declared_type_requirements`, `check_body_requirements`).
     let owner = match const_def {
         Some(const_def) => BodyOwner::Const(*const_def),
-        None => BodyOwner::AnonConstBody {
-            body: *body,
-            expected: check_ty,
-        },
+        None => const_ty
+            .data(db)
+            .unevaluated_owner(check_ty)
+            .ok_or(InvalidCause::Other)?,
     };
     let (diags, typed_body) = infer_body(db, owner);
-    match const_body_failure(db, *body, diags, typed_body) {
+    match const_body_failure(db, owner, diags, typed_body) {
         ConstBodyFailure::None => {}
         ConstBodyFailure::AtType(cause) | ConstBodyFailure::AtPosition(cause) => {
             return Err(cause);
@@ -1569,10 +1624,10 @@ pub(crate) fn validate_unevaluated_const_ty<'db>(
     }
 
     if const_def.is_some() {
-        let owner = BodyOwner::AnonConstBody {
-            body: *body,
-            expected: check_ty,
-        };
+        let owner = const_ty
+            .data(db)
+            .unevaluated_owner(check_ty)
+            .ok_or(InvalidCause::Other)?;
         if let EvalOutcome::Failed(failure) =
             eval_body_owner_const(db, owner, capture.generic_subst(db))
         {
@@ -1767,8 +1822,8 @@ fn eval_int_expr<'db>(
                     ConstTyId::from_body(db, body, Some(declared_ty), Some(const_def))
                 }
                 PathRes::TraitConst(_, inst, name) => {
-                    let solve_cx =
-                        TraitSolveCx::new(db, body.scope()).with_assumptions(assumptions);
+                    let solve_cx = TraitSolveCx::new(db, body.scope(), Tier::All)
+                        .with_assumptions(assumptions);
                     const_ty_from_trait_const(db, solve_cx, inst, name)
                         .ok_or(ConstIntError::NotIntExpr)?
                 }
@@ -1932,26 +1987,40 @@ pub(crate) fn evaluate_const_ty<'db>(
         return const_ty;
     }
 
-    let (body, const_ty_ty, template_ty, capture, const_def) = if let ConstTyData::UnEvaluated {
-        body,
-        ty,
-        template_ty,
-        capture,
-        const_def,
-        ..
-    } = const_ty.data(db)
-    {
-        (*body, *ty, *template_ty, capture.clone(), *const_def)
-    } else {
-        let const_ty_ty = const_ty.ty(db);
-        return match check_const_ty(db, const_ty_ty, expected_ty, &mut UnificationTable::new(db)) {
-            Ok(_) => const_ty,
-            Err(cause) => {
-                let ty = TyId::invalid(db, cause);
-                return const_ty.swap_ty(db, ty);
-            }
+    let (body, const_ty_ty, template_ty, capture, const_def, inherited_by) =
+        if let ConstTyData::UnEvaluated {
+            body,
+            ty,
+            template_ty,
+            capture,
+            const_def,
+            inherited_by,
+            ..
+        } = const_ty.data(db)
+        {
+            (
+                *body,
+                *ty,
+                *template_ty,
+                capture.clone(),
+                *const_def,
+                *inherited_by,
+            )
+        } else {
+            let const_ty_ty = const_ty.ty(db);
+            return match check_const_ty(
+                db,
+                const_ty_ty,
+                expected_ty,
+                &mut UnificationTable::new(db),
+            ) {
+                Ok(_) => const_ty,
+                Err(cause) => {
+                    let ty = TyId::invalid(db, cause);
+                    return const_ty.swap_ty(db, ty);
+                }
+            };
         };
-    };
 
     let expected_ty = expected_ty.or(const_ty_ty);
     let check_ty = template_ty.or(expected_ty);
@@ -1968,7 +2037,11 @@ pub(crate) fn evaluate_const_ty<'db>(
 
     let expr = expr.clone();
 
-    if let Expr::Path(path) = &expr {
+    // The body of a default checked for an implementation is read through that
+    // implementation (below), not as the path the trait wrote.
+    if let Expr::Path(path) = &expr
+        && inherited_by.is_none()
+    {
         let Some(path) = path.to_opt() else {
             return ConstTyId::invalid(db, InvalidCause::ParseError);
         };
@@ -2034,7 +2107,8 @@ pub(crate) fn evaluate_const_ty<'db>(
                         ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty))
                     };
 
-                    let solve_cx = TraitSolveCx::new(db, use_scope).with_assumptions(assumptions);
+                    let solve_cx =
+                        TraitSolveCx::new(db, use_scope, Tier::All).with_assumptions(assumptions);
                     if let Some(const_ty) = const_ty_from_trait_const(db, solve_cx, inst, name) {
                         let evaluated = const_ty.evaluate(db, expected_ty);
                         if evaluated.ty(db).has_invalid(db) {
@@ -2153,10 +2227,13 @@ pub(crate) fn evaluate_const_ty<'db>(
         Err(cause) => return ConstTyId::invalid(db, cause),
     };
 
-    let owner = super::ty_check::BodyOwner::AnonConstBody {
-        body,
-        expected: validated.body_expected_ty,
-    };
+    let owner = const_ty
+        .data(db)
+        .unevaluated_owner(validated.body_expected_ty)
+        .unwrap_or(super::ty_check::BodyOwner::AnonConstBody {
+            body,
+            expected: validated.body_expected_ty,
+        });
     let key = SemanticInstanceKey::of(
         db,
         owner,
@@ -2452,6 +2529,18 @@ fn evaluate_const_ty_cycle_initial<'db>(
     const_ty
 }
 
+/// Whether the implementation that supplies `assoc` is only declared by a
+/// written header: its constants are produced by generation and unknown.
+pub(crate) fn assoc_const_use_is_declared_only<'db>(
+    db: &'db dyn HirAnalysisDb,
+    assoc: AssocConstUse<'db>,
+) -> bool {
+    matches!(
+        resolve_trait_impl_instance(db, assoc.solve_cx(db), assoc.inst()),
+        Selection::Unique(resolved) if resolved.selected().members_unknown(db)
+    )
+}
+
 pub(crate) fn const_ty_from_assoc_const_use<'db>(
     db: &'db dyn HirAnalysisDb,
     assoc: AssocConstUse<'db>,
@@ -2481,15 +2570,28 @@ pub(crate) fn const_body_resolution_reenters<'db>(
 
     let mut visited = FxHashSet::default();
     visited.insert(start_body);
-    let mut frontier = vec![(start_body, start_expected, start_capture.clone())];
-    while let Some((body, expected, capture)) = frontier.pop() {
-        let typed_body = &infer_body(db, BodyOwner::AnonConstBody { body, expected }).1;
+    let mut frontier = vec![(
+        BodyOwner::AnonConstBody {
+            body: start_body,
+            expected: start_expected,
+        },
+        start_capture.clone(),
+    )];
+    while let Some((owner, capture)) = frontier.pop() {
+        let typed_body = &infer_body(db, owner).1;
         for cref in typed_body.const_refs() {
             let next = match cref {
-                ConstRef::Const(const_) => const_
-                    .body(db)
-                    .to_opt()
-                    .map(|next_body| (next_body, const_.ty(db), ConstCaptureEnv::Empty)),
+                ConstRef::Const(const_) => const_.body(db).to_opt().map(|next_body| {
+                    let ty = const_.ty(db);
+                    (
+                        BodyOwner::AnonConstBody {
+                            body: next_body,
+                            expected: ty,
+                        },
+                        ty,
+                        ConstCaptureEnv::Empty,
+                    )
+                }),
                 ConstRef::TraitConst { use_: assoc, .. } => {
                     // The recorded use is in the owning body's binder terms:
                     // `Self::B` in a trait default keeps `Self` as a param.
@@ -2500,11 +2602,14 @@ pub(crate) fn const_body_resolution_reenters<'db>(
                     const_ty_from_assoc_const_use(db, assoc).and_then(|const_ty| {
                         match const_ty.data(db) {
                             ConstTyData::UnEvaluated {
-                                body,
                                 ty: Some(ty),
                                 capture,
                                 ..
-                            } => Some((*body, *ty, capture.clone())),
+                            } => Some((
+                                const_ty.data(db).unevaluated_owner(*ty)?,
+                                *ty,
+                                capture.clone(),
+                            )),
                             _ => None,
                         }
                     })
@@ -2525,17 +2630,23 @@ pub(crate) fn const_body_resolution_reenters<'db>(
                     const_ty_from_inherent_const_use(db, use_).and_then(|const_ty| {
                         match const_ty.data(db) {
                             ConstTyData::UnEvaluated {
-                                body,
                                 ty: Some(ty),
                                 capture,
                                 ..
-                            } => Some((*body, *ty, capture.clone())),
+                            } => Some((
+                                const_ty.data(db).unevaluated_owner(*ty)?,
+                                *ty,
+                                capture.clone(),
+                            )),
                             _ => None,
                         }
                     })
                 }
             };
-            let Some((next_body, next_expected, next_capture)) = next else {
+            let Some((next_owner, next_expected, next_capture)) = next else {
+                continue;
+            };
+            let Some(next_body) = next_owner.body(db) else {
                 continue;
             };
             if next_body == start_body {
@@ -2544,7 +2655,7 @@ pub(crate) fn const_body_resolution_reenters<'db>(
             if next_expected.has_invalid(db) || !visited.insert(next_body) {
                 continue;
             }
-            frontier.push((next_body, next_expected, next_capture));
+            frontier.push((next_owner, next_capture));
         }
     }
     false
@@ -2655,9 +2766,14 @@ pub(crate) fn const_ty_from_resolved_trait_const<'db>(
     }
     let inst = resolved.trait_inst();
     let trait_ = inst.def(db);
-    let (body, template_ty, subst) = selected_assoc_const_body_template(db, resolved, name)?;
-    let template_ty = Some(template_ty);
-    let capture = ConstCaptureEnv::from_subst(db, subst);
+    let selected = selected_assoc_const_body_template(db, resolved, name)?;
+    let body = selected.owner.body(db)?;
+    let inherited_by = match selected.owner {
+        BodyOwner::InheritedConst { implementation, .. } => Some(implementation),
+        _ => None,
+    };
+    let template_ty = Some(selected.template);
+    let capture = ConstCaptureEnv::from_subst(db, selected.subst);
 
     let declared_ty = trait_
         .const_(db, name)
@@ -2669,6 +2785,7 @@ pub(crate) fn const_ty_from_resolved_trait_const<'db>(
         Partial::Present(body),
         template_ty,
         declared_ty,
+        inherited_by,
         capture,
         UnevaluatedConstPolicy::Evaluate,
     ))
@@ -2768,6 +2885,7 @@ pub(crate) fn const_ty_from_inherent_const<'db>(
         Partial::Present(body),
         template_ty,
         declared_ty,
+        None,
         ConstCaptureEnv::bound(db, impl_.into(), None, impl_args),
         UnevaluatedConstPolicy::Evaluate,
     ))
@@ -2951,6 +3069,7 @@ impl<'db> ConstTyId<'db> {
             ty,
             template_ty: ty,
             const_def,
+            inherited_by: None,
             capture: ConstCaptureEnv::identity_for_body(db, body),
             policy: UnevaluatedConstPolicy::Evaluate,
         };
@@ -2970,6 +3089,7 @@ impl<'db> ConstTyId<'db> {
         body: Partial<Body<'db>>,
         template_ty: Option<TyId<'db>>,
         ty: Option<TyId<'db>>,
+        inherited_by: Option<ImplTrait<'db>>,
         capture: ConstCaptureEnv<'db>,
         policy: UnevaluatedConstPolicy,
     ) -> Self {
@@ -2981,6 +3101,7 @@ impl<'db> ConstTyId<'db> {
             ty,
             template_ty,
             const_def: None,
+            inherited_by,
             capture,
             policy,
         };
@@ -3065,6 +3186,7 @@ impl<'db> ConstTyId<'db> {
                 body,
                 template_ty,
                 const_def,
+                inherited_by,
                 capture,
                 policy,
                 ..
@@ -3073,6 +3195,7 @@ impl<'db> ConstTyId<'db> {
                 ty: Some(ty),
                 template_ty: template_ty.or(Some(ty)),
                 const_def: *const_def,
+                inherited_by: *inherited_by,
                 capture: capture.clone(),
                 policy: *policy,
             },
@@ -3355,9 +3478,40 @@ pub enum ConstTyData<'db> {
         ty: Option<TyId<'db>>,
         template_ty: Option<TyId<'db>>,
         const_def: Option<Const<'db>>,
+        /// For the default of a trait's constant read through an
+        /// implementation that inherits it, whose declared type mentions a
+        /// parameter of the trait: the implementation. The body is then the
+        /// implementation's, checked for it (`BodyOwner::InheritedConst`), and
+        /// `capture` is over the implementation's parameters.
+        inherited_by: Option<ImplTrait<'db>>,
         capture: ConstCaptureEnv<'db>,
         policy: UnevaluatedConstPolicy,
     },
+}
+
+impl<'db> ConstTyData<'db> {
+    /// The owner whose body evaluates an unevaluated constant: the default of a
+    /// trait's constant checked for the implementation that inherits it, or the
+    /// anonymous body checked against `check_ty`. The one place that decides
+    /// which, so no reader rebuilds the owner from the fields.
+    pub(crate) fn unevaluated_owner(&self, check_ty: TyId<'db>) -> Option<BodyOwner<'db>> {
+        let ConstTyData::UnEvaluated {
+            body, inherited_by, ..
+        } = self
+        else {
+            return None;
+        };
+        Some(match inherited_by {
+            Some(implementation) => BodyOwner::InheritedConst {
+                implementation: *implementation,
+                body: *body,
+            },
+            None => BodyOwner::AnonConstBody {
+                body: *body,
+                expected: check_ty,
+            },
+        })
+    }
 }
 
 #[cfg(test)]
@@ -3588,6 +3742,7 @@ mod tests {
                     ty: Some(expected),
                     template_ty: Some(expected),
                     const_def: None,
+                    inherited_by: None,
                     capture: ConstCaptureEnv::Empty,
                     policy: UnevaluatedConstPolicy::Evaluate,
                 },

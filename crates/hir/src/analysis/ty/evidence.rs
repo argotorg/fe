@@ -11,6 +11,7 @@
 //! dispatches through a bound reaches its implementation without selecting
 //! it again.
 
+use crate::analysis::name_resolution::Tier;
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 
@@ -29,7 +30,7 @@ use super::{
     },
     trait_lower::lower_impl_trait,
     trait_resolution::{
-        BoundStep, ChosenImpls, Component, ComponentTable, PredicateListId, Selection,
+        BoundStep, ChoiceMatch, ChosenImpls, Component, ComponentTable, PredicateListId, Selection,
         TraitSolveCx, answering_assumption, assumption_matcher, component_path_goal,
         concrete_components, constraint::collect_candidate_constraints, has_concrete_components,
         normalize_trait_inst_preserving_validity, same_identity, step_bound,
@@ -42,7 +43,7 @@ use super::{
 };
 use crate::{
     analysis::{HirAnalysisDb, semantic::GenericSubst},
-    hir_def::{Body, CallableDef, Func, ItemKind, scope_graph::ScopeId},
+    hir_def::{Body, CallableDef, Func, ImplTrait, ItemKind, scope_graph::ScopeId},
 };
 
 /// Declaration that owns the numbering of a proof basis. A method adapter's
@@ -56,6 +57,9 @@ pub enum BoundOwner<'db> {
         mode: Option<BorrowKind>,
     },
     ConstBasis(Body<'db>),
+    /// The default of a trait's constant, checked for the implementation that
+    /// inherits it.
+    InheritedConstBasis(ImplTrait<'db>, Body<'db>),
     ImplementationConditions(ImplementorId<'db>),
     Context,
 }
@@ -72,6 +76,13 @@ impl<'db> BoundOwner<'db> {
             Self::Body(BodyOwner::Const(const_)) => {
                 const_body_assumptions(db, const_.scope()).extend_all_bounds(db)
             }
+            Self::Body(BodyOwner::InheritedConst {
+                implementation,
+                body,
+            }) => super::ty_check::inherited_const_setup(db, implementation, body).map_or_else(
+                || PredicateListId::empty_list(db),
+                |setup| setup.assumptions.extend_all_bounds(db),
+            ),
             Self::Body(
                 owner @ (BodyOwner::ContractInit { .. }
                 | BodyOwner::ContractRecvArm { .. }
@@ -91,6 +102,14 @@ impl<'db> BoundOwner<'db> {
                 || PredicateListId::empty_list(db),
                 |adaptation| adaptation.source.slots(db),
             ),
+            Self::InheritedConstBasis(implementation, body) => {
+                inherited_const_evidence(db, implementation, body)
+                    .as_ref()
+                    .map_or_else(
+                        || PredicateListId::empty_list(db),
+                        |adaptation| adaptation.source.slots(db),
+                    )
+            }
             Self::ImplementationConditions(selected) => {
                 selected.constraints(db).extend_all_bounds(db)
             }
@@ -354,14 +373,17 @@ impl<'db> UseEvidence<'db> {
 
     /// Explicit instance-boundary completion. A present but uncompletable
     /// selected tree is an error, never an absent proof eligible for re-selection.
-    pub fn complete_deferred(&mut self, db: &'db dyn HirAnalysisDb) -> Option<()> {
+    pub(crate) fn complete_deferred(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<(), EvidenceCompletionError> {
         if let Some(dispatch) = &mut self.dispatch {
             dispatch.proof = complete_deferred_evidence(db, dispatch.proof)?;
         }
         if let Some(bounds) = &mut self.bounds {
             bounds.entries = bounds.entries.complete_deferred(db)?;
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -425,7 +447,7 @@ pub struct DeferredProofBounds<'db> {
 
 enum SourceProof<'db> {
     Bound(EvidenceId<'db>),
-    Choice(usize, ImplementorId<'db>),
+    Choice(usize, Option<PredicateListId<'db>>),
     Implementation(ImplementorId<'db>),
     Open,
 }
@@ -488,8 +510,14 @@ impl<'db> DeferredProofBounds<'db> {
         let source_cx = cx
             .with_assumptions(self.source_slots)
             .with_choices(self.source_choices);
-        if let Some((index, application)) = source_cx.matching_choice(db, self.source_goal) {
-            return Ok(SourceProof::Choice(index, application));
+        if let Some(choice) = source_cx.matching_choice(db, self.source_goal) {
+            let conditions = match choice {
+                ChoiceMatch::Implementation(_, matched) => {
+                    Some(matched.implementation().constraints(db))
+                }
+                _ => None,
+            };
+            return Ok(SourceProof::Choice(choice.index(), conditions));
         }
         // A closed goal that a component of the captured dictionaries answers.
         if let Some(proof) = self.component_proof(db, cx) {
@@ -818,15 +846,15 @@ fn evidence_has_deferred<'db>(db: &'db dyn HirAnalysisDb, proof: EvidenceId<'db>
 /// Complete only the obligations explicitly retained by the producer.
 /// This runs at instance finalization, never in generic substitution/folding.
 #[salsa::tracked(returns(copy), cycle_result = complete_deferred_evidence_cycle)]
-pub(crate) fn complete_deferred_evidence<'db>(
+fn complete_deferred_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     proof: EvidenceId<'db>,
-) -> Option<EvidenceId<'db>> {
+) -> Result<EvidenceId<'db>, EvidenceCompletionError> {
     if !proof.has_deferred(db) {
-        return Some(proof);
+        return Ok(proof);
     }
     match proof.data(db) {
-        Evidence::Assumption(_) => Some(proof),
+        Evidence::Assumption(_) => Ok(proof),
         Evidence::DeferredSolCodec {
             goal,
             scope,
@@ -840,19 +868,24 @@ pub(crate) fn complete_deferred_evidence<'db>(
             if collect_flags(db, *goal).intersects(open)
                 || choices.is_some_and(|choices| collect_flags(db, choices).intersects(open))
             {
-                Some(proof)
+                Ok(proof)
             } else {
-                let cx = TraitSolveCx::new(db, *scope).with_choices(*choices);
-                match bounds {
+                let cx = TraitSolveCx::new(db, *scope, Tier::All).with_choices(*choices);
+                let outcome = match bounds {
                     Some(bounds) => prove_in(
                         db,
                         cx.with_assumptions(bounds.applied_slots),
                         *goal,
                         Some(*bounds),
                         None,
-                    )
-                    .evidence(),
-                    None => prove(db, cx, *goal),
+                    ),
+                    None => prove_outcome(db, cx, *goal),
+                };
+                match outcome {
+                    ProofOutcome::Proven(proof) => Ok(proof),
+                    ProofOutcome::Deferred | ProofOutcome::Unavailable => {
+                        Err(EvidenceCompletionError::Unavailable)
+                    }
                 }
             }
         }
@@ -860,7 +893,7 @@ pub(crate) fn complete_deferred_evidence<'db>(
             selected,
             instantiated,
             conds,
-        } => Some(EvidenceId::new(
+        } => Ok(EvidenceId::new(
             db,
             Evidence::Impl {
                 selected: *selected,
@@ -868,10 +901,15 @@ pub(crate) fn complete_deferred_evidence<'db>(
                 conds: conds
                     .iter()
                     .map(|&proof| complete_deferred_evidence(db, proof))
-                    .collect::<Option<_>>()?,
+                    .collect::<Result<_, _>>()?,
             },
         )),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum EvidenceCompletionError {
+    Unavailable,
 }
 
 /// Proofs form a shared DAG. Cache this property so repeated tuple/condition
@@ -1040,27 +1078,31 @@ impl<'db> EvidenceList<'db> {
             .any(|proof| proof.has_deferred(db))
     }
 
-    pub fn complete_deferred(self, db: &'db dyn HirAnalysisDb) -> Option<Self> {
-        let complete = |proof| match proof {
-            Some(proof) => complete_deferred_evidence(db, proof).map(Some),
-            None => Some(None),
+    fn complete_deferred(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<Self, EvidenceCompletionError> {
+        let complete = |proof: Option<EvidenceId<'db>>| {
+            proof
+                .map(|proof| complete_deferred_evidence(db, proof))
+                .transpose()
         };
         let entries = self
             .entries(db)
             .iter()
             .map(|proof| complete(*proof))
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let rows = self
             .rows(db)
             .iter()
             .map(|row| {
-                Some(RowEvidence {
+                Ok(RowEvidence {
                     proof: complete(row.proof)?,
                     ..row.clone()
                 })
             })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self::of(db, entries).with_rows(db, rows))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::of(db, entries).with_rows(db, rows))
     }
 
     /// The goals of this list's effect rows that have no proof and no unsettled
@@ -1558,7 +1600,8 @@ pub(crate) fn declared_bound_evidence<'db>(
             {
                 return None;
             }
-            prove(db, solve_cx, goal)
+            let outcome = prove_outcome(db, solve_cx, goal);
+            outcome.evidence()
         },
     )
 }
@@ -1682,7 +1725,7 @@ fn ordinary_proof<'db>(
         goal.def(db).scope().top_mod(db).ingot(db),
         goal,
     );
-    prove(db, TraitSolveCx::new(db, scope), goal)
+    prove(db, TraitSolveCx::new(db, scope, Tier::All), goal)
 }
 
 /// Whether two proofs are one dictionary: the same proof, or the same
@@ -1793,7 +1836,7 @@ fn impl_component<'db>(
                 ImplComponent::Member(member as u32)
             });
     }
-    let cx = TraitSolveCx::new(db, scope).with_assumptions(basis);
+    let cx = TraitSolveCx::new(db, scope, Tier::All).with_assumptions(basis);
     let answers = assumption_matcher(db, cx, declared);
     layout
         .list(db)
@@ -1875,7 +1918,7 @@ pub(crate) fn project_step<'db>(
             let Some(goal) = goal.or_else(|| step_bound(db, selected.trait_inst(db), step)) else {
                 return Projection::Refused;
             };
-            return prove(db, TraitSolveCx::new(db, contract.scope()), goal)
+            return prove(db, TraitSolveCx::new(db, contract.scope(), Tier::All), goal)
                 .map_or(Projection::Refused, Projection::Proof);
         }
         _ => return Projection::Refused,
@@ -1981,7 +2024,7 @@ pub(crate) fn implied_bound_evidence<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Projection<'db> {
-    let cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    let cx = TraitSolveCx::new(db, scope, Tier::All).with_assumptions(assumptions);
     let answers = assumption_matcher(db, cx, goal);
     if answers(root) {
         return Projection::Proof(proof);
@@ -2082,9 +2125,12 @@ fn prove_in<'db>(
             Ok(source) => source,
             Err(()) => return ProofOutcome::Unavailable,
         };
-        let (chosen, source_conditions) = match source {
-            SourceProof::Choice(index, application) => {
-                (Some(index), Some(application.constraints(db)))
+        let (matching, source_conditions) = match source {
+            SourceProof::Choice(index, conditions) => {
+                let Some(choice) = solve_cx.matching_choice_at(db, goal, index) else {
+                    return ProofOutcome::Unavailable;
+                };
+                (Some(choice), conditions)
             }
             SourceProof::Open => {
                 let matching = solve_cx.matching_choice(db, goal);
@@ -2092,20 +2138,30 @@ fn prove_in<'db>(
                 // explicitly applied at the source. Its arguments may be
                 // absent from the header, so recover their original bounds
                 // from the opening that supplied this application.
-                let conditions = matching.and_then(|(index, application)| {
-                    let source = bounds.source_choices?.items(db).get(index)?.applied?;
-                    (source.origin(db) == application.origin(db)).then(|| source.constraints(db))
+                let conditions = matching.and_then(|matching| {
+                    let ChoiceMatch::Implementation(index, choice) = matching else {
+                        return None;
+                    };
+                    let source = bounds
+                        .source_choices?
+                        .items(db)
+                        .get(index)?
+                        .implementation()?
+                        .applied?;
+                    (source.origin(db) == choice.template.origin(db))
+                        .then(|| source.constraints(db))
                 });
-                (matching.map(|(index, _)| index), conditions)
+                (matching, conditions)
             }
             _ => (None, None),
         };
-        let selection = if let Some(index) = chosen {
-            let applied = solve_cx
-                .choices()
-                .and_then(|choices| choices.items(db).get(index));
-            applied
-                .and_then(|&choice| instantiate_selected_choice(db, solve_cx, choice, goal))
+        let (choice, chosen) = match matching {
+            Some(ChoiceMatch::Implementation(index, choice)) => (Some(choice), Some(index)),
+            Some(ChoiceMatch::Unsettled(_)) => return ProofOutcome::Deferred,
+            None => (None, None),
+        };
+        let selection = if let Some(choice) = choice {
+            instantiate_selected_choice(db, solve_cx, choice, goal)
                 .map_or(Selection::NotFound, Selection::Unique)
         } else if let SourceProof::Implementation(selected) = source {
             let scope = solve_cx.normalization_scope_for_trait_inst(db, goal);
@@ -2136,17 +2192,21 @@ fn prove_in<'db>(
     } else {
         (resolve_trait_impl_instance(db, solve_cx, goal), None, None)
     };
-    let Selection::Unique(resolved) = selection else {
-        if chosen.is_some() {
-            return ProofOutcome::Unavailable;
+    let resolved = match selection {
+        Selection::Unique(resolved) => resolved,
+        Selection::NotFound | Selection::Ambiguous(_) => {
+            if chosen.is_some() {
+                return ProofOutcome::Unavailable;
+            }
+            return if collect_flags(db, goal)
+                .intersects(TyFlags::HAS_PARAM | TyFlags::HAS_PROJECTION)
+                && !solve_cx.has_matching_choice(db, goal)
+            {
+                ProofOutcome::Deferred
+            } else {
+                ProofOutcome::Unavailable
+            };
         }
-        return if collect_flags(db, goal).intersects(TyFlags::HAS_PARAM | TyFlags::HAS_PROJECTION)
-            && !solve_cx.has_matching_choice(db, goal)
-        {
-            ProofOutcome::Deferred
-        } else {
-            ProofOutcome::Unavailable
-        };
     };
     prove_selected(
         db,
@@ -2216,6 +2276,54 @@ fn prove_selected<'db>(
             },
         ));
     }
+    let mut conditions = Vec::new();
+    if matches!(
+        resolved.selected().origin(db),
+        ImplementorOrigin::Hir(_) | ImplementorOrigin::Structural | ImplementorOrigin::Callable
+    ) {
+        let mode = Some(if goal.is_mut(db) {
+            BorrowKind::Mut
+        } else {
+            BorrowKind::Ref
+        });
+        let source_conditions = bounds.and_then(|bounds| {
+            chosen_source_conditions
+                .map(|conditions| (conditions, bounds))
+                .or_else(|| source_conditions(db, resolved.selected(), bounds))
+        });
+        let unbound_cx = if bounds.is_some() {
+            solve_cx.with_assumptions(PredicateListId::empty_list(db))
+        } else {
+            solve_cx
+        };
+        for (index, &condition) in resolved
+            .instantiated_constraints(db)
+            .list(db)
+            .iter()
+            .enumerate()
+        {
+            let condition = condition.at_mode(db, mode);
+            let source = source_conditions.and_then(|(conditions, bounds)| {
+                let source_goal = conditions.list(db).get(index)?.at_mode(db, mode);
+                proof_inputs_settled(collect_flags(db, source_goal)).then_some(
+                    DeferredProofBounds {
+                        source_goal,
+                        ..bounds
+                    },
+                )
+            });
+            let outcome = match source {
+                Some(bounds) => prove_in(db, solve_cx, condition, Some(bounds), dict),
+                None => prove_outcome_in(db, unbound_cx, condition, dict),
+            };
+            match outcome {
+                ProofOutcome::Proven(proof) => conditions.push(proof),
+                ProofOutcome::Deferred | ProofOutcome::Unavailable => {
+                    return ProofOutcome::Unavailable;
+                }
+            }
+        }
+    }
     let selected_proof = || -> Option<EvidenceId<'db>> {
         let evidence = match resolved.selected().origin(db) {
             ImplementorOrigin::Assumption if bounds.is_some() => return None,
@@ -2225,60 +2333,11 @@ fn prove_selected<'db>(
             ),
             ImplementorOrigin::Hir(_)
             | ImplementorOrigin::Structural
-            | ImplementorOrigin::Callable => {
-                // A `mut` goal's conditions are its implementation's `mut?`
-                // bounds at `mut`.
-                let mode = Some(if goal.is_mut(db) {
-                    BorrowKind::Mut
-                } else {
-                    BorrowKind::Ref
-                });
-                let conditions = bounds.and_then(|bounds| {
-                    if let Some(conditions) = chosen_source_conditions {
-                        Some((conditions, bounds))
-                    } else {
-                        source_conditions(db, resolved.selected(), bounds)
-                    }
-                });
-                Evidence::Impl {
-                    selected: resolved.selected(),
-                    instantiated: resolved.instantiated(),
-                    conds: resolved
-                        .instantiated_constraints(db)
-                        .list(db)
-                        .iter()
-                        .enumerate()
-                        .map(|(index, &cond)| {
-                            let cond = cond.at_mode(db, mode);
-                            if let Some((conditions, bounds)) = conditions
-                                && let Some(&source) = conditions.list(db).get(index)
-                            {
-                                let source_goal = source.at_mode(db, mode);
-                                if proof_inputs_settled(collect_flags(db, source_goal)) {
-                                    return prove_in(
-                                        db,
-                                        solve_cx,
-                                        cond,
-                                        Some(DeferredProofBounds {
-                                            source_goal,
-                                            ..bounds
-                                        }),
-                                        dict,
-                                    )
-                                    .evidence();
-                                }
-                            }
-                            let cx = if bounds.is_some() {
-                                solve_cx.with_assumptions(PredicateListId::empty_list(db))
-                            } else {
-                                solve_cx
-                            };
-                            prove_outcome_in(db, cx, cond, dict).evidence()
-                        })
-                        .collect::<Option<_>>()?,
-                }
-            }
-
+            | ImplementorOrigin::Callable => Evidence::Impl {
+                selected: resolved.selected(),
+                instantiated: resolved.instantiated(),
+                conds: conditions,
+            },
             ImplementorOrigin::VirtualContract(_) => Evidence::Impl {
                 selected: resolved.selected(),
                 instantiated: resolved.instantiated(),
@@ -2450,6 +2509,32 @@ pub(crate) fn impl_const_evidence<'db>(
     ))
 }
 
+/// How the default `body` of a trait's constant, checked for the
+/// implementation `implementation` that inherits it, proves the assumptions it
+/// is checked under (the implementation's own bounds) from the
+/// implementation's conditions: as for a value the implementation writes.
+/// Absent only when asked for while it is being built.
+#[salsa::tracked(cycle_result = inherited_const_evidence_cycle)]
+pub(crate) fn inherited_const_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+    body: Body<'db>,
+) -> Option<BoundAdaptation<'db>> {
+    let declared =
+        super::trait_resolution::constraint::collect_constraints(db, implementation.into())
+            .instantiate_identity();
+    Some(basis_proofs(
+        db,
+        implementation.scope(),
+        BoundOwner::InheritedConstBasis(implementation, body),
+        collect_candidate_constraints(db, implementation.into())
+            .instantiate_identity()
+            .extend_all_bounds(db),
+        declared,
+        declared.extend_all_bounds(db),
+    ))
+}
+
 /// Proofs, in `scope`, of the entries of `signature`, a body's assumptions,
 /// that the body declares (`declared`), from the assumptions `basis`, each
 /// naming the assumptions it uses by their positions in `basis` itself. A
@@ -2477,7 +2562,7 @@ fn basis_proofs<'db>(
                 .collect::<Vec<_>>(),
         )
     };
-    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(basis);
+    let solve_cx = TraitSolveCx::new(db, scope, Tier::All).with_assumptions(basis);
     let proofs = signature
         .list(db)
         .iter()
@@ -2586,6 +2671,28 @@ pub(crate) fn impl_const_bound_evidence<'db>(
     instantiate_proofs(db, proofs, subst, supplied)
 }
 
+/// The proofs that the default `body` of a trait's constant, checked for
+/// `implementation`, receives when its `selection` proof selects that
+/// implementation: from the selection's proofs of its conditions.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn inherited_const_bound_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+    body: Body<'db>,
+    selection: EvidenceId<'db>,
+    subst: GenericSubst<'db>,
+    assumptions: PredicateListId<'db>,
+) -> EvidenceList<'db> {
+    let (Some(proofs), Some(subst)) = (
+        inherited_const_evidence(db, implementation, body),
+        subst.mapping(db).as_ref(),
+    ) else {
+        return EvidenceList::none(db);
+    };
+    let supplied = condition_evidence(db, selection, assumptions);
+    instantiate_proofs(db, proofs, subst, supplied)
+}
+
 /// The bounds a body opens, which the agreement law governs: today every
 /// declared bound. A bound a body receives by name and does not open would be
 /// left out here, and every caller of `received` lays out its slots through
@@ -2646,6 +2753,7 @@ pub(crate) fn instance_evidence<'db>(
                     // proofs completed in `entry_codec_callees` are; see
                     // `semantic_callee_key_with_assumptions`.
                     complete_deferred_evidence(db, proof)
+                        .ok()
                         .filter(|completed| !closed || completed.is_closed(db))
                 } else {
                     (!closed || proof.is_closed(db)).then_some(proof)
@@ -3556,7 +3664,7 @@ pub(crate) fn received_conditions<'db>(
         &goals,
         &inputs,
         &[],
-        TraitSolveCx::new(db, scope).with_assumptions(assumptions),
+        TraitSolveCx::new(db, scope, Tier::All).with_assumptions(assumptions),
         Fallback::Conditions,
     )
 }
@@ -3674,13 +3782,22 @@ fn impl_const_evidence_cycle<'db>(
     None
 }
 
+fn inherited_const_evidence_cycle<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _implementation: ImplTrait<'db>,
+    _body: Body<'db>,
+) -> Option<BoundAdaptation<'db>> {
+    None
+}
+
 /// A proof whose completion returns to itself is left as it is.
 fn complete_deferred_evidence_cycle<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     proof: EvidenceId<'db>,
-) -> Option<EvidenceId<'db>> {
-    Some(proof)
+) -> Result<EvidenceId<'db>, EvidenceCompletionError> {
+    Ok(proof)
 }
 
 fn project_step_cycle<'db>(
@@ -3767,7 +3884,7 @@ mod schema_tests {
             &["marker", "Clearable"],
         )
         .unwrap();
-        let cx = TraitSolveCx::new(&db, module.scope());
+        let cx = TraitSolveCx::new(&db, module.scope(), Tier::All);
         let protected = super::super::adt_def::AdtRef::Struct(protected).as_adt(&db);
         for (field, expected) in [(TyId::u256(&db), true), (TyId::adt(&db, protected), false)] {
             let aggregate = TyId::tuple_with_elems(&db, &[field]);
@@ -3933,7 +4050,7 @@ fn ctx<V: Sub>() {}
         let item = adt_ty(&db, module, "Item", &[]);
         let subst = CompleteSubst::for_owner(&db, func.into(), vec![item]).unwrap();
         let goals = substitute_complete(&db, signature, &subst).unwrap();
-        let cx = TraitSolveCx::new(&db, module.scope());
+        let cx = TraitSolveCx::new(&db, module.scope(), Tier::All);
         let base = goals.list(&db)[1];
         let named = module
             .children_non_nested(&db)
@@ -4103,8 +4220,8 @@ fn plain<B: Tr>() {}
             trait_named(&db, module, "Tr"),
             vec![adt_ty(&db, module, "W", &[foo])],
         );
-        let dictionary =
-            prove(&db, TraitSolveCx::new(&db, module.scope()), goal).expect("W<Foo> implements Tr");
+        let dictionary = prove(&db, TraitSolveCx::new(&db, module.scope(), Tier::All), goal)
+            .expect("W<Foo> implements Tr");
         let expected = dictionary.conds(&db)[0];
         let supplied = BoundEvidence {
             schema,
@@ -4196,8 +4313,8 @@ fn plain<B: Tr>() {}
         );
         // Under an implementation's conditions it is found as well.
         let goal = TraitInstId::new_simple(&db, trait_named(&db, module, "Tr"), vec![w_foo]);
-        let dictionary =
-            prove(&db, TraitSolveCx::new(&db, module.scope()), goal).expect("W<Foo> implements Tr");
+        let dictionary = prove(&db, TraitSolveCx::new(&db, module.scope(), Tier::All), goal)
+            .expect("W<Foo> implements Tr");
         assert!(dictionary.unresolved_component(&db).is_none());
         let Evidence::Impl {
             selected,
@@ -4236,8 +4353,8 @@ fn plain<B: Tr>() {}
         let foo = adt_ty(&db, module, "Foo", &[]);
         let w_foo = adt_ty(&db, module, "W", &[foo]);
         let goal = TraitInstId::new_simple(&db, trait_named(&db, module, "Tr"), vec![w_foo]);
-        let dictionary =
-            prove(&db, TraitSolveCx::new(&db, module.scope()), goal).expect("W<Foo> implements Tr");
+        let dictionary = prove(&db, TraitSolveCx::new(&db, module.scope(), Tier::All), goal)
+            .expect("W<Foo> implements Tr");
         assert_eq!(
             implied_bound_evidence(
                 &db,
@@ -4280,7 +4397,7 @@ fn ctx<B: Tr<A = Foo>, C: Tr<A = Foo>>() {}
             signature.list(&db)[0].self_ty(&db),
             signature.list(&db)[1].self_ty(&db),
         );
-        let cx = TraitSolveCx::new(&db, module.scope()).with_assumptions(signature);
+        let cx = TraitSolveCx::new(&db, module.scope(), Tier::All).with_assumptions(signature);
         let tx = trait_named(&db, module, "Tx");
         let source = TraitInstId::new_simple(&db, tx, vec![adt_ty(&db, module, "Pair", &[b, c])]);
         let bounds = DeferredProofBounds::capture(&db, source, cx);
@@ -4307,9 +4424,11 @@ fn ctx<B: Tr<A = Foo>, C: Tr<A = Foo>>() {}
         let w_foo = adt_ty(&db, module, "W", &[foo]);
         let goal =
             TraitInstId::new_simple(&db, tx, vec![adt_ty(&db, module, "Pair", &[w_foo, w_foo])]);
-        let Selection::Unique(resolved) =
-            resolve_trait_impl_instance(&db, TraitSolveCx::new(&db, module.scope()), goal)
-        else {
+        let Selection::Unique(resolved) = resolve_trait_impl_instance(
+            &db,
+            TraitSolveCx::new(&db, module.scope(), Tier::All),
+            goal,
+        ) else {
             panic!("Pair<W<Foo>, W<Foo>> implements Tx")
         };
         let (_, aliased) = source_conditions(&db, resolved.selected(), bounds)
@@ -4399,7 +4518,7 @@ fn ctx<T: Left<Out = U>, U: Right<Back = T>>() {}
         let b = adt_ty(&db, module, "B", &[]);
         let subst = CompleteSubst::for_owner(&db, func.into(), vec![a, b]).unwrap();
         let goals = substitute_complete(&db, signature, &subst).unwrap();
-        let cx = TraitSolveCx::new(&db, module.scope());
+        let cx = TraitSolveCx::new(&db, module.scope(), Tier::All);
         let named = module
             .children_non_nested(&db)
             .find_map(|item| match item {

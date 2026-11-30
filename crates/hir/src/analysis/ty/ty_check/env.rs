@@ -1,3 +1,4 @@
+use crate::analysis::name_resolution::Tier;
 use crate::{
     analysis::place::{Place, is_grant_place_expr, is_pointer_place_expr},
     hir_def::{
@@ -17,6 +18,7 @@ use salsa::SalsaValue;
 use thin_vec::ThinVec;
 
 use super::effect_env as keyed_effect_env;
+use super::inherited_const::{inherited_const_setup, mentions_param_of};
 use super::owner::BodyOwner;
 use super::{
     BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, SemanticExprLowering, SumShapeOp, TyChecker,
@@ -48,6 +50,7 @@ use crate::analysis::{
         provider::AddressSpace,
         route_text::{normalized_goal, refusal_label},
         shape::Shape,
+        subst::substitute_complete,
         trait_def::TraitInstId,
         trait_resolution::{
             ChosenImpls, PredicateListId, TraitSolveCx,
@@ -57,7 +60,7 @@ use crate::analysis::{
             BorrowKind, ClosureDef, ClosureTy, InvalidCause, StringFallback, TyData, TyId,
             TyVarSort,
         },
-        ty_lower::lower_hir_ty,
+        ty_lower::{CompleteSubst, lower_hir_ty},
         unify::UnificationTable,
     },
 };
@@ -148,6 +151,8 @@ pub(crate) struct TyCheckEnv<'db> {
     pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
     expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
+    /// The constant that a pattern names, as `Y::N` in `match x { Y::N => .. }`.
+    pat_const_refs: SecondaryMap<PatId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
     semantic_expr_lowering: SecondaryMap<ExprId, Option<SemanticExprLowering<'db>>>,
@@ -230,6 +235,13 @@ pub(crate) struct TyCheckEnv<'db> {
     place_entries: FxHashMap<ExprId, super::PlaceEntryCalls<'db>>,
     /// The expressions of type `!` typed as their context's type.
     never_coercions: FxHashSet<ExprId>,
+    /// For the default of a trait's constant checked for an implementation
+    /// (`BodyOwner::InheritedConst`): the instantiation of the trait's
+    /// parameters, `Self` included, that every type the body takes from its
+    /// scope goes through (`TyCheckEnv::instantiate_scope_ty`).
+    scope_subst: Option<InheritedScope<'db>>,
+    /// The newtype layers that each cast sees through (`TyChecker::accept_cast`).
+    cast_layers: FxHashMap<ExprId, super::CastLayers>,
     /// The tuples that are unsafe splits (`check_unsafe_split`).
     unsafe_splits: FxHashSet<ExprId>,
     /// The tuples passed to product parameters, a part each.
@@ -259,6 +271,20 @@ pub(crate) struct TyCheckEnv<'db> {
     /// expression or pattern whose path it is. They are checked once
     /// inference has found the arguments it supplies.
     path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
+}
+
+/// What a trait's default checked for an implementation reads its names
+/// through: the trait's parameters, `Self` included, are the implementation's
+/// trait arguments.
+#[derive(Debug, Clone)]
+pub(super) struct InheritedScope<'db> {
+    pub(super) sigma: CompleteSubst<'db>,
+    /// The bounds the names of the body resolve under, as the trait wrote
+    /// them.
+    pub(super) written: PredicateListId<'db>,
+    /// The scope of the trait: a type that still mentions one of its
+    /// parameters after the instantiation is a site that did not instantiate.
+    pub(super) trait_scope: ScopeId<'db>,
 }
 
 /// A closure expression's parameters and captured bindings, in the order of
@@ -305,6 +331,7 @@ impl<'db> TyCheckEnv<'db> {
         };
 
         let owner_scope = owner.scope();
+        let mut inherited = None;
 
         // Compute base assumptions (without effect-derived bounds) up-front
         let (base_preds, base_assumptions) = match owner {
@@ -321,10 +348,35 @@ impl<'db> TyCheckEnv<'db> {
                 let assumptions = preds.extend_all_bounds(db);
                 (preds, assumptions)
             }
+            BodyOwner::InheritedConst {
+                implementation,
+                body: default,
+            } => {
+                let setup = inherited_const_setup(db, implementation, default).ok_or(())?;
+                let preds = setup.assumptions;
+                let assumptions = preds.extend_all_bounds(db);
+                inherited = Some(InheritedScope {
+                    sigma: setup.sigma,
+                    written: setup.written.extend_all_bounds(db),
+                    trait_scope: setup.trait_.scope(),
+                });
+                (preds, assumptions)
+            }
             _ => {
                 let empty = PredicateListId::empty_list(db);
                 (empty, empty)
             }
+        };
+
+        // The implementation whose body this is opens itself when it is named. The
+        // default a trait gives a constant is the body of the implementation that
+        // inherits it, as if that implementation had written the same text, so it
+        // is opened for that default too.
+        let choices_owner = match owner {
+            BodyOwner::InheritedConst { implementation, .. } => {
+                Some(ItemKind::ImplTrait(implementation))
+            }
+            _ => owner_scope.parent_item(db),
         };
 
         let mut env = Self {
@@ -335,6 +387,7 @@ impl<'db> TyCheckEnv<'db> {
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
             const_refs: SecondaryMap::new(),
+            pat_const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             callables: SecondaryMap::new(),
             semantic_expr_lowering: SecondaryMap::new(),
@@ -342,7 +395,7 @@ impl<'db> TyCheckEnv<'db> {
             closure_infos: SecondaryMap::new(),
             resolved_field_index: SecondaryMap::new(),
             deferred: Vec::new(),
-            choices: match owner_scope.parent_item(db) {
+            choices: match choices_owner {
                 Some(ItemKind::ImplTrait(implementation))
                     if implementation.selection_name(db).is_some() =>
                 {
@@ -407,6 +460,8 @@ impl<'db> TyCheckEnv<'db> {
             inspected_places: FxHashSet::default(),
             place_entries: FxHashMap::default(),
             never_coercions: FxHashSet::default(),
+            scope_subst: inherited,
+            cast_layers: FxHashMap::default(),
             unsafe_splits: FxHashSet::default(),
             product_args: FxHashSet::default(),
             value_calls: FxHashSet::default(),
@@ -434,7 +489,9 @@ impl<'db> TyCheckEnv<'db> {
                 env.input_bindings = bindings.inputs;
                 env.param_products = bindings.products;
             }
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } => {}
+            BodyOwner::Const(_)
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::InheritedConst { .. } => {}
             BodyOwner::ContractInit { contract } => {
                 let Some(init) = contract.init(db) else {
                     return Ok(env);
@@ -489,7 +546,10 @@ impl<'db> TyCheckEnv<'db> {
     fn register_effect_bindings(&mut self, base_assumptions: PredicateListId<'db>) {
         match self.owner {
             BodyOwner::Func(func, mode) => self.register_func_effect_bindings(func, mode),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(_)
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::InheritedConst { .. }
+            | BodyOwner::Closure { .. } => {}
             BodyOwner::ContractInit { .. } => {
                 self.register_contract_effect_bindings(base_assumptions)
             }
@@ -565,6 +625,7 @@ impl<'db> TyCheckEnv<'db> {
             BodyOwner::Func(_, _)
             | BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::InheritedConst { .. }
             | BodyOwner::Closure { .. } => None,
         }
     }
@@ -769,6 +830,12 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
+    /// Records the constant that the pattern `pat` names. Analyzing a pattern
+    /// again replaces the record.
+    pub(super) fn register_pat_const_ref(&mut self, pat: PatId, const_ref: ConstRef<'db>) {
+        self.pat_const_refs[pat] = Some(const_ref);
+    }
+
     pub(super) fn value_path_ref(&self, expr: ExprId) -> Option<ValuePathRef<'db>> {
         self.value_path_refs[expr]
     }
@@ -788,6 +855,18 @@ impl<'db> TyCheckEnv<'db> {
             applications,
             bounds,
         } = requirements;
+        // An application a path passes through, and an alias bound on its
+        // arguments, are taken from the checker's scope, so in a default
+        // checked for an implementation they are the implementation's
+        // (`instantiate_scope_ty`).
+        let applications: Vec<_> = applications
+            .into_iter()
+            .map(|application| self.instantiate_scope_ty(application))
+            .collect();
+        let bounds: Vec<_> = bounds
+            .into_iter()
+            .filter_map(|bound| self.instantiate_scope_goal(bound))
+            .collect();
         self.path_applications.extend(
             applications
                 .into_iter()
@@ -916,7 +995,7 @@ impl<'db> TyCheckEnv<'db> {
     }
 
     pub(super) fn solve_cx(&self) -> TraitSolveCx<'db> {
-        TraitSolveCx::new(self.db, self.scope())
+        TraitSolveCx::new(self.db, self.scope(), Tier::All)
             .with_assumptions(self.assumptions())
             .with_choices(self.choices)
     }
@@ -961,6 +1040,13 @@ impl<'db> TyCheckEnv<'db> {
                     TyId::invalid(self.db, InvalidCause::Other)
                 }
             }
+            BodyOwner::InheritedConst {
+                implementation,
+                body,
+            } => match inherited_const_setup(self.db, implementation, body) {
+                Some(setup) if setup.expected.is_star_kind(self.db) => setup.expected,
+                _ => TyId::invalid(self.db, InvalidCause::Other),
+            },
             BodyOwner::ContractInit { .. } => TyId::unit(self.db),
             BodyOwner::ContractRecvArm { .. } => {
                 let Some(arm) = self.owner.recv_arm(self.db) else {
@@ -1070,6 +1156,11 @@ impl<'db> TyCheckEnv<'db> {
         } else {
             self.never_coercions.remove(&expr);
         }
+    }
+
+    /// Records the newtype layers that the cast `expr` sees through.
+    pub(super) fn register_cast_layers(&mut self, expr: ExprId, layers: super::CastLayers) {
+        self.cast_layers.insert(expr, layers);
     }
 
     pub(super) fn register_builtin_op(&mut self, expr: ExprId, op: BuiltinOp) {
@@ -1525,6 +1616,11 @@ impl<'db> TyCheckEnv<'db> {
         self.expr_stack.pop();
     }
 
+    /// The expression being checked.
+    pub(super) fn current_expr(&self) -> Option<ExprId> {
+        self.expr_stack.last().copied()
+    }
+
     pub(super) fn parent_expr(&self) -> Option<ExprId> {
         self.expr_stack.iter().nth_back(1).copied()
     }
@@ -1735,6 +1831,11 @@ impl<'db> TyCheckEnv<'db> {
             .flatten()
             .for_each(|cref| *cref = (*cref).fold_with(self.db, &mut prober));
 
+        self.pat_const_refs
+            .values_mut()
+            .flatten()
+            .for_each(|cref| *cref = (*cref).fold_with(self.db, &mut prober));
+
         self.call_effect_args
             .values_mut()
             .flatten()
@@ -1810,7 +1911,8 @@ impl<'db> TyCheckEnv<'db> {
         };
         // Each trait goal a call or constant uses is now final: prove it once,
         // here, for every later stage.
-        let solve_cx = TraitSolveCx::new(self.db, prober.scope).with_assumptions(assumptions);
+        let solve_cx =
+            TraitSolveCx::new(self.db, prober.scope, Tier::All).with_assumptions(assumptions);
         for (&expr, calls) in &mut self.place_entries {
             let solve_cx = solve_cx.with_choices(self.expr_choices[expr]);
             let mut codec_choice_failed = false;
@@ -1877,7 +1979,6 @@ impl<'db> TyCheckEnv<'db> {
                 callable.record_evidence(self.db, solve_cx);
                 let refused = callable.record_bound_evidence(self.db, solve_cx, &effect_args);
                 callable.qualify_evidence(self.db, self.owner);
-
                 if solve_cx.choices().is_some() {
                     for refused in refused {
                         diags.push(refused_proof(refused, expr.span(self.body).into()));
@@ -1911,7 +2012,6 @@ impl<'db> TyCheckEnv<'db> {
                     .callable
                     .record_bound_evidence(self.db, solve_cx, &effect_args);
                 call.callable.qualify_evidence(self.db, self.owner);
-
                 if solve_cx.choices().is_some() {
                     for refused in refused {
                         diags.push(refused_proof(refused, stmt.span(self.body).into()));
@@ -1953,6 +2053,30 @@ impl<'db> TyCheckEnv<'db> {
         self.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(self.db, &mut prober));
+        // A default checked for an implementation takes every type from its
+        // scope through `instantiate_scope_ty`. A type that still mentions a
+        // parameter of the trait is a site that did not: refuse the body, so
+        // that a missed site never accepts a program.
+        if let Some(inherited) = &self.scope_subst {
+            let db = self.db;
+            let leaks = |ty: TyId<'db>| mentions_param_of(db, ty, inherited.trait_scope);
+            if self.expr_ty.values().flatten().any(|prop| leaks(prop.ty))
+                || self.pat_ty.values().flatten().any(|ty| leaks(*ty))
+                || self
+                    .path_applications
+                    .iter()
+                    .any(|(_, application)| leaks(*application))
+            {
+                diags.push(
+                    super::super::diagnostics::BodyDiag::CompileTimePhase {
+                        primary: self.body.expr(db).span(self.body).into(),
+                        message: "internal error: a default constant was not instantiated for its implementation".to_string(),
+                        label: "this expression still has a type that mentions a parameter of its trait",
+                    }
+                    .into(),
+                );
+            }
+        }
         let mut expr_place = SecondaryMap::new();
         let mut expr_places: PrimaryMap<super::ExprPlaceId, Place<'db>> = PrimaryMap::new();
         for expr in self.body.exprs(self.db).keys() {
@@ -1984,12 +2108,15 @@ impl<'db> TyCheckEnv<'db> {
             signature,
             bound_schema: BoundSchemaId::new(self.db, BoundOwner::Body(self.owner), assumptions),
             refused_bound: None,
+            instance_bound: None,
             assumptions,
             pat_ty: self.pat_ty,
             expr_ty: self.expr_ty,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
+            unsafe_ops: Vec::new(),
             never_coercions: self.never_coercions,
+            cast_layers: self.cast_layers,
             unsafe_splits: self.unsafe_splits,
             product_args: self.product_args,
             value_calls: self.value_calls,
@@ -2001,6 +2128,7 @@ impl<'db> TyCheckEnv<'db> {
             named_impl_operands: self.named_impl_operands,
             expr_choices: self.expr_choices,
             const_refs: self.const_refs,
+            pat_const_refs: self.pat_const_refs,
             value_path_refs: self.value_path_refs,
             semantic_expr_lowering: self.semantic_expr_lowering,
             record_init_lowering: self.record_init_lowering,
@@ -2036,6 +2164,70 @@ impl<'db> TyCheckEnv<'db> {
         self.var_env.last().unwrap().scope
     }
 
+    /// A type the body's scope gives, as it is for what the body is checked
+    /// for. In the default of a trait's constant checked for an implementation
+    /// (`BodyOwner::InheritedConst`), the trait's parameters and `Self` are
+    /// the implementation's values; anywhere else the type is as written. Every
+    /// type the checker takes from its scope goes through here.
+    pub(super) fn instantiate_scope_ty(&self, ty: TyId<'db>) -> TyId<'db> {
+        let Some(inherited) = &self.scope_subst else {
+            return ty;
+        };
+        match substitute_complete(self.db, ty, &inherited.sigma) {
+            Ok(ty) => normalize_ty(self.db, ty, self.scope(), self.assumptions),
+            Err(_) => TyId::invalid(self.db, InvalidCause::Other),
+        }
+    }
+
+    /// A bound the body's scope gives, instantiated as `instantiate_scope_ty`
+    /// instantiates a type. A bound that does not instantiate names a
+    /// parameter outside the substitution; it is dropped, as a type naming
+    /// one becomes invalid.
+    pub(super) fn instantiate_scope_goal(
+        &self,
+        goal: TraitInstId<'db>,
+    ) -> Option<TraitInstId<'db>> {
+        let Some(inherited) = &self.scope_subst else {
+            return Some(goal);
+        };
+        substitute_complete(self.db, goal, &inherited.sigma).ok()
+    }
+
+    /// The bounds the names of the body resolve under: the assumptions of the
+    /// body, or, for a default checked for an implementation, the bounds as
+    /// the trait wrote them (the names are instantiated afterwards).
+    pub(super) fn written_assumptions(&self) -> PredicateListId<'db> {
+        self.scope_subst
+            .as_ref()
+            .map_or(self.assumptions, |inherited| inherited.written)
+    }
+
+    /// Whether the body is the default of a trait's constant checked for an
+    /// implementation, whose names are instantiated for it.
+    pub(super) fn is_instantiated_for_implementation(&self) -> bool {
+        self.scope_subst.is_some()
+    }
+
+    /// What a path resolves to, as it is for what the body is checked for
+    /// (`Self::instantiate_scope_ty`).
+    pub(super) fn instantiate_scope_res(
+        &self,
+        res: crate::analysis::name_resolution::PathRes<'db>,
+    ) -> crate::analysis::name_resolution::PathRes<'db> {
+        let Some(inherited) = &self.scope_subst else {
+            return res;
+        };
+        match substitute_complete(self.db, res, &inherited.sigma) {
+            Ok(res) => {
+                res.map_over_ty(|ty| normalize_ty(self.db, ty, self.scope(), self.assumptions))
+            }
+            Err(_) => crate::analysis::name_resolution::PathRes::Ty(TyId::invalid(
+                self.db,
+                InvalidCause::Other,
+            )),
+        }
+    }
+
     pub(super) fn current_block_idx(&self) -> usize {
         self.var_env.last().unwrap().idx
     }
@@ -2053,7 +2245,10 @@ impl<'db> TyChecker<'db> {
     pub(super) fn seed_effect_witnesses(&mut self) {
         match self.env.owner {
             BodyOwner::Func(func, mode) => self.seed_func_effect_witnesses(func, mode),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(_)
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::InheritedConst { .. }
+            | BodyOwner::Closure { .. } => {}
             BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => {
                 self.seed_contract_effect_witnesses();
             }

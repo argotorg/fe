@@ -236,6 +236,19 @@ fn validate_build_request(
     }
 }
 
+/// Print a generation error where it is placed, and record it in the report.
+fn report_generation_error(
+    db: &DriverDataBase,
+    error: &driver::generation::GenerationError,
+    report: Option<&BuildReportContext>,
+) {
+    let text = error.located(db);
+    eprintln!("{text}");
+    if let Some(report) = report {
+        write_report_file(report, "errors/generation.txt", &format!("{text}\n"));
+    }
+}
+
 fn write_report_file(report: &BuildReportContext, rel: &str, contents: &str) {
     let path = report.root_dir.join(rel);
     if let Some(parent) = path.parent() {
@@ -678,6 +691,17 @@ fn build_file(
         return true;
     };
 
+    match driver::generation::prepare_file(db, file) {
+        Ok(Some(prepared)) => {
+            *db = prepared;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            report_generation_error(db, &error, report);
+            return true;
+        }
+    }
+    let file = db.workspace().get(db, &url).expect("prepared source file");
     let top_mod = db.top_mod(file);
     let diagnostics = CompilationDiagnostics::for_top_mod(db, top_mod, &url);
     let mut has_errors = false;
@@ -806,6 +830,12 @@ fn build_directory(
                 eprintln!("Error: {mismatch}");
                 return true;
             }
+            if let Err(error) =
+                driver::generation::prepare_ingots_in_place(db, std::slice::from_ref(&url))
+            {
+                report_generation_error(db, &error, report);
+                return true;
+            }
             let default_out_dir = canonical.join("out");
             let out_dir = out_dir.cloned().unwrap_or(default_out_dir);
             let report_dir = report_scope_dir(
@@ -880,6 +910,28 @@ fn build_workspace(
         }
     };
     let selected_member_paths: HashSet<Utf8PathBuf> = selected_member_paths.into_iter().collect();
+
+    // A dependency of another target is reported before any provider runs, as
+    // for a single ingot.
+    for member in &members {
+        if selected_member_paths.contains(&workspace_root.join(member.path.as_str()))
+            && let Some(mismatch) = dependency_target_mismatch(db, &member.url)
+        {
+            eprintln!("Error: {mismatch}");
+            return true;
+        }
+    }
+
+    // One prepared view serves every selected member.
+    let roots = members
+        .iter()
+        .filter(|member| selected_member_paths.contains(&workspace_root.join(member.path.as_str())))
+        .map(|member| member.url.clone())
+        .collect::<Vec<_>>();
+    if let Err(error) = driver::generation::prepare_ingots_in_place(db, &roots) {
+        report_generation_error(db, &error, report);
+        return true;
+    }
 
     let out_dir = out_dir
         .cloned()

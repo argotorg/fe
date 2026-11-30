@@ -221,6 +221,16 @@ pub fn eval_body_owner_const<'db>(
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
+    eval_const_instance(db, const_body_instance(db, owner, subst))
+}
+
+/// The instance that `eval_body_owner_const` evaluates for `owner` with
+/// `subst`.
+pub fn const_body_instance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    subst: GenericSubst<'db>,
+) -> SemanticInstance<'db> {
     let key = SemanticInstanceKey::of(
         db,
         owner,
@@ -229,7 +239,7 @@ pub fn eval_body_owner_const<'db>(
         ImplEnv::empty(db, owner.scope()),
         EvidenceList::none(db),
     );
-    eval_const_instance(db, SemanticInstance::new(db, key))
+    SemanticInstance::new(db, key)
 }
 
 fn eval_body_owner_const_cycle_initial<'db>(
@@ -531,6 +541,8 @@ impl<'db> CtfeConstValue<'db> {
                 bytes: Rc::from(bytes.as_slice()),
             },
             SemConstValue::Tuple { .. }
+            | SemConstValue::ItemCode { .. }
+            | SemConstValue::Meta { .. }
             | SemConstValue::Struct { .. }
             | SemConstValue::Array { .. }
             | SemConstValue::Enum { .. } => CtfeConstKind::Interned(value),
@@ -544,6 +556,9 @@ impl<'db> CtfeConstValue<'db> {
         value: VerifiedConstValueId<'db>,
     ) -> Self {
         let kind = match value.value().value(db) {
+            SemConstValue::ItemCode { .. } | SemConstValue::Meta { .. } => {
+                CtfeConstKind::Interned(value)
+            }
             SemConstValue::Unit => CtfeConstKind::Unit,
             SemConstValue::Scalar {
                 value: SemConstScalar::Bool(value),
@@ -834,7 +849,10 @@ pub(super) fn sem_const_dependency<'db>(
             .iter()
             .copied()
             .find_map(|field| sem_const_dependency(db, field)),
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => None,
+        SemConstValue::Unit
+        | SemConstValue::Scalar { .. }
+        | SemConstValue::ItemCode { .. }
+        | SemConstValue::Meta { .. } => None,
     }
 }
 
@@ -1022,9 +1040,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .admitted_body(self.db)
                 .map_err(|_| CtfeError::InvalidBody { origin })?;
             self.frames.push(CtfeFrame::new(body, Vec::new()));
+            let frame_idx = self.frames.len() - 1;
             let result = (|| -> EvalResult<'db, _> {
                 let args = self.value_args(args, origin)?;
                 self.eval_extern_const_fn(
+                    frame_idx,
                     instance,
                     func,
                     instance.key(self.db).typed_body(self.db).result_ty(),
@@ -1211,6 +1231,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .collect::<Vec<_>>(),
             BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::InheritedConst { .. }
             | BodyOwner::ContractInit { .. }
             | BodyOwner::ContractRecvArm { .. }
             | BodyOwner::Closure { .. } => Vec::new(),
@@ -1359,7 +1380,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             | BodyOwner::Closure { .. } => Err(CtfeError::NotConstEvaluable { origin }),
             owner @ (BodyOwner::Func(_, _)
             | BodyOwner::Const(_)
-            | BodyOwner::AnonConstBody { .. }) => {
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::InheritedConst { .. }) => {
                 if inference_met_lowering_cycle(self.db, infer_body(self.db, owner)) {
                     return Err(CtfeError::InvalidBody { origin });
                 }
@@ -1550,7 +1572,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     }
                     let value_args = self.value_args(args, origin)?;
                     return self
-                        .eval_extern_const_fn(instance, func, result_ty, &value_args, origin)
+                        .eval_extern_const_fn(
+                            frame_idx,
+                            instance,
+                            func,
+                            result_ty,
+                            &value_args,
+                            origin,
+                        )
                         .map(CtfeValue::Value);
                 }
                 if let BodyOwner::Func(func, _) = instance.key(self.db).owner(self.db)
@@ -1631,6 +1660,36 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 } else {
                     Ok(read)
                 }
+            }
+            SExpr::ItemQuote { expression, holes } => {
+                let values = self.eval_value_args(frame_idx, &holes, origin)?;
+                let values = values
+                    .iter()
+                    .map(|value| value.materialize(self.db))
+                    .collect();
+                let key = self.frames[frame_idx].body.owner.key(self.db);
+                let kind = crate::core::meta::code_kind_from_ty(self.db, result_ty)
+                    .unwrap_or(common::generation::FrozenCodeKind::Item);
+                let code = crate::core::meta::ItemCode::for_quote_with_kind(
+                    self.db, kind, key, expression, values,
+                )
+                .map_err(|message| CtfeError::InvalidOperation {
+                    origin,
+                    message: message.into(),
+                })?;
+                let value = SemConstId::new(
+                    self.db,
+                    SemConstValue::ItemCode {
+                        ty: result_ty,
+                        code,
+                    },
+                );
+                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
+                    .map_err(|message| CtfeError::InvalidOperation {
+                        origin,
+                        message: message.into(),
+                    })?;
+                Ok(CtfeValue::concrete(self.db, verified))
             }
             SExpr::CodeRegionRef { .. } => Err(CtfeError::NotConstEvaluable { origin }.into()),
             SExpr::Const(SConst::Value(value)) => Ok(CtfeValue::concrete(self.db, value)),
@@ -1807,7 +1866,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn eval_extern_const_fn(
-        &self,
+        &mut self,
+        frame_idx: usize,
         instance: SemanticInstance<'db>,
         func: crate::hir_def::Func<'db>,
         result_ty: TyId<'db>,
@@ -1815,6 +1875,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeConstValue<'db>> {
         let value = match ctfe_extern_intrinsic_kind(self.db, func) {
+            Some(
+                kind @ (CtfeExternIntrinsic::MetaFieldCount
+                | CtfeExternIntrinsic::MetaVariantCount
+                | CtfeExternIntrinsic::MetaVariant
+                | CtfeExternIntrinsic::MetaField
+                | CtfeExternIntrinsic::MetaFieldType
+                | CtfeExternIntrinsic::MetaTypeRef
+                | CtfeExternIntrinsic::MetaEmpty),
+            ) => {
+                return self.eval_meta_extern_intrinsic(
+                    frame_idx, instance, kind, result_ty, args, origin,
+                );
+            }
             Some(CtfeExternIntrinsic::AddMod) => {
                 self.eval_evm_modular_arithmetic(result_ty, args, EvmModularArithmetic::Add, origin)
             }
@@ -1863,6 +1936,236 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             None => Err(CtfeError::NotConstEvaluable { origin }),
         };
         Ok(value?)
+    }
+
+    fn eval_meta_extern_intrinsic(
+        &mut self,
+        _frame_idx: usize,
+        instance: SemanticInstance<'db>,
+        kind: CtfeExternIntrinsic,
+        result_ty: TyId<'db>,
+        args: &[CtfeConstValue<'db>],
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        match kind {
+            CtfeExternIntrinsic::MetaFieldCount => {
+                let [arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let value = arg.materialize(self.db);
+                let SemConstValue::Meta {
+                    value: crate::core::meta::MetaValue::Record(input),
+                    ..
+                } = value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "field_count requires a compiler-issued Record".into(),
+                    }
+                    .into());
+                };
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(input.field_count(self.db).map_err(|_| {
+                        CtfeError::InvalidOperation {
+                            origin,
+                            message:
+                                "field_count requires a struct; a whole enum has no selected payload"
+                                    .into(),
+                        }
+                    })?),
+                ))
+            }
+            CtfeExternIntrinsic::MetaVariantCount => {
+                let [arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let value = arg.materialize(self.db);
+                let SemConstValue::Meta {
+                    value: crate::core::meta::MetaValue::Record(input),
+                    ..
+                } = value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "variant_count requires a compiler-issued Record".into(),
+                    }
+                    .into());
+                };
+                let count =
+                    input
+                        .variant_count(self.db)
+                        .map_err(|_| CtfeError::InvalidOperation {
+                            origin,
+                            message: "variant_count requires a whole authored enum".into(),
+                        })?;
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(count)))
+            }
+            CtfeExternIntrinsic::MetaVariant => {
+                let [arg, index] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let value = arg.materialize(self.db);
+                let SemConstValue::Meta {
+                    value: crate::core::meta::MetaValue::Record(input),
+                    ..
+                } = value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "variant requires a compiler-issued Record".into(),
+                    }
+                    .into());
+                };
+                let index = self
+                    .expect_int(index.clone(), origin)?
+                    .to_usize()
+                    .ok_or(CtfeError::OutOfBounds { origin })?;
+                let selected = input
+                    .variant(self.db, index)
+                    .map_err(|_| CtfeError::OutOfBounds { origin })?;
+                let value = SemConstId::new(
+                    self.db,
+                    SemConstValue::Meta {
+                        ty: result_ty,
+                        value: crate::core::meta::MetaValue::Record(selected),
+                    },
+                );
+                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
+                    .map_err(|message| CtfeError::InvalidOperation {
+                        origin,
+                        message: message.into(),
+                    })?;
+                Ok(CtfeConstValue::concrete(self.db, verified))
+            }
+            CtfeExternIntrinsic::MetaField => {
+                let [arg, index] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let value = arg.materialize(self.db);
+                let SemConstValue::Meta {
+                    value: crate::core::meta::MetaValue::Record(input),
+                    ..
+                } = value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "field requires a compiler-issued Record".into(),
+                    }
+                    .into());
+                };
+                let index = self
+                    .expect_int(index.clone(), origin)?
+                    .to_usize()
+                    .ok_or(CtfeError::OutOfBounds { origin })?;
+                let field = input.field(self.db, index).map_err(|cause| match cause {
+                    crate::core::meta::RecordInputError::WholeEnumHasNoFields => {
+                        CtfeError::InvalidOperation {
+                            origin,
+                            message:
+                                "field requires a struct; a whole enum has no selected payload"
+                                    .into(),
+                        }
+                    }
+                    _ => CtfeError::OutOfBounds { origin },
+                })?;
+                let value = SemConstId::new(
+                    self.db,
+                    SemConstValue::Meta {
+                        ty: result_ty,
+                        value: crate::core::meta::MetaValue::Field(field),
+                    },
+                );
+                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
+                    .map_err(|message| CtfeError::InvalidOperation {
+                        origin,
+                        message: message.into(),
+                    })?;
+                Ok(CtfeConstValue::concrete(self.db, verified))
+            }
+            CtfeExternIntrinsic::MetaTypeRef => {
+                let [ty] = instance.key(self.db).subst(self.db).generic_args(self.db) else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                if !args.is_empty() {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                }
+                let value = SemConstId::new(
+                    self.db,
+                    SemConstValue::Meta {
+                        ty: result_ty,
+                        value: crate::core::meta::MetaValue::TypeRef {
+                            ty: *ty,
+                            scope: instance.key(self.db).owner(self.db).scope(),
+                        },
+                    },
+                );
+                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
+                    .map_err(|message| CtfeError::InvalidOperation {
+                        origin,
+                        message: message.into(),
+                    })?;
+                Ok(CtfeConstValue::concrete(self.db, verified))
+            }
+            CtfeExternIntrinsic::MetaFieldType => {
+                let [arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let value = arg.materialize(self.db);
+                let SemConstValue::Meta {
+                    value: crate::core::meta::MetaValue::Field(field),
+                    ..
+                } = value.value(self.db)
+                else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "field_type requires a compiler-issued Field".into(),
+                    }
+                    .into());
+                };
+                let value = SemConstId::new(
+                    self.db,
+                    SemConstValue::Meta {
+                        ty: result_ty,
+                        value: crate::core::meta::MetaValue::FieldType(*field),
+                    },
+                );
+                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
+                    .map_err(|message| CtfeError::InvalidOperation {
+                        origin,
+                        message: message.into(),
+                    })?;
+                Ok(CtfeConstValue::concrete(self.db, verified))
+            }
+            CtfeExternIntrinsic::MetaEmpty => {
+                if !args.is_empty() {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                }
+                let Some(kind) = crate::core::meta::code_kind_from_ty(self.db, result_ty) else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "empty requires a valid Code<K> return type".into(),
+                    }
+                    .into());
+                };
+                let code = crate::core::meta::ItemCode::empty(kind);
+                let value = SemConstId::new(
+                    self.db,
+                    SemConstValue::ItemCode {
+                        ty: result_ty,
+                        code,
+                    },
+                );
+                let verified = VerifiedConstValueId::from_complete_execution(self.db, value)
+                    .map_err(|message| CtfeError::InvalidOperation {
+                        origin,
+                        message: message.into(),
+                    })?;
+                Ok(CtfeConstValue::concrete(self.db, verified))
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn eval_numeric_extern_intrinsic(

@@ -1029,11 +1029,13 @@ impl DiagnosticVoucher for DefConflictError<'_> {
 
 impl DiagnosticVoucher for FuncBodyDiag<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
-        match self {
+        let mut diagnostic = match self {
             Self::Ty(diag) => diag.to_complete(db),
             Self::Body(diag) => diag.to_complete(db),
             Self::NameRes(diag) => diag.to_complete(db),
-        }
+        };
+        diagnostic.severity = self.severity();
+        diagnostic
     }
 }
 
@@ -1285,6 +1287,10 @@ impl DiagnosticVoucher for PathResDiag<'_> {
                     PathKind::Ident { ident, .. } => ident
                         .to_opt()
                         .map_or_else(|| segment.pretty_print(db), |id| id.data(db).to_owned()),
+                    PathKind::BoundIngot { display, .. } => display.data(db).to_owned(),
+                    PathKind::BoundItem { display, .. } | PathKind::InScope { display, .. } => {
+                        display.pretty_print(db)
+                    }
                     PathKind::QualifiedType { type_, trait_ } => {
                         let ty = type_.pretty_print(db);
                         let trait_name = trait_.pretty_print(db);
@@ -2968,6 +2974,14 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::FieldSpliceOutsideHeader(span) => primary_diag(
+                Severity::Error,
+                "a field type that depends on its record's parameters is spliced outside an implementation for the record",
+                "the type of a record's field is spliced inside an implementation for the record (a derive header or a generated `impl ${record}`), whose self type gives the record's parameters their arguments",
+                span.resolve(db),
+                error_code,
+            ),
+
             Self::NonTrailingDefaultGenericParam(span) => primary_diag(
                 Severity::Error,
                 "generic parameters with a default must be trailing",
@@ -3034,6 +3048,11 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 span.resolve(db),
                 error_code,
             ),
+            Self::CompileTimePhase {
+                primary,
+                message,
+                label,
+            } => primary_diag(severity, message, *label, primary.resolve(db), error_code),
             Self::InfiniteOccurrence(span) => primary_diag(
                 Severity::Error,
                 "infinite sized type found",
@@ -6023,7 +6042,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let sub_diagnostics = vec![SubDiagnostic {
                     style: LabelStyle::Primary,
                     message: format!(
-                        "`{}` does not implement `MsgVariant`",
+                        "`{}` does not implement `MsgVariant<Sol>`, the trait that a recv arm needs",
                         given_ty.pretty_print(db)
                     ),
                     span: primary.resolve(db),
@@ -6278,6 +6297,32 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 error_code,
             },
 
+            BodyDiag::GenerationChangesChoice {
+                primary,
+                decision,
+                subject,
+                ..
+            } => CompleteDiagnostic {
+                severity,
+                message: format!(
+                    "items generated in the package would change {} for `{subject}`",
+                    decision.what(),
+                ),
+                sub_diagnostics: vec![SubDiagnostic {
+                    style: LabelStyle::Primary,
+                    message: format!(
+                        "the implementations written in the package decide this: {}",
+                        decision.rule()
+                    ),
+                    span: primary.resolve(db),
+                }],
+                notes: vec![format!(
+                    "inside the package that generates them, generated items only fill gaps; {}",
+                    decision.remedy()
+                )],
+                error_code,
+            },
+
             BodyDiag::AccessCapture { primary, name } => CompleteDiagnostic {
                 severity,
                 message: format!("a closure cannot capture the access `{}`", name.data(db)),
@@ -6298,6 +6343,98 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 format!("`{}` requires type normalization through evidence, which is not supported yet", goal.pretty_print(db, true)),
                 primary.resolve(db), error_code,
             ),
+            BodyDiag::QuotedOpenNameUnbound { primary, name } => primary_diag(
+                Severity::Error,
+                format!("quoted open name `{name}` has no enclosing binder"),
+                format!("`{name}` names a constant or unit variant here, so it binds nothing"),
+                primary.resolve(db),
+                error_code,
+            ),
+            BodyDiag::QuoteKindMismatch {
+                primary,
+                found,
+                expected,
+            } => primary_diag(
+                Severity::Error,
+                format!("this quotation is `Code<{found}>` code, but `Code<{expected}>` is expected"),
+                format!("the syntax of this quotation is `Code<{found}>`"),
+                primary.resolve(db),
+                error_code,
+            ),
+            BodyDiag::QuoteSpliceMismatch { primary, reason } => primary_diag(
+                Severity::Error,
+                *reason,
+                "this splice cannot fill its position in the quotation",
+                primary.resolve(db),
+                error_code,
+            ),
+            BodyDiag::InheritedConstDefault {
+                primary,
+                const_name,
+                assoc_types,
+                inner,
+                evaluation,
+            } => {
+                let name = const_name.data(db);
+                let with = if assoc_types.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", with {}",
+                        assoc_types
+                            .iter()
+                            .map(|(assoc, ty)| format!(
+                                "`{} = {}`",
+                                assoc.data(db),
+                                ty.pretty_print(db)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                let mut sub_diagnostics = vec![SubDiagnostic {
+                    style: LabelStyle::Primary,
+                    message: format!("`{name}` is inherited here{with}"),
+                    span: primary.resolve(db),
+                }];
+                // The default is written in the trait, which may be in another
+                // package: its own diagnostic is a secondary label there.
+                let inner = inner.to_complete(db);
+                if let Some(label) = inner
+                    .sub_diagnostics
+                    .iter()
+                    .find(|sub| sub.is_primary())
+                    .or_else(|| inner.sub_diagnostics.first())
+                {
+                    sub_diagnostics.push(SubDiagnostic {
+                        style: LabelStyle::Secondary,
+                        message: label.message.clone(),
+                        span: label.span.clone(),
+                    });
+                }
+                let (message, note) = if *evaluation {
+                    (
+                        format!(
+                            "the default value of `{name}` cannot be evaluated for this implementation"
+                        ),
+                        "the default is checked and evaluated for each implementation that inherits it, with the types of that implementation",
+                    )
+                } else {
+                    (
+                        format!(
+                            "the default value of `{name}` does not type-check for this implementation"
+                        ),
+                        "the default is checked for each implementation that inherits it, with the types of that implementation",
+                    )
+                };
+                CompleteDiagnostic {
+                    severity,
+                    message,
+                    sub_diagnostics,
+                    notes: vec![format!("{note}: {}", inner.message)],
+                    error_code,
+                }
+            }
             BodyDiag::UnsafeCallRequiresUnsafe { primary, callee } => {
                 let name = callee
                     .name(db)
@@ -6746,6 +6883,63 @@ impl DiagnosticVoucher for ImplDiag<'_> {
         let severity = Severity::Error;
 
         match self {
+            Self::GeneratedMemberNameShared {
+                primary,
+                trait_,
+                member,
+                self_ty,
+                existing,
+            } => {
+                let trait_name = trait_
+                    .name(db)
+                    .to_opt()
+                    .map_or_else(|| "the trait".to_string(), |name| name.data(db).to_string());
+                let ty = self_ty.pretty_print(db);
+                let (existing_text, call) =
+                    match existing.and_then(|trait_| trait_.name(db).to_opt()) {
+                        Some(name) => (
+                            format!("through the trait `{}`", name.data(db)),
+                            format!(
+                                "`{ty}::{}` keeps selecting `{}`",
+                                member.data(db),
+                                name.data(db)
+                            ),
+                        ),
+                        None => (
+                            "as a member of its own".to_string(),
+                            format!(
+                                "`{ty}::{}` keeps selecting the existing member",
+                                member.data(db)
+                            ),
+                        ),
+                    };
+                CompleteDiagnostic {
+                    severity: Severity::Warning,
+                    message: format!(
+                        "the generated implementation of `{trait_name}` adds `{}`, which `{ty}` already has",
+                        member.data(db)
+                    ),
+                    sub_diagnostics: vec![SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: format!("`{ty}` has a `{}` {existing_text}", member.data(db)),
+                        span: primary.resolve(db),
+                    }],
+                    notes: vec![format!(
+                        "{call}; name the trait to use the generated one: `{trait_name}::{}`",
+                        member.data(db)
+                    )],
+                    error_code,
+                }
+            }
+
+            Self::UnfulfilledDeriveRequest { primary } => primary_diag(
+                severity,
+                "derive header was not prepared",
+                "a derive header is prepared only together with its file or package",
+                primary.resolve(db),
+                error_code,
+            ),
+
             Self::ConflictMethodImpl {
                 primary,
                 conflict_with,

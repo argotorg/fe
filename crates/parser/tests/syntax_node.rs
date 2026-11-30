@@ -136,6 +136,18 @@ fn test_pat(fixture: Fixture<&str>) {
     snap_test!(node, fixture.path());
 }
 
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/quotation",
+    glob: "attributed_*.fe"
+)]
+fn test_attributed_quotation(fixture: Fixture<&str>) {
+    let runner = TestRunner::item_list(true);
+    let (cst, _) = runner.run(fixture.content());
+    let node = format!("{cst:#?}");
+    assert_eq!(normalize_newlines(fixture.content()), cst.to_string());
+    snap_test!(node, fixture.path());
+}
+
 #[test]
 fn line_start_star_begins_a_dereference_statement() {
     let source = r#"
@@ -274,5 +286,42 @@ mod wasm {
     fn test_pat(fixture: Fixture<&str>) {
         let (cst, _) = TestRunner::pat_list(true).run(fixture.content());
         assert_eq!(normalize_newlines(fixture.content()), cst.to_string());
+    }
+
+    #[dir_test::dir_test(
+        dir: "$CARGO_MANIFEST_DIR/test_files/quotation",
+        glob: "attributed_*.fe"
+        postfix: "wasm"
+    )]
+    #[dir_test_attr(
+        #[wasm_bindgen_test]
+    )]
+    fn test_attributed_quotation(fixture: dir_test::Fixture<&str>) {
+        let (cst, _) = TestRunner::item_list(true).run(fixture.content());
+        assert_eq!(normalize_newlines(fixture.content()), cst.to_string());
+    }
+}
+
+#[test]
+fn a_qualified_path_in_a_quoted_pattern_keeps_it_a_pattern() {
+    // A quote body that holds pattern-only syntax is a pattern, for every path
+    // form that patterns accept. The `as` of a qualified path is not a cast.
+    for (body, is_pattern) in [
+        ("Self::Out { x: _ }", true),
+        ("<S as T>::Out { x: _ }", true),
+        ("<S<u8> as T>::Out { x: _ }", true),
+        ("<S as T>::f()", false),
+        ("x as u8", false),
+    ] {
+        let source = format!("const C: Code<Pat> = quote {{ {body} }}\n");
+        let (green, errors) = parse_source_file(&source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source}{errors:?}");
+        let root = SyntaxNode::new_root(green);
+        assert_eq!(
+            root.descendants()
+                .any(|node| node.kind() == SyntaxKind::QuotePat),
+            is_pattern,
+            "{source}"
+        );
     }
 }
