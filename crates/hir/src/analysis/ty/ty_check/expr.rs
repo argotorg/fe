@@ -2059,6 +2059,12 @@ impl<'db> TyChecker<'db> {
                 expr.span(self.body()).into(),
                 operand_ty,
                 &UnOp::Minus,
+                resolve_core_trait(
+                    self.db,
+                    self.env.scope(),
+                    &UnOp::Minus.trait_path_segments(),
+                )
+                .is_some_and(|trait_def| self.provider_offers(trait_def)),
             );
             self.push_diag(diag);
         }
@@ -2210,6 +2216,138 @@ impl<'db> TyChecker<'db> {
             }
             None => unknown_ty,
         }
+    }
+
+    fn try_open_derive_provider(
+        &mut self,
+        value: ExprId,
+        provider_ty: TyId<'db>,
+        alias_scope: Option<crate::hir_def::scope_graph::ScopeId<'db>>,
+    ) -> bool {
+        use super::super::trait_resolution::{
+            ChosenImpls,
+            generation::{ProviderOpening, provider_hints},
+        };
+        use parser::ast::prelude::*;
+        let provider_ty = normalize_ty(
+            self.db,
+            provider_ty,
+            self.env.scope(),
+            self.env.assumptions(),
+        );
+        let hints = match provider_hints(
+            self.db,
+            self.env.scope(),
+            self.env.assumptions(),
+            provider_ty,
+        ) {
+            Ok(Some(hints)) => Ok(hints),
+            // No `Derive` implementation is written for the type: the operand
+            // is an ordinary effect value.
+            Ok(None) => return false,
+            Err(problem) => Err(problem),
+        };
+        // Everything a quotation lowered is generated code, whichever item
+        // holds it, and generated code opens no provider. The same question
+        // decides the trust and the visibility rules.
+        let generated_owner = self.env.scope().is_in_published_item(self.db);
+        let body = self.body();
+        let origin = body.source_map(self.db).expr_map.node_to_source(value);
+        let key = if !generated_owner
+            && let crate::span::HirOrigin::Raw(pointer) = origin
+            && let Some(file) = body.top_mod(self.db).file(self.db).url(self.db)
+        {
+            let root = crate::lower::top_mod_ast(self.db, body.top_mod(self.db));
+            Some(common::generation::ScopedDeriveOpeningKey {
+                file,
+                binding_range: pointer.to_node(root.syntax()).syntax().text_range(),
+            })
+        } else {
+            None
+        };
+        let Some(key) = key else {
+            self.push_diag(BodyDiag::CompileTimePhase {
+                primary: value.span(body).into(),
+                message: "scoped derive openings require a uniquely identified authored body; generated openings need a portable generated-owner identity".into(),
+                label: BodyDiag::REFUSED_OPENING_LABEL,
+            });
+            self.env.named_impl_operands.insert(value);
+            self.env.type_expr(value, ExprProp::invalid(self.db));
+            return true;
+        };
+        let viewer = self.viewer(MemberSite::Expr(value));
+        for scope in [alias_scope, provider_ty.as_scope(self.db)]
+            .into_iter()
+            .flatten()
+        {
+            if !viewer.sees(self.db, scope) {
+                self.env
+                    .generation_demands
+                    .refuse(key, "scoped derive provider path is not visible");
+                if let Some(name) = scope.name(self.db) {
+                    self.push_diag(PathResDiag::Invisible(
+                        value.span(body).into(),
+                        name,
+                        scope.name_span(self.db),
+                    ));
+                }
+                self.env.named_impl_operands.insert(value);
+                self.env.type_expr(value, ExprProp::invalid(self.db));
+                return true;
+            }
+        }
+        // The types written in the operand's path are checked where they are
+        // written, as in any other path.
+        if let Partial::Present(Expr::Path(Partial::Present(path))) = value.data(self.db, body) {
+            let diags = super::super::ty_error::path_generic_arg_diags(
+                self.db,
+                *path,
+                value.span(body).into_path_expr().path(),
+                self.viewer(MemberSite::Expr(value)),
+                self.env.assumptions(),
+                false,
+            );
+            if !diags.is_empty() {
+                self.env.generation_demands.refuse(
+                    key,
+                    "scoped derive provider path has an invalid generic argument",
+                );
+                for diag in diags {
+                    self.push_diag(diag);
+                }
+                self.env.named_impl_operands.insert(value);
+                self.env.type_expr(value, ExprProp::invalid(self.db));
+                return true;
+            }
+        }
+        let hints = match hints {
+            Ok(hints) => hints,
+            Err(problem) => {
+                // A `Derive` implementation could serve the type, but what it
+                // offers cannot be determined: the operand is no ordinary
+                // value and no usable provider.
+                self.env.generation_demands.refuse(key, problem);
+                self.push_diag(BodyDiag::CompileTimePhase {
+                    primary: value.span(body).into(),
+                    message: problem.into(),
+                    label: BodyDiag::REFUSED_OPENING_LABEL,
+                });
+                self.env.named_impl_operands.insert(value);
+                self.env.type_expr(value, ExprProp::invalid(self.db));
+                return true;
+            }
+        };
+        let opening = ProviderOpening::new(self.db, key, provider_ty, hints, self.env.scope());
+        self.env.provider_openings.push(opening);
+        self.env.choices = Some(ChosenImpls::push_provider(
+            self.db,
+            self.env.choices,
+            opening,
+        ));
+        self.env.named_impl_operands.insert(value);
+        self.env
+            .type_expr(value, ExprProp::new(TyId::unit(self.db), false));
+        true
     }
 
     fn check_with(
@@ -2375,6 +2513,47 @@ impl<'db> TyChecker<'db> {
                                 name,
                                 candidates,
                             ));
+                            self.env.named_impl_operands.insert(binding.value);
+                            self.env.type_expr(
+                                binding.value,
+                                ExprProp::new(TyId::unit(self.db), false),
+                            );
+                            continue;
+                        }
+                        // A derive provider type of the same name is a third
+                        // meaning of the operand, and none is chosen silently.
+                        if let Some((_, provider_span)) =
+                            self.with_operand_provider_type(path, binding.value)
+                        {
+                            ambiguous_opening = true;
+                            if implementation
+                                .scope()
+                                .is_generated_in(self.db, self.env.scope().ingot(self.db))
+                            {
+                                self.push_changed_choice(BodyDiag::GenerationChangesChoice {
+                                    primary: binding.value.span(self.body()).into(),
+                                    decision: Decision::WithOperand,
+                                    trait_: None,
+                                    ty: None,
+                                    subject: implementation
+                                        .ty(self.db)
+                                        .pretty_print(self.db)
+                                        .to_string(),
+                                    generated: Some(implementation.scope()),
+                                });
+                            } else {
+                                let name = path
+                                    .ident(self.db)
+                                    .to_opt()
+                                    .expect("implementation path identifier");
+                                let mut candidates = vec![(implementation.span().into(), false)];
+                                candidates.extend(provider_span.map(|span| (span, false)));
+                                self.push_diag(PathResDiag::Ambiguous(
+                                    binding.value.span(self.body()).into(),
+                                    name,
+                                    candidates,
+                                ));
+                            }
                             self.env.named_impl_operands.insert(binding.value);
                             self.env.type_expr(
                                 binding.value,
@@ -2632,7 +2811,8 @@ impl<'db> TyChecker<'db> {
                         }
                     }
                     super::super::trait_resolution::Selection::Ambiguous(_)
-                    | super::super::trait_resolution::Selection::NotFound => {
+                    | super::super::trait_resolution::Selection::NotFound
+                    | super::super::trait_resolution::Selection::NeedsGeneration(_) => {
                         self.push_diag(TyDiagCollection::from(
                             TraitConstraintDiag::TraitBoundNotSat {
                                 span: binding.value.span(self.body()).into(),
@@ -2648,7 +2828,72 @@ impl<'db> TyChecker<'db> {
                     .type_expr(binding.value, ExprProp::new(TyId::unit(self.db), false));
                 continue;
             }
+            if binding.key_path.is_none()
+                && let Partial::Present(Expr::Path(Partial::Present(path))) =
+                    binding.value.data(self.db, self.body())
+                && let Ok(resolved) = crate::analysis::name_resolution::resolve_path(
+                    self.db,
+                    *path,
+                    self.env.scope(),
+                    self.env.assumptions(),
+                    false,
+                )
+                && let Some((provider_ty, alias_scope)) = (match resolved {
+                    crate::analysis::name_resolution::PathRes::Ty(ty) => Some((ty, None)),
+                    crate::analysis::name_resolution::PathRes::TyAlias(alias, ty, _) => {
+                        Some((ty, Some(alias.alias.scope())))
+                    }
+                    _ => None,
+                })
+            {
+                // A local binding shadows a type of the same name, as it does
+                // in any expression. Otherwise an operand that names a value
+                // item and a derive provider type has two meanings, and none
+                // is chosen silently. A value alone is checked as any other
+                // operand.
+                let shadowed = path.is_bare_ident(self.db)
+                    && self
+                        .env
+                        .visible_binding(
+                            path.local_ident(self.db)
+                                .unwrap_or_else(|| path.ident(self.db).unwrap()),
+                        )
+                        .is_some();
+                if !shadowed {
+                    if let Some(value_span) = self.with_operand_value(*path, binding.value) {
+                        if let Some((_, provider_span)) =
+                            self.with_operand_provider_type(*path, binding.value)
+                        {
+                            ambiguous_opening = true;
+                            let name = path
+                                .ident(self.db)
+                                .to_opt()
+                                .expect("provider path identifier");
+                            let mut candidates = Vec::new();
+                            candidates.extend(provider_span.map(|span| (span, false)));
+                            candidates.extend(value_span.map(|span| (span, false)));
+                            self.push_diag(PathResDiag::Ambiguous(
+                                binding.value.span(self.body()).into(),
+                                name,
+                                candidates,
+                            ));
+                            self.env.named_impl_operands.insert(binding.value);
+                            self.env.type_expr(
+                                binding.value,
+                                ExprProp::new(TyId::unit(self.db), false),
+                            );
+                            continue;
+                        }
+                    } else if self.try_open_derive_provider(binding.value, provider_ty, alias_scope)
+                    {
+                        continue;
+                    }
+                }
+            }
             let value_prop = self.check_expr_unknown(binding.value);
+            // An operand that is not a type path is an ordinary value, whether
+            // or not its type implements `Derive`: only a type path names a
+            // derive provider.
             // A provider confers authority over its place for the body; it
             // opens no access.
             self.consume_access(binding.value);
@@ -2676,11 +2921,11 @@ impl<'db> TyChecker<'db> {
         // whose conditions can never hold is refused whether or not the block
         // uses it.
         if let Some(list_choices) = self.env.choices {
+            let start = outer_choices.map_or(0, |outer| outer.items(self.db).len());
+            let list_choices = list_choices.group_after(self.db, start);
+            self.env.choices = Some(list_choices);
             for (index, conditions, span) in opening_conditions {
-                let mut items = list_choices.items(self.db).clone();
-                items.remove(index);
-                let context = (!items.is_empty())
-                    .then(|| super::super::trait_resolution::ChosenImpls::new(self.db, items));
+                let context = list_choices.retain(self.db, |peer, _| peer != index);
                 for goal in conditions {
                     self.env.register_trait_obligation(TraitObligation {
                         choices: context,
@@ -2692,11 +2937,105 @@ impl<'db> TyChecker<'db> {
             }
         }
 
+        if let Some(choices) = self.env.choices {
+            use super::super::trait_resolution::ChoiceEntry;
+            let start = outer_choices.map_or(0, |outer| outer.items(self.db).len());
+            let entries = &choices.items(self.db)[start..];
+            if entries.len() > 1
+                && entries
+                    .iter()
+                    .any(|entry| matches!(entry, ChoiceEntry::Provider(_)))
+            {
+                use super::super::trait_resolution::generation::closed_offers;
+
+                let mut claimed = rustc_hash::FxHashMap::default();
+                let mut conflict = None;
+                let mut exhausted = None;
+                for &entry in entries {
+                    let (families, provider) = match entry {
+                        ChoiceEntry::Impl(choice) => (
+                            crate::core::meta::derive_families(
+                                self.db,
+                                choice.implementation().trait_inst(self.db),
+                                self.env.scope(),
+                                self.env.assumptions(),
+                            )
+                            .into_iter()
+                            .collect(),
+                            false,
+                        ),
+                        ChoiceEntry::Provider(opening) => match closed_offers(self.db, opening) {
+                            Ok(families) => (families, true),
+                            Err(problem) => {
+                                exhausted = Some((opening, problem));
+                                break;
+                            }
+                        },
+                    };
+                    for family in families {
+                        // Two spellings of one family claim it once.
+                        let family = crate::core::meta::family_identity(self.db, family);
+                        if let Some(previous_provider) = claimed.insert(family, provider)
+                            && (previous_provider || provider)
+                        {
+                            conflict = Some(if previous_provider && provider {
+                                "one `with` header gives two derive providers for the same trait application"
+                            } else {
+                                "one `with` header gives a derive provider and a choice for the same trait application"
+                            });
+                        }
+                    }
+                }
+                let refused = exhausted.or_else(|| {
+                    conflict.map(|message| {
+                        let opening = entries
+                            .iter()
+                            .find_map(|entry| match entry {
+                                ChoiceEntry::Provider(opening) => Some(*opening),
+                                ChoiceEntry::Impl(_) => None,
+                            })
+                            .expect("provider-containing group");
+                        (opening, message)
+                    })
+                });
+                if let Some((opening, message)) = refused {
+                    self.env
+                        .generation_demands
+                        .refuse(opening.key(self.db).clone(), message);
+                    self.push_diag(BodyDiag::CompileTimePhase {
+                        primary: body_expr.span(self.body()).into(),
+                        message: message.into(),
+                        label: BodyDiag::REFUSED_OPENING_LABEL,
+                    });
+                    // An invalid opening supplies no candidates or requests.
+                    // In particular, do not check its body under a winning
+                    // provider or silently retry it under ordinary selection.
+                    self.env.effect_env_mut().pop_frame();
+                    self.env.choices = outer_choices;
+                    return ExprProp::invalid(self.db);
+                }
+            }
+        }
         if ambiguous_opening {
             // An operand with two meanings, or with arguments that name no
             // implementation, leaves the block's meaning open: its body is
             // not checked, so that it reports nothing the operand would have
-            // provided.
+            // provided. Preparation consumes demands before final
+            // diagnostics, so an invalid header must not let an unrelated
+            // provider execute first.
+            if let Some(opening) = self.env.choices.and_then(|choices| {
+                choices.items(self.db).iter().find_map(|entry| match entry {
+                    super::super::trait_resolution::ChoiceEntry::Provider(opening) => {
+                        Some(*opening)
+                    }
+                    super::super::trait_resolution::ChoiceEntry::Impl(_) => None,
+                })
+            }) {
+                self.env.generation_demands.refuse(
+                    opening.key(self.db).clone(),
+                    "ambiguous implementation operand in `with` header",
+                );
+            }
             self.env.effect_env_mut().pop_frame();
             self.env.choices = outer_choices;
             return ExprProp::invalid(self.db);
@@ -2813,9 +3152,14 @@ impl<'db> TyChecker<'db> {
             .into()
     }
 
-    /// Whether the `with` operand `operand`, written as `path`, names a value
-    /// visible here: a local binding or a value item.
-    fn with_operand_names_value(&self, path: PathId<'db>, operand: ExprId) -> bool {
+    /// The value that the `with` operand `operand`, written as `path`, names
+    /// here: a local binding or a visible value item. The span is the one of
+    /// its definition, when it has one.
+    fn with_operand_value(
+        &self,
+        path: PathId<'db>,
+        operand: ExprId,
+    ) -> Option<Option<DynLazySpan<'db>>> {
         if path.as_ident(self.db).is_some() {
             match resolve_ident_expr(
                 self.db,
@@ -2824,29 +3168,86 @@ impl<'db> TyChecker<'db> {
                 operand.span(self.body()).into(),
                 &LoweringContext::new(),
             ) {
-                ResolvedPathInBody::Binding(_) => true,
-                ResolvedPathInBody::Reso(value) => self.is_with_operand_value(&value),
-                ResolvedPathInBody::Diag(_)
+                ResolvedPathInBody::Binding(value) => Some(Some(value.def_span(&self.env))),
+                ResolvedPathInBody::Reso(value) if self.is_with_operand_value(&value) => {
+                    Some(value.name_span(self.db))
+                }
+                ResolvedPathInBody::Reso(_)
+                | ResolvedPathInBody::Diag(_)
                 | ResolvedPathInBody::NewBinding(_)
-                | ResolvedPathInBody::Invalid => false,
+                | ResolvedPathInBody::Invalid => None,
             }
         } else {
-            matches!(
-                crate::analysis::name_resolution::resolve_path(
-                    self.db,
-                    path,
-                    self.env.scope(),
-                    self.env.assumptions(),
-                    true,
-                ),
-                Ok(value) if self.is_with_operand_value(&value)
-                    && value.is_visible_as_written(
-                        self.db,
-                        path,
-                        self.viewer(MemberSite::Expr(operand)),
-                    )
-            )
+            match crate::analysis::name_resolution::resolve_path(
+                self.db,
+                path,
+                self.env.scope(),
+                self.env.assumptions(),
+                true,
+            ) {
+                Ok(value)
+                    if self.is_with_operand_value(&value)
+                        && value.is_visible_as_written(
+                            self.db,
+                            path,
+                            self.viewer(MemberSite::Expr(operand)),
+                        ) =>
+                {
+                    Some(value.name_span(self.db))
+                }
+                _ => None,
+            }
         }
+    }
+
+    /// Whether the `with` operand `operand`, written as `path`, names a value
+    /// visible here: a local binding or a value item.
+    fn with_operand_names_value(&self, path: PathId<'db>, operand: ExprId) -> bool {
+        self.with_operand_value(path, operand).is_some()
+    }
+
+    /// The derive provider type that the `with` operand `path` names here, and
+    /// the span of its definition: a visible type that a `Derive`
+    /// implementation can serve.
+    fn with_operand_provider_type(
+        &self,
+        path: PathId<'db>,
+        operand: ExprId,
+    ) -> Option<(TyId<'db>, Option<DynLazySpan<'db>>)> {
+        use super::super::trait_resolution::generation::provider_hints;
+        let (ty, alias_scope) = match crate::analysis::name_resolution::resolve_path(
+            self.db,
+            path,
+            self.env.scope(),
+            self.env.assumptions(),
+            false,
+        )
+        .ok()?
+        {
+            crate::analysis::name_resolution::PathRes::Ty(ty) => (ty, None),
+            crate::analysis::name_resolution::PathRes::TyAlias(alias, ty, _) => {
+                (ty, Some(alias.alias.scope()))
+            }
+            _ => return None,
+        };
+        let viewer = self.viewer(MemberSite::Expr(operand));
+        for scope in [alias_scope, ty.as_scope(self.db)].into_iter().flatten() {
+            if !viewer.sees(self.db, scope) {
+                return None;
+            }
+        }
+        let ty = normalize_ty(self.db, ty, self.env.scope(), self.env.assumptions());
+        matches!(
+            provider_hints(self.db, self.env.scope(), self.env.assumptions(), ty),
+            Ok(Some(_))
+        )
+        .then(|| {
+            (
+                ty,
+                ty.as_scope(self.db)
+                    .and_then(|scope| scope.name_span(self.db)),
+            )
+        })
     }
 
     fn check_call(&mut self, expr: ExprId, expr_data: &Expr<'db>) -> ExprProp<'db> {
@@ -4353,6 +4754,11 @@ impl<'db> TyChecker<'db> {
                     trait_goal,
                 ) {
                     GoalSatisfiability::Satisfied(solution) => solution,
+                    GoalSatisfiability::NeedsGeneration(request) if emit_diag => {
+                        self.env.generation_demands.request(self.db, request);
+                        self.push_diag(BodyDiag::unprepared_provider(span));
+                        return Err(Box::new(EffectPatternKey::Trait(pattern)));
+                    }
                     _ => {
                         if emit_diag {
                             self.push_diag(BodyDiag::WithEffectTraitUnsatisfied {
@@ -4906,6 +5312,9 @@ impl<'db> TyChecker<'db> {
             choices,
             trait_,
         );
+        self.env
+            .generation_demands
+            .requests(self.db, outcome.pending);
         outcome.result
     }
 
@@ -4971,6 +5380,9 @@ impl<'db> TyChecker<'db> {
                 }
             }
         };
+        self.env
+            .generation_demands
+            .requests(self.db, lowering_cx.take_generation_requests());
         match res {
             ResolvedPathInBody::Binding(binding) => {
                 let ty = self
@@ -6194,6 +6606,19 @@ impl<'db> TyChecker<'db> {
     /// Resolve a core::ops trait method for an operator on a given LHS type and
     /// optionally check the RHS against the inferred method parameter type.
     /// Returns the fully-instantiated function type and concrete trait instance.
+    /// Whether a `with` in scope asks a derive provider for `trait_def`.
+    fn provider_offers(&self, trait_def: Trait<'db>) -> bool {
+        self.env.choices.is_some_and(|choices| {
+            choices.items(self.db).iter().any(|entry| {
+                matches!(
+                    entry,
+                    super::super::trait_resolution::ChoiceEntry::Provider(opening)
+                        if opening.may_offer(self.db, trait_def)
+                )
+            })
+        })
+    }
+
     pub(super) fn check_ops_trait(
         &mut self,
         expr: ExprId,
@@ -6261,6 +6686,7 @@ impl<'db> TyChecker<'db> {
                         expr.span(self.body()).into(),
                         lhs_ty,
                         op,
+                        self.provider_offers(trait_def),
                     );
                     self.push_diag(diag);
                     return ExprProp::invalid(self.db);
@@ -6293,6 +6719,7 @@ impl<'db> TyChecker<'db> {
                         expr.span(self.body()).into(),
                         lhs_ty,
                         op,
+                        self.provider_offers(trait_def),
                     );
                     self.push_diag(diag);
                     return ExprProp::invalid(self.db);
@@ -6402,6 +6829,7 @@ impl<'db> TyChecker<'db> {
                         expr.span(self.body()).into(),
                         lhs_ty,
                         op,
+                        self.provider_offers(trait_def),
                     );
                     self.push_diag(diag);
                     return ExprProp::invalid(self.db);

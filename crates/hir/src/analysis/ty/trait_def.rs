@@ -564,11 +564,12 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
-) -> Selection<ResolvedImplInstance<'db>> {
+) -> Selection<'db, ResolvedImplInstance<'db>> {
     match resolve_trait_impl_instance_query(db, solve_cx, inst) {
         ImplSelection::Unique(resolved) => Selection::Unique(resolved),
         ImplSelection::Ambiguous => Selection::Ambiguous(IndexSet::new()),
         ImplSelection::NotFound => Selection::NotFound,
+        ImplSelection::NeedsGeneration(request) => Selection::NeedsGeneration(request),
     }
 }
 
@@ -576,7 +577,7 @@ pub(crate) fn resolve_ordinary_trait_impl_instance<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
-) -> Selection<ResolvedImplInstance<'db>> {
+) -> Selection<'db, ResolvedImplInstance<'db>> {
     let matched = ordinary_trait_impl_candidates(db, solve_cx, inst);
     match matched.len() {
         1 => Selection::Unique(*matched.iter().next().unwrap()),
@@ -702,6 +703,7 @@ pub(crate) fn ordinary_trait_impl_candidates<'db>(
 /// An implementation selection, without candidates for an ambiguous one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 enum ImplSelection<'db> {
+    NeedsGeneration(super::trait_resolution::generation::GenerationRequest<'db>),
     Unique(ResolvedImplInstance<'db>),
     Ambiguous,
     NotFound,
@@ -714,6 +716,10 @@ fn resolve_trait_impl_instance_query<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
 ) -> ImplSelection<'db> {
+    debug_assert!(
+        !super::visitor::collect_flags(db, inst).intersects(super::ty_def::TyFlags::HAS_VAR),
+        "selection received a goal with inference variables"
+    );
     let assumptions = solve_cx.assumptions();
     let norm_scope = solve_cx.normalization_scope_for_trait_inst(db, inst);
     let inst = normalize_trait_inst_preserving_validity(db, inst, norm_scope, assumptions);
@@ -738,6 +744,7 @@ fn resolve_trait_impl_instance_query<'db>(
         // owned by the caller through a fresh local table.
         Selection::Ambiguous(_) => ImplSelection::Ambiguous,
         Selection::NotFound => ImplSelection::NotFound,
+        Selection::NeedsGeneration(request) => ImplSelection::NeedsGeneration(request),
     }
 }
 
@@ -1110,7 +1117,7 @@ pub(crate) fn assoc_const_body_template_for_trait_inst<'db>(
     let resolved = match resolve_trait_impl_instance(db, solve_cx, inst) {
         Selection::Unique(resolved) => resolved,
         Selection::Ambiguous(_ambiguous) => return None,
-        Selection::NotFound => return None,
+        Selection::NotFound | Selection::NeedsGeneration(_) => return None,
     };
     selected_assoc_const_body_template(db, resolved, const_name)
 }
@@ -1476,6 +1483,9 @@ pub(crate) fn concrete_goal_output_mismatch<'db>(
             Selection::Unique(ordinary) => ordinary,
             Selection::Ambiguous(_) => return Some(NamedOutputMismatch::AmbiguousOrdinary),
             Selection::NotFound => return Some(NamedOutputMismatch::NoOrdinary),
+            // No choice is open here, so no provider is asked: the selection
+            // never waits for generated code.
+            Selection::NeedsGeneration(_) => return None,
         },
     };
     if ordinary.selected() == own.selected() && ordinary.instantiated() == own.instantiated() {
@@ -1527,8 +1537,8 @@ fn same_overlap_const<'db>(
         let mut evidence = UseEvidence::default();
         evidence.record_dispatch(goal, Some(proof));
         let mut const_ref = ConstRef::TraitConst { use_, evidence };
-        let missing = const_ref.record_bound_evidence(db, Some(choices));
-        if !missing.is_empty() {
+        let (refused, requests) = const_ref.record_bound_evidence(db, Some(choices));
+        if !refused.is_empty() || !requests.is_empty() {
             return None;
         }
         resolve_semantic_const_ref_with_policy(

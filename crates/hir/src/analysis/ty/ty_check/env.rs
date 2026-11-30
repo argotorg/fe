@@ -255,6 +255,11 @@ pub(crate) struct TyCheckEnv<'db> {
     operator_assigns: FxHashSet<ExprId>,
     covered_providers: FxHashSet<ExprId>,
     pub(super) named_impl_operands: FxHashSet<ExprId>,
+    pub(super) provider_openings:
+        Vec<super::super::trait_resolution::generation::ProviderOpening<'db>>,
+    /// The generation demands the checker met: its own refusals and the
+    /// requests that proofs and selections stopped on.
+    pub(super) generation_demands: super::super::trait_resolution::generation::GenerationDemands,
     /// The part of a projection's return shape each yield site grants.
     yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
 
@@ -469,6 +474,8 @@ impl<'db> TyCheckEnv<'db> {
             operator_assigns: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
             named_impl_operands: FxHashSet::default(),
+            provider_openings: Vec::new(),
+            generation_demands: Default::default(),
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
             path_applications: Vec::new(),
@@ -1878,6 +1885,11 @@ impl<'db> TyCheckEnv<'db> {
                 ),
             )
         };
+        let pending_proof = |span: DynLazySpan<'db>| {
+            super::super::diagnostics::FuncBodyDiag::from(
+                super::super::diagnostics::BodyDiag::unprepared_provider(span),
+            )
+        };
         let (db, scope) = (self.db, prober.scope);
         let refused_proof = |refused: RefusedGoal<'db>, span: DynLazySpan<'db>| match refused.reason
         {
@@ -1916,10 +1928,15 @@ impl<'db> TyCheckEnv<'db> {
         for (&expr, calls) in &mut self.place_entries {
             let solve_cx = solve_cx.with_choices(self.expr_choices[expr]);
             let mut codec_choice_failed = false;
+            let mut pending = false;
             let mut codec_deferred = false;
             for (index, callable) in calls.iter_mut().enumerate() {
                 *callable = callable.clone().fold_with(self.db, &mut prober);
                 let outcome = callable.record_evidence(self.db, solve_cx);
+                if let Some(request) = outcome.request() {
+                    pending = true;
+                    self.generation_demands.request(self.db, request);
+                }
                 if index > 0 {
                     use super::super::evidence::ProofOutcome;
                     match outcome {
@@ -1941,7 +1958,9 @@ impl<'db> TyCheckEnv<'db> {
                     }
                 }
                 // A storage entry's calls pass no effect arguments.
-                callable.record_bound_evidence(self.db, solve_cx, &[]);
+                let (_, requests) = callable.record_bound_evidence(self.db, solve_cx, &[]);
+                pending |= !requests.is_empty();
+                self.generation_demands.requests(self.db, requests);
                 callable.qualify_evidence(self.db, self.owner);
             }
             calls.codec_choice_failed = codec_choice_failed;
@@ -1949,6 +1968,10 @@ impl<'db> TyCheckEnv<'db> {
                 calls.codec_choices = solve_cx
                     .choices()
                     .map(|choices| choices.fold_with(self.db, &mut prober));
+            }
+            if pending {
+                diags.push(pending_proof(expr.span(self.body).into()));
+                continue;
             }
             if let Some(goal) = calls.locate.trait_inst()
                 && calls.locate.evidence().is_none()
@@ -1976,9 +1999,17 @@ impl<'db> TyCheckEnv<'db> {
                 _ => Vec::new(),
             };
             for callable in lowering.callables_mut() {
-                callable.record_evidence(self.db, solve_cx);
-                let refused = callable.record_bound_evidence(self.db, solve_cx, &effect_args);
+                let outcome = callable.record_evidence(self.db, solve_cx);
+                let (refused, bound_requests) =
+                    callable.record_bound_evidence(self.db, solve_cx, &effect_args);
                 callable.qualify_evidence(self.db, self.owner);
+                let pending = outcome.request().is_some() || !bound_requests.is_empty();
+                self.generation_demands
+                    .requests(self.db, outcome.request().into_iter().chain(bound_requests));
+                if pending {
+                    diags.push(pending_proof(expr.span(self.body).into()));
+                    continue;
+                }
                 if solve_cx.choices().is_some() {
                     for refused in refused {
                         diags.push(refused_proof(refused, expr.span(self.body).into()));
@@ -2002,16 +2033,23 @@ impl<'db> TyCheckEnv<'db> {
             };
             let solve_cx = solve_cx.with_choices(self.stmt_choices[stmt]);
             for call in &mut plan.calls {
-                call.callable.record_evidence(self.db, solve_cx);
+                let outcome = call.callable.record_evidence(self.db, solve_cx);
                 let effect_args: Vec<_> = call
                     .effect_args
                     .iter()
                     .map(|arg| arg.clone().fold_with(self.db, &mut prober))
                     .collect();
-                let refused = call
-                    .callable
-                    .record_bound_evidence(self.db, solve_cx, &effect_args);
+                let (refused, bound_requests) =
+                    call.callable
+                        .record_bound_evidence(self.db, solve_cx, &effect_args);
                 call.callable.qualify_evidence(self.db, self.owner);
+                let pending = outcome.request().is_some() || !bound_requests.is_empty();
+                self.generation_demands
+                    .requests(self.db, outcome.request().into_iter().chain(bound_requests));
+                if pending {
+                    diags.push(pending_proof(stmt.span(self.body).into()));
+                    continue;
+                }
                 if solve_cx.choices().is_some() {
                     for refused in refused {
                         diags.push(refused_proof(refused, stmt.span(self.body).into()));
@@ -2037,11 +2075,18 @@ impl<'db> TyCheckEnv<'db> {
                     use_.inst(),
                 );
                 evidence.record_dispatch(use_.inst(), outcome.evidence());
+                if let Some(request) = outcome.request() {
+                    self.generation_demands.request(self.db, request);
+                    diags.push(pending_proof(expr.span(self.body).into()));
+                    continue;
+                }
                 if choices.is_some() && evidence.dispatch_proof().is_none() {
                     diags.push(failed_proof(use_.inst(), expr.span(self.body).into()));
                 }
             }
-            for refused in const_ref.record_bound_evidence(self.db, choices) {
+            let (refused, requests) = const_ref.record_bound_evidence(self.db, choices);
+            self.generation_demands.requests(self.db, requests);
+            for refused in refused {
                 diags.push(refused_proof(refused, expr.span(self.body).into()));
             }
             const_ref.qualify_evidence(self.db, self.owner);
@@ -2126,6 +2171,8 @@ impl<'db> TyCheckEnv<'db> {
             inspected_places: self.inspected_places,
             covered_providers: self.covered_providers,
             named_impl_operands: self.named_impl_operands,
+            provider_openings: self.provider_openings,
+            generation_demands: self.generation_demands,
             expr_choices: self.expr_choices,
             const_refs: self.const_refs,
             pat_const_refs: self.pat_const_refs,

@@ -152,6 +152,49 @@ const HIDDEN: &str = "would be hidden";
 
 // ---- A provider reads authored text only, in an ingot ------------------------
 
+const SCOPED_READS_INHERENT: &str = "use core::derive::{Derive, DeriveInherent}
+use core::meta::{Record, Code, Item}
+trait Score { const fn score() -> u256 }
+struct SeedP {}
+impl DeriveInherent for SeedP {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote { pub const fn seed() -> u256 { 42 } }
+    }
+}
+struct Token {}
+impl Token with (SeedP)
+struct Pair {}
+struct A {}
+impl Derive<trait Score> for A {
+    const fn derive(_ record: Record) -> Code<Item> {
+        let n = Token::seed()
+        quote { const fn score() -> u256 { ${n} } }
+    }
+}
+const fn run() -> u256 { with (A) { Pair::score() } }
+";
+
+const INHERENT_READS_SCOPED: &str = "use core::derive::{Derive, DeriveInherent}
+use core::meta::{Record, Code, Item}
+trait Seed { const fn seed() -> u256 }
+struct Token {}
+struct B {}
+impl Derive<trait Seed> for B {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote { const fn seed() -> u256 { 42 } }
+    }
+}
+struct Make {}
+impl DeriveInherent for Make {
+    const fn derive(_ record: Record) -> Code<Item> {
+        let n = with (B) { Token::seed() }
+        quote { pub const fn run() -> u256 { ${n} } }
+    }
+}
+struct Pair {}
+impl Pair with (Make)
+";
+
 const INHERENT_READS_INHERENT: &str = "use core::derive::{Derive, DeriveInherent}
 use core::meta::{Record, Code, Item}
 struct SeedP {}
@@ -173,12 +216,22 @@ struct Pair {}
 impl Pair with (Make)
 ";
 
-/// Two written providers cannot read each other's generated output.
+/// The three ways one provider can read another's output give the same answer
+/// in an ingot as in a standalone file: refused, with the rule.
 #[test]
 fn a_provider_cannot_read_another_providers_output_in_an_ingot() {
-    let layout = Layout::new().ingot("app", &[], INHERENT_READS_INHERENT);
-    let cause = refused(&layout, "app");
-    assert!(cause.contains(PROVIDER_VIEW), "{cause}");
+    for (name, source) in [
+        ("scoped reads inherent header", SCOPED_READS_INHERENT),
+        ("inherent header reads scoped", INHERENT_READS_SCOPED),
+        (
+            "inherent header reads inherent header",
+            INHERENT_READS_INHERENT,
+        ),
+    ] {
+        let layout = Layout::new().ingot("app", &[], source);
+        let cause = refused(&layout, "app");
+        assert!(cause.contains(PROVIDER_VIEW), "{name}: {cause}");
+    }
 }
 
 /// A private helper of the dependency that wrote the provider stays available
@@ -317,6 +370,31 @@ impl DeriveInherent for Make {
 }
 pub struct Pair {}
 impl Pair with (Make)
+";
+    let layout = Layout::new()
+        .ingot("lib", &[], SEED_LIB)
+        .ingot("app", &[("lib", "lib")], app);
+    let prepared = accepted(&layout, "app");
+    assert_eq!(value(&prepared, "app", "run"), "42");
+    assert_eq!(errors(&prepared, "app"), "");
+}
+
+/// The same for a scoped provider.
+#[test]
+fn a_scoped_provider_reads_a_dependencys_generated_implementation() {
+    let app = "use core::derive::Derive
+use core::meta::{Record, Code, Item}
+use lib::{Seed, Token}
+pub trait Score { const fn score() -> u256 }
+pub struct Pair {}
+pub struct A {}
+impl Derive<trait Score> for A {
+    const fn derive(_ record: Record) -> Code<Item> {
+        let n = Token::seed()
+        quote { const fn score() -> u256 { ${n} } }
+    }
+}
+pub const fn run() -> u256 { with (A) { Pair::score() } }
 ";
     let layout = Layout::new()
         .ingot("lib", &[], SEED_LIB)
@@ -798,6 +876,108 @@ fn a_written_implementation_has_its_associated_type_for_a_provider() {
     let prepared = accepted(&layout, "app");
     assert_eq!(value(&prepared, "app", "seen_width"), "32");
     assert_eq!(errors(&prepared, "app"), "");
+}
+
+// ---- Whether an ingot is prepared does not depend on an unrelated item --------
+
+const GENERIC_ID_LIB: &str = "use core::derive::{Derive, DeriveInherent}
+use core::meta::{Record, Code, Item}
+pub struct EmitId {}
+impl DeriveInherent for EmitId {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote { pub const fn id<T>(_ t: own T) -> T { t } }
+    }
+}
+pub struct Marker {}
+impl Marker with (EmitId)
+";
+
+const WITH_ID_APP: &str = "use core::derive::Derive
+use core::meta::{Record, Code, Item}
+pub struct X {}
+pub trait Tr { const fn f(self) -> u256 }
+pub struct P {}
+impl Derive<trait Tr> for P {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote { const fn f(self) -> u256 { 3 } }
+    }
+}
+pub const fn run() -> u256 { with (P) { lib::Marker::id(X {}).f() } }
+CONTROL
+";
+
+/// A `with` block in the dependent opens a provider on a value that passes
+/// through a function the dependency generated. The block's demand exists only
+/// where the dependency's output is visible, so the dependent is prepared in a
+/// view that holds it.
+#[test]
+fn a_with_block_using_a_dependencys_generated_function_is_prepared() {
+    let app = WITH_ID_APP.replace("CONTROL", "");
+    let layout =
+        Layout::new()
+            .ingot("lib", &[], GENERIC_ID_LIB)
+            .ingot("app", &[("lib", "lib")], &app);
+    let prepared = accepted(&layout, "app");
+    assert_eq!(errors(&prepared, "app"), "");
+    assert_eq!(value(&prepared, "app", "run"), "3");
+}
+
+/// The same program with an unrelated `with` block beside it gives the same
+/// answer. Before, the unrelated block alone made the ingot be prepared.
+#[test]
+fn an_unrelated_with_block_does_not_change_whether_the_dependent_is_prepared() {
+    let control = "pub const fn control() -> u256 { with (P) { X {}.f() } }";
+    let app = WITH_ID_APP.replace("CONTROL", control);
+    let layout =
+        Layout::new()
+            .ingot("lib", &[], GENERIC_ID_LIB)
+            .ingot("app", &[("lib", "lib")], &app);
+    let prepared = accepted(&layout, "app");
+    assert_eq!(errors(&prepared, "app"), "");
+    assert_eq!(value(&prepared, "app", "run"), "3");
+    assert_eq!(value(&prepared, "app", "control"), "3");
+}
+
+/// Checking a body that opens a provider without preparing it says what is
+/// missing: a generated implementation. The label no longer claims a
+/// compile-time-only value is used at runtime.
+#[test]
+fn an_unprepared_scoped_provider_is_not_reported_as_a_runtime_context_error() {
+    use hir::analysis::diagnostics::DiagnosticVoucher;
+    let source = "use core::derive::Derive
+use core::meta::{Record, Code, Item}
+pub trait Tr { const fn f() -> u256 }
+pub struct P {}
+impl Derive<trait Tr> for P {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote { const fn f() -> u256 { 3 } }
+    }
+}
+pub struct X {}
+pub fn run() -> u256 { with (P) { X::f() } }
+";
+    let db = Layout::new().ingot("app", &[], source).db();
+    let file = db.workspace().get(&db, &url("app/src/lib.fe")).unwrap();
+    let run = db
+        .top_mod(file)
+        .all_funcs(&db)
+        .iter()
+        .copied()
+        .find(|f| f.name(&db).to_opt().is_some_and(|n| n.data(&db) == "run"))
+        .expect("run");
+    let (diagnostics, _) = hir::analysis::ty::ty_check::check_func_body(&db, run);
+    let pending = diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.to_complete(&db))
+        .find(|diagnostic| {
+            diagnostic
+                .message
+                .contains("prepared generated implementation")
+        })
+        .expect("the unprepared provider is reported");
+    let label = pending.sub_diagnostics[0].message.clone();
+    assert!(!label.contains("runtime context"), "{label}");
+    assert!(label.contains("generated"), "{label}");
 }
 
 // ---- A fragment from a dependency is checked where it is spliced -------------
@@ -4802,6 +4982,113 @@ unsafe impl StateIndex for Cells {
 }",
         "the generated implementation of `LaneCodec<u8>` for `CellLanes`",
     );
+}
+
+// ---- Scoped requests of several dependencies in one round ----------------------
+
+/// The dependency `gd` writes a function whose block opens a provider; the
+/// `fn write` is generic, so the request exists only for a concrete call.
+const BATCH_GD: &str = "use core::derive::Derive
+use core::meta::{Code, Item, Record}
+use std::evm::{SolArray, SolPacked}
+
+trait Gate {
+    fn code(_ value: u8) -> u8
+}
+pub struct Arg { value: u8 }
+impl Gate for Arg {
+    fn code(_ value: u8) -> u8 { value }
+}
+struct ProvideGate {}
+impl Derive<trait Gate> for ProvideGate {
+    const fn derive(_ record: Record) -> Code<Item> {
+        quote { fn code(_ value: u8) -> u8 { value ^ 1 } }
+    }
+}
+pub struct Elem<K, T> { pub value: u8 }
+impl<T: Gate> SolPacked for Elem<u8, T> {
+    const BITS: u256 = 8
+    fn from_packed(_ word: u256) -> Self {
+        Elem { value: T::code(word.downcast_truncate()) }
+    }
+    fn to_packed(own self) -> u256 { T::code(self.value) as u256 }
+}
+pub fn write<K>(array: mut SolArray<Elem<K, Arg>>) {
+    with (ProvideGate) { array[0] = Elem { value: 7 } }
+}
+pub const fn seed() -> u8 { 3 }
+";
+
+/// The dependency `dep` depends on `gd`, writes the same shape and reads a
+/// function of `gd` in its provider.
+const BATCH_DEP: &str = "use core::derive::Derive
+use core::meta::{Code, Item, Record}
+use std::evm::{SolArray, SolPacked}
+use gd::seed
+
+trait Gate2 {
+    fn code(_ value: u8) -> u8
+}
+pub struct Arg2 { value: u8 }
+impl Gate2 for Arg2 {
+    fn code(_ value: u8) -> u8 { value }
+}
+struct ProvideGate2 {}
+impl Derive<trait Gate2> for ProvideGate2 {
+    const fn derive(_ record: Record) -> Code<Item> {
+        let n = seed()
+        quote { fn code(_ value: u8) -> u8 { value ^ ${n} } }
+    }
+}
+pub struct Elem2<K, T> { pub value: u8 }
+impl<T: Gate2> SolPacked for Elem2<u8, T> {
+    const BITS: u256 = 8
+    fn from_packed(_ word: u256) -> Self {
+        Elem2 { value: T::code(word.downcast_truncate()) }
+    }
+    fn to_packed(own self) -> u256 { T::code(self.value) as u256 }
+}
+pub fn write2<K>(array: mut SolArray<Elem2<K, Arg2>>) {
+    with (ProvideGate2) { array[0] = Elem2 { value: 7 } }
+}
+";
+
+/// `app` calls both functions, so one round holds a request for each
+/// dependency, one of which depends on the other.
+#[test]
+fn dependency_demands_in_one_batch_do_not_depend_on_order() {
+    let head = "use std::evm::SolArray
+use gd::{Arg, Elem, write}
+use dep::{Arg2, Elem2, write2}
+";
+    let first =
+        "pub fn first(array: mut SolArray<Elem<u8, Arg>>) { write<u8>(array: mut array) }\n";
+    let second =
+        "pub fn second(array: mut SolArray<Elem2<u8, Arg2>>) { write2<u8>(array: mut array) }\n";
+    let mut requests = Vec::new();
+    for app in [
+        format!("{head}{first}{second}"),
+        format!("{head}{second}{first}"),
+    ] {
+        let layout = Layout::new()
+            .ingot("gd", &[], BATCH_GD)
+            .ingot("dep", &[("gd", "gd")], BATCH_DEP)
+            .ingot("app", &[("dep", "dep"), ("gd", "gd")], &app);
+        let prepared = accepted(&layout, "app");
+        for root in ["app", "dep", "gd"] {
+            assert_eq!(errors(&prepared, root), "", "{root}");
+        }
+        let mut found = prepared
+            .generation_inputs()
+            .requests(&prepared)
+            .iter()
+            .map(|request| format!("{request:?}"))
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), 2, "one request for each dependency");
+        found.sort();
+        requests.push(found);
+    }
+    assert_eq!(requests[0], requests[1]);
 }
 
 /// A package is prepared whatever its name is: only the embedded libraries
