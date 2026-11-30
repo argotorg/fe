@@ -865,10 +865,9 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
                 solve_cx.assumptions(),
             );
             if selected.has_param(db) || selected.has_var(db) {
-                declared
-            } else {
-                selected
+                return None;
             }
+            selected
         };
         Some((
             body,

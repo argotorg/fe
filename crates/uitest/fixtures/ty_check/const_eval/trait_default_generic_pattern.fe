@@ -1,0 +1,19 @@
+// A trait default typed by an associated type cannot be matched as a pattern
+// while its selection still names a parameter.
+trait Typed {
+    type X
+    const D: Self::X = 1 / 1
+}
+
+struct Wrap<T> {}
+
+impl<T> Typed for Wrap<T> {
+    type X = T
+}
+
+fn generic<T>(_ x: T) -> u256 {
+    match x {
+        Wrap<T>::D => 1
+        _ => 0
+    }
+}

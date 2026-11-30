@@ -1,0 +1,27 @@
+// A constant naming a trait default under abstract parameters is checked
+// without selecting the default, and evaluates once the parameters are
+// concrete.
+trait Typed {
+    type X
+    const D: Self::X = 1 / 1
+}
+
+struct Wrap<T> {}
+
+impl<T> Typed for Wrap<T> {
+    type X = T
+}
+
+struct Holder<T> {}
+
+impl<T: Copy> Holder<T> {
+    const USE: usize = {
+        let _ = Wrap<T>::D
+        1
+    }
+}
+
+#[test]
+fn constant_naming_default_evaluates() {
+    assert!(Holder<u8>::USE == 1)
+}
