@@ -17,7 +17,7 @@ use crate::{
         },
         trait_resolution::{
             ChosenImpl, ChosenImpls, GoalSatisfiability, PredicateListId, Selection,
-            match_chosen_header, match_header_args, match_header_args_possible,
+            header_may_be_open, match_chosen_header, match_header_args, match_header_args_possible,
         },
         ty_check::{BodyOwner, ConstRef},
     },
@@ -2121,11 +2121,25 @@ impl<'db> ImplementorId<'db> {
     }
 }
 
-/// Returns `true` if the given two implementors conflict.
+/// How two implementors conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImplConflict {
+    /// The headers name a common trait application.
+    Exact,
+    /// An unresolved associated type or constant keeps the headers from being
+    /// proved disjoint.
+    Possible,
+}
+
+/// Returns how the given two implementors conflict, if they do.
 ///
 /// This mirrors the legacy `Implementor`-based semantics:
 /// - instantiate both implementors with fresh vars and look for a common header;
 /// - then check that the merged constraints are satisfiable.
+///
+/// A header argument that holds an unresolved associated type or constant is
+/// compared as possibly any value, so the overlap check accepts at least every
+/// pair that selection can answer with both implementations.
 ///
 /// The constraints are solved in `scope`, where the implementation that is
 /// being checked is declared: every implementation visible to its package
@@ -2135,20 +2149,43 @@ pub(crate) fn does_impl_trait_conflict<'db>(
     scope: ScopeId<'db>,
     a: ImplementorId<'db>,
     b: ImplementorId<'db>,
-) -> bool {
+) -> Option<ImplConflict> {
     let mut table = UnificationTable::new(db);
     let a = table.instantiate_with_fresh_vars(a);
     let b = table.instantiate_with_fresh_vars(b);
 
-    if table.unify_for_overlap(a, b).is_err() {
-        return false;
-    }
+    let header = if table.unify_for_overlap(a, b).is_ok() {
+        ImplConflict::Exact
+    } else {
+        if !header_may_be_open(db, a.trait_(db)) && !header_may_be_open(db, b.trait_(db)) {
+            return None;
+        }
+        let assumptions = a
+            .constraints(db)
+            .merge(db, b.constraints(db))
+            .extend_all_bounds(db);
+        let head = |inst: TraitInstId<'db>| {
+            TraitInstId::new_simple(db, inst.def(db), inst.args(db).to_vec())
+        };
+        match match_header_args_possible(
+            db,
+            &mut table,
+            head(a.trait_(db)),
+            head(b.trait_(db)),
+            scope,
+            [assumptions; 2],
+        ) {
+            Err(_) => return None,
+            Ok(true) => ImplConflict::Possible,
+            Ok(false) => ImplConflict::Exact,
+        }
+    };
 
     let a_constraints = a.constraints(db);
     let b_constraints = b.constraints(db);
 
     if a_constraints.is_empty(db) && b_constraints.is_empty(db) {
-        return true;
+        return Some(header);
     }
 
     // Check if all constraints from both implementations would be satisfiable
@@ -2162,7 +2199,7 @@ pub(crate) fn does_impl_trait_conflict<'db>(
 
         match is_goal_satisfiable(db, solve_cx, constraint) {
             GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid => {
-                return false;
+                return None;
             }
             _ => {
                 // Constraint is satisfiable or needs more information, continue checking.
@@ -2170,7 +2207,7 @@ pub(crate) fn does_impl_trait_conflict<'db>(
         }
     }
 
-    true
+    Some(header)
 }
 
 /// The positional identity of a trait application. Associated equalities live

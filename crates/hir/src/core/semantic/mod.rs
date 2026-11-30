@@ -94,7 +94,8 @@ use crate::analysis::ty::effects::{
     EffectKeyKind, ResolvedEffectKey, place_effect_provider_param_index_map, resolve_effect_key,
 };
 use crate::analysis::ty::trait_def::{
-    ImplementorId, ImplementorOrigin, TraitInstId, does_impl_trait_conflict, impls_for_trait_def,
+    ImplConflict, ImplementorId, ImplementorOrigin, TraitInstId, does_impl_trait_conflict,
+    impls_for_trait_def,
 };
 use crate::analysis::ty::trait_lower::{
     TraitRefLowerError, collect_implementor_methods, collect_trait_impls, lower_impl_trait,
@@ -5021,6 +5022,7 @@ pub(crate) enum ImplTraitLowerError<'db> {
     Conflict {
         primary: ImplTrait<'db>,
         conflict: ImplTrait<'db>,
+        possible: bool,
     },
     KindMismatch {
         expected: Kind,
@@ -5128,7 +5130,8 @@ impl<'db> ImplTrait<'db> {
                 if cand_impl_trait == self {
                     continue;
                 }
-                if does_impl_trait_conflict(db, self.scope(), cand_view, implementor)
+                if let Some(conflict) =
+                    does_impl_trait_conflict(db, self.scope(), cand_view, implementor)
                     && !Self::impl_trait_conflict_is_sealed_marker_disjoint(
                         db,
                         cand_impl_trait,
@@ -5138,6 +5141,7 @@ impl<'db> ImplTrait<'db> {
                     return Err(ImplTraitLowerError::Conflict {
                         primary: cand_impl_trait,
                         conflict: self,
+                        possible: conflict == ImplConflict::Possible,
                     });
                 }
             }
@@ -5727,7 +5731,11 @@ impl<'db> ImplTrait<'db> {
                             diags.push(TraitLowerDiag::ExternalTraitForExternalType(self).into());
                         }
                     },
-                    ImplTraitLowerError::Conflict { primary, conflict } => {
+                    ImplTraitLowerError::Conflict {
+                        primary,
+                        conflict,
+                        possible,
+                    } => {
                         let local_impls = self.top_mod(db).ingot(db).all_impl_traits(db);
                         let primary_idx = local_impls.iter().position(|&item| item == primary);
                         let conflict_idx = local_impls.iter().position(|&item| item == conflict);
@@ -5739,6 +5747,7 @@ impl<'db> ImplTrait<'db> {
                                 TraitLowerDiag::ConflictTraitImpl {
                                     primary,
                                     conflict_with: conflict,
+                                    possible,
                                 }
                                 .into(),
                             );

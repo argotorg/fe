@@ -112,7 +112,9 @@ use super::{
     },
     generic_defaults::{GenericDefault, default_assumptions, generic_default},
     instantiate_trait_self,
-    trait_def::{SelectedConstBody, TraitInstId, selected_assoc_const_body_template},
+    trait_def::{
+        ImplementorOrigin, SelectedConstBody, TraitInstId, selected_assoc_const_body_template,
+    },
     trait_resolution::{
         ChosenImpls, GoalSatisfiability, PredicateListId, TraitSolveCompletion, TraitSolveCx,
         WellFormedness, check_goals_wf, check_trait_inst_wf_without_self, check_ty_wf,
@@ -3193,6 +3195,44 @@ impl<'db> TyChecker<'db> {
                 candidates.retain(|candidate| !self.has_dead_inference_keys(candidate));
                 let candidates = self.dedup_equivalent_trait_insts(candidates);
 
+                // A closed goal that two source-declared implementations
+                // still answer has no single implementation to select. A goal
+                // under a choice follows the agreement rule of its
+                // implementations, an unsaturated answer set does not prove
+                // two answers, and inference goals are still being decided.
+                if obligation.choices.is_none()
+                    && completion.is_saturated()
+                    && !flags.contains(TyFlags::HAS_VAR)
+                    && candidates.len() == 1
+                {
+                    let mut implementations = thin_vec::ThinVec::new();
+                    for solution in &ambiguous {
+                        if let ImplementorOrigin::Hir(impl_trait) =
+                            solution.value.implementor.origin(db)
+                            && !implementations.contains(&impl_trait)
+                        {
+                            implementations.push(impl_trait);
+                        }
+                    }
+                    if implementations.len() >= 2 {
+                        let required_by = match obligation.origin {
+                            env::TraitObligationOrigin::CallConstraint {
+                                callable_def,
+                                constraint_idx,
+                                ..
+                            } => self.call_constraint_diag_info(callable_def, constraint_idx),
+                            env::TraitObligationOrigin::GenericConfirmation => None,
+                        };
+                        self.push_diag(BodyDiag::AmbiguousTraitInst {
+                            primary: obligation.span.clone(),
+                            cands: candidates.into_iter().collect(),
+                            required_by,
+                            implementations,
+                        });
+                        return TraitObligationOutcome::Discharged;
+                    }
+                }
+
                 if let [solution] = candidates.as_slice()
                     && answers_complete_for_inference
                     && !goal.self_ty(db).has_var(db)
@@ -3218,6 +3258,7 @@ impl<'db> TyChecker<'db> {
                             primary: obligation.span.clone(),
                             cands: candidates.into_iter().collect(),
                             required_by,
+                            implementations: thin_vec::ThinVec::new(),
                         });
                         return TraitObligationOutcome::Discharged;
                     }
