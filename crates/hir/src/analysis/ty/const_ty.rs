@@ -2224,6 +2224,11 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
         CtfeError::RecursiveConst { .. } => InvalidCause::ConstEvalRecursiveConst { body, expr },
         CtfeError::NonConstCall { .. } => InvalidCause::ConstEvalNonConstCall { body, expr },
         CtfeError::InvalidBody { .. } => InvalidCause::Other,
+        CtfeError::BodyCheckFailed { diagnostic, .. } => InvalidCause::ConstEvalBodyCheck {
+            body,
+            expr,
+            diagnostic: *diagnostic,
+        },
         CtfeError::NotConstEvaluable { .. } => InvalidCause::ConstEvalUnsupported { body, expr },
         CtfeError::CalleeError { .. } => {
             unreachable!("root_ctfe_error must unwrap callee failures")
@@ -2272,6 +2277,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::InvalidProviderUse { origin }
         | CtfeError::NonConstCall { origin }
         | CtfeError::InvalidBody { origin }
+        | CtfeError::BodyCheckFailed { origin, .. }
         | CtfeError::DivisionByZero { origin }
         | CtfeError::ArithmeticOverflow { origin }
         | CtfeError::NegativeExponent { origin }

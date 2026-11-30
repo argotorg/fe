@@ -1215,6 +1215,10 @@ pub(crate) fn diag_from_invalid_cause<'db>(
             TyLowerDiag::ConstEvalRecursiveConst(expr.span(body).into()).into()
         }
 
+        InvalidCause::ConstEvalBodyCheck { diagnostic, .. } => {
+            TyLowerDiag::ConstEvalBodyCheck(diagnostic).into()
+        }
+
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),

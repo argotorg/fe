@@ -24,7 +24,7 @@ use crate::{
         ty::{
             adt_def::AdtRef,
             canonical::Canonical,
-            const_ty::LoweringContext,
+            const_ty::{LoweringContext, invalid_cause_from_eval_failure},
             corelib::resolve_core_trait,
             diagnostics::{
                 BodyDiag, FuncBodyDiag, TraitConstraintDiag, TyDiagCollection, TyLowerDiag,
@@ -38,7 +38,7 @@ use crate::{
             },
             ty_check::{
                 check_anon_const_body, check_body, const_body_ctfe_diags,
-                const_requirements::PathRequirements,
+                const_requirements::PathRequirements, failed_condition_diag,
             },
             ty_def::{PrimTy, TyBase, TyData, TyId},
             ty_error::{emit_invalid_ty_error, path_generic_arg_diags},
@@ -827,14 +827,11 @@ pub(crate) fn eval_msg_variant_selector<'db>(
         return None;
     }
 
-    match eval_body_owner_const(
-        db,
-        BodyOwner::AnonConstBody {
-            body,
-            expected: expected_ty,
-        },
-        GenericSubst::none(db),
-    ) {
+    let owner = BodyOwner::AnonConstBody {
+        body,
+        expected: expected_ty,
+    };
+    match eval_body_owner_const(db, owner, GenericSubst::none(db)) {
         EvalOutcome::Ready(value) => {
             if let SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
@@ -847,8 +844,16 @@ pub(crate) fn eval_msg_variant_selector<'db>(
                 None
             }
         }
-        EvalOutcome::Blocked(_) | EvalOutcome::Failed(_) => {
+        EvalOutcome::Blocked(_) => {
             diags.push(BodyDiag::ConstValueMustBeKnown(body.span().into()).into());
+            None
+        }
+        EvalOutcome::Failed(failure) => {
+            let cause = invalid_cause_from_eval_failure(db, owner, failure);
+            diags.push(
+                failed_condition_diag(db, body, cause)
+                    .unwrap_or_else(|| BodyDiag::ConstValueMustBeKnown(body.span().into()).into()),
+            );
             None
         }
     }

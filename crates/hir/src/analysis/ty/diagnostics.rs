@@ -8,10 +8,13 @@ use super::{
     ty_def::{BorrowKind, ConstAbort, Kind, TyData, TyId},
 };
 use crate::visitor::prelude::*;
-use crate::{analysis::HirAnalysisDb, hir_def::Trait};
 use crate::{analysis::diagnostics::DiagnosticVoucher, hir_def::PathId};
 use crate::{analysis::name_resolution::diagnostics::PathResDiag, hir_def::ItemKind};
 use crate::{analysis::ty::ty_check::EffectParamOwner, span::DynLazySpan};
+use crate::{
+    analysis::{HirAnalysisDb, semantic::SemanticDiagnosticId},
+    hir_def::Trait,
+};
 use crate::{
     core::hir_def::{
         CallableDef, CompBinOp, Enum, FieldIndex, FieldParent, Func, GenericParamOwner, IdentId,
@@ -312,6 +315,9 @@ pub enum TyLowerDiag<'db> {
     ConstEvalStepLimitExceeded(DynLazySpan<'db>),
     ConstEvalRecursionLimitExceeded(DynLazySpan<'db>),
     ConstEvalRecursiveConst(DynLazySpan<'db>),
+    /// Evaluation reached a body that fails its semantic analysis: the
+    /// analysis's own diagnostic.
+    ConstEvalBodyCheck(SemanticDiagnosticId<'db>),
     TypeLoweringCycle(DynLazySpan<'db>),
     TypeNormalizationLimit(DynLazySpan<'db>),
 
@@ -482,6 +488,7 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalStepLimitExceeded(_) => 26,
             Self::ConstEvalRecursionLimitExceeded(_) => 27,
             Self::ConstEvalRecursiveConst(_) => 37,
+            Self::ConstEvalBodyCheck(_) => 96,
             Self::TypeLoweringCycle(_) => 38,
             Self::TypeNormalizationLimit(_) => 58,
             Self::MixedRefSelfPrefixWithExplicitType { .. } => 28,
@@ -850,7 +857,7 @@ pub enum BodyDiag<'db> {
     ConstRequirementNotSatisfied {
         primary: DynLazySpan<'db>,
         predicate: DynLazySpan<'db>,
-        reason: crate::analysis::ty::ty_check::RequirementFailure,
+        reason: crate::analysis::ty::ty_check::RequirementFailure<'db>,
         /// The failing type, when only inference gives it at `primary`, so
         /// that nothing written there shows it.
         inferred: Option<TyId<'db>>,

@@ -19,7 +19,7 @@ use crate::analysis::{
             TyLowerDiag, VariadicIssue,
         },
         trait_def::TraitInstId,
-        ty_check::{EffectParamOwner, RecordLike},
+        ty_check::{EffectParamOwner, EvaluationStop, RecordLike, RequirementFailure},
         ty_def::{BorrowKind, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
         ty_lower::collect_generic_params,
     },
@@ -165,10 +165,9 @@ fn format_type_mismatch_message<'db>(
     format!("expected `{expected_plain}`, but `{given_plain}` is given")
 }
 
-impl crate::analysis::ty::ty_check::RequirementFailure {
+impl RequirementFailure<'_> {
     /// Why the requirement does not hold, as the use's label says it.
     pub(crate) fn message(self) -> &'static str {
-        use crate::analysis::ty::ty_check::EvaluationStop;
         match self {
             Self::False => "condition evaluated to `false`",
             Self::Recursive => "recursive const requirement cannot establish itself",
@@ -183,6 +182,9 @@ impl crate::analysis::ty::ty_check::RequirementFailure {
                 "constant evaluation exceeded its recursion limit"
             }
             Self::Evaluation(EvaluationStop::RecursiveConst) => "recursive constant evaluation",
+            Self::Evaluation(EvaluationStop::BodyCheck(_)) => {
+                "constant evaluation runs a body that fails its analysis"
+            }
             Self::NotEstablished => {
                 "condition could not be established; the predicate must be a well-formed, \
                  evaluable bool"
@@ -2912,6 +2914,8 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::ConstEvalBodyCheck(diagnostic) => diagnostic.to_complete(db),
+
             Self::TypeLoweringCycle(span) => primary_diag(
                 Severity::Error,
                 "cycle detected while resolving this type",
@@ -3953,14 +3957,33 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 reason,
                 inferred,
             } => {
-                let mut diag = const_requirement_diag(
-                    severity,
-                    primary,
-                    predicate,
-                    reason.message(),
-                    error_code,
-                    db,
-                );
+                let mut diag = match reason {
+                    // The body evaluation ran reports its own error, which
+                    // the use reveals.
+                    RequirementFailure::Evaluation(EvaluationStop::BodyCheck(fault)) => {
+                        let mut diag = revealed_const_fault(
+                            db,
+                            &TyLowerDiag::ConstEvalBodyCheck(*fault).into(),
+                            reason.message(),
+                            primary,
+                            error_code,
+                        );
+                        diag.sub_diagnostics.push(SubDiagnostic::new(
+                            LabelStyle::Secondary,
+                            "required by this predicate".to_string(),
+                            predicate.resolve(db),
+                        ));
+                        diag
+                    }
+                    _ => const_requirement_diag(
+                        severity,
+                        primary,
+                        predicate,
+                        reason.message(),
+                        error_code,
+                        db,
+                    ),
+                };
                 if let Some(ty) = inferred {
                     diag.notes.push(format!(
                         "the type `{}` is inferred here",

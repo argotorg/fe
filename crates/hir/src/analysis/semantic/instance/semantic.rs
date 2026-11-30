@@ -1115,6 +1115,17 @@ fn invalid_size_diagnostic<'db>(
     ty: TyId<'db>,
     error: RuntimeSizeError<'db>,
 ) -> SemanticDiagnosticId<'db> {
+    // The fault of an evaluation that reached this body's own check, or that
+    // is already an invalid size, is this body's fault as it stands. Wrapping
+    // it would grow it on each pass of the check's fixpoint.
+    if let RuntimeSizeError::InvalidType(InvalidCause::ConstEvalBodyCheck {
+        diagnostic: fault, ..
+    }) = &error
+        && (fault.diag(db).instance == instance
+            || fault.diag(db).kind == SemanticDiagnosticKind::InvalidConcreteType)
+    {
+        return *fault;
+    }
     let subject = match span {
         SemanticDiagnosticSpan::LocalSourceOrBody { .. } => "value",
         _ => "operation",
@@ -1133,6 +1144,22 @@ fn invalid_size_diagnostic<'db>(
         ),
         RuntimeSizeError::UnavailableConcrete => {
             "concrete type size could not be determined".to_string()
+        }
+        // The evaluated body's own error, with its labels.
+        RuntimeSizeError::InvalidType(InvalidCause::ConstEvalBodyCheck {
+            diagnostic: fault,
+            ..
+        }) => {
+            let fault = fault.diag(db);
+            let message = fault.kind.header(db, fault.instance);
+            diagnostic.push_secondary(
+                format!("{message}: {}", fault.primary.message),
+                fault.primary.span.clone(),
+            );
+            diagnostic
+                .secondaries
+                .extend(fault.secondaries.iter().cloned());
+            message
         }
         RuntimeSizeError::InvalidType(cause) => match cause.const_eval_fault() {
             Some((body, expr, message)) => {

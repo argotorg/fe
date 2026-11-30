@@ -713,6 +713,86 @@ mod tests {
         );
     }
 
+    /// Everything a compilation of the root reports, formatted.
+    fn reported(db: &DriverDataBase, root_url: &Url) -> String {
+        let diagnostics = collect(db, root_url);
+        format!(
+            "{}{}{}",
+            diagnostics.hir.format_diags(db),
+            diagnostics.dependencies.format(db),
+            db.format_complete_diagnostics(&diagnostics.mir)
+        )
+    }
+
+    // Compile-time evaluation runs only bodies that pass their analysis,
+    // wherever the constant is used: each `const fn` here passes type
+    // checking and moves a value twice, and the root reaches it only by
+    // evaluating it.
+    #[test]
+    fn evaluated_const_fn_is_checked() {
+        let token = "pub struct Token { id: usize }\nconst fn take(_ token: own Token) {}\nconst fn moves_twice() -> usize {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n    1\n}\n";
+        let uses = [
+            (
+                "a type",
+                "pub const BAD: usize = moves_twice()\n",
+                "use dep::BAD\n",
+                "fn root() -> usize {\n    let a: [u256; BAD] = [7]\n    0\n}\n",
+                "move conflict in `fn moves_twice`",
+            ),
+            (
+                "a const predicate",
+                "const fn holds(_ n: usize) -> bool { moves_twice() == n }\npub fn guarded<const N: usize>() -> usize where holds(N) { N }\n",
+                "use dep::guarded\n",
+                "fn root() -> usize { guarded<1>() }\n",
+                "move conflict in `fn moves_twice`",
+            ),
+            (
+                "a generic type",
+                "const fn spend(_ token: own Token) -> usize { token.id }\nconst fn spends_twice(_ n: usize) -> usize {\n    let token = Token { id: n }\n    spend(token) + spend(token)\n}\npub fn len<const N: usize>(_ a: [u8; spends_twice(N)]) -> usize { N }\n",
+                "use dep::len\n",
+                "fn root() -> usize { len<1>([0, 0]) }\n",
+                "move conflict in `fn spends_twice`",
+            ),
+            // A generic caller's use evaluates the predicate as far as the
+            // caller's parameters allow, here to `moves_twice()`.
+            (
+                "a generic caller's const predicate",
+                "pub fn guarded<const N: usize>() -> usize where { moves_twice() == 1 || N == 0 } { N }\n",
+                "use dep::guarded\n",
+                "fn root<const N: usize>() -> usize { guarded<N>() }\n",
+                "move conflict in `fn moves_twice`",
+            ),
+            (
+                "a selector",
+                "pub const fn selector() -> u32 {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n    1\n}\n",
+                "use dep::selector\n",
+                "msg ProbeMsg {\n    #[selector = selector()]\n    Ping {},\n}\npub contract Probed {\n    recv ProbeMsg {\n        Ping {} {}\n    }\n}\n",
+                "move conflict in `fn selector`",
+            ),
+        ];
+        let missed: Vec<_> = uses
+            .iter()
+            .flat_map(|(through, declaration, import, root, error)| {
+                let in_dependency = db_with_source_dependency(
+                    &format!("{import}{root}"),
+                    "dep",
+                    &format!("{token}{declaration}"),
+                );
+                let in_root =
+                    db_with_source_dependency(&format!("{token}{declaration}{root}"), "dep", "");
+                [
+                    (format!("{through} in a dependency"), in_dependency, error),
+                    (format!("{through} in the root"), in_root, error),
+                ]
+            })
+            .filter_map(|(through, (db, root_url), error)| {
+                let reported = reported(&db, &root_url);
+                (!reported.contains(error)).then(|| format!("{through}:\n{reported}"))
+            })
+            .collect();
+        assert!(missed.is_empty(), "not checked through {missed:#?}");
+    }
+
     // A dependency whose implementation of its trait for the EVM root effect
     // passes type checking and moves a value twice.
     const ROOT_EFFECT_MOVES_TWICE: &str = "use std::evm::Evm\npub trait Probe {\n    fn probe(self) -> u256\n}\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\nimpl Probe for Evm {\n    fn probe(self) -> u256 {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        0\n    }\n}\n";

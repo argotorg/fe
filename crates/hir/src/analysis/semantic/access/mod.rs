@@ -317,7 +317,7 @@ pub fn projection_component_spaces<'db>(
 // A projection's check reads its projection callees' result spaces, so
 // recursion through projections, which the check rejects, is a cycle.
 #[salsa::tracked(cycle_initial = body_check_cycle_initial)]
-fn body_check<'db>(
+pub(crate) fn body_check<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> SemanticAccessCheckResult<'db> {

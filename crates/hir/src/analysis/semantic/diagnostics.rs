@@ -221,7 +221,11 @@ impl DiagnosticVoucher for SemanticDiagnostic<'_> {
 }
 
 impl SemanticDiagnosticKind {
-    fn header<'db>(self, db: &'db dyn HirAnalysisDb, instance: SemanticInstance<'db>) -> String {
+    pub(crate) fn header<'db>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        instance: SemanticInstance<'db>,
+    ) -> String {
         let name = checker_name(db, instance);
         let item = match instance.key(db).owner(db) {
             BodyOwner::Const(_) => format!("const {name}"),

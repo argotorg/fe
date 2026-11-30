@@ -117,10 +117,10 @@ use crate::analysis::semantic::SemanticCodeRegionRef;
 use crate::analysis::semantic::{
     BinaryOp, BlockedInfo, ConstDependency, ConstUsePolicy, CtfeConfig, CtfeError,
     EffectProviderSubst, EvalFailure, EvalOutcome, GenericSubst, ImplEnv, Overflow,
-    RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstance,
-    SemanticInstanceKey, UnaryOp, const_computation_for_instance, describe_const_computation,
-    eval_body_owner_const, eval_const_instance, reify_runtime_const_for_ty,
-    runtime_size_bytes_with_source,
+    RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticDiagnosticId,
+    SemanticInstance, SemanticInstanceKey, UnaryOp, const_computation_for_instance,
+    describe_const_computation, eval_body_owner_const, eval_const_instance,
+    reify_runtime_const_for_ty, runtime_size_bytes_with_source,
 };
 use crate::analysis::ty::ty_def::{ClosureDef, ClosureTy, TyBase, TyData};
 use crate::analysis::ty::{

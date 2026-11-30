@@ -44,7 +44,7 @@ use super::{
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::PathRes,
-    semantic::int_const,
+    semantic::{SemanticDiagnosticId, int_const},
     ty::{
         adt_def::AdtRef,
         provider::AddressSpace,
@@ -1881,6 +1881,14 @@ pub enum InvalidCause<'db> {
         expr: ExprId,
     },
 
+    /// Evaluation reached a body that fails its semantic analysis, which
+    /// `diagnostic` reports.
+    ConstEvalBodyCheck {
+        body: Body<'db>,
+        expr: ExprId,
+        diagnostic: SemanticDiagnosticId<'db>,
+    },
+
     /// Lowering this type re-entered itself (a `lower_hir_ty` salsa cycle
     /// that converged without resolving). Most cyclic shapes are caught by
     /// dedicated checks (alias cycles, recursive types, cyclic trait
@@ -2004,6 +2012,11 @@ impl<'db> InvalidCause<'db> {
             InvalidCause::ConstEvalRecursiveConst { body, expr } => {
                 Some((*body, *expr, "recursive constant definition".to_string()))
             }
+            InvalidCause::ConstEvalBodyCheck { body, expr, .. } => Some((
+                *body,
+                *expr,
+                "evaluated body fails its analysis".to_string(),
+            )),
             _ => None,
         }
     }
@@ -2092,6 +2105,7 @@ impl InvalidCause<'_> {
                 "ConstEvalRecursionLimitExceeded".into()
             }
             InvalidCause::ConstEvalRecursiveConst { .. } => "ConstEvalRecursiveConst".into(),
+            InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
         }
