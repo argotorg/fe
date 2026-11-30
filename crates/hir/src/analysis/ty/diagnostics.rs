@@ -1350,6 +1350,9 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         cands: ThinVec<TraitInstId<'db>>,
         required_by: Option<CallConstraintDiagInfo<'db>>,
+        /// The source-declared implementations that answer a closed goal.
+        /// Empty where the candidates are not implementations.
+        implementations: ThinVec<ImplTrait<'db>>,
     },
 
     InvisibleAmbiguousTrait {
@@ -1879,6 +1882,7 @@ pub enum TraitLowerDiag<'db> {
     ConflictTraitImpl {
         primary: ImplTrait<'db>,
         conflict_with: ImplTrait<'db>,
+        possible: bool,
     },
     ExternalTraitForExternalType(ImplTrait<'db>),
     UnsafeLocalBoundBlanketImpl(ImplTrait<'db>),
