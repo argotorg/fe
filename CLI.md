@@ -8,6 +8,13 @@ It is not a stability guarantee.
 ### Global options
 
 - `--color <auto|always|never>`: controls colored output (default: `auto`).
+- `--resolver-workers <N>`: maximum concurrent dependency resource loads on native
+  targets (positive integer; default: `4`). Use `1` for serial loading. This is
+  separate from `fe test --jobs`, which controls test execution. The option can
+  appear before or after the subcommand, e.g. `fe check --resolver-workers 6 .`.
+  An explicit option overrides `FE_RESOLVER_MAX_CONCURRENCY`; without it, a positive
+  integer in that environment variable overrides the default. Invalid or zero
+  environment values fall back to `4`. WASM retains synchronous resolution.
 
 ### Unstable developer tracing
 
@@ -78,6 +85,16 @@ Trace bundles currently use schema v2, and attribution details use schema
 details are an experimental implementation detail with no compatibility
 guarantees. They may change or disappear, so regenerate older experimental
 outputs rather than relying on compatibility.
+
+### Dependency resolution concurrency
+
+Native builds start workers on demand for independent dependencies, up to four
+by default. If the OS refuses to start a worker, resolution continues with the
+available workers or on the calling thread. Set `FE_RESOLVER_MAX_CONCURRENCY` to
+a positive integer to change the limit. Use `1` for serial loading.
+Unset, invalid, or zero values use the default. Graph construction and diagnostics
+retain priority order regardless of worker completion order. WebAssembly targets
+continue to use synchronous resolution.
 
 ### Output streams
 
