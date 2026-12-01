@@ -244,6 +244,10 @@ pub struct Options {
     /// Control colored output (auto, always, never).
     #[arg(long, global = true, value_enum, default_value = "auto")]
     pub color: ColorChoice,
+    /// Maximum concurrent dependency loads (default: 4; 1 loads serially).
+    /// Overrides FE_RESOLVER_MAX_CONCURRENCY. Does not control test execution jobs.
+    #[arg(long, global = true, value_name = "N")]
+    pub resolver_workers: Option<std::num::NonZeroUsize>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -831,6 +835,7 @@ fn main() {
     run(&opts);
 }
 pub fn run(opts: &Options) {
+    driver::resolution::set_worker_limit(opts.resolver_workers);
     let preference = match opts.color {
         ColorChoice::Auto => common::color::ColorPreference::Auto,
         ColorChoice::Always => common::color::ColorPreference::Always,
@@ -1596,5 +1601,38 @@ mod tests {
     #[test]
     fn native_host_cfg_matches_platform_host() {
         assert_eq!(cfg!(native_host), Platform::host().is_some());
+    }
+}
+
+#[cfg(test)]
+mod resolver_worker_options_tests {
+    use super::*;
+
+    #[test]
+    fn resolver_workers_is_global_and_requires_a_positive_integer() {
+        let default = Options::try_parse_from(["fe", "check", "."]).unwrap();
+        assert_eq!(default.resolver_workers, None);
+        for workers in 1..=6 {
+            let count = workers.to_string();
+            for args in [
+                vec!["fe", "--resolver-workers", &count, "check", "."],
+                vec!["fe", "check", ".", "--resolver-workers", &count],
+            ] {
+                let options = Options::try_parse_from(args).unwrap();
+                assert_eq!(options.resolver_workers.unwrap().get(), workers);
+            }
+        }
+        for value in ["0", "-1", "bad", "18446744073709551616"] {
+            assert!(Options::try_parse_from(["fe", "check", "--resolver-workers", value]).is_err());
+        }
+    }
+
+    #[test]
+    fn resolver_workers_and_test_jobs_are_independent() {
+        let options =
+            Options::try_parse_from(["fe", "test", "--resolver-workers", "2", "--jobs", "6"])
+                .unwrap();
+        assert_eq!(options.resolver_workers.unwrap().get(), 2);
+        assert!(matches!(options.command, Command::Test { jobs: 6, .. }));
     }
 }

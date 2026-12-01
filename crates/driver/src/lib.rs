@@ -6,10 +6,12 @@ pub mod diagnostics;
 pub mod files;
 mod ingot_handler;
 pub mod project_target;
+pub mod resolution;
 
 pub use common::dependencies::DependencyTree;
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use camino::Utf8PathBuf;
 use common::{
@@ -25,29 +27,40 @@ use smol_str::SmolStr;
 
 use hir::analysis::core_requirements;
 use hir::hir_def::TopLevelMod;
+#[cfg(not(target_arch = "wasm32"))]
+use resolver::graph::AsyncGraphResolverImpl;
+#[cfg(target_arch = "wasm32")]
+use resolver::graph::GraphResolverImpl;
 pub use resolver::workspace::{ExpandedWorkspaceMember, expand_workspace_members};
 use resolver::{
     files::FilesResolutionDiagnostic,
     git::{GitDescription, GitResolver},
-    graph::{GraphResolver, GraphResolverImpl},
+    graph::GraphResolver,
     ingot::{IngotDescriptor, IngotResolutionError, IngotResolverImpl, RemoteProgress},
 };
 use url::Url;
 
-struct LoggingProgress;
+#[derive(Default)]
+struct LoggingProgress {
+    started_at: HashMap<GitDescription, Instant>,
+}
 
 impl RemoteProgress for LoggingProgress {
     fn start(&mut self, description: &GitDescription) {
+        self.started_at.insert(description.clone(), Instant::now());
         tracing::info!(target: "resolver", "Resolving remote dependency {}", description);
     }
 
-    fn success(&mut self, _description: &GitDescription, ingot_url: &Url) {
-        tracing::info!(target: "resolver", "Resolved {}", ingot_url);
+    fn success(&mut self, description: &GitDescription, ingot_url: &Url) {
+        let elapsed = self.started_at.remove(description).map(|at| at.elapsed());
+        tracing::info!(target: "resolver", ?elapsed, "Resolved {}", ingot_url);
     }
 
     fn error(&mut self, description: &GitDescription, error: &IngotResolutionError) {
+        let elapsed = self.started_at.remove(description).map(|at| at.elapsed());
         tracing::warn!(
             target: "resolver",
+            ?elapsed,
             "Failed to resolve {}: {}",
             description,
             error
@@ -57,7 +70,7 @@ impl RemoteProgress for LoggingProgress {
 
 fn ingot_resolver(remote_checkout_root: Utf8PathBuf) -> IngotResolverImpl {
     let git_resolver = GitResolver::new(remote_checkout_root);
-    IngotResolverImpl::new(git_resolver).with_progress(Box::new(LoggingProgress))
+    IngotResolverImpl::new(git_resolver).with_progress(Box::new(LoggingProgress::default()))
 }
 
 pub fn init_ingot(db: &mut DriverDataBase, ingot_url: &Url) -> bool {
@@ -252,6 +265,15 @@ fn init_ingot_graph(db: &mut DriverDataBase, ingot_url: &Url) -> bool {
     let checkout_root = remote_checkout_root(ingot_url);
     db.dependency_graph().register_root_ingot(db, ingot_url);
     let mut handler = IngotHandler::new(db);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut ingot_graph_resolver = {
+        let checkout_root_for_workers = checkout_root.clone();
+        AsyncGraphResolverImpl::new(move || ingot_resolver(checkout_root_for_workers.clone()))
+            .with_max_concurrency(resolution::worker_limit())
+    };
+
+    #[cfg(target_arch = "wasm32")]
     let mut ingot_graph_resolver = GraphResolverImpl::new(ingot_resolver(checkout_root));
 
     // The root can fail to resolve, for example when its directory does not exist or was
