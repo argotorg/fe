@@ -70,7 +70,7 @@ pub(super) use expr::TraitOps;
 use num_traits::ToPrimitive;
 pub use owner::BodyOwner;
 pub use owner::EffectParamOwner;
-use std::{iter, sync::Arc};
+use std::{collections::BTreeMap, iter, sync::Arc};
 pub use stmt::{ForLoopCall, ForLoopPlan, ForLoopStep};
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1484,7 +1484,7 @@ fn typed_body_for_bodyless_func<'db>(
         covered_providers: FxHashSet::default(),
         const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
-        semantic_expr_lowering: SecondaryMap::new(),
+        semantic_expr_lowering: BTreeMap::new(),
         record_init_lowering: SecondaryMap::new(),
         closure_infos: SecondaryMap::new(),
         resolved_field_index: SecondaryMap::new(),
@@ -2987,7 +2987,7 @@ impl<'db> TyChecker<'db> {
             equality.expected = self.normalize_ty(equality.expected);
             equalities.push(equality);
         }
-        let mut literals = std::collections::BTreeMap::new();
+        let mut literals = BTreeMap::new();
         let mut collect = |this: &mut Self, keys: Vec<InferenceKey<'db>>| {
             for key in keys {
                 if let Some(TyVarSort::String {
@@ -4866,7 +4866,7 @@ mod typed_body_tables {
         pub(super) covered_providers: FxHashSet<ExprId>,
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
         pub(super) value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
-        pub(super) semantic_expr_lowering: SecondaryMap<ExprId, Option<SemanticExprLowering<'db>>>,
+        pub(super) semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
         pub(super) record_init_lowering: SecondaryMap<ExprId, Option<RecordInitLowering<'db>>>,
         pub(super) closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
         pub(super) resolved_field_index: SecondaryMap<ExprId, Option<u16>>,
@@ -5264,7 +5264,7 @@ impl<'db> TypedBody<'db> {
         for value_path in self.tables.value_path_refs.values().flatten() {
             value_path.visit_with(visitor);
         }
-        for lowering in self.tables.semantic_expr_lowering.values().flatten() {
+        for lowering in self.tables.semantic_expr_lowering.values() {
             lowering.visit_with(visitor);
         }
         for lowering in self.tables.record_init_lowering.values().flatten() {
@@ -5333,7 +5333,6 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .for_each(|path| *path = (*path).fold_with(db, folder));
         this.semantic_expr_lowering
             .values_mut()
-            .flatten()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(db, folder));
         this.record_init_lowering
             .values_mut()
@@ -5410,7 +5409,6 @@ impl<'db> TypedBody<'db> {
         for callable in tables
             .semantic_expr_lowering
             .values_mut()
-            .flatten()
             .flat_map(SemanticExprLowering::callables_mut)
         {
             callable.bind_evidence(db, bound);
@@ -5801,7 +5799,7 @@ impl<'db> TypedBody<'db> {
     }
 
     pub fn semantic_expr_lowering(&self, expr: ExprId) -> Option<&SemanticExprLowering<'db>> {
-        self.tables.semantic_expr_lowering[expr].as_ref()
+        self.tables.semantic_expr_lowering.get(&expr)
     }
 
     pub fn record_init_lowering(&self, expr: ExprId) -> Option<RecordInitLowering<'db>> {
@@ -7388,7 +7386,7 @@ impl<'db> TypedBody<'db> {
             covered_providers: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
-            semantic_expr_lowering: SecondaryMap::new(),
+            semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),
             resolved_field_index: SecondaryMap::new(),
@@ -8313,7 +8311,7 @@ fn target() -> u256 {
             })
             .expect("target call");
         assert!(incomplete.semantic_expr_lowering(call).is_some());
-        incomplete.tables_mut().semantic_expr_lowering[call] = None;
+        incomplete.tables_mut().semantic_expr_lowering.remove(&call);
 
         assert_eq!(
             incomplete.smir_lowering_readiness(&db),

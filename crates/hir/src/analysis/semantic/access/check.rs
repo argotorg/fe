@@ -2882,7 +2882,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
         // instance numbers its effects.
         if let SemOrigin::Expr(expr) = origin
             && !self.provisional
-            && let Some(Some(site)) = self.instance.call_sites(self.db).get(expr.index())
+            && let Some(site) = self.instance.call_sites(self.db).get(&expr)
         {
             for ((effect, _), name) in effects.iter().zip([&lhs, &rhs]) {
                 if let Some(EffectArg::With(source)) = site

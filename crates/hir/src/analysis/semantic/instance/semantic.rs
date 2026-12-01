@@ -72,7 +72,7 @@ use crate::{
 use common::{compilation::Target, indexmap::IndexMap};
 use indexmap::IndexSet;
 use salsa::SalsaValue;
-use std::cell::LazyCell;
+use std::{cell::LazyCell, collections::BTreeMap};
 use thin_vec::ThinVec;
 
 use super::{
@@ -268,14 +268,14 @@ pub(crate) enum RefinedInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 struct CallSiteFinalizationData<'db> {
-    call_sites: Vec<Option<CallSiteLowering<'db>>>,
+    call_sites: BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: Vec<Option<ForLoopCallSites<'db>>>,
     diagnostic: Option<crate::analysis::semantic::SemanticDiagnosticId<'db>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
-struct ProvisionalCallSiteData<'db, T: SalsaValue + PartialEq + Eq + Clone> {
-    sites: Vec<Option<T>>,
+struct ProvisionalCallSiteData<'db, S> {
+    sites: S,
     diagnostic: Option<SemanticDiagnosticId<'db>>,
 }
 
@@ -416,16 +416,16 @@ impl<'db> TyFolder<'db> for RowProviderSubst<'_, 'db> {
 fn provisional_call_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> ProvisionalCallSiteData<'db, CallSiteLowering<'db>> {
+) -> ProvisionalCallSiteData<'db, BTreeMap<ExprId, CallSiteLowering<'db>>> {
     let typed_body = instance.key(db).typed_body(db);
     let Some(body) = typed_body.body() else {
         return ProvisionalCallSiteData {
-            sites: Vec::new(),
+            sites: BTreeMap::new(),
             diagnostic: None,
         };
     };
     let assumptions = semantic_instance_base_assumptions_for_key(db, instance.key(db));
-    let mut sites = vec![None; body.exprs(db).len()];
+    let mut sites = BTreeMap::new();
     let mut diagnostic = None;
     let (regions, region) = (
         closure_regions(db, body),
@@ -451,7 +451,7 @@ fn provisional_call_sites<'db>(
             SemOrigin::Expr(expr),
             &mut diagnostic,
         );
-        sites[expr.index()] = Some(site);
+        sites.insert(expr, site);
     }
 
     ProvisionalCallSiteData { sites, diagnostic }
@@ -461,7 +461,7 @@ fn provisional_call_sites<'db>(
 fn provisional_for_loop_call_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> ProvisionalCallSiteData<'db, ForLoopCallSites<'db>> {
+) -> ProvisionalCallSiteData<'db, Vec<Option<ForLoopCallSites<'db>>>> {
     let typed_body = instance.key(db).typed_body(db);
     let Some(body) = typed_body.body() else {
         return ProvisionalCallSiteData {
@@ -780,7 +780,7 @@ fn finalize_call_sites<'db>(
     instance: SemanticInstance<'db>,
     typed_body: &TypedBody<'db>,
     body: crate::hir_def::Body<'db>,
-    call_sites: &mut [Option<CallSiteLowering<'db>>],
+    call_sites: &mut BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &mut [Option<ForLoopCallSites<'db>>],
     by_site: &FxHashMap<CallSiteId, Vec<CallSiteProviderRefinement>>,
 ) -> Result<(), SemanticDiagnosticId<'db>> {
@@ -788,7 +788,7 @@ fn finalize_call_sites<'db>(
     let same_assumptions = instance.assumptions(db)
         == semantic_instance_base_assumptions_for_key(db, instance.key(db));
     for (expr, _) in body.exprs(db).iter() {
-        let Some(site) = call_sites.get_mut(expr.index()).and_then(Option::as_mut) else {
+        let Some(site) = call_sites.get_mut(&expr) else {
             continue;
         };
         let Some(callable) = typed_body
@@ -857,8 +857,8 @@ pub(crate) fn refined_callee<'db>(
             (
                 provisional_call_sites(db, instance)
                     .sites
-                    .get(expr.index())?
-                    .clone()?,
+                    .get(&expr)?
+                    .clone(),
                 callable,
                 typed_body.call_effect_args(expr).unwrap_or(&[]),
                 SemOrigin::Expr(expr),
@@ -909,7 +909,7 @@ fn call_sites_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     instance: SemanticInstance<'db>,
-) -> Vec<Option<CallSiteLowering<'db>>> {
+) -> BTreeMap<ExprId, CallSiteLowering<'db>> {
     provisional_call_sites(db, instance).sites.clone()
 }
 
@@ -922,13 +922,10 @@ fn for_loop_call_sites_cycle_initial<'db>(
 }
 
 fn call_sites_have_effect_args<'db>(
-    call_sites: &[Option<CallSiteLowering<'db>>],
+    call_sites: &BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &[Option<ForLoopCallSites<'db>>],
 ) -> bool {
-    call_sites
-        .iter()
-        .flatten()
-        .any(|site| !site.effect_args.is_empty())
+    call_sites.values().any(|site| !site.effect_args.is_empty())
         || for_loop_call_sites
             .iter()
             .flatten()
@@ -1218,7 +1215,7 @@ impl<'db> SemanticInstance<'db> {
     }
 
     #[salsa::tracked(cycle_initial=call_sites_cycle_initial)]
-    pub fn call_sites(self, db: &'db dyn HirAnalysisDb) -> Vec<Option<CallSiteLowering<'db>>> {
+    pub fn call_sites(self, db: &'db dyn HirAnalysisDb) -> BTreeMap<ExprId, CallSiteLowering<'db>> {
         final_call_site_data(db, self).call_sites.clone()
     }
 
@@ -1966,10 +1963,7 @@ fn instance_calls<'db>(
     let calls = provisional_call_sites(db, instance)
         .sites
         .iter()
-        .enumerate()
-        .filter_map(|(idx, site)| {
-            Some((SemOrigin::Expr(ExprId::new(idx)), site.as_ref()?.callee?))
-        });
+        .filter_map(|(&expr, site)| Some((SemOrigin::Expr(expr), site.callee?)));
     let loops = provisional_for_loop_call_sites(db, instance)
         .sites
         .iter()
@@ -2527,12 +2521,12 @@ fn collect_semantic_callees<'db>(
 }
 
 fn collect_callees<'db>(
-    call_sites: &[Option<CallSiteLowering<'db>>],
+    call_sites: &BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &[Option<ForLoopCallSites<'db>>],
 ) -> Vec<SemanticCalleeRef<'db>> {
     let mut seen = FxHashSet::default();
     let mut callees = Vec::new();
-    for site in call_sites.iter().flatten().chain(
+    for site in call_sites.values().chain(
         for_loop_call_sites
             .iter()
             .flatten()
@@ -3308,7 +3302,7 @@ pub contract C {
             };
             assert!(callable.trait_inst().is_none());
             assert!(callable.effect_providers().is_empty());
-            let site = provisional.sites[expr.index()].as_ref().unwrap();
+            let site = &provisional.sites[&expr];
             let mut replanned = site.clone();
             let (effect_args, effect_providers) = instance_effect_args(
                 db,
@@ -3328,7 +3322,7 @@ pub contract C {
             )
             .unwrap();
             assert_eq!(site, &replanned);
-            assert_eq!(instance.call_sites(db)[expr.index()].as_ref(), Some(site));
+            assert_eq!(instance.call_sites(db).get(&expr), Some(site));
             calls += 1;
         }
         assert_eq!(calls, 3);
@@ -3439,9 +3433,7 @@ pub contract C {
                 _ => None,
             })
             .unwrap();
-        let mut site = provisional_call_sites(db, instance).sites[expr.index()]
-            .clone()
-            .unwrap();
+        let mut site = provisional_call_sites(db, instance).sites[&expr].clone();
         assert_eq!(site.effect_args.len(), 1);
         let before = site.clone();
         let refinement = CallSiteProviderRefinement {

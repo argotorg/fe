@@ -14,6 +14,7 @@ use cranelift_entity::{PrimaryMap, SecondaryMap};
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
+use std::collections::BTreeMap;
 use thin_vec::ThinVec;
 
 use super::effect_env as keyed_effect_env;
@@ -148,7 +149,7 @@ pub(crate) struct TyCheckEnv<'db> {
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
-    semantic_expr_lowering: SecondaryMap<ExprId, Option<SemanticExprLowering<'db>>>,
+    semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
     record_init_lowering: SecondaryMap<ExprId, Option<super::RecordInitLowering<'db>>>,
     closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
     resolved_field_index: SecondaryMap<ExprId, Option<u16>>,
@@ -331,7 +332,7 @@ impl<'db> TyCheckEnv<'db> {
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             callables: SecondaryMap::new(),
-            semantic_expr_lowering: SecondaryMap::new(),
+            semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),
             resolved_field_index: SecondaryMap::new(),
@@ -718,7 +719,7 @@ impl<'db> TyCheckEnv<'db> {
             callable.set_mode(mode);
         }
         if let Some(SemanticExprLowering::Call { callable }) =
-            &mut self.semantic_expr_lowering[expr]
+            self.semantic_expr_lowering.get_mut(&expr)
         {
             callable.set_mode(mode);
         }
@@ -774,8 +775,8 @@ impl<'db> TyCheckEnv<'db> {
 
     /// The `Option` or `Result` method `expr` calls on a sum shape.
     pub(super) fn sum_shape_op(&self, expr: ExprId) -> Option<SumShapeOp> {
-        match self.semantic_expr_lowering[expr] {
-            Some(SemanticExprLowering::SumShape { op, .. }) => Some(op),
+        match self.semantic_expr_lowering.get(&expr) {
+            Some(&SemanticExprLowering::SumShape { op, .. }) => Some(op),
             _ => None,
         }
     }
@@ -789,10 +790,7 @@ impl<'db> TyCheckEnv<'db> {
         expr: ExprId,
         lowering: SemanticExprLowering<'db>,
     ) {
-        if self.semantic_expr_lowering[expr]
-            .replace(lowering)
-            .is_some()
-        {
+        if self.semantic_expr_lowering.insert(expr, lowering).is_some() {
             panic!("semantic expr lowering is already registered for the given expr")
         }
     }
@@ -1619,7 +1617,7 @@ impl<'db> TyCheckEnv<'db> {
         if let Some(callable) = &mut self.callables[expr] {
             *callable.effect_providers_mut() = providers.to_vec();
         }
-        if let Some(lowering) = &mut self.semantic_expr_lowering[expr] {
+        if let Some(lowering) = self.semantic_expr_lowering.get_mut(&expr) {
             *lowering.callable_mut().effect_providers_mut() = providers.to_vec();
         }
     }
@@ -1714,7 +1712,6 @@ impl<'db> TyCheckEnv<'db> {
 
         self.semantic_expr_lowering
             .values_mut()
-            .flatten()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(self.db, &mut prober));
         self.record_init_lowering
             .values_mut()
@@ -1731,7 +1728,6 @@ impl<'db> TyCheckEnv<'db> {
         for callable in self
             .semantic_expr_lowering
             .values_mut()
-            .flatten()
             .flat_map(SemanticExprLowering::callables_mut)
         {
             callable.record_evidence(self.db, solve_cx);
