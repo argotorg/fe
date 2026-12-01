@@ -470,7 +470,9 @@ fn provisional_for_loop_call_sites<'db>(
         };
     };
     let assumptions = semantic_instance_base_assumptions_for_key(db, instance.key(db));
-    let mut sites = vec![None; body.stmts(db).len()];
+    // The table runs to the body's last `for` loop, so a body without one has
+    // none.
+    let mut sites = Vec::new();
     let mut diagnostic = None;
     let (regions, region) = (
         closure_regions(db, body),
@@ -482,6 +484,9 @@ fn provisional_for_loop_call_sites<'db>(
         };
         if regions.stmt(stmt) != region {
             continue;
+        }
+        if sites.len() <= stmt.index() {
+            sites.resize(stmt.index() + 1, None);
         }
         sites[stmt.index()] = Some(ForLoopCallSites {
             sites: plan.calls.each_ref().map(|call| {
@@ -3117,8 +3122,8 @@ where
 mod tests {
     use super::*;
     use crate::{
-        analysis::semantic::identity_semantic_instance_key,
-        test_db::{HirAnalysisTestDb, find_func},
+        analysis::semantic::{identity_semantic_instance_key, lower::entry_bindings},
+        test_db::{HirAnalysisTestDb, find_contract, find_func},
     };
 
     #[test]
@@ -3147,6 +3152,140 @@ mod tests {
             ),
         );
         assert_plain_call_plans(&db, instance);
+    }
+
+    #[test]
+    fn provisional_entry_locals_are_the_entry_bindings() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "entry_bindings.fe".into(),
+            r#"
+struct Counter { value: u256 }
+
+fn bump(n: u256) uses (counter: mut Counter) {
+    counter.value = n
+}
+
+msg M {
+    #[selector = 1]
+    Set { v: u256, w: u256 } -> u256,
+}
+
+pub contract C {
+    mut counter: Counter,
+
+    recv M {
+        Set { v, w } -> u256 uses (mut counter) {
+            counter.value = v
+            w
+        }
+    }
+}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        // `n` and `counter`; `v`, `w` and `counter`.
+        for (owner, count) in [
+            (BodyOwner::Func(find_func(&db, module, "bump"), None), 2),
+            (
+                BodyOwner::ContractRecvArm {
+                    contract: find_contract(&db, module, "C"),
+                    recv_idx: 0,
+                    arm_idx: 0,
+                },
+                3,
+            ),
+        ] {
+            let instance = SemanticInstance::new(&db, identity_semantic_instance_key(&db, owner));
+            assert_eq!(provisional_entry_bindings(&db, instance), count);
+        }
+    }
+
+    /// Checks that `entry_bindings` lists the provisional body's entry
+    /// locals, and counts them.
+    #[salsa::tracked(returns(copy))]
+    fn provisional_entry_bindings<'db>(
+        db: &'db dyn HirAnalysisDb,
+        instance: SemanticInstance<'db>,
+    ) -> usize {
+        let raw = instance.provisional_body(db);
+        let sources: Vec<_> = raw
+            .entry_locals
+            .iter()
+            .filter_map(|local| raw.locals[local.index()].source)
+            .collect();
+        let key = instance.key(db);
+        let bindings = entry_bindings(
+            db,
+            instance,
+            key.owner(db),
+            key.typed_body(db),
+            BindingRoleMode::Provisional,
+        );
+        assert_eq!(sources, bindings);
+        bindings.len()
+    }
+
+    #[test]
+    fn for_loop_call_site_tables_end_at_the_last_loop() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "for_loop_tables.fe".into(),
+            "fn plain(x: u256) -> u256 {\n    let y = x + 1\n    y\n}\n\n\
+             fn looped(values: [u256; 3]) -> u256 {\n    var total: u256 = 0\n    \
+             for value in values {\n        total += value\n    }\n    total\n}",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let instance = |name| {
+            SemanticInstance::new(
+                &db,
+                identity_semantic_instance_key(
+                    &db,
+                    BodyOwner::Func(find_func(&db, module, name), None),
+                ),
+            )
+        };
+        assert!(instance("plain").for_loop_call_sites(&db).is_empty());
+        let looped = instance("looped").for_loop_call_sites(&db);
+        assert!(looped.last().is_some_and(Option::is_some));
+        assert_eq!(looped.iter().flatten().count(), 1);
+    }
+
+    #[test]
+    fn instances_without_generic_args_share_template_tables() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "shared_tables.fe".into(),
+            "fn plain(x: u256) -> u256 { x + 1 }\n\
+             fn generic<T>(x: T) -> T { x }",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let instance_of = |name, args| {
+            let owner = BodyOwner::Func(find_func(&db, module, name), None);
+            let subst = GenericSubst::for_body_owner(&db, owner, args);
+            let key = SemanticInstanceKey::of(
+                &db,
+                owner,
+                subst,
+                EffectProviderSubst::empty(&db),
+                root_impl_env(&db, owner, subst),
+                EvidenceList::none(&db),
+            );
+            (owner, key)
+        };
+        let (plain, plain_key) = instance_of("plain", Vec::new());
+        assert!(
+            plain_key
+                .typed_body(&db)
+                .shares_tables(&typed_body_template(&db, plain).body)
+        );
+        let (generic, generic_key) = instance_of("generic", vec![TyId::u256(&db)]);
+        let instantiated = generic_key.typed_body(&db);
+        assert!(!instantiated.shares_tables(&typed_body_template(&db, generic).body));
+        assert_eq!(instantiated.result_ty(), TyId::u256(&db));
     }
 
     #[salsa::tracked]

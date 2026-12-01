@@ -78,6 +78,7 @@ fn backend_addresses_must_be_as_wide_as_the_target_usize() {
         &[],
         &[],
         NativePanics::Abort,
+        false,
     ) else {
         panic!("a native backend must not lower an EVM compilation");
     };
@@ -203,6 +204,7 @@ pub fn main() -> i32 {
         &[],
         &[],
         NativePanics::Abort,
+        false,
     )
     .unwrap();
     lowerer.declare_functions().unwrap();
@@ -296,6 +298,7 @@ fn assert_raw_memory_layouts_match_objects<I>(
         &[],
         &[],
         NativePanics::Trap,
+        false,
     )
     .unwrap();
     lowerer.declare_functions().unwrap();
@@ -418,6 +421,7 @@ fn deploy_with_body<'db>(
         &[],
         &[],
         NativePanics::Trap,
+        false,
     )
     .unwrap();
     lowerer.declare_functions().unwrap();
@@ -1011,6 +1015,7 @@ pub contract UninhabitedContract {
         &[],
         &[],
         NativePanics::Trap,
+        false,
     )
     .unwrap();
     lowerer.declare_functions().unwrap();
@@ -1079,6 +1084,7 @@ pub contract UninhabitedContract {
             &[],
             &[],
             NativePanics::Trap,
+            false,
         )
         .unwrap();
         lowerer.declare_functions().unwrap();
@@ -1188,6 +1194,7 @@ pub contract Contract {
         &[],
         &[],
         NativePanics::Trap,
+        false,
     )
     .unwrap();
     lowerer.declare_functions().unwrap();
@@ -1244,6 +1251,7 @@ pub contract Contract {
             &[],
             &[],
             NativePanics::Trap,
+            false,
         )
         .unwrap();
         lowerer.declare_functions().unwrap();
@@ -1268,4 +1276,67 @@ pub contract Contract {
         expected[29..].copy_from_slice(&[0x12, 0x34, 0x56]);
         assert_eq!(out, expected, "{opt:?} narrow read");
     }
+}
+
+#[test]
+fn instructions_record_frontend_origins_only_when_asked() {
+    let mut db = DriverDataBase::default();
+    let file = db.workspace().touch(
+        &mut db,
+        Url::parse("file:///frontend_origins.fe").unwrap(),
+        Some(
+            r#"
+msg Q {
+    #[selector = 1]
+    Add { x: u256, y: u256 } -> u256,
+}
+
+pub contract Adder {
+    recv Q {
+        Add { x, y } -> u256 {
+            x + y
+        }
+    }
+}
+"#
+            .into(),
+        ),
+    );
+    let top_mod = db.top_mod(file);
+    let diagnostics = db.run_on_top_mod(top_mod);
+    assert!(diagnostics.is_empty(), "{}", diagnostics.format_diags(&db));
+    let package = build_runtime_package(&db, top_mod).expect("runtime package");
+
+    let isa = create_evm_isa();
+    let attributed_insts = |origins| {
+        let mut lowerer = ModuleLowerer::new(
+            &db,
+            ModuleBuilder::new(ModuleCtx::new(&isa)),
+            isa.inst_set(),
+            &package,
+            &[],
+            &[],
+            NativePanics::Trap,
+            origins,
+        )
+        .unwrap();
+        lowerer.declare_functions().unwrap();
+        lowerer.lower_bodies().unwrap();
+        let (module, _) = lowerer.finish();
+        module
+            .funcs()
+            .into_iter()
+            .map(|func_ref| {
+                module.func_store.view(func_ref, |func| {
+                    func.layout
+                        .iter_block()
+                        .flat_map(|block| func.layout.iter_inst(block))
+                        .filter(|&inst| func.inst_frontend_origin(inst).is_some())
+                        .count()
+                })
+            })
+            .sum::<usize>()
+    };
+    assert!(attributed_insts(true) > 0);
+    assert_eq!(attributed_insts(false), 0);
 }

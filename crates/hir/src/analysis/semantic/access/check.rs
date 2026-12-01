@@ -41,6 +41,7 @@ use crate::{
             },
             effect_param_site,
             instance::{instance_limit_violation, row_expansion_for_key},
+            lower::{BindingRoleMode, entry_bindings},
             normalized::{
                 NBlockId, NDataPath, NDataProjection, NDropTarget, NEffectArg, NExpr, NOperand,
                 NPlace, NPlaceBase, NRootKind, NStatement, NStatementId, NStatementKind,
@@ -391,14 +392,16 @@ impl<'a, 'db> Analysis<'a, 'db> {
         }
         let mut state = State::default();
         // Entry bindings, such as recv arm fields, initialize their slots. The
-        // provisional body has the same entry locals and does not depend on
-        // the call-site refinements this analysis may be computing.
-        let raw = self.instance.provisional_body(self.db);
-        let entry_bindings: Vec<_> = raw
-            .entry_locals
-            .iter()
-            .filter_map(|local| raw.locals[local.index()].source)
-            .collect();
+        // provisional ones are the same and do not depend on the call-site
+        // refinements this analysis may be computing.
+        let key = self.instance.key(self.db);
+        let entry_bindings = entry_bindings(
+            self.db,
+            self.instance,
+            key.owner(self.db),
+            key.typed_body(self.db),
+            BindingRoleMode::Provisional,
+        );
         for (index, root) in body.roots.iter().enumerate() {
             if let NRootKind::LocalSlot { binding } = &root.kind
                 && !binding.is_some_and(|binding| entry_bindings.contains(&binding))
