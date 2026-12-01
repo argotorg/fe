@@ -340,6 +340,91 @@ fn test_cli_check_ingot_nested_in_its_dependency() {
     }
 }
 
+// A dependency whose ABI codecs pass type checking and move a value twice:
+// `Arg`'s decoding and `Ret`'s encoding, which only a contract's ABI
+// boundary runs.
+const DEP_CODECS_MOVE_TWICE: &str = "use core::abi::{AbiDecoder, AbiFrame, AbiSize, ByteInput, Decode, Encode}\nuse std::abi::Sol\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\n\npub struct Arg {}\nimpl AbiSize for Arg {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Decode<Sol> for Arg {\n    fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        Arg {}\n    }\n}\nimpl Encode<Sol> for Arg {\n    fn encode(self, _ out: AbiFrame) {\n        out.store_word(at: 0, value: 1)\n    }\n}\n\npub struct Ret { pub value: u256 }\nimpl AbiSize for Ret {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Decode<Sol> for Ret {\n    fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {\n        Ret { value: 0 }\n    }\n}\nimpl Encode<Sol> for Ret {\n    fn encode(self, _ out: AbiFrame) {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        out.store_word(at: 0, value: 1)\n    }\n}\n";
+
+/// A contract whose recv arm returns the dependency's `Ret`, and a test that
+/// deploys it.
+const ROOT_RETURNS_DEP_RET: &str = "use std::evm::{Create, Evm}\n\nmsg ProbeMsg {\n    #[selector = 0x01]\n    Get {} -> dep::Ret,\n}\n\npub contract Probed {\n    recv ProbeMsg {\n        Get {} -> dep::Ret {\n            dep::Ret { value: 1 }\n        }\n    }\n}\n\n#[test]\nfn deploys() uses (evm: mut Evm) {\n    let _ = evm.create2<Probed>(value: Wei::zero(), args: (), salt: 0)\n}\n";
+
+/// Writes the dependency `dep` with `DEP_CODECS_MOVE_TWICE` and an ingot
+/// `root` with `root` as its source, and returns the root's directory.
+fn write_ingots_with_dep_codecs(dir: &Path, root: &str) -> String {
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+        fs::write(path, text).expect("write fixture");
+    };
+    write(
+        "dep/fe.toml",
+        "[ingot]\nname = \"dep\"\nversion = \"1.0.0\"\n",
+    );
+    write("dep/src/lib.fe", DEP_CODECS_MOVE_TWICE);
+    write(
+        "root/fe.toml",
+        "[ingot]\nname = \"root\"\nversion = \"1.0.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write("root/src/lib.fe", root);
+    dir.join("root")
+        .to_str()
+        .expect("root path utf8")
+        .to_string()
+}
+
+/// Asserts that `output` reports the dependency body's error by its function
+/// and location, under its dependency.
+fn assert_dep_body_error(output: &str, error: &str, location: &str) {
+    assert!(
+        output.contains("Dependency: dep (version: 1.0.0)"),
+        "{output}"
+    );
+    assert!(output.contains(error), "{output}");
+    assert!(output.contains(location), "{output}");
+    assert!(!output.contains("MIR lowering failed"), "{output}");
+}
+
+#[test]
+fn test_cli_build_reports_dependency_codec_error() {
+    for (root, error, location) in [
+        (
+            "pub contract Probed {\n    init(arg: dep::Arg) {}\n}\n",
+            "move conflict in `fn decode_payload`",
+            "src/lib.fe:15:14",
+        ),
+        (
+            ROOT_RETURNS_DEP_RET,
+            "move conflict in `fn encode`",
+            "src/lib.fe:39:14",
+        ),
+    ] {
+        let temp = tempdir().expect("tempdir");
+        let root = write_ingots_with_dep_codecs(temp.path(), root);
+        let (output, exit_code) = run_fe_check(&root);
+        assert_ne!(exit_code, 0, "{output}");
+        assert_dep_body_error(&output, error, location);
+        let out_dir = temp.path().join("out");
+        let (output, exit_code) = run_fe_main(&[
+            "build",
+            "--out-dir",
+            out_dir.to_str().expect("out dir utf8"),
+            &root,
+        ]);
+        assert_ne!(exit_code, 0, "{output}");
+        assert_dep_body_error(&output, error, location);
+    }
+}
+
+#[test]
+fn test_cli_test_reports_dependency_codec_error() {
+    let temp = tempdir().expect("tempdir");
+    let root = write_ingots_with_dep_codecs(temp.path(), ROOT_RETURNS_DEP_RET);
+    let (output, exit_code) = run_fe_command("test", &root);
+    assert_ne!(exit_code, 0, "{output}");
+    assert_dep_body_error(&output, "move conflict in `fn encode`", "src/lib.fe:39:14");
+}
+
 #[test]
 fn test_cli_check_assoc_item_ignores_traits_of_dependencies_not_in_scope() {
     // A dependency implements its own trait with an associated const of the
@@ -383,6 +468,66 @@ fn test_cli_check_assoc_item_ignores_traits_of_dependencies_not_in_scope() {
 
     let (output, exit_code) = run_fe_check(root.to_str().expect("utf8 path"));
     assert_eq!(exit_code, 0, "expected a clean check:\n{output}");
+}
+
+#[test]
+fn test_cli_check_workspace_checks_each_member_whole() {
+    // `app` reaches only `dep::once`, so its check does not analyze
+    // `dep::twice`: `dep`'s own check, as a member, must. A type error in
+    // `dep`, which `app`'s check reports as its dependency's, is reported
+    // once.
+    let moves_twice = "pub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub fn twice() {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n}\npub fn once() {\n    take(Token { id: 1 })\n}\n";
+    // Members check in path order: `adep` before `app`, `dep` after.
+    for (dep, error, dep_dir) in [
+        (
+            moves_twice.to_string(),
+            "move conflict in `fn twice`",
+            "dep",
+        ),
+        (
+            moves_twice.to_string(),
+            "move conflict in `fn twice`",
+            "adep",
+        ),
+        (
+            format!("{moves_twice}fn broken() -> u256 {{ dep_missing }}\n"),
+            "undefined variable `dep_missing`",
+            "dep",
+        ),
+        (
+            format!("{moves_twice}fn broken() -> u256 {{ dep_missing }}\n"),
+            "undefined variable `dep_missing`",
+            "adep",
+        ),
+    ] {
+        let temp = tempdir().expect("tempdir");
+        let write = |path: &str, text: &str| {
+            let path = temp.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+            fs::write(path, text).expect("write fixture");
+        };
+        write(
+            "fe.toml",
+            &format!(
+                "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [{{ path = \"app\", name = \"app\" }}, {{ path = \"{dep_dir}\", name = \"dep\" }}]\n"
+            ),
+        );
+        write(
+            "app/fe.toml",
+            &format!(
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = {{ path = \"../{dep_dir}\" }}\n"
+            ),
+        );
+        write("app/src/lib.fe", "pub fn root() { dep::once() }\n");
+        write(
+            &format!("{dep_dir}/fe.toml"),
+            "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        );
+        write(&format!("{dep_dir}/src/lib.fe"), &dep);
+        let (output, exit_code) = run_fe_check(temp.path().to_str().expect("utf8 path"));
+        assert_eq!(exit_code, 1, "{output}");
+        assert_eq!(output.matches(error).count(), 1, "{output}");
+    }
 }
 
 #[test]

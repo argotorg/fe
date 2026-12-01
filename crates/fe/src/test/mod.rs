@@ -8,7 +8,7 @@ mod native;
 #[cfg(feature = "wasm")]
 mod wasm;
 
-use crate::dependency_diagnostics::CompilationDiagnostics;
+use crate::dependency_diagnostics::{CompilationDiagnostics, CompileError, format_lowering_error};
 use crate::report::{
     PanicReportGuard, ReportStaging, copy_input_into_report, create_dir_all_utf8,
     create_report_staging_root, enable_panic_report, is_verifier_error_text,
@@ -2049,7 +2049,11 @@ fn prepare_evm_tests(
     })) {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
-            let msg = format!("Failed to emit requested test artifacts: {err}");
+            let msg = err.format(
+                db,
+                top_mods[0].ingot(db),
+                "Failed to emit requested test artifacts",
+            );
             let _ = writeln!(output, "{msg}");
             if let Some(report) = report {
                 write_codegen_report_error(report, &msg);
@@ -2076,7 +2080,12 @@ fn prepare_evm_tests(
     }
 
     let compiled = match emit_with_catch_unwind(
-        || emit_test_suite_sonatina(db, top_mods, opt_level, sonatina_options, filter),
+        db,
+        top_mods[0].ingot(db),
+        || {
+            emit_test_suite_sonatina(db, top_mods, opt_level, sonatina_options, filter)
+                .map_err(CompileError::from)
+        },
         "Sonatina",
         suite,
         report,
@@ -2146,13 +2155,16 @@ fn prepare_evm_tests(
     }
 }
 
-/// Emit a test module with panic recovery and report integration.
+/// Emit a test module of `root`'s code with panic recovery and report
+/// integration.
 ///
 /// Wraps `emit_fn` in `catch_unwind`, writes error/panic info into the report
 /// staging directory when present, and returns the output or an early-return
 /// error result vector.
-pub(super) fn emit_with_catch_unwind<T, E: std::fmt::Display>(
-    emit_fn: impl FnOnce() -> Result<T, E>,
+pub(super) fn emit_with_catch_unwind<'db, T>(
+    db: &'db DriverDataBase,
+    root: Ingot<'db>,
+    emit_fn: impl FnOnce() -> Result<T, CompileError>,
     backend_label: &str,
     suite: &str,
     report: Option<&ReportContext>,
@@ -2162,7 +2174,7 @@ pub(super) fn emit_with_catch_unwind<T, E: std::fmt::Display>(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(emit_fn)) {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(err)) => {
-            let msg = format!("Failed to emit test {backend_label}: {err}");
+            let msg = err.format(db, root, &format!("Failed to emit test {backend_label}"));
             let _ = writeln!(output, "{msg}");
             if let Some(report) = report {
                 write_codegen_report_error(report, &msg);
@@ -2278,11 +2290,10 @@ fn emit_runtime_package_ir(
     db: &DriverDataBase,
     opt_level: OptLevel,
     package: &mir::RuntimePackage<'_>,
-) -> Result<(&'static str, String), String> {
+) -> Result<(&'static str, String), codegen::LowerError> {
     Ok((
         "sona",
-        emit_runtime_package_sonatina_ir_optimized(db, package, opt_level)
-            .map_err(|err| err.to_string())?,
+        emit_runtime_package_sonatina_ir_optimized(db, package, opt_level)?,
     ))
 }
 
@@ -2291,13 +2302,12 @@ fn maybe_write_requested_suite_artifacts(
     top_mods: &[TopLevelMod<'_>],
     request: RequestedSuiteArtifacts<'_>,
     output: &mut String,
-) -> Result<(), String> {
+) -> Result<(), CompileError> {
     if request.emit.is_empty() {
         return Ok(());
     }
 
-    let package =
-        build_test_runtime_package(db, top_mods, request.filter).map_err(|err| err.to_string())?;
+    let package = build_test_runtime_package(db, top_mods, request.filter)?;
     if package.root_objects(db).is_empty() {
         return Ok(());
     }
@@ -2326,6 +2336,7 @@ fn maybe_write_suite_ir(
 
     let artifacts_dir = report.root_dir.join("artifacts");
     let _ = create_dir_all_utf8(&artifacts_dir);
+    let root = top_mod.ingot(db);
 
     match build_runtime_package(db, top_mod) {
         Ok(package) => {
@@ -2334,7 +2345,7 @@ fn maybe_write_suite_ir(
         }
         Err(err) => {
             let path = artifacts_dir.join("runtime_package_error.txt");
-            let _ = std::fs::write(&path, format!("{err}"));
+            let _ = std::fs::write(&path, format_lowering_error(db, root, &err.into()));
         }
     }
 
@@ -2345,7 +2356,7 @@ fn maybe_write_suite_ir(
         }
         Err(err) => {
             let path = artifacts_dir.join("sonatina_ir_error.txt");
-            let _ = std::fs::write(&path, format!("{err}"));
+            let _ = std::fs::write(&path, format_lowering_error(db, root, &err));
         }
     }
 
@@ -2356,7 +2367,7 @@ fn maybe_write_suite_ir(
         }
         Err(err) => {
             let path = artifacts_dir.join("sonatina_ir_optimized_error.txt");
-            let _ = std::fs::write(&path, format!("{err}"));
+            let _ = std::fs::write(&path, format_lowering_error(db, root, &err));
         }
     }
 
@@ -2367,7 +2378,7 @@ fn maybe_write_suite_ir(
         }
         Err(err) => {
             let path = artifacts_dir.join("sonatina_validate_error.txt");
-            let _ = std::fs::write(&path, format!("{err}"));
+            let _ = std::fs::write(&path, format_lowering_error(db, root, &err));
         }
     }
 }

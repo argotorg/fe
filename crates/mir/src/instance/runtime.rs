@@ -1,5 +1,5 @@
 use hir::analysis::{
-    semantic::{SemanticInstance, check_semantic_accesses},
+    semantic::{SemanticAnalysisError, SemanticInstance, check_semantic_accesses},
     ty::ty_check::BodyOwner,
 };
 use salsa::SalsaValue;
@@ -152,12 +152,17 @@ pub(crate) fn runtime_body_with_lane_holds<'db>(
 ) -> Result<RuntimeBody<'db>, LowerError> {
     match instance.key(db).source(db) {
         RuntimeInstanceSource::Semantic(semantic) => {
-            if let Err(diag) = check_semantic_accesses(db, semantic) {
-                return Err(LowerError::Unsupported(format!(
-                    "semantic borrow checking failed for {:?}: {}",
-                    semantic.key(db),
-                    diag
-                )));
+            match check_semantic_accesses(db, semantic) {
+                Ok(()) => {}
+                Err(SemanticAnalysisError::Diagnostic(diagnostic)) => {
+                    return Err(LowerError::Analysis(diagnostic));
+                }
+                Err(blocked @ SemanticAnalysisError::Blocked(_)) => {
+                    return Err(LowerError::Unsupported(format!(
+                        "semantic borrow checking failed for {:?}: {blocked}",
+                        semantic.key(db),
+                    )));
+                }
             }
             let mut body = lower_to_rmir(db, instance)?;
             if semantic.is_projection(db) {

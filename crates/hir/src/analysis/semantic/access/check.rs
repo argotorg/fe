@@ -1940,7 +1940,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
             });
             return;
         }
-        for (step, component_ty) in self.drop_components(ty) {
+        for (step, component_ty) in drop_components(self.db, self.instance, ty) {
             let mut component = path.clone();
             component.push(step);
             self.collect_drop_parts(
@@ -1953,47 +1953,6 @@ impl<'a, 'db> Analysis<'a, 'db> {
                 parts,
             );
         }
-    }
-
-    /// The components of a value of `ty` its drop destroys one by one when
-    /// some are moved out: fields, every variant's fields, or elements.
-    fn drop_components(&self, ty: TyId<'db>) -> Vec<(Step, TyId<'db>)> {
-        let (db, instance) = (self.db, self.instance);
-        if let Some(adt) = ty.adt_def(db)
-            && matches!(adt.adt_ref(db), AdtRef::Enum(_))
-        {
-            return (0..adt.fields(db).len() as u16)
-                .flat_map(|variant| {
-                    instance
-                        .normalized_enum_variant_field_tys(db, ty, VariantIndex(variant))
-                        .into_iter()
-                        .enumerate()
-                        .map(move |(field, &ty)| {
-                            (
-                                Step::Variant {
-                                    variant,
-                                    field: field as u16,
-                                },
-                                ty,
-                            )
-                        })
-                })
-                .collect();
-        }
-        if ty.is_array(db)
-            && let Some(len) = ty.array_len(db)
-        {
-            let element = instance.normalized_ty(db, ty.generic_args(db)[0]);
-            return (0..len)
-                .map(|index| (Step::Index(Some(index)), element))
-                .collect();
-        }
-        instance
-            .normalized_field_types(db, ty)
-            .iter()
-            .enumerate()
-            .map(|(field, &ty)| (Step::Field(field as u16), ty))
-            .collect()
     }
 
     /// The flag tracking whether `entry` is initialized.
@@ -2199,7 +2158,7 @@ impl<'a, 'db> Analysis<'a, 'db> {
                         .unwrap_or_default()
                         .iter()
                         .try_fold(place.ty, |ty, step| {
-                            self.drop_components(ty)
+                            drop_components(self.db, self.instance, ty)
                                 .into_iter()
                                 .find_map(|(component, ty)| (component == *step).then_some(ty))
                         })
@@ -3138,6 +3097,51 @@ fn reaches_instance<'db>(
         || instance.callees(db).iter().any(|callee| {
             reaches_instance(db, SemanticInstance::new(db, callee.key), target, explored)
         })
+}
+
+/// The components of a value of `ty` its drop destroys one by one, when
+/// some are moved out or its type has no `Drop` implementation: fields,
+/// every variant's fields, or elements.
+pub(super) fn drop_components<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    ty: TyId<'db>,
+) -> Vec<(Step, TyId<'db>)> {
+    if let Some(adt) = ty.adt_def(db)
+        && matches!(adt.adt_ref(db), AdtRef::Enum(_))
+    {
+        return (0..adt.fields(db).len() as u16)
+            .flat_map(|variant| {
+                instance
+                    .normalized_enum_variant_field_tys(db, ty, VariantIndex(variant))
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(field, &ty)| {
+                        (
+                            Step::Variant {
+                                variant,
+                                field: field as u16,
+                            },
+                            ty,
+                        )
+                    })
+            })
+            .collect();
+    }
+    if ty.is_array(db)
+        && let Some(len) = ty.array_len(db)
+    {
+        let element = instance.normalized_ty(db, ty.generic_args(db)[0]);
+        return (0..len)
+            .map(|index| (Step::Index(Some(index)), element))
+            .collect();
+    }
+    instance
+        .normalized_field_types(db, ty)
+        .iter()
+        .enumerate()
+        .map(|(field, &ty)| (Step::Field(field as u16), ty))
+        .collect()
 }
 
 /// The access components of a shape, by their path in its carrier, with

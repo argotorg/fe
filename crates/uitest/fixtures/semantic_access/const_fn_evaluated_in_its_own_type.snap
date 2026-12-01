@@ -1,0 +1,32 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/const_fn_evaluated_in_its_own_type.fe
+---
+error[3-0073]: move conflict in `fn f`
+   ┌─ const_fn_evaluated_in_its_own_type.fe:16:22
+   │
+ 8 │     take(t)
+   │          - value is moved here
+ 9 │     take(t)
+   │          - cannot use a value after it was moved
+   ·
+16 │ pub const X: usize = f<1>()
+   │                      ^^^^^^ while evaluating this
+
+error[8-0031]: type annotation is needed
+   ┌─ const_fn_evaluated_in_its_own_type.fe:11:13
+   │
+11 │         let _a: [u8; f<N>()] = [0]
+   │             ^^
+   │             │
+   │             type annotation is needed
+   │             consider giving `: [{integer}; 1]` here
+
+error[16-0002]: move conflict in `fn f`
+  ┌─ const_fn_evaluated_in_its_own_type.fe:9:10
+  │
+8 │     take(t)
+  │          - value is moved here
+9 │     take(t)
+  │          ^ cannot use a value after it was moved

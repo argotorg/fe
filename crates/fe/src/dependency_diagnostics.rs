@@ -22,6 +22,7 @@ pub(crate) struct DependencyIssues<'db> {
 pub(crate) struct CompilationDiagnostics<'db> {
     pub(crate) hir: DiagnosticsCollection<'db>,
     pub(crate) dependencies: DependencyIssues<'db>,
+    /// The analysis of the roots' bodies, in the roots' ingot.
     pub(crate) mir: Vec<CompleteDiagnostic>,
 }
 
@@ -30,6 +31,10 @@ enum DependencyIssue<'db> {
     Diagnostics {
         url: Url,
         hir: DiagnosticsCollection<'db>,
+    },
+    /// The analysis of the dependency's bodies the roots reach.
+    Reached {
+        url: Url,
         mir: Vec<CompleteDiagnostic>,
     },
 }
@@ -37,20 +42,18 @@ enum DependencyIssue<'db> {
 impl DependencyIssue<'_> {
     fn format(&self, db: &DriverDataBase, out: &mut String) {
         let url = match self {
-            Self::MissingSourceFiles(url) | Self::Diagnostics { url, .. } => url,
+            Self::MissingSourceFiles(url)
+            | Self::Diagnostics { url, .. }
+            | Self::Reached { url, .. } => url,
         };
         append_dependency_header(db, url, out);
         match self {
             DependencyIssue::MissingSourceFiles(url) => {
                 let _ = writeln!(out, "Error: Could not find source files for ingot {url}");
             }
-            DependencyIssue::Diagnostics { hir, mir, .. } => {
-                if !hir.is_empty() {
-                    out.push_str(&hir.format_diags(db));
-                }
-                if !mir.is_empty() {
-                    out.push_str(&db.format_complete_diagnostics(mir));
-                }
+            DependencyIssue::Diagnostics { hir, .. } => out.push_str(&hir.format_diags(db)),
+            DependencyIssue::Reached { mir, .. } => {
+                out.push_str(&db.format_complete_diagnostics(mir));
             }
         }
         if !out.ends_with('\n') {
@@ -80,7 +83,7 @@ impl<'db> DependencyIssues<'db> {
             .iter()
             .map(|(_, url)| url.clone())
             .collect::<VecDeque<_>>();
-        let mut dependencies = Vec::new();
+        let mut issues = Vec::new();
         while let Some(dependency_url) = pending.pop_front() {
             if !seen.insert(dependency_url.clone()) {
                 continue;
@@ -97,33 +100,21 @@ impl<'db> DependencyIssues<'db> {
                 continue;
             }
             if !ingot_has_source_files(db, ingot) {
-                dependencies.push(Err(dependency_url));
+                issues.push(DependencyIssue::MissingSourceFiles(dependency_url));
                 continue;
             }
+            // A dependency's bodies are analyzed where the compilation reaches them, by the
+            // MIR analysis of the compilation's roots: analyzing every body of every dependency, tests
+            // included, takes several times the memory and time of the rest of a build. A
+            // body nothing reaches is analyzed when its own ingot is checked or built.
             let hir = db.run_on_ingot(ingot);
-            dependencies.push(Ok((dependency_url, ingot, hir)));
+            if !hir.is_empty() {
+                issues.push(DependencyIssue::Diagnostics {
+                    url: dependency_url,
+                    hir,
+                });
+            }
         }
-
-        let hir_has_errors = dependencies.iter().any(|dependency| match dependency {
-            Ok((_, _, hir)) => hir.has_errors(db),
-            Err(_) => true,
-        });
-        let issues =
-            dependencies
-                .into_iter()
-                .filter_map(|dependency| match dependency {
-                    Err(url) => Some(DependencyIssue::MissingSourceFiles(url)),
-                    Ok((url, ingot, hir)) => {
-                        let mir = if hir_has_errors {
-                            Vec::new()
-                        } else {
-                            db.mir_diagnostics_for_ingot(ingot)
-                        };
-                        (!hir.is_empty() || !mir.is_empty())
-                            .then_some(DependencyIssue::Diagnostics { url, hir, mir })
-                    }
-                })
-                .collect();
         Self { issues }
     }
 
@@ -169,11 +160,7 @@ impl<'db> DependencyIssues<'db> {
         }
         let issues = by_ingot
             .into_iter()
-            .map(|(url, hir)| DependencyIssue::Diagnostics {
-                url,
-                hir,
-                mir: Vec::new(),
-            })
+            .map(|(url, hir)| DependencyIssue::Diagnostics { url, hir })
             .collect();
         Self { issues }
     }
@@ -209,6 +196,7 @@ impl<'db> CompilationDiagnostics<'db> {
     ) -> Self {
         Self::finish(
             db,
+            top_mod.ingot(db),
             db.run_on_top_mod(top_mod),
             || DependencyIssues::collect_all(db, ingot_url),
             || db.mir_diagnostics_for_top_mod(top_mod),
@@ -220,6 +208,7 @@ impl<'db> CompilationDiagnostics<'db> {
         let ingot_url = ingot.base(db);
         Self::finish(
             db,
+            ingot,
             db.run_on_ingot(ingot),
             || DependencyIssues::collect_all(db, ingot_url),
             || db.mir_diagnostics_for_ingot(ingot),
@@ -235,6 +224,7 @@ impl<'db> CompilationDiagnostics<'db> {
         let ingot_url = ingot.base(db);
         Self::finish(
             db,
+            ingot,
             db.run_on_ingot(ingot),
             || DependencyIssues::collect(db, ingot_url, seen),
             || db.mir_diagnostics_for_ingot(ingot),
@@ -248,6 +238,7 @@ impl<'db> CompilationDiagnostics<'db> {
 
     fn finish(
         db: &'db DriverDataBase,
+        ingot: Ingot<'db>,
         hir: DiagnosticsCollection<'db>,
         dependencies: impl FnOnce() -> DependencyIssues<'db>,
         mir: impl FnOnce() -> Vec<CompleteDiagnostic>,
@@ -271,7 +262,8 @@ impl<'db> CompilationDiagnostics<'db> {
         }
 
         let mir = mir();
-        let builtins = DependencyIssues::collect_reached_builtins(db, &roots(), &mir);
+        let roots = roots();
+        let builtins = DependencyIssues::collect_reached_builtins(db, &roots, &mir);
         if !builtins.is_empty() {
             return Self {
                 hir,
@@ -279,10 +271,135 @@ impl<'db> CompilationDiagnostics<'db> {
                 mir: Vec::new(),
             };
         }
+        let (mir, dependencies) = split_reached(db, ingot, mir);
         Self {
             hir,
             dependencies,
             mir,
+        }
+    }
+}
+
+/// Splits the analysis diagnostics of a compilation of `root`'s code: an
+/// error in a dependency body the compilation reaches is the dependency's,
+/// and the rest are the root's own.
+fn split_reached<'db>(
+    db: &'db DriverDataBase,
+    root: Ingot<'db>,
+    mir: Vec<CompleteDiagnostic>,
+) -> (Vec<CompleteDiagnostic>, DependencyIssues<'db>) {
+    let mut own = Vec::new();
+    let mut reached = BTreeMap::<Url, Vec<CompleteDiagnostic>>::new();
+    for diag in mir {
+        match diag
+            .primary_span()
+            .map(|span| db.top_mod(span.file).ingot(db))
+        {
+            Some(ingot) if ingot != root => {
+                reached
+                    .entry(ingot.base(db).clone())
+                    .or_default()
+                    .push(diag);
+            }
+            _ => own.push(diag),
+        }
+    }
+    let issues = reached
+        .into_iter()
+        .map(|(url, mir)| DependencyIssue::Reached { url, mir })
+        .collect();
+    (own, DependencyIssues { issues })
+}
+
+/// Writes an error that lowering `root`'s code met to standard error. A body
+/// that lowering refused because it fails its analysis is written as the
+/// analysis's errors are, under its dependency if it is in one; any other
+/// error follows `context`.
+pub(crate) fn emit_lowering_error<'db>(
+    db: &'db DriverDataBase,
+    root: Ingot<'db>,
+    context: &str,
+    err: &codegen::LowerError,
+) {
+    let Some(diagnostic) = err.diagnostic() else {
+        eprintln!("Error: {context}: {err}");
+        return;
+    };
+    let (own, dependencies) = split_reached(db, root, vec![diagnostic.clone()]);
+    db.emit_complete_diagnostics(&own);
+    if !dependencies.is_empty() {
+        eprint!("{}", dependencies.format(db));
+    }
+}
+
+/// Formats an error that lowering `root`'s code met: a body that lowering
+/// refused because it fails its analysis as the analysis's errors are
+/// formatted, under its dependency if it is in one, and any other error as
+/// it displays.
+pub(crate) fn format_lowering_error<'db>(
+    db: &'db DriverDataBase,
+    root: Ingot<'db>,
+    err: &codegen::LowerError,
+) -> String {
+    let Some(diagnostic) = err.diagnostic() else {
+        return err.to_string();
+    };
+    let (own, dependencies) = split_reached(db, root, vec![diagnostic.clone()]);
+    let mut out = db.format_complete_diagnostics(&own);
+    if !dependencies.is_empty() {
+        out.push_str(&dependencies.format(db));
+    }
+    out
+}
+
+/// Why a driver could not compile code: lowering failed, or a step after it.
+pub(crate) enum CompileError {
+    Lowering(codegen::LowerError),
+    Other(String),
+}
+
+impl From<codegen::LowerError> for CompileError {
+    fn from(err: codegen::LowerError) -> Self {
+        Self::Lowering(err)
+    }
+}
+
+impl From<mir::LowerError> for CompileError {
+    fn from(err: mir::LowerError) -> Self {
+        Self::Lowering(err.into())
+    }
+}
+
+impl From<String> for CompileError {
+    fn from(err: String) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl CompileError {
+    /// The error as `format_lowering_error` formats a body lowering
+    /// refused, which needs no context, or else after `context`.
+    pub(crate) fn format<'db>(
+        &self,
+        db: &'db DriverDataBase,
+        root: Ingot<'db>,
+        context: &str,
+    ) -> String {
+        match self {
+            Self::Lowering(err) if err.diagnostic().is_some() => {
+                format_lowering_error(db, root, err)
+            }
+            Self::Lowering(err) => format!("{context}: {err}"),
+            Self::Other(err) => format!("{context}: {err}"),
+        }
+    }
+
+    /// Writes the error to standard error, as `emit_lowering_error` does.
+    #[cfg(any(feature = "sp1", feature = "wasm"))]
+    pub(crate) fn emit<'db>(&self, db: &'db DriverDataBase, root: Ingot<'db>, context: &str) {
+        match self {
+            Self::Lowering(err) => emit_lowering_error(db, root, context, err),
+            Self::Other(err) => eprintln!("Error: {context}: {err}"),
         }
     }
 }
@@ -314,38 +431,50 @@ mod tests {
     use driver::DriverDataBase;
     use url::Url;
 
-    use super::CompilationDiagnostics;
+    use super::{CompilationDiagnostics, CompileError};
+
+    /// An ingot's directory, name and files, each a path and its source.
+    type IngotSources<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+    /// A database of ingots, each under `file:///{directory}/`, where each
+    /// depends on the next.
+    fn db_with_ingots(ingots: &[IngotSources<'_>]) -> DriverDataBase {
+        let mut db = DriverDataBase::default();
+        for (index, (directory, name, files)) in ingots.iter().enumerate().rev() {
+            let base = Url::parse(&format!("file:///{directory}/")).unwrap();
+            let dependencies = ingots
+                .get(index + 1)
+                .map_or_else(String::new, |(next, name, _)| {
+                    format!("\n[dependencies]\n{name} = {{ path = \"../{next}\" }}\n")
+                });
+            base.touch(
+                &mut db,
+                "fe.toml".into(),
+                Some(format!(
+                    "[ingot]\nname = \"{name}\"\nversion = \"1.0.0\"\n{dependencies}"
+                )),
+            );
+            for (path, source) in *files {
+                base.touch(&mut db, (*path).into(), Some(source.to_string()));
+            }
+        }
+        db
+    }
 
     fn db_with_source_dependency(
         root_source: &str,
         dependency_name: &str,
         dependency_source: &str,
     ) -> (DriverDataBase, Url) {
-        let mut db = DriverDataBase::default();
-        let dependency_base = Url::parse("file:///dependency/").unwrap();
-        dependency_base.touch(
-            &mut db,
-            "fe.toml".into(),
-            Some(format!(
-                "[ingot]\nname = \"{dependency_name}\"\nversion = \"1.0.0\"\n"
-            )),
-        );
-        dependency_base.touch(
-            &mut db,
-            "src/lib.fe".into(),
-            Some(dependency_source.to_string()),
-        );
-
-        let root_base = Url::parse("file:///root/").unwrap();
-        root_base.touch(
-            &mut db,
-            "fe.toml".into(),
-            Some(format!(
-                "[ingot]\nname = \"root\"\nversion = \"1.0.0\"\n\n[dependencies]\n{dependency_name} = {{ path = \"../dependency\" }}\n"
-            )),
-        );
-        root_base.touch(&mut db, "src/lib.fe".into(), Some(root_source.to_string()));
-        (db, root_base.join("src/lib.fe").unwrap())
+        let db = db_with_ingots(&[
+            ("root", "root", &[("src/lib.fe", root_source)]),
+            (
+                "dependency",
+                dependency_name,
+                &[("src/lib.fe", dependency_source)],
+            ),
+        ]);
+        (db, Url::parse("file:///root/src/lib.fe").unwrap())
     }
 
     fn collect<'db>(db: &'db DriverDataBase, root_url: &Url) -> CompilationDiagnostics<'db> {
@@ -378,6 +507,167 @@ mod tests {
         assert!(diagnostics.mir.is_empty());
         assert!(formatted.contains("Dependency: dep (version: 1.0.0)"));
         assert!(formatted.contains("expected expression"));
+    }
+
+    // A dependency whose `twice` passes type checking and moves a value twice.
+    const MOVES_TWICE: &str = "pub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub fn twice() {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n}\npub fn once() {\n    take(Token { id: 1 })\n}\n";
+
+    #[test]
+    fn unreached_dependency_body_is_not_analyzed() {
+        let (db, root_url) =
+            db_with_source_dependency("fn root() { dep::once() }", "dep", MOVES_TWICE);
+        let diagnostics = collect(&db, &root_url);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.dependencies.is_empty());
+        assert!(diagnostics.mir.is_empty());
+    }
+
+    #[test]
+    fn reached_dependency_body_error_is_reported() {
+        let (db, root_url) =
+            db_with_source_dependency("fn root() { dep::twice() }", "dep", MOVES_TWICE);
+        let diagnostics = collect(&db, &root_url);
+        let formatted = diagnostics.dependencies.format(&db);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.mir.is_empty());
+        // The diagnostic is the dependency's, presented under its name.
+        assert!(formatted.contains("Dependency: dep (version: 1.0.0)\nURL: file:///dependency/\n"));
+        assert!(formatted.contains("move conflict in `fn twice`"));
+    }
+
+    // The dependency is analyzed whole as the root of its own compilation.
+    #[test]
+    fn dependency_body_error_is_reported_from_its_own_ingot() {
+        let (db, _) = db_with_source_dependency("fn root() {}", "dep", MOVES_TWICE);
+        let dependency_url = Url::parse("file:///dependency/src/lib.fe").unwrap();
+        let diagnostics = collect(&db, &dependency_url);
+        let formatted = db.format_complete_diagnostics(&diagnostics.mir);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.dependencies.is_empty());
+        assert!(diagnostics.mir_has_errors());
+        assert!(formatted.contains("move conflict in `fn twice`"));
+    }
+
+    #[test]
+    fn root_and_reached_dependency_errors_are_both_reported() {
+        let (db, root_url) = db_with_source_dependency(
+            "struct Coin { id: u256 }\nfn spend(_ coin: own Coin) {}\nfn root_twice() {\n    let coin = Coin { id: 1 }\n    spend(coin)\n    spend(coin)\n}\nfn root() { dep::twice() }\n",
+            "dep",
+            MOVES_TWICE,
+        );
+        let diagnostics = collect(&db, &root_url);
+        let own = db.format_complete_diagnostics(&diagnostics.mir);
+        let dependencies = diagnostics.dependencies.format(&db);
+
+        assert!(own.contains("move conflict in `fn root_twice`"), "{own}");
+        assert!(!own.contains("fn twice`"), "{own}");
+        assert!(dependencies.contains("Dependency: dep"), "{dependencies}");
+        assert!(
+            dependencies.contains("move conflict in `fn twice`"),
+            "{dependencies}"
+        );
+        assert!(!dependencies.contains("root_twice"), "{dependencies}");
+    }
+
+    /// `root` depends on `mid`, which depends on `leaf`.
+    fn db_with_transitive_dependency(root: &str, leaf: &str) -> (DriverDataBase, Url) {
+        let db = db_with_ingots(&[
+            ("root", "root", &[("src/lib.fe", root)]),
+            (
+                "mid",
+                "mid",
+                &[(
+                    "src/lib.fe",
+                    "pub fn call_twice() { leaf::twice() }\npub fn call_once() { leaf::once() }\n",
+                )],
+            ),
+            ("leaf", "leaf", &[("src/lib.fe", leaf)]),
+        ]);
+        (db, Url::parse("file:///root/src/lib.fe").unwrap())
+    }
+
+    #[test]
+    fn unreached_transitive_dependency_body_is_not_analyzed() {
+        let (db, root_url) =
+            db_with_transitive_dependency("fn root() { mid::call_once() }", MOVES_TWICE);
+        let diagnostics = collect(&db, &root_url);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.dependencies.is_empty());
+        assert!(diagnostics.mir.is_empty());
+    }
+
+    #[test]
+    fn reached_transitive_dependency_body_error_is_reported() {
+        let (db, root_url) =
+            db_with_transitive_dependency("fn root() { mid::call_twice() }", MOVES_TWICE);
+        let diagnostics = collect(&db, &root_url);
+        let formatted = diagnostics.dependencies.format(&db);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.mir.is_empty());
+        assert!(
+            formatted.contains("Dependency: leaf (version: 1.0.0)\nURL: file:///leaf/\n"),
+            "{formatted}"
+        );
+        assert!(!formatted.contains("Dependency: mid"), "{formatted}");
+        assert!(
+            formatted.contains("move conflict in `fn twice`"),
+            "{formatted}"
+        );
+    }
+
+    #[test]
+    fn transitive_dependency_type_error_is_reported() {
+        let (db, root_url) = db_with_transitive_dependency(
+            "fn root() { mid::call_once() }",
+            &format!("{MOVES_TWICE}fn broken() {{ leaf_missing + }}\n"),
+        );
+        let diagnostics = collect(&db, &root_url);
+        let formatted = diagnostics.dependencies.format(&db);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.mir.is_empty());
+        assert!(formatted.contains("Dependency: leaf"), "{formatted}");
+        assert!(formatted.contains("expected expression"), "{formatted}");
+    }
+
+    #[test]
+    fn reached_dependency_errors_are_reported_across_modules() {
+        let unreached = "struct Coin { id: u256 }\nfn spend(_ coin: own Coin) {}\npub fn unreached() {\n    let coin = Coin { id: 1 }\n    spend(coin)\n    spend(coin)\n}\n";
+        let db = db_with_ingots(&[
+            (
+                "root",
+                "root",
+                &[
+                    ("src/lib.fe", "fn root() {}\n"),
+                    ("src/caller.fe", "fn caller() { dep::moves::twice() }\n"),
+                    ("src/other.fe", "fn other() { dep::moves::once() }\n"),
+                ],
+            ),
+            (
+                "dependency",
+                "dep",
+                &[
+                    ("src/lib.fe", ""),
+                    ("src/moves.fe", MOVES_TWICE),
+                    ("src/unreached.fe", unreached),
+                ],
+            ),
+        ]);
+        let root_url = Url::parse("file:///root/").unwrap();
+        let ingot = db.workspace().containing_ingot(&db, root_url).unwrap();
+        let diagnostics = CompilationDiagnostics::for_ingot(&db, ingot);
+        let formatted = diagnostics.dependencies.format(&db);
+
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.mir.is_empty());
+        assert!(formatted.contains("Dependency: dep"), "{formatted}");
+        assert!(formatted.contains("src/moves.fe"), "{formatted}");
+        assert_eq!(formatted.matches("move conflict").count(), 1, "{formatted}");
     }
 
     #[test]
@@ -474,5 +764,317 @@ mod tests {
             "{formatted}"
         );
         assert!(!formatted.contains("internal"), "{formatted}");
+    }
+
+    /// The root's own analysis, which checks each dependency body it
+    /// reaches, formatted.
+    fn reached_diagnostics(db: &DriverDataBase, root_url: &Url) -> String {
+        let root_file = db.workspace().get(db, root_url).unwrap();
+        db.format_complete_diagnostics(&db.mir_diagnostics_for_top_mod(db.top_mod(root_file)))
+    }
+
+    /// Asserts that the analysis of each well-typed root, which reaches the
+    /// dependency only through what the root is named after, reports
+    /// `error`, which the dependency's own analysis reports.
+    fn assert_reached(dependency: &str, error: &str, roots: &[(&str, &str)]) {
+        let (db, _) = db_with_source_dependency("", "dep", dependency);
+        let dependency_url = Url::parse("file:///dependency/src/lib.fe").unwrap();
+        let own = reached_diagnostics(&db, &dependency_url);
+        assert!(own.contains(error), "{own}");
+        let missed: Vec<_> = roots
+            .iter()
+            .filter_map(|(through, root)| {
+                let (db, root_url) = db_with_source_dependency(root, "dep", dependency);
+                let root_file = db.workspace().get(&db, &root_url).unwrap();
+                let hir = db.run_on_top_mod(db.top_mod(root_file));
+                assert!(hir.is_empty(), "{through}: {}", hir.format_diags(&db));
+                let diagnostics = reached_diagnostics(&db, &root_url);
+                (!diagnostics.contains(error)).then(|| format!("{through}:\n{diagnostics}"))
+            })
+            .collect();
+        assert!(missed.is_empty(), "not reached through {missed:#?}");
+    }
+
+    // A dependency whose `Drop::drop` passes type checking and moves a value
+    // twice.
+    const DROP_MOVES_TWICE: &str = "use core::ops::Drop\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub struct Bad { token: Token }\nimpl Drop for Bad {\n    fn drop(own self) {\n        take(self.token)\n        take(self.token)\n    }\n}\npub fn make() -> Bad { Bad { token: Token { id: 1 } } }\npub fn peek(_ bad: Bad) -> u256 { 0 }\n";
+
+    #[test]
+    fn reached_dependency_drop_is_analyzed() {
+        assert_reached(
+            DROP_MOVES_TWICE,
+            "move conflict in `fn drop`",
+            &[
+                ("a binding", "fn root() { let bad = dep::make() }"),
+                (
+                    "a field",
+                    "struct Holder { bad: dep::Bad }\nfn root() { let holder = Holder { bad: dep::make() } }",
+                ),
+                (
+                    "a variant",
+                    "enum Slot { Full(dep::Bad), Empty }\nfn root() { let slot = Slot::Full(dep::make()) }",
+                ),
+                (
+                    "an element",
+                    "fn root() { let bads = [dep::make(), dep::make()] }",
+                ),
+                (
+                    "a tuple",
+                    "fn root() { let pair: (dep::Bad, u256) = (dep::make(), 1) }",
+                ),
+                (
+                    "a capture",
+                    "fn root() {\n    let bad = dep::make()\n    let peek = || dep::peek(bad)\n}",
+                ),
+                // An array's elements are followed once, not once each: a
+                // list of this array's elements would not fit in memory.
+                (
+                    "a long array",
+                    "fn root(_ bads: own [dep::Bad; 576460752303423488]) {}",
+                ),
+            ],
+        );
+    }
+
+    // A dependency whose `const fn` passes type checking and moves a value
+    // twice, which compile-time evaluation runs without complaint.
+    const CONST_MOVES_TWICE: &str = "pub struct Token { id: u256 }\nconst fn take(_ token: own Token) {}\nconst fn moves_twice() -> usize {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n    1\n}\npub const BAD: usize = moves_twice()\npub struct Holder {}\nimpl Holder {\n    pub const BAD: usize = moves_twice()\n}\n";
+
+    #[test]
+    fn reached_dependency_const_is_analyzed() {
+        assert_reached(
+            CONST_MOVES_TWICE,
+            "move conflict in `fn moves_twice`",
+            &[
+                ("a const", "fn root() -> usize { dep::BAD }"),
+                (
+                    "an associated const",
+                    "fn root() -> usize { dep::Holder::BAD }",
+                ),
+            ],
+        );
+    }
+
+    // A constant typed by a parameter, whose body moves a value twice only on
+    // a path that a generic caller's own check cannot take.
+    #[test]
+    fn generic_dependency_const_is_analyzed() {
+        assert_reached(
+            "pub struct Token { id: usize }\nconst fn take(_ t: own Token) {}\nconst fn moves_twice() -> usize {\n    let t = Token { id: 1 }\n    take(t)\n    take(t)\n    1\n}\npub struct Wrap<const N: usize> {}\nimpl<const N: usize> Wrap<N> {\n    pub const BAD: [u8; N] = {\n        if N == 1 {\n            let _ = moves_twice()\n        }\n        [0; N]\n    }\n}\n",
+            "move conflict in `fn moves_twice`",
+            &[(
+                "a generic root",
+                "pub fn expose<const N: usize>() -> [u8; N] { dep::Wrap<N>::BAD }",
+            )],
+        );
+    }
+
+    /// Everything a compilation of the root reports, formatted.
+    fn reported(db: &DriverDataBase, root_url: &Url) -> String {
+        let diagnostics = collect(db, root_url);
+        format!(
+            "{}{}{}",
+            diagnostics.hir.format_diags(db),
+            diagnostics.dependencies.format(db),
+            db.format_complete_diagnostics(&diagnostics.mir)
+        )
+    }
+
+    // Compile-time evaluation runs only bodies that pass their analysis,
+    // wherever the constant is used: each `const fn` here passes type
+    // checking and moves a value twice, and the root reaches it only by
+    // evaluating it.
+    #[test]
+    fn evaluated_const_fn_is_checked() {
+        let token = "pub struct Token { id: usize }\nconst fn take(_ token: own Token) {}\nconst fn moves_twice() -> usize {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n    1\n}\n";
+        let uses = [
+            (
+                "a type",
+                "pub const BAD: usize = moves_twice()\n",
+                "use dep::BAD\n",
+                "fn root() -> usize {\n    let a: [u256; BAD] = [7]\n    0\n}\n",
+                "move conflict in `fn moves_twice`",
+            ),
+            (
+                "a const predicate",
+                "const fn holds(_ n: usize) -> bool { moves_twice() == n }\npub fn guarded<const N: usize>() -> usize where holds(N) { N }\n",
+                "use dep::guarded\n",
+                "fn root() -> usize { guarded<1>() }\n",
+                "move conflict in `fn moves_twice`",
+            ),
+            (
+                "a generic type",
+                "const fn spend(_ token: own Token) -> usize { token.id }\nconst fn spends_twice(_ n: usize) -> usize {\n    let token = Token { id: n }\n    spend(token) + spend(token)\n}\npub fn len<const N: usize>(_ a: [u8; spends_twice(N)]) -> usize { N }\n",
+                "use dep::len\n",
+                "fn root() -> usize { len<1>([0, 0]) }\n",
+                "move conflict in `fn spends_twice`",
+            ),
+            // A generic caller's use evaluates the predicate as far as the
+            // caller's parameters allow, here to `moves_twice()`.
+            (
+                "a generic caller's const predicate",
+                "pub fn guarded<const N: usize>() -> usize where { moves_twice() == 1 || N == 0 } { N }\n",
+                "use dep::guarded\n",
+                "fn root<const N: usize>() -> usize { guarded<N>() }\n",
+                "move conflict in `fn moves_twice`",
+            ),
+            (
+                "a selector",
+                "pub const fn selector() -> u32 {\n    let token = Token { id: 1 }\n    take(token)\n    take(token)\n    1\n}\n",
+                "use dep::selector\n",
+                "msg ProbeMsg {\n    #[selector = selector()]\n    Ping {},\n}\npub contract Probed {\n    recv ProbeMsg {\n        Ping {} {}\n    }\n}\n",
+                "move conflict in `fn selector`",
+            ),
+        ];
+        let missed: Vec<_> = uses
+            .iter()
+            .flat_map(|(through, declaration, import, root, error)| {
+                let in_dependency = db_with_source_dependency(
+                    &format!("{import}{root}"),
+                    "dep",
+                    &format!("{token}{declaration}"),
+                );
+                let in_root =
+                    db_with_source_dependency(&format!("{token}{declaration}{root}"), "dep", "");
+                [
+                    (format!("{through} in a dependency"), in_dependency, error),
+                    (format!("{through} in the root"), in_root, error),
+                ]
+            })
+            .filter_map(|(through, (db, root_url), error)| {
+                let reported = reported(&db, &root_url);
+                (!reported.contains(error)).then(|| format!("{through}:\n{reported}"))
+            })
+            .collect();
+        assert!(missed.is_empty(), "not checked through {missed:#?}");
+    }
+
+    // A dependency whose implementation of its trait for the EVM root effect
+    // passes type checking and moves a value twice.
+    const ROOT_EFFECT_MOVES_TWICE: &str = "use std::evm::Evm\npub trait Probe {\n    fn probe(self) -> u256\n}\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\nimpl Probe for Evm {\n    fn probe(self) -> u256 {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        0\n    }\n}\n";
+
+    #[test]
+    fn reached_dependency_root_effect_is_analyzed() {
+        assert_reached(
+            ROOT_EFFECT_MOVES_TWICE,
+            "move conflict in `fn probe`",
+            &[
+                (
+                    "a test",
+                    "#[test]\nfn root() uses (probe: dep::Probe) {\n    let _ = probe.probe()\n}",
+                ),
+                (
+                    "main",
+                    "pub fn main() uses (probe: dep::Probe) {\n    let _ = probe.probe()\n}",
+                ),
+                (
+                    "a manual contract root",
+                    "#[contract_runtime(Probed)]\nfn root() uses (probe: dep::Probe) {\n    let _ = probe.probe()\n}",
+                ),
+                (
+                    "a contract",
+                    "msg ProbeMsg {\n    #[selector = 0x01]\n    Probe {} -> u256,\n}\npub contract Probed {\n    recv ProbeMsg {\n        Probe {} -> u256 uses (probe: dep::Probe) {\n            probe.probe()\n        }\n    }\n}",
+                ),
+            ],
+        );
+    }
+
+    // A dependency whose `Encode`s of its panic payloads, a zero-sized one
+    // and one with a field, pass type checking and move a value twice.
+    const ENCODE_MOVES_TWICE: &str = "use core::abi::{AbiFrame, AbiSize, Encode}\nuse std::abi::Sol\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub struct Oops {}\nimpl AbiSize for Oops {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Encode<Sol> for Oops {\n    fn encode(self, _ out: AbiFrame) {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        out.store_word(at: 0, value: 1)\n    }\n}\npub struct Coded { pub code: u256 }\nimpl AbiSize for Coded {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Encode<Sol> for Coded {\n    fn encode(self, _ out: AbiFrame) {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        out.store_word(at: 0, value: self.code)\n    }\n}\n";
+
+    #[test]
+    fn reached_dependency_panic_payload_is_analyzed() {
+        assert_reached(
+            ENCODE_MOVES_TWICE,
+            "move conflict in `fn encode`",
+            &[
+                (
+                    "a zero-sized panic payload",
+                    "fn root() { core::panic_with_value(dep::Oops {}) }",
+                ),
+                (
+                    "a panic payload",
+                    "fn root() { core::panic_with_value(dep::Coded { code: 1 }) }",
+                ),
+            ],
+        );
+    }
+
+    // A dependency whose ABI codecs pass type checking and move a value
+    // twice.
+    const CODECS_MOVE_TWICE: &str = "use core::abi::{AbiDecoder, AbiFrame, AbiSize, ByteInput, Decode, Encode}\nuse std::abi::Sol\npub struct Token { id: u256 }\nfn take(_ token: own Token) {}\npub struct Arg {}\nimpl AbiSize for Arg {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Decode<Sol> for Arg {\n    fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        Arg {}\n    }\n}\nimpl Encode<Sol> for Arg {\n    fn encode(self, _ out: AbiFrame) {\n        out.store_word(at: 0, value: 1)\n    }\n}\npub struct Ret {}\nimpl AbiSize for Ret {\n    const HEAD_SIZE: u256 = 32\n    const IS_DYNAMIC: bool = false\n}\nimpl Decode<Sol> for Ret {\n    fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {\n        Ret {}\n    }\n}\nimpl Encode<Sol> for Ret {\n    fn encode(self, _ out: AbiFrame) {\n        let token = Token { id: 1 }\n        take(token)\n        take(token)\n        out.store_word(at: 0, value: 1)\n    }\n}\n";
+
+    #[test]
+    fn reached_dependency_contract_codec_is_analyzed() {
+        assert_reached(
+            CODECS_MOVE_TWICE,
+            "move conflict in `fn encode`",
+            &[(
+                "a recv result",
+                "msg ProbeMsg {\n    #[selector = 0x01]\n    Get {} -> dep::Ret,\n}\npub contract Probed {\n    recv ProbeMsg {\n        Get {} -> dep::Ret {\n            dep::Ret {}\n        }\n    }\n}",
+            )],
+        );
+        assert_reached(
+            CODECS_MOVE_TWICE,
+            "move conflict in `fn decode_payload`",
+            &[
+                (
+                    "a recv argument",
+                    "msg ProbeMsg {\n    #[selector = 0x01]\n    Put { arg: dep::Arg },\n}\npub contract Probed {\n    recv ProbeMsg {\n        Put { arg } {}\n    }\n}",
+                ),
+                (
+                    "an init argument",
+                    "pub contract Probed {\n    init(arg: dep::Arg) {}\n}",
+                ),
+            ],
+        );
+        // A message the dependency declares decodes its fields with the
+        // dependency's `Decode`, which neither the root's own items nor its
+        // recv arm's calls name.
+        assert_reached(
+            &format!(
+                "{CODECS_MOVE_TWICE}pub msg ProbeMsg {{\n    #[selector = 0x01]\n    Put {{ arg: Arg }},\n}}\npub contract Probed {{\n    recv ProbeMsg {{\n        Put {{ arg }} {{}}\n    }}\n}}\n"
+            ),
+            "move conflict in `fn decode_payload`",
+            &[
+                (
+                    "a recv argument of a dependency's message",
+                    "pub contract Root {\n    recv dep::ProbeMsg {\n        Put { arg } {}\n    }\n}",
+                ),
+                (
+                    "a recv argument of a dependency's contract",
+                    "use std::evm::{Create, Evm}\nfn root() uses (evm: mut Evm) {\n    let _ = evm.create2<dep::Probed>(value: Wei::zero(), args: (), salt: 0)\n}",
+                ),
+            ],
+        );
+    }
+
+    // A compilation reports an error in a body it reaches before lowering
+    // anything. Lowering checks each body it lowers all the same, and
+    // refuses one that fails: the refusal is printed as the body's error,
+    // under its dependency, with no other context.
+    #[test]
+    fn refused_dependency_body_is_formatted_under_its_dependency() {
+        let (db, root_url) = db_with_source_dependency(
+            "pub contract Probed {\n    init(arg: dep::Arg) {}\n}",
+            "dep",
+            CODECS_MOVE_TWICE,
+        );
+        let root_file = db.workspace().get(&db, &root_url).unwrap();
+        let top_mod = db.top_mod(root_file);
+        let err = codegen::emit_module_sonatina_ir(&db, top_mod)
+            .expect_err("lowering refuses `Arg`'s `decode_payload`");
+        let formatted =
+            CompileError::from(err).format(&db, top_mod.ingot(&db), "Failed to compile");
+        for expected in [
+            "Dependency: dep (version: 1.0.0)",
+            "move conflict in `fn decode_payload`",
+            "src/lib.fe:14:14",
+        ] {
+            assert!(formatted.contains(expected), "{formatted}");
+        }
+        assert!(!formatted.contains("Failed to compile"), "{formatted}");
+        assert!(!formatted.contains("MIR lowering failed"), "{formatted}");
     }
 }

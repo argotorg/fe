@@ -5,34 +5,30 @@ use std::mem::size_of;
 use cranelift_entity::EntityRef;
 use hir::analysis::{
     semantic::{
-        BinaryOp, DropFlagPoint, EvalOutcome, FailReason, FieldIndex, Overflow, RuntimeSizeError,
-        SConst, SLocalId, SStmtId, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
-        SemanticCalleeRef, SemanticCodeRegionRef, SemanticCodeRegionTarget, SemanticConstRef,
-        SemanticInstance, SemanticInstanceKey, SemanticLocalRole, VariantIndex,
+        BinaryOp, DropFlagPoint, EvalOutcome, FailReason, FieldIndex, GeneratedCallError, Overflow,
+        RuntimeSizeError, SConst, SLocalId, SStmtId, SemConstId, SemConstScalar, SemConstValue,
+        SemOrigin, SemanticCalleeRef, SemanticCodeRegionRef, SemanticCodeRegionTarget,
+        SemanticConstRef, SemanticInstance, SemanticInstanceKey, SemanticLocalRole, VariantIndex,
         core_method_callee_key, eval_const_ref, generated_callee_key,
         normalized::{
             NBlockId, NDataPath, NDataProjection, NEffectArg, NExpr, NIndex, NOperand, NPlace,
             NPlaceBase, NRootKind, NStatement, NStatementId, NStatementKind, NSuccessor,
             NTerminator, NTerminatorKind, NValueDefinition, NValueId, ReadMode,
         },
-        panic_payload_encodable, reify_runtime_const_for_ty, runtime_size_bytes, sem_const_ty,
+        panic_payload_revert_key, reify_runtime_const_for_ty, runtime_size_bytes, sem_const_ty,
     },
     ty::{
         const_expr::ConstExpr,
         const_ty::ConstTyData,
         corelib::{
-            RuntimeBuiltinFuncKind, concrete_usize, resolve_core_trait, resolve_lib_func_path,
-            resolve_lib_type_path, runtime_builtin_func_kind,
-        },
-        trait_def::TraitInstId,
-        trait_resolution::{
-            GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable,
+            RuntimeBuiltinFuncKind, concrete_usize, resolve_lib_func_path,
+            runtime_builtin_func_kind,
         },
         ty_check::{BodyOwner, LocalBinding},
         ty_def::{BorrowKind, TyId},
     },
 };
-use hir::hir_def::{ArithBinOp, BinOp, CompBinOp, Expr, Func, Partial, UnOp, scope_graph::ScopeId};
+use hir::hir_def::{ArithBinOp, BinOp, CompBinOp, Expr, Func, Partial, UnOp};
 use hir::projection::IndexSource;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -337,27 +333,6 @@ fn builtin_arg_ty<'db>(
         return None;
     };
     Some(body.normalized.value(value.value)?.ty)
-}
-
-fn panic_payload_is_error_variant<'db>(
-    db: &'db dyn MirDb,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-    value_ty: TyId<'db>,
-) -> bool {
-    let Some(abi_ty) = resolve_lib_type_path(db, scope, "std::abi::Sol") else {
-        return false;
-    };
-    let Some(error_variant_trait) = resolve_core_trait(db, scope, &["error", "ErrorVariant"])
-    else {
-        return false;
-    };
-    let error_variant = TraitInstId::new_simple(db, error_variant_trait, vec![value_ty, abi_ty]);
-    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    matches!(
-        is_goal_satisfiable(db, solve_cx, error_variant),
-        GoalSatisfiability::Satisfied(_)
-    )
 }
 
 fn expr_requires_runtime_eval_when_erased(expr: &NExpr<'_>) -> bool {
@@ -3100,10 +3075,11 @@ impl<'db> RmirEmitter<'db> {
             compile_call_input_plan_for_semantic(self.db, semantic, &[], &mut boundary_sites);
         let (args, _) = self.lower_visible_call_args(bb, args, &call_input_plan);
         if kind == RuntimeBuiltinFuncKind::PanicWithValue {
-            let [value] = args.as_slice() else {
+            let &[payload_ty] = semantic.key(self.db).subst(self.db).generic_args(self.db) else {
                 return None;
             };
-            return Some(self.lower_panic_with_value(bb, *value));
+            // A zero-sized payload is erased, and passes no argument.
+            return Some(self.lower_panic_with_value(bb, payload_ty, args.first().copied()));
         }
         if kind == RuntimeBuiltinFuncKind::PanicCode {
             let [code] = args.as_slice() else {
@@ -3211,53 +3187,41 @@ impl<'db> RmirEmitter<'db> {
         self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased)
     }
 
-    fn lower_panic_with_value(&mut self, bb: RBlockId, value: RLocalId) -> RLocalId {
-        let value_ty = self.locals[value.index()].semantic_ty;
+    fn lower_panic_with_value(
+        &mut self,
+        bb: RBlockId,
+        payload_ty: TyId<'db>,
+        value: Option<RLocalId>,
+    ) -> RLocalId {
         let impl_env = self.current_semantic_key().impl_env(self.db);
-        // Outside the EVM a panic needs no revert data. On EVM, admission
-        // rejects a value without an encoding.
-        if self.target() != Target::Evm
-            && !panic_payload_encodable(
-                self.db,
-                impl_env.normalization_scope(self.db),
-                impl_env.assumptions(self.db),
-                value_ty,
-            )
-        {
+        // On EVM, admission rejects a payload without an encoding.
+        let revert = panic_payload_revert_key(
+            self.db,
+            impl_env.normalization_scope(self.db),
+            impl_env.assumptions(self.db),
+            payload_ty,
+        )
+        .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, error)));
+        let Some(revert) = revert else {
             self.set_terminator(bb, RTerminator::Trap);
             return self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased);
-        }
-        let revert = self.resolve_panic_payload_revert(value_ty);
-        let [param_class] = revert.key(self.db).params(self.db).as_slice() else {
-            panic!("panic payload revert should have one runtime parameter");
         };
-        let value = self.coerce_value_if_needed(bb, value, param_class);
+        let revert = runtime_instance_for_semantic(self.db, SemanticInstance::new(self.db, revert));
+        let args = match (revert.key(self.db).params(self.db).as_slice(), value) {
+            ([], _) => Box::new([]) as Box<[_]>,
+            ([param_class], Some(value)) => {
+                Box::new([self.coerce_value_if_needed(bb, value, param_class)])
+            }
+            _ => panic!("a panic payload's revert takes the payload, unless it is zero-sized"),
+        };
         self.set_terminator(
             bb,
             RTerminator::TerminalCall {
                 callee: revert,
-                args: Box::new([value]),
+                args,
             },
         );
         self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased)
-    }
-
-    fn resolve_panic_payload_revert(&self, value_ty: TyId<'db>) -> RuntimeInstance<'db> {
-        let key = self.current_semantic_key();
-        let impl_env = key.impl_env(self.db);
-        let scope = impl_env.normalization_scope(self.db);
-        let assumptions = impl_env.assumptions(self.db);
-        let func_path = if panic_payload_is_error_variant(self.db, scope, assumptions, value_ty) {
-            "std::evm::revert_error"
-        } else {
-            "std::evm::revert"
-        };
-        let func = resolve_lib_func_path(self.db, scope, func_path)
-            .unwrap_or_else(|| panic!("missing {func_path}"));
-        let semantic_key =
-            generated_callee_key(self.db, scope, assumptions, func, None, &[value_ty])
-                .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, func, error)));
-        runtime_instance_for_semantic(self.db, SemanticInstance::new(self.db, semantic_key))
     }
 
     fn lower_numeric_intrinsic_call(
@@ -4225,7 +4189,18 @@ impl<'db> RmirEmitter<'db> {
             None,
             &generic_args,
         )
-        .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, routine, error)));
+        .unwrap_or_else(|error| {
+            panic!(
+                "{}",
+                generated_call_error(
+                    self.db,
+                    GeneratedCallError::Callee {
+                        func: routine,
+                        error: Box::new(error),
+                    },
+                )
+            )
+        });
         let mut boundary_sites = BoundarySiteAllocator::default();
         let call_input_plan =
             compile_call_input_plan_for_semantic(self.db, semantic, &[], &mut boundary_sites);

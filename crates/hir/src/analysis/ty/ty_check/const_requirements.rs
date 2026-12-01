@@ -227,13 +227,13 @@ fn predicate_params<'db>(db: &'db dyn HirAnalysisDb, predicate: Body<'db>) -> Ve
 /// Why a const requirement does not hold at a use. Discharge decides it, and
 /// the use's diagnostic renders it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-pub enum RequirementFailure {
+pub enum RequirementFailure<'db> {
     /// The condition evaluated to `false`.
     False,
     /// The requirement depends on itself.
     Recursive,
     /// Compile-time evaluation of the condition stopped.
-    Evaluation(EvaluationStop),
+    Evaluation(EvaluationStop<'db>),
     /// The condition is ill-formed, or its evaluation gave no `bool`.
     NotEstablished,
     /// The condition could not be instantiated with the use's arguments.
@@ -250,22 +250,27 @@ pub enum RequirementFailure {
 
 /// Why compile-time evaluation of a condition stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-pub enum EvaluationStop {
+pub enum EvaluationStop<'db> {
     DivisionByZero,
     Overflow,
     StepLimit,
     RecursionLimit,
     RecursiveConst,
+    /// Evaluation reached a body that fails its semantic analysis.
+    BodyCheck(SemanticDiagnosticId<'db>),
 }
 
-impl RequirementFailure {
-    fn from_evaluation(cause: &InvalidCause<'_>) -> Self {
+impl<'db> RequirementFailure<'db> {
+    fn from_evaluation(cause: &InvalidCause<'db>) -> Self {
         Self::Evaluation(match cause {
             InvalidCause::ConstEvalDivisionByZero { .. } => EvaluationStop::DivisionByZero,
             InvalidCause::ConstEvalArithmeticOverflow { .. } => EvaluationStop::Overflow,
             InvalidCause::ConstEvalStepLimitExceeded { .. } => EvaluationStop::StepLimit,
             InvalidCause::ConstEvalRecursionLimitExceeded { .. } => EvaluationStop::RecursionLimit,
             InvalidCause::ConstEvalRecursiveConst { .. } => EvaluationStop::RecursiveConst,
+            InvalidCause::ConstEvalBodyCheck { diagnostic, .. } => {
+                EvaluationStop::BodyCheck(*diagnostic)
+            }
             _ => return Self::NotEstablished,
         })
     }
@@ -273,9 +278,9 @@ impl RequirementFailure {
 
 /// Whether a use's const requirement holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-pub(super) enum Discharge {
+pub(super) enum Discharge<'db> {
     Holds,
-    Fails(RequirementFailure),
+    Fails(RequirementFailure<'db>),
 }
 
 /// Whether a predicate can be discharged.
@@ -318,7 +323,7 @@ impl<'db> RequirementCheck<'db> {
         &mut self,
         primary: DynLazySpan<'db>,
         predicate: Body<'db>,
-        failure: RequirementFailure,
+        failure: RequirementFailure<'db>,
     ) {
         self.recursive |= failure == RequirementFailure::Recursive;
         self.diags
@@ -358,7 +363,7 @@ impl<'db> RequirementCheck<'db> {
 fn unmet_requirement_diag<'db>(
     primary: DynLazySpan<'db>,
     predicate: Body<'db>,
-    failure: RequirementFailure,
+    failure: RequirementFailure<'db>,
     inferred: Option<TyId<'db>>,
 ) -> FuncBodyDiag<'db> {
     BodyDiag::ConstRequirementNotSatisfied {
@@ -1475,7 +1480,7 @@ pub(super) struct TypeRequirementFailure<'db> {
     /// The failing application.
     ty: TyId<'db>,
     predicate: Body<'db>,
-    failure: RequirementFailure,
+    failure: RequirementFailure<'db>,
 }
 
 /// Returns the first unmet requirement in `ty`. Failures of the
@@ -1549,7 +1554,7 @@ fn discharge_requirement<'db>(
     predicate: Body<'db>,
     args: Vec<TyId<'db>>,
     caller: Option<GenericParamOwner<'db>>,
-) -> Discharge {
+) -> Discharge<'db> {
     let typed = match &check_predicate_formation(db, predicate).status {
         FormationStatus::WellFormed(typed) => typed,
         FormationStatus::IllFormed => {
@@ -1598,6 +1603,10 @@ fn discharge_requirement<'db>(
             match condition_outcome_in(db, owner, subst, impl_env) {
                 ConditionOutcome::True => return Discharge::Holds,
                 ConditionOutcome::False => return Discharge::Fails(RequirementFailure::False),
+                // A body that fails its analysis fails whatever the arguments.
+                ConditionOutcome::Failed(cause @ InvalidCause::ConstEvalBodyCheck { .. }) => {
+                    return Discharge::Fails(RequirementFailure::from_evaluation(&cause));
+                }
                 ConditionOutcome::NotBool
                 | ConditionOutcome::Blocked(_)
                 | ConditionOutcome::Failed(_) => {}
@@ -1651,7 +1660,7 @@ fn requirement_cycle_initial<'db>(
     _predicate: Body<'db>,
     _args: Vec<TyId<'db>>,
     _caller: Option<GenericParamOwner<'db>>,
-) -> Discharge {
+) -> Discharge<'db> {
     Discharge::Fails(RequirementFailure::Recursive)
 }
 

@@ -22,12 +22,12 @@ use crate::{
             BinaryOp, BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome,
             FailReason, FieldIndex, Overflow, PrimitiveFault, RuntimeSizeError, SConst, SExpr,
             SLocalId, SOperand, SPlace, SStmt, SStmtId, SStmtKind, STerminatorKind, SemConstId,
-            SemConstScalar, SemConstValue, SemOrigin, SemanticBody, SemanticConstRef, UnaryOp,
-            VariantIndex, array_const, bool_const, bytes_const, consts::instantiate_const_template,
-            enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
-            int_const, int_in_range, int_ty_shape, normalize_int_to_shape, runtime_size_bytes,
-            sem_const_eq, sem_const_from_ty, sem_const_ty, struct_const, tuple_const, unit_const,
-            wrapping_pow,
+            SemConstScalar, SemConstValue, SemOrigin, SemanticAccessCheckResult, SemanticBody,
+            SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex, access::body_check,
+            array_const, bool_const, bytes_const, consts::instantiate_const_template, enum_const,
+            execute_scalar_cast, execute_source_int_binary, execute_source_int_unary, int_const,
+            int_in_range, int_ty_shape, normalize_int_to_shape, runtime_size_bytes, sem_const_eq,
+            sem_const_from_ty, sem_const_ty, struct_const, tuple_const, unit_const, wrapping_pow,
         },
         ty::{
             const_check::const_effects_supported,
@@ -101,6 +101,12 @@ pub enum CtfeError<'db> {
     },
     InvalidBody {
         origin: SemOrigin<'db>,
+    },
+    /// The body fails its semantic analysis, which every body that runs
+    /// must pass.
+    BodyCheckFailed {
+        origin: SemOrigin<'db>,
+        diagnostic: SemanticDiagnosticId<'db>,
     },
     DivisionByZero {
         origin: SemOrigin<'db>,
@@ -1365,14 +1371,25 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 // An instance that reaches the instance limits recurses
                 // without end, as evaluation past its own limit does.
-                instance
+                let body = instance
                     .admitted_body(self.db)
                     .map_err(|error| match error {
                         SemanticBodyAdmissionError::InstanceLimit(_) => {
                             CtfeError::RecursionLimitExceeded { origin }
                         }
                         _ => CtfeError::InvalidBody { origin },
-                    })
+                    })?;
+                // Evaluation runs a body as its runtime code would, so the
+                // body must pass the analysis code generation requires.
+                match body_check(self.db, instance) {
+                    SemanticAccessCheckResult::Ok { .. } => Ok(body),
+                    // A blocked body's errors are reported upstream.
+                    SemanticAccessCheckResult::Blocked(_) => Err(CtfeError::InvalidBody { origin }),
+                    SemanticAccessCheckResult::Err(diagnostic) => Err(CtfeError::BodyCheckFailed {
+                        origin: SemOrigin::Body(owner),
+                        diagnostic: *diagnostic,
+                    }),
+                }
             }
         }
     }

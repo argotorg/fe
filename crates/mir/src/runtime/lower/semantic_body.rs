@@ -1,9 +1,9 @@
 use cranelift_entity::EntityRef;
 use hir::analysis::{
-    HirAnalysisDb,
+    diagnostics::DiagnosticVoucher,
     semantic::{
         ExecutableBlock, PlaceProvenance, SLocal, SLocalId, SemOrigin, SemanticBody,
-        SemanticInstance, SemanticLocalRole,
+        SemanticInstance, SemanticLocalRole, SemanticNormalizationFailure,
         normalized::{
             NBlock, NBlockId, NDataProjection, NExpr, NIndex, NLayoutBackingSource, NLayoutLocals,
             NLayoutPlan, NOperand, NPlace, NPlaceBase, NRootId, NRootKind, NStatementKind,
@@ -89,15 +89,20 @@ impl RuntimeRootDemand {
 
 impl<'db> RuntimeSemanticBody<'db> {
     pub(crate) fn admitted(
-        db: &'db dyn HirAnalysisDb,
+        db: &'db dyn MirDb,
         instance: SemanticInstance<'db>,
     ) -> Result<Self, LowerError> {
-        let mut artifacts = normalize_runtime_semantic_body(db, instance).map_err(|error| {
-            LowerError::Unsupported(format!(
-                "semantic normalization failed for {:?}: {error:?}",
-                instance.key(db)
-            ))
-        })?;
+        let mut artifacts =
+            normalize_runtime_semantic_body(db, instance).map_err(|error| match error {
+                SemanticNormalizationFailure::Rejected(diag)
+                | SemanticNormalizationFailure::InternalFailure(diag) => {
+                    LowerError::Analysis(diag.to_complete(db))
+                }
+                SemanticNormalizationFailure::Blocked(_) => LowerError::Unsupported(format!(
+                    "semantic normalization failed for {:?}: {error:?}",
+                    instance.key(db)
+                )),
+            })?;
         let source = instance.body(db).clone();
         let representations =
             NLayoutLocals::new(db, &artifacts.body, &artifacts.layout_plan, &source);
