@@ -308,6 +308,14 @@ impl WorkspaceDatabaseCache {
         }
     }
 
+    fn clear(&mut self) {
+        if let Some((_, db)) = self.cached.take() {
+            self.cleanup
+                .send(db)
+                .expect("database cleanup worker exited");
+        }
+    }
+
     fn store(&mut self, workspace: Option<Url>, db: DriverDataBase) {
         if let Some(workspace) = workspace {
             self.cached = Some((workspace, db));
@@ -350,6 +358,9 @@ struct SingleWorkerChannels {
 #[derive(Debug)]
 struct OutcomeCollectorState {
     suite_runs: Vec<SuiteRunResult>,
+    /// Dropped once the last suite is queued, so suite workers see the queue close
+    /// and release their databases while tests still run.
+    suite_tx: Option<Sender<SuitePlan>>,
     pending_suites: FxHashMap<String, SuiteState>,
     next_suite_idx: usize,
     in_flight_suites: usize,
@@ -361,7 +372,6 @@ struct OutcomeCollectorState {
 
 struct OutcomeContext<'a> {
     suite_plans: &'a [SuitePlan],
-    suite_tx: &'a Sender<SuitePlan>,
     single_tx: &'a Sender<SingleTestJob>,
     shared: &'a WorkerSharedConfig,
     filter: Option<&'a str>,
@@ -372,12 +382,14 @@ struct OutcomeContext<'a> {
 impl OutcomeCollectorState {
     fn new(
         suite_plans: &[SuitePlan],
+        suite_tx: Sender<SuitePlan>,
         grouped: bool,
         multi: bool,
         max_in_flight_suites: usize,
     ) -> Self {
         Self {
             suite_runs: Vec::with_capacity(suite_plans.len()),
+            suite_tx: Some(suite_tx),
             pending_suites: FxHashMap::default(),
             next_suite_idx: 0,
             in_flight_suites: 0,
@@ -397,10 +409,15 @@ impl OutcomeCollectorState {
         {
             return Ok(());
         }
-        ctx.suite_tx
+        self.suite_tx
+            .as_ref()
+            .ok_or("suite queue closed")?
             .send(ctx.suite_plans[self.next_suite_idx].clone())
             .map_err(|err| format!("failed to queue suite job: {err}"))?;
         self.next_suite_idx += 1;
+        if self.next_suite_idx == ctx.suite_plans.len() {
+            self.suite_tx = None;
+        }
         self.in_flight_suites += 1;
         Ok(())
     }
@@ -742,11 +759,13 @@ fn max_in_flight_suites(
     grouped: bool,
     suite_worker_count: usize,
     single_worker_count: usize,
+    suite_count: usize,
 ) -> usize {
     if grouped || single_worker_count == 0 {
         suite_worker_count.max(1)
     } else {
-        suite_worker_count.saturating_add(1)
+        // Compiling workers never wait for earlier suites' tests.
+        suite_count
     }
 }
 
@@ -890,14 +909,23 @@ pub fn run_tests(
         let (suite_tx, suite_rx) = crossbeam_channel::unbounded::<SuitePlan>();
         let (single_tx, single_rx) = crossbeam_channel::unbounded::<SingleTestJob>();
         let (outcome_tx, outcome_rx) = crossbeam_channel::unbounded::<JobOutcome>();
+        // Two compiling workers keep the databases few and let the largest suite
+        // compile beside a small one; every other job slot runs tests.
         let suite_worker_count = if grouped {
             worker_count
         } else {
-            worker_count.saturating_sub(1).max(1).min(suite_plans.len())
+            worker_count
+                .saturating_sub(1)
+                .clamp(1, 2)
+                .min(suite_plans.len())
         };
         let single_worker_count = worker_count.saturating_sub(suite_worker_count);
-        let suite_in_flight_limit =
-            max_in_flight_suites(grouped, suite_worker_count, single_worker_count);
+        let suite_in_flight_limit = max_in_flight_suites(
+            grouped,
+            suite_worker_count,
+            single_worker_count,
+            suite_plans.len(),
+        );
         let suite_worker_cfg = SuiteWorkerConfig {
             shared: Arc::clone(&shared),
             database_cleanup: background_dropper(suite_worker_count)
@@ -969,15 +997,19 @@ pub fn run_tests(
         let result = {
             let ctx = OutcomeContext {
                 suite_plans: &suite_plans,
-                suite_tx: &suite_tx,
                 single_tx: &single_tx,
                 shared: shared.as_ref(),
                 filter: filter.as_deref(),
                 multi,
                 suite_label_width,
             };
-            let mut collector =
-                OutcomeCollectorState::new(&suite_plans, grouped, multi, suite_in_flight_limit);
+            let mut collector = OutcomeCollectorState::new(
+                &suite_plans,
+                suite_tx,
+                grouped,
+                multi,
+                suite_in_flight_limit,
+            );
             let mut result = collector.queue_initial_suites(&ctx, suite_worker_count);
 
             while result.is_ok() && collector.suite_runs.len() < suite_plans.len() {
@@ -990,7 +1022,6 @@ pub fn run_tests(
             result.map(|()| collector.suite_runs)
         };
         drop(single_tx);
-        drop(suite_tx);
         result
     })?;
 
@@ -1357,6 +1388,7 @@ fn suite_worker_loop_parallel(channels: SuiteWorkerChannels, cfg: SuiteWorkerCon
                 continue;
             }
             Err(TryRecvError::Disconnected) => {
+                databases.clear();
                 if cfg.allow_single_steal {
                     drain_pending_single_jobs(&single_rx, &outcome_tx, cfg.shared.as_ref());
                 }
@@ -1398,6 +1430,7 @@ fn suite_worker_loop_parallel(channels: SuiteWorkerChannels, cfg: SuiteWorkerCon
                     if let Ok(plan) = suite {
                         emit_parallel_suite_outcome(plan, &outcome_tx, &cfg, &mut databases);
                     } else {
+                        databases.clear();
                         drain_pending_single_jobs(&single_rx, &outcome_tx, cfg.shared.as_ref());
                         break;
                     }
@@ -1409,6 +1442,7 @@ fn suite_worker_loop_parallel(channels: SuiteWorkerChannels, cfg: SuiteWorkerCon
                     if let Ok(plan) = suite {
                         emit_parallel_suite_outcome(plan, &outcome_tx, &cfg, &mut databases);
                     } else {
+                        databases.clear();
                         drain_pending_single_jobs(&single_rx, &outcome_tx, cfg.shared.as_ref());
                         break;
                     }
