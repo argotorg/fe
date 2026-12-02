@@ -196,6 +196,7 @@ define_runtime_intrinsics! {
     NeedsDrop => (Core, ["mem", "needs_drop"]),
     PtrOffsetBytes => (Core, ["ptr", "offset_bytes"]),
     PtrEq => (Core, ["ptr", "addr_eq"]),
+    BytesPtr => (Core, ["ptr", "bytes_ptr"]),
     Mload => (Std, ["evm", "ops", "mload"]),
     Mstore => (Std, ["evm", "ops", "mstore"]),
     Mstore8 => (Std, ["evm", "ops", "mstore8"]),

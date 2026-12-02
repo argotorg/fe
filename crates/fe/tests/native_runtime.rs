@@ -4038,3 +4038,17 @@ pub fn main() -> i32 uses (args: Args) {
         assert!(result.status.success(), "O{level}: {result:?}");
     }
 }
+
+#[test]
+fn native_stack_buffer_uses_zero_heap_allocations() {
+    let temp = tempdir().unwrap();
+    for level in ["0", "1", "2"] {
+        let out = temp.path().join(format!("out-{level}"));
+        let result = run_balanced("stack_buffer.fe", &out, level, &[]);
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr),
+            "allocations=0 releases=0 resizes=0\n",
+            "O{level}"
+        );
+    }
+}

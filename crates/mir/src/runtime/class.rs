@@ -266,6 +266,12 @@ pub fn expr_result_class<'db>(
             }
             Some(RuntimeClass::AggregateValue { layout: *layout })
         }
+        RExpr::ZeroAggregate { layout } => match layout.data(db) {
+            Layout::Struct(_) | Layout::Array(_) => {
+                Some(RuntimeClass::AggregateValue { layout: *layout })
+            }
+            Layout::Enum(_) => return Err(VerifyError::InvalidExprClass(dst)),
+        },
         RExpr::Call { callee, .. } => program.interface_signature(*callee).ret.clone(),
         RExpr::ProviderRefToRaw { value } => {
             if !matches!(
@@ -600,6 +606,31 @@ fn builtin_result_class<'db>(
             }
             verify_memory_int(db, body, *offset)?;
             Ok(Some(pointer))
+        }
+        RuntimeBuiltin::BytesPtr { value } => {
+            let valid = matches!(
+                runtime_value_class(body, *value)?,
+                RuntimeClass::Ref {
+                    kind: RefKind::Object
+                        | RefKind::Provider {
+                            space: AddressSpace::Memory,
+                            ..
+                        }
+                        | RefKind::Native
+                        | RefKind::Const,
+                    ..
+                } | RuntimeClass::RawAddr {
+                    space: AddressSpace::Memory,
+                    ..
+                }
+            );
+            if !valid {
+                return Err(VerifyError::InvalidExprClass(*value));
+            }
+            Ok(Some(RuntimeClass::Scalar(pointer_class(
+                db,
+                AddressSpace::Memory,
+            ))))
         }
         RuntimeBuiltin::Call {
             gas,

@@ -1,0 +1,69 @@
+use core::ptr::{MemSpan, StackBuffer, offset_bytes}
+
+extern {
+    unsafe fn memset(_ dst: *u8, _ ch: i32, _ len: usize) -> *u8
+}
+
+#[inline(never)]
+fn non_inlined_read_u64(_ buf: StackBuffer<64>, _ offset: usize) -> u64 {
+    buf.span().read_le<u64>(offset)
+}
+
+#[inline(never)]
+fn non_inlined_write_u64(_ buf: mut StackBuffer<64>, _ offset: usize, _ value: u64) {
+    let span = mut buf.span()
+    span.write_le<u64>(offset, value)
+}
+
+fn maybe_mut_span(_ buf: mut? StackBuffer<64>) -> mut? MemSpan {
+    buf.span()
+}
+
+pub fn main() -> i32 {
+    // Immutable `let` binding (`RefKind::Const` / slot preservation).
+    let imm = StackBuffer<64>::zeroed()
+    if imm.span().len() != 64 || non_inlined_read_u64(imm, 0) != 0 {
+        return 1
+    }
+
+    // 144-byte stat-sized buffer with FFI pointer write roundtrip.
+    var stat = StackBuffer<144>::zeroed()
+    unsafe {
+        let span = mut stat.span()
+        let _ = memset(offset_bytes(span.ptr(), 48), 0x2a, 8)
+    }
+    if stat.read_le<u64>(48) != 0x2a2a2a2a2a2a2a2a {
+        return 2
+    }
+
+    // Non-inlined `mut` and `ref` helpers + `mut?` helper + `uninit`.
+    var scratch = unsafe { StackBuffer<64>::uninit() }
+    non_inlined_write_u64(mut scratch, 16, 0x123456789abcdef0)
+    if non_inlined_read_u64(scratch, 16) != 0x123456789abcdef0 {
+        return 3
+    }
+    let mut_s = mut maybe_mut_span(mut scratch)
+    mut_s.write_le<u64>(offset: 24, value: 0x0f0e0d0c0b0a0908)
+    if maybe_mut_span(scratch).read_le<u64>(24) != 0x0f0e0d0c0b0a0908 {
+        return 3
+    }
+
+    // Zero-length stack buffer.
+    var empty = StackBuffer<0>::zeroed()
+    if !empty.is_empty() || empty.span().len() != 0 {
+        return 4
+    }
+    let empty_mut_span = mut empty.span()
+    if empty_mut_span.len() != 0 {
+        return 4
+    }
+
+    // Large 4 KiB stack buffer.
+    var page = StackBuffer<4096>::zeroed()
+    page.write_le<u64>(offset: 4088, value: 0xcafebabe11223344)
+    if page.read_le<u64>(0) != 0 || page.read_le<u64>(4088) != 0xcafebabe11223344 {
+        return 5
+    }
+
+    0
+}

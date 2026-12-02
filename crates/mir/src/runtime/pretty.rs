@@ -513,6 +513,9 @@ fn format_expr<'db>(db: &'db dyn MirDb, expr: &RExpr<'db>) -> String {
                 .join(", ");
             format!("aggregate_make {}({fields})", format_layout(db, *layout))
         }
+        RExpr::ZeroAggregate { layout } => {
+            format!("zero_aggregate {}", format_layout(db, *layout))
+        }
         RExpr::Call { callee, args } => {
             let args = args
                 .iter()
@@ -864,6 +867,9 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             format_local_id(*ptr),
             format_local_id(*offset)
         ),
+        RuntimeBuiltin::BytesPtr { value } => {
+            format!("bytes_ptr {}", format_local_id(*value))
+        }
         RuntimeBuiltin::Call {
             gas,
             addr,
