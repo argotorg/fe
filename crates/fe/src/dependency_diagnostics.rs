@@ -26,6 +26,15 @@ pub(crate) struct CompilationDiagnostics<'db> {
     pub(crate) mir: Vec<CompleteDiagnostic>,
 }
 
+/// One dependency issue, from [`DependencyIssues::entries`].
+pub(crate) struct DependencyIssueEntry {
+    /// The dependency's name and version.
+    pub(crate) header: String,
+    /// The dependency has no source files.
+    pub(crate) missing_source_files: bool,
+    pub(crate) diagnostics: Vec<CompleteDiagnostic>,
+}
+
 enum DependencyIssue<'db> {
     MissingSourceFiles(Url),
     Diagnostics {
@@ -177,6 +186,28 @@ impl<'db> DependencyIssues<'db> {
         } else {
             "Errors in dependencies"
         }
+    }
+
+    /// Each issue as a label naming the dependency and its diagnostics, for
+    /// output that keeps the diagnostics apart (`fe build --standard-json`).
+    pub(crate) fn entries(&self, db: &DriverDataBase) -> Vec<DependencyIssueEntry> {
+        self.issues
+            .iter()
+            .map(|issue| {
+                let (url, diagnostics) = match issue {
+                    DependencyIssue::MissingSourceFiles(url) => (url, Vec::new()),
+                    DependencyIssue::Diagnostics { url, hir } => {
+                        (url, hir.complete_diagnostics(db))
+                    }
+                    DependencyIssue::Reached { url, mir } => (url, mir.clone()),
+                };
+                DependencyIssueEntry {
+                    header: dependency_label(db, url),
+                    missing_source_files: matches!(issue, DependencyIssue::MissingSourceFiles(_)),
+                    diagnostics,
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn format(&self, db: &DriverDataBase) -> String {
@@ -413,8 +444,13 @@ fn ingot_modules<'db>(db: &'db DriverDataBase, ingot: Ingot<'db>) -> Vec<TopLeve
 }
 
 fn append_dependency_header(db: &DriverDataBase, dependency_url: &Url, out: &mut String) {
-    let dependency = if let Some(ingot) =
-        db.workspace().containing_ingot(db, dependency_url.clone())
+    let dependency = dependency_label(db, dependency_url);
+    let _ = writeln!(out, "\n{dependency}\nURL: {dependency_url}\n");
+}
+
+/// `Dependency: <name> (version: <version>)`.
+fn dependency_label(db: &DriverDataBase, dependency_url: &Url) -> String {
+    if let Some(ingot) = db.workspace().containing_ingot(db, dependency_url.clone())
         && let Some(config) = ingot.config(db)
     {
         let name = config.metadata.name.as_deref().unwrap_or("unknown");
@@ -425,8 +461,7 @@ fn append_dependency_header(db: &DriverDataBase, dependency_url: &Url, out: &mut
         }
     } else {
         "Dependency: <unknown>".to_string()
-    };
-    let _ = writeln!(out, "\n{dependency}\nURL: {dependency_url}\n");
+    }
 }
 
 #[cfg(test)]

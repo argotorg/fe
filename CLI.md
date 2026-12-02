@@ -197,6 +197,7 @@ Builds use the Sonatina codegen pipeline and generate EVM bytecode directly.
 ```
 fe build [--standalone] [--contract <name>] [--optimize <level>] [--out-dir <dir>] [--report [--report-out <out>] [--report-failed-only]] [path]
 fe build --from-metadata <PATH|-> [--contract <name>] [--optimize <level>] [--out-dir <dir>] [--emit <artifacts>]
+fe build --standard-json [FILE|-]
 ```
 
 If `path` is omitted, it defaults to `.`.
@@ -592,6 +593,101 @@ Behavior:
 Errors (exit code 1): unreadable input, invalid JSON, `language != "Fe"`, missing `sources`, or a
 missing/rootless `settings.ingots`. Combining `--from-metadata` with the `[path]` argument,
 `--ingot`, `--standalone`, or `--report` is a CLI usage error (exit code 2).
+
+### Standard JSON: `--standard-json`
+
+`fe build --standard-json [FILE|-]` compiles a JSON input and prints a JSON output on stdout, in
+the shape of `solc --standard-json` and `vyper --standard-json`. It reads the input from `FILE`,
+or from stdin when `FILE` is omitted or `-`. Tools that drive solc or Vyper this way can drive
+Fe the same way.
+
+Input:
+
+```json
+{
+  "language": "Fe",
+  "sources": {
+    "src/lib.fe": { "content": "..." },
+    "mylib/src/lib.fe": { "content": "..." }
+  },
+  "settings": {
+    "ingots": [
+      { "name": "app", "version": "0.1.0", "namespace": "", "dependencies": { "mylib": "mylib" } },
+      { "name": "mylib", "version": "1.0.0", "namespace": "mylib" }
+    ],
+    "optimizer": { "level": "s" },
+    "compilationTarget": { "src/lib.fe": "Counter" },
+    "outputSelection": { "*": { "*": ["abi", "evm.bytecode.object"] } }
+  }
+}
+```
+
+- `sources` and `settings` take the fields of `--emit metadata` output, so a
+  `<Contract>.metadata.json` file is a valid input as it is (its `version`, `compiler` and
+  `output` fields are ignored; a different `compiler.version` or `compiler.commit` gives a
+  warning). The keys follow
+  the metadata layout: root ingot files under `src/` (or a bare `<file>.fe`), dependency files
+  under `<namespace>/src/`. Two keys may not name the same file (`lib.fe` and `src/lib.fe`). A
+  source may carry `keccak256`, which must match its `content`.
+- `settings.ingots` describes the ingots as in metadata: `name`, `version`, `namespace` (empty for
+  the root ingot; a dependency may not use `src`, `std`, `core` or the namespace of another), `arithmetic`, `dependencyArithmetic` and
+  `dependencies` (alias to namespace, with `std` and `core` for the builtin ingots). Without it,
+  the sources form one root ingot named `main`, version `0.1.0`, with the arithmetic of
+  `settings.arithmetic` if given.
+- `settings.optimizer.level` is `"0"`, `"1"` (the default), `"2"` or `"s"`.
+- `settings.compilationTarget` (`{ "<source path>": "<contract path>" }`) builds only that
+  contract, from its module, as `--from-metadata` does. Without it, every contract of the root
+  ingot is built, as `fe build` does. A root `main` function, which `fe build` writes as
+  `main.bin`, is not output; a root ingot without contracts gives a warning.
+- `settings.outputSelection` takes Solidity's shape (`{ file: { contract: [outputs] } }`) or
+  Vyper's (`{ file: [outputs] }`), with `*` for any file, contract or output. Fe produces `abi`,
+  `evm.bytecode.object`, `evm.deployedBytecode.object` and `metadata`; a prefix such as `evm`
+  (or `evm.*`) selects the outputs under it, and other outputs are left out. Without `outputSelection`, every
+  output is produced.
+- `settings.evmVersion` must be `"osaka"` if given. `settings.arithmetic` and
+  `settings.dependencyArithmetic` are informational, as in metadata; the per-ingot `arithmetic`
+  decides. Unknown keys, in `settings` and in its objects, are rejected; a setting that is
+  `null` counts as omitted.
+
+Output:
+
+```json
+{
+  "compiler": "fe-26.7.0+commit.<hash>",
+  "errors": [ ... ],
+  "sources": { "mylib/src/lib.fe": { "id": 0 }, "src/lib.fe": { "id": 1 } },
+  "contracts": {
+    "src/lib.fe": {
+      "Counter": {
+        "abi": [ ... ],
+        "evm": {
+          "bytecode": { "object": "<hex>" },
+          "deployedBytecode": { "object": "<hex>" }
+        },
+        "metadata": "<metadata JSON, as a string>"
+      }
+    }
+  }
+}
+```
+
+- Contracts are keyed by source path and by their path in the file (e.g. `Counter`, or
+  `inner::Counter`), so two files may declare contracts with the same name. Contracts of
+  dependency ingots are not output.
+- `metadata` is what `--emit metadata` writes for the contract in the materialized project. It
+  is a recompilation input for the same bytecode, but it is generated, not copied from the
+  input: a bare source key becomes `src/<file>.fe`, and dependency namespaces are assigned from
+  the ingot names.
+- `errors` holds diagnostics and problems with the input, in Solidity's shape: `severity`
+  (`error`, `warning` or `info`), `type`, `component`, `message`, `formattedMessage` (which
+  starts with Fe's error code, such as `error[8-0000]`), and `sourceLocation` (`file` as a
+  `sources` key, `start` and `end` as byte offsets) when the diagnostic points into a source.
+  There is no `errorCode`, because solc consumers read it as a number. Compile errors leave
+  `contracts` empty. When the ingots can't be resolved (for example a dependency cycle), the
+  entry says so and the details go to stderr.
+- The exit code is 0 whenever the output is written, including for compile errors and invalid
+  input. Options that the input decides (`[path]`, `--contract`, `--optimize`, `--emit`,
+  `--out-dir` and others) are a CLI usage error (exit code 2).
 
 ### Reports: `--report`
 
