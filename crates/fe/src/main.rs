@@ -12,6 +12,7 @@ mod metadata_input;
 #[cfg(feature = "cranelift")]
 mod native;
 mod report;
+mod standard_json;
 mod test;
 mod trace;
 #[cfg(not(target_arch = "wasm32"))]
@@ -309,6 +310,36 @@ pub enum Command {
             ]
         )]
         from_metadata: Option<Utf8PathBuf>,
+        /// Compile a standard JSON input and print the standard JSON output, as
+        /// `solc --standard-json` and `vyper --standard-json` do. Reads the input from
+        /// `FILE`, or from stdin without one (or with `-`).
+        ///
+        /// The input is `{"language": "Fe", "sources": {...}, "settings": {...}}`, where
+        /// `settings` takes the fields of `--emit metadata` output, so a metadata file is a
+        /// valid input. The output has `contracts`, `sources` and `errors`. Errors are
+        /// reported in the output, not by the exit code.
+        #[arg(
+            long,
+            value_name = "FILE",
+            num_args = 0..=1,
+            default_missing_value = "-",
+            conflicts_with_all = [
+                "path",
+                "ingot",
+                "standalone",
+                "from_metadata",
+                "contract",
+                "backend",
+                "optimize",
+                "out_dir",
+                "emit",
+                "report",
+                "link",
+                "link_lib",
+                "wasm_stack_size"
+            ]
+        )]
+        standard_json: Option<Utf8PathBuf>,
         /// Build a specific contract by name (defaults to all contracts in the target).
         #[arg(long)]
         contract: Option<String>,
@@ -849,6 +880,7 @@ pub fn run(opts: &Options) {
             ingot,
             standalone,
             from_metadata,
+            standard_json,
             contract,
             backend,
             optimize,
@@ -863,6 +895,10 @@ pub fn run(opts: &Options) {
             report_failed_only,
             recovery_mode,
         } => {
+            if let Some(input) = standard_json {
+                standard_json::run(input, profile, *recovery_mode);
+                return;
+            }
             let backend = if from_metadata.is_some() {
                 backend.unwrap_or(BuildBackend::Sonatina)
             } else {
