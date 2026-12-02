@@ -28,6 +28,15 @@ extern {
     fn abort() -> !
     /// The `fe test` launcher's: it records a revert's data and ends the test.
     fn __fe_revert(_ data: *u8, _ len: usize) -> !
+    /// Compiler-synthesized frame pointer and native symbol table hooks.
+    fn __fe_native_frame_pointer() -> *u8
+    fn __fe_native_symtab_entries() -> *u8
+    fn __fe_native_symtab_len() -> usize
+    fn __fe_native_symtab_names() -> *u8
+    /// Compiler-defined `.bss` panic scratch buffers and re-entrancy guard.
+    fn __fe_panic_buf() -> *u8
+    fn __fe_panic_data_buf() -> *u8
+    fn __fe_panic_active_ptr() -> *u8
 }
 
 /// The address of every zero-size allocation, which takes nothing from the
@@ -48,8 +57,11 @@ const ERROR_SELECTOR: u32 = 0x08c379a0
 /// The first word of `Panic(uint256)` data: the selector, then zeros.
 const PANIC_HEAD: u256 = 0x4e487b7100000000000000000000000000000000000000000000000000000000
 
-/// The most text a report writes at once.
-const TEXT_BYTES: usize = 64
+/// The most text a report writes at once. `__fe_panic_buf` has 288 bytes
+/// (`TEXT_BYTES + 32` overrun bytes for `store_word`).
+const TEXT_BYTES: usize = 256
+const MAX_BACKTRACE_FRAMES: usize = 64
+const MAX_FRAME_DELTA: usize = 16 * 1024 * 1024
 
 /// Allocates `size` bytes, as `core::ptr::alloc_raw`. Reverts with
 /// `Panic(0x41)` when the host is out of memory.
@@ -127,29 +139,73 @@ unsafe fn try_reallocate_by_copy(_ ptr: *u8, _ used: usize, _ size: usize) -> *u
     resized
 }
 
-/// Reports a panic without data, as `core::panic`.
+/// Guards against recursive panics during panic reporting.
+fn enter_panic_guard() {
+    let active = unsafe { __fe_panic_active_ptr() }
+    if unsafe { *active } != 0 {
+        var report = Report {
+            buffer: unsafe { __fe_panic_buf() },
+            len: 0,
+        }
+        report.push("panicked recursively\n")
+        report.abort()
+    }
+    unsafe { *active = 1 }
+}
+
+/// Reports a panic without data, as `core::panic` or `core::todo`.
 #[cold]
-fn report_trap() -> ! {
+fn report_trap(_ kind: u8, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
+    enter_panic_guard()
+    let raw_fp = unsafe { __fe_native_frame_pointer() }
+    let start_fp = unsafe { *(raw_fp as *usize) }
     var report = Report::new()
-    report.push("panicked\n")
+    if kind == 1 {
+        report.panicked_at(loc_ptr, loc_len, "not yet implemented")
+    } else if kind == 2 {
+        report.panicked_at(loc_ptr, loc_len, "unwrapped an Err value")
+    } else if kind == 3 {
+        report.panicked_at(loc_ptr, loc_len, "index out of bounds")
+    } else if kind == 4 {
+        report.panicked_at(loc_ptr, loc_len, "entered unreachable code")
+    } else {
+        report.panicked_at(loc_ptr, loc_len, "explicit panic")
+    }
+    report.push_backtrace(start_fp)
     report.abort()
 }
 
 /// Reports `Panic(code)` data, as `core::panic_code`.
 #[cold]
-fn report_panic(_ code: u256) -> ! {
-    report_revert(panic_data(code), 36)
+fn report_panic(_ code: u256, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
+    enter_panic_guard()
+    let raw_fp = unsafe { __fe_native_frame_pointer() }
+    let start_fp = unsafe { *(raw_fp as *usize) }
+    var report = Report::new()
+    if !report.push_panic(loc_ptr, loc_len, code) {
+        let data = panic_data(code)
+        report.push_location_prefix(loc_ptr, loc_len)
+        report.push("reverted with 0x")
+        report.push_hex(data, 36)
+        report.push("\n")
+    }
+    report.push_backtrace(start_fp)
+    report.abort()
 }
 
 /// Reports `Panic(uint256)` data by its code's reason, `Error(string)` data
 /// by its message, and other revert data in hex.
 #[cold]
-fn report_revert(_ data: *u8, _ len: usize) -> ! {
+fn report_revert(_ data: *u8, _ len: usize, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
+    enter_panic_guard()
+    let raw_fp = unsafe { __fe_native_frame_pointer() }
+    let start_fp = unsafe { *(raw_fp as *usize) }
     var report = Report::new()
     let selector = data_selector(data, len)
     if selector == PANIC_SELECTOR && len == 36 {
         let code = unsafe { load_word(offset_bytes(data, 4)) }
-        if report.push_panic(code) {
+        if report.push_panic(loc_ptr, loc_len, code) {
+            report.push_backtrace(start_fp)
             report.abort()
         }
     }
@@ -160,21 +216,23 @@ fn report_revert(_ data: *u8, _ len: usize) -> ! {
         if unsafe { load_word(offset_bytes(data, 4)) } == 32
             && message_len <= len.wrapping_sub(68) as u256
         {
-            report.push("panicked: ")
+            report.push_location_prefix(loc_ptr, loc_len)
             report.flush()
             report.write(offset_bytes(data, 68), message_len.downcast_unchecked())
             report.push("\n")
+            report.push_backtrace(start_fp)
             report.abort()
         }
     }
     if len == 0 {
-        report.push("panicked: ")
-        report.push("reverted without data\n")
+        report.panicked_at(loc_ptr, loc_len, "reverted without data")
     } else {
-        report.push("panicked: reverted with 0x")
+        report.push_location_prefix(loc_ptr, loc_len)
+        report.push("reverted with 0x")
         report.push_hex(data, len)
         report.push("\n")
     }
+    report.push_backtrace(start_fp)
     report.abort()
 }
 
@@ -190,12 +248,11 @@ fn host_revert(_ data: *u8, _ len: usize) -> ! {
     unsafe { __fe_revert(data, len) }
 }
 
-/// `Panic(code)` data: the selector, then `code` as a big-endian word.
+/// `Panic(code)` data: the selector, then `code` as a big-endian word, stored
+/// in the compiler-provided `.bss` scratch buffer so real OOM never fails to
+/// report.
 fn panic_data(_ code: u256) -> *u8 {
-    let data = unsafe { malloc(36) }
-    if is_null(data) {
-        unsafe { abort() }
-    }
+    let data = unsafe { __fe_panic_data_buf() }
     unsafe {
         store_word(ptr: data, value: PANIC_HEAD)
         store_word(ptr: offset_bytes(data, 4), value: code)
@@ -227,17 +284,14 @@ struct Report {
 
 impl Report {
     /// Flushes the C streams, so that the report follows the output before
-    /// the panic, and allocates the text buffer. Without a buffer the report
-    /// is lost, but the program still aborts.
+    /// the panic, and uses the `.bss` scratch buffer so reporting works under OOM.
     fn new() -> Self {
         // A null stream flushes them all.
         let _ = unsafe { fflush(null()) }
-        // A word stored at the end of the text overruns it by 32 bytes.
-        let buffer = unsafe { malloc(TEXT_BYTES.wrapping_add(32)) }
-        if is_null(buffer) {
-            unsafe { abort() }
+        Self {
+            buffer: unsafe { __fe_panic_buf() },
+            len: 0,
         }
-        Self { buffer, len: 0 }
     }
 
     /// Appends `text`, which is shorter than 32 bytes.
@@ -250,6 +304,95 @@ impl Report {
         let word = (text as u256) << (pad.wrapping_sub(N).wrapping_mul(8) as u256)
         unsafe { store_word(ptr: offset_bytes(self.buffer, self.len), value: word) }
         self.len = self.len.wrapping_add(N)
+    }
+
+    /// Appends `len` raw bytes at `ptr`.
+    fn push_bytes(mut self, _ ptr: *u8, _ len: usize) {
+        if len == 0 {
+            return
+        }
+        if len <= TEXT_BYTES.wrapping_sub(self.len) {
+            unsafe { copy_mem(offset_bytes(self.buffer, self.len), ptr, len) }
+            self.len = self.len.wrapping_add(len)
+        } else {
+            self.flush()
+            if len <= TEXT_BYTES {
+                unsafe { copy_mem(self.buffer, ptr, len) }
+                self.len = len
+            } else {
+                self.write(ptr, len)
+            }
+        }
+    }
+
+    /// Appends a NUL-terminated C string from `ptr`.
+    fn push_cstr(mut self, _ ptr: *u8) {
+        var i: usize = 0
+        loop {
+            let byte = unsafe { *offset_bytes(ptr, i) }
+            if byte == 0 {
+                break
+            }
+            if self.len.wrapping_add(1) > TEXT_BYTES {
+                self.flush()
+            }
+            unsafe { *offset_bytes(self.buffer, self.len) = byte }
+            self.len = self.len.wrapping_add(1)
+            i = i.wrapping_add(1)
+        }
+    }
+
+    /// Appends `value` in decimal without heap allocation, division panics,
+    /// or array bounds checks.
+    fn push_usize_dec(mut self, _ value: usize) {
+        var count: usize = 1
+        var tmp = value
+        while tmp >= 10 {
+            tmp = div_10(tmp)
+            count = count.wrapping_add(1)
+        }
+        if self.len.wrapping_add(count) > TEXT_BYTES {
+            self.flush()
+        }
+        var v = value
+        var pos = count
+        loop {
+            pos = pos.wrapping_sub(1)
+            let q = div_10(v)
+            let rem: u8 = v.wrapping_sub(((q << 2).wrapping_add(q)) << 1).downcast_unchecked()
+            unsafe {
+                *offset_bytes(self.buffer, self.len.wrapping_add(pos)) = rem.wrapping_add(48)
+            }
+            v = q
+            if pos == 0 {
+                break
+            }
+        }
+        self.len = self.len.wrapping_add(count)
+    }
+
+    /// Appends `value` in lowercase hex without `0x` prefix.
+    fn push_usize_hex(mut self, _ value: usize) {
+        var count: usize = 1
+        var tmp = value
+        while tmp >= 16 {
+            tmp = tmp >> 4
+            count = count.wrapping_add(1)
+        }
+        if self.len.wrapping_add(count) > TEXT_BYTES {
+            self.flush()
+        }
+        var v = value
+        var pos = count
+        while pos > 0 {
+            pos = pos.wrapping_sub(1)
+            let nibble: u8 = (v & 15).downcast_unchecked()
+            unsafe {
+                *offset_bytes(self.buffer, self.len.wrapping_add(pos)) = hex_digit(nibble)
+            }
+            v = v >> 4
+        }
+        self.len = self.len.wrapping_add(count)
     }
 
     /// Appends `len` bytes at `data` as lowercase hex digits.
@@ -269,29 +412,41 @@ impl Report {
         }
     }
 
+    /// Appends `"panicked at <file>:<line>:<col>: "` or `"panicked: "`.
+    fn push_location_prefix(mut self, _ loc_ptr: *u8, _ loc_len: usize) {
+        if !is_null(loc_ptr) && loc_len > 0 {
+            self.push("panicked at ")
+            self.push_bytes(loc_ptr, loc_len)
+            self.push(": ")
+        } else {
+            self.push("panicked: ")
+        }
+    }
+
     /// Appends the report of the Solidity panic `code`, or returns false when
     /// the code has no reason.
-    fn push_panic(mut self, _ code: u256) -> bool {
+    fn push_panic(mut self, _ loc_ptr: *u8, _ loc_len: usize, _ code: u256) -> bool {
         if code == PANIC_GENERIC {
-            self.panicked("generic panic")
+            self.panicked_at(loc_ptr, loc_len, "generic panic")
         } else if code == PANIC_ASSERT {
-            self.panicked("assertion failed")
+            self.panicked_at(loc_ptr, loc_len, "assertion failed")
         } else if code == PANIC_OVERFLOW {
-            self.panicked("arithmetic overflow")
+            self.panicked_at(loc_ptr, loc_len, "arithmetic overflow")
         } else if code == PANIC_DIVISION_BY_ZERO {
-            self.panicked("division by zero")
+            self.panicked_at(loc_ptr, loc_len, "division by zero")
         } else if code == PANIC_ENUM_CONVERSION {
-            self.panicked("invalid enum value")
+            self.panicked_at(loc_ptr, loc_len, "invalid enum value")
         } else if code == PANIC_STORAGE_ENCODING {
-            self.panicked("invalid storage encoding")
+            self.panicked_at(loc_ptr, loc_len, "invalid storage encoding")
         } else if code == PANIC_POP_EMPTY {
-            self.panicked("pop from an empty array")
+            self.panicked_at(loc_ptr, loc_len, "pop from an empty array")
         } else if code == PANIC_INDEX_OUT_OF_BOUNDS {
-            self.panicked("index out of bounds")
+            self.panicked_at(loc_ptr, loc_len, "index out of bounds")
         } else if code == PANIC_OUT_OF_MEMORY {
-            self.panicked("out of memory")
+            self.panicked_at(loc_ptr, loc_len, "out of memory")
         } else if code == PANIC_ZERO_INIT_FUNCTION_POINTER {
-            self.push("panicked: call to a zero-")
+            self.push_location_prefix(loc_ptr, loc_len)
+            self.push("call to a zero-")
             self.push("initialized function\n")
         } else {
             return false
@@ -299,11 +454,72 @@ impl Report {
         true
     }
 
-    /// Appends a panic report line with `reason`.
-    fn panicked<const N: usize>(mut self, _ reason: String<N>) {
-        self.push("panicked: ")
+    /// Appends a panic report line with optional location and `reason`.
+    fn panicked_at<const N: usize>(mut self, _ loc_ptr: *u8, _ loc_len: usize, _ reason: String<N>) {
+        self.push_location_prefix(loc_ptr, loc_len)
         self.push(reason)
         self.push("\n")
+    }
+
+    /// Walks the frame-pointer chain starting at `start_fp` and appends symbolicated
+    /// Fe frames until the call stack leaves Fe code.
+    fn push_backtrace(mut self, _ start_fp: usize) {
+        let entries = unsafe { __fe_native_symtab_entries() }
+        let len = unsafe { __fe_native_symtab_len() }
+        let names = unsafe { __fe_native_symtab_names() }
+        if is_null(entries) || is_null(names) || len == 0 || start_fp == 0 {
+            return
+        }
+        self.push("stack backtrace:\n")
+        var fp = start_fp
+        var frame_idx: usize = 0
+        var steps: usize = 0
+        while fp != 0 && (fp & 7) == 0 && steps < MAX_BACKTRACE_FRAMES {
+            steps = steps.wrapping_add(1)
+            let next_fp = unsafe { *(fp as *usize) }
+            let ret_pc = unsafe { *(offset_bytes(fp as *u8, 8) as *usize) }
+            if ret_pc == 0 {
+                break
+            }
+            let lookup_pc = ret_pc.wrapping_sub(1)
+            var found: bool = false
+            var sym_addr: usize = 0
+            var sym_name_off: usize = 0
+            var i: usize = 0
+            while i < len {
+                let entry = offset_bytes(entries, i.wrapping_mul(16))
+                let addr = unsafe { *(entry as *usize) }
+                let size = unsafe { *(offset_bytes(entry, 8) as *u32) } as usize
+                if lookup_pc >= addr && lookup_pc.wrapping_sub(addr) < size {
+                    sym_addr = addr
+                    sym_name_off = unsafe { *(offset_bytes(entry, 12) as *u32) } as usize
+                    found = true
+                    break
+                }
+                i = i.wrapping_add(1)
+            }
+            if !found {
+                break
+            }
+            self.push("  ")
+            if frame_idx < 10 {
+                self.push(" ")
+            }
+            self.push_usize_dec(frame_idx)
+            self.push(": ")
+            self.push_cstr(offset_bytes(names, sym_name_off))
+            self.push(" + 0x")
+            self.push_usize_hex(ret_pc.wrapping_sub(sym_addr))
+            self.push("\n")
+            frame_idx = frame_idx.wrapping_add(1)
+            if next_fp <= fp
+                || (next_fp & 7) != 0
+                || next_fp.wrapping_sub(fp) > MAX_FRAME_DELTA
+            {
+                break
+            }
+            fp = next_fp
+        }
     }
 
     /// Writes the buffered text. A failed or short write is ignored.
@@ -321,6 +537,23 @@ impl Report {
     fn abort(mut self) -> ! {
         self.flush()
         unsafe { abort() }
+    }
+}
+
+/// Divides `n` by 10 without emitting a division-by-zero panic check.
+fn div_10(_ n: usize) -> usize {
+    var q = (n >> 1).wrapping_add(n >> 2)
+    q = q.wrapping_add(q >> 4)
+    q = q.wrapping_add(q >> 8)
+    q = q.wrapping_add(q >> 16)
+    let q16 = q >> 16
+    q = q.wrapping_add(q16 >> 16)
+    q = q >> 3
+    let r = n.wrapping_sub(((q << 2).wrapping_add(q)) << 1)
+    if r > 9 {
+        q.wrapping_add(1)
+    } else {
+        q
     }
 }
 

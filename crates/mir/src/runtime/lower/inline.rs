@@ -30,7 +30,8 @@ use crate::{
     runtime::{
         Layout, LayoutId, LowerError, PlaceRoot, RBlock, RBlockId, RExpr, RLocal, RLocalId, RStmt,
         RTerminator, RuntimeBody, RuntimeCarrier, RuntimeClass, RuntimeLocalRoot,
-        RuntimeProviderBindingId, ScalarClass, ScalarRepr, ScalarRole, synthetic::uint_scalar,
+        RuntimeProviderBindingId, ScalarClass, ScalarRepr, ScalarRole, TrapKind,
+        synthetic::uint_scalar,
     },
 };
 
@@ -156,7 +157,7 @@ fn inline_session<'db>(
             site_index += 1;
             RTerminator::Goto(after_call)
         }
-        _ => RTerminator::Trap,
+        _ => RTerminator::Trap(TrapKind::Unreachable),
     });
     body.blocks[block.index()].terminator = RTerminator::Goto(ramp[0]);
     let exits: Vec<_> = callee
@@ -176,7 +177,7 @@ fn inline_session<'db>(
         let after_end = split_block(body, block, stmt);
         let slide = splice.copy(body, |_, terminator| match terminator {
             RTerminator::Return(_) => RTerminator::Goto(after_end),
-            _ => RTerminator::Trap,
+            _ => RTerminator::Trap(TrapKind::Unreachable),
         });
         let mut resumes = yields.iter().map(|resume| slide[resume.index()]);
         let dispatch = match site {
@@ -193,7 +194,9 @@ fn inline_session<'db>(
             }
             // A projection that never yields, as one indexing a zero-length
             // array, diverges at the call: nothing reaches the session's end.
-            None => resumes.next().map_or(RTerminator::Trap, RTerminator::Goto),
+            None => resumes
+                .next()
+                .map_or(RTerminator::Trap(TrapKind::Unreachable), RTerminator::Goto),
         };
         body.blocks[block.index()].terminator = dispatch;
     }
@@ -768,7 +771,10 @@ fn split_block(body: &mut RuntimeBody<'_>, block: RBlockId, stmt: usize) -> RBlo
     let origins = body.stmt_origins[index].split_off(stmt + 1);
     body.blocks[index].stmts.pop();
     body.stmt_origins[index].pop();
-    let terminator = std::mem::replace(&mut body.blocks[index].terminator, RTerminator::Trap);
+    let terminator = std::mem::replace(
+        &mut body.blocks[index].terminator,
+        RTerminator::Trap(TrapKind::Unreachable),
+    );
     body.stmt_origins.push(origins);
     body.terminator_origins.push(body.terminator_origins[index]);
     body.blocks.push(RBlock { stmts, terminator });

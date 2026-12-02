@@ -976,3 +976,38 @@ fn the_example_counts_the_lines_of_a_file_on_disk() {
         );
     }
 }
+
+#[test]
+fn bare_integer_wasm_exports_omit_panic_state_globals() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("bare.fe");
+    fs::write(
+        &path,
+        "#[unsafe(export)]\npub fn add(_ a: i32, _ b: i32) -> i32 {\n    a.wrapping_add(b)\n}\n",
+    )
+    .unwrap();
+    let out = temp.path().join("out");
+    let output = wasm_support::fe(&[
+        "build",
+        "--backend",
+        "wasm",
+        "--emit",
+        "ir,wasm",
+        "--out-dir",
+        out.to_str().unwrap(),
+        path.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ir = fs::read_to_string(out.join("bare.wasm.sona")).unwrap();
+    assert!(!ir.contains("__fe_panic_"), "unexpected panic state:\n{ir}");
+    assert!(
+        !ir.contains("__fe_native_"),
+        "unexpected native hook:\n{ir}"
+    );
+    let wasm = fs::read(out.join("bare.wasm")).unwrap();
+    Module::new(engine(), &wasm).unwrap();
+}

@@ -21,6 +21,8 @@ use std::{
     slice,
 };
 
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
+use lower_runtime::finalize_panic_state_accessors;
 #[cfg(feature = "cranelift")]
 use lower_runtime::{HostState, NativePanics};
 
@@ -61,16 +63,21 @@ use sonatina_ir::{
 };
 #[cfg(feature = "cranelift")]
 use sonatina_ir::{
-    Signature, Type,
+    HasInst, Signature, Type,
     builder::ModuleBuilder,
     func_cursor::InstInserter,
     inst::{
-        cast::Bitcast,
+        cast::{Bitcast, IntToPtr},
         control_flow::{Call, Return},
-        data::Mstore,
+        data::{Mstore, SymAddr},
     },
     ir_writer::IrWrite,
     isa::{Isa, native::Native},
+};
+#[cfg(all(not(feature = "cranelift"), feature = "wasm"))]
+use sonatina_ir::{
+    HasInst,
+    inst::{cast::IntToPtr, control_flow::Return, data::SymAddr},
 };
 use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
 use sonatina_verifier::{
@@ -958,6 +965,8 @@ pub fn emit_module_native_artifacts(
     let mut compile = Compile::new(module, CraneliftObjectBackend::new())
         .with_opt_level(to_sonatina_opt_level(opt_level));
     compile.optimize();
+    let isa = create_native_isa()?;
+    finalize_module_panic_state(compile.module(), isa.inst_set())?;
     debug_ensure_module_sonatina_ir_valid(compile.module())?;
     let ir = outputs
         .ir
@@ -975,11 +984,9 @@ pub fn emit_module_native_artifacts(
     Ok(NativeArtifacts { ir, object })
 }
 
-/// Removes the functions no public function calls. A native package holds
-/// every `core::rt` function, of which a module calls only some, and an
-/// unused C import would still need a definition when the module links.
+/// Returns the functions reachable from public entry points.
 #[cfg(any(feature = "cranelift", feature = "wasm"))]
-fn remove_unreachable_functions(module: &Module) {
+fn reachable_funcs(module: &Module) -> FxHashSet<FuncRef> {
     let calls = CallGraph::build_graph(module);
     let mut reached = module
         .funcs()
@@ -994,7 +1001,26 @@ fn remove_unreachable_functions(module: &Module) {
             }
         }
     }
+    reached
+}
+
+/// Removes the functions no public function calls. A native package holds
+/// every `core::rt` function, of which a module calls only some, and an
+/// unused C import would still need a definition when the module links.
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
+fn remove_unreachable_functions(module: &Module) {
+    let reached = reachable_funcs(module);
     module.retain_defined_funcs(|func| reached.contains(&func));
+}
+
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
+fn finalize_module_panic_state<I>(module: &Module, inst_set: &I) -> Result<(), LowerError>
+where
+    I: HasInst<SymAddr> + HasInst<IntToPtr> + HasInst<Return>,
+{
+    let reached = reachable_funcs(module);
+    module.retain_defined_funcs(|func| reached.contains(&func));
+    finalize_panic_state_accessors(module, inst_set, &reached)
 }
 
 #[cfg(feature = "cranelift")]
@@ -2236,6 +2262,9 @@ mod tests {
         let mut compile = Compile::new(module, CraneliftObjectBackend::new())
             .with_opt_level(SonatinaOptLevel::O0);
         compile.optimize();
+        let isa = create_native_isa().expect("host native ISA should construct");
+        finalize_module_panic_state(compile.module(), isa.inst_set())
+            .expect("panic state accessors should finalize");
         ensure_module_sonatina_ir_valid(compile.module()).expect("native IR should verify");
         let ir = ModuleWriter::new(compile.module()).dump_string();
         let object = compile

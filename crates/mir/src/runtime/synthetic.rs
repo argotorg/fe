@@ -29,7 +29,7 @@ use crate::{
         RuntimeExitBehavior, RuntimeInputPlan, RuntimeInterfaceSignature, RuntimeLocalRoot,
         RuntimeMemoryLayout, RuntimeParam, RuntimeParamPlan, RuntimePlace, RuntimeReturnPlan,
         RuntimeSyntheticSpec, ScalarClass, ScalarRepr, ScalarRole, TargetRootProviderBinding,
-        TargetRootProviderMaterialization,
+        TargetRootProviderMaterialization, TrapKind,
         lower::{
             abi::runtime_declaration_signature,
             boundary::{RuntimeValueAddress, RuntimeValueSource},
@@ -1614,7 +1614,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
         let id = RBlockId::from_u32(self.blocks.len() as u32);
         self.blocks.push(RBlock {
             stmts: Vec::new(),
-            terminator: RTerminator::Trap,
+            terminator: RTerminator::Trap(TrapKind::Unreachable),
         });
         id
     }

@@ -44,7 +44,7 @@ use crate::{
         RExpr, RLocal, RLocalId, RStmt, RTerminator, RefKind, RefView, RuntimeBody, RuntimeBuiltin,
         RuntimeCarrier, RuntimeClass, RuntimeCodeRegion, RuntimeExitBehavior,
         RuntimeInterfaceSignature, RuntimeLocalRoot, RuntimePlace, RuntimeProviderBinding,
-        RuntimeProviderBindingId, ScalarClass, ScalarRepr, ScalarRole, VariantId,
+        RuntimeProviderBindingId, ScalarClass, ScalarRepr, ScalarRole, TrapKind, VariantId,
         code_region::runtime_code_region_for_semantic_ref,
         layout_utils::RuntimeMemoryLayout,
         package::{LowerError, generated_call_error, runtime_instance_for_semantic},
@@ -3015,7 +3015,7 @@ impl<'db> RmirEmitter<'db> {
         );
         // No index is below zero, so the check always fails.
         if len == 0 {
-            self.set_terminator(bb, RTerminator::Trap);
+            self.set_terminator(bb, RTerminator::Trap(TrapKind::IndexOutOfBounds));
         }
     }
 
@@ -3203,7 +3203,7 @@ impl<'db> RmirEmitter<'db> {
         )
         .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, error)));
         let Some(revert) = revert else {
-            self.set_terminator(bb, RTerminator::Trap);
+            self.set_terminator(bb, RTerminator::Trap(TrapKind::UnwrapErr));
             return self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased);
         };
         let revert = runtime_instance_for_semantic(self.db, SemanticInstance::new(self.db, revert));
@@ -4130,13 +4130,17 @@ impl<'db> RmirEmitter<'db> {
                 let [] = args else { return None };
                 LoweredBuiltinCall::Terminator(RTerminator::Stop)
             }
-            RuntimeBuiltinFuncKind::Panic | RuntimeBuiltinFuncKind::Todo => {
+            RuntimeBuiltinFuncKind::Panic => {
                 let [] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::Trap)
+                LoweredBuiltinCall::Terminator(RTerminator::Trap(TrapKind::Panic))
+            }
+            RuntimeBuiltinFuncKind::Todo => {
+                let [] = args else { return None };
+                LoweredBuiltinCall::Terminator(RTerminator::Trap(TrapKind::Todo))
             }
             RuntimeBuiltinFuncKind::PanicWithValue => {
                 let [_value] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::Trap)
+                LoweredBuiltinCall::Terminator(RTerminator::Trap(TrapKind::UnwrapErr))
             }
             // Lowered with its payload in `lower_panic_code`, by
             // `lower_clear`, as nothing, and as a constant.

@@ -6,6 +6,9 @@ mod native_panic;
 mod tests;
 
 pub(crate) use host_state::HostState;
+use host_state::PanicState;
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
+pub(super) use host_state::finalize_panic_state_accessors;
 use memory_reference::{MemoryReference, ReferentLayout};
 pub(super) use native_panic::NativePanics;
 use native_panic::{COMPILER_SYMBOL_PREFIX, NativePanic};
@@ -15,17 +18,19 @@ use std::mem;
 use std::sync::Arc;
 
 use common::InputDb;
+use common::diagnostics::SpanKind;
 use common::ingot::IngotKind;
 use common::origin::OriginExportKey;
 use common::{compilation::Target, layout::StorageLane};
 use driver::DriverDataBase;
 use hir::{
     analysis::{
-        semantic::FieldIndex,
+        semantic::{FieldIndex, SemOrigin},
         ty::{AddressSpace, ty_check::BodyOwner},
     },
     hir_def::{ArithBinOp, BinOp, CompBinOp, Func, LogicalBinOp, UnOp},
     projection::IndexSource,
+    span::lazy_spans::{LazyExprSpan, LazySpan, LazyStmtSpan},
 };
 use mir::runtime::{
     RefKind,
@@ -38,8 +43,8 @@ use mir::{
     RExpr, RLocalId, RStmt, RTerminator, ResolvedPlaceElem, ResolvedPlaceRootKind, RuntimeBody,
     RuntimeBuiltin, RuntimeClass, RuntimeFunction, RuntimeInlineHint, RuntimeInstance,
     RuntimeLinkage, RuntimeLocalRoot, RuntimeMemoryLayout, RuntimePackage, RuntimePlace,
-    RuntimeSyntheticSpec, ScalarClass, ScalarRepr, StructLayout, VariantId, WasmParamShape,
-    WasmResultShape, instance::RuntimeInstanceSource, resolve_runtime_place,
+    RuntimeSyntheticSpec, ScalarClass, ScalarRepr, StructLayout, TrapKind, VariantId,
+    WasmParamShape, WasmResultShape, instance::RuntimeInstanceSource, resolve_runtime_place,
     runtime_param_accesses, scalar_raw_memory_size_bytes,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -356,6 +361,8 @@ struct ModuleLowerer<'db, 'a, I: 'static> {
     external_code: FxHashMap<(String, mir::RuntimeSectionName), GlobalVariableRef>,
     /// The constant byte strings code copies, one global each.
     const_bytes: FxHashMap<Box<[u8]>, GlobalVariableRef>,
+    /// Cached line-start offsets for panic source location formatting.
+    file_line_starts: FxHashMap<common::file::File, Vec<u32>>,
     /// Exports that a wrapper stands in for: private, under their own symbol.
     adapted: FxHashSet<mir::RuntimeInstance<'db>>,
     panics: NativePanics,
@@ -451,6 +458,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             const_names: FxHashMap::default(),
             external_code: FxHashMap::default(),
             const_bytes: FxHashMap::default(),
+            file_line_starts: FxHashMap::default(),
             adapted: adapters.iter().map(|adapter| adapter.instance).collect(),
             panics,
             origins,
@@ -698,13 +706,17 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         let instance = function.instance(self.db);
         let (mut args, ret) = self.signature_tys(instance)?;
         let symbol = self.function_symbol(instance);
-        // The compiler defines the host state accessors that `std::env`
-        // declares, privately to the module. Only core declares its other
-        // symbols.
+        // The compiler defines the host state accessors that `std::env` declares
+        // privately up front, and defines `core::rt`'s panic buffer accessors
+        // after dead-code elimination only when still reachable. Only core
+        // declares its other symbols.
         let host_state = HostState::from_accessor(&symbol).filter(|_| self.is_native_target());
+        let panic_state = PanicState::from_accessor(&symbol).filter(|_| self.is_native_target());
+        let compiler_accessor = host_state.is_some() || panic_state.is_some();
+        let private_accessor = host_state.is_some();
         if function.linkage(self.db) == RuntimeLinkage::External
             && symbol.starts_with(COMPILER_SYMBOL_PREFIX)
-            && host_state.is_none()
+            && !compiler_accessor
             && semantic_func(self.db, function).is_none_or(|func| {
                 func.top_mod(self.db).ingot(self.db).kind(self.db) != IngotKind::Core
             })
@@ -753,7 +765,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             self.argument_packs.insert(instance, pack);
             args = vec![self.builder.objref_type(pack)];
         }
-        let linkage = if host_state.is_some() || self.adapted.contains(&instance) {
+        let linkage = if private_accessor || self.adapted.contains(&instance) {
             Linkage::Private
         } else {
             linkage_for_runtime(function.linkage(self.db))
@@ -926,6 +938,74 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         gv
     }
 
+    fn line_col_for_byte(&mut self, file: common::file::File, byte: u32) -> (u32, u32) {
+        let text = file.text(self.db);
+        let starts = self.file_line_starts.entry(file).or_insert_with(|| {
+            std::iter::once(0)
+                .chain(
+                    text.char_indices()
+                        .filter(|(_, ch)| *ch == '\n')
+                        .map(|(idx, _)| idx as u32 + 1),
+                )
+                .collect()
+        });
+        let line_index = starts
+            .partition_point(|start| *start <= byte)
+            .saturating_sub(1);
+        let line_start = starts.get(line_index).copied().unwrap_or(0);
+        let column = text
+            .get(line_start as usize..byte as usize)
+            .map_or(0, |prefix| prefix.chars().count()) as u32
+            + 1;
+        (line_index as u32 + 1, column)
+    }
+
+    fn panic_file_display(&self, file: common::file::File) -> String {
+        let rel = file.path(self.db);
+        if let Some(ingot) = file.containing_ingot(self.db) {
+            match ingot.kind(self.db) {
+                IngotKind::Core => {
+                    return rel
+                        .as_ref()
+                        .map_or_else(|| "core".to_string(), |rel| format!("core/{rel}"));
+                }
+                IngotKind::Std => {
+                    return rel
+                        .as_ref()
+                        .map_or_else(|| "std".to_string(), |rel| format!("std/{rel}"));
+                }
+                IngotKind::StandAlone | IngotKind::Local | IngotKind::External => {
+                    if ingot.standalone_file(self.db).is_some() {
+                        if let Some(rel) = rel {
+                            return rel.to_string();
+                        }
+                    } else if let Some(rel) = rel {
+                        if let Some(name) = ingot
+                            .config(self.db)
+                            .as_ref()
+                            .and_then(|config| config.metadata.name.as_ref())
+                        {
+                            return format!("{name}/{rel}");
+                        }
+                        return rel.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(rel) = rel {
+            return rel.to_string();
+        }
+        file.url(self.db)
+            .map(|url| {
+                url.path_segments()
+                    .and_then(|mut s| s.next_back())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| url.to_string())
+            })
+            .unwrap_or_else(|| "<unknown>".to_string())
+    }
+
     fn declare_bytes_global(&mut self, name: String, bytes: &[u8]) -> GlobalVariableRef {
         let ty = self.builder.declare_array_type(Type::I8, bytes.len());
         let init = sonatina_ir::global_variable::GvInitializer::make_array(
@@ -963,11 +1043,12 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         for &function in self.package.functions(self.db) {
             if function.linkage(self.db) == RuntimeLinkage::External {
                 let instance = function.instance(self.db);
-                if self.is_native_target()
-                    && let Some(state) = HostState::from_accessor(&self.function_symbol(instance))
-                {
-                    let func = self.func_ref(instance)?;
-                    self.define_host_state_accessor(func, state)?;
+                if self.is_native_target() {
+                    let symbol = self.function_symbol(instance);
+                    if let Some(state) = HostState::from_accessor(&symbol) {
+                        let func = self.func_ref(instance)?;
+                        self.define_host_state_accessor(func, state)?;
+                    }
                 }
                 continue;
             }
@@ -1492,6 +1573,8 @@ struct FunctionLowerer<'ctx, 'db, 'a, I: 'static> {
     /// Whether the block being lowered ends by returning or reverting with
     /// memory data.
     block_ends_with_payload: bool,
+    /// Origin of the runtime statement or terminator currently being lowered.
+    current_origin: SemOrigin<'db>,
 }
 
 /// A bounds check of a runtime index: `block` ends with the branch to the
@@ -1511,9 +1594,15 @@ struct SharedHelperBlock {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PanicLocation {
+    gv: GlobalVariableRef,
+    len: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SharedHelperKind {
-    EmptyRevert,
-    Panic(u64),
+    EmptyRevert(Option<PanicLocation>),
+    Panic(u64, Option<PanicLocation>),
 }
 
 #[derive(Clone, Copy)]
@@ -1580,6 +1669,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             shared_helper_index_by_block: FxHashMap::default(),
             pending_shared_helpers: Vec::new(),
             block_ends_with_payload: false,
+            current_origin: SemOrigin::Synthetic,
         })
     }
 
@@ -1614,13 +1704,25 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             self.fb
                 .switch_to_block(self.block_id(RBlockId::from_u32(idx as u32))?);
             let mut terminated = false;
+            let constant_revert = (!self.module.traps_on_panic() && self.module.is_native_target())
+                .then(|| constant_revert_payload(block))
+                .flatten();
             let lowered_stmts = if self.module.traps_on_panic() {
                 &block.stmts[..revert_payload_start(block)]
+            } else if let Some((payload_start, _)) = &constant_revert {
+                &block.stmts[..*payload_start]
             } else {
                 &block.stmts[..]
             };
             for (stmt_idx, stmt) in lowered_stmts.iter().enumerate() {
                 let block_id = RBlockId::from_u32(idx as u32);
+                self.current_origin = self
+                    .body
+                    .stmt_origins
+                    .get(idx)
+                    .and_then(|origins| origins.get(stmt_idx))
+                    .copied()
+                    .unwrap_or(SemOrigin::Synthetic);
                 let watermark = self.inst_watermark();
                 let lowered = self.lower_stmt(stmt).map_err(|err| {
                     self.with_body_context(
@@ -1650,8 +1752,18 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             }
             self.pending_enum_proof = None;
             let block_id = RBlockId::from_u32(idx as u32);
+            self.current_origin = self
+                .body
+                .terminator_origins
+                .get(idx)
+                .copied()
+                .unwrap_or(SemOrigin::Synthetic);
             let watermark = self.inst_watermark();
-            self.lower_terminator(&block.terminator).map_err(|err| {
+            self.lower_terminator(
+                &block.terminator,
+                constant_revert.as_ref().map(|(_, bytes)| bytes.as_slice()),
+            )
+            .map_err(|err| {
                 self.with_body_context(
                     format!(
                         "while lowering `{}` terminator at bb{idx}",
@@ -3599,7 +3711,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         }
     }
 
-    fn lower_terminator(&mut self, terminator: &RTerminator<'db>) -> Result<(), LowerError> {
+    fn lower_terminator(
+        &mut self,
+        terminator: &RTerminator<'db>,
+        constant_revert: Option<&[u8]>,
+    ) -> Result<(), LowerError> {
         match terminator {
             RTerminator::Yield { .. } => {
                 return Err(LowerError::Internal(
@@ -3719,9 +3835,27 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     // The statements that compute the data are not lowered.
                     self.insert_native_panic(NativePanic::Revert, &[])?;
                 } else if self.module.is_native_target() {
-                    let offset = self.local_value(*offset)?;
-                    let len = self.local_value(*len)?;
-                    self.insert_native_panic(NativePanic::Revert, &[offset, len])?;
+                    let (data_ptr, data_len) = if let Some(payload) = constant_revert {
+                        let gv = self.module.const_bytes_global(payload);
+                        let ptr = self.fb.insert_inst(
+                            SymAddr::new(self.module.inst_set(), SymbolRef::Global(gv)),
+                            self.fb.module_builder.ctx.type_layout.pointer_repl(),
+                        );
+                        let len = self.fb.make_imm_value(payload.len() as i64);
+                        (ptr, len)
+                    } else {
+                        (self.local_value(*offset)?, self.local_value(*len)?)
+                    };
+                    if self.module.panics.reports_location() {
+                        let loc = self.current_panic_location(false);
+                        let [loc_ptr, loc_len] = self.panic_location_args(loc);
+                        self.insert_native_panic(
+                            NativePanic::Revert,
+                            &[data_ptr, data_len, loc_ptr, loc_len],
+                        )?;
+                    } else {
+                        self.insert_native_panic(NativePanic::Revert, &[data_ptr, data_len])?;
+                    }
                 } else {
                     let offset = self.local_value(*offset)?;
                     let len = self.local_value(*len)?;
@@ -3732,10 +3866,14 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     ));
                 }
             }
-            RTerminator::RevertEmpty => self.insert_empty_revert()?,
+            RTerminator::RevertEmpty => {
+                let loc = self.current_panic_location(false);
+                self.insert_empty_revert_at(loc)?;
+            }
             RTerminator::Panic { code } => {
                 let code = self.local_value(*code)?;
-                self.insert_panic_revert(code)?;
+                let loc = self.current_panic_location(false);
+                self.insert_panic_revert_at(code, loc)?;
             }
             RTerminator::SelfDestruct { beneficiary } => {
                 let beneficiary = self.local_value(*beneficiary)?;
@@ -3744,9 +3882,12 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     beneficiary,
                 ));
             }
-            RTerminator::Trap => {
+            RTerminator::Trap(kind) => {
                 if self.module.is_native_target() {
-                    self.insert_native_panic(NativePanic::Trap, &[])?;
+                    let kind_code = self.fb.make_imm_value(trap_kind_code(*kind) as i8);
+                    let loc = self.current_panic_location(true);
+                    let [loc_ptr, loc_len] = self.panic_location_args(loc);
+                    self.insert_native_panic(NativePanic::Trap, &[kind_code, loc_ptr, loc_len])?;
                 } else {
                     self.fb.insert_inst_no_result(EvmInvalid::new(
                         self.module.required_inst::<EvmInvalid>()?,
@@ -5877,8 +6018,9 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         // object was written from a valid enum.
         self.fb.switch_to_block(invalid);
         if let ReferentLayout::Raw(_) = memory {
-            let panic =
-                self.get_or_build_shared_helper(SharedHelperKind::Panic(PANIC_INVALID_ENUM_TAG))?;
+            let loc = self.current_panic_location(false);
+            let panic = self
+                .get_or_build_shared_helper(SharedHelperKind::Panic(PANIC_INVALID_ENUM_TAG, loc))?;
             self.fb
                 .insert_inst_no_result(Jump::new(self.module.inst_set(), panic));
         } else {
@@ -6946,10 +7088,10 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 .expect("shared helper requires current block");
             this.fb.switch_to_block(block);
             match kind {
-                SharedHelperKind::EmptyRevert => this.insert_empty_revert()?,
-                SharedHelperKind::Panic(code) => {
+                SharedHelperKind::EmptyRevert(loc) => this.insert_empty_revert_at(loc)?,
+                SharedHelperKind::Panic(code, loc) => {
                     let code = this.fb.make_imm_value(I256::from(code));
-                    this.insert_panic_revert(code)?;
+                    this.insert_panic_revert_at(code, loc)?;
                 }
             }
             this.fb.switch_to_block(current);
@@ -6960,14 +7102,69 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         Ok(block)
     }
 
+    fn current_panic_location(&mut self, for_trap: bool) -> Option<PanicLocation> {
+        let active = if for_trap {
+            self.module.panics.reports_trap_location()
+        } else {
+            self.module.panics.reports_location()
+        };
+        if !active {
+            return None;
+        }
+        let db = self.module.db;
+        let semantic = self.body.owner.key(db).semantic(db)?;
+        let body = semantic.key(db).owner(db).body(db)?;
+        let span = match self.current_origin {
+            SemOrigin::Expr(expr) => LazyExprSpan::new(body, expr).resolve(db)?,
+            SemOrigin::Stmt(stmt) => LazyStmtSpan::new(body, stmt).resolve(db)?,
+            SemOrigin::Synthetic | SemOrigin::Body(_) | SemOrigin::Pat(_) => return None,
+        };
+        if matches!(span.kind, SpanKind::NotFound) {
+            return None;
+        }
+        let (line, col) = self
+            .module
+            .line_col_for_byte(span.file, span.range.start().into());
+        let file = self.module.panic_file_display(span.file);
+        let formatted = format!("{file}:{line}:{col}");
+        let gv = self.module.const_bytes_global(formatted.as_bytes());
+        Some(PanicLocation {
+            gv,
+            len: formatted.len(),
+        })
+    }
+
+    fn panic_location_args(&mut self, loc: Option<PanicLocation>) -> [ValueId; 2] {
+        let ptr_ty = self.fb.module_builder.ctx.type_layout.pointer_repl();
+        match loc {
+            Some(PanicLocation { gv, len }) => {
+                let ptr = self.fb.insert_inst(
+                    SymAddr::new(self.module.inst_set(), SymbolRef::Global(gv)),
+                    ptr_ty,
+                );
+                let len = self.fb.make_imm_value(len as i64);
+                [ptr, len]
+            }
+            None => {
+                let null = self.fb.make_imm_value(Immediate::zero(ptr_ty));
+                let zero = self.fb.make_imm_value(0i64);
+                [null, zero]
+            }
+        }
+    }
+
     /// Ends the block at a revert without data.
-    fn insert_empty_revert(&mut self) -> Result<(), LowerError> {
+    fn insert_empty_revert_at(&mut self, loc: Option<PanicLocation>) -> Result<(), LowerError> {
         let inst_set = self.module.inst_set();
         if let Some(has_revert) = EvmRevert::belongs_to(inst_set) {
             let zero = zero_for_type(&mut self.fb, Type::I256);
             self.fb
                 .insert_inst_no_result(EvmRevert::new(has_revert, zero, zero));
             Ok(())
+        } else if self.module.panics.reports_location() {
+            let zero = self.fb.make_imm_value(0i64);
+            let [loc_ptr, loc_len] = self.panic_location_args(loc);
+            self.insert_native_panic(NativePanic::Revert, &[zero, zero, loc_ptr, loc_len])
         } else {
             let zero = self.fb.make_imm_value(0i64);
             self.insert_native_panic(NativePanic::Revert, &[zero, zero])
@@ -6979,7 +7176,11 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
     /// that passes revert data to the host passes that of a constant code from
     /// a constant global, so the check that panics allocates nothing and makes
     /// a call of two arguments.
-    fn insert_panic_revert(&mut self, code: ValueId) -> Result<(), LowerError> {
+    fn insert_panic_revert_at(
+        &mut self,
+        code: ValueId,
+        loc: Option<PanicLocation>,
+    ) -> Result<(), LowerError> {
         let Some(has_revert) = EvmRevert::belongs_to(self.module.inst_set()) else {
             if self.module.panics.reverts_to_host()
                 && let Value::Immediate { imm, .. } = self.fb.func.dfg.value(code)
@@ -6997,6 +7198,10 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 );
                 let len = self.fb.make_imm_value(data.len() as i64);
                 return self.insert_native_panic(NativePanic::Revert, &[address, len]);
+            }
+            if self.module.panics.reports_location() {
+                let [loc_ptr, loc_len] = self.panic_location_args(loc);
+                return self.insert_native_panic(NativePanic::Code, &[code, loc_ptr, loc_len]);
             }
             return self.insert_native_panic(NativePanic::Code, &[code]);
         };
@@ -7063,7 +7268,8 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
     }
 
     fn emit_empty_revert(&mut self, overflow_flag: ValueId) -> Result<(), LowerError> {
-        let revert_block = self.get_or_build_shared_helper(SharedHelperKind::EmptyRevert)?;
+        let loc = self.current_panic_location(false);
+        let revert_block = self.get_or_build_shared_helper(SharedHelperKind::EmptyRevert(loc))?;
         let continue_block = self.fb.append_block();
         self.fb.insert_inst_no_result(Br::new(
             self.module.inst_set(),
@@ -7076,7 +7282,8 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
     }
 
     fn emit_panic_revert(&mut self, overflow_flag: ValueId, code: u64) -> Result<(), LowerError> {
-        let revert_block = self.get_or_build_shared_helper(SharedHelperKind::Panic(code))?;
+        let loc = self.current_panic_location(false);
+        let revert_block = self.get_or_build_shared_helper(SharedHelperKind::Panic(code, loc))?;
         let continue_block = self.fb.append_block();
         self.fb.insert_inst_no_result(Br::new(
             self.module.inst_set(),
@@ -7499,6 +7706,66 @@ fn revert_payload_start(block: &RBlock<'_>) -> usize {
         };
         start += store + 1;
     }
+}
+
+fn trap_kind_code(kind: TrapKind) -> u8 {
+    match kind {
+        TrapKind::Panic => 0,
+        TrapKind::Todo => 1,
+        TrapKind::UnwrapErr => 2,
+        TrapKind::IndexOutOfBounds => 3,
+        TrapKind::Unreachable => 4,
+    }
+}
+
+fn constant_revert_payload(block: &RBlock<'_>) -> Option<(usize, Vec<u8>)> {
+    let RTerminator::Revert { offset, len } = block.terminator else {
+        return None;
+    };
+    let start = block.stmts.len().checked_sub(4)?;
+    let [s_len, s_alloc, s_malloc, s_store] = &block.stmts[start..] else {
+        return None;
+    };
+    let RStmt::Assign {
+        dst: len_dst,
+        expr: RExpr::ConstScalar(ConstScalar::Int { words, .. }),
+    } = s_len
+    else {
+        return None;
+    };
+    let RStmt::Assign {
+        dst: alloc_dst,
+        expr: RExpr::ConstScalar(_),
+    } = s_alloc
+    else {
+        return None;
+    };
+    let RStmt::Assign {
+        dst: malloc_dst,
+        expr: RExpr::Builtin(RuntimeBuiltin::Malloc { size }),
+    } = s_malloc
+    else {
+        return None;
+    };
+    let RStmt::Assign {
+        expr: RExpr::Builtin(RuntimeBuiltin::StoreConstBytes { dst, bytes }),
+        ..
+    } = s_store
+    else {
+        return None;
+    };
+    if *len_dst != len
+        || *malloc_dst != offset
+        || *size != *alloc_dst
+        || *dst != offset
+        || bytes_to_i256(words, false).to_u256() != sonatina_ir::U256::from(bytes.len())
+    {
+        return None;
+    }
+    if *len_dst == *alloc_dst || *len_dst == *malloc_dst || *alloc_dst == *malloc_dst {
+        return None;
+    }
+    Some((start, bytes.to_vec()))
 }
 
 fn linkage_for_runtime(linkage: RuntimeLinkage) -> Linkage {

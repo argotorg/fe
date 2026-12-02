@@ -40,7 +40,7 @@ use crate::{
         ConstScalar, LayoutId, LayoutKey, PlaceElem, PlaceRoot, RBlock, RBlockId, RExpr, RLocal,
         RLocalId, RStmt, RTerminator, RefKind, RefView, RuntimeBody, RuntimeBuiltin,
         RuntimeCarrier, RuntimeClass, RuntimeLocalRoot, RuntimeParam, RuntimePlace, ScalarClass,
-        ScalarRepr, ScalarRole, StructLayout, synthetic::uint_scalar,
+        ScalarRepr, ScalarRole, StructLayout, TrapKind, synthetic::uint_scalar,
     },
 };
 
@@ -344,7 +344,7 @@ impl<'db> Unwinder<'_, 'db> {
     fn new_block(&mut self, origin: SemOrigin<'db>) -> RBlockId {
         self.body.blocks.push(RBlock {
             stmts: Vec::new(),
-            terminator: RTerminator::Trap,
+            terminator: RTerminator::Trap(TrapKind::Unreachable),
         });
         self.body.stmt_origins.push(Vec::new());
         self.body.terminator_origins.push(origin);
@@ -694,7 +694,7 @@ impl<'db> Unwinder<'_, 'db> {
         let origins = std::mem::take(&mut self.body.stmt_origins[block.index()]);
         let terminator = std::mem::replace(
             &mut self.body.blocks[block.index()].terminator,
-            RTerminator::Trap,
+            RTerminator::Trap(TrapKind::Unreachable),
         );
         let terminator_origin = self.body.terminator_origins[block.index()];
         let Some(mut held) = held else {
