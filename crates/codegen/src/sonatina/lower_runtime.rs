@@ -3281,15 +3281,19 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 let offset = self.local_value(*offset)?;
                 self.offset_address(ptr, offset)?
             }
-            RuntimeBuiltin::BytesPtr { value } => {
+            RuntimeBuiltin::BytesPtr { value, mutable } => {
+                let name = if *mutable {
+                    "bytes_mut_ptr"
+                } else {
+                    "bytes_ptr"
+                };
                 if !self.module.is_native_target() {
-                    return Err(LowerError::Unsupported(
-                        "core::ptr::bytes_ptr is only supported on native and wasm targets"
-                            .to_string(),
-                    ));
+                    return Err(LowerError::Unsupported(format!(
+                        "core::ptr::{name} is only supported on native and wasm targets"
+                    )));
                 }
                 let class = self.body.value_class(*value).cloned().ok_or_else(|| {
-                    LowerError::Internal("bytes_ptr requires a source runtime class".to_string())
+                    LowerError::Internal(format!("{name} requires a source runtime class"))
                 })?;
                 let val = self.local_value(*value)?;
                 let mem_addr_ty = self.module.address_ty(AddressSpace::Memory);
@@ -3314,11 +3318,14 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                         let addr = self.load_memory_reference(val)?.addr;
                         self.coerce_value_to_ty(addr, mem_addr_ty)?
                     }
+                    // A constant has no storage of its own to write: a read-only
+                    // address is that of a fresh copy, and a mutable one would
+                    // lose its writes, so the verifier rejects it.
                     RuntimeClass::Ref {
                         kind: RefKind::Const,
                         pointee,
                         ..
-                    } => {
+                    } if !*mutable => {
                         let (object, pointee_ty) = self.materialize_const_object(val, &pointee)?;
                         self.materialize_object_stack_addr(object, pointee_ty, mem_addr_ty)?
                     }
@@ -3328,7 +3335,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     } => self.coerce_value_to_ty(val, mem_addr_ty)?,
                     other => {
                         return Err(LowerError::Internal(format!(
-                            "bytes_ptr expected memory byte-array reference, found {other:?}"
+                            "{name} expected addressable memory byte-array storage, found {other:?}"
                         )));
                     }
                 }

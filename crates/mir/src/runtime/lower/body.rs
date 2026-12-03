@@ -3272,7 +3272,11 @@ impl<'db> RmirEmitter<'db> {
             }
             return Some(self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased));
         }
-        if kind == RuntimeBuiltinFuncKind::BytesPtr && args.is_empty() {
+        if matches!(
+            kind,
+            RuntimeBuiltinFuncKind::BytesPtr | RuntimeBuiltinFuncKind::BytesMutPtr
+        ) && args.is_empty()
+        {
             // `[u8; 0]` is erased in MIR, so return a valid non-null aligned
             // sentinel address matching `EMPTY_ALLOCATION`.
             let addr = self.alloc_memory_int_const(bb, 16);
@@ -3745,10 +3749,23 @@ impl<'db> RmirEmitter<'db> {
                     Some(RuntimeClass::Scalar(self.memory_pointer_class())),
                 )
             }
-            RuntimeBuiltinFuncKind::BytesPtr => {
+            RuntimeBuiltinFuncKind::BytesPtr | RuntimeBuiltinFuncKind::BytesMutPtr => {
                 let [value] = args else { return None };
+                let mutable = kind == RuntimeBuiltinFuncKind::BytesMutPtr;
+                // A `mut` place is never a constant or a copy: the address
+                // must be that of the caller's own storage.
+                if mutable {
+                    let class = self.value_class(*value)?;
+                    assert!(
+                        crate::runtime::class::bytes_ptr_operand_is_valid(class, true),
+                        "`bytes_mut_ptr` takes addressable storage, not {class:?}"
+                    );
+                }
                 builtin(
-                    crate::runtime::RuntimeBuiltin::BytesPtr { value: *value },
+                    crate::runtime::RuntimeBuiltin::BytesPtr {
+                        value: *value,
+                        mutable,
+                    },
                     Some(RuntimeClass::Scalar(self.memory_pointer_class())),
                 )
             }

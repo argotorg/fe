@@ -11,6 +11,15 @@ fn write_via_mut_helper(_ buf: mut StackBuffer<64>, _ value: u64) {
     span.write_le<u64>(offset: 8, value)
 }
 
+/// Reads through an immutable view of `buf`, then writes through a `mut` one.
+#[inline(never)]
+fn read_then_write_via_mut_helper(_ buf: mut StackBuffer<64>, _ value: u64) -> u64 {
+    let before = buf.span().read_le<u64>(8)
+    let span = mut buf.span()
+    span.write_le<u64>(offset: 8, value)
+    before
+}
+
 fn forward_span(_ buf: mut? StackBuffer<64>) -> mut? MemSpan {
     buf.span()
 }
@@ -56,6 +65,23 @@ fn stack_buffer_immutable_let_binding() {
     assert!(span.len() == 64)
     assert!(span.read_le<u64>(0) == 0)
     assert!(read_via_ref_helper(buf) == 0)
+}
+
+#[test]
+fn stack_buffer_writes_after_immutable_reads_land_in_place() {
+    let frozen = StackBuffer<64>::zeroed()
+    assert!(frozen.span().read_le<u64>(8) == 0)
+    assert!(read_via_ref_helper(frozen) == 0)
+    var thawed = frozen
+    assert!(thawed.read_le<u64>(8) == 0)
+    write_via_mut_helper(mut thawed, 0x1122334455667788)
+    assert!(thawed.read_le<u64>(8) == 0x1122334455667788)
+    assert!(read_then_write_via_mut_helper(mut thawed, 0x8877665544332211) == 0x1122334455667788)
+    assert!(thawed.read_le<u64>(8) == 0x8877665544332211)
+    assert!(read_via_ref_helper(thawed) == 0x8877665544332211)
+    let span = mut forward_span(mut thawed)
+    span.write_le<u64>(offset: 8, value: 42)
+    assert!(read_via_ref_helper(thawed) == 42)
 }
 
 #[test]

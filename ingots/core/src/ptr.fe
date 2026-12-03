@@ -1760,8 +1760,34 @@ pub(ingot) fn bytes_order_before(_ a: MemSpan, _ b: MemSpan) -> bool {
 
 extern {
     /// Raw memory address of a byte array `[u8; N]` on native and WebAssembly
-    /// targets. Lowered directly to stack materialization without heap allocation.
+    /// targets, for reading only: the address may be that of a copy, so
+    /// nothing may be written through it. Lowered directly to stack
+    /// materialization without heap allocation.
     unsafe fn bytes_ptr<const N: usize>(_ bytes: [u8; N]) -> *u8
+
+    /// Raw memory address of the byte array `[u8; N]` that `bytes` borrows,
+    /// on native and WebAssembly targets. Writes through it land in that
+    /// array's own storage.
+    unsafe fn bytes_mut_ptr<const N: usize>(_ bytes: mut [u8; N]) -> *u8
+}
+
+/// A view over a byte array's bytes at the access mode the array is borrowed
+/// at. One body per mode, so that a `mut` view always takes the address of
+/// the borrowed storage itself, never that of a copy.
+trait StackBytes {
+    fn bytes_span(mut? self) -> mut? MemSpan
+}
+
+impl<const N: usize> StackBytes for [u8; N] {
+    #[inline(always)]
+    fn bytes_span(self) -> ref MemSpan {
+        unsafe { MemSpan::from_raw_parts(ptr: bytes_ptr(self), len: N) }
+    }
+
+    #[inline(always)]
+    fn bytes_span(mut self) -> mut MemSpan {
+        unsafe { MemSpan::from_raw_parts(ptr: bytes_mut_ptr(mut self), len: N) }
+    }
 }
 
 /// A fixed-size byte buffer allocated on the stack natively (and in
@@ -1794,11 +1820,6 @@ pub struct StackBuffer<const N: usize> {
     inner: FixedMemBuffer<N>,
 }
 
-#[inline(always)]
-fn stack_bytes_span<const N: usize>(_ bytes: mut? [u8; N]) -> mut? MemSpan {
-    unsafe { MemSpan::from_raw_parts(ptr: bytes_ptr(bytes), len: N) }
-}
-
 #[cfg(target = "native")]
 impl<const N: usize> StackBuffer<N> {
     /// A buffer of `N` zero bytes.
@@ -1817,7 +1838,7 @@ impl<const N: usize> StackBuffer<N> {
     /// A view over the buffer's `N` bytes.
     #[inline(always)]
     pub fn span(mut? self) -> mut? MemSpan {
-        stack_bytes_span(mut? self.bytes)
+        self.bytes.bytes_span()
     }
 }
 
@@ -1839,7 +1860,7 @@ impl<const N: usize> StackBuffer<N> {
     /// A view over the buffer's `N` bytes.
     #[inline(always)]
     pub fn span(mut? self) -> mut? MemSpan {
-        stack_bytes_span(mut? self.bytes)
+        self.bytes.bytes_span()
     }
 }
 

@@ -867,8 +867,13 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             format_local_id(*ptr),
             format_local_id(*offset)
         ),
-        RuntimeBuiltin::BytesPtr { value } => {
-            format!("bytes_ptr {}", format_local_id(*value))
+        RuntimeBuiltin::BytesPtr { value, mutable } => {
+            let name = if *mutable {
+                "bytes_mut_ptr"
+            } else {
+                "bytes_ptr"
+            };
+            format!("{name} {}", format_local_id(*value))
         }
         RuntimeBuiltin::Call {
             gas,

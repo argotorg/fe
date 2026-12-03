@@ -1419,9 +1419,15 @@ pub enum RuntimeBuiltin<'db> {
         ptr: RValueId,
         offset: RValueId,
     },
-    /// Raw memory address of a byte array `[u8; N]` (`core::ptr::bytes_ptr`).
+    /// Raw memory address of a byte array `[u8; N]`: `core::ptr::bytes_ptr`,
+    /// or `core::ptr::bytes_mut_ptr` when `mutable`.
+    ///
+    /// A read-only address may be that of a copy of a constant. A mutable
+    /// one is always that of the borrowed storage itself, so its operand must
+    /// be addressable storage: never a constant or a copied value.
     BytesPtr {
         value: RValueId,
+        mutable: bool,
     },
     Call {
         gas: RValueId,
@@ -1856,7 +1862,7 @@ macro_rules! walks {
                     | Self::Malloc { size: value }
                     | Self::TryMalloc { size: value }
                     | Self::Free { ptr: value }
-                    | Self::BytesPtr { value } => vec![value],
+                    | Self::BytesPtr { value, .. } => vec![value],
                     Self::Mstore { addr: a, value: b }
                     | Self::Mstore8 { addr: a, value: b }
                     | Self::ZeroMem { dst: a, len: b }

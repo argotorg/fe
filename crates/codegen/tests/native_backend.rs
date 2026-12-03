@@ -808,3 +808,41 @@ pub fn main() -> i32 {
         "raw StackBuffer<144> should materialize a stack object:\n{raw_ir_o2}"
     );
 }
+
+#[test]
+fn native_stack_buffer_spans_take_the_address_at_their_access_mode() {
+    let source = r#"
+use core::ptr::StackBuffer
+
+#[inline(never)]
+fn read_then_write(_ buf: mut StackBuffer<64>, _ value: u64) -> u64 {
+    let before = buf.span().read_le<u64>(8)
+    let span = mut buf.span()
+    span.write_le<u64>(offset: 8, value)
+    before
+}
+
+pub fn main() -> i32 {
+    let frozen = StackBuffer<64>::zeroed()
+    if frozen.span().read_le<u64>(8) != 0 {
+        return 1
+    }
+    var thawed = frozen
+    let _ = read_then_write(mut thawed, 7)
+    if thawed.read_le<u64>(8) == 7 { 0 } else { 2 }
+}
+"#;
+    with_top_mod_for_source("stack_buffer_modes.fe", source, |db, top_mod| {
+        let package = build_native_package(db, top_mod, NativeOutputKind::Executable)
+            .expect("StackBuffer spans should lower");
+        let text = format_runtime_package(db, &package);
+        assert!(
+            text.contains("bytes_mut_ptr "),
+            "a `mut` span should take its address with `bytes_mut_ptr`:\n{text}"
+        );
+        assert!(
+            text.contains("bytes_ptr "),
+            "a `ref` span should take its address with `bytes_ptr`:\n{text}"
+        );
+    });
+}
