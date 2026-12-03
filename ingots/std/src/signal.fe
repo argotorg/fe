@@ -182,17 +182,20 @@ impl SignalQueue {
     }
 
     /// Drains any pending delivery of `signal` (must be in this queue) and
-    /// restores its default/unblocked action until `hold`.
+    /// restores its default/unblocked action until `hold`. While released,
+    /// `signal` isn't queued. Releasing a released signal does nothing.
     pub fn release(mut self, _ signal: Signal) -> Result<Error, ()> {
         self.inner.release(signal.number())
     }
 
-    /// Queues `signal` again after `release`.
+    /// Queues `signal` again after `release`. Holding a signal that isn't
+    /// released does nothing.
     pub fn hold(mut self, _ signal: Signal) -> Result<Error, ()> {
         self.inner.hold(signal.number())
     }
 
-    /// Drops `signal` from the pending queue if it is waiting.
+    /// Drops `signal` from the pending queue if it is waiting. A released
+    /// signal is never waiting, so discarding it does nothing.
     pub fn discard(mut self, _ signal: Signal) -> Result<Error, ()> {
         self.inner.discard(signal.number())
     }

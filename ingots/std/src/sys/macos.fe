@@ -6,8 +6,8 @@ use ingot::io::Error
 use ingot::time::Instant
 use super::{
     EINVAL, ENOENT, EVENT_ERROR, EVENT_HANGUP, EVENT_READABLE, EVENT_WRITABLE, F_SETFD, FD_CLOEXEC, Fd, SIG_DFL,
-    SIG_IGN, check_call, contains_signal, errno, fcntl, retry, set_nonblocking, set_socket_option, socket,
-    unique_signals,
+    SIG_IGN, check_call, contains_signal, errno, fcntl, last_error, retry, set_nonblocking, set_socket_option,
+    socket, unique_signals,
 }
 
 extern {
@@ -316,14 +316,20 @@ const SIGACTION_SIZE: usize = 16
 /// a `kqueue`, a descriptor that is readable while one is pending: its
 /// `EVFILT_SIGNAL` filters record a signal even when it is ignored.
 /// Blocking them instead would leave each pending, since a `kqueue`
-/// doesn't consume it, to take its action once unblocked. Destroying it
-/// drops the signals it holds and restores the prior actions.
+/// doesn't consume it, to take its action once unblocked. A released
+/// signal takes its default action and has no filter, so the queue neither
+/// holds nor records it, as a `signalfd` doesn't queue an unblocked signal
+/// on Linux. Destroying it drops the signals it holds and restores the
+/// prior actions.
 pub struct SignalQueue {
     fd: Fd,
     numbers: MemVec<i32>,
     // The `struct sigaction` of each signal in `numbers` before, as far as it
     // has changed them.
     actions: MemVec<MemBuffer>,
+    // The signals in `numbers` that `release` set to `SIG_DFL` and whose
+    // filters it deleted, until `hold`.
+    released: MemVec<i32>,
 }
 
 impl SignalQueue {
@@ -331,7 +337,7 @@ impl SignalQueue {
         let numbers = unique_signals(signals)
         let fd = unsafe { kqueue() }
         check_call(fd)?
-        var queue = SignalQueue { fd: unsafe { Fd { fd } }, numbers, actions: MemVec::new() }
+        var queue = SignalQueue { fd: unsafe { Fd { fd } }, numbers, actions: MemVec::new(), released: MemVec::new() }
         check_call(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) })?
         for number in queue.numbers.as_slice() {
             signal_filter(fd, number, EV_ADD)?
@@ -370,29 +376,67 @@ impl SignalQueue {
     }
 
     /// Lets `signal` (must be in this queue) take its default action again,
-    /// until `hold`.
+    /// until `hold`, and takes it off the queue if it is pending. Its
+    /// disposition becomes `SIG_DFL` first, then its filter is deleted,
+    /// which drops a pending event and stops recording it, so a signal
+    /// between the two takes its default action and isn't queued. Releasing
+    /// a released signal does nothing.
     pub fn release(mut self, _ signal: i32) -> Result<Error, ()> {
         if !contains_signal(self.numbers.as_slice(), signal) {
             return Result::Err(Error::from_code(EINVAL))
         }
+        if contains_signal(self.released.as_slice(), signal) {
+            return Result::Ok(())
+        }
         let _ = set_action(signal, SIG_DFL)?
+        match signal_filter(self.fd.fd, signal, EV_DELETE) {
+            Result::Ok(()) => {},
+            Result::Err(error) => {
+                // Hold it again, as before, since its filter is still there.
+                let _ = set_action(signal, SIG_IGN)
+                return Result::Err(error)
+            }
+        }
+        self.released.push(signal)
         Result::Ok(())
     }
 
-    /// Queues `signal` again after `release`.
+    /// Queues `signal` again after `release`: its filter is added, then its
+    /// disposition becomes `SIG_IGN`. Holding a signal that isn't released
+    /// does nothing.
     pub fn hold(mut self, _ signal: i32) -> Result<Error, ()> {
         if !contains_signal(self.numbers.as_slice(), signal) {
             return Result::Err(Error::from_code(EINVAL))
         }
-        let _ = set_action(signal, SIG_IGN)?
+        var index: usize = 0
+        while index < self.released.len() && self.released[index] != signal {
+            index += 1
+        }
+        if index == self.released.len() {
+            return Result::Ok(())
+        }
+        signal_filter(self.fd.fd, signal, EV_ADD)?
+        match set_action(signal, SIG_IGN) {
+            Result::Ok(_) => {},
+            Result::Err(error) => {
+                // Leave it released, as before, without a filter.
+                let _ = signal_filter(self.fd.fd, signal, EV_DELETE)
+                return Result::Err(error)
+            }
+        }
+        let _ = self.released.swap_remove(index)
         Result::Ok(())
     }
 
     /// Takes `signal` off the queue if it is pending: its filter is deleted
-    /// and added afresh.
+    /// and added afresh. A released signal has no filter, nor anything
+    /// pending, so discarding it does nothing.
     pub fn discard(mut self, _ signal: i32) -> Result<Error, ()> {
         if !contains_signal(self.numbers.as_slice(), signal) {
             return Result::Err(Error::from_code(EINVAL))
+        }
+        if contains_signal(self.released.as_slice(), signal) {
+            return Result::Ok(())
         }
         signal_filter(self.fd.fd, signal, EV_DELETE)?
         signal_filter(self.fd.fd, signal, EV_ADD)
@@ -400,6 +444,8 @@ impl SignalQueue {
 }
 
 impl Drop for SignalQueue {
+    // Released signals have no filter, so restoring every saved action
+    // suffices; closing the `kqueue` drops the rest of its filters.
     fn drop(own self) {
         var index: usize = 0
         while index < self.actions.len() {
