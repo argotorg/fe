@@ -118,6 +118,9 @@ where
 {
     let ptr_ty = module.ctx.type_layout.pointer_repl();
     for func in module.funcs() {
+        // Matching by name is sound: only an external declaration can be an
+        // accessor, and its `__fe_` name is in the compiler-reserved
+        // namespace (`COMPILER_SYMBOL_PREFIX`), which only core may declare.
         if module.ctx.func_linkage(func) != Linkage::External {
             continue;
         }

@@ -5062,7 +5062,7 @@ pub enum SemanticExprLowering<'db> {
     },
     /// `op` on a sum shape receiver. `method` is the core method the call
     /// names; `panic` the core function `unwrap` calls on the empty variant,
-    /// `panic` or `panic_with_value` of a `Result`'s error.
+    /// `panic` or `panic_unwrap_err` of a `Result`'s error.
     SumShape {
         op: SumShapeOp,
         method: Callable<'db>,

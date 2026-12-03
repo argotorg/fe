@@ -584,9 +584,9 @@ fn contract_bodies<'db>(
 ///   type implements `Drop`;
 /// - for each constant it names, the constant's body, which compile-time
 ///   evaluation runs;
-/// - for each `panic_with_value` of a concrete payload, the function that
-///   reverts with it (a generic payload's is found in each concrete
-///   instance);
+/// - for each `panic_with_value` or `panic_unwrap_err` of a concrete
+///   payload, the function that reverts with it (a generic payload's is
+///   found in each concrete instance);
 /// - for a contract's init, the `Decode` of its arguments, and for a recv
 ///   arm, the `decode_runtime_args` that decodes its message and the
 ///   `ContractHost::return_value` that encodes its result;
@@ -634,7 +634,8 @@ fn generated_callees<'db>(
         let &[ty] = callee.subst(db).generic_args(db) else {
             return None;
         };
-        if runtime_builtin_func_kind(db, func) != Some(RuntimeBuiltinFuncKind::PanicWithValue)
+        if !runtime_builtin_func_kind(db, func)
+            .is_some_and(RuntimeBuiltinFuncKind::is_panic_with_value)
             || ty.has_param(db)
         {
             return None;
