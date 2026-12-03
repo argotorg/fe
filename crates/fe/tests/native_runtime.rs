@@ -4020,12 +4020,22 @@ fn fallible(_ ok: bool) -> Result<PlainError, i32> {
     if ok { Result::Ok(0) } else { Result::Err(PlainError::Oops) }
 }
 
+fn fail_ref() -> Result<PlainError, ref u64> {
+    Result::Err(PlainError::Oops)
+}
+
 pub fn main() -> i32 uses (args: Args, fs: mut Fs) {
     if args.count() == 3 {
         let _ = fs.read("/no/such/file").unwrap()
     }
     if args.count() == 4 {
         core::panic_with_value(PlainError::Oops)
+    }
+    if args.count() == 5 {
+        let run = || {
+            let _ = fail_ref().unwrap()
+        }
+        run()
     }
     fallible(args.count() == 1).unwrap()
 }
@@ -4053,6 +4063,11 @@ pub fn main() -> i32 uses (args: Args, fs: mut Fs) {
                 &["direct", "panic", "value"][..],
                 "panicked at unwrap.fe:",
                 ": explicit panic",
+            ),
+            (
+                &["closure", "sum", "shape", "unwrap"][..],
+                "panicked at unwrap.fe:",
+                ": unwrapped an Err value",
             ),
         ] {
             let result = Command::new(&exe).args(args).output().unwrap();

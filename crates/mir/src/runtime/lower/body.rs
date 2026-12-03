@@ -25,7 +25,7 @@ use hir::analysis::{
             RuntimeBuiltinFuncKind, concrete_usize, resolve_lib_func_path,
             runtime_builtin_func_kind,
         },
-        ty_check::{BodyOwner, LocalBinding, SemanticExprLowering, SumShapeOp, check_func_body},
+        ty_check::{BodyOwner, LocalBinding, SemanticExprLowering, SumShapeOp, check_body},
         ty_def::{BorrowKind, TyId},
     },
 };
@@ -3231,10 +3231,9 @@ impl<'db> RmirEmitter<'db> {
     }
 
     fn is_result_unwrap_panic(&self) -> bool {
-        let BodyOwner::Func(func, _) = self.current_semantic_key().owner(self.db) else {
-            return false;
-        };
-        if func.top_mod(self.db).ingot(self.db).kind(self.db) == IngotKind::Core
+        let owner = self.current_semantic_key().owner(self.db);
+        if let BodyOwner::Func(func, _) = owner
+            && func.top_mod(self.db).ingot(self.db).kind(self.db) == IngotKind::Core
             && func
                 .name(self.db)
                 .to_opt()
@@ -3245,7 +3244,7 @@ impl<'db> RmirEmitter<'db> {
         let SemOrigin::Expr(expr) = self.current_origin else {
             return false;
         };
-        let (_, typed_body) = check_func_body(self.db, func);
+        let (_, typed_body) = check_body(self.db, owner);
         matches!(
             typed_body.semantic_expr_lowering(expr),
             Some(SemanticExprLowering::SumShape {
