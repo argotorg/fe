@@ -3507,6 +3507,8 @@ mode 0o600: true
 read_exact_at eof: UnexpectedEof
 read_at overflow: InvalidInput
 write_all_at overflow: InvalidInput
+write_at append: InvalidInput
+write_all_at append: InvalidInput
 open_at file: NotADirectory
 open_at nul: InvalidInput
 try_lock contended: WouldBlock
@@ -4237,6 +4239,26 @@ fn native_signal_queues_and_restores_signals() {
                 Some(libc::SIGINT),
                 "O{level} {mode}: {status:?}"
             );
+        }
+
+        // 7. Dropping one disjoint queue preserves another live queue's signal mask.
+        {
+            let mut child = Command::new(&bin)
+                .arg("multi-drop")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as libc::pid_t;
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+            assert_eq!(read_line(&mut stdout), "ready\n", "O{level} multi-drop");
+            send_sig(pid, libc::SIGUSR2);
+            stdin.write_all(b"go\n").unwrap();
+            stdin.flush().unwrap();
+            assert_eq!(read_line(&mut stdout), "ok\n", "O{level} multi-drop");
+            let status = child.wait().unwrap();
+            assert!(status.success(), "O{level} multi-drop: {status:?}");
         }
     }
 }

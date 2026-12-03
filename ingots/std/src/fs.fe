@@ -143,19 +143,23 @@ impl File {
     }
 
     /// Writes bytes from the start of `bytes` at `offset` without moving the
-    /// file's offset: the number written.
+    /// file's offset: the number written. Fails with `ErrorKind::InvalidInput`
+    /// if the file was opened in append mode.
     pub fn write_at(self, _ bytes: MemSpan, offset: u64) -> Result<Error, usize> {
-        let at = position(offset, 0)?
         let fd = self.fd.fd
+        reject_append(fd)?
+        let at = position(offset, 0)?
         let ptr = bytes.ptr()
         let len = sys::io_len(bytes.len())
         sys::retry(|| unsafe { pwrite(fd, ptr, len, at) })
     }
 
     /// Writes all of `bytes` from `offset` on without moving the file's
-    /// offset.
+    /// offset. Fails with `ErrorKind::InvalidInput` if the file was opened in
+    /// append mode.
     pub fn write_all_at(self, _ bytes: MemSpan, offset: u64) -> Result<Error, ()> {
         let fd = self.fd.fd
+        reject_append(fd)?
         // Check the whole range upfront so `start + done` cannot overflow `i64`.
         let start = position(offset, bytes.len())?
         var done: usize = 0
@@ -538,6 +542,17 @@ fn open_file(_ path: MemBuffer, flags: i32, mode: u32) -> Result<Error, File> {
     let fd = sys::retry(|| unsafe { open(c_path, flags | sys::O_CLOEXEC, mode) } as isize)?
     // `open` returned a new descriptor, which nothing else has.
     Result::Ok(unsafe { File::from_raw_fd(fd.downcast_unchecked()) })
+}
+
+// Positioned writes on `O_APPEND` descriptors fail with `EINVAL` rather than
+// silently appending past `offset`.
+fn reject_append(_ fd: i32) -> Result<Error, ()> {
+    let flags = unsafe { sys::fcntl(fd, sys::F_GETFL) }
+    sys::check_call(flags)?
+    if flags & sys::O_APPEND != 0 {
+        return Result::Err(Error::from_code(EINVAL))
+    }
+    Result::Ok(())
 }
 
 // `offset` as a signed 64-bit file offset, or `EINVAL` if `offset + len`

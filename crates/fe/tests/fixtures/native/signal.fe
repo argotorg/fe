@@ -23,6 +23,8 @@ uses (out: mut Stdout, input: mut Stdin, args: Args, net: mut Net, clock: Clock,
         run_drop()
     } else if mode == "dup-drop" {
         run_dup_drop()
+    } else if mode == "multi-drop" {
+        run_multi_drop()
     } else {
         1
     }
@@ -198,5 +200,18 @@ uses (out: mut Stdout, input: mut Stdin, clock: Clock, sig: mut Signals)
     core::mem::drop(signals)
     println!("dropped")
     clock.sleep(Duration::from_secs(5))
+    0
+}
+
+// Verifies dropping one `SignalQueue` keeps another live queue's mask intact.
+fn run_multi_drop() -> i32 uses (out: mut Stdout, input: mut Stdin, sig: mut Signals) {
+    let first = sig.queue([Signal::User1]).unwrap()
+    var second = sig.queue([Signal::User2]).unwrap()
+    core::mem::drop(first)
+    println!("ready")
+    wait_go()
+    let got = second.next().unwrap()
+    core::assert(got.is_some() && got.unwrap() == Signal::User2)
+    println!("ok")
     0
 }

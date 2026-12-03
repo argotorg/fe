@@ -5,8 +5,10 @@
 /// a function that creates a `SignalQueue` declares `uses (sig: mut Signals)`.
 /// A `SignalQueue` blocks (on Linux) or ignores (on macOS) the watched signals
 /// from taking their default actions and queues them on a descriptor that
-/// implements `std::net::Pollable`. Destroying the queue drains any pending
-/// watched signals and restores the process's prior mask or dispositions.
+/// implements `std::net::Pollable`. Destroying the queue drains pending
+/// signals it owns and restores the prior mask or dispositions; queues
+/// watching disjoint signals may drop in any order, while queues overlapping on
+/// the same signal should drop in LIFO order.
 use core::{MemBuffer, MemSlice, MemVec, Option, Result}
 use core::ops::Eq
 use super::io::{Display, Error}
@@ -147,7 +149,9 @@ impl Signal {
 ///
 /// Child processes spawned via `std::process::Spawn` while a `SignalQueue` is
 /// alive inherit the blocked signal mask (on Linux) or `SIG_IGN` dispositions
-/// (on macOS).
+/// (on macOS). Multiple `SignalQueue` instances with disjoint signals may be
+/// dropped in any order; instances overlapping on a signal should be dropped
+/// in LIFO order.
 pub struct SignalQueue { inner: sys::SignalQueue }
 
 impl SignalQueue {

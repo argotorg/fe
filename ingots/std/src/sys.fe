@@ -23,6 +23,7 @@ extern {
     pub(ingot) fn sigprocmask(_ how: i32, _ set: *u8, _ old: *u8) -> i32
     pub(ingot) fn sigemptyset(_ set: *u8) -> i32
     pub(ingot) fn sigaddset(_ set: *u8, _ signal: i32) -> i32
+    pub(ingot) fn sigismember(_ set: *u8, _ signal: i32) -> i32
     // A signal's disposition: a handler's address, `SIG_DFL` or `SIG_IGN`,
     // or `SIG_ERR` for a failure. `core::rt` declares it too.
     pub(ingot) fn signal(_ signal: i32, _ handler: *u8) -> *u8
