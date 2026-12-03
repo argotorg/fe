@@ -157,8 +157,7 @@ fn enter_panic_guard() {
 #[cold]
 fn report_trap(_ kind: u8, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
     enter_panic_guard()
-    let raw_fp = unsafe { __fe_native_frame_pointer() }
-    let start_fp = unsafe { *(raw_fp as *usize) }
+    let start_fp = unsafe { __fe_native_frame_pointer() } as usize
     var report = Report::new()
     if kind == 1 {
         report.panicked_at(loc_ptr, loc_len, "not yet implemented")
@@ -179,8 +178,7 @@ fn report_trap(_ kind: u8, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
 #[cold]
 fn report_panic(_ code: u256, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
     enter_panic_guard()
-    let raw_fp = unsafe { __fe_native_frame_pointer() }
-    let start_fp = unsafe { *(raw_fp as *usize) }
+    let start_fp = unsafe { __fe_native_frame_pointer() } as usize
     var report = Report::new()
     if !report.push_panic(loc_ptr, loc_len, code) {
         let data = panic_data(code)
@@ -198,8 +196,7 @@ fn report_panic(_ code: u256, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
 #[cold]
 fn report_revert(_ data: *u8, _ len: usize, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
     enter_panic_guard()
-    let raw_fp = unsafe { __fe_native_frame_pointer() }
-    let start_fp = unsafe { *(raw_fp as *usize) }
+    let start_fp = unsafe { __fe_native_frame_pointer() } as usize
     var report = Report::new()
     let selector = data_selector(data, len)
     if selector == PANIC_SELECTOR && len == 36 {

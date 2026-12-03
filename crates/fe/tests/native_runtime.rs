@@ -4011,6 +4011,9 @@ pub fn main() -> i32 uses (args: Args, fs: mut Fs) {
     if args.count() == 3 {
         let _ = fs.read("/no/such/file").unwrap()
     }
+    if args.count() == 4 {
+        core::panic_with_value(PlainError::Oops)
+    }
     fallible(args.count() == 1).unwrap()
 }
 "#,
@@ -4022,7 +4025,23 @@ pub fn main() -> i32 uses (args: Args, fs: mut Fs) {
         let exe = out.join("unwrap");
         let ok = Command::new(&exe).output().unwrap();
         assert!(ok.status.success(), "O{level}: {ok:?}");
-        for args in [&["plain"][..], &["io", "error"]] {
+        for (args, loc_prefix, reason_suffix) in [
+            (
+                &["plain"][..],
+                "panicked at core/src/result.fe:",
+                ": unwrapped an Err value",
+            ),
+            (
+                &["io", "error"][..],
+                "panicked at core/src/result.fe:",
+                ": unwrapped an Err value",
+            ),
+            (
+                &["direct", "panic", "value"][..],
+                "panicked at unwrap.fe:",
+                ": explicit panic",
+            ),
+        ] {
             let result = Command::new(&exe).args(args).output().unwrap();
             assert_eq!(
                 result.status.signal(),
@@ -4031,8 +4050,8 @@ pub fn main() -> i32 uses (args: Args, fs: mut Fs) {
             );
             assert_panicked_header_and_frames(
                 &result.stderr,
-                "panicked at core/src/result.fe:",
-                ": unwrapped an Err value",
+                loc_prefix,
+                reason_suffix,
                 if level == "0" {
                     &["__fe_native_main", "main"]
                 } else {

@@ -1,4 +1,5 @@
 use common::compilation::Target;
+use common::ingot::IngotKind;
 use hir::analysis::ty::AddressSpace;
 use std::mem::size_of;
 
@@ -24,7 +25,7 @@ use hir::analysis::{
             RuntimeBuiltinFuncKind, concrete_usize, resolve_lib_func_path,
             runtime_builtin_func_kind,
         },
-        ty_check::{BodyOwner, LocalBinding},
+        ty_check::{BodyOwner, LocalBinding, SemanticExprLowering, SumShapeOp, check_func_body},
         ty_def::{BorrowKind, TyId},
     },
 };
@@ -3203,7 +3204,12 @@ impl<'db> RmirEmitter<'db> {
         )
         .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, error)));
         let Some(revert) = revert else {
-            self.set_terminator(bb, RTerminator::Trap(TrapKind::UnwrapErr));
+            let kind = if self.is_result_unwrap_panic() {
+                TrapKind::UnwrapErr
+            } else {
+                TrapKind::Panic
+            };
+            self.set_terminator(bb, RTerminator::Trap(kind));
             return self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased);
         };
         let revert = runtime_instance_for_semantic(self.db, SemanticInstance::new(self.db, revert));
@@ -3222,6 +3228,31 @@ impl<'db> RmirEmitter<'db> {
             },
         );
         self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased)
+    }
+
+    fn is_result_unwrap_panic(&self) -> bool {
+        let BodyOwner::Func(func, _) = self.current_semantic_key().owner(self.db) else {
+            return false;
+        };
+        if func.top_mod(self.db).ingot(self.db).kind(self.db) == IngotKind::Core
+            && func
+                .name(self.db)
+                .to_opt()
+                .is_some_and(|name| name.data(self.db) == "unwrap")
+        {
+            return true;
+        }
+        let SemOrigin::Expr(expr) = self.current_origin else {
+            return false;
+        };
+        let (_, typed_body) = check_func_body(self.db, func);
+        matches!(
+            typed_body.semantic_expr_lowering(expr),
+            Some(SemanticExprLowering::SumShape {
+                op: SumShapeOp::Unwrap,
+                ..
+            })
+        )
     }
 
     fn lower_numeric_intrinsic_call(
@@ -4140,7 +4171,7 @@ impl<'db> RmirEmitter<'db> {
             }
             RuntimeBuiltinFuncKind::PanicWithValue => {
                 let [_value] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::Trap(TrapKind::UnwrapErr))
+                LoweredBuiltinCall::Terminator(RTerminator::Trap(TrapKind::Panic))
             }
             // Lowered with its payload in `lower_panic_code`, by
             // `lower_clear`, as nothing, and as a constant.
