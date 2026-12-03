@@ -72,6 +72,9 @@ pub trait Fs: HostCapabilitySeal {
     fn create<P: Display>(mut self, _ path: P) -> Result<Error, File>
     /// Opens the file at `path` as `options` say.
     fn open_with<P: Display>(mut self, _ path: P, _ options: OpenOptions) -> Result<Error, File>
+    /// Opens `path` relative to the open directory `dir` (`openat`, `O_CLOEXEC`)
+    /// as `options` say.
+    fn open_at<P: Display>(mut self, _ dir: File, _ path: P, _ options: OpenOptions) -> Result<Error, File>
     /// Creates the directory at `path` and any of its missing parents. An
     /// existing directory is no error.
     fn create_dir_all<P: Display>(mut self, _ path: P) -> Result<Error, ()>
@@ -81,7 +84,8 @@ pub trait Fs: HostCapabilitySeal {
     fn remove_dir<P: Display>(mut self, _ path: P) -> Result<Error, ()>
     /// Removes the file at `path`.
     fn remove_file<P: Display>(mut self, _ path: P) -> Result<Error, ()>
-    /// Renames `from` to `to`, replacing `to` if it is a file.
+    /// Renames `from` to `to`, replacing `to` if it is a file or empty
+    /// directory.
     fn rename<P: Display, Q: Display>(mut self, _ from: P, _ to: Q) -> Result<Error, ()>
     /// The type, size and permissions of the file at `path`, following
     /// symbolic links.
@@ -221,19 +225,6 @@ impl File {
     /// Releases an advisory lock (`flock(LOCK_UN)`) held on the file.
     pub fn unlock(self) -> Result<Error, ()> {
         lock_op(self.fd.fd, sys::LOCK_UN)
-    }
-
-    /// Opens `path` relative to this open directory (`openat`, `O_CLOEXEC`)
-    /// as `options` say.
-    pub fn open_at<P: Display>(self, _ path: P, _ options: OpenOptions) -> Result<Error, File> {
-        let path = c_string(path)?
-        let flags = options.flags()?
-        let dir_fd = self.fd.fd
-        let c_path = path.ptr()
-        let mode = options.mode
-        let fd = sys::retry(|| unsafe { openat(dir_fd, c_path, flags | sys::O_CLOEXEC, mode) } as isize)?
-        // `openat` returned a new descriptor, which nothing else has.
-        Result::Ok(unsafe { File::from_raw_fd(fd.downcast_unchecked()) })
     }
 }
 
@@ -449,6 +440,17 @@ impl Fs for Host {
 
     fn open_with<P: Display>(mut self, _ path: P, _ options: OpenOptions) -> Result<Error, File> {
         open_file(c_string(path)?, flags: options.flags()?, mode: options.mode)
+    }
+
+    fn open_at<P: Display>(mut self, _ dir: File, _ path: P, _ options: OpenOptions) -> Result<Error, File> {
+        let path = c_string(path)?
+        let flags = options.flags()?
+        let dir_fd = dir.fd.fd
+        let c_path = path.ptr()
+        let mode = options.mode
+        let fd = sys::retry(|| unsafe { openat(dir_fd, c_path, flags | sys::O_CLOEXEC, mode) } as isize)?
+        // `openat` returned a new descriptor, which nothing else has.
+        Result::Ok(unsafe { File::from_raw_fd(fd.downcast_unchecked()) })
     }
 
     fn create_dir_all<P: Display>(mut self, _ path: P) -> Result<Error, ()> {

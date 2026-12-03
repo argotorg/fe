@@ -186,8 +186,18 @@ pub fn new_queue() -> Result<Error, Fd> {
 /// says that `queue` has `fd` already. Reads and writes are separate
 /// filters, each added or deleted.
 pub fn queue_set(_ queue: i32, _ fd: i32, data: u64, interest: u8, added: bool) -> Result<Error, ()> {
-    change(queue, fd, filter: EVFILT_READ, data, wanted: interest & EVENT_READABLE != 0, added)?
-    change(queue, fd, filter: EVFILT_WRITE, data, wanted: interest & EVENT_WRITABLE != 0, added)
+    let want_read = interest & EVENT_READABLE != 0
+    let want_write = interest & EVENT_WRITABLE != 0
+    change(queue, fd, filter: EVFILT_READ, data, wanted: want_read, added)?
+    match change(queue, fd, filter: EVFILT_WRITE, data, wanted: want_write, added) {
+        Result::Ok(()) => Result::Ok(()),
+        Result::Err(error) => {
+            if !added && want_read {
+                let _ = change(queue, fd, filter: EVFILT_READ, data: 0, wanted: false, added: true)
+            }
+            Result::Err(error)
+        }
+    }
 }
 
 /// Takes `fd` out of `queue`.
@@ -295,7 +305,6 @@ pub const SIGUSR1: i32 = 30
 pub const SIGUSR2: i32 = 31
 pub const SIG_BLOCK: i32 = 1
 pub const SIG_UNBLOCK: i32 = 2
-pub const SIG_SETMASK: i32 = 3
 pub const SIGSET_SIZE: usize = 4
 
 /// The watched signals, ignored so that they take no action, and queued on

@@ -334,13 +334,23 @@ impl<S: Pollable> Poller<S> {
         }
         // A replacement with the old source's number has no registration
         // to change either: the old one closed with its own.
-        let modified = fd == self.slots[token.index as usize].fd
+        let old_fd = self.slots[token.index as usize].fd
+        let old_interest = self.slots[token.index as usize].interest
+        let modified = fd == old_fd
             && sys::queue_set(queue, fd, data: token.data(), interest: interest.kinds, added: true).is_ok()
         if !modified {
-            if fd != self.slots[token.index as usize].fd {
+            if fd != old_fd {
                 self.deregister(token.index)
             }
-            sys::queue_set(queue, fd, data: token.data(), interest: interest.kinds, added: false)?
+            match sys::queue_set(queue, fd, data: token.data(), interest: interest.kinds, added: false) {
+                Result::Ok(()) => {}
+                Result::Err(error) => {
+                    if fd == old_fd {
+                        let _ = sys::queue_set(queue, fd, data: token.data(), interest: old_interest.kinds, added: true)
+                    }
+                    return Result::Err(error)
+                }
+            }
         }
         let slot = mut self.slots[token.index as usize]
         slot.fd = fd

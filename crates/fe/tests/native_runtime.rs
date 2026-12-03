@@ -4260,5 +4260,33 @@ fn native_signal_queues_and_restores_signals() {
             let status = child.wait().unwrap();
             assert!(status.success(), "O{level} multi-drop: {status:?}");
         }
+
+        // 8. Releasing a signal on an inner queue then dropping it keeps the outer queue protected.
+        {
+            let mut child = Command::new(&bin)
+                .arg("nested-release-drop")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as libc::pid_t;
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+            assert_eq!(
+                read_line(&mut stdout),
+                "ready\n",
+                "O{level} nested-release-drop"
+            );
+            send_sig(pid, libc::SIGUSR1);
+            stdin.write_all(b"go\n").unwrap();
+            stdin.flush().unwrap();
+            assert_eq!(
+                read_line(&mut stdout),
+                "ok\n",
+                "O{level} nested-release-drop"
+            );
+            let status = child.wait().unwrap();
+            assert!(status.success(), "O{level} nested-release-drop: {status:?}");
+        }
     }
 }

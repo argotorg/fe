@@ -273,7 +273,6 @@ pub const SIGCONT: i32 = 18
 pub const SIGTSTP: i32 = 20
 pub const SIG_BLOCK: i32 = 0
 pub const SIG_UNBLOCK: i32 = 1
-pub const SIG_SETMASK: i32 = 2
 pub const SIGSET_SIZE: usize = 128
 
 // `signalfd` flags.
@@ -287,10 +286,13 @@ const SIGNALFD_SIGINFO_SIZE: usize = 128
 /// The watched signals, blocked so that they take no action, and queued on
 /// a `signalfd`, a descriptor that is readable while one is pending.
 /// Destroying it drains pending signals it newly blocked and unblocks only
-/// those signals so other live queues keep their masks intact.
+/// those signals, while reblocking any initially-blocked signals that this queue
+/// released, so other live queues keep their masks intact.
 pub struct SignalQueue {
     fd: Fd,
     unblock_on_drop: MemVec<i32>,
+    initially_blocked: MemVec<i32>,
+    reblock_on_drop: MemVec<i32>,
     numbers: MemVec<i32>,
 }
 
@@ -303,15 +305,27 @@ impl SignalQueue {
         let queue = unsafe { Fd { fd } }
         let prev = MemBuffer::new(SIGSET_SIZE)
         check_call(unsafe { sigprocmask(SIG_BLOCK, set.ptr(), prev.ptr()) })?
-        // Only unblock signals on drop that were not already blocked before
-        // this queue started watching them.
+        // Partition watched signals into ones this queue newly blocked (which
+        // must be drained and unblocked on drop) and ones already blocked by a
+        // caller or outer queue (which must be reblocked on drop if `release`
+        // unblocks them).
         var unblock_on_drop = MemVec::new()
+        var initially_blocked = MemVec::new()
         for number in numbers.as_slice() {
-            if unsafe { sigismember(prev.ptr(), number) } == 0 {
+            let was_blocked = unsafe { sigismember(prev.ptr(), number) }
+            if was_blocked == 0 {
                 unblock_on_drop.push(number)
+            } else if was_blocked > 0 {
+                initially_blocked.push(number)
             }
         }
-        Result::Ok(SignalQueue { fd: queue, unblock_on_drop, numbers })
+        Result::Ok(SignalQueue {
+            fd: queue,
+            unblock_on_drop,
+            initially_blocked,
+            reblock_on_drop: MemVec::new(),
+            numbers,
+        })
     }
 
     /// The descriptor, which is readable while a signal is pending.
@@ -341,7 +355,18 @@ impl SignalQueue {
         if !contains_signal(self.numbers.as_slice(), signal) {
             return Result::Err(Error::from_code(EINVAL))
         }
-        check_call(unsafe { sigprocmask(SIG_UNBLOCK, single_signal_set(signal).ptr(), ptr::null()) })
+        // Drain any already-pending copy of `signal` before unblocking so it
+        // does not fire its default action immediately (matching `Drop` and macOS).
+        let set = single_signal_set(signal)
+        let timeout = MemBuffer::new(16)
+        while unsafe { sigtimedwait(set.ptr(), ptr::null(), timeout.ptr()) } >= 0 || errno() == EINTR {}
+        check_call(unsafe { sigprocmask(SIG_UNBLOCK, set.ptr(), ptr::null()) })?
+        if contains_signal(self.initially_blocked.as_slice(), signal)
+            && !contains_signal(self.reblock_on_drop.as_slice(), signal)
+        {
+            self.reblock_on_drop.push(signal)
+        }
+        Result::Ok(())
     }
 
     /// Queues `signal` again after `release`.
@@ -349,7 +374,16 @@ impl SignalQueue {
         if !contains_signal(self.numbers.as_slice(), signal) {
             return Result::Err(Error::from_code(EINVAL))
         }
-        check_call(unsafe { sigprocmask(SIG_BLOCK, single_signal_set(signal).ptr(), ptr::null()) })
+        check_call(unsafe { sigprocmask(SIG_BLOCK, single_signal_set(signal).ptr(), ptr::null()) })?
+        var i: usize = 0
+        while i < self.reblock_on_drop.len() {
+            if self.reblock_on_drop[i] == signal {
+                let _ = self.reblock_on_drop.swap_remove(i)
+                break
+            }
+            i += 1
+        }
+        Result::Ok(())
     }
 
     /// Takes `signal` off the queue if it is pending.
@@ -368,15 +402,21 @@ impl SignalQueue {
 
 impl Drop for SignalQueue {
     fn drop(var own self) {
-        if self.unblock_on_drop.is_empty() {
-            return
+        if !self.unblock_on_drop.is_empty() {
+            // Drain only the signals this queue will actually unblock so an
+            // already-queued signal does not trigger its default action on unmask,
+            // without stealing queued signals from earlier overlapping queues.
+            let set = signal_set(self.unblock_on_drop.as_slice())
+            let timeout = MemBuffer::new(16)
+            while unsafe { sigtimedwait(set.ptr(), ptr::null(), timeout.ptr()) } >= 0 || errno() == EINTR {}
+            let _ = unsafe { sigprocmask(SIG_UNBLOCK, set.ptr(), ptr::null()) }
         }
-        // Drain only the signals this queue will actually unblock so an
-        // already-queued signal does not trigger its default action on unmask,
-        // without stealing queued signals from earlier overlapping queues.
-        let set = signal_set(self.unblock_on_drop.as_slice())
-        let timeout = MemBuffer::new(16)
-        while unsafe { sigtimedwait(set.ptr(), ptr::null(), timeout.ptr()) } >= 0 || errno() == EINTR {}
-        let _ = unsafe { sigprocmask(SIG_UNBLOCK, set.ptr(), ptr::null()) }
+        if !self.reblock_on_drop.is_empty() {
+            // Reblock initially-blocked signals released through this queue so
+            // an outer queue (or caller mask) stays blocked without draining
+            // any pending signals meant for it.
+            let reblock = signal_set(self.reblock_on_drop.as_slice())
+            let _ = unsafe { sigprocmask(SIG_BLOCK, reblock.ptr(), ptr::null()) }
+        }
     }
 }

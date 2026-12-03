@@ -181,8 +181,8 @@ impl SignalQueue {
         Result::Ok(Option::None)
     }
 
-    /// Restores `signal` (must be in this queue) to its default/unblocked
-    /// action until `hold`.
+    /// Drains any pending delivery of `signal` (must be in this queue) and
+    /// restores its default/unblocked action until `hold`.
     pub fn release(mut self, _ signal: Signal) -> Result<Error, ()> {
         self.inner.release(signal.number())
     }

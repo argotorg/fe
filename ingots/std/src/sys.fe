@@ -17,7 +17,6 @@ pub use macos::*
 extern {
     fn close(_ fd: i32) -> i32
     pub(ingot) fn fcntl(_ fd: i32, _ cmd: i32, ...) -> i32
-    pub(ingot) fn kill(_ pid: i32, _ signal: i32) -> i32
     // Signal sets and the calling thread's mask. A `sigset_t` is
     // `SIGSET_SIZE` bytes.
     pub(ingot) fn sigprocmask(_ how: i32, _ set: *u8, _ old: *u8) -> i32
@@ -127,7 +126,6 @@ pub const SIGINT: i32 = 2
 pub const SIGQUIT: i32 = 3
 pub const SIGALRM: i32 = 14
 pub const SIGTERM: i32 = 15
-pub const SIGTTOU: i32 = 22
 pub const SIGWINCH: i32 = 28
 pub const SIG_DFL: usize = 0
 pub const SIG_IGN: usize = 1

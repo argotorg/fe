@@ -25,6 +25,8 @@ uses (out: mut Stdout, input: mut Stdin, args: Args, net: mut Net, clock: Clock,
         run_dup_drop()
     } else if mode == "multi-drop" {
         run_multi_drop()
+    } else if mode == "nested-release-drop" {
+        run_nested_release_drop()
     } else {
         1
     }
@@ -212,6 +214,26 @@ fn run_multi_drop() -> i32 uses (out: mut Stdout, input: mut Stdin, sig: mut Sig
     wait_go()
     let got = second.next().unwrap()
     core::assert(got.is_some() && got.unwrap() == Signal::User2)
+    println!("ok")
+    0
+}
+
+// Verifies releasing a signal on an inner queue then dropping it restores
+// protection for an outer queue watching the same signal, and that `release`
+// followed by `hold` does not leave stale reblock state behind.
+fn run_nested_release_drop() -> i32 uses (out: mut Stdout, input: mut Stdin, sig: mut Signals) {
+    var outer = sig.queue([Signal::User1]).unwrap()
+    var inner_hold = sig.queue([Signal::User1]).unwrap()
+    inner_hold.release(Signal::User1).unwrap()
+    inner_hold.hold(Signal::User1).unwrap()
+    core::mem::drop(inner_hold)
+    var inner = sig.queue([Signal::User1]).unwrap()
+    inner.release(Signal::User1).unwrap()
+    core::mem::drop(inner)
+    println!("ready")
+    wait_go()
+    let got = outer.next().unwrap()
+    core::assert(got.is_some() && got.unwrap() == Signal::User1)
     println!("ok")
     0
 }

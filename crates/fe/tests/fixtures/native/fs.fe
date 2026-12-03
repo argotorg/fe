@@ -165,20 +165,20 @@ fn extensions<T: Display>(_ dir: T) -> Result<Error, ()> uses (out: mut Stdout, 
 
     let a_dir = fs.open(format!(dir, "/a"))?
     a_dir.sync_all()?
-    var at_created = a_dir.open_at("at_file", OpenOptions::new().read(true).write(true).create_new(true).mode(0o600))?
+    var at_created = fs.open_at(a_dir, "at_file", OpenOptions::new().read(true).write(true).create_new(true).mode(0o600))?
     at_created.write_all(format!("at").span())?
     core::assert(at_created.metadata()?.permissions() == 0o600)
-    let at_read = a_dir.open_at("at_file", OpenOptions::new().read(true))?
+    let at_read = fs.open_at(a_dir, "at_file", OpenOptions::new().read(true))?
     var at_buf = MemBuffer::new(2)
     at_read.read_exact_at(at_buf.span(), offset: 0)?
     core::assert(at_buf.span() == "at")
-    match at_read.open_at("x", OpenOptions::new().read(true)) {
+    match fs.open_at(at_read, "x", OpenOptions::new().read(true)) {
         Result::Ok(_) => core::assert(false),
         Result::Err(error) => println!("open_at file: ", kind_name(error.kind())),
     }
     var nul_name = format!("a")
     nul_name.push(0)
-    match a_dir.open_at(nul_name, OpenOptions::new().read(true)) {
+    match fs.open_at(a_dir, nul_name, OpenOptions::new().read(true)) {
         Result::Ok(_) => core::assert(false),
         Result::Err(error) => println!("open_at nul: ", kind_name(error.kind())),
     }
