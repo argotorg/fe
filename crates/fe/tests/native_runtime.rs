@@ -2604,26 +2604,39 @@ pub fn main() -> i32 uses (args: Args) {
 #[test]
 fn native_extern_declarations_must_not_name_compiler_symbols() {
     let temp = tempdir().unwrap();
-    let source = temp.path().join("reserved.fe");
-    fs::write(
-        &source,
-        "extern {\n    fn __fe_revert(_ data: *u8, _ len: usize)\n}\npub fn main() -> i32 {\n    unsafe { __fe_revert(core::ptr::alloc_bytes(1), 0) }\n    core::panic()\n}\n",
-    )
-    .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_fe"))
-        .args(["build", "--backend", "native", "--out-dir"])
-        .arg(temp.path().join("out"))
-        .arg(&source)
-        .output()
-        .unwrap();
-    let output = String::from_utf8_lossy(&result.stderr);
-    assert!(!result.status.success(), "{result:?}");
-    assert!(
-        output.contains(
-            "extern symbol `__fe_revert` is reserved: symbols starting with `__fe_` are the compiler's"
+    for (name, sig, call) in [
+        (
+            "__fe_revert",
+            "(_ data: *u8, _ len: usize)",
+            "unsafe { __fe_revert(core::ptr::alloc_bytes(1), 0) }\n    core::panic()",
         ),
-        "{output}"
-    );
+        (
+            "__fe_panic_buf",
+            "() -> *u8",
+            "let _ = unsafe { __fe_panic_buf() }\n    0",
+        ),
+    ] {
+        let source = temp.path().join(format!("reserved_{name}.fe"));
+        fs::write(
+            &source,
+            format!("extern {{\n    fn {name}{sig}\n}}\npub fn main() -> i32 {{\n    {call}\n}}\n"),
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_fe"))
+            .args(["build", "--backend", "native", "--out-dir"])
+            .arg(temp.path().join(format!("out_{name}")))
+            .arg(&source)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{name}: {result:?}");
+        assert!(
+            output.contains(&format!(
+                "extern symbol `{name}` is reserved: symbols starting with `__fe_` are the compiler's"
+            )),
+            "{name}: {output}"
+        );
+    }
 }
 
 #[test]

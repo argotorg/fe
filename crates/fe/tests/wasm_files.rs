@@ -1011,3 +1011,62 @@ fn bare_integer_wasm_exports_omit_panic_state_globals() {
     let wasm = fs::read(out.join("bare.wasm")).unwrap();
     Module::new(engine(), &wasm).unwrap();
 }
+
+#[test]
+fn private_function_named_like_panic_accessor_builds_on_wasm() {
+    let temp = tempdir().unwrap();
+    for (name, source) in [
+        (
+            "private_panic_name",
+            concat!(
+                "#[inline(never)]\n",
+                "fn __fe_panic_buf() {}\n",
+                "\n",
+                "#[unsafe(export)]\n",
+                "pub fn run(_ x: i32) -> i32 {\n",
+                "    __fe_panic_buf()\n",
+                "    x.wrapping_add(1)\n",
+                "}\n",
+            ),
+        ),
+        (
+            "private_panic_name_with_panic",
+            concat!(
+                "#[inline(never)]\n",
+                "fn __fe_panic_buf() {}\n",
+                "\n",
+                "#[unsafe(export)]\n",
+                "pub fn run(_ code: u32) -> u32 {\n",
+                "    __fe_panic_buf()\n",
+                "    if code == 0 {\n",
+                "        core::panic_code(code as u256)\n",
+                "    }\n",
+                "    code\n",
+                "}\n",
+            ),
+        ),
+    ] {
+        let path = temp.path().join(format!("{name}.fe"));
+        fs::write(&path, source).unwrap();
+        for level in ["0", "2"] {
+            let out = temp.path().join(format!("{name}-out-{level}"));
+            let output = wasm_support::fe(&[
+                "build",
+                "--backend",
+                "wasm",
+                "-O",
+                level,
+                "--out-dir",
+                out.to_str().unwrap(),
+                path.to_str().unwrap(),
+            ]);
+            assert!(
+                output.status.success(),
+                "{name} O{level}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let wasm = fs::read(out.join(format!("{name}.wasm"))).unwrap();
+            Module::new(engine(), &wasm).unwrap();
+        }
+    }
+}

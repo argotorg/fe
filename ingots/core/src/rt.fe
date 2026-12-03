@@ -155,6 +155,7 @@ fn enter_panic_guard() {
 
 /// Reports a panic without data, as `core::panic` or `core::todo`.
 #[cold]
+#[inline(never)]
 fn report_trap(_ kind: u8, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
     enter_panic_guard()
     let start_fp = unsafe { __fe_native_frame_pointer() } as usize
@@ -176,6 +177,7 @@ fn report_trap(_ kind: u8, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
 
 /// Reports `Panic(code)` data, as `core::panic_code`.
 #[cold]
+#[inline(never)]
 fn report_panic(_ code: u256, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
     enter_panic_guard()
     let start_fp = unsafe { __fe_native_frame_pointer() } as usize
@@ -194,6 +196,7 @@ fn report_panic(_ code: u256, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
 /// Reports `Panic(uint256)` data by its code's reason, `Error(string)` data
 /// by its message, and other revert data in hex.
 #[cold]
+#[inline(never)]
 fn report_revert(_ data: *u8, _ len: usize, _ loc_ptr: *u8, _ loc_len: usize) -> ! {
     enter_panic_guard()
     let start_fp = unsafe { __fe_native_frame_pointer() } as usize

@@ -7,18 +7,18 @@
 use rustc_hash::FxHashSet;
 #[cfg(any(feature = "cranelift", feature = "wasm"))]
 use sonatina_ir::{
-    HasInst, Module,
+    HasInst, Module, Type,
     func_cursor::{CursorLocation, FuncCursor},
-};
-use sonatina_ir::{
-    Linkage, Type,
-    func_cursor::InstInserter,
-    global_variable::GlobalVariableData,
     inst::{
         cast::IntToPtr,
-        control_flow::Return,
-        data::{Mload, SymAddr, SymbolRef},
+        data::{SymAddr, SymbolRef},
     },
+};
+use sonatina_ir::{
+    Linkage,
+    func_cursor::InstInserter,
+    global_variable::GlobalVariableData,
+    inst::{control_flow::Return, data::Mload},
     module::FuncRef,
 };
 
@@ -118,6 +118,9 @@ where
 {
     let ptr_ty = module.ctx.type_layout.pointer_repl();
     for func in module.funcs() {
+        if module.ctx.func_linkage(func) != Linkage::External {
+            continue;
+        }
         let Some(state) = module
             .ctx
             .func_sig(func, |sig| PanicState::from_accessor(sig.name()))
@@ -143,16 +146,20 @@ where
             PanicState::ActiveFlag => Type::I8,
         };
         let global = module.ctx.with_gv_store_mut(|s| {
-            s.lookup_gv(state.global()).unwrap_or_else(|| {
-                s.make_gv(GlobalVariableData::new(
-                    state.global().to_string(),
-                    gv_ty,
-                    Linkage::Private,
-                    false,
-                    None,
-                ))
-            })
-        });
+            if s.lookup_gv(state.global()).is_some() {
+                return Err(LowerError::Internal(format!(
+                    "global `{}` already exists",
+                    state.global()
+                )));
+            }
+            Ok(s.make_gv(GlobalVariableData::new(
+                state.global().to_string(),
+                gv_ty,
+                Linkage::Private,
+                false,
+                None,
+            )))
+        })?;
         module.func_store.modify(func, |function| {
             let entry = function.dfg.make_block();
             function.layout.append_block(entry);
@@ -178,6 +185,7 @@ where
 
 /// Compiler-owned `.bss` globals used by `core::rt` panic reporting so OOM and
 /// re-entrancy handling never require heap allocation.
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PanicState {
     ReportBuf,
@@ -185,6 +193,7 @@ pub(crate) enum PanicState {
     ActiveFlag,
 }
 
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
 impl PanicState {
     pub(crate) const ALL: [Self; 3] = [Self::ReportBuf, Self::DataBuf, Self::ActiveFlag];
 

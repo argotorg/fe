@@ -6,7 +6,6 @@ mod native_panic;
 mod tests;
 
 pub(crate) use host_state::HostState;
-use host_state::PanicState;
 #[cfg(any(feature = "cranelift", feature = "wasm"))]
 pub(super) use host_state::finalize_panic_state_accessors;
 use memory_reference::{MemoryReference, ReferentLayout};
@@ -707,16 +706,12 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
         let (mut args, ret) = self.signature_tys(instance)?;
         let symbol = self.function_symbol(instance);
         // The compiler defines the host state accessors that `std::env` declares
-        // privately up front, and defines `core::rt`'s panic buffer accessors
-        // after dead-code elimination only when still reachable. Only core
-        // declares its other symbols.
+        // privately up front. Only core declares its other compiler symbols
+        // (`core::rt`'s panic buffer accessors are synthesized after DCE).
         let host_state = HostState::from_accessor(&symbol).filter(|_| self.is_native_target());
-        let panic_state = PanicState::from_accessor(&symbol).filter(|_| self.is_native_target());
-        let compiler_accessor = host_state.is_some() || panic_state.is_some();
-        let private_accessor = host_state.is_some();
         if function.linkage(self.db) == RuntimeLinkage::External
             && symbol.starts_with(COMPILER_SYMBOL_PREFIX)
-            && !compiler_accessor
+            && host_state.is_none()
             && semantic_func(self.db, function).is_none_or(|func| {
                 func.top_mod(self.db).ingot(self.db).kind(self.db) != IngotKind::Core
             })
@@ -765,7 +760,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             self.argument_packs.insert(instance, pack);
             args = vec![self.builder.objref_type(pack)];
         }
-        let linkage = if private_accessor || self.adapted.contains(&instance) {
+        let linkage = if host_state.is_some() || self.adapted.contains(&instance) {
             Linkage::Private
         } else {
             linkage_for_runtime(function.linkage(self.db))
