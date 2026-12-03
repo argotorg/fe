@@ -6,8 +6,8 @@ use ingot::io::Error
 use ingot::time::Instant
 use super::{
     EINVAL, ENOENT, EVENT_ERROR, EVENT_HANGUP, EVENT_READABLE, EVENT_WRITABLE, F_SETFD, FD_CLOEXEC, Fd, SIG_DFL,
-    SIG_ERR, SIG_IGN, check_call, contains_signal, errno, fcntl, last_error, retry, set_nonblocking,
-    set_socket_option, signal, socket, unique_signals,
+    SIG_IGN, check_call, contains_signal, errno, fcntl, retry, set_nonblocking, set_socket_option, socket,
+    unique_signals,
 }
 
 extern {
@@ -156,6 +156,7 @@ pub fn no_sigpipe(_ fd: i32) -> Result<Error, ()> {
 extern {
     fn kqueue() -> i32
     fn kevent(_ kq: i32, _ changes: *u8, _ change_count: i32, _ events: *u8, _ event_count: i32, _ timeout: *u8) -> i32
+    fn sigaction(_ signum: i32, _ act: *u8, _ oldact: *u8) -> i32
 }
 
 // `kqueue` filters and flags.
@@ -307,18 +308,22 @@ pub const SIG_BLOCK: i32 = 1
 pub const SIG_UNBLOCK: i32 = 2
 pub const SIGSET_SIZE: usize = 4
 
+// A `struct sigaction` on macOS (x86-64 and AArch64): 8-byte handler,
+// 4-byte `sa_mask`, 4-byte `sa_flags`.
+const SIGACTION_SIZE: usize = 16
+
 /// The watched signals, ignored so that they take no action, and queued on
 /// a `kqueue`, a descriptor that is readable while one is pending: its
 /// `EVFILT_SIGNAL` filters record a signal even when it is ignored.
 /// Blocking them instead would leave each pending, since a `kqueue`
 /// doesn't consume it, to take its action once unblocked. Destroying it
-/// drops the signals it holds and restores the prior dispositions.
+/// drops the signals it holds and restores the prior actions.
 pub struct SignalQueue {
     fd: Fd,
     numbers: MemVec<i32>,
-    // The disposition of each signal in `numbers` before, as far as it has
-    // changed them.
-    handlers: MemVec<*u8>,
+    // The `struct sigaction` of each signal in `numbers` before, as far as it
+    // has changed them.
+    actions: MemVec<MemBuffer>,
 }
 
 impl SignalQueue {
@@ -326,17 +331,17 @@ impl SignalQueue {
         let numbers = unique_signals(signals)
         let fd = unsafe { kqueue() }
         check_call(fd)?
-        var queue = SignalQueue { fd: unsafe { Fd { fd } }, numbers, handlers: MemVec::new() }
+        var queue = SignalQueue { fd: unsafe { Fd { fd } }, numbers, actions: MemVec::new() }
         check_call(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) })?
         for number in queue.numbers.as_slice() {
             signal_filter(fd, number, EV_ADD)?
         }
-        // Push each prior disposition immediately so partial-init failures
-        // roll back only the signals already changed.
+        // Push each prior action immediately so partial-init failures roll
+        // back only the signals already changed.
         var index: usize = 0
         while index < queue.numbers.len() {
             let number = queue.numbers[index]
-            queue.handlers.push(set_disposition(number, SIG_IGN)?)
+            queue.actions.push(set_action(number, SIG_IGN)?)
             index += 1
         }
         Result::Ok(queue)
@@ -370,7 +375,7 @@ impl SignalQueue {
         if !contains_signal(self.numbers.as_slice(), signal) {
             return Result::Err(Error::from_code(EINVAL))
         }
-        set_disposition(signal, SIG_DFL)?
+        let _ = set_action(signal, SIG_DFL)?
         Result::Ok(())
     }
 
@@ -379,7 +384,7 @@ impl SignalQueue {
         if !contains_signal(self.numbers.as_slice(), signal) {
             return Result::Err(Error::from_code(EINVAL))
         }
-        set_disposition(signal, SIG_IGN)?
+        let _ = set_action(signal, SIG_IGN)?
         Result::Ok(())
     }
 
@@ -396,20 +401,22 @@ impl SignalQueue {
 
 impl Drop for SignalQueue {
     fn drop(own self) {
-        for (index, handler) in self.handlers.as_slice().enumerate() {
-            unsafe { signal(self.numbers[index], handler) }
+        var index: usize = 0
+        while index < self.actions.len() {
+            let _ = unsafe { sigaction(self.numbers[index], self.actions[index].ptr(), ptr::null()) }
+            index += 1
         }
     }
 }
 
-// Sets the disposition of the signal `number` to `disposition`, `SIG_DFL` or
-// `SIG_IGN`: the one before.
-fn set_disposition(_ number: i32, _ disposition: usize) -> Result<Error, *u8> {
-    let before = unsafe { signal(number, disposition as *u8) }
-    if before as usize == SIG_ERR {
-        return Result::Err(last_error())
-    }
-    Result::Ok(before)
+// Sets the `sigaction` of `number` to `disposition` (`SIG_DFL` or `SIG_IGN`)
+// with empty mask and zero flags, returning the prior `struct sigaction`.
+fn set_action(_ number: i32, _ disposition: usize) -> Result<Error, MemBuffer> {
+    var act = MemBuffer::new(SIGACTION_SIZE)
+    act.write_le<u64>(offset: 0, value: disposition.downcast_unchecked())
+    let prev = MemBuffer::new(SIGACTION_SIZE)
+    check_call(unsafe { sigaction(number, act.ptr(), prev.ptr()) })?
+    Result::Ok(prev)
 }
 
 // Adds or deletes, by `action`, the filter of `queue` for the signal

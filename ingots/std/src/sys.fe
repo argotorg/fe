@@ -23,9 +23,6 @@ extern {
     pub(ingot) fn sigemptyset(_ set: *u8) -> i32
     pub(ingot) fn sigaddset(_ set: *u8, _ signal: i32) -> i32
     pub(ingot) fn sigismember(_ set: *u8, _ signal: i32) -> i32
-    // A signal's disposition: a handler's address, `SIG_DFL` or `SIG_IGN`,
-    // or `SIG_ERR` for a failure. `core::rt` declares it too.
-    pub(ingot) fn signal(_ signal: i32, _ handler: *u8) -> *u8
     // `nfds` is an `nfds_t`, 32 bits on macOS, where the callee reads the low
     // half.
     fn poll(_ fds: *u8, _ nfds: u64, _ timeout: i32) -> i32
@@ -129,7 +126,6 @@ pub const SIGTERM: i32 = 15
 pub const SIGWINCH: i32 = 28
 pub const SIG_DFL: usize = 0
 pub const SIG_IGN: usize = 1
-pub const SIG_ERR: usize = 0xffffffffffffffff
 
 /// The calling thread's `errno`.
 pub fn errno() -> i32 {
