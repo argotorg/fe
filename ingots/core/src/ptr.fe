@@ -1761,7 +1761,7 @@ pub(ingot) fn bytes_order_before(_ a: MemSpan, _ b: MemSpan) -> bool {
 extern {
     /// Raw memory address of a byte array `[u8; N]` on native and WebAssembly
     /// targets. Lowered directly to stack materialization without heap allocation.
-    unsafe fn bytes_ptr<const N: usize>(_ bytes: mut? [u8; N]) -> *u8
+    unsafe fn bytes_ptr<const N: usize>(_ bytes: [u8; N]) -> *u8
 }
 
 /// A fixed-size byte buffer allocated on the stack natively (and in
@@ -1796,7 +1796,7 @@ pub struct StackBuffer<const N: usize> {
 
 #[inline(always)]
 fn stack_bytes_span<const N: usize>(_ bytes: mut? [u8; N]) -> mut? MemSpan {
-    unsafe { MemSpan::from_raw_parts(ptr: bytes_ptr(mut? bytes), len: N) }
+    unsafe { MemSpan::from_raw_parts(ptr: bytes_ptr(bytes), len: N) }
 }
 
 #[cfg(target = "native")]
