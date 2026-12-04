@@ -34,8 +34,25 @@ use crate::{BuildBackend, dependency_diagnostics::CompilationDiagnostics};
 const ABI: &str = "abi";
 const BYTECODE: &str = "evm.bytecode.object";
 const DEPLOYED_BYTECODE: &str = "evm.deployedBytecode.object";
+/// Where the code holds the metadata hashes, in Solar's shape.
+const BYTECODE_AUXDATA: &str = "evm.bytecode.cborAuxdata";
+const DEPLOYED_BYTECODE_AUXDATA: &str = "evm.deployedBytecode.cborAuxdata";
 const METADATA: &str = "metadata";
-const OUTPUTS: [&str; 4] = [ABI, BYTECODE, DEPLOYED_BYTECODE, METADATA];
+const OUTPUTS: [&str; 6] = [
+    ABI,
+    BYTECODE,
+    BYTECODE_AUXDATA,
+    DEPLOYED_BYTECODE,
+    DEPLOYED_BYTECODE_AUXDATA,
+    METADATA,
+];
+/// The outputs that take compiling the code.
+const CODE_OUTPUTS: [&str; 4] = [
+    BYTECODE,
+    BYTECODE_AUXDATA,
+    DEPLOYED_BYTECODE,
+    DEPLOYED_BYTECODE_AUXDATA,
+];
 
 /// The root ingot of an input without `settings.ingots`.
 const DEFAULT_INGOT_NAME: &str = "main";
@@ -141,7 +158,7 @@ impl Input {
                 .get("compiler")
                 .and_then(|compiler| compiler.get("commit"))
                 .and_then(Value::as_str),
-            option_env!("FE_GIT_HASH").filter(|hash| !hash.is_empty()),
+            crate::build::compiler_commit(),
         ) && recorded != running
         {
             warnings.push(format!(
@@ -328,6 +345,30 @@ impl Input {
             .collect();
 
         let mut db = BuildBackend::Sonatina.database(profile, use_recovery_mode);
+        // A standalone target is built as one, as `--from-metadata` does, so
+        // that it records the metadata, and the metadata hash, of the original.
+        if let Some(file) = &project.standalone_file {
+            let (Ok(url), Ok(content)) = (Url::from_file_path(file), std::fs::read_to_string(file))
+            else {
+                output.push(JsonError::new(
+                    "IOError",
+                    format!("Failed to read the source {}", file),
+                ));
+                return output;
+            };
+            db.workspace().touch(&mut db, url.clone(), Some(content));
+            let Some(file) = db.workspace().get(&db, &url) else {
+                output.push(JsonError::new(
+                    "IOError",
+                    "Could not load the source.".to_string(),
+                ));
+                return output;
+            };
+            let ingot = db.top_mod(file).ingot(&db);
+            compile_ingot(&db, ingot, &self, &source_keys, &mut output);
+            drop(temp);
+            return output;
+        }
         let Ok(root_url) = Url::from_directory_path(project.root_dir.as_str()) else {
             output.push(JsonError::new(
                 "IOError",
@@ -342,7 +383,14 @@ impl Input {
             ));
             return output;
         }
-        compile_ingot(&db, &root_url, &self, &source_keys, &mut output);
+        let Some(ingot) = db.workspace().containing_ingot(&db, root_url) else {
+            output.push(JsonError::new(
+                "IngotError",
+                "Could not resolve the root ingot.".to_string(),
+            ));
+            return output;
+        };
+        compile_ingot(&db, ingot, &self, &source_keys, &mut output);
         drop(temp);
         output
     }
@@ -520,21 +568,13 @@ fn parse_sources(
     Ok(checked)
 }
 
-fn compile_ingot(
-    db: &DriverDataBase,
-    root_url: &Url,
+fn compile_ingot<'db>(
+    db: &'db DriverDataBase,
+    ingot: hir::Ingot<'db>,
     input: &Input,
     source_keys: &HashMap<Url, String>,
     output: &mut Output,
 ) {
-    let Some(ingot) = db.workspace().containing_ingot(db, root_url.clone()) else {
-        output.push(JsonError::new(
-            "IngotError",
-            "Could not resolve the root ingot.".to_string(),
-        ));
-        return;
-    };
-
     if !crate::workspace_ingot::ingot_has_source_files(db, ingot) {
         output.push(JsonError::new(
             "IngotError",
@@ -650,18 +690,25 @@ fn compile_ingot(
 
     // A compilation target is built from its module alone, as
     // `--from-metadata` does; otherwise the ingot is built as `fe build` does.
-    let bytecode = if selected
-        .iter()
-        .any(|(_, _, fields)| fields.contains(BYTECODE) || fields.contains(DEPLOYED_BYTECODE))
-    {
+    let wants_code = |fields: &BTreeSet<&str>| CODE_OUTPUTS.iter().any(|f| fields.contains(f));
+    let mut owners = Vec::new();
+    let bytecode = if selected.iter().any(|(_, _, fields)| wants_code(fields)) {
+        let crate::build::MetadataTrailers {
+            trailers,
+            owners: trailer_owners,
+            ..
+        } = crate::build::metadata_trailers(db, ingot, input.opt_level);
+        owners = trailer_owners;
+        let trailers = &trailers;
         let result = match (&input.compilation_target, selected.as_slice()) {
             (Some(_), [(_, declared, _)]) => codegen::emit_module_sonatina_bytecode(
                 db,
                 declared.top_mod,
                 input.opt_level,
                 Some(declared.name.as_str()),
+                trailers,
             ),
-            _ => codegen::emit_ingot_sonatina_bytecode(db, ingot, input.opt_level, None),
+            _ => codegen::emit_ingot_sonatina_bytecode(db, ingot, input.opt_level, None, trailers),
         };
         match result {
             Ok(bytecode) => bytecode,
@@ -721,7 +768,7 @@ fn compile_ingot(
             };
             contract.insert("abi".to_string(), abi);
         }
-        if fields.contains(BYTECODE) || fields.contains(DEPLOYED_BYTECODE) {
+        if wants_code(&fields) {
             let Some(code) = bytecode.get(&declared.name) else {
                 output.push(JsonError::new(
                     "CodegenError",
@@ -737,24 +784,35 @@ fn compile_ingot(
                 output.push(JsonError::new("Warning", warning).severity("warning"));
             }
             let mut evm = Map::new();
-            if fields.contains(BYTECODE) {
-                evm.insert(
-                    "bytecode".to_string(),
-                    json!({ "object": hex::encode(&code.deploy) }),
-                );
-            }
-            if fields.contains(DEPLOYED_BYTECODE) {
-                evm.insert(
-                    "deployedBytecode".to_string(),
-                    json!({ "object": hex::encode(&code.runtime) }),
-                );
+            for (name, code, object, auxdata) in [
+                ("bytecode", &code.deploy, BYTECODE, BYTECODE_AUXDATA),
+                (
+                    "deployedBytecode",
+                    &code.runtime,
+                    DEPLOYED_BYTECODE,
+                    DEPLOYED_BYTECODE_AUXDATA,
+                ),
+            ] {
+                let mut output = Map::new();
+                if fields.contains(object) {
+                    output.insert("object".to_string(), Value::String(hex::encode(code)));
+                }
+                if fields.contains(auxdata) {
+                    output.insert("cborAuxdata".to_string(), cbor_auxdata(code, &owners));
+                }
+                if !output.is_empty() {
+                    evm.insert(name.to_string(), Value::Object(output));
+                }
             }
             contract.insert("evm".to_string(), Value::Object(evm));
         }
         if fields.contains(METADATA)
             && let Some(value) = metadata.get(&declared.name)
         {
-            contract.insert("metadata".to_string(), Value::String(value.to_string()));
+            contract.insert(
+                "metadata".to_string(),
+                Value::String(crate::build::metadata_json(value)),
+            );
         }
         output
             .contracts
@@ -767,6 +825,25 @@ fn compile_ingot(
     if output.errors.iter().any(|error| error.severity == "error") {
         output.contracts.clear();
     }
+}
+
+/// Where `code` holds the trailers of `owners`, in Solar's shape: `{ owner:
+/// [{ "offset": <byte offset>, "value": "0x<trailer>" }] }`. A contract that
+/// deploys another holds the other's trailer as well as its own.
+fn cbor_auxdata(code: &[u8], owners: &[(String, Vec<u8>)]) -> Value {
+    let mut auxdata = Map::new();
+    for (owner, trailer) in owners {
+        let positions: Vec<Value> = code
+            .windows(trailer.len())
+            .enumerate()
+            .filter(|(_, window)| window == trailer)
+            .map(|(offset, _)| json!({ "offset": offset, "value": format!("0x{}", hex::encode(trailer)) }))
+            .collect();
+        if !positions.is_empty() {
+            auxdata.insert(owner.clone(), Value::Array(positions));
+        }
+    }
+    Value::Object(auxdata)
 }
 
 /// `settings.outputSelection`, in Solidity's shape (`{ file: { contract:

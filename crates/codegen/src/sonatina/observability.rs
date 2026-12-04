@@ -13,7 +13,7 @@ impl SonatinaContractBytecode {
     /// observability:
     ///
     /// ```text
-    /// runtime: 1203 bytes (1171 code, 32 data, 0 embedded)
+    /// runtime: 1254 bytes (1171 code, 32 data, 0 embedded, 51 metadata)
     ///      840 contract_runtime_root_Counter
     ///      331 increment
     /// ```
@@ -34,8 +34,12 @@ impl SonatinaContractBytecode {
             functions.sort_by(|(a, a_bytes), (b, b_bytes)| b_bytes.cmp(a_bytes).then(a.cmp(b)));
             writeln!(
                 out,
-                "{section}: {} bytes ({} code, {} data, {} embedded)",
-                obs.section_bytes, obs.code_bytes, obs.data_bytes, obs.embed_bytes
+                "{section}: {} bytes ({} code, {} data, {} embedded, {} metadata)",
+                obs.section_bytes,
+                obs.code_bytes,
+                obs.data_bytes,
+                obs.embed_bytes,
+                obs.trailer_bytes
             )
             .expect("in-memory write should not fail");
             for (name, bytes) in functions {
@@ -117,12 +121,13 @@ pub(crate) fn verify_received_observability(
             obs.unmapped_code_bytes
         )));
     }
-    // Layout identity: the section is code, then data, then embeds (link.rs), so
-    // the three regions must exactly tile the section.
+    // Layout identity: the section is code, then data, then embeds, then the
+    // trailer (link.rs), so the four regions must exactly tile the section.
     let layout_total = obs
         .code_bytes
         .checked_add(obs.data_bytes)
         .and_then(|total| total.checked_add(obs.embed_bytes))
+        .and_then(|total| total.checked_add(obs.trailer_bytes))
         .ok_or_else(|| {
             crate::LowerError::Internal(format!(
                 "section `{section}` observability: section layout byte count overflow"
@@ -130,8 +135,8 @@ pub(crate) fn verify_received_observability(
         })?;
     if layout_total != obs.section_bytes {
         return Err(crate::LowerError::Internal(format!(
-            "section `{section}` observability: code {} + data {} + embed {} != section {}",
-            obs.code_bytes, obs.data_bytes, obs.embed_bytes, obs.section_bytes
+            "section `{section}` observability: code {} + data {} + embed {} + trailer {} != section {}",
+            obs.code_bytes, obs.data_bytes, obs.embed_bytes, obs.trailer_bytes, obs.section_bytes
         )));
     }
     // Bounds and overlap. The sort key is the full (pc_start, pc_end) tuple so a
@@ -153,13 +158,13 @@ pub(crate) fn verify_received_observability(
         // Code-region entries obey Sonatina's per-section contract (bounded by
         // code_bytes, link.rs). Entries wholly past the code region are Fe's own
         // embed merge (merge_embeds), which offsets embedded objects' pc maps
-        // into [code_bytes + data_bytes, section_bytes); they may not straddle
-        // the code boundary and may not leave the section.
+        // into the embed region, between the data and the trailer; they may
+        // not straddle the code boundary and may not leave the embed region.
         let in_code_region = entry.pc_start < obs.code_bytes;
         let bound = if in_code_region {
             obs.code_bytes
         } else {
-            obs.section_bytes
+            obs.section_bytes - obs.trailer_bytes
         };
         if entry.pc_end > bound {
             return Err(crate::LowerError::Internal(format!(
@@ -169,7 +174,7 @@ pub(crate) fn verify_received_observability(
                 if in_code_region {
                     "code-region"
                 } else {
-                    "section"
+                    "embed-region"
                 },
             )));
         }
@@ -451,6 +456,7 @@ mod tests {
             code_bytes: 4,
             data_bytes: 0,
             embed_bytes: 4,
+            trailer_bytes: 0,
             mapped_code_bytes: 0,
             unmapped_code_bytes: 4,
             unmapped_reason_coverage: {

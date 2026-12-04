@@ -1065,6 +1065,9 @@ pub enum DispatchDefault<'db> {
 #[derive(Debug)]
 pub struct RuntimeObject<'db> {
     pub name: String,
+    /// The contract the object is built from, if any. Unlike `name`, it
+    /// doesn't depend on the package the object is in.
+    pub contract: Option<super::ContractKey<'db>>,
     pub sections: Vec<RuntimeSection<'db>>,
 }
 

@@ -14,10 +14,10 @@ pub use origin::{
 };
 pub use runtime::{
     ArrayLayout, BorrowAccess, BorrowTransportSet, ConstNode, ConstRegion, ConstRegionId,
-    ConstScalar, ContractFieldSlot, EnumLayout, EnumVariantLayout, FieldPlacement, IngotContract,
-    IntrinsicArithBinOp, Layout, LayoutId, LowerError, LoweredRuntimeBody, NativeOutputKind,
-    NativeRuntimeFunc, OverflowBinOp, PlaceElem, PlaceRoot, RBlock, RBlockId, RExpr, RLocal,
-    RLocalId, RStmt, RTerminator, RValueId, RefKind, RefView, ResolvedCodeRegion,
+    ConstScalar, ContractFieldSlot, ContractKey, EnumLayout, EnumVariantLayout, FieldPlacement,
+    IngotContract, IntrinsicArithBinOp, Layout, LayoutId, LowerError, LoweredRuntimeBody,
+    NativeOutputKind, NativeRuntimeFunc, OverflowBinOp, PlaceElem, PlaceRoot, RBlock, RBlockId,
+    RExpr, RLocal, RLocalId, RStmt, RTerminator, RValueId, RefKind, RefView, ResolvedCodeRegion,
     ResolvedPlaceElem, ResolvedPlaceRootKind, ResolvedRuntimePlace, RuntimeBody,
     RuntimeBoundarySpec, RuntimeBuiltin, RuntimeCallEdge, RuntimeCarrier, RuntimeClass,
     RuntimeCodeRegion, RuntimeCodeRegionKey, RuntimeEmbed, RuntimeFunction, RuntimeFunctionOwner,

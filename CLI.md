@@ -287,7 +287,7 @@ For each built contract, `fe build` writes (depending on `--emit`):
 - `<out>/<contract>.runtime.bin` (runtime bytecode, hex + trailing newline)
 - `<out>/<contract>.abi.json` (Solidity-compatible ABI; only when `--emit abi`)
 - `<out>/<contract>.metadata.json` (Solidity-standard contract metadata for verifiers like Sourcify; only when `--emit metadata`)
-- `<out>/<contract>.sizes.txt` (code bytes of each function in the runtime and init sections, largest first; only when `--emit sizes`)
+- `<out>/<contract>.sizes.txt` (code bytes of each function in the runtime and init sections, largest first, below each section's split into code, data, embedded and metadata-hash bytes; only when `--emit sizes`)
 
 For the Sonatina backend, `.bin` is the **init section** bytes and `.runtime.bin` is the **runtime section** bytes.
 
@@ -516,7 +516,7 @@ The `metadata.json` artifact follows the Solidity Contract Metadata schema (`ver
 {
   "version": 1,
   "language": "Fe",
-  "compiler": { "version": "<fe version>", "commit": "<git hash, if available>" },
+  "compiler": { "version": "<fe version>", "commit": "<full git commit hash, if available>" },
   "sources": {
     "<source path>": { "keccak256": "0x...", "content": "..." }, ...
   },
@@ -524,12 +524,11 @@ The `metadata.json` artifact follows the Solidity Contract Metadata schema (`ver
     "compilationTarget": { "<source path>": "<contract path>" },
     "optimizer": { "level": "0|1|2|s" },
     "arithmetic": "checked|unchecked",
-    "dependencyArithmetic": "defer|checked|unchecked",
     "evmVersion": "osaka",
     "ingots": [
       {
         "name": "<ingot>", "version": "<semver>|null", "namespace": "<prefix>",
-        "arithmetic": "checked|unchecked", "dependencyArithmetic": "defer|checked|unchecked",
+        "arithmetic": "checked|unchecked",
         "dependencies": { "<alias>": "<namespace|std|core>" }
       }, ...
     ]
@@ -547,6 +546,20 @@ ingots**, the latter namespaced by the ingot's dependency alias (e.g. `mylib/src
 bundled `core` and `std` are excluded because they are pinned to `compiler.version` (a verifier
 re-runs the same compiler, which ships them). `settings.ingots[]` records, per non-builtin ingot,
 what a verifier needs to regenerate its `fe.toml` and `src/` layout.
+
+The runtime code of every contract, including one written as `#[contract_init]` and
+`#[contract_runtime]` functions, ends in the hash of its metadata, as solc's does: a CBOR map
+`{ "ipfs": <hash>, "fe": <version> }`, followed by the map's length in two bytes. `<hash>` is the
+IPFS CIDv0 multihash (`0x1220` and a SHA-256 digest) of the `<contract>.metadata.json` file, byte
+for byte, as `ipfs add --only-hash` computes it; `<version>` is the compiler's major, minor and
+patch version, one byte each. A verifier such as Sourcify takes a matching hash as proof that
+the sources and settings are exactly the deployed ones, so any change to the metadata, even to a
+comment in a source, changes the hash. The metadata does not need to be published to IPFS. The
+hash is computed whether or not `--emit metadata` is given, and `fe test` deploys contracts with
+the same trailer. A contract that deploys another holds the other's trailer too, inside the
+other's code. `compiler.commit` is the full hash of the compiler's commit, so every build of a
+commit records the same metadata; a compiler built without git history (and without
+`FE_GIT_COMMIT` set) records none, and so differs from one that does.
 
 The on-screen output is per-artifact:
 
@@ -584,6 +597,9 @@ Behavior:
   metadata records post-forcing values).
 - **Unsafe trust**: every regenerated dependency entry sets `allow_unsafe = true`. The recorded
   build already passed the trust check, and trust does not affect codegen.
+- **Standalone targets**: metadata of a standalone `.fe` file (one ingot without a version, one
+  source keyed by its file name) is rebuilt as that file, in a directory named after the recorded
+  ingot. The rebuild then records the same metadata, so the code ends in the same metadata hash.
 - **Version check**: if `compiler.version` differs from the running compiler, a warning is printed
   to stderr (no abort); exact bytecode reproduction is only guaranteed with the same version.
 - **Output**: artifacts are selected with `--emit` as usual and written to `--out-dir`, which
@@ -630,7 +646,7 @@ Input:
   under `<namespace>/src/`. Two keys may not name the same file (`lib.fe` and `src/lib.fe`). A
   source may carry `keccak256`, which must match its `content`.
 - `settings.ingots` describes the ingots as in metadata: `name`, `version`, `namespace` (empty for
-  the root ingot; a dependency may not use `src`, `std`, `core` or the namespace of another), `arithmetic`, `dependencyArithmetic` and
+  the root ingot; a dependency may not use `src`, `std`, `core` or the namespace of another), `arithmetic` and
   `dependencies` (alias to namespace, with `std` and `core` for the builtin ingots). Without it,
   the sources form one root ingot named `main`, version `0.1.0`, with the arithmetic of
   `settings.arithmetic` if given.
@@ -641,12 +657,13 @@ Input:
   `main.bin`, is not output; a root ingot without contracts gives a warning.
 - `settings.outputSelection` takes Solidity's shape (`{ file: { contract: [outputs] } }`) or
   Vyper's (`{ file: [outputs] }`), with `*` for any file, contract or output. Fe produces `abi`,
-  `evm.bytecode.object`, `evm.deployedBytecode.object` and `metadata`; a prefix such as `evm`
+  `evm.bytecode.object`, `evm.bytecode.cborAuxdata`, `evm.deployedBytecode.object`,
+  `evm.deployedBytecode.cborAuxdata` and `metadata`; a prefix such as `evm`
   (or `evm.*`) selects the outputs under it, and other outputs are left out. Without `outputSelection`, every
   output is produced.
-- `settings.evmVersion` must be `"osaka"` if given. `settings.arithmetic` and
-  `settings.dependencyArithmetic` are informational, as in metadata; the per-ingot `arithmetic`
-  decides. Unknown keys, in `settings` and in its objects, are rejected; a setting that is
+- `settings.evmVersion` must be `"osaka"` if given. `settings.arithmetic` is informational, as in metadata; the per-ingot `arithmetic`
+  decides. `dependencyArithmetic`, in `settings` and in an ingot, is accepted, as metadata of
+  earlier compilers records it, but ignored: each ingot's `arithmetic` already includes it. Unknown keys, in `settings` and in its objects, are rejected; a setting that is
   `null` counts as omitted.
 
 Output:
@@ -661,8 +678,8 @@ Output:
       "Counter": {
         "abi": [ ... ],
         "evm": {
-          "bytecode": { "object": "<hex>" },
-          "deployedBytecode": { "object": "<hex>" }
+          "bytecode": { "object": "<hex>", "cborAuxdata": { ... } },
+          "deployedBytecode": { "object": "<hex>", "cborAuxdata": { ... } }
         },
         "metadata": "<metadata JSON, as a string>"
       }
@@ -671,13 +688,21 @@ Output:
 }
 ```
 
+- `cborAuxdata` gives where the code holds metadata hashes, in Solar's shape: `{ "<source
+  path>:<contract path>": [{ "offset": <byte offset>, "value": "0x<trailer>" }] }`, keyed by the
+  contract whose metadata each trailer hashes (a dependency's source path carries its
+  namespace). A contract that deploys another holds the other's trailer as well as its own.
 - Contracts are keyed by source path and by their path in the file (e.g. `Counter`, or
   `inner::Counter`), so two files may declare contracts with the same name. Contracts of
   dependency ingots are not output.
-- `metadata` is what `--emit metadata` writes for the contract in the materialized project. It
-  is a recompilation input for the same bytecode, but it is generated, not copied from the
-  input: a bare source key becomes `src/<file>.fe`, and dependency namespaces are assigned from
-  the ingot names.
+- `metadata` is what `--emit metadata` writes for the contract in the materialized project,
+  byte for byte, and the runtime code ends in its hash. It is a recompilation input for the same
+  bytecode, but it is generated, not copied from the input: a bare source key becomes
+  `src/<file>.fe` (unless the input is the metadata of a standalone target, which is built as
+  `--from-metadata` builds it), and dependency namespaces are assigned from the ingot names. With
+  the compiler
+  that wrote it, a metadata file given as input comes back unchanged, so the bytecode, hash
+  included, matches the original build.
 - `errors` holds diagnostics and problems with the input, in Solidity's shape: `severity`
   (`error`, `warning` or `info`), `type`, `component`, `message`, `formattedMessage` (which
   starts with Fe's error code, such as `error[8-0000]`), and `sourceLocation` (`file` as a

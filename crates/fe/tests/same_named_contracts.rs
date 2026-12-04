@@ -45,6 +45,14 @@ fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
 }
 
+/// Hex code without its metadata trailer: the CBOR map and its two-byte
+/// length. Code built from other sources differs in the trailer only.
+fn without_metadata_trailer(hex: &str) -> &str {
+    let hex = hex.trim();
+    let len = usize::from_str_radix(&hex[hex.len() - 4..], 16).expect("hex length");
+    &hex[..hex.len() - 2 * (len + 2)]
+}
+
 /// Builds the fixture ingot with every artifact kind into a fresh directory.
 fn build_fixture() -> tempfile::TempDir {
     let out = tempdir().expect("tempdir");
@@ -151,9 +159,10 @@ fn a_qualified_artifact_is_the_code_the_contract_has_on_its_own() {
     );
     assert_eq!(code, 0, "fe build failed:\n{output}");
     for suffix in ["bin", "runtime.bin"] {
+        // The other ingot records other metadata, so only the trailer differs.
         assert_eq!(
-            read(&out.path().join(format!("lib__b__C.{suffix}"))),
-            read(&alone_out.join(format!("C.{suffix}"))),
+            without_metadata_trailer(&read(&out.path().join(format!("lib__b__C.{suffix}")))),
+            without_metadata_trailer(&read(&alone_out.join(format!("C.{suffix}")))),
             "{suffix} differs from the contract built alone"
         );
     }
@@ -509,8 +518,8 @@ fn a_single_file_rebuilds_from_metadata() {
         read(&out.join("shared__inner__C.runtime.bin"))
     );
 
-    // The rebuild puts the file in an ingot, where the artifact is named after
-    // the ingot's module path, but it is the same contract.
+    // The rebuild builds the file on its own again, so it records the same
+    // metadata, and the code ends in the same metadata hash.
     for stem in ["shared__C", "shared__inner__C"] {
         let rebuilt = tempdir().expect("tempdir");
         let (output, code) = run_fe(

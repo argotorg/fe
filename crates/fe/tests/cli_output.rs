@@ -911,6 +911,18 @@ fn test_cli_build_emit_sizes_accounts_for_every_code_byte() {
         "unexpected report:\n{report}"
     );
     assert_eq!(sections[0].1, runtime.trim().len() / 2, "report:\n{report}");
+    // The parts of each section, including the metadata hash at the end of
+    // the runtime code, add up to its bytes.
+    for line in report.lines().filter(|line| line.contains(": ")) {
+        let numbers: Vec<usize> = line
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|word| !word.is_empty())
+            .map(|word| word.parse().expect("byte count"))
+            .collect();
+        assert_eq!(numbers.len(), 5, "{line}");
+        assert_eq!(numbers[0], numbers[1..].iter().sum::<usize>(), "{line}");
+    }
+    assert!(report.contains("51 metadata)"), "report:\n{report}");
     for (section, _, code, function_bytes) in &sections {
         assert_eq!(code, function_bytes, "{section} code bytes:\n{report}");
     }
@@ -1818,7 +1830,9 @@ fn test_cli_build_emit_metadata_standalone_writes_single_source() {
 
 #[test]
 fn test_cli_build_emit_metadata_compiler_commit_matches_version_output() {
-    // `compiler.commit` must mirror the git hash embedded in `fe --version` (present iff that is).
+    // `compiler.commit` is the full hash of the commit whose abbreviated hash
+    // `fe --version` shows (present iff that is), so its length doesn't depend
+    // on the clone.
     let (version_output, version_code) = run_fe_main(&["--version"]);
     assert_eq!(version_code, 0, "fe --version failed:\n{version_output}");
     let expected_commit = version_output
@@ -1848,10 +1862,16 @@ fn test_cli_build_emit_metadata_compiler_commit_matches_version_output() {
     .expect("parse metadata");
     assert!(value["compiler"]["version"].is_string());
     match expected_commit {
-        Some(hash) => assert_eq!(
-            value["compiler"]["commit"], hash,
-            "compiler.commit must equal the hash in `fe --version`"
-        ),
+        Some(hash) => {
+            let commit = value["compiler"]["commit"]
+                .as_str()
+                .expect("compiler.commit");
+            assert_eq!(commit.len(), 40, "compiler.commit must be a full hash");
+            assert!(
+                commit.starts_with(&hash),
+                "compiler.commit {commit} must extend the hash {hash} in `fe --version`"
+            );
+        }
         None => assert!(
             value["compiler"].get("commit").is_none(),
             "compiler.commit must be absent when no git hash is embedded"
@@ -2168,8 +2188,8 @@ fn test_cli_build_emit_metadata_settings_reflect_optimize_and_arithmetic() {
     .expect("parse metadata");
     assert_eq!(value["settings"]["optimizer"]["level"], "2");
     assert_eq!(value["settings"]["arithmetic"], "unchecked");
-    // `dependencyArithmetic` defaults to `defer` when unset.
-    assert_eq!(value["settings"]["dependencyArithmetic"], "defer");
+    // `dependency-arithmetic` is folded into each ingot's `arithmetic`, not recorded.
+    assert!(value["settings"].get("dependencyArithmetic").is_none());
 }
 
 #[test]
@@ -3193,10 +3213,20 @@ fn test_cli_build_from_metadata_honors_compilation_target_source_path() {
     assert_eq!(exit_code, 0, "reference build failed:\n{output}");
     let reference_runtime = fs::read_to_string(reference_out.join("Foo.runtime.bin"))
         .expect("read reference runtime.bin");
+    // The reference ingot records other metadata, so only the trailer differs.
     assert_eq!(
-        rebuilt_runtime, reference_runtime,
+        without_metadata_trailer(&rebuilt_runtime),
+        without_metadata_trailer(&reference_runtime),
         "rebuild must produce the contract recorded in compilationTarget"
     );
+}
+
+/// Hex code without its metadata trailer: the CBOR map and its two-byte
+/// length. Code built from other sources differs in the trailer only.
+fn without_metadata_trailer(hex: &str) -> &str {
+    let hex = hex.trim();
+    let len = usize::from_str_radix(&hex[hex.len() - 4..], 16).expect("hex length");
+    &hex[..hex.len() - 2 * (len + 2)]
 }
 
 #[test]
