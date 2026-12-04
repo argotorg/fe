@@ -958,6 +958,7 @@ pub fn emit_module_native_artifacts(
     let mut compile = Compile::new(module, CraneliftObjectBackend::new())
         .with_opt_level(to_sonatina_opt_level(opt_level));
     compile.optimize();
+    remove_unreachable_functions(compile.module());
     debug_ensure_module_sonatina_ir_valid(compile.module())?;
     let ir = outputs
         .ir

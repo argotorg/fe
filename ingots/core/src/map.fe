@@ -11,6 +11,7 @@
 //! ```
 use super::default::Default
 use super::hash::{Hash, fold_hash}
+use super::intrinsic::size_of
 use super::iter::{Collection, Driver}
 use super::marker::Copy
 use super::mem::{needs_drop, replace}
@@ -283,6 +284,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
     /// As `reserve`, but `false`, leaving the map as it was, when it cannot
     /// grow.
+    #[must_use]
     pub fn try_reserve(mut self, _ additional: usize) -> bool {
         if additional > MAX_ENTRIES - self.len {
             return false
@@ -321,6 +323,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     // fewest that hold them and more than the current ones. Every tombstone
     // is dropped. `false`, leaving the map as it was, when it cannot
     // allocate.
+    #[must_use]
     fn try_grow(mut self, _ needed: usize) -> bool {
         let full = max_load(self.ctrl.len())
         var slots = self.ctrl.len()
@@ -348,9 +351,17 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
             }
         }
         // The old allocations hold no entries now.
+        if self.ctrl.len() != 0 {
+            unsafe {
+                if size_of<K>() != 0 {
+                    ptr::dealloc(self.keys)
+                }
+                if size_of<V>() != 0 {
+                    ptr::dealloc(self.values)
+                }
+            }
+        }
         unsafe {
-            ptr::dealloc(self.keys)
-            ptr::dealloc(self.values)
             self.ctrl = ctrl
             self.keys = keys
             self.values = values
@@ -384,10 +395,18 @@ impl<K, V> Drop for HashMap<K, V> {
     fn drop(own self) {
         // Each entry is destroyed once, then the key and value allocations
         // are freed; the control bytes free their own.
-        unsafe {
-            self.drop_entries()
-            ptr::dealloc(self.keys)
-            ptr::dealloc(self.values)
+        if self.ctrl.len() != 0 {
+            unsafe {
+                if self.len != 0 {
+                    self.drop_entries()
+                }
+                if size_of<K>() != 0 {
+                    ptr::dealloc(self.keys)
+                }
+                if size_of<V>() != 0 {
+                    ptr::dealloc(self.values)
+                }
+            }
         }
     }
 }
@@ -524,7 +543,9 @@ fn alloc_table<K, V>(_ slots: usize) -> Option<(MemArray<u8>, *K, *V)> {
     let keys = try_alloc_elems<K>(slots)?
     let Option::Some(values) = try_alloc_elems<V>(slots) else {
         // Nothing is in the keys' allocation.
-        unsafe { ptr::dealloc(keys) }
+        if slots != 0 && size_of<K>() != 0 {
+            unsafe { ptr::dealloc(keys) }
+        }
         return Option::None
     }
     Option::Some((ctrl, keys, values))
