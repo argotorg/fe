@@ -207,7 +207,9 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
     origins: bool,
 ) -> Result<Module, LowerError> {
     let isa = super::create_evm_isa();
-    let builder = ModuleBuilder::new(ModuleCtx::new(&isa));
+    let builder = ModuleBuilder::new(
+        ModuleCtx::new(&isa).with_evm_fixed_memory_limit(super::FE_EVM_FIXED_MEMORY_LIMIT),
+    );
     let mut lowerer = ModuleLowerer::new(
         db,
         builder,
