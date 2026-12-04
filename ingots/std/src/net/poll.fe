@@ -33,6 +33,23 @@ impl Pollable for UdpSocket {
     }
 }
 
+/// A non-owning descriptor handle for a `Poller<RawSource>` that owns no
+/// sockets itself.
+pub struct RawSource { unsafe fd: i32 }
+
+impl RawSource {
+    /// Safety: `fd` must remain open while registered in a `Poller`.
+    pub unsafe fn from_raw_fd(_ fd: i32) -> Self {
+        RawSource { fd }
+    }
+}
+
+impl Pollable for RawSource {
+    fn raw_fd(self) -> i32 {
+        self.fd
+    }
+}
+
 /// The events a source is waited for.
 pub struct Interest { kinds: u8 }
 
@@ -153,10 +170,16 @@ pub struct Poller<S> {
     free: MemVec<u32>,
 }
 
+enum SlotKind<S> {
+    Empty,
+    Owned(S),
+    Raw,
+}
+
 // A source and its registration, or none. The generation counts the sources
 // the slot has had, so that a token names one of them.
 struct Slot<S> {
-    source: Option<S>,
+    kind: SlotKind<S>,
     generation: u32,
     fd: i32,
     interest: Interest,
@@ -172,33 +195,28 @@ impl<S: Pollable> Poller<S> {
     /// wait on: its token. If registering it fails, the source is dropped.
     pub fn add(mut self, _ source: own S, _ interest: Interest) -> Result<Error, Token> {
         let fd = source.raw_fd()
-        let index = match self.free.pop() {
-            Option::Some(index) => index,
-            Option::None => {
-                self.slots.push(Slot { source: Option::None, generation: 0, fd: -1, interest })
-                (self.slots.len() - 1).downcast_unchecked()
-            }
-        }
-        let token = Token { index, generation: self.slots[index as usize].generation }
-        match sys::queue_set(self.queue.fd, fd, data: token.data(), interest: interest.kinds, added: false) {
-            Result::Ok(_) => {}
-            Result::Err(error) => {
-                self.free.push(index)
-                return Result::Err(error)
-            }
-        }
-        self.slots[index as usize] = Slot { source: Option::Some(source), generation: token.generation, fd, interest }
-        Result::Ok(token)
+        self.insert(fd, SlotKind::Owned(source), interest)
     }
 
-    /// The source of `token`, or `None` if it has been removed.
+    /// Registers the open descriptor `fd` for `interest` events without taking
+    /// ownership of `fd`.
+    ///
+    /// Safety: `fd` must remain open (and not be closed/reused) until
+    /// `remove_raw` removes the returned token or this `Poller` is dropped.
+    /// A descriptor must not be registered twice in the same `Poller`.
+    pub unsafe fn add_raw(mut self, _ fd: i32, _ interest: Interest) -> Result<Error, Token> {
+        self.insert(fd, SlotKind::Raw, interest)
+    }
+
+    /// The source of `token`, or `None` if it has been removed or was added
+    /// via `add_raw`.
     pub fn get(mut? self, _ token: Token) -> Option<mut? S> {
         if !self.has(token) {
             return Option::None
         }
-        match self.slots[token.index as usize].source {
-            Option::Some(mut? source) => Option::Some(mut? source),
-            Option::None => Option::None,
+        match self.slots[token.index as usize].kind {
+            SlotKind::Owned(mut? source) => Option::Some(mut? source),
+            SlotKind::Empty | SlotKind::Raw => Option::None,
         }
     }
 
@@ -211,28 +229,64 @@ impl<S: Pollable> Poller<S> {
         self.register(token, interest)
     }
 
-    /// Registers the descriptor of the source of `token` again, after `get`
-    /// has replaced the source, and ends the wait for the old source if the
-    /// caller kept it: a `NotFound` error if the source has been removed.
+    /// Registers the descriptor of the owned source of `token` again, after
+    /// `get` has replaced the source, and ends the wait for the old source if
+    /// the caller kept it: a `NotFound` error if the source has been removed or
+    /// was added via `add_raw`.
     pub fn reregister(mut self, _ token: Token) -> Result<Error, ()> {
         if !self.has(token) {
             return Result::Err(Error::new(ErrorKind::NotFound))
         }
-        self.register(token, self.slots[token.index as usize].interest)
+        match self.slots[token.index as usize].kind {
+            SlotKind::Owned(_) => self.register(token, self.slots[token.index as usize].interest),
+            SlotKind::Empty | SlotKind::Raw => Result::Err(Error::new(ErrorKind::NotFound)),
+        }
     }
 
-    /// Takes the source of `token` out of the poller and gives it back, or
-    /// `None` if it has been removed.
+    /// Takes the owned source of `token` out of the poller and gives it back,
+    /// or `None` if it has been removed or was added via `add_raw`.
     pub fn remove(mut self, _ token: Token) -> Option<S> {
         if !self.has(token) {
             return Option::None
         }
+        let owned = match self.slots[token.index as usize].kind {
+            SlotKind::Owned(_) => true,
+            SlotKind::Empty | SlotKind::Raw => false,
+        }
+        if !owned {
+            return Option::None
+        }
         self.deregister(token.index)
         let slot = mut self.slots[token.index as usize]
-        let source = slot.source.take()
+        let prev = core::mem::replace(mut slot.kind, SlotKind::Empty)
         slot.generation = slot.generation.wrapping_add(1)
         self.free.push(token.index)
-        source
+        match prev {
+            SlotKind::Owned(source) => Option::Some(source),
+            SlotKind::Empty | SlotKind::Raw => Option::None,
+        }
+    }
+
+    /// Stops watching the raw descriptor registered under `token` and frees its
+    /// slot. Returns `false` if `token` was already removed or names an owned
+    /// source.
+    pub fn remove_raw(mut self, _ token: Token) -> bool {
+        if !self.has(token) {
+            return false
+        }
+        let is_raw = match self.slots[token.index as usize].kind {
+            SlotKind::Raw => true,
+            SlotKind::Empty | SlotKind::Owned(_) => false,
+        }
+        if !is_raw {
+            return false
+        }
+        self.deregister(token.index)
+        let slot = mut self.slots[token.index as usize]
+        slot.kind = SlotKind::Empty
+        slot.generation = slot.generation.wrapping_add(1)
+        self.free.push(token.index)
+        true
     }
 
     /// Waits until a source has an event, or `timeout` has passed if there
@@ -248,24 +302,55 @@ impl<S: Pollable> Poller<S> {
         Result::Ok(count)
     }
 
+    fn insert(mut self, _ fd: i32, _ kind: own SlotKind<S>, _ interest: Interest) -> Result<Error, Token> {
+        let index = match self.free.pop() {
+            Option::Some(index) => index,
+            Option::None => {
+                self.slots.push(Slot { kind: SlotKind::Empty, generation: 0, fd: -1, interest })
+                (self.slots.len() - 1).downcast_unchecked()
+            }
+        }
+        let token = Token { index, generation: self.slots[index as usize].generation }
+        match sys::queue_set(self.queue.fd, fd, data: token.data(), interest: interest.kinds, added: false) {
+            Result::Ok(_) => {}
+            Result::Err(error) => {
+                self.free.push(index)
+                return Result::Err(error)
+            }
+        }
+        self.slots[index as usize] = Slot { kind, generation: token.generation, fd, interest }
+        Result::Ok(token)
+    }
+
     // Registers the descriptor that the source of `token` has now for
     // `interest`: changes the queue's registration of it, or else adds one,
     // after taking out that of the descriptor `get` replaced.
     fn register(mut self, _ token: Token, _ interest: Interest) -> Result<Error, ()> {
         let queue = self.queue.fd
-        let fd = match self.slots[token.index as usize].source {
-            Option::Some(ref source) => source.raw_fd(),
-            Option::None => return Result::Err(Error::new(ErrorKind::NotFound)),
+        let fd = match self.slots[token.index as usize].kind {
+            SlotKind::Owned(ref source) => source.raw_fd(),
+            SlotKind::Raw => self.slots[token.index as usize].fd,
+            SlotKind::Empty => return Result::Err(Error::new(ErrorKind::NotFound)),
         }
         // A replacement with the old source's number has no registration
         // to change either: the old one closed with its own.
-        let modified = fd == self.slots[token.index as usize].fd
+        let old_fd = self.slots[token.index as usize].fd
+        let old_interest = self.slots[token.index as usize].interest
+        let modified = fd == old_fd
             && sys::queue_set(queue, fd, data: token.data(), interest: interest.kinds, added: true).is_ok()
         if !modified {
-            if fd != self.slots[token.index as usize].fd {
+            if fd != old_fd {
                 self.deregister(token.index)
             }
-            sys::queue_set(queue, fd, data: token.data(), interest: interest.kinds, added: false)?
+            match sys::queue_set(queue, fd, data: token.data(), interest: interest.kinds, added: false) {
+                Result::Ok(()) => {}
+                Result::Err(error) => {
+                    if fd == old_fd {
+                        let _ = sys::queue_set(queue, fd, data: token.data(), interest: old_interest.kinds, added: true)
+                    }
+                    return Result::Err(error)
+                }
+            }
         }
         let slot = mut self.slots[token.index as usize]
         slot.fd = fd
@@ -280,9 +365,10 @@ impl<S: Pollable> Poller<S> {
     // registration stays.
     fn deregister(mut self, _ index: u32) {
         let fd = self.slots[index as usize].fd
-        let current = match self.slots[index as usize].source {
-            Option::Some(ref source) => source.raw_fd() == fd,
-            Option::None => false,
+        let current = match self.slots[index as usize].kind {
+            SlotKind::Owned(ref source) => source.raw_fd() == fd,
+            SlotKind::Raw => true,
+            SlotKind::Empty => false,
         }
         if current || !self.registered_elsewhere(fd, except: index) {
             let _ = sys::queue_remove(self.queue.fd, fd)
@@ -295,13 +381,15 @@ impl<S: Pollable> Poller<S> {
         var index: usize = 0
         while index < self.slots.len() {
             if index != except as usize && self.slots[index].fd == fd {
-                match self.slots[index].source {
-                    Option::Some(ref source) => {
+                match self.slots[index].kind {
+                    SlotKind::Owned(ref source) => {
                         if source.raw_fd() == fd {
                             return true
                         }
                     }
-                    Option::None => {}
+                    // A `Raw` slot cannot replace its descriptor via `get`.
+                    SlotKind::Raw => return true,
+                    SlotKind::Empty => {}
                 }
             }
             index += 1
@@ -314,6 +402,9 @@ impl<S: Pollable> Poller<S> {
         let index = token.index as usize
         index < self.slots.len()
             && self.slots[index].generation == token.generation
-            && self.slots[index].source.is_some()
+            && match self.slots[index].kind {
+                SlotKind::Empty => false,
+                SlotKind::Owned(_) | SlotKind::Raw => true,
+            }
     }
 }

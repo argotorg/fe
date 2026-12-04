@@ -2482,78 +2482,80 @@ impl<'db> RmirEmitter<'db> {
         }
     }
 
+    /// Resolves `place` if it lies in memory, or allocates and reads its value
+    /// when a value or lane holds it.
+    pub(super) fn resolve_place_or_read_outside_memory(
+        &mut self,
+        bb: RBlockId,
+        place: &NPlace<'db>,
+        ty: TyId<'db>,
+        class: &RuntimeClass<'db>,
+    ) -> Result<RuntimePlace<'db>, RLocalId> {
+        if let Some((value, src_class)) = self.value_extract_source(place) {
+            let path = place.path.iter().copied().collect::<Vec<_>>();
+            let dst = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(class.clone()));
+            if self.lower_value_extract_from_value(bb, dst, value, src_class, &path) {
+                return Err(dst);
+            }
+        }
+        match self.resolve_place(bb, place) {
+            ResolvedPlace::Lane(lane) => {
+                let dst = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(class.clone()));
+                let value = self.read_lane(bb, &lane);
+                let value = self.coerce_value(bb, value, class);
+                self.push_value_use(bb, dst, value);
+                Err(dst)
+            }
+            ResolvedPlace::Place(place) => Ok(place),
+        }
+    }
+
+    fn value_extract_source(&self, place: &NPlace<'db>) -> Option<(RLocalId, RuntimeClass<'db>)> {
+        let base = match place.base {
+            NPlaceBase::CapabilityTarget { carrier } => {
+                let local = self.semantic_body.value_local(carrier)?;
+                let value = self.normalized_value_temps[carrier.index()]
+                    .unwrap_or_else(|| self.runtime_value(local));
+                let class = self.value_class(value).cloned()?;
+                // Capability targets load through their emitted transport. A
+                // normalized call result may not share its source local's home.
+                if class.is_transport()
+                    || !matches!(self.locals[value.index()].root, RuntimeLocalRoot::None)
+                {
+                    return None;
+                }
+                return Some((value, class));
+            }
+            NPlaceBase::Deref { .. } => return None,
+            NPlaceBase::Root(root_id) => match &self.semantic_body.normalized.root(root_id)?.kind {
+                NRootKind::LocalSlot { .. }
+                | NRootKind::Temporary { .. }
+                | NRootKind::ParamPlace { .. } => self.semantic_body.root_local(root_id)?,
+                NRootKind::Provider { .. } => return None,
+                NRootKind::CapabilityRepresentation { carrier } => {
+                    self.semantic_body.value_local(*carrier)?
+                }
+            },
+        };
+        if !matches!(self.locals[base.index()].root, RuntimeLocalRoot::None) {
+            return None;
+        }
+        let value = self.runtime_value(base);
+        let class = self.value_class(value).cloned()?;
+        Some((value, class))
+    }
+
     fn lower_value_extract_place_read(
         &mut self,
         bb: RBlockId,
         dst: RLocalId,
         place: &NPlace<'db>,
     ) -> bool {
-        let base = match place.base {
-            NPlaceBase::CapabilityTarget { carrier } => {
-                let Some(local) = self.semantic_body.value_local(carrier) else {
-                    return false;
-                };
-                let value = self.normalized_value_temps[carrier.index()]
-                    .unwrap_or_else(|| self.runtime_value(local));
-                let Some(class) = self.value_class(value).cloned() else {
-                    return false;
-                };
-                // Capability targets load through their emitted transport. A
-                // normalized call result may not share its source local's home.
-                if class.is_transport()
-                    || !matches!(self.locals[value.index()].root, RuntimeLocalRoot::None)
-                {
-                    return false;
-                }
-                return self.lower_value_extract_from_value(
-                    bb,
-                    dst,
-                    value,
-                    class,
-                    &place.path.iter().copied().collect::<Vec<_>>(),
-                );
-            }
-            NPlaceBase::Deref { .. } => return false,
-            NPlaceBase::Root(root_id) => match self.semantic_body.normalized.root(root_id) {
-                Some(root) => match &root.kind {
-                    NRootKind::LocalSlot { .. }
-                    | NRootKind::Temporary { .. }
-                    | NRootKind::ParamPlace { .. } => {
-                        let Some(local) = self.semantic_body.root_local(root_id) else {
-                            return false;
-                        };
-                        local
-                    }
-                    NRootKind::Provider { .. } => return false,
-                    NRootKind::CapabilityRepresentation { carrier } => {
-                        let Some(local) = self.semantic_body.value_local(*carrier) else {
-                            return false;
-                        };
-                        local
-                    }
-                },
-                None => return false,
-            },
+        let Some((value, class)) = self.value_extract_source(place) else {
+            return false;
         };
         let path = place.path.iter().copied().collect::<Vec<_>>();
-        self.lower_value_extract_path_read(bb, dst, base, &path)
-    }
-
-    fn lower_value_extract_path_read(
-        &mut self,
-        bb: RBlockId,
-        dst: RLocalId,
-        base: SLocalId,
-        path: &[NDataProjection],
-    ) -> bool {
-        if !matches!(self.locals[base.index()].root, RuntimeLocalRoot::None) {
-            return false;
-        }
-        let value = self.runtime_value(base);
-        let Some(class) = self.value_class(value).cloned() else {
-            return false;
-        };
-        self.lower_value_extract_from_value(bb, dst, value, class, path)
+        self.lower_value_extract_from_value(bb, dst, value, class, &path)
     }
 
     fn lower_value_extract_from_value(

@@ -9,24 +9,28 @@ use std::mem;
 
 use common::compilation::Target;
 use cranelift_entity::EntityRef;
-use hir::analysis::{
-    semantic::{
-        DropFlagPoint, DropPart, DropStep, FieldIndex, SemanticInstance, VariantIndex,
-        core_method_callee_key,
-        normalized::{
-            NDataProjection, NDropTarget, NIndex, NPlace, NPlaceBase, NRootKind, NStatementId,
-            NStatementKind, NValueDefinition,
+use hir::{
+    analysis::{
+        semantic::{
+            DropFlagPoint, DropPart, DropStep, FieldIndex, SemanticInstance, VariantIndex,
+            core_method_callee_key,
+            normalized::{
+                NDataProjection, NDropTarget, NIndex, NPlace, NPlaceBase, NRootKind, NStatementId,
+                NStatementKind, NValueDefinition,
+            },
+            runtime_drop_elaboration,
         },
-        runtime_drop_elaboration,
+        ty::{
+            adt_def::AdtRef,
+            drop_glue::{adt_drop_impl, implements_drop, ty_has_drop_glue},
+            normalize::normalize_ty,
+            trait_resolution::PredicateListId,
+            ty_check::BodyOwner,
+            ty_def::TyId,
+        },
     },
-    ty::{
-        adt_def::AdtRef,
-        drop_glue::{adt_drop_impl, implements_drop, ty_has_drop_glue},
-        normalize::normalize_ty,
-        trait_resolution::PredicateListId,
-        ty_check::BodyOwner,
-        ty_def::TyId,
-    },
+    hir_def::{BinOp, CompBinOp},
+    projection::IndexSource,
 };
 use rustc_hash::FxHashMap;
 
@@ -35,9 +39,9 @@ use crate::{
     db::MirDb,
     instance::{RuntimeInstance, runtime::runtime_body_with_lane_holds},
     runtime::{
-        ConstScalar, RBlock, RBlockId, RExpr, RLocalId, RStmt, RTerminator, RuntimeBody,
-        RuntimeCarrier, RuntimeClass, RuntimeLocalRoot, ScalarClass, ScalarRepr, ScalarRole,
-        VariantId,
+        ConstScalar, IntrinsicArithBinOp, PlaceElem, PlaceRoot, RBlock, RBlockId, RExpr, RLocalId,
+        RStmt, RTerminator, RefKind, RuntimeBody, RuntimeBuiltin, RuntimeCarrier, RuntimeClass,
+        RuntimeLocalRoot, RuntimePlace, ScalarClass, ScalarRepr, ScalarRole, VariantId,
         lower::type_info::runtime_zero_sized_ty,
         package::runtime_instance_for_semantic,
         place::{project_field_class, project_index_class, project_variant_field_class},
@@ -47,9 +51,24 @@ use crate::{
 /// What a drop reads its parts from.
 #[derive(Clone)]
 pub(super) enum DropSource<'db> {
-    /// An owned value no place holds.
+    /// An owned value no place holds (or an erased zero-sized value).
     Value(RLocalId),
     Place(NPlace<'db>),
+    RuntimePlace {
+        place: RuntimePlace<'db>,
+        ty: TyId<'db>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum DropPathStep {
+    Field(FieldIndex),
+    VariantField {
+        variant: VariantIndex,
+        field: FieldIndex,
+    },
+    ConstIndex(usize),
+    DynamicIndex(RLocalId),
 }
 
 impl<'db> RmirEmitter<'db> {
@@ -195,11 +214,16 @@ impl<'db> RmirEmitter<'db> {
         ty: TyId<'db>,
         field_wise: bool,
     ) -> RBlockId {
-        let path: Vec<_> = part.path.iter().map(|step| projection(*step)).collect();
+        let path: Vec<_> = part
+            .path
+            .iter()
+            .copied()
+            .map(DropPathStep::from_step)
+            .collect();
         let guarded = !part.flags.is_empty()
             || path
                 .iter()
-                .any(|projection| matches!(projection, NDataProjection::VariantField { .. }));
+                .any(|step| matches!(step, DropPathStep::VariantField { .. }));
         if !guarded {
             return self.destroy(bb, source, path, ty, field_wise && part.path.is_empty());
         }
@@ -209,8 +233,8 @@ impl<'db> RmirEmitter<'db> {
             let flag = self.drop_flags[flag as usize].expect("a consulted flag is allocated");
             current = self.branch_into(current, flag, join);
         }
-        for (index, projection) in path.iter().enumerate() {
-            if let NDataProjection::VariantField { variant, .. } = projection {
+        for (index, step) in path.iter().enumerate() {
+            if let DropPathStep::VariantField { variant, .. } = step {
                 let is_variant = self.is_variant(current, source, &path[..index], *variant);
                 current = self.branch_into(current, is_variant, join);
             }
@@ -225,7 +249,7 @@ impl<'db> RmirEmitter<'db> {
         &mut self,
         bb: RBlockId,
         source: &DropSource<'db>,
-        mut path: Vec<NDataProjection>,
+        mut path: Vec<DropPathStep>,
         ty: TyId<'db>,
         field_wise: bool,
     ) -> RBlockId {
@@ -276,7 +300,7 @@ impl<'db> RmirEmitter<'db> {
                 );
                 let mut case_bb = case;
                 for (field, &field_ty) in fields.iter().enumerate() {
-                    path.push(NDataProjection::VariantField {
+                    path.push(DropPathStep::VariantField {
                         variant,
                         field: FieldIndex(field as u16),
                     });
@@ -289,6 +313,24 @@ impl<'db> RmirEmitter<'db> {
             self.terminate(bb, RTerminator::Goto(join));
             return join;
         }
+        if ty.is_array(self.db)
+            && let Some(len) = ty.array_len(self.db)
+        {
+            if len == 0 {
+                return bb;
+            }
+            let elem_ty = self
+                .semantic_instance()
+                .normalized_ty(self.db, ty.generic_args(self.db)[0]);
+            if !self.needs_drop(elem_ty) {
+                return bb;
+            }
+            if len == 1 {
+                path.push(DropPathStep::ConstIndex(0));
+                return self.destroy(bb, source, path, elem_ty, false);
+            }
+            return self.destroy_array_loop(bb, source, &path, ty, elem_ty, len);
+        }
         for (projection, component_ty) in self.drop_components(ty) {
             path.push(projection);
             bb = self.destroy(bb, source, path.clone(), component_ty, false);
@@ -297,22 +339,260 @@ impl<'db> RmirEmitter<'db> {
         bb
     }
 
-    /// The fields of a struct, tuple or closure, or an array's elements.
-    fn drop_components(&self, ty: TyId<'db>) -> Vec<(NDataProjection, TyId<'db>)> {
-        let semantic = self.semantic_instance();
-        if ty.is_array(self.db)
-            && let Some(len) = ty.array_len(self.db)
-        {
-            let element = semantic.normalized_ty(self.db, ty.generic_args(self.db)[0]);
-            return (0..len)
-                .map(|index| (NDataProjection::Index(NIndex::Const(index)), element))
-                .collect();
+    /// Destroys `[elem_ty; len]` (`len >= 2`) via a runtime loop (`while idx < len`),
+    /// hoisting any non-memory `AggregateValue` array materialization out of the loop.
+    fn destroy_array_loop(
+        &mut self,
+        bb: RBlockId,
+        source: &DropSource<'db>,
+        path: &[DropPathStep],
+        array_ty: TyId<'db>,
+        elem_ty: TyId<'db>,
+        len: usize,
+    ) -> RBlockId {
+        let loop_source = self.hoist_array_source(bb, source, path, array_ty);
+        let usize_ty = TyId::usize(self.db);
+        let usize_class = RuntimeClass::Scalar(self.memory_int_class());
+        let idx = self.alloc_runtime_temp(usize_ty, RuntimeCarrier::Value(usize_class.clone()));
+        let zero = self.alloc_memory_int_const(bb, 0);
+        self.push_stmt(
+            bb,
+            RStmt::Assign {
+                dst: idx,
+                expr: RExpr::Use(zero),
+            },
+        );
+        let len_val = self.alloc_memory_int_const(bb, len);
+        let one = self.alloc_memory_int_const(bb, 1);
+
+        let header = self.new_block();
+        let body = self.new_block();
+        let exit = self.new_block();
+        self.terminate(bb, RTerminator::Goto(header));
+
+        let cond = self.alloc_bool_temp();
+        self.push_stmt(
+            header,
+            RStmt::Assign {
+                dst: cond,
+                expr: RExpr::Binary {
+                    op: BinOp::Comp(CompBinOp::Lt),
+                    lhs: idx,
+                    rhs: len_val,
+                },
+            },
+        );
+        self.terminate(
+            header,
+            RTerminator::Branch {
+                cond,
+                then_bb: body,
+                else_bb: exit,
+            },
+        );
+
+        let loop_path = vec![DropPathStep::DynamicIndex(idx)];
+        let after_elem = self.destroy(body, &loop_source, loop_path, elem_ty, false);
+        let next_idx = self.alloc_runtime_temp(usize_ty, RuntimeCarrier::Value(usize_class));
+        self.push_stmt(
+            after_elem,
+            RStmt::Assign {
+                dst: next_idx,
+                expr: RExpr::Builtin(RuntimeBuiltin::IntrinsicArith {
+                    op: IntrinsicArithBinOp::Add,
+                    checked: false,
+                    lhs: idx,
+                    rhs: one,
+                    class: self.memory_int_class(),
+                }),
+            },
+        );
+        self.push_stmt(
+            after_elem,
+            RStmt::Assign {
+                dst: idx,
+                expr: RExpr::Use(next_idx),
+            },
+        );
+        self.terminate(after_elem, RTerminator::Goto(header));
+        exit
+    }
+
+    fn hoist_array_source(
+        &mut self,
+        bb: RBlockId,
+        source: &DropSource<'db>,
+        path: &[DropPathStep],
+        array_ty: TyId<'db>,
+    ) -> DropSource<'db> {
+        if self.is_zero_sized(array_ty) {
+            return DropSource::Value(self.erased_part(array_ty));
         }
-        semantic
+        match source {
+            DropSource::RuntimePlace { place, .. } => DropSource::RuntimePlace {
+                place: self.extend_runtime_place(place.clone(), path),
+                ty: array_ty,
+            },
+            DropSource::Place(place) => {
+                let npath: Vec<_> = path
+                    .iter()
+                    .map(|step| {
+                        step.as_data_projection()
+                            .expect("DropSource::Place never has a dynamic index")
+                    })
+                    .collect();
+                let part = place_part(place, &npath, array_ty);
+                let class = self
+                    .with_current_body_cx(|cx| cx.env.normalized_place_class(cx.carriers, &part))
+                    .expect("non-zero-sized array place must have a runtime class");
+                match self.resolve_place_or_read_outside_memory(bb, &part, array_ty, &class) {
+                    Ok(place) => DropSource::RuntimePlace {
+                        place,
+                        ty: array_ty,
+                    },
+                    Err(tmp) => self.hoist_array_value(bb, tmp, array_ty),
+                }
+            }
+            DropSource::Value(value) => {
+                if path.is_empty() {
+                    return self.hoist_array_value(bb, *value, array_ty);
+                }
+                if !matches!(
+                    self.value_class(*value),
+                    Some(RuntimeClass::Ref {
+                        kind: RefKind::Const,
+                        ..
+                    })
+                ) && let Some(place) = self.runtime_place_from_addr_value(*value)
+                {
+                    return DropSource::RuntimePlace {
+                        place: self.extend_runtime_place(place, path),
+                        ty: array_ty,
+                    };
+                }
+                let arr_val = self.read_part(bb, source, path, array_ty);
+                self.hoist_array_value(bb, arr_val, array_ty)
+            }
+        }
+    }
+
+    fn hoist_array_value(
+        &mut self,
+        bb: RBlockId,
+        value: RLocalId,
+        array_ty: TyId<'db>,
+    ) -> DropSource<'db> {
+        match self.value_class(value).cloned() {
+            None => DropSource::Value(value),
+            Some(RuntimeClass::AggregateValue { layout }) => {
+                let obj = self.alloc_runtime_temp(
+                    array_ty,
+                    RuntimeCarrier::Value(RuntimeClass::object_ref(layout)),
+                );
+                self.push_stmt(
+                    bb,
+                    RStmt::Assign {
+                        dst: obj,
+                        expr: RExpr::MaterializeToObject { src: value },
+                    },
+                );
+                DropSource::RuntimePlace {
+                    place: RuntimePlace {
+                        root: PlaceRoot::Ref(obj),
+                        path: Box::default(),
+                    },
+                    ty: array_ty,
+                }
+            }
+            Some(RuntimeClass::Ref {
+                kind: RefKind::Const,
+                pointee,
+                ..
+            }) => {
+                let layout = pointee
+                    .aggregate_layout()
+                    .expect("const array reference must have an aggregate layout");
+                let obj = self.alloc_runtime_temp(
+                    array_ty,
+                    RuntimeCarrier::Value(RuntimeClass::object_ref(layout)),
+                );
+                self.push_stmt(
+                    bb,
+                    RStmt::Assign {
+                        dst: obj,
+                        expr: RExpr::MaterializeToObject { src: value },
+                    },
+                );
+                DropSource::RuntimePlace {
+                    place: RuntimePlace {
+                        root: PlaceRoot::Ref(obj),
+                        path: Box::default(),
+                    },
+                    ty: array_ty,
+                }
+            }
+            Some(_) => {
+                let place = self
+                    .runtime_place_from_addr_value(value)
+                    .expect("addressable array value must yield a runtime place");
+                DropSource::RuntimePlace {
+                    place,
+                    ty: array_ty,
+                }
+            }
+        }
+    }
+
+    fn extend_runtime_place(
+        &self,
+        mut place: RuntimePlace<'db>,
+        path: &[DropPathStep],
+    ) -> RuntimePlace<'db> {
+        let mut current = self.project_place_class(&place);
+        let mut projected = place.path.into_vec();
+        for step in path {
+            match *step {
+                DropPathStep::Field(field) => {
+                    projected.push(PlaceElem::Field(field));
+                    current = project_field_class(self.db, current, field);
+                }
+                DropPathStep::VariantField { variant, field } => {
+                    let variant = VariantId {
+                        enum_layout: current
+                            .aggregate_layout()
+                            .expect("variant-field drop projection must use an enum layout"),
+                        index: variant.0,
+                    };
+                    projected.push(PlaceElem::VariantField { variant, field });
+                    current = project_variant_field_class(self.db, current, variant, field);
+                }
+                DropPathStep::ConstIndex(index) => {
+                    projected.push(PlaceElem::Index(IndexSource::Constant(index)));
+                    current = project_index_class(self.db, current);
+                }
+                DropPathStep::DynamicIndex(index) => {
+                    projected.push(PlaceElem::Index(IndexSource::Dynamic(index)));
+                    current = project_index_class(self.db, current);
+                }
+            }
+        }
+        place.path = projected.into_boxed_slice();
+        place
+    }
+
+    fn is_zero_sized(&self, ty: TyId<'db>) -> bool {
+        self.with_current_body_cx(|cx| {
+            runtime_zero_sized_ty(self.db, ty, cx.env.scope(), cx.env.assumptions())
+        })
+    }
+
+    /// The fields of a struct, tuple or closure.
+    fn drop_components(&self, ty: TyId<'db>) -> Vec<(DropPathStep, TyId<'db>)> {
+        self.semantic_instance()
             .normalized_field_types(self.db, ty)
             .iter()
             .enumerate()
-            .map(|(field, &ty)| (NDataProjection::Field(FieldIndex(field as u16)), ty))
+            .map(|(field, &ty)| (DropPathStep::Field(FieldIndex(field as u16)), ty))
             .collect()
     }
 
@@ -322,9 +602,12 @@ impl<'db> RmirEmitter<'db> {
         &mut self,
         bb: RBlockId,
         source: &DropSource<'db>,
-        path: &[NDataProjection],
+        path: &[DropPathStep],
         ty: TyId<'db>,
     ) -> RLocalId {
+        if self.is_zero_sized(ty) {
+            return self.erased_part(ty);
+        }
         match source {
             DropSource::Value(value) => {
                 if path.is_empty() {
@@ -333,16 +616,30 @@ impl<'db> RmirEmitter<'db> {
                 let Some(class) = self.value_class(*value).cloned() else {
                     return self.erased_part(ty);
                 };
-                let projected = project_class(self.db, class.clone(), path);
+                let npath: Vec<_> = path
+                    .iter()
+                    .map(|step| {
+                        step.as_data_projection()
+                            .expect("DropSource::Value never has a dynamic index")
+                    })
+                    .collect();
+                let projected = project_class(self.db, class.clone(), &npath);
                 let dst = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(projected));
                 assert!(
-                    self.lower_value_extract_from_value(bb, dst, *value, class, path),
+                    self.lower_value_extract_from_value(bb, dst, *value, class, &npath),
                     "a dropped value's parts can be extracted"
                 );
                 dst
             }
             DropSource::Place(place) => {
-                let part = place_part(place, path, ty);
+                let npath: Vec<_> = path
+                    .iter()
+                    .map(|step| {
+                        step.as_data_projection()
+                            .expect("DropSource::Place never has a dynamic index")
+                    })
+                    .collect();
+                let part = place_part(place, &npath, ty);
                 let Some(class) = self
                     .with_current_body_cx(|cx| cx.env.normalized_place_class(cx.carriers, &part))
                 else {
@@ -350,6 +647,13 @@ impl<'db> RmirEmitter<'db> {
                 };
                 let dst = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(class.clone()));
                 self.lower_semantic_place_read_into(bb, dst, &part, &class);
+                dst
+            }
+            DropSource::RuntimePlace { place, .. } => {
+                let extended = self.extend_runtime_place(place.clone(), path);
+                let class = self.project_place_class(&extended);
+                let dst = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(class.clone()));
+                self.lower_runtime_place_read_into(bb, dst, extended, &class);
                 dst
             }
         }
@@ -375,7 +679,7 @@ impl<'db> RmirEmitter<'db> {
         &mut self,
         bb: RBlockId,
         source: &DropSource<'db>,
-        path: &[NDataProjection],
+        path: &[DropPathStep],
         variant: VariantIndex,
     ) -> RLocalId {
         let ty = self.prefix_ty(source, path);
@@ -383,20 +687,36 @@ impl<'db> RmirEmitter<'db> {
         let value = match source {
             DropSource::Value(_) => self.read_part(bb, source, path, ty),
             DropSource::Place(place) => {
-                let part = place_part(place, path, ty);
+                let npath: Vec<_> = path
+                    .iter()
+                    .map(|step| {
+                        step.as_data_projection()
+                            .expect("DropSource::Place never has a dynamic index")
+                    })
+                    .collect();
+                let part = place_part(place, &npath, ty);
                 let class = self
                     .with_current_body_cx(|cx| cx.env.normalized_place_class(cx.carriers, &part))
                     .expect("an enum has a runtime class");
-                let value = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(class.clone()));
-                if let Some(place) = self.lower_place_read_outside_memory(bb, value, &part, &class)
-                {
-                    let enum_layout = class
-                        .aggregate_layout()
-                        .expect("an enum value has an aggregate layout");
-                    self.lower_place_is_enum_variant(bb, dst, place, ty, enum_layout, variant);
-                    return dst;
+                match self.resolve_place_or_read_outside_memory(bb, &part, ty, &class) {
+                    Ok(place) => {
+                        let enum_layout = class
+                            .aggregate_layout()
+                            .expect("an enum value has an aggregate layout");
+                        self.lower_place_is_enum_variant(bb, dst, place, ty, enum_layout, variant);
+                        return dst;
+                    }
+                    Err(value) => value,
                 }
-                value
+            }
+            DropSource::RuntimePlace { place, .. } => {
+                let extended = self.extend_runtime_place(place.clone(), path);
+                let class = self.project_place_class(&extended);
+                let enum_layout = class
+                    .aggregate_layout()
+                    .expect("an enum value has an aggregate layout");
+                self.lower_place_is_enum_variant(bb, dst, extended, ty, enum_layout, variant);
+                return dst;
             }
         };
         let enum_layout = self
@@ -493,15 +813,13 @@ impl<'db> RmirEmitter<'db> {
         })
     }
 
-    fn prefix_ty(&self, source: &DropSource<'db>, path: &[NDataProjection]) -> TyId<'db> {
+    fn prefix_ty(&self, source: &DropSource<'db>, path: &[DropPathStep]) -> TyId<'db> {
         let ty = match source {
             DropSource::Value(value) => self.locals[value.index()].semantic_ty,
             DropSource::Place(place) => place.ty,
+            DropSource::RuntimePlace { ty, .. } => *ty,
         };
-        let steps: Vec<_> = path
-            .iter()
-            .map(|projection| drop_step(*projection))
-            .collect();
+        let steps: Vec<_> = path.iter().map(|step| step.as_drop_step()).collect();
         self.part_ty(ty, &steps)
     }
 
@@ -553,27 +871,38 @@ fn has_drop_impl<'db>(db: &'db dyn MirDb, ty: TyId<'db>) -> bool {
         .is_some_and(|adt| adt_drop_impl(db, adt.adt_ref(db)).is_some())
 }
 
-fn projection(step: DropStep) -> NDataProjection {
-    match step {
-        DropStep::Field(field) => NDataProjection::Field(FieldIndex(field)),
-        DropStep::Variant { variant, field } => NDataProjection::VariantField {
-            variant: VariantIndex(variant),
-            field: FieldIndex(field),
-        },
-        DropStep::Index(index) => NDataProjection::Index(NIndex::Const(index)),
+impl DropPathStep {
+    fn from_step(step: DropStep) -> Self {
+        match step {
+            DropStep::Field(field) => Self::Field(FieldIndex(field)),
+            DropStep::Variant { variant, field } => Self::VariantField {
+                variant: VariantIndex(variant),
+                field: FieldIndex(field),
+            },
+            DropStep::Index(index) => Self::ConstIndex(index),
+        }
     }
-}
 
-fn drop_step(projection: NDataProjection) -> DropStep {
-    match projection {
-        NDataProjection::Field(FieldIndex(field)) => DropStep::Field(field),
-        NDataProjection::VariantField {
-            variant: VariantIndex(variant),
-            field: FieldIndex(field),
-        } => DropStep::Variant { variant, field },
-        NDataProjection::Index(NIndex::Const(index)) => DropStep::Index(index),
-        NDataProjection::Index(NIndex::Value(_)) | NDataProjection::Entry(_) => {
-            unreachable!("a drop's parts lie at fields, variant fields and constant indices")
+    fn as_data_projection(self) -> Option<NDataProjection> {
+        match self {
+            Self::Field(field) => Some(NDataProjection::Field(field)),
+            Self::VariantField { variant, field } => {
+                Some(NDataProjection::VariantField { variant, field })
+            }
+            Self::ConstIndex(index) => Some(NDataProjection::Index(NIndex::Const(index))),
+            Self::DynamicIndex(_) => None,
+        }
+    }
+
+    fn as_drop_step(self) -> DropStep {
+        match self {
+            Self::Field(FieldIndex(field)) => DropStep::Field(field),
+            Self::VariantField {
+                variant: VariantIndex(variant),
+                field: FieldIndex(field),
+            } => DropStep::Variant { variant, field },
+            Self::ConstIndex(index) => DropStep::Index(index),
+            Self::DynamicIndex(_) => DropStep::Index(0),
         }
     }
 }
