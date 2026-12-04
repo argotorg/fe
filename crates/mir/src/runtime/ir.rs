@@ -603,6 +603,15 @@ pub enum ConstScalar {
 }
 
 impl ConstScalar {
+    pub fn is_zero(&self) -> bool {
+        match self {
+            Self::Bool(value) => !*value,
+            Self::Int { words, .. } => words.iter().all(|byte| *byte == 0),
+            Self::FixedBytes(bytes) => bytes.iter().all(|byte| *byte == 0),
+            Self::Address { bytes, .. } => bytes.iter().all(|byte| *byte == 0),
+        }
+    }
+
     pub fn fits_repr(&self, repr: ScalarRepr) -> bool {
         match (self, repr) {
             (Self::Bool(_), ScalarRepr::Bool) => true,
@@ -1410,6 +1419,16 @@ pub enum RuntimeBuiltin<'db> {
         ptr: RValueId,
         offset: RValueId,
     },
+    /// Raw memory address of a byte array `[u8; N]`: `core::ptr::bytes_ptr`,
+    /// or `core::ptr::bytes_mut_ptr` when `mutable`.
+    ///
+    /// A read-only address may be that of a copy of a constant. A mutable
+    /// one is always that of the borrowed storage itself, so its operand must
+    /// be addressable storage: never a constant or a copied value.
+    BytesPtr {
+        value: RValueId,
+        mutable: bool,
+    },
     Call {
         gas: RValueId,
         addr: RValueId,
@@ -1573,6 +1592,10 @@ pub enum RExpr<'db> {
     AggregateMake {
         layout: LayoutId<'db>,
         fields: Box<[RValueId]>,
+    },
+    /// Zero-initialized aggregate value (struct or array) with `layout`.
+    ZeroAggregate {
+        layout: LayoutId<'db>,
     },
     Call {
         callee: RuntimeInstance<'db>,
@@ -1785,6 +1808,7 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::Malloc { .. }
             | Self::TryMalloc { .. }
             | Self::PtrOffsetBytes { .. }
+            | Self::BytesPtr { .. }
             | Self::CallDataSelector
             | Self::MakeContractFieldRef { .. } => false,
         }
@@ -1837,7 +1861,8 @@ macro_rules! walks {
                     | Self::BlobHash { index: value }
                     | Self::Malloc { size: value }
                     | Self::TryMalloc { size: value }
-                    | Self::Free { ptr: value } => vec![value],
+                    | Self::Free { ptr: value }
+                    | Self::BytesPtr { value, .. } => vec![value],
                     Self::Mstore { addr: a, value: b }
                     | Self::Mstore8 { addr: a, value: b }
                     | Self::ZeroMem { dst: a, len: b }
@@ -2020,7 +2045,8 @@ macro_rules! walks {
                     Self::ConstScalar(_)
                     | Self::Placeholder { .. }
                     | Self::ConstRef { .. }
-                    | Self::AllocObject { .. } => Vec::new(),
+                    | Self::AllocObject { .. }
+                    | Self::ZeroAggregate { .. } => Vec::new(),
                 }
             }
 
@@ -2048,6 +2074,7 @@ macro_rules! walks {
                     | Self::RetagRef { .. }
                     | Self::AggregateExtract { .. }
                     | Self::AggregateMake { .. }
+                    | Self::ZeroAggregate { .. }
                     | Self::Call { .. }
                     | Self::EnumMake { .. }
                     | Self::EnumTagOfValue { .. }

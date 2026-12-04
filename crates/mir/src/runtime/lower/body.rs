@@ -40,11 +40,12 @@ use crate::{
         project_field_class, project_index_class, project_variant_field_class, runtime_place_lane,
     },
     runtime::{
-        ConstScalar, IntrinsicArithBinOp, Layout, LayoutId, PlaceElem, PlaceRoot, RBlock, RBlockId,
-        RExpr, RLocal, RLocalId, RStmt, RTerminator, RefKind, RefView, RuntimeBody, RuntimeBuiltin,
-        RuntimeCarrier, RuntimeClass, RuntimeCodeRegion, RuntimeExitBehavior,
-        RuntimeInterfaceSignature, RuntimeLocalRoot, RuntimePlace, RuntimeProviderBinding,
-        RuntimeProviderBindingId, ScalarClass, ScalarRepr, ScalarRole, VariantId,
+        ArrayLayout, ConstScalar, IntrinsicArithBinOp, Layout, LayoutId, LayoutKey, PlaceElem,
+        PlaceRoot, RBlock, RBlockId, RExpr, RLocal, RLocalId, RStmt, RTerminator, RefKind, RefView,
+        RuntimeBody, RuntimeBuiltin, RuntimeCarrier, RuntimeClass, RuntimeCodeRegion,
+        RuntimeExitBehavior, RuntimeInterfaceSignature, RuntimeLocalRoot, RuntimePlace,
+        RuntimeProviderBinding, RuntimeProviderBindingId, ScalarClass, ScalarRepr, ScalarRole,
+        VariantId,
         code_region::runtime_code_region_for_semantic_ref,
         layout_utils::RuntimeMemoryLayout,
         package::{LowerError, generated_call_error, runtime_instance_for_semantic},
@@ -65,6 +66,7 @@ use super::{
     consts::{
         aggregate_const_ref_class, const_scalar_for_class, const_scalar_from_value,
         enum_tag_scalar, evaluated_const_ref_value, lower_const_region,
+        sem_const_is_large_zero_aggregate,
     },
     conversion::{
         RuntimeConversionEmitter, RuntimeConversionError, RuntimeConversionPlanner,
@@ -1588,6 +1590,34 @@ impl<'db> RmirEmitter<'db> {
         {
             return None;
         }
+        if sem_const_is_large_zero_aggregate(self.db, value) {
+            match target {
+                RuntimeClass::AggregateValue { layout } => {
+                    let dst = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(target.clone()));
+                    self.push_stmt(
+                        bb,
+                        RStmt::Assign {
+                            dst,
+                            expr: RExpr::ZeroAggregate { layout: *layout },
+                        },
+                    );
+                    return Some(dst);
+                }
+                RuntimeClass::Ref {
+                    kind: RefKind::Object,
+                    pointee,
+                    view: RefView::Whole,
+                } => {
+                    if let RuntimeClass::AggregateValue { layout } = &**pointee {
+                        let obj =
+                            self.alloc_runtime_temp(ty, RuntimeCarrier::Value(target.clone()));
+                        self.emit_alloc_zero_object(bb, ty, *layout, obj);
+                        return Some(obj);
+                    }
+                }
+                _ => {}
+            }
+        }
         let handle = self.lower_sem_const_as_const_handle(bb, value, ty);
         Some(if self.value_class(handle) == Some(target) {
             handle
@@ -2012,6 +2042,29 @@ impl<'db> RmirEmitter<'db> {
         self.lower_aggregate_values(bb, dst, layout, &ctor_elems, &field_values);
     }
 
+    fn is_const_zero_local(&self, bb: RBlockId, mut local: RLocalId) -> bool {
+        let mut hops = 0;
+        while hops < 8 {
+            let Some(expr) = self.blocks[bb.index()].stmts.iter().rev().find_map(|stmt| {
+                let RStmt::Assign { dst, expr } = stmt else {
+                    return None;
+                };
+                (*dst == local).then_some(expr)
+            }) else {
+                return false;
+            };
+            match expr {
+                RExpr::ConstScalar(scalar) => return scalar.is_zero(),
+                RExpr::Use(inner) => {
+                    local = *inner;
+                    hops += 1;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn lower_array_repeat(&mut self, bb: RBlockId, dst: RLocalId, ty: TyId<'db>, value: NOperand) {
         let len = runtime_array_len(self.db, ty)
             .expect("valid runtime array length")
@@ -2021,7 +2074,84 @@ impl<'db> RmirEmitter<'db> {
                     ty.pretty_print(self.db)
                 )
             });
-        self.lower_aggregate_make(bb, dst, ty, &vec![value; len]);
+        if len == 0 {
+            self.lower_aggregate_make(bb, dst, ty, &[]);
+            return;
+        }
+        let elem_ty = self.aggregate_field_tys(ty, 1)[0];
+        let (elem_val, elem_class) = self.lower_ctor_field(bb, value, elem_ty);
+        let layout = LayoutId::new(
+            self.db,
+            LayoutKey::Array(ArrayLayout {
+                elem: elem_class.clone(),
+                len: len as u64,
+            }),
+        );
+        if !self.class_is_runtime_zst(&elem_class) && self.is_const_zero_local(bb, elem_val) {
+            let dst_class = self
+                .value_class(dst)
+                .cloned()
+                .expect("aggregate destination must have a runtime class");
+            match dst_class {
+                RuntimeClass::AggregateValue { .. } => {
+                    self.push_stmt(
+                        bb,
+                        RStmt::Assign {
+                            dst,
+                            expr: RExpr::ZeroAggregate { layout },
+                        },
+                    );
+                    return;
+                }
+                RuntimeClass::Ref {
+                    kind: RefKind::Object,
+                    ..
+                } => {
+                    self.emit_alloc_zero_object(bb, ty, layout, dst);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let ctor_elems = aggregate_ctor_elems_for_layout(self.db, layout, len);
+        self.lower_aggregate_values(bb, dst, layout, &ctor_elems, &vec![elem_val; len]);
+    }
+
+    fn emit_alloc_zero_object(
+        &mut self,
+        bb: RBlockId,
+        ty: TyId<'db>,
+        layout: LayoutId<'db>,
+        dst: RLocalId,
+    ) {
+        self.push_stmt(
+            bb,
+            RStmt::Assign {
+                dst,
+                expr: RExpr::AllocObject { layout },
+            },
+        );
+        let zero = self.alloc_runtime_temp(
+            ty,
+            RuntimeCarrier::Value(RuntimeClass::AggregateValue { layout }),
+        );
+        self.push_stmt(
+            bb,
+            RStmt::Assign {
+                dst: zero,
+                expr: RExpr::ZeroAggregate { layout },
+            },
+        );
+        self.push_stmt(
+            bb,
+            RStmt::CopyInto {
+                dst: RuntimePlace {
+                    root: PlaceRoot::Ref(dst),
+                    path: Box::default(),
+                },
+                src: zero,
+            },
+        );
     }
 
     fn lower_aggregate_values(
@@ -3144,6 +3274,30 @@ impl<'db> RmirEmitter<'db> {
             }
             return Some(self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased));
         }
+        if matches!(
+            kind,
+            RuntimeBuiltinFuncKind::BytesPtr | RuntimeBuiltinFuncKind::BytesMutPtr
+        ) && args.is_empty()
+        {
+            // `[u8; 0]` is erased in MIR, so return a valid non-null aligned
+            // sentinel address matching `EMPTY_ALLOCATION`.
+            let addr = self.alloc_memory_int_const(bb, 16);
+            let ptr = self.alloc_runtime_temp(
+                semantic_return_ty(self.db, semantic),
+                RuntimeCarrier::Value(RuntimeClass::Scalar(self.memory_pointer_class())),
+            );
+            self.push_stmt(
+                bb,
+                RStmt::Assign {
+                    dst: ptr,
+                    expr: RExpr::Cast {
+                        value: addr,
+                        to: self.memory_pointer_class(),
+                    },
+                },
+            );
+            return Some(ptr);
+        }
         let lowered = self.lower_extern_builtin(semantic, &args)?;
         let ret_ty = semantic_return_ty(self.db, semantic);
         Some(match lowered {
@@ -3593,6 +3747,26 @@ impl<'db> RmirEmitter<'db> {
                     crate::runtime::RuntimeBuiltin::PtrOffsetBytes {
                         ptr: *ptr,
                         offset: *offset,
+                    },
+                    Some(RuntimeClass::Scalar(self.memory_pointer_class())),
+                )
+            }
+            RuntimeBuiltinFuncKind::BytesPtr | RuntimeBuiltinFuncKind::BytesMutPtr => {
+                let [value] = args else { return None };
+                let mutable = kind == RuntimeBuiltinFuncKind::BytesMutPtr;
+                // A `mut` place is never a constant or a copy: the address
+                // must be that of the caller's own storage.
+                if mutable {
+                    let class = self.value_class(*value)?;
+                    assert!(
+                        crate::runtime::class::bytes_ptr_operand_is_valid(class, true),
+                        "`bytes_mut_ptr` takes addressable storage, not {class:?}"
+                    );
+                }
+                builtin(
+                    crate::runtime::RuntimeBuiltin::BytesPtr {
+                        value: *value,
+                        mutable,
                     },
                     Some(RuntimeClass::Scalar(self.memory_pointer_class())),
                 )

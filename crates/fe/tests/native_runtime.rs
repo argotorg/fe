@@ -2217,25 +2217,6 @@ fn run_balanced(fixture: &str, out: &Path, level: &str, defines: &[&str]) -> Out
     run_balanced_path(&fixtures.join(fixture), out, level, defines)
 }
 
-fn run_balanced_path(source: &Path, out: &Path, level: &str, defines: &[&str]) -> Output {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native");
-    let object = build_native_object(source, out, level);
-    let executable = out.join("balanced");
-    let linked = Command::new("cc")
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-builtin"])
-        .args(defines)
-        .arg(&object)
-        .arg(fixtures.join("balanced_allocator.c"))
-        .arg("-o")
-        .arg(&executable)
-        .output()
-        .unwrap();
-    assert!(linked.status.success(), "{linked:?}");
-    let result = Command::new(&executable).output().unwrap();
-    assert!(result.status.success(), "O{level}: {result:?}");
-    result
-}
-
 #[test]
 fn native_abi_buffers_and_scratch_free_what_they_allocate() {
     let temp = tempdir().unwrap();
@@ -2282,49 +2263,6 @@ fn native_empty_owners_take_nothing_from_the_host() {
         assert_eq!(
             String::from_utf8_lossy(&result.stderr),
             "allocations=1 releases=1 resizes=0\n",
-            "O{level}"
-        );
-    }
-}
-
-#[test]
-fn native_vec_into_array_and_into_buffer_free_empty_capacities() {
-    let temp = tempdir().unwrap();
-    let source = temp.path().join("into_array_empty.fe");
-    fs::write(
-        &source,
-        r#"
-use core::{MemArray, MemBuffer, MemVec}
-
-pub fn main() -> i32 {
-    let _empty: MemArray<u64> = MemVec<u64>::new().into_array()
-    let _zst: MemArray<()> = MemVec<()>::with_capacity(4).into_array()
-
-    let _from_cap: MemArray<u64> = MemVec<u64>::with_capacity(4).into_array()
-
-    var pushed = MemVec<u64>::new()
-    pushed.push(11)
-    let popped = pushed.pop().unwrap()
-    core::assert(popped == 11)
-    let _after_pop: MemArray<u64> = pushed.into_array()
-
-    let _buf_empty: MemBuffer = MemVec<u64>::with_capacity(4).into_array().into_buffer()
-
-    var non_empty = MemVec<u64>::with_capacity(4)
-    non_empty.push(7)
-    let buf_non_empty: MemBuffer = non_empty.into_array().into_buffer()
-    core::assert(buf_non_empty.len() == 8 && buf_non_empty.read_le<u64>(0) == 7)
-    0
-}
-"#,
-    )
-    .unwrap();
-    for level in ["0", "1", "2"] {
-        let out = temp.path().join(format!("out-{level}"));
-        let result = run_balanced_path(&source, &out, level, &[]);
-        assert_eq!(
-            String::from_utf8_lossy(&result.stderr),
-            "allocations=4 releases=4 resizes=0\n",
             "O{level}"
         );
     }
@@ -4125,6 +4063,82 @@ pub fn main() -> i32 uses (args: Args) {
         build(&source, &out, level, &[]);
         let result = Command::new(out.join("names")).output().unwrap();
         assert!(result.status.success(), "O{level}: {result:?}");
+    }
+}
+
+#[test]
+fn native_stack_buffer_uses_zero_heap_allocations() {
+    let temp = tempdir().unwrap();
+    for level in ["0", "1", "2"] {
+        let out = temp.path().join(format!("out-{level}"));
+        let result = run_balanced("stack_buffer.fe", &out, level, &[]);
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr),
+            "allocations=0 releases=0 resizes=0\n",
+            "O{level}"
+        );
+    }
+}
+
+fn run_balanced_path(source: &Path, out: &Path, level: &str, defines: &[&str]) -> Output {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native");
+    let object = build_native_object(source, out, level);
+    let executable = out.join("balanced");
+    let linked = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-builtin"])
+        .args(defines)
+        .arg(&object)
+        .arg(fixtures.join("balanced_allocator.c"))
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(linked.status.success(), "{linked:?}");
+    let result = Command::new(&executable).output().unwrap();
+    assert!(result.status.success(), "O{level}: {result:?}");
+    result
+}
+
+#[test]
+fn native_vec_into_array_and_into_buffer_free_empty_capacities() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("into_array_empty.fe");
+    fs::write(
+        &source,
+        r#"
+use core::{MemArray, MemBuffer, MemVec}
+
+pub fn main() -> i32 {
+    let _empty: MemArray<u64> = MemVec<u64>::new().into_array()
+    let _zst: MemArray<()> = MemVec<()>::with_capacity(4).into_array()
+
+    let _from_cap: MemArray<u64> = MemVec<u64>::with_capacity(4).into_array()
+
+    var pushed = MemVec<u64>::new()
+    pushed.push(11)
+    let popped = pushed.pop().unwrap()
+    core::assert(popped == 11)
+    let _after_pop: MemArray<u64> = pushed.into_array()
+
+    let _buf_empty: MemBuffer = MemVec<u64>::with_capacity(4).into_array().into_buffer()
+
+    var non_empty = MemVec<u64>::with_capacity(4)
+    non_empty.push(7)
+    let buf_non_empty: MemBuffer = non_empty.into_array().into_buffer()
+    core::assert(buf_non_empty.len() == 8 && buf_non_empty.read_le<u64>(0) == 7)
+    0
+}
+"#,
+    )
+    .unwrap();
+    for level in ["0", "1", "2"] {
+        let out = temp.path().join(format!("out-{level}"));
+        let result = run_balanced_path(&source, &out, level, &[]);
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr),
+            "allocations=4 releases=4 resizes=0\n",
+            "O{level}"
+        );
     }
 }
 

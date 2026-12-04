@@ -699,6 +699,155 @@ fn native_exports_reject_symbols_and_values_c_cannot_share() {
 }
 
 #[test]
+fn native_stack_buffer_uses_stack_alloca_without_heap_alloc_and_compact_zero_init() {
+    let source = r#"
+use core::ptr::StackBuffer
+
+#[inline(never)]
+fn use_144() -> u64 {
+    var buf = StackBuffer<144>::zeroed()
+    buf.write_le<u64>(offset: 0, value: 42)
+    buf.span().read_le<u64>(0)
+}
+
+#[inline(never)]
+fn use_4096() -> u64 {
+    var big = StackBuffer<4096>::zeroed()
+    big.write_le<u64>(offset: 4088, value: 99)
+    big.read_le<u64>(4088)
+}
+
+#[inline(never)]
+fn use_zero() -> usize {
+    var empty = StackBuffer<0>::zeroed()
+    let span = mut empty.span()
+    span.len()
+}
+
+pub fn main() -> i32 {
+    if use_144() == 42 && use_4096() == 99 && use_zero() == 0 { 0 } else { 1 }
+}
+"#;
+    let ir_o0 = with_top_mod_for_source("stack_buffer_o0.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("O0 native IR should emit");
+    let ir_o2 = with_top_mod_for_source("stack_buffer_o2.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O2)
+    })
+    .expect("O2 native IR should emit");
+
+    for (label, ir) in [("O0", &ir_o0), ("O2", &ir_o2)] {
+        assert!(
+            !ir.contains("mem_alloc_dynamic"),
+            "{label}: unexpected dynamic heap alloc:\n{ir}"
+        );
+        assert!(
+            !ir.contains("%alloc_raw") && !ir.contains("%dealloc_raw"),
+            "{label}: unexpected raw allocator call:\n{ir}"
+        );
+    }
+    // At -O2, constant-offset bounds checks fold away so `report_panic` and any
+    // call to `malloc` / `free` are completely eliminated.
+    assert!(
+        !ir_o2.contains("call %malloc"),
+        "O2: unexpected malloc call:\n{ir_o2}"
+    );
+    assert!(
+        !ir_o2.contains("call %free"),
+        "O2: unexpected free call:\n{ir_o2}"
+    );
+    assert!(
+        !ir_o2.contains("%report_panic"),
+        "O2: unexpected report_panic:\n{ir_o2}"
+    );
+
+    assert!(
+        ir_o2.contains("obj.alloc @layout_")
+            || ir_o2.contains("alloca [i8; 144]")
+            || ir_o2.contains("obj.alloc [i8; 144]"),
+        "expected stack allocation for StackBuffer<144> in O2 IR:\n{ir_o2}"
+    );
+    assert!(
+        !ir_o0.contains("agg_make [i8; 4096]")
+            && !ir_o0.contains("global private const [i8; 4096]")
+            && !ir_o2.contains("global private const [i8; 4096]"),
+        "StackBuffer<4096>::zeroed() should not emit a 4096-operand agg_make or 4KiB zero const global:\n{ir_o0}"
+    );
+    let store_count_o0 = ir_o0.matches("obj.store ").count();
+    assert!(
+        store_count_o0 < 64,
+        "StackBuffer<4096>::zeroed() emitted {store_count_o0} obj.store instructions:\n{ir_o0}"
+    );
+
+    // A minimal StackBuffer<144> function without bounds-checked helpers has no
+    // `%malloc` or `%free` declarations at all, even at -O2.
+    let raw_source = r#"
+use core::ptr::StackBuffer
+
+pub fn main() -> i32 {
+    var buf = StackBuffer<144>::zeroed()
+    let span = mut buf.span()
+    unsafe {
+        let p = span.ptr()
+        *p = 42
+        if *p == 42 { 0 } else { 1 }
+    }
+}
+"#;
+    let raw_ir_o2 = with_top_mod_for_source("stack_buffer_raw_o2.fe", raw_source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O2)
+    })
+    .expect("O2 raw StackBuffer IR should emit");
+    assert!(
+        !raw_ir_o2.contains("%malloc") && !raw_ir_o2.contains("%free"),
+        "raw StackBuffer<144> should not declare or call malloc/free:\n{raw_ir_o2}"
+    );
+    assert!(
+        raw_ir_o2.contains("obj.alloc @layout_") && raw_ir_o2.contains("obj.materialize.stack"),
+        "raw StackBuffer<144> should materialize a stack object:\n{raw_ir_o2}"
+    );
+}
+
+#[test]
+fn native_stack_buffer_spans_take_the_address_at_their_access_mode() {
+    let source = r#"
+use core::ptr::StackBuffer
+
+#[inline(never)]
+fn read_then_write(_ buf: mut StackBuffer<64>, _ value: u64) -> u64 {
+    let before = buf.span().read_le<u64>(8)
+    let span = mut buf.span()
+    span.write_le<u64>(offset: 8, value)
+    before
+}
+
+pub fn main() -> i32 {
+    let frozen = StackBuffer<64>::zeroed()
+    if frozen.span().read_le<u64>(8) != 0 {
+        return 1
+    }
+    var thawed = frozen
+    let _ = read_then_write(mut thawed, 7)
+    if thawed.read_le<u64>(8) == 7 { 0 } else { 2 }
+}
+"#;
+    with_top_mod_for_source("stack_buffer_modes.fe", source, |db, top_mod| {
+        let package = build_native_package(db, top_mod, NativeOutputKind::Executable)
+            .expect("StackBuffer spans should lower");
+        let text = format_runtime_package(db, &package);
+        assert!(
+            text.contains("bytes_mut_ptr "),
+            "a `mut` span should take its address with `bytes_mut_ptr`:\n{text}"
+        );
+        assert!(
+            text.contains("bytes_ptr "),
+            "a `ref` span should take its address with `bytes_ptr`:\n{text}"
+        );
+    });
+}
+
+#[test]
 fn native_empty_owners_omit_free_at_o2() {
     let source = r#"
 use core::{Box, FixedMemBuffer, HashMap, MemArray, MemBuffer, MemVec}
