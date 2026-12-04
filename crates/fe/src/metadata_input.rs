@@ -68,6 +68,9 @@ pub struct ReconstructedProject {
     pub root_dir: Utf8PathBuf,
     /// Each `sources` key and the file it was written to.
     pub source_files: Vec<(String, Utf8PathBuf)>,
+    /// The file to build on its own, for the metadata of a standalone target.
+    /// The root directory then holds only this file.
+    pub standalone_file: Option<Utf8PathBuf>,
 }
 
 /// Materialize a buildable project under `dest` from validated metadata: one
@@ -81,6 +84,9 @@ pub fn reconstruct_project(
     let ingots = metadata["settings"]["ingots"]
         .as_array()
         .ok_or_else(|| "metadata is missing the `settings.ingots` array".to_string())?;
+    if let Some(project) = reconstruct_standalone(metadata, ingots, dest)? {
+        return Ok(project);
+    }
 
     // Non-root namespaces, used to route each source key to its owning ingot.
     let mut non_root_namespaces: Vec<String> = Vec::new();
@@ -214,7 +220,55 @@ pub fn reconstruct_project(
     Ok(ReconstructedProject {
         root_dir: dest.join(root_dir_name),
         source_files,
+        standalone_file: None,
     })
+}
+
+/// Materialize the metadata of a standalone target (`fe build <file>.fe`) as
+/// that file, if it is one: a single ingot without a version, holding a single
+/// source keyed by its file name, and named [`STANDALONE_INGOT_NAME`]. Building
+/// the file on its own records the same metadata, and so the same metadata
+/// hash, as the original build. Returns `None` for other metadata.
+///
+/// [`STANDALONE_INGOT_NAME`]: crate::build::STANDALONE_INGOT_NAME
+fn reconstruct_standalone(
+    metadata: &Value,
+    ingots: &[Value],
+    dest: &Utf8Path,
+) -> Result<Option<ReconstructedProject>, String> {
+    let [root] = ingots else {
+        return Ok(None);
+    };
+    let Some(sources) = metadata["sources"].as_object() else {
+        return Ok(None);
+    };
+    let mut sources = sources.iter();
+    let (Some((key, source)), None) = (sources.next(), sources.next()) else {
+        return Ok(None);
+    };
+    // A standalone file has no `fe.toml` to set its arithmetic.
+    let default_arithmetic = matches!(root["arithmetic"].as_str(), None | Some("checked"));
+    if !root["version"].is_null() || key.contains('/') || !default_arithmetic {
+        return Ok(None);
+    }
+    if root["name"].as_str() != Some(crate::build::STANDALONE_INGOT_NAME) {
+        return Ok(None);
+    }
+    checked_source_path(key)?;
+    let content = source["content"]
+        .as_str()
+        .ok_or_else(|| format!("metadata source \"{key}\" is missing string `content`"))?;
+    let dir = dest.join(crate::build::STANDALONE_INGOT_NAME);
+    fs::create_dir_all(dir.as_std_path())
+        .map_err(|err| format!("Failed to create {dir}: {err}"))?;
+    let file = dir.join(key);
+    fs::write(file.as_std_path(), content)
+        .map_err(|err| format!("Failed to write {file}: {err}"))?;
+    Ok(Some(ReconstructedProject {
+        root_dir: dir,
+        source_files: vec![(key.clone(), file.clone())],
+        standalone_file: Some(file),
+    }))
 }
 
 /// Ingot names and namespaces become directory names and TOML string values,
@@ -370,23 +424,38 @@ mod tests {
     }
 
     #[test]
-    fn reconstruct_accepts_url_encoded_standalone_root_name() {
-        // Standalone-target metadata records the parent directory's URL
-        // basename as the root name, which may contain characters (e.g. `%20`)
-        // that are not valid directory names. Reconstruction must sanitize,
-        // not reject, since the emitter produces such names.
+    fn reconstruct_rebuilds_a_standalone_target_as_a_file() {
+        // Standalone-target metadata names its ingot `standalone`; the file
+        // is rebuilt on its own, so a build of it records the same name.
         let mut metadata = minimal_metadata("main.fe");
-        metadata["settings"]["ingots"][0]["name"] = "my%20project".into();
+        metadata["settings"]["ingots"][0]["name"] = "standalone".into();
         metadata["settings"]["ingots"][0]["version"] = Value::Null;
         let temp = tempdir().expect("tempdir");
         let dest = Utf8Path::from_path(temp.path()).expect("utf8 tempdir");
-        let root_dir = reconstruct_project(&metadata, dest)
-            .expect("reconstruct")
-            .root_dir;
-        assert_eq!(root_dir, dest.join("my_20project"));
-        let toml = fs::read_to_string(root_dir.join("fe.toml").as_std_path()).expect("fe.toml");
+        let project = reconstruct_project(&metadata, dest).expect("reconstruct");
+        assert_eq!(project.root_dir, dest.join("standalone"));
+        assert_eq!(
+            project.standalone_file,
+            Some(dest.join("standalone/main.fe"))
+        );
+        assert!(!project.root_dir.join("fe.toml").exists());
+    }
+
+    #[test]
+    fn reconstruct_sanitizes_the_root_name_of_an_ingot() {
+        // An ingot is rebuilt from a generated `fe.toml`, whose name must be a
+        // valid ingot name.
+        let mut metadata = minimal_metadata("src/main.fe");
+        metadata["settings"]["ingots"][0]["name"] = "my%20project".into();
+        let temp = tempdir().expect("tempdir");
+        let dest = Utf8Path::from_path(temp.path()).expect("utf8 tempdir");
+        let project = reconstruct_project(&metadata, dest).expect("reconstruct");
+        assert_eq!(project.root_dir, dest.join("my_20project"));
+        assert_eq!(project.standalone_file, None);
+        let toml =
+            fs::read_to_string(project.root_dir.join("fe.toml").as_std_path()).expect("fe.toml");
         assert!(toml.contains("name = \"my_20project\""), "toml: {toml}");
-        assert!(root_dir.join("src/main.fe").is_file());
+        assert!(project.root_dir.join("src/main.fe").is_file());
     }
 
     #[test]

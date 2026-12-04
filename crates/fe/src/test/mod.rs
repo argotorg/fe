@@ -2117,7 +2117,11 @@ fn prepare_evm_tests(
         db,
         top_mods[0].ingot(db),
         || {
-            emit_test_suite_sonatina(db, top_mods, opt_level, sonatina_options, filter)
+            // The contracts that tests deploy end in the trailers `fe build`
+            // gives them.
+            let trailers =
+                crate::build::metadata_trailers(db, top_mods[0].ingot(db), opt_level).trailers;
+            emit_test_suite_sonatina(db, top_mods, opt_level, sonatina_options, filter, &trailers)
                 .map_err(CompileError::from)
         },
         "Sonatina",

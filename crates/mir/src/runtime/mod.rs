@@ -14,7 +14,7 @@ pub(crate) mod synthetic;
 pub use ir::*;
 pub use layout_utils::*;
 pub use lower::*;
-pub use object_name::{IngotContract, ingot_contracts};
+pub use object_name::{ContractKey, IngotContract, ingot_contracts};
 pub(crate) use package::runtime_instance_display_name;
 pub use package::{
     LowerError, NativeOutputKind, NativeRuntimeFunc, TestFunc, WASM_ALLOCATOR_EXPORTS,

@@ -13,9 +13,7 @@ use common::cache::cache_dir;
 use common::compilation::Platform;
 use common::{
     InputDb,
-    config::{
-        ArithmeticMode, Config, DependencyArithmeticMode, resolve_dependency_arithmetic_mode,
-    },
+    config::{ArithmeticMode, Config},
     dependencies::WorkspaceMemberRecord,
     file::IngotFileKind,
     ingot::{IngotBaseUrl, IngotKind},
@@ -516,10 +514,9 @@ pub fn build_from_metadata(
     }
     // Non-release builds share a package version; the recorded commit pins the
     // exact source revision.
-    if let (Some(recorded), Some(running)) = (
-        metadata["compiler"]["commit"].as_str(),
-        option_env!("FE_GIT_HASH").filter(|hash| !hash.is_empty()),
-    ) && recorded != running
+    if let (Some(recorded), Some(running)) =
+        (metadata["compiler"]["commit"].as_str(), compiler_commit())
+        && recorded != running
     {
         eprintln!(
             "Warning: metadata was produced by fe commit {recorded}, but this is fe commit \
@@ -603,8 +600,8 @@ pub fn build_from_metadata(
         eprintln!("Error: temporary project directory path is not valid UTF-8");
         std::process::exit(1);
     };
-    let root_dir = match crate::metadata_input::reconstruct_project(&metadata, temp_root) {
-        Ok(project) => project.root_dir,
+    let project = match crate::metadata_input::reconstruct_project(&metadata, temp_root) {
+        Ok(project) => project,
         Err(err) => {
             eprintln!("Error: {err}");
             std::process::exit(1);
@@ -615,25 +612,84 @@ pub fn build_from_metadata(
 
     let mut db = backend.database(profile, use_recovery_mode);
 
-    let had_errors = build_directory(
-        &mut db,
-        &root_dir,
-        None,
-        contract.as_deref(),
-        target_source.as_deref(),
-        backend,
-        opt_level,
-        emit,
-        NativeLink::default(),
-        None,
-        Some(&out_dir),
-        None,
-    );
+    // A standalone target is rebuilt as one, so that it records the same
+    // metadata, and its code ends in the same metadata hash.
+    let had_errors = if let Some(file) = &project.standalone_file {
+        // The recorded contract is named by its path in the file, which a
+        // standalone build doesn't take; select it by its artifact name.
+        let contract = match (&target_source, contract) {
+            (Some(_), Some(path_in_file)) => {
+                let recorded_key = file.file_name().map(|name| format!("src/{name}"));
+                if target_source != recorded_key {
+                    eprintln!(
+                        "Error: the source path recorded in `settings.compilationTarget` \
+                         does not exist in the sources"
+                    );
+                    std::process::exit(1);
+                }
+                let Some(name) = standalone_artifact_name(&mut db, file, &path_in_file) else {
+                    eprintln!(
+                        "Error: the source does not define the contract `{path_in_file}` \
+                         recorded in `settings.compilationTarget`"
+                    );
+                    std::process::exit(1);
+                };
+                Some(name)
+            }
+            (_, contract) => contract,
+        };
+        build_file(
+            &mut db,
+            file,
+            None,
+            contract.as_deref(),
+            backend,
+            opt_level,
+            emit,
+            NativeLink::default(),
+            None,
+            Some(&out_dir),
+            None,
+        )
+    } else {
+        build_directory(
+            &mut db,
+            &project.root_dir,
+            None,
+            contract.as_deref(),
+            target_source.as_deref(),
+            backend,
+            opt_level,
+            emit,
+            NativeLink::default(),
+            None,
+            Some(&out_dir),
+            None,
+        )
+    };
 
     drop(temp);
     if had_errors {
         std::process::exit(1);
     }
+}
+
+/// The artifact name of the contract at `path_in_file` in the standalone file
+/// `file`.
+fn standalone_artifact_name(
+    db: &mut DriverDataBase,
+    file: &Utf8Path,
+    path_in_file: &str,
+) -> Option<String> {
+    let url = Url::from_file_path(file.canonicalize_utf8().ok()?.as_std_path()).ok()?;
+    let content = fs::read_to_string(file).ok()?;
+    db.workspace().touch(db, url.clone(), Some(content));
+    let source = db.workspace().get(db, &url)?;
+    let ingot = db.top_mod(source).ingot(db);
+    mir::ingot_contracts(db, ingot)
+        .iter()
+        .find(|contract| contract.path_in_file == path_in_file)
+        .map(|contract| contract.name.clone())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1486,18 +1542,22 @@ fn build_ingot(
             }
         }
         if emit.writes_any_bytecode() {
+            let MetadataTrailers {
+                trailers, errors, ..
+            } = metadata_trailers(db, ingot, opt_level);
+            warn_of_trailer_errors(&errors, emit);
             let bytecode = match (target_mod, emit.sizes) {
-                (Some(top_mod), false) => {
-                    codegen::emit_module_sonatina_bytecode(db, top_mod, opt_level, contract)
-                }
+                (Some(top_mod), false) => codegen::emit_module_sonatina_bytecode(
+                    db, top_mod, opt_level, contract, &trailers,
+                ),
                 (Some(top_mod), true) => codegen::emit_module_sonatina_bytecode_with_observability(
-                    db, top_mod, opt_level, contract,
+                    db, top_mod, opt_level, contract, &trailers,
                 ),
                 (None, false) => {
-                    codegen::emit_ingot_sonatina_bytecode(db, ingot, opt_level, contract)
+                    codegen::emit_ingot_sonatina_bytecode(db, ingot, opt_level, contract, &trailers)
                 }
                 (None, true) => codegen::emit_ingot_sonatina_bytecode_with_observability(
-                    db, ingot, opt_level, contract,
+                    db, ingot, opt_level, contract, &trailers,
                 ),
             };
             let bytecode = match bytecode {
@@ -1663,12 +1723,16 @@ fn build_top_mod(
             }
         }
         if emit.writes_any_bytecode() {
+            let MetadataTrailers {
+                trailers, errors, ..
+            } = metadata_trailers(db, top_mod.ingot(db), opt_level);
+            warn_of_trailer_errors(&errors, emit);
             let bytecode = if emit.sizes {
                 codegen::emit_module_sonatina_bytecode_with_observability(
-                    db, top_mod, opt_level, contract,
+                    db, top_mod, opt_level, contract, &trailers,
                 )
             } else {
-                codegen::emit_module_sonatina_bytecode(db, top_mod, opt_level, contract)
+                codegen::emit_module_sonatina_bytecode(db, top_mod, opt_level, contract, &trailers)
             };
             let bytecode = match bytecode {
                 Ok(bytecode) => bytecode,
@@ -2118,18 +2182,18 @@ fn arithmetic_str(mode: Option<ArithmeticMode>) -> &'static str {
     }
 }
 
-fn dependency_arithmetic_str(mode: DependencyArithmeticMode) -> &'static str {
-    match mode {
-        DependencyArithmeticMode::Defer => "defer",
-        DependencyArithmeticMode::Checked => "checked",
-        DependencyArithmeticMode::Unchecked => "unchecked",
-    }
-}
+/// The name the metadata records for the ingot of a standalone file. Its
+/// directory would otherwise name it, and the same file built in two
+/// directories would end in two metadata hashes.
+pub(crate) const STANDALONE_INGOT_NAME: &str = "standalone";
 
 /// The ingot's declared name (falling back to the last segment of its base URL). This is the
 /// human-facing `name` and the *candidate* namespace; see [`assign_namespaces`] for the unique
 /// namespace actually used as a path prefix and dependency-map target.
 fn ingot_namespace(db: &DriverDataBase, ingot: hir::Ingot<'_>) -> String {
+    if ingot.standalone_file(db).is_some() {
+        return STANDALONE_INGOT_NAME.to_string();
+    }
     if let Some(name) = ingot
         .config(db)
         .as_ref()
@@ -2166,11 +2230,11 @@ fn collect_ingot_sources_prefixed<'db>(
                 .rsplit('/')
                 .next()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("input.fe")
-                .to_string()
+                .map(percent_decode)
+                .unwrap_or_else(|| "input.fe".to_string())
         } else {
             match file.path(db).clone() {
-                Some(p) if !p.as_str().is_empty() => p.into_string(),
+                Some(p) if !p.as_str().is_empty() => percent_decode(p.as_str()),
                 _ => continue,
             }
         };
@@ -2181,6 +2245,31 @@ fn collect_ingot_sources_prefixed<'db>(
         let top_mod = map_file_to_mod(db, file);
         out.insert(key, (top_mod, file.text(db).clone()));
     }
+}
+
+/// `text` with its `%XX` escapes decoded. Paths taken from file URLs escape
+/// characters such as spaces, which a rebuild would otherwise take literally.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = bytes
+            .get(i + 1..i + 3)
+            .filter(|hex| bytes[i] == b'%' && hex.iter().all(u8::is_ascii_hexdigit));
+        match escape {
+            Some(hex) => {
+                let hex = std::str::from_utf8(hex).expect("hex digits are ASCII");
+                decoded.push(u8::from_str_radix(hex, 16).expect("two hex digits"));
+                i += 3;
+            }
+            None => {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| text.to_string())
 }
 
 /// The non-builtin ingots needed to reproduce a build: the root ingot followed by its transitive
@@ -2238,13 +2327,16 @@ fn assign_namespaces(
         .copied()
         .filter(|ing| ing.base(db) != root_base)
         .collect();
-    others.sort_by_key(|ing| ing.base(db).to_string());
+    // Order by what the metadata records of an ingot, not by its path, which a
+    // rebuild from the metadata changes.
+    let mut fingerprints = HashMap::new();
+    others.sort_by_cached_key(|&ing| ingot_fingerprint(db, ing, &mut fingerprints));
 
     for ing in others {
         let name = ingot_namespace(db, ing);
         // Bare name when unique; otherwise qualify by version (then index) for stable uniqueness.
         let mut candidate = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
-            match ing.version(db) {
+            match ingot_version(db, ing) {
                 Some(version) => format!("{name}-{}", sanitize_filename(&version.to_string())),
                 None => name.clone(),
             }
@@ -2266,6 +2358,59 @@ fn assign_namespaces(
         map.insert(ing.base(db).clone(), candidate);
     }
     map
+}
+
+/// The version of `ingot`, which a workspace member without one of its own
+/// takes from its workspace.
+fn ingot_version(db: &DriverDataBase, ingot: hir::Ingot<'_>) -> Option<common::ingot::Version> {
+    ingot.version(db).clone().or_else(|| {
+        ingot
+            .workspace_config(db)
+            .as_ref()?
+            .workspace
+            .version
+            .clone()
+    })
+}
+
+/// A hash of what the metadata records of `ingot`, apart from its namespace:
+/// its name, version, arithmetic and sources, and those of its dependencies.
+/// Ingots with the same fingerprint are interchangeable in the metadata.
+fn ingot_fingerprint(
+    db: &DriverDataBase,
+    ingot: hir::Ingot<'_>,
+    memo: &mut HashMap<Url, String>,
+) -> String {
+    if let Some(fingerprint) = memo.get(ingot.base(db)) {
+        return fingerprint.clone();
+    }
+    // Stands in for the ingot in a dependency cycle.
+    memo.insert(ingot.base(db).clone(), String::new());
+    let mut record = serde_json::json!({
+        "name": ingot_namespace(db, ingot),
+        "version": ingot_version(db, ingot).map(|v| v.to_string()),
+        "arithmetic": arithmetic_str(ingot.arithmetic_mode(db)),
+    });
+    let mut sources = BTreeMap::new();
+    collect_ingot_sources_prefixed(db, ingot, None, &mut sources);
+    record["sources"] = sources
+        .into_iter()
+        .map(|(path, (_, content))| (path, serde_json::Value::String(content)))
+        .collect();
+    let mut dependencies = serde_json::Map::new();
+    for (alias, url) in ingot.dependencies(db) {
+        let dependency = match url.ingot(db) {
+            Some(dep) if matches!(dep.kind(db), IngotKind::Std) => "std".to_string(),
+            Some(dep) if matches!(dep.kind(db), IngotKind::Core) => "core".to_string(),
+            Some(dep) => ingot_fingerprint(db, dep, memo),
+            None => alias.to_string(),
+        };
+        dependencies.insert(alias.to_string(), serde_json::Value::String(dependency));
+    }
+    record["dependencies"] = serde_json::Value::Object(dependencies);
+    let fingerprint = keccak256_hex(record.to_string().as_bytes());
+    memo.insert(ingot.base(db).clone(), fingerprint.clone());
+    fingerprint
 }
 
 /// `{ alias: namespace }` for an ingot's direct dependencies; builtin `std`/`core` map to the
@@ -2321,14 +2466,7 @@ fn write_metadata_artifacts(
     }
     let mut had_errors = !metadata.errors.is_empty();
     for (name, value) in &metadata.values {
-        let serialized = match serde_json::to_string_pretty(value) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("Error: Failed to serialize metadata for {name}: {err}");
-                had_errors = true;
-                continue;
-            }
-        };
+        let serialized = metadata_json(value);
         let base = sanitize_filename(name);
         let path = out_dir.join(format!("{base}.metadata.json"));
         let report_path = report_dir.map(|dir| dir.join(format!("{base}.metadata.json")));
@@ -2345,6 +2483,133 @@ fn write_metadata_artifacts(
     had_errors
 }
 
+/// The full hash of the commit the compiler was built from, which the
+/// metadata records. Unlike the abbreviated hash of `fe --version`, its length
+/// doesn't depend on the clone, so every build of a commit records the same.
+pub(crate) fn compiler_commit() -> Option<&'static str> {
+    option_env!("FE_GIT_COMMIT").filter(|commit| !commit.is_empty())
+}
+
+/// The text of a metadata file, compact like solc's. The CBOR trailer hashes
+/// exactly these bytes.
+pub(crate) fn metadata_json(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).expect("a JSON value serializes")
+}
+
+/// The trailers of the contracts an ingot's code can deploy, see
+/// [`metadata_trailers`].
+pub(crate) struct MetadataTrailers<'db> {
+    pub(crate) trailers: codegen::RuntimeTrailers<'db>,
+    /// The contract of each trailer, by its source in the ingot's metadata
+    /// and its path there, such as `src/lib.fe:Counter` or, for a dependency,
+    /// `dep/src/lib.fe:Child`.
+    pub(crate) owners: Vec<(String, Vec<u8>)>,
+    /// The errors of generating the metadata of the ingot's own contracts,
+    /// such as an ABI that can't be generated, which the metadata records as
+    /// empty.
+    pub(crate) errors: Vec<String>,
+}
+
+/// The CBOR trailer that ends the runtime code of each contract the ingot's
+/// code can deploy, as solc's does: a CBOR map of the IPFS hash of the
+/// contract's metadata file (`ipfs`) and the compiler version (`fe`),
+/// followed by the map's length in two bytes. Verifiers such as Sourcify
+/// take a matching hash as proof that the metadata, and so every source,
+/// is the one deployed.
+///
+/// A contract's trailer doesn't depend on which contracts are built, so a
+/// contract that deploys another embeds the same code in every build. A
+/// dependency's contract gets the trailer of its own ingot's metadata, as
+/// this build compiles it: with its effective arithmetic and this build's
+/// optimizer level.
+pub(crate) fn metadata_trailers<'db>(
+    db: &'db DriverDataBase,
+    ingot: hir::Ingot<'db>,
+    opt_level: OptLevel,
+) -> MetadataTrailers<'db> {
+    let mut result = MetadataTrailers {
+        trailers: codegen::RuntimeTrailers::new(),
+        owners: Vec::new(),
+        errors: Vec::new(),
+    };
+    let mut root_sources = BTreeMap::new();
+    collect_ingot_sources_prefixed(db, ingot, None, &mut root_sources);
+    let closure = non_builtin_closure(db, ingot);
+    let namespaces =
+        assign_namespaces(db, ingot, &closure, &root_sources.keys().cloned().collect());
+    for dependency in closure {
+        let declared = mir::ingot_contracts(db, dependency);
+        let names: Vec<String> = declared
+            .iter()
+            .map(|contract| contract.name.clone())
+            .collect();
+        let metadata = contract_metadata(db, dependency, &names, opt_level);
+        if dependency == ingot {
+            result.errors.extend(metadata.errors);
+        }
+        let namespace = namespaces
+            .get(dependency.base(db))
+            .cloned()
+            .unwrap_or_default();
+        for contract in declared {
+            let Some(value) = metadata.values.get(&contract.name) else {
+                continue;
+            };
+            let trailer = cbor_metadata(metadata_json(value).as_bytes());
+            if let Some(source) = value["settings"]["compilationTarget"]
+                .as_object()
+                .and_then(|target| target.keys().next())
+            {
+                let source = if namespace.is_empty() {
+                    source.clone()
+                } else {
+                    format!("{namespace}/{source}")
+                };
+                result.owners.push((
+                    format!("{source}:{}", contract.path_in_file),
+                    trailer.clone(),
+                ));
+            }
+            result.trailers.insert(contract.key(), trailer);
+        }
+    }
+    result
+}
+
+/// Warn of the `errors` of [`metadata_trailers`] unless the build reports
+/// them already, as it does with the ABI or the metadata.
+fn warn_of_trailer_errors(errors: &[String], emit: EmitSelection) {
+    if emit.abi || emit.metadata {
+        return;
+    }
+    for error in errors {
+        eprintln!("Warning: {error}; the metadata hash at the end of the code covers an empty ABI");
+    }
+}
+
+fn cbor_metadata(metadata: &[u8]) -> Vec<u8> {
+    let version: common::ingot::Version = env!("CARGO_PKG_VERSION")
+        .parse()
+        .expect("the package version is SemVer");
+    let component = |part: u64| u8::try_from(part).unwrap_or(u8::MAX);
+    // { "ipfs": bytes(34), "fe": bytes(3) }
+    let mut cbor = vec![0xa2, 0x64];
+    cbor.extend_from_slice(b"ipfs");
+    cbor.extend_from_slice(&[0x58, 0x22]);
+    cbor.extend_from_slice(&crate::ipfs::cid_v0_multihash(metadata));
+    cbor.push(0x62);
+    cbor.extend_from_slice(b"fe");
+    cbor.push(0x43);
+    cbor.extend_from_slice(&[
+        component(version.major),
+        component(version.minor),
+        component(version.patch),
+    ]);
+    let len = u16::try_from(cbor.len()).expect("the map is short");
+    cbor.extend_from_slice(&len.to_be_bytes());
+    cbor
+}
+
 /// The metadata of each contract in `names_to_build` (see [`write_metadata_artifacts`]).
 pub(crate) fn contract_metadata(
     db: &DriverDataBase,
@@ -2353,8 +2618,6 @@ pub(crate) fn contract_metadata(
     opt_level: OptLevel,
 ) -> ContractMetadata {
     let mut result = ContractMetadata::default();
-    let profile = db.compilation_settings().profile(db);
-    let profile = profile.as_str();
 
     // Root sources (unprefixed) drive contract -> path/top_mod resolution.
     let mut root_sources: BTreeMap<String, (TopLevelMod<'_>, String)> = BTreeMap::new();
@@ -2407,33 +2670,24 @@ pub(crate) fn contract_metadata(
     // `arithmetic` and reconstructing dependencies as plain path edges WITHOUT re-applying
     // `dependency-arithmetic`. Restoring faithful workspace edges + re-forcing would re-derive the
     // same values, but only the pin-and-don't-force procedure is guaranteed sufficient. See
-    // `test_cli_build_emit_metadata_preserves_dependency_arithmetic_across_edge_types`.
+    // `test_cli_build_emit_metadata_preserves_dependency_arithmetic_across_edge_types`. For the
+    // same reason `dependency-arithmetic` itself is not recorded: a rebuild could not reproduce it,
+    // and the runtime code ends in the hash of the metadata, which a rebuild must reproduce.
     let ingots_arr: Vec<serde_json::Value> = closure
         .iter()
         .map(|&ing| {
             let namespace = namespaces.get(ing.base(db)).cloned().unwrap_or_default();
-            let dep_arith = resolve_dependency_arithmetic_mode(
-                ing.config(db).as_ref(),
-                ing.workspace_config(db).as_ref(),
-                profile,
-            );
             serde_json::json!({
                 "name": ingot_namespace(db, ing),
-                "version": ing.version(db).as_ref().map(|v| v.to_string()),
+                "version": ingot_version(db, ing).map(|v| v.to_string()),
                 "namespace": namespace,
                 "arithmetic": arithmetic_str(ing.arithmetic_mode(db)),
-                "dependencyArithmetic": dependency_arithmetic_str(dep_arith),
                 "dependencies": serde_json::Value::Object(ingot_dependencies_json(db, ing, &namespaces)),
             })
         })
         .collect();
 
     let root_arithmetic = arithmetic_str(ingot.arithmetic_mode(db));
-    let root_dep_arithmetic = dependency_arithmetic_str(resolve_dependency_arithmetic_mode(
-        ingot.config(db).as_ref(),
-        ingot.workspace_config(db).as_ref(),
-        profile,
-    ));
 
     // Compiler identity (shared across contracts). `version` is the release SemVer; `commit` pins
     // the exact source revision when available, disambiguating non-release builds that still carry
@@ -2443,7 +2697,7 @@ pub(crate) fn contract_metadata(
         "version".to_string(),
         serde_json::Value::String(env!("CARGO_PKG_VERSION").to_string()),
     );
-    if let Some(hash) = option_env!("FE_GIT_HASH").filter(|hash| !hash.is_empty()) {
+    if let Some(hash) = compiler_commit() {
         compiler.insert(
             "commit".to_string(),
             serde_json::Value::String(hash.to_string()),
@@ -2491,7 +2745,6 @@ pub(crate) fn contract_metadata(
                 "compilationTarget": serde_json::Value::Object(compilation_target),
                 "optimizer": { "level": opt_level.to_string() },
                 "arithmetic": root_arithmetic,
-                "dependencyArithmetic": root_dep_arithmetic,
                 "evmVersion": "osaka",
                 "ingots": ingots_arr.clone(),
             },

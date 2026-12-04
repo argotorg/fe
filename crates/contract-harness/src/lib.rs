@@ -1,5 +1,5 @@
 //! Test harness utilities for compiling Fe contracts and exercising their runtimes with `revm`.
-use codegen::{OptLevel, emit_module_sonatina_bytecode};
+use codegen::{OptLevel, RuntimeTrailers, emit_module_sonatina_bytecode};
 use common::InputDb;
 use driver::DriverDataBase;
 use ethers_core::abi::{AbiParser, ParamType, ParseError as AbiParseError, Token, decode};
@@ -1265,9 +1265,14 @@ impl FeContractHarness {
         if !diags.is_empty() {
             return Err(HarnessError::CompilerDiagnostics(diags.format_diags(&db)));
         }
-        let bytecode =
-            emit_module_sonatina_bytecode(&db, top_mod, options.opt_level, Some(contract_name))
-                .map_err(|err| HarnessError::EmitSonatina(err.to_string()))?;
+        let bytecode = emit_module_sonatina_bytecode(
+            &db,
+            top_mod,
+            options.opt_level,
+            Some(contract_name),
+            &RuntimeTrailers::new(),
+        )
+        .map_err(|err| HarnessError::EmitSonatina(err.to_string()))?;
         let bytecode = bytecode.get(contract_name).ok_or_else(|| {
             HarnessError::EmitSonatina(format!("missing bytecode for `{contract_name}`"))
         })?;
@@ -1355,8 +1360,14 @@ pub fn compile_runtime_sonatina_from_source(source: &str) -> Result<String, Harn
         return Err(HarnessError::CompilerDiagnostics(diags.format_diags(&db)));
     }
 
-    let bytecode = emit_module_sonatina_bytecode(&db, top_mod, OptLevel::default(), None)
-        .map_err(|err| HarnessError::EmitSonatina(err.to_string()))?;
+    let bytecode = emit_module_sonatina_bytecode(
+        &db,
+        top_mod,
+        OptLevel::default(),
+        None,
+        &RuntimeTrailers::new(),
+    )
+    .map_err(|err| HarnessError::EmitSonatina(err.to_string()))?;
     let contract = bytecode
         .values()
         .next()
@@ -4025,9 +4036,14 @@ pub contract FixedDynamicArrayBoundary {{
 
         let root_file = ingot.root_file(&db).expect("ingot should have root file");
         let top_mod = db.top_mod(root_file);
-        let bytecode =
-            emit_module_sonatina_bytecode(&db, top_mod, OptLevel::default(), Some("Parent"))
-                .expect("Sonatina bytecode should compile");
+        let bytecode = emit_module_sonatina_bytecode(
+            &db,
+            top_mod,
+            OptLevel::default(),
+            Some("Parent"),
+            &RuntimeTrailers::new(),
+        )
+        .expect("Sonatina bytecode should compile");
         let contract = bytecode
             .get("Parent")
             .expect("Parent bytecode should exist");
