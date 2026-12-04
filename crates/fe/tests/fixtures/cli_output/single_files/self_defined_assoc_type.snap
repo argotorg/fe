@@ -1,0 +1,112 @@
+---
+source: crates/fe/tests/cli_output.rs
+expression: output
+input_file: tests/fixtures/cli_output/single_files/self_defined_assoc_type.fe
+---
+=== STDERR ===
+errors in file://<project>/crates/fe/tests/fixtures/cli_output/single_files/self_defined_assoc_type.fe
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:17:8
+   │
+17 │     T: A<Out = (<T as A>::Out, u8)>,
+   │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as A>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:22:22
+   │
+22 │ fn by_param_bound<T: A<Out = [<T as A>::Out; 2]>>(_ v: own <T as A>::Out) -> u8 {
+   │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as A>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:28:8
+   │
+28 │     T: A<Out = (<T as B>::Out, u8)>,
+   │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as A>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:29:8
+   │
+29 │     T: B<Out = (<T as A>::Out, u8)>,
+   │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as B>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:37:10
+   │
+37 │     type Out = (<S as A>::Out, u8)
+   │          ^^^ `<S as A>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:47:10
+   │
+47 │     type Out = Option<<W<T> as B>::Out>
+   │          ^^^ `<W<T> as B>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:79:8
+   │
+79 │     T: A<Out = (<T as B>::Out, u8)>,
+   │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as A>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:80:8
+   │
+80 │     T: B<Out = (<T as A>::Out, u8)>,
+   │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as B>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:92:20
+   │
+92 │ impl Defaulted for TakesDefault {}
+   │                    ^^^^^^^^^^^^ `<TakesDefault as Defaulted>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+   ┌─ self_defined_assoc_type.fe:98:21
+   │
+98 │ trait BySuperTrait: A<Out = (<Self as A>::Out, u8)> {}
+   │                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<Self as A>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+    ┌─ self_defined_assoc_type.fe:105:17
+    │
+105 │     type Inner: A<Out = (<Self::Inner as A>::Out, u8)>
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<Self::Inner as A>::Out` is given a type that contains it
+
+error[6-0007]: associated shape is defined by itself
+    ┌─ self_defined_assoc_type.fe:115:11
+    │
+115 │     shape Step = (own u8, <Stepped as Driver>::Step)
+    │           ^^^^ `<Stepped as Driver>::Step` is given a shape that contains it
+
+error[6-0007]: associated type is defined by itself
+    ┌─ self_defined_assoc_type.fe:154:8
+    │
+154 │     T: Over<<T as B>::Out, Out = (<T as B>::Out, u8)>,
+    │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as Over<T::Out>>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+    ┌─ self_defined_assoc_type.fe:155:8
+    │
+155 │     T: B<Out = (<T as Over<<T as B>::Out>>::Out, u16)>,
+    │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as B>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+    ┌─ self_defined_assoc_type.fe:168:10
+    │
+168 │     type Out = (<Ignoring as A>::Out, <Ignoring as Over<<Ignoring as A>::Out>>::Out)
+    │          ^^^ `<Ignoring as A>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+    ┌─ self_defined_assoc_type.fe:193:10
+    │
+193 │     type Out = (<ThroughId<<T as Id>::Out> as A>::Out, u8)
+    │          ^^^ `<ThroughId<T> as A>::Out` is given a type that contains it
+
+error[6-0007]: associated type is defined by itself
+    ┌─ self_defined_assoc_type.fe:203:8
+    │
+203 │     T: A<Out = (<<T as Id>::Out as A>::Out, u8)>,
+    │        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `<T as A>::Out` is given a type that contains it
+
+
+=== EXIT CODE: 1 ===
