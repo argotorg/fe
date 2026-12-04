@@ -3502,7 +3502,25 @@ open_with nothing: InvalidInput (Invalid argument)
 open_with read truncate: InvalidInput (Invalid argument)
 open_with append truncate: InvalidInput (Invalid argument)
 open_with create_new a/lines: AlreadyExists (File exists)
-write to a file open for reading: Other (Bad file descriptor)"#,
+write to a file open for reading: Other (Bad file descriptor)
+mode 0o600: true
+read_exact_at eof: UnexpectedEof
+read_at overflow: InvalidInput
+write_all_at overflow: InvalidInput
+write_at append: InvalidInput
+write_all_at append: InvalidInput
+open_at file: NotADirectory
+open_at nul: InvalidInput
+try_lock contended: WouldBlock
+symlink_metadata: true false true false
+create_dir a/sub: ok
+create_dir existing: AlreadyExists
+rename at_file: ok
+remove_dir non-empty: err
+remove_file a/sub/moved: ok
+remove_file missing: NotFound
+remove_dir a/sub: ok
+remove_dir missing: NotFound"#,
             canonical.display()
         );
         assert_eq!(lines.join("\n"), expected, "O{level}");
@@ -3542,6 +3560,10 @@ refused: ConnectionRefused
 stale interest: the new source's event: true, as the replaced one's: false
 half close: events of a writer: 0
 half close: waited for both: readable true, writable false, hangup true
+raw reregister: NotFound
+raw add invalid: Other
+raw source: remove true false
+raw source: mixed true true true
 done
 ",
             "O{level}"
@@ -3794,9 +3816,28 @@ fn native_clock_reads_wall_and_monotonic_time() {
         );
         assert_eq!(
             rest,
-            "spun 20 ms: true\nsince a later reading: 0\n2 s, 2499 ms, 2499750 us, 2499750000 ns\ntrue true\n",
+            "spun 20 ms: true\nslept 25 ms: true\nsince a later reading: 0\n2 s, 2499 ms, 2499750 us, 2499750000 ns\ntrue true\n",
             "O{level}"
         );
+
+        let mut child = Command::new(out.join("time"))
+            .arg("sleep-stop")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut reader = io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        assert_eq!(line, "sleeping\n", "O{level}");
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        line.clear();
+        io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "O{level}: {status:?}");
+        assert_eq!(line, "woke true\n", "O{level}");
     }
 }
 
@@ -4036,5 +4077,216 @@ pub fn main() -> i32 uses (args: Args) {
         build(&source, &out, level, &[]);
         let result = Command::new(out.join("names")).output().unwrap();
         assert!(result.status.success(), "O{level}: {result:?}");
+    }
+}
+
+#[test]
+fn native_signal_queues_and_restores_signals() {
+    let temp = tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native/signal.fe");
+    let read_line = |reader: &mut io::BufReader<std::process::ChildStdout>| {
+        let mut line = String::new();
+        io::BufRead::read_line(reader, &mut line).unwrap();
+        line
+    };
+    let send_sig = |pid: libc::pid_t, sig: i32| {
+        assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+    };
+
+    for level in ["0", "1", "2"] {
+        let out = temp.path().join(format!("out-{level}"));
+        build(&source, &out, level, &[]);
+        let bin = out.join("signal");
+
+        // 1. Poll SignalQueue alongside a loopback TcpListener.
+        let mut child = Command::new(&bin)
+            .arg("poll")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+        let ready = read_line(&mut stdout);
+        let port: u16 = ready
+            .strip_prefix("ready ")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        send_sig(pid, libc::SIGUSR1);
+        send_sig(pid, libc::SIGUSR2);
+        send_sig(pid, libc::SIGINT);
+        send_sig(pid, libc::SIGTERM);
+        let _conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut rest = String::new();
+        io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "O{level} poll: {status:?}\n{rest}");
+        for expected in [
+            "sig SIGUSR1\n",
+            "sig SIGUSR2\n",
+            "sig SIGINT\n",
+            "sig SIGTERM\n",
+        ] {
+            assert!(
+                rest.contains(expected),
+                "O{level} missing {expected} in:\n{rest}"
+            );
+        }
+        assert!(rest.ends_with("ok\n"), "O{level} poll:\n{rest}");
+
+        // 2. Coalesce repeated deliveries of the same signal.
+        let mut child = Command::new(&bin)
+            .arg("coalesce")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+        assert_eq!(read_line(&mut stdout), "ready\n", "O{level} coalesce");
+        send_sig(pid, libc::SIGUSR1);
+        send_sig(pid, libc::SIGUSR1);
+        stdin.write_all(b"go\n").unwrap();
+        stdin.flush().unwrap();
+        let mut rest = String::new();
+        io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "O{level} coalesce: {status:?}");
+        assert_eq!(rest, "ok\n", "O{level} coalesce");
+
+        // 3. Discard pending signal without affecting others.
+        let mut child = Command::new(&bin)
+            .arg("discard")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+        assert_eq!(read_line(&mut stdout), "ready\n", "O{level} discard");
+        send_sig(pid, libc::SIGUSR2);
+        send_sig(pid, libc::SIGUSR1);
+        stdin.write_all(b"go\n").unwrap();
+        stdin.flush().unwrap();
+        let mut rest = String::new();
+        io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "O{level} discard: {status:?}");
+        assert_eq!(rest, "ok\n", "O{level} discard");
+
+        // 4. Membership check rejects unwatched signals with InvalidInput.
+        let result = Command::new(&bin).arg("invalid-member").output().unwrap();
+        assert!(
+            result.status.success(),
+            "O{level} invalid-member: {result:?}"
+        );
+        assert_eq!(result.stdout, b"ok\n", "O{level} invalid-member");
+
+        // 5. Release -> hold -> release restores default termination.
+        let mut child = Command::new(&bin)
+            .arg("release-hold")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+        assert_eq!(read_line(&mut stdout), "ready\n", "O{level} release-hold");
+        send_sig(pid, libc::SIGUSR1);
+        stdin.write_all(b"go\n").unwrap();
+        stdin.flush().unwrap();
+        assert_eq!(read_line(&mut stdout), "held\n", "O{level} release-hold");
+        send_sig(pid, libc::SIGUSR1);
+        stdin.write_all(b"go\n").unwrap();
+        stdin.flush().unwrap();
+        assert_eq!(
+            read_line(&mut stdout),
+            "released\n",
+            "O{level} release-hold"
+        );
+        send_sig(pid, libc::SIGUSR1);
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGUSR1),
+            "O{level} release-hold: {status:?}"
+        );
+
+        // 6. Drop drains pending signals and restores default termination.
+        for mode in ["drop", "dup-drop"] {
+            let mut child = Command::new(&bin)
+                .arg(mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as libc::pid_t;
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+            assert_eq!(read_line(&mut stdout), "ready\n", "O{level} {mode}");
+            send_sig(pid, libc::SIGINT);
+            stdin.write_all(b"go\n").unwrap();
+            stdin.flush().unwrap();
+            assert_eq!(read_line(&mut stdout), "dropped\n", "O{level} {mode}");
+            send_sig(pid, libc::SIGINT);
+            let status = child.wait().unwrap();
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGINT),
+                "O{level} {mode}: {status:?}"
+            );
+        }
+
+        // 7. Dropping one disjoint queue preserves another live queue's signal mask.
+        {
+            let mut child = Command::new(&bin)
+                .arg("multi-drop")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as libc::pid_t;
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+            assert_eq!(read_line(&mut stdout), "ready\n", "O{level} multi-drop");
+            send_sig(pid, libc::SIGUSR2);
+            stdin.write_all(b"go\n").unwrap();
+            stdin.flush().unwrap();
+            assert_eq!(read_line(&mut stdout), "ok\n", "O{level} multi-drop");
+            let status = child.wait().unwrap();
+            assert!(status.success(), "O{level} multi-drop: {status:?}");
+        }
+
+        // 8. Releasing a signal on an inner queue then dropping it keeps the outer queue protected.
+        {
+            let mut child = Command::new(&bin)
+                .arg("nested-release-drop")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as libc::pid_t;
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = io::BufReader::new(child.stdout.take().unwrap());
+            assert_eq!(
+                read_line(&mut stdout),
+                "ready\n",
+                "O{level} nested-release-drop"
+            );
+            send_sig(pid, libc::SIGUSR1);
+            stdin.write_all(b"go\n").unwrap();
+            stdin.flush().unwrap();
+            assert_eq!(
+                read_line(&mut stdout),
+                "ok\n",
+                "O{level} nested-release-drop"
+            );
+            let status = child.wait().unwrap();
+            assert!(status.success(), "O{level} nested-release-drop: {status:?}");
+        }
     }
 }

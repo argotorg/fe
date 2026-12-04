@@ -20,7 +20,16 @@ extern {
     // caller extends it to 32 bits, so a 32-bit mode passes the same, and a
     // variadic argument is promoted to an `int` anyway.
     fn open(_ path: *u8, _ flags: i32, ...) -> i32
+    fn openat(_ dirfd: i32, _ path: *u8, _ flags: i32, ...) -> i32
+    fn pread(_ fd: i32, _ buf: *u8, _ count: usize, _ offset: i64) -> isize
+    fn pwrite(_ fd: i32, _ buf: *u8, _ count: usize, _ offset: i64) -> isize
+    fn ftruncate(_ fd: i32, _ len: i64) -> i32
+    fn fstat(_ fd: i32, _ buf: *u8) -> i32
+    fn flock(_ fd: i32, _ operation: i32) -> i32
     fn mkdir(_ path: *u8, _ mode: u32) -> i32
+    fn rmdir(_ path: *u8) -> i32
+    fn unlink(_ path: *u8) -> i32
+    fn rename(_ from: *u8, _ to: *u8) -> i32
     fn stat(_ path: *u8, _ buf: *u8) -> i32
     fn lstat(_ path: *u8, _ buf: *u8) -> i32
     fn opendir(_ path: *u8) -> *u8
@@ -63,11 +72,27 @@ pub trait Fs: HostCapabilitySeal {
     fn create<P: Display>(mut self, _ path: P) -> Result<Error, File>
     /// Opens the file at `path` as `options` say.
     fn open_with<P: Display>(mut self, _ path: P, _ options: OpenOptions) -> Result<Error, File>
+    /// Opens `path` relative to the open directory `dir` (`openat`, `O_CLOEXEC`)
+    /// as `options` say.
+    fn open_at<P: Display>(mut self, _ dir: File, _ path: P, _ options: OpenOptions) -> Result<Error, File>
     /// Creates the directory at `path` and any of its missing parents. An
     /// existing directory is no error.
     fn create_dir_all<P: Display>(mut self, _ path: P) -> Result<Error, ()>
-    /// The type and size of the file at `path`, following symbolic links.
+    /// Creates the directory at `path`, failing with `AlreadyExists` if it exists.
+    fn create_dir<P: Display>(mut self, _ path: P) -> Result<Error, ()>
+    /// Removes the empty directory at `path`.
+    fn remove_dir<P: Display>(mut self, _ path: P) -> Result<Error, ()>
+    /// Removes the file at `path`.
+    fn remove_file<P: Display>(mut self, _ path: P) -> Result<Error, ()>
+    /// Renames `from` to `to`, replacing `to` if it is a file or empty
+    /// directory.
+    fn rename<P: Display, Q: Display>(mut self, _ from: P, _ to: Q) -> Result<Error, ()>
+    /// The type, size and permissions of the file at `path`, following
+    /// symbolic links.
     fn metadata<P: Display>(self, _ path: P) -> Result<Error, Metadata>
+    /// The type, size and permissions of the file or symbolic link at `path`,
+    /// without following symbolic links.
+    fn symlink_metadata<P: Display>(self, _ path: P) -> Result<Error, Metadata>
     /// The entries of the directory at `path`, except `.` and `..`, in no
     /// particular order.
     fn read_dir<P: Display>(self, _ path: P) -> Result<Error, MemVec<DirEntry>>
@@ -89,6 +114,117 @@ impl File {
     /// else may close `fd`.
     pub unsafe fn from_raw_fd(_ fd: i32) -> Self {
         File { fd: Fd { fd } }
+    }
+
+    /// Reads at most `buf.len()` bytes starting at `offset` into `buf` without
+    /// moving the file's offset: the number read, zero at or past the end.
+    pub fn read_at(self, _ buf: mut MemSpan, offset: u64) -> Result<Error, usize> {
+        let at = position(offset, 0)?
+        let fd = self.fd.fd
+        let ptr = buf.ptr()
+        let len = sys::io_len(buf.len())
+        sys::retry(|| unsafe { pread(fd, ptr, len, at) })
+    }
+
+    /// Fills `buf` from `offset` on without moving the file's offset: an
+    /// `UnexpectedEof` error if the file ends first.
+    pub fn read_exact_at(self, _ buf: mut MemSpan, offset: u64) -> Result<Error, ()> {
+        let fd = self.fd.fd
+        // Check the whole range upfront so `start + done` cannot overflow `i64`.
+        let start = position(offset, buf.len())?
+        var done: usize = 0
+        while done < buf.len() {
+            let ptr = ptr::offset_bytes(buf.ptr(), done)
+            let len = sys::io_len(buf.len() - done)
+            let at = start + done.downcast_unchecked()
+            let count = sys::retry(|| unsafe { pread(fd, ptr, len, at) })?
+            if count == 0 {
+                return Result::Err(Error::new(ErrorKind::UnexpectedEof))
+            }
+            done += count
+        }
+        Result::Ok(())
+    }
+
+    /// Writes bytes from the start of `bytes` at `offset` without moving the
+    /// file's offset: the number written. Fails with `ErrorKind::InvalidInput`
+    /// if the file was opened in append mode.
+    pub fn write_at(self, _ bytes: MemSpan, offset: u64) -> Result<Error, usize> {
+        let fd = self.fd.fd
+        reject_append(fd)?
+        let at = position(offset, 0)?
+        let ptr = bytes.ptr()
+        let len = sys::io_len(bytes.len())
+        sys::retry(|| unsafe { pwrite(fd, ptr, len, at) })
+    }
+
+    /// Writes all of `bytes` from `offset` on without moving the file's
+    /// offset. Fails with `ErrorKind::InvalidInput` if the file was opened in
+    /// append mode.
+    pub fn write_all_at(self, _ bytes: MemSpan, offset: u64) -> Result<Error, ()> {
+        let fd = self.fd.fd
+        reject_append(fd)?
+        // Check the whole range upfront so `start + done` cannot overflow `i64`.
+        let start = position(offset, bytes.len())?
+        var done: usize = 0
+        while done < bytes.len() {
+            let ptr = ptr::offset_bytes(bytes.ptr(), done)
+            let len = sys::io_len(bytes.len() - done)
+            let at = start + done.downcast_unchecked()
+            let count = sys::retry(|| unsafe { pwrite(fd, ptr, len, at) })?
+            // Return `EIO` (with an OS error code) rather than `Error::new(Other)`
+            // so callers inspecting `error.code()` always observe a host code.
+            if count == 0 {
+                return Result::Err(Error::from_code(sys::EIO))
+            }
+            done += count
+        }
+        Result::Ok(())
+    }
+
+    /// Flushes all file data and metadata to disk (`fsync` on Linux,
+    /// `fcntl(F_FULLFSYNC)` on macOS).
+    pub fn sync_all(self) -> Result<Error, ()> {
+        sys::sync_all_fd(self.fd.fd)
+    }
+
+    /// Flushes file data and the metadata needed to retrieve it (`fdatasync`
+    /// on Linux, `fcntl(F_FULLFSYNC)` on macOS).
+    pub fn sync_data(self) -> Result<Error, ()> {
+        sys::sync_data_fd(self.fd.fd)
+    }
+
+    /// Truncates or extends the file to `size` bytes, filling any extension
+    /// with zeros.
+    pub fn set_len(self, _ size: u64) -> Result<Error, ()> {
+        let fd = self.fd.fd
+        let len = position(size, 0)?
+        sys::retry(|| unsafe { ftruncate(fd, len) } as isize)?
+        Result::Ok(())
+    }
+
+    /// The type, size and permissions of this open file (`fstat`).
+    pub fn metadata(self) -> Result<Error, Metadata> {
+        let buf = MemBuffer::new(STAT_SIZE)
+        sys::check_call(unsafe { fstat(self.fd.fd, buf.ptr()) })?
+        Result::Ok(metadata_from_stat(buf.span()))
+    }
+
+    /// Takes an exclusive advisory lock (`flock(LOCK_EX)`) on the file,
+    /// waiting until it is free.
+    pub fn lock(self) -> Result<Error, ()> {
+        lock_op(self.fd.fd, sys::LOCK_EX)
+    }
+
+    /// Takes an exclusive advisory lock (`flock(LOCK_EX | LOCK_NB)`) without
+    /// waiting: a `WouldBlock` error if another open file holds one.
+    pub fn try_lock(self) -> Result<Error, ()> {
+        lock_op(self.fd.fd, sys::LOCK_EX | sys::LOCK_NB)
+    }
+
+    /// Releases an advisory lock (`flock(LOCK_UN)`) held on the file.
+    pub fn unlock(self) -> Result<Error, ()> {
+        lock_op(self.fd.fd, sys::LOCK_UN)
     }
 }
 
@@ -115,6 +251,7 @@ pub struct OpenOptions {
     truncate: bool,
     create: bool,
     create_new: bool,
+    mode: u32,
 }
 
 impl Copy for OpenOptions {}
@@ -123,7 +260,15 @@ impl OpenOptions {
     /// Options that allow nothing, which `open_with` refuses until `read`,
     /// `write` or `append` is set.
     pub fn new() -> Self {
-        OpenOptions { read: false, write: false, append: false, truncate: false, create: false, create_new: false }
+        OpenOptions {
+            read: false,
+            write: false,
+            append: false,
+            truncate: false,
+            create: false,
+            create_new: false,
+            mode: 0o666,
+        }
     }
 
     /// Allows reads.
@@ -161,6 +306,13 @@ impl OpenOptions {
     /// needs `write` or `append`.
     pub fn create_new(var own self, _ create_new: bool) -> Self {
         self.create_new = create_new
+        self
+    }
+
+    /// Sets the Unix permission bits used when creating a new file (default
+    /// `0o666`, masked by the process umask).
+    pub fn mode(var own self, _ mode: u32) -> Self {
+        self.mode = mode
         self
     }
 
@@ -203,8 +355,8 @@ pub enum FileType {
 
 impl Copy for FileType {}
 
-/// A file's type and size.
-pub struct Metadata { file_type: FileType, len: u64 }
+/// A file's type, size and permissions.
+pub struct Metadata { file_type: FileType, len: u64, mode: u32 }
 
 impl Copy for Metadata {}
 
@@ -227,9 +379,21 @@ impl Metadata {
         }
     }
 
+    pub fn is_symlink(self) -> bool {
+        match self.file_type {
+            FileType::Symlink => true,
+            _ => false,
+        }
+    }
+
     /// The size of the file in bytes.
     pub fn len(self) -> u64 {
         self.len
+    }
+
+    /// The Unix permission bits (`st_mode & 0o7777`).
+    pub fn permissions(self) -> u32 {
+        self.mode & 0o7777
     }
 }
 
@@ -267,15 +431,26 @@ impl Fs for Host {
     }
 
     fn open<P: Display>(self, _ path: P) -> Result<Error, File> {
-        open_file(c_string(path)?, flags: O_RDONLY)
+        open_file(c_string(path)?, flags: O_RDONLY, mode: 0o666)
     }
 
     fn create<P: Display>(mut self, _ path: P) -> Result<Error, File> {
-        open_file(c_string(path)?, flags: O_WRONLY | sys::O_CREAT | sys::O_TRUNC)
+        open_file(c_string(path)?, flags: O_WRONLY | sys::O_CREAT | sys::O_TRUNC, mode: 0o666)
     }
 
     fn open_with<P: Display>(mut self, _ path: P, _ options: OpenOptions) -> Result<Error, File> {
-        open_file(c_string(path)?, flags: options.flags()?)
+        open_file(c_string(path)?, flags: options.flags()?, mode: options.mode)
+    }
+
+    fn open_at<P: Display>(mut self, _ dir: File, _ path: P, _ options: OpenOptions) -> Result<Error, File> {
+        let path = c_string(path)?
+        let flags = options.flags()?
+        let dir_fd = dir.fd.fd
+        let c_path = path.ptr()
+        let mode = options.mode
+        let fd = sys::retry(|| unsafe { openat(dir_fd, c_path, flags | sys::O_CLOEXEC, mode) } as isize)?
+        // `openat` returned a new descriptor, which nothing else has.
+        Result::Ok(unsafe { File::from_raw_fd(fd.downcast_unchecked()) })
     }
 
     fn create_dir_all<P: Display>(mut self, _ path: P) -> Result<Error, ()> {
@@ -284,8 +459,33 @@ impl Fs for Host {
         make_dirs(mut path, len)
     }
 
+    fn create_dir<P: Display>(mut self, _ path: P) -> Result<Error, ()> {
+        let path = c_string(path)?
+        sys::check_call(unsafe { mkdir(path.ptr(), 0o777) })
+    }
+
+    fn remove_dir<P: Display>(mut self, _ path: P) -> Result<Error, ()> {
+        let path = c_string(path)?
+        sys::check_call(unsafe { rmdir(path.ptr()) })
+    }
+
+    fn remove_file<P: Display>(mut self, _ path: P) -> Result<Error, ()> {
+        let path = c_string(path)?
+        sys::check_call(unsafe { unlink(path.ptr()) })
+    }
+
+    fn rename<P: Display, Q: Display>(mut self, _ from: P, _ to: Q) -> Result<Error, ()> {
+        let from = c_string(from)?
+        let to = c_string(to)?
+        sys::check_call(unsafe { rename(from.ptr(), to.ptr()) })
+    }
+
     fn metadata<P: Display>(self, _ path: P) -> Result<Error, Metadata> {
         stat_path(c_string(path)?, follow: true)
+    }
+
+    fn symlink_metadata<P: Display>(self, _ path: P) -> Result<Error, Metadata> {
+        stat_path(c_string(path)?, follow: false)
     }
 
     fn read_dir<P: Display>(self, _ path: P) -> Result<Error, MemVec<DirEntry>> {
@@ -337,13 +537,40 @@ impl Fs for Host {
     }
 }
 
-// Opens the file at the C string `path` with the `open` flags `flags`,
-// close-on-exec. A file it creates has mode `0o666`, less the umask.
-fn open_file(_ path: MemBuffer, flags: i32) -> Result<Error, File> {
+// Opens the file at the C string `path` with the `open` flags `flags` and
+// permission bits `mode`, close-on-exec.
+fn open_file(_ path: MemBuffer, flags: i32, mode: u32) -> Result<Error, File> {
     let c_path = path.ptr()
-    let fd = sys::retry(|| unsafe { open(c_path, flags | sys::O_CLOEXEC, 0o666 as u32) } as isize)?
+    let fd = sys::retry(|| unsafe { open(c_path, flags | sys::O_CLOEXEC, mode) } as isize)?
     // `open` returned a new descriptor, which nothing else has.
     Result::Ok(unsafe { File::from_raw_fd(fd.downcast_unchecked()) })
+}
+
+// Positioned writes on `O_APPEND` descriptors fail with `EINVAL` rather than
+// silently appending past `offset`.
+fn reject_append(_ fd: i32) -> Result<Error, ()> {
+    let flags = unsafe { sys::fcntl(fd, sys::F_GETFL) }
+    sys::check_call(flags)?
+    if flags & sys::O_APPEND != 0 {
+        return Result::Err(Error::from_code(EINVAL))
+    }
+    Result::Ok(())
+}
+
+// `offset` as a signed 64-bit file offset, or `EINVAL` if `offset + len`
+// overflows `u64` or `i64`.
+fn position(_ offset: u64, _ len: usize) -> Result<Error, i64> {
+    let end: Option<u64> = offset.checked_add(len.downcast_unchecked())
+    let last: Option<i64> = end.and_then(|end| end.downcast())
+    if last.is_none() {
+        return Result::Err(Error::from_code(EINVAL))
+    }
+    Result::Ok(offset.downcast_unchecked())
+}
+
+fn lock_op(_ fd: i32, _ op: i32) -> Result<Error, ()> {
+    sys::retry(|| unsafe { flock(fd, op) } as isize)?
+    Result::Ok(())
 }
 
 // Creates the directory named by the first `len` bytes of `path`, which a
@@ -424,10 +651,13 @@ fn stat_path(_ path: MemBuffer, follow: bool) -> Result<Error, Metadata> {
     } else {
         unsafe { lstat(path.ptr(), buf.ptr()) }
     }
-    if status != 0 {
-        return Result::Err(last_error())
-    }
-    Result::Ok(Metadata { file_type: mode_type(sys::stat_mode(buf.span())), len: sys::stat_size(buf.span()) })
+    sys::check_call(status)?
+    Result::Ok(metadata_from_stat(buf.span()))
+}
+
+fn metadata_from_stat(_ stat: MemSpan) -> Metadata {
+    let mode = sys::stat_mode(stat)
+    Metadata { file_type: mode_type(mode), len: sys::stat_size(stat), mode }
 }
 
 fn mode_type(_ mode: u32) -> FileType {
