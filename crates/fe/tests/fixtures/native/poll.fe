@@ -1,10 +1,11 @@
 use core::{MemBuffer, MemVec}
 use std::io::{Display, Error, ErrorKind, Read, Stdout, Write}
 use std::net::{
-    Event, Events, Interest, IpAddr, Ipv4Addr, Net, Pollable, Poller, Shutdown, SocketAddr, TcpListener, TcpStream,
-    Token, UdpSocket,
+    Event, Events, Interest, IpAddr, Ipv4Addr, Net, Pollable, Poller, RawSource, Shutdown, SocketAddr, TcpListener,
+    TcpStream, Token, UdpSocket,
 }
-use std::time::Duration
+use std::signal::{Signal, SignalQueue, Signals}
+use std::time::{Clock, Duration}
 
 extern {
     fn setsockopt(_ fd: i32, _ level: i32, _ name: i32, _ value: *u8, _ len: u32) -> i32
@@ -52,7 +53,7 @@ struct Next {
     done: bool,
 }
 
-pub fn main() -> i32 uses (out: mut Stdout, net: mut Net) {
+pub fn main() -> i32 uses (out: mut Stdout, net: mut Net, clock: Clock, sig: mut Signals) {
     report("serve", serve())
     report("reregister", reregister())
     report("kept", kept())
@@ -60,6 +61,7 @@ pub fn main() -> i32 uses (out: mut Stdout, net: mut Net) {
     report("refused", refused())
     report("stale interest", stale_interest())
     report("half close", half_close())
+    report("raw source", raw_source())
     println!("done")
     0
 }
@@ -332,7 +334,7 @@ fn stale_interest() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
 // A stream waited for writes alone, whose peer has shut down its writes and
 // whose send buffer is full, has no event; waited for reads too, it is
 // readable, at the end of the stream, and a hangup.
-fn half_close() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
+fn half_close() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net, clock: Clock) {
     var listener = net.listen(loopback())?
     var client = net.connect(listener.local_addr()?)?
     let (stream, _) = listener.accept()?
@@ -365,7 +367,7 @@ fn half_close() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
         }
         settled = taken == 0
         if !settled {
-            pause(Duration::from_millis(250))?
+            clock.sleep(Duration::from_millis(250))
         }
         rounds += 1
     }
@@ -389,19 +391,79 @@ fn half_close() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
     Result::Ok(())
 }
 
+// Tests `add_raw`, `remove_raw`, `RawSource`, and invalid fd handling.
+fn raw_source() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net, sig: mut Signals) {
+    var poller: Poller<UdpSocket> = Poller::new()?
+    var owned = net.bind_udp(loopback())?
+    let owned_tok = poller.add(owned, Interest::READABLE)?
+
+    var ext = net.bind_udp(loopback())?
+    let ext_addr = ext.local_addr()?
+    let raw_tok = unsafe { poller.add_raw(ext.as_raw_fd(), Interest::READABLE) }?
+    core::assert(poller.get(raw_tok).is_none())
+    core::assert(poller.remove(raw_tok).is_none())
+    core::assert(!poller.remove_raw(owned_tok))
+    failure("raw reregister", poller.reregister(raw_tok))
+    failure("raw add invalid", unsafe { poller.add_raw(-1, Interest::READABLE) })
+
+    var sender = net.bind_udp(loopback())?
+    sender.send_to(format!("hi").span(), ext_addr)?
+    var events = Events::with_capacity(4)
+    let count = poller.wait(mut events, Option::Some(Duration::from_secs(5)))?
+    core::assert(count >= 1 && events.get(0).token() == raw_tok && events.get(0).is_readable())
+
+    poller.set_interest(raw_tok, Interest::BOTH)?
+    let both_count = poller.wait(mut events, Option::Some(Duration::from_secs(5)))?
+    var readable = false
+    var writable = false
+    for i in 0..both_count {
+        if events.get(i).token() == raw_tok {
+            readable = readable || events.get(i).is_readable()
+            writable = writable || events.get(i).is_writable()
+        }
+    }
+    core::assert(readable && writable)
+    let first_remove = poller.remove_raw(raw_tok)
+    let second_remove = poller.remove_raw(raw_tok)
+    println!("raw source: remove ", first_remove, " ", second_remove)
+
+    // `Poller<RawSource>` watching heterogeneous UdpSocket + TcpListener + SignalQueue.
+    var raw_poller: Poller<RawSource> = Poller::new()?
+    var udp = net.bind_udp(loopback())?
+    let udp_addr = udp.local_addr()?
+    var listener = net.listen(loopback())?
+    let listen_addr = listener.local_addr()?
+    var queue = sig.queue([Signal::User1])?
+    let udp_tok = raw_poller.add(unsafe { RawSource::from_raw_fd(udp.as_raw_fd()) }, Interest::READABLE)?
+    let tcp_tok = unsafe { raw_poller.add_raw(listener.as_raw_fd(), Interest::READABLE) }?
+    let sig_tok = unsafe { raw_poller.add_raw(queue.as_raw_fd(), Interest::READABLE) }?
+
+    sender.send_to(format!("udp").span(), udp_addr)?
+    let client = net.connect(listen_addr)?
+    let n = raw_poller.wait(mut events, Option::Some(Duration::from_secs(5)))?
+    var saw_udp = false
+    var saw_tcp = false
+    for i in 0..n {
+        saw_udp = saw_udp || events.get(i).token() == udp_tok
+        saw_tcp = saw_tcp || events.get(i).token() == tcp_tok
+    }
+    if !saw_udp || !saw_tcp {
+        let n2 = raw_poller.wait(mut events, Option::Some(Duration::from_secs(5)))?
+        for i in 0..n2 {
+            saw_udp = saw_udp || events.get(i).token() == udp_tok
+            saw_tcp = saw_tcp || events.get(i).token() == tcp_tok
+        }
+    }
+    println!("raw source: mixed ", saw_udp, " ", saw_tcp, " ", raw_poller.remove_raw(sig_tok))
+    core::mem::drop(client)
+    Result::Ok(())
+}
+
 // Sets the buffer `name` of the socket `fd` to 64 KiB.
 fn set_buffer(_ fd: i32, name: i32) {
     var size = MemBuffer::new(4)
     size.write_le<i32>(offset: 0, value: 65536)
     core::assert(unsafe { setsockopt(fd, SOL_SOCKET, name, size.ptr(), 4) } == 0)
-}
-
-// Waits for `time` on a poller with nothing to wait for.
-fn pause(_ time: Duration) -> Result<Error, ()> {
-    var idle: Poller<UdpSocket> = Poller::new()?
-    var events = Events::with_capacity(1)
-    idle.wait(mut events, Option::Some(time))?
-    Result::Ok(())
 }
 
 fn loopback() -> SocketAddr {

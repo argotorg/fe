@@ -5,6 +5,6 @@
 /// them at once.
 pub use addr::*
 #[cfg(target_family = "unix")]
-pub use poll::{Event, Events, Interest, Pollable, Poller, Token}
+pub use poll::{Event, Events, Interest, Pollable, Poller, RawSource, Token}
 #[cfg(target_family = "unix")]
 pub use socket::{Net, Shutdown, TcpListener, TcpStream, UdpSocket}

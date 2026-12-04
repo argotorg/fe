@@ -1,11 +1,13 @@
 #![cfg(target_os = "macos")]
 /// AArch64 macOS's layouts and values, with 64-bit inodes.
-use core::{MemBuffer, MemSpan, Option, Result, ptr}
+use core::{MemBuffer, MemSlice, MemSpan, MemVec, Option, Result, ptr}
+use core::ops::Drop
 use ingot::io::Error
 use ingot::time::Instant
 use super::{
-    ENOENT, EVENT_ERROR, EVENT_HANGUP, EVENT_READABLE, EVENT_WRITABLE, F_SETFD, FD_CLOEXEC, Fd, check_call, errno,
-    fcntl, last_error, retry, set_nonblocking, set_socket_option, socket,
+    EINVAL, ENOENT, EVENT_ERROR, EVENT_HANGUP, EVENT_READABLE, EVENT_WRITABLE, F_SETFD, FD_CLOEXEC, Fd, SIG_DFL,
+    SIG_IGN, check_call, contains_signal, errno, fcntl, last_error, retry, set_nonblocking, set_socket_option,
+    socket, unique_signals,
 }
 
 extern {
@@ -154,11 +156,13 @@ pub fn no_sigpipe(_ fd: i32) -> Result<Error, ()> {
 extern {
     fn kqueue() -> i32
     fn kevent(_ kq: i32, _ changes: *u8, _ change_count: i32, _ events: *u8, _ event_count: i32, _ timeout: *u8) -> i32
+    fn sigaction(_ signum: i32, _ act: *u8, _ oldact: *u8) -> i32
 }
 
 // `kqueue` filters and flags.
 const EVFILT_READ: i16 = -1
 const EVFILT_WRITE: i16 = -2
+const EVFILT_SIGNAL: i16 = -6
 const EV_ADD: u16 = 0x1
 const EV_DELETE: u16 = 0x2
 const EV_ERROR: u16 = 0x4000
@@ -183,8 +187,18 @@ pub fn new_queue() -> Result<Error, Fd> {
 /// says that `queue` has `fd` already. Reads and writes are separate
 /// filters, each added or deleted.
 pub fn queue_set(_ queue: i32, _ fd: i32, data: u64, interest: u8, added: bool) -> Result<Error, ()> {
-    change(queue, fd, filter: EVFILT_READ, data, wanted: interest & EVENT_READABLE != 0, added)?
-    change(queue, fd, filter: EVFILT_WRITE, data, wanted: interest & EVENT_WRITABLE != 0, added)
+    let want_read = interest & EVENT_READABLE != 0
+    let want_write = interest & EVENT_WRITABLE != 0
+    change(queue, fd, filter: EVFILT_READ, data, wanted: want_read, added)?
+    match change(queue, fd, filter: EVFILT_WRITE, data, wanted: want_write, added) {
+        Result::Ok(()) => Result::Ok(()),
+        Result::Err(error) => {
+            if !added && want_read {
+                let _ = change(queue, fd, filter: EVFILT_READ, data: 0, wanted: false, added: true)
+            }
+            Result::Err(error)
+        }
+    }
 }
 
 /// Takes `fd` out of `queue`.
@@ -268,3 +282,197 @@ pub const EAI_SYSTEM: i32 = 11
 // The offset of a `struct addrinfo`'s address, after its canonical name on
 // macOS and before it on Linux.
 pub const ADDRINFO_ADDR: usize = 32
+
+// `fcntl` command to flush a file's data through the drive's cache.
+pub const F_FULLFSYNC: i32 = 51
+
+/// Flushes all file data and metadata for `fd` through the drive's cache.
+pub fn sync_all_fd(_ fd: i32) -> Result<Error, ()> {
+    retry(|| unsafe { fcntl(fd, F_FULLFSYNC) } as isize)?
+    Result::Ok(())
+}
+
+/// Flushes file data and the metadata needed to retrieve it for `fd`
+/// through the drive's cache.
+pub fn sync_data_fd(_ fd: i32) -> Result<Error, ()> {
+    retry(|| unsafe { fcntl(fd, F_FULLFSYNC) } as isize)?
+    Result::Ok(())
+}
+
+// Signals and `sigprocmask`'s actions, and the bytes of a `sigset_t`.
+pub const SIGTSTP: i32 = 18
+pub const SIGCONT: i32 = 19
+pub const SIGUSR1: i32 = 30
+pub const SIGUSR2: i32 = 31
+pub const SIG_BLOCK: i32 = 1
+pub const SIG_UNBLOCK: i32 = 2
+pub const SIGSET_SIZE: usize = 4
+
+// A `struct sigaction` on macOS (x86-64 and AArch64): 8-byte handler,
+// 4-byte `sa_mask`, 4-byte `sa_flags`.
+const SIGACTION_SIZE: usize = 16
+
+/// The watched signals, ignored so that they take no action, and queued on
+/// a `kqueue`, a descriptor that is readable while one is pending: its
+/// `EVFILT_SIGNAL` filters record a signal even when it is ignored.
+/// Blocking them instead would leave each pending, since a `kqueue`
+/// doesn't consume it, to take its action once unblocked. A released
+/// signal takes its default action and has no filter, so the queue neither
+/// holds nor records it, as a `signalfd` doesn't queue an unblocked signal
+/// on Linux. Destroying it drops the signals it holds and restores the
+/// prior actions.
+pub struct SignalQueue {
+    fd: Fd,
+    numbers: MemVec<i32>,
+    // The `struct sigaction` of each signal in `numbers` before, as far as it
+    // has changed them.
+    actions: MemVec<MemBuffer>,
+    // The signals in `numbers` that `release` set to `SIG_DFL` and whose
+    // filters it deleted, until `hold`.
+    released: MemVec<i32>,
+}
+
+impl SignalQueue {
+    pub fn new(_ signals: MemSlice<i32>) -> Result<Error, Self> {
+        let numbers = unique_signals(signals)
+        let fd = unsafe { kqueue() }
+        check_call(fd)?
+        var queue = SignalQueue { fd: unsafe { Fd { fd } }, numbers, actions: MemVec::new(), released: MemVec::new() }
+        check_call(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) })?
+        for number in queue.numbers.as_slice() {
+            signal_filter(fd, number, EV_ADD)?
+        }
+        // Push each prior action immediately so partial-init failures roll
+        // back only the signals already changed.
+        var index: usize = 0
+        while index < queue.numbers.len() {
+            let number = queue.numbers[index]
+            queue.actions.push(set_action(number, SIG_IGN)?)
+            index += 1
+        }
+        Result::Ok(queue)
+    }
+
+    /// The descriptor, which is readable while a signal is pending.
+    pub fn fd(self) -> i32 {
+        self.fd.fd
+    }
+
+    /// Takes the next pending signal: its number, or `None` if none is
+    /// pending. Repeated deliveries of the same signal before `next`
+    /// coalesce to one.
+    pub fn next(mut self) -> Result<Error, Option<i32>> {
+        let queue = self.fd.fd
+        let event = MemBuffer::new(EVENT_SIZE)
+        // A `struct timespec` of zero: the wait ends at once.
+        let timeout = MemBuffer::new(16)
+        let events = event.ptr()
+        let zero = timeout.ptr()
+        let count = retry(|| unsafe { kevent(queue, ptr::null(), 0, events, 1, zero) } as isize)?
+        if count == 0 {
+            return Result::Ok(Option::None)
+        }
+        Result::Ok(Option::Some(event.read_le<u64>(0).downcast_truncate()))
+    }
+
+    /// Lets `signal` (must be in this queue) take its default action again,
+    /// until `hold`, and takes it off the queue if it is pending. Its
+    /// disposition becomes `SIG_DFL` first, then its filter is deleted,
+    /// which drops a pending event and stops recording it, so a signal
+    /// between the two takes its default action and isn't queued. Releasing
+    /// a released signal does nothing.
+    pub fn release(mut self, _ signal: i32) -> Result<Error, ()> {
+        if !contains_signal(self.numbers.as_slice(), signal) {
+            return Result::Err(Error::from_code(EINVAL))
+        }
+        if contains_signal(self.released.as_slice(), signal) {
+            return Result::Ok(())
+        }
+        let _ = set_action(signal, SIG_DFL)?
+        match signal_filter(self.fd.fd, signal, EV_DELETE) {
+            Result::Ok(()) => {},
+            Result::Err(error) => {
+                // Hold it again, as before, since its filter is still there.
+                let _ = set_action(signal, SIG_IGN)
+                return Result::Err(error)
+            }
+        }
+        self.released.push(signal)
+        Result::Ok(())
+    }
+
+    /// Queues `signal` again after `release`: its filter is added, then its
+    /// disposition becomes `SIG_IGN`. Holding a signal that isn't released
+    /// does nothing.
+    pub fn hold(mut self, _ signal: i32) -> Result<Error, ()> {
+        if !contains_signal(self.numbers.as_slice(), signal) {
+            return Result::Err(Error::from_code(EINVAL))
+        }
+        var index: usize = 0
+        while index < self.released.len() && self.released[index] != signal {
+            index += 1
+        }
+        if index == self.released.len() {
+            return Result::Ok(())
+        }
+        signal_filter(self.fd.fd, signal, EV_ADD)?
+        match set_action(signal, SIG_IGN) {
+            Result::Ok(_) => {},
+            Result::Err(error) => {
+                // Leave it released, as before, without a filter.
+                let _ = signal_filter(self.fd.fd, signal, EV_DELETE)
+                return Result::Err(error)
+            }
+        }
+        let _ = self.released.swap_remove(index)
+        Result::Ok(())
+    }
+
+    /// Takes `signal` off the queue if it is pending: its filter is deleted
+    /// and added afresh. A released signal has no filter, nor anything
+    /// pending, so discarding it does nothing.
+    pub fn discard(mut self, _ signal: i32) -> Result<Error, ()> {
+        if !contains_signal(self.numbers.as_slice(), signal) {
+            return Result::Err(Error::from_code(EINVAL))
+        }
+        if contains_signal(self.released.as_slice(), signal) {
+            return Result::Ok(())
+        }
+        signal_filter(self.fd.fd, signal, EV_DELETE)?
+        signal_filter(self.fd.fd, signal, EV_ADD)
+    }
+}
+
+impl Drop for SignalQueue {
+    // Released signals have no filter, so restoring every saved action
+    // suffices; closing the `kqueue` drops the rest of its filters.
+    fn drop(own self) {
+        var index: usize = 0
+        while index < self.actions.len() {
+            let _ = unsafe { sigaction(self.numbers[index], self.actions[index].ptr(), ptr::null()) }
+            index += 1
+        }
+    }
+}
+
+// Sets the `sigaction` of `number` to `disposition` (`SIG_DFL` or `SIG_IGN`)
+// with empty mask and zero flags, returning the prior `struct sigaction`.
+fn set_action(_ number: i32, _ disposition: usize) -> Result<Error, MemBuffer> {
+    var act = MemBuffer::new(SIGACTION_SIZE)
+    act.write_le<u64>(offset: 0, value: disposition.downcast_unchecked())
+    let prev = MemBuffer::new(SIGACTION_SIZE)
+    check_call(unsafe { sigaction(number, act.ptr(), prev.ptr()) })?
+    Result::Ok(prev)
+}
+
+// Adds or deletes, by `action`, the filter of `queue` for the signal
+// `number`.
+fn signal_filter(_ queue: i32, _ number: i32, _ action: u16) -> Result<Error, ()> {
+    var event = MemBuffer::new(EVENT_SIZE)
+    event.write_le<u64>(offset: 0, value: number.downcast_unchecked())
+    event.write_le<i16>(offset: 8, value: EVFILT_SIGNAL)
+    event.write_le<u16>(offset: 10, value: action)
+    let change = event.ptr()
+    retry(|| unsafe { kevent(queue, change, 1, ptr::null(), 0, ptr::null()) } as isize)?
+    Result::Ok(())
+}

@@ -840,3 +840,248 @@ pub fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn native_empty_owners_omit_free_at_o2() {
+    let source = r#"
+use core::{Box, FixedMemBuffer, HashMap, MemArray, MemBuffer, MemVec}
+
+#[unsafe(export)]
+pub fn empty_vec() {
+    let _v: MemVec<u64> = MemVec::new()
+}
+
+#[unsafe(export)]
+pub fn empty_buffer() {
+    let _b = MemBuffer::empty()
+}
+
+#[unsafe(export)]
+pub fn empty_map() {
+    let _m: HashMap<u64, u64> = HashMap::new()
+}
+
+#[unsafe(export)]
+pub fn empty_array() {
+    let _a: MemArray<u64> = MemArray::new_zeroed(0)
+}
+
+#[unsafe(export)]
+pub fn empty_fixed() {
+    let _f = FixedMemBuffer<0>::alloc()
+}
+
+#[unsafe(export)]
+pub fn empty_box_zst() {
+    let _x = Box::new(())
+}
+
+pub fn main() -> i32 {
+    empty_vec()
+    empty_buffer()
+    empty_map()
+    empty_array()
+    empty_fixed()
+    empty_box_zst()
+    0
+}
+"#;
+    let ir = with_top_mod_for_source("native_empty_owners.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O2)
+    })
+    .expect("empty owners should compile at -O2");
+
+    assert!(
+        !ir.contains("declare external %free"),
+        "optimized empty-owner module must not declare free:\n{ir}"
+    );
+    assert!(
+        !ir.contains("call %free"),
+        "optimized empty-owner module must not call free:\n{ir}"
+    );
+}
+
+#[test]
+fn native_box_u256_drop_skips_pointee_load() {
+    let source = r#"
+use core::Box
+
+#[unsafe(export)]
+pub fn make_and_drop(_ x: u64) {
+    let _b = Box::new(x as u256)
+}
+
+pub fn main() -> i32 {
+    make_and_drop(42)
+    0
+}
+"#;
+    let ir = with_top_mod_for_source("native_box_u256_drop.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("Box<u256> drop should compile");
+
+    let drop_fn = ir
+        .split("\nfunc ")
+        .find(|section| section.contains("Box") && section.contains("drop("))
+        .unwrap_or_else(|| panic!("missing Box<u256>::drop in IR:\n{ir}"));
+    assert!(
+        !drop_fn.contains("mload") && !drop_fn.contains("obj.load"),
+        "Box<u256>::drop must not load pointee value before dealloc:\n{drop_fn}"
+    );
+}
+
+#[test]
+fn native_array_drop_glue_uses_loop_for_len_ge_2() {
+    let source = r#"
+use core::Option
+use core::ops::Drop
+use core::ptr
+
+struct DropBox {
+    ptr: *u64,
+}
+
+impl Drop for DropBox {
+    fn drop(own self) {
+        unsafe { *self.ptr += 1 }
+    }
+}
+
+struct ZstDrop {}
+
+impl Drop for ZstDrop {
+    fn drop(own self) {}
+}
+
+struct Nested {
+    items: [DropBox; 3],
+}
+
+pub fn drop_place(_ p: *u64) {
+    let _arr = [
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+    ]
+}
+
+fn consume(_ b: own DropBox) {}
+
+pub fn drop_value(_ p: *u64) {
+    let _ = [
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+    ]
+}
+
+pub fn drop_options(_ p: *u64) {
+    let _arr = [
+        Option::Some(DropBox { ptr: p }), Option::None, Option::Some(DropBox { ptr: p }), Option::None,
+        Option::Some(DropBox { ptr: p }), Option::None, Option::Some(DropBox { ptr: p }), Option::None,
+        Option::Some(DropBox { ptr: p }), Option::None, Option::Some(DropBox { ptr: p }), Option::None,
+        Option::Some(DropBox { ptr: p }), Option::None, Option::Some(DropBox { ptr: p }), Option::None,
+    ]
+}
+
+pub fn drop_partial_move(_ p: *u64) {
+    var arr = [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }]
+    consume(arr[1])
+}
+
+pub fn drop_empty(_ p: *u64) {
+    let _arr: [DropBox; 0] = []
+}
+
+pub fn drop_plain() {
+    let _arr: [u64; 16] = [0; 16]
+}
+
+pub fn drop_zst() {
+    let _arr = [ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}]
+}
+
+pub fn drop_nested(_ p: *u64) {
+    let _arr = [
+        Nested { items: [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }] },
+        Nested { items: [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }] },
+        Nested { items: [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }] },
+        Nested { items: [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }] },
+    ]
+}
+
+pub fn main() -> i32 {
+    let count = ptr::alloc<u64>()
+    unsafe { *count = 0 }
+    drop_place(count)
+    drop_value(count)
+    drop_options(count)
+    drop_partial_move(count)
+    drop_empty(count)
+    drop_plain()
+    drop_zst()
+    drop_nested(count)
+    0
+}
+"#;
+    let formatted = with_top_mod_for_source("native_array_drop_loop.fe", source, |db, top_mod| {
+        let package = build_native_package(db, top_mod, NativeOutputKind::Executable)
+            .expect("MIR should build");
+        format_runtime_package(db, &package)
+    });
+
+    let mir_body = |fn_name: &str| -> &str {
+        let needle = format!("\n    {fn_name} (");
+        let start = formatted
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {fn_name} in MIR:\n{formatted}"))
+            + 1;
+        let rest = &formatted[start..];
+        let end = rest
+            .find("\n      }\n")
+            .map(|i| i + "\n      }\n".len())
+            .unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    for fn_name in [
+        "drop_place",
+        "drop_value",
+        "drop_options",
+        "drop_zst",
+        "drop_nested",
+    ] {
+        let body = mir_body(fn_name);
+        let drop_calls = body
+            .lines()
+            .filter(|line| line.contains("call ") && line.contains("drop"))
+            .count();
+        assert_eq!(
+            drop_calls, 1,
+            "{fn_name} should emit a single drop call inside a loop, not unrolled:\n{body}"
+        );
+    }
+
+    let empty_body = mir_body("drop_empty");
+    assert!(
+        !empty_body.contains("call "),
+        "zero-length array should not emit drop calls:\n{empty_body}"
+    );
+
+    let plain_body = mir_body("drop_plain");
+    assert!(
+        !plain_body.contains("call "),
+        "plain [u64; 16] should not emit drop calls:\n{plain_body}"
+    );
+
+    // Also verify Sonatina IR compiles cleanly at O0 and O2.
+    for level in [OptLevel::O0, OptLevel::O2] {
+        with_top_mod_for_source("native_array_drop_loop.fe", source, |db, top_mod| {
+            fe_codegen::emit_module_native_ir(db, top_mod, level)
+        })
+        .unwrap_or_else(|err| panic!("native IR at {level:?} failed: {err}"));
+    }
+}

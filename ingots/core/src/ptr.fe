@@ -425,12 +425,14 @@ impl<T> MemVec<T> {
 
     /// As `reserve`, but `false`, leaving the vector as it was, when the
     /// allocation fails or would exceed `MAX_ALLOCATION` bytes.
+    #[must_use]
     pub fn try_reserve(mut self, _ additional: usize) -> bool {
         // `len` never exceeds `capacity`.
         additional <= self.capacity.wrapping_sub(self.len) || self.try_grow(additional)
     }
 
     /// As `grow`, for `try_reserve`.
+    #[must_use]
     #[inline(never)]
     fn try_grow(mut self, _ additional: usize) -> bool {
         let size = size_of<T>()
@@ -442,8 +444,7 @@ impl<T> MemVec<T> {
         // `capacity` elements fit in `MAX_ALLOCATION` bytes, and the resized
         // allocation keeps the elements in use.
         unsafe {
-            let ptr = try_realloc_raw(byte_ptr(self.ptr), self.as_slice().byte_len(), capacity * size)
-            if is_null(ptr) {
+            let Option::Some(ptr) = try_realloc_bytes(byte_ptr(self.ptr), used: self.as_slice().byte_len(), size: capacity * size) else {
                 return false
             }
             self.ptr = cast<u8, T>(ptr)
@@ -566,6 +567,7 @@ impl<T> MemVec<T> {
 
     /// As `resize`, but `false`, leaving the vector as it was, when growing
     /// the allocation fails.
+    #[must_use]
     pub fn try_resize(mut self, _ len: usize) -> bool
         where T: Clearable
     {
@@ -603,6 +605,13 @@ impl<T> MemVec<T> {
 
     /// The elements as a fixed-length array, in the same allocation.
     pub fn into_array(own self) -> MemArray<T> {
+        if self.len == 0 {
+            if size_of<T>() != 0 && self.capacity != 0 {
+                unsafe { dealloc(self.ptr) }
+            }
+            forget(self)
+            return unsafe { MemArray { ptr: cast<u8, T>(alloc_bytes_unchecked(0)), len: 0 } }
+        }
         // The first `len` elements are in use, and the array takes over the
         // allocation from the vector, which is gone.
         let array = unsafe { MemArray { ptr: self.ptr, len: self.len } }
@@ -1048,6 +1057,7 @@ impl MemBuffer {
 
     /// As `reserve`, but `false`, leaving the buffer as it was, when the
     /// allocation fails or would exceed `MAX_ALLOCATION` bytes.
+    #[must_use]
     pub fn try_reserve(mut self, _ additional: usize) -> bool {
         if additional <= self.capacity - self.len {
             return true
@@ -1060,8 +1070,7 @@ impl MemBuffer {
         // `capacity` is at most `MAX_ALLOCATION`, and the resized allocation
         // keeps the logical extent.
         unsafe {
-            let ptr = try_realloc_raw(self.ptr, self.len, capacity)
-            if is_null(ptr) {
+            let Option::Some(ptr) = try_realloc_bytes(self.ptr, used: self.len, size: capacity) else {
                 return false
             }
             self.ptr = ptr
@@ -1080,6 +1089,7 @@ impl MemBuffer {
 
     /// As `resize`, but `false`, leaving the buffer as it was, when growing
     /// the allocation fails.
+    #[must_use]
     pub fn try_resize(mut self, _ len: usize) -> bool {
         if len > self.len && !self.try_reserve(len - self.len) {
             return false
@@ -1307,7 +1317,9 @@ impl<T> Box<T> {
         // The value leaves the allocation before it is freed, and the box
         // is gone.
         let value = unsafe { *self.ptr }
-        unsafe { dealloc(self.ptr) }
+        if size_of<T>() != 0 {
+            unsafe { dealloc(self.ptr) }
+        }
         forget(self)
         value
     }
@@ -1378,6 +1390,25 @@ pub fn try_alloc_bytes(_ len: usize) -> Option<*u8> {
     if len > MAX_ALLOCATION {
         return Option::None
     }
+    try_alloc_ptr(len)
+}
+
+#[cfg(target = "evm")]
+#[inline(always)]
+fn try_alloc_ptr(_ len: usize) -> Option<*u8> {
+    Option::Some(alloc_raw(len))
+}
+
+#[cfg(target = "native")]
+#[inline(always)]
+fn try_alloc_ptr(_ len: usize) -> Option<*u8> {
+    let ptr = try_alloc_raw(len)
+    if is_null(ptr) { Option::None } else { Option::Some(ptr) }
+}
+
+#[cfg(target = "wasm")]
+#[inline(always)]
+fn try_alloc_ptr(_ len: usize) -> Option<*u8> {
     let ptr = try_alloc_raw(len)
     if is_null(ptr) { Option::None } else { Option::Some(ptr) }
 }
@@ -1404,6 +1435,34 @@ unsafe fn realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> *u8 {
         panic_code(PANIC_OUT_OF_MEMORY)
     }
     realloc_raw(ptr, used, size)
+}
+
+/// Resizes the allocation at `ptr` to `size` bytes, keeping its first `used`
+/// bytes, or `None` when the native host cannot allocate. Its callers bound
+/// `size`.
+#[cfg(target = "evm")]
+#[inline(always)]
+unsafe fn try_realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> Option<*u8> {
+    Option::Some(unsafe { realloc_raw(ptr, used, size) })
+}
+
+/// Resizes the allocation at `ptr` to `size` bytes, keeping its first `used`
+/// bytes, or `None` when the native host cannot allocate. Its callers bound
+/// `size`.
+#[cfg(target = "native")]
+#[inline(always)]
+unsafe fn try_realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> Option<*u8> {
+    let resized = unsafe { try_realloc_raw(ptr, used, size) }
+    if is_null(resized) { Option::None } else { Option::Some(resized) }
+}
+
+/// Resizes the allocation at `ptr` to `size` bytes, keeping its first `used`
+/// bytes, or `None` when the host cannot allocate. Its callers bound `size`.
+#[cfg(target = "wasm")]
+#[inline(always)]
+unsafe fn try_realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> Option<*u8> {
+    let resized = unsafe { try_realloc_raw(ptr, used, size) }
+    if is_null(resized) { Option::None } else { Option::Some(resized) }
 }
 
 /// Allocates `len` bytes, without initializing them or bounding `len`. The
@@ -1540,9 +1599,13 @@ impl<T> Index<usize> for MemSlice<T> {
 impl<T> Drop for MemArray<T> {
     fn drop(own self) {
         // The array owns its elements and its allocation.
-        unsafe {
-            drop_in_place_n(self.ptr, self.len)
-            dealloc(self.ptr)
+        if self.len != 0 {
+            unsafe {
+                drop_in_place_n(self.ptr, self.len)
+                if size_of<T>() != 0 {
+                    dealloc(self.ptr)
+                }
+            }
         }
     }
 }
@@ -1551,21 +1614,29 @@ impl<T> Drop for MemVec<T> {
     fn drop(own self) {
         // The vector owns its elements in use and its allocation.
         unsafe {
-            drop_in_place_n(self.ptr, self.len)
-            dealloc(self.ptr)
+            if self.len != 0 {
+                drop_in_place_n(self.ptr, self.len)
+            }
+            if size_of<T>() != 0 && self.capacity != 0 {
+                dealloc(self.ptr)
+            }
         }
     }
 }
 
 impl Drop for MemBuffer {
     fn drop(own self) {
-        unsafe { dealloc(self.ptr) }
+        if self.capacity != 0 {
+            unsafe { dealloc(self.ptr) }
+        }
     }
 }
 
 impl<const N: usize> Drop for FixedMemBuffer<N> {
     fn drop(own self) {
-        unsafe { dealloc(self.ptr) }
+        if N != 0 {
+            unsafe { dealloc(self.ptr) }
+        }
     }
 }
 
@@ -1573,8 +1644,12 @@ impl<T> Drop for Box<T> {
     fn drop(own self) {
         // The box owns its value and the allocation.
         unsafe {
-            drop_in_place(self.ptr)
-            dealloc(self.ptr)
+            if needs_drop<T>() {
+                drop_in_place(self.ptr)
+            }
+            if size_of<T>() != 0 {
+                dealloc(self.ptr)
+            }
         }
     }
 }
