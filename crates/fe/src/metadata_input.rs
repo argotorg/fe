@@ -61,12 +61,23 @@ pub fn validate_metadata(metadata: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// A project materialized by [`reconstruct_project`].
+#[derive(Debug)]
+pub struct ReconstructedProject {
+    /// The root ingot directory.
+    pub root_dir: Utf8PathBuf,
+    /// Each `sources` key and the file it was written to.
+    pub source_files: Vec<(String, Utf8PathBuf)>,
+}
+
 /// Materialize a buildable project under `dest` from validated metadata: one
 /// directory per `settings.ingots[]` entry (root at `dest/<name>`, deps at
 /// `dest/<namespace>`), regenerating each `fe.toml` and writing every
-/// `sources` entry into its namespaced layout. Returns the root ingot
-/// directory.
-pub fn reconstruct_project(metadata: &Value, dest: &Utf8Path) -> Result<Utf8PathBuf, String> {
+/// `sources` entry into its namespaced layout.
+pub fn reconstruct_project(
+    metadata: &Value,
+    dest: &Utf8Path,
+) -> Result<ReconstructedProject, String> {
     let ingots = metadata["settings"]["ingots"]
         .as_array()
         .ok_or_else(|| "metadata is missing the `settings.ingots` array".to_string())?;
@@ -170,6 +181,7 @@ pub fn reconstruct_project(metadata: &Value, dest: &Utf8Path) -> Result<Utf8Path
     let sources = metadata["sources"]
         .as_object()
         .ok_or_else(|| "metadata is missing the `sources` object".to_string())?;
+    let mut source_files = Vec::with_capacity(sources.len());
     for (key, source) in sources {
         let content = source["content"]
             .as_str()
@@ -196,9 +208,13 @@ pub fn reconstruct_project(metadata: &Value, dest: &Utf8Path) -> Result<Utf8Path
         }
         fs::write(target.as_std_path(), content)
             .map_err(|err| format!("Failed to write {target}: {err}"))?;
+        source_files.push((key.clone(), target));
     }
 
-    Ok(dest.join(root_dir_name))
+    Ok(ReconstructedProject {
+        root_dir: dest.join(root_dir_name),
+        source_files,
+    })
 }
 
 /// Ingot names and namespaces become directory names and TOML string values,
@@ -265,6 +281,8 @@ fn checked_dependency_alias(alias: &str) -> Result<(), String> {
 fn checked_source_path(rel: &str) -> Result<(), String> {
     let valid = !rel.is_empty()
         && !rel.contains('\\')
+        // `C:x.fe` is relative, but joining it on Windows leaves the base.
+        && !rel.contains(':')
         && !Utf8Path::new(rel).is_absolute()
         && rel
             .split('/')
@@ -362,7 +380,9 @@ mod tests {
         metadata["settings"]["ingots"][0]["version"] = Value::Null;
         let temp = tempdir().expect("tempdir");
         let dest = Utf8Path::from_path(temp.path()).expect("utf8 tempdir");
-        let root_dir = reconstruct_project(&metadata, dest).expect("reconstruct");
+        let root_dir = reconstruct_project(&metadata, dest)
+            .expect("reconstruct")
+            .root_dir;
         assert_eq!(root_dir, dest.join("my_20project"));
         let toml = fs::read_to_string(root_dir.join("fe.toml").as_std_path()).expect("fe.toml");
         assert!(toml.contains("name = \"my_20project\""), "toml: {toml}");
@@ -388,7 +408,9 @@ mod tests {
         );
         let temp = tempdir().expect("tempdir");
         let dest = Utf8Path::from_path(temp.path()).expect("utf8 tempdir");
-        let root_dir = reconstruct_project(&metadata, dest).expect("reconstruct");
+        let root_dir = reconstruct_project(&metadata, dest)
+            .expect("reconstruct")
+            .root_dir;
         assert_eq!(root_dir, dest.join("app-root"));
         assert!(root_dir.join("fe.toml").is_file());
         assert!(dest.join("app/fe.toml").is_file());
