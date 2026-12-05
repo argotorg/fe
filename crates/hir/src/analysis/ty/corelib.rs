@@ -267,11 +267,22 @@ define_runtime_intrinsics! {
     Stop => (Std, ["evm", "ops", "stop"]),
     Panic => (Core, ["panic"]),
     PanicWithValue => (Core, ["panic_with_value"]),
+    PanicUnwrapErr => (Core, ["panic_unwrap_err"]),
     PanicCode => (Core, ["panic_code"]),
     Todo => (Core, ["todo"]),
     IntrinsicKeccak256 => (Core, ["intrinsic", "__keccak256"]),
     IntrinsicKeccakWords => (Core, ["intrinsic", "__keccak_words"]),
     Clear => (Core, ["intrinsic", "clear"]),
+}
+
+impl RuntimeBuiltinFuncKind {
+    /// Whether this is a panic with a payload value: `panic_with_value`, or
+    /// `panic_unwrap_err`, which `Result::unwrap` panics with. Both revert
+    /// with the payload's encoding and behave alike everywhere, except for
+    /// the trap a native target reports for a payload without an encoding.
+    pub fn is_panic_with_value(self) -> bool {
+        matches!(self, Self::PanicWithValue | Self::PanicUnwrapErr)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -334,7 +345,7 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(RuntimeBuiltinFuncKind::PanicCode) => {
             return Some(CtfeExternIntrinsic::Abort(AbortIntrinsic::PanicCode));
         }
-        Some(RuntimeBuiltinFuncKind::PanicWithValue) => {
+        Some(kind) if kind.is_panic_with_value() => {
             return Some(CtfeExternIntrinsic::Abort(AbortIntrinsic::PanicWithValue));
         }
         Some(RuntimeBuiltinFuncKind::Todo) => {

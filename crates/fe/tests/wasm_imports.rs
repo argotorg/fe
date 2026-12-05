@@ -1579,11 +1579,10 @@ fn a_module_that_can_panic_imports_the_revert_of_core_rt() {
             .map(|&(module, name, sig)| (module.to_string(), name.to_string(), sig.to_string()))
             .collect::<Vec<_>>()
     };
-    // A panic with a reachable constant code (`overflow`) passes constant data
-    // and needs no `abort`. A code that is a runtime value (`dynamic`) needs
-    // its data allocated, and `abort` for when that fails. At `-O2`,
-    // `abort_guard` proves `checked_double` cannot overflow and prunes the dead
-    // panic helper along with `__fe_revert`.
+    // Panics with either a constant code (when reachable) or a runtime code
+    // format into static data without allocating, so neither needs `abort`.
+    // Both import `__fe_revert`; at `-O2`, `abort_guard` proves `checked_double`
+    // cannot overflow and prunes the dead panic helper along with `__fe_revert`.
     let overflow = temp.path().join("overflow.fe");
     fs::write(
         &overflow,
@@ -1608,7 +1607,7 @@ fn a_module_that_can_panic_imports_the_revert_of_core_rt() {
             level,
             &temp.path().join(format!("dynamic{level}")),
         );
-        assert_eq!(revert_imports(&bytes), expected(2), "dynamic O{level}");
+        assert_eq!(revert_imports(&bytes), expected(1), "dynamic O{level}");
         let bytes = build("abort_guard", Flavour::Host, level, temp.path());
         let abort_guard_expected = if level == "0" {
             expected(1)

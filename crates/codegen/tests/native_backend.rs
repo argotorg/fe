@@ -66,13 +66,19 @@ fn native_modules_keep_only_the_runtime_functions_they_call() {
             "native_runtime_unused.fe",
             "pub fn main() -> i32 {\n    0\n}\n",
             &[][..],
-            &["declare external", "%report_"][..],
+            &[
+                "declare external",
+                "%report_",
+                "__fe_native_symtab",
+                "__fe_native_frame_pointer",
+                "__fe_panic_",
+            ][..],
         ),
         (
             "native_runtime_panics.fe",
             "use std::env::Args\npub fn main() -> i32 uses (args: Args) {\n    let argc: i32 = args.count().downcast_truncate()\n    argc + 1\n}\n",
             &["%report_panic(", "declare external %write("][..],
-            &["%dealloc(", "%free(", "__fe_revert"][..],
+            &["%malloc(", "%dealloc(", "%free(", "__fe_revert"][..],
         ),
     ] {
         let ir = with_top_mod_for_source(name, source, |db, top_mod| {
@@ -532,9 +538,34 @@ pub fn main() -> i32 {
     // A vector holds a pointer, and an element's address steps from it.
     assert!(ir.contains(" = {*i8, i64, i64};"), "{ir}");
     assert!(ir.contains(" = gep "), "{ir}");
-    // Only constants, such as null, become pointers from integers.
-    for line in ir.lines().filter(|line| line.contains("int_to_ptr")) {
-        assert!(!line.contains("int_to_ptr v"), "{line}\n{ir}");
+    // Only constants (such as null or `sym_addr` global symbols) become
+    // pointers from integers in user/memory-allocation functions; raw frame-pointer
+    // backtrace walking lives solely in `core::rt` panic reporting.
+    let mut in_backtrace_fn = false;
+    let mut sym_addr_vals = std::collections::HashSet::new();
+    for line in ir.lines() {
+        if let Some(sig) = line.strip_prefix("func ") {
+            sym_addr_vals.clear();
+            in_backtrace_fn = sig.contains("%report_")
+                || sig.contains("%enter_panic_guard(")
+                || sig.contains("push_backtrace(")
+                || sig.contains("%__fe_panic_");
+            continue;
+        }
+        if in_backtrace_fn {
+            continue;
+        }
+        if line.contains(" = sym_addr ")
+            && let Some((lhs, _)) = line.trim().split_once('.')
+        {
+            sym_addr_vals.insert(lhs.to_string());
+        }
+        if let Some((_, rhs)) = line.split_once("int_to_ptr ") {
+            let operand = rhs.split_whitespace().next().unwrap_or("");
+            if operand.starts_with('v') && !sym_addr_vals.contains(operand) {
+                panic!("unexpected integer-to-pointer cast `{line}`:\n{ir}");
+            }
+        }
     }
 }
 
@@ -695,6 +726,118 @@ fn native_exports_reject_symbols_and_values_c_cannot_share() {
             .expect_err("an export C cannot share should be rejected")
             .to_string();
         assert!(message.contains(error), "{source}\n{message}");
+    }
+}
+
+#[test]
+fn native_abort_splits_shared_panic_blocks_by_location_while_evm_shares_one() {
+    let native_source = r#"
+use std::env::Args
+
+fn two_overflows(_ x: u8) -> u8 {
+    let a = x + 1
+    a + 2
+}
+
+pub fn main() -> i32 uses (args: Args) {
+    let x: u8 = args.count().downcast_truncate()
+    two_overflows(x) as i32
+}
+"#;
+    let native_ir = with_top_mod_for_source("two_overflows.fe", native_source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("native IR should lower");
+    let helper_section = native_ir
+        .split("func private %two_overflows(")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfunc ").next())
+        .expect("missing two_overflows in IR");
+    assert_eq!(
+        helper_section.matches("call %report_panic ").count(),
+        2,
+        "native Abort should split panic blocks per source location:\n{helper_section}"
+    );
+
+    let evm_source = r#"
+msg CounterMsg {
+    #[selector = 1]
+    Bump { x: u8 } -> u8,
+}
+
+pub contract Counter {
+    recv CounterMsg {
+        Bump { x } -> u8 {
+            let a = x + 1
+            a + 2
+        }
+    }
+}
+"#;
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Evm);
+    let url = Url::parse("file:///two_overflows_evm.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url, Some(evm_source.to_string()));
+    let top_mod = db.top_mod(file);
+    let evm_ir = fe_codegen::emit_module_sonatina_ir(&db, top_mod).expect("EVM IR should lower");
+    let evm_helper = evm_ir
+        .split("func private %__Counter_recv_0_0(")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfunc ").next())
+        .expect("missing __Counter_recv_0_0 in EVM IR");
+    assert_eq!(
+        evm_helper.matches("evm_revert 0.i256 36.i256").count(),
+        1,
+        "EVM should still share one panic block for identical code in a function:\n{evm_helper}"
+    );
+}
+
+#[test]
+fn native_assert_with_message_uses_rodata_without_malloc() {
+    let source = r#"
+use std::env::Args
+
+pub fn main() -> i32 uses (args: Args) {
+    assert!(args.count() > 0, "impossible")
+    0
+}
+"#;
+    let ir = with_top_mod_for_source("const_assert.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("native assert should lower");
+    assert!(!ir.contains("%malloc("), "unexpected malloc in IR:\n{ir}");
+    assert!(
+        ir.contains("%report_revert("),
+        "missing report_revert:\n{ir}"
+    );
+}
+
+#[test]
+fn native_o2_folded_panic_drops_panic_state_globals() {
+    let source = r#"
+pub fn main() -> i32 {
+    let x: i32 = 1
+    let y = x + 2
+    if y != 3 {
+        core::panic()
+    }
+    0
+}
+"#;
+    let ir = with_top_mod_for_source("folded_panic_o2.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O2)
+    })
+    .expect("native O2 folded panic fixture should lower");
+    for dropped in ["__fe_panic_", "%report_", "__fe_native_symtab"] {
+        assert!(
+            !ir.contains(dropped),
+            "O2 folded panic unexpectedly kept `{dropped}`:\n{ir}"
+        );
     }
 }
 

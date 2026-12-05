@@ -1939,19 +1939,20 @@ impl<'db> SemanticInstance<'db> {
         let BodyOwner::Func(func, _) = self.key(db).owner(db) else {
             return false;
         };
-        matches!(
-            runtime_builtin_func_kind(db, func),
-            Some(
+        let Some(kind) = runtime_builtin_func_kind(db, func) else {
+            return false;
+        };
+        kind.is_panic_with_value()
+            || matches!(
+                kind,
                 RuntimeBuiltinFuncKind::ReturnData
                     | RuntimeBuiltinFuncKind::Revert
                     | RuntimeBuiltinFuncKind::RevertEmpty
                     | RuntimeBuiltinFuncKind::SelfDestruct
                     | RuntimeBuiltinFuncKind::Stop
                     | RuntimeBuiltinFuncKind::Panic
-                    | RuntimeBuiltinFuncKind::PanicWithValue
                     | RuntimeBuiltinFuncKind::Todo
             )
-        )
     }
 }
 
@@ -2046,7 +2047,8 @@ pub fn panic_payload_revert_key<'db>(
 }
 
 /// The type `callee` panics with, called from `instance`, that can't be
-/// revert data: in its own `panic_with_value`, or in any instance it calls.
+/// revert data: in its own `panic_with_value` or `panic_unwrap_err`, or in
+/// any instance it calls.
 fn unencodable_call_panic<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -2055,7 +2057,7 @@ fn unencodable_call_panic<'db>(
     let is_panic = matches!(
         callee.key.owner(db),
         BodyOwner::Func(func, _)
-            if runtime_builtin_func_kind(db, func) == Some(RuntimeBuiltinFuncKind::PanicWithValue)
+            if runtime_builtin_func_kind(db, func).is_some_and(RuntimeBuiltinFuncKind::is_panic_with_value)
     );
     if !is_panic {
         return unencodable_panic(db, SemanticInstance::new(db, callee.key));

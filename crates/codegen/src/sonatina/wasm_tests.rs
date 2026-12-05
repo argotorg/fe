@@ -8,12 +8,12 @@
 use driver::DriverDataBase;
 use mir::{TestFunc, build_wasm_test_runtime_package};
 use sonatina_codegen::Compile;
-use sonatina_ir::{Linkage, ir_writer::ModuleWriter};
+use sonatina_ir::{Linkage, ir_writer::ModuleWriter, isa::Isa};
 use sonatina_wasm::WasmBackend;
 
 use super::{
-    LowerError, ensure_module_sonatina_ir_valid, lower_runtime, remove_unreachable_functions,
-    to_sonatina_opt_level,
+    LowerError, ensure_module_sonatina_ir_valid, finalize_module_panic_state, lower_runtime,
+    remove_unreachable_functions, to_sonatina_opt_level,
     wasm::{create_wasm32_isa, lower_wasm_errors},
 };
 use crate::{
@@ -96,6 +96,7 @@ pub fn emit_test_wasm(
     let mut compile =
         Compile::new(module, WasmBackend::new()).with_opt_level(to_sonatina_opt_level(opt_level));
     compile.optimize();
+    finalize_module_panic_state(compile.module(), isa.inst_set())?;
     ensure_module_sonatina_ir_valid(compile.module())?;
     let ir = emit_ir.then(|| ModuleWriter::new(compile.module()).dump_string());
     let wasm = compile.compile().map_err(lower_wasm_errors)?.into_bytes();
