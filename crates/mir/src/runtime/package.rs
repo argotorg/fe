@@ -43,7 +43,7 @@ use crate::{
         RuntimeTypeEnv, provider_class_for_target_in_env, top_level_class_for_ty_in_env,
         validate_runtime_array_extents_in_env,
     },
-    runtime::object_name::{ObjectId, assign_object_names},
+    runtime::object_name::{ContractKey, ObjectId, assign_object_names},
     runtime::root_effects::{
         EntryEffectContext, entry_semantic_args_plan, target_root_provider_materialization,
     },
@@ -1634,10 +1634,12 @@ fn build_sectioned_package<'db>(
     let mut objects = object_specs
         .into_iter()
         .zip(object_names)
-        .map(|((_, sections), name)| {
+        .map(|((id, sections), name)| {
+            let contract = ContractKey::of_object(&id);
             make_runtime_object(
                 db,
                 name,
+                contract,
                 sections
                     .into_iter()
                     .map(|(section_name, entry_instance)| {
@@ -1716,7 +1718,12 @@ fn rewrite_object_embeds<'db>(
             section
         })
         .collect();
-    make_runtime_object(db, object.name(db).clone(), sections)
+    make_runtime_object(
+        db,
+        object.name(db).clone(),
+        object.contract(db).clone(),
+        sections,
+    )
 }
 
 fn resolve_code_regions<'db>(
@@ -2136,9 +2143,10 @@ fn visible_recv_arg_fields<'db>(
 fn make_runtime_object<'db>(
     db: &'db dyn MirDb,
     name: String,
+    contract: Option<ContractKey<'db>>,
     sections: Vec<RuntimeSection<'db>>,
 ) -> RuntimeObject<'db> {
-    RuntimeObject::new(db, name, sections)
+    RuntimeObject::new(db, name, contract, sections)
 }
 
 fn make_resolved_code_region<'db>(
@@ -3280,8 +3288,12 @@ fn deploys_both() uses (evm: mut Evm) {
         let [first, second] = package.objects(&db) else {
             panic!("expected two objects");
         };
-        let duplicate =
-            RuntimeObject::new(&db, first.name(&db).clone(), second.sections(&db).clone());
+        let duplicate = RuntimeObject::new(
+            &db,
+            first.name(&db).clone(),
+            None,
+            second.sections(&db).clone(),
+        );
         let objects = vec![*first, duplicate];
         let broken = RuntimePackage::new(
             &db,

@@ -119,10 +119,20 @@ fn sonatina_function_names(ir: &str) -> Vec<String> {
 fn observability_preserves_creation_and_runtime_bytecode(fixture: Fixture<&str>) {
     with_top_mod_for_source(&fixture, |db, top_mod| {
         for level in [OptLevel::O0, OptLevel::O2] {
-            let plain = fe_codegen::emit_module_sonatina_bytecode(db, top_mod, level, None)
-                .expect("ordinary bytecode compilation");
+            let plain = fe_codegen::emit_module_sonatina_bytecode(
+                db,
+                top_mod,
+                level,
+                None,
+                &Default::default(),
+            )
+            .expect("ordinary bytecode compilation");
             let observed = fe_codegen::emit_module_sonatina_bytecode_with_observability(
-                db, top_mod, level, None,
+                db,
+                top_mod,
+                level,
+                None,
+                &Default::default(),
             )
             .expect("observable bytecode compilation");
             assert!(!plain.is_empty());
@@ -380,8 +390,14 @@ fn folded_const_data_leaves_no_runtime_data(fixture: Fixture<&str>) {
     };
     with_top_mod_for_source(&fixture, |db, top_mod| {
         for level in [OptLevel::O0, OptLevel::O1, OptLevel::Os] {
-            let bytecode = fe_codegen::emit_module_sonatina_bytecode(db, top_mod, level, None)
-                .expect("bytecode should emit");
+            let bytecode = fe_codegen::emit_module_sonatina_bytecode(
+                db,
+                top_mod,
+                level,
+                None,
+                &Default::default(),
+            )
+            .expect("bytecode should emit");
             let runtime = &bytecode["Clamp"].runtime;
             // Every load of `LIMITS` folds, so its words have no reader.
             assert!(

@@ -128,6 +128,7 @@ pub fn compile_fe_sonatina_bytecode(
             ingot,
             OptLevel::O2,
             Some(&contract_name_owned),
+            &codegen::RuntimeTrailers::new(),
         )
         .map_err(|err| {
             format!(

@@ -150,6 +150,11 @@ pub struct SonatinaContractBytecode {
     pub runtime_observability: Option<SectionObservability>,
 }
 
+/// Bytes to place at the end of contracts' runtime code: the CBOR metadata
+/// hash that verifiers read. Keyed by contract rather than by object name,
+/// because a package may rename a contract of another ingot.
+pub type RuntimeTrailers<'db> = HashMap<mir::ContractKey<'db>, Vec<u8>>;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SonatinaTestOptions {
     pub emit_observability: bool,
@@ -202,10 +207,7 @@ fn debug_ensure_module_sonatina_ir_valid(module: &Module) -> Result<(), LowerErr
 const FE_EVM_FIXED_MEMORY_LIMIT: u32 = 0x40;
 
 fn ensure_module_sonatina_ir_valid(module: &Module) -> Result<(), LowerError> {
-    let mut cfg = VerifierConfig::for_level(VerificationLevel::Full);
-    if matches!(module.ctx.triple.architecture, Architecture::Evm) {
-        cfg = cfg.with_evm_fixed_memory_limit(FE_EVM_FIXED_MEMORY_LIMIT);
-    }
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
     let report = verify_module(module, &cfg);
     if report.has_errors() {
         return Err(LowerError::Internal(format_verification_report(
@@ -403,15 +405,15 @@ fn merged_section_observability<'db>(
                     merged.section.0
                 ))
             })?;
-        let expected_section_bytes =
-            embed_cursor
-                .checked_add(merged.embed_bytes)
-                .ok_or_else(|| {
-                    LowerError::Internal(format!(
-                        "observability section `{}` embed layout overflows",
-                        merged.section.0
-                    ))
-                })?;
+        let expected_section_bytes = embed_cursor
+            .checked_add(merged.embed_bytes)
+            .and_then(|bytes| bytes.checked_add(merged.trailer_bytes))
+            .ok_or_else(|| {
+                LowerError::Internal(format!(
+                    "observability section `{}` embed layout overflows",
+                    merged.section.0
+                ))
+            })?;
         if expected_section_bytes != merged.section_bytes {
             return Err(LowerError::Internal(format!(
                 "observability section `{}` layout describes {expected_section_bytes} bytes but reports {}",
@@ -468,10 +470,11 @@ fn merged_section_observability<'db>(
             path.remove(&embed_key);
         }
 
-        if embed_cursor != merged.section_bytes {
+        // The trailer follows the embeds.
+        if embed_cursor.checked_add(merged.trailer_bytes) != Some(merged.section_bytes) {
             return Err(LowerError::Internal(format!(
-                "observability section `{}` merged embeds end at {embed_cursor} but section size is {}",
-                merged.section.0, merged.section_bytes
+                "observability section `{}` merged embeds end at {embed_cursor}, with a {}-byte trailer, but section size is {}",
+                merged.section.0, merged.trailer_bytes, merged.section_bytes
             )));
         }
 
@@ -780,6 +783,7 @@ fn all_unmapped_observability(
         code_bytes,
         data_bytes: 0,
         embed_bytes: section_bytes.saturating_sub(code_bytes),
+        trailer_bytes: 0,
         mapped_code_bytes: 0,
         unmapped_code_bytes: code_bytes,
         unmapped_reason_coverage,
@@ -1215,8 +1219,14 @@ fn filter_runtime_package_to_root_objects<'db>(
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            (!sections.is_empty())
-                .then(|| mir::RuntimeObject::new(db, object.name(db).clone(), sections))
+            (!sections.is_empty()).then(|| {
+                mir::RuntimeObject::new(
+                    db,
+                    object.name(db).clone(),
+                    object.contract(db).clone(),
+                    sections,
+                )
+            })
         })
         .collect::<Vec<_>>();
     let function_set = reachable_functions(db, &objects);
@@ -1461,6 +1471,7 @@ fn emit_runtime_package_sonatina_bytecode_with_options(
     package: &RuntimePackage<'_>,
     opt_level: OptLevel,
     emit_observability: bool,
+    trailers: &RuntimeTrailers,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     ensure_runtime_package_has_roots(db, package, "Sonatina bytecode")?;
     let mut compiler = IsolatedObjectCompiler {
@@ -1468,6 +1479,7 @@ fn emit_runtime_package_sonatina_bytecode_with_options(
         package,
         opt_level,
         emit_observability,
+        trailers,
         compiled: HashMap::new(),
         trace_owner: None,
         trace_facts: BTreeMap::new(),
@@ -1501,6 +1513,7 @@ struct IsolatedObjectCompiler<'db, 'a> {
     package: &'a RuntimePackage<'db>,
     opt_level: OptLevel,
     emit_observability: bool,
+    trailers: &'a RuntimeTrailers<'db>,
     compiled: HashMap<String, ObjectArtifact>,
     trace_owner: Option<String>,
     trace_facts: BTreeMap<String, ObjectTrace>,
@@ -1701,12 +1714,19 @@ impl<'db> IsolatedObjectCompiler<'db, '_> {
         }
 
         let isolated = isolate_runtime_package_object(self.db, *self.package, object);
-        let module = lower_runtime::compile_runtime_package_sonatina_with_external_code(
+        let mut module = lower_runtime::compile_runtime_package_sonatina_with_external_code(
             self.db,
             &isolated,
             &external_code,
             self.trace_owner.is_some(),
         )?;
+        if let Some(trailer) = object
+            .contract(self.db)
+            .as_ref()
+            .and_then(|contract| self.trailers.get(contract))
+        {
+            add_runtime_trailer(&mut module, object_name, trailer)?;
+        }
         debug_ensure_module_sonatina_ir_valid(&module)?;
         // Each isolated module has its own IDs. Keep pre/post-opt facts and
         // instruction provenance under a distinct owner for that exact module.
@@ -1728,6 +1748,54 @@ impl<'db> IsolatedObjectCompiler<'db, '_> {
             trace,
         })
     }
+}
+
+/// Place `trailer` at the end of the runtime section of `object_name`.
+fn add_runtime_trailer(
+    module: &mut Module,
+    object_name: &str,
+    trailer: &[u8],
+) -> Result<(), LowerError> {
+    let ty = module
+        .ctx
+        .with_ty_store_mut(|store| store.make_array(sonatina_ir::Type::I8, trailer.len()));
+    let init = sonatina_ir::global_variable::GvInitializer::make_array(
+        trailer
+            .iter()
+            .map(|byte| {
+                sonatina_ir::global_variable::GvInitializer::make_imm(sonatina_ir::Immediate::I8(
+                    *byte as i8,
+                ))
+            })
+            .collect(),
+    );
+    let gv = module.ctx.with_gv_store_mut(|store| {
+        store.make_gv(sonatina_ir::global_variable::GlobalVariableData::constant(
+            format!("{object_name}__trailer"),
+            ty,
+            sonatina_ir::Linkage::Private,
+            init,
+        ))
+    });
+    let runtime = section_name_for_runtime(&mir::RuntimeSectionName::Runtime);
+    let section = module
+        .objects
+        .get_mut(object_name)
+        .and_then(|object| {
+            object
+                .sections
+                .iter_mut()
+                .find(|section| section.name == runtime)
+        })
+        .ok_or_else(|| {
+            LowerError::Internal(format!(
+                "object `{object_name}` has no runtime section for its trailer"
+            ))
+        })?;
+    section
+        .directives
+        .push(sonatina_ir::object::Directive::Trailer(gv));
+    Ok(())
 }
 
 /// Optimizes and compiles a lowered object, adding its post-optimization
@@ -1768,6 +1836,7 @@ pub(crate) fn emit_runtime_package_sonatina_bytecode_with_trace(
     package: &RuntimePackage<'_>,
     opt_level: OptLevel,
     trace_owner: &str,
+    trailers: &RuntimeTrailers,
 ) -> Result<BTreeMap<String, TracedContractBytecode>, LowerError> {
     ensure_runtime_package_has_roots(db, package, "Sonatina bytecode")?;
     let mut compiler = IsolatedObjectCompiler {
@@ -1775,6 +1844,7 @@ pub(crate) fn emit_runtime_package_sonatina_bytecode_with_trace(
         package,
         opt_level,
         emit_observability: true,
+        trailers,
         compiled: HashMap::new(),
         trace_owner: Some(trace_owner.to_string()),
         trace_facts: BTreeMap::new(),
@@ -1967,22 +2037,6 @@ fn root_contract_bytecode<'db>(
     .checked(object_name, emit_observability)
 }
 
-pub fn emit_runtime_package_sonatina_bytecode(
-    db: &DriverDataBase,
-    package: &RuntimePackage<'_>,
-    opt_level: OptLevel,
-) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_runtime_package_sonatina_bytecode_with_options(db, package, opt_level, false)
-}
-
-pub fn emit_runtime_package_sonatina_bytecode_with_observability(
-    db: &DriverDataBase,
-    package: &RuntimePackage<'_>,
-    opt_level: OptLevel,
-) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_runtime_package_sonatina_bytecode_with_options(db, package, opt_level, true)
-}
-
 pub fn emit_module_sonatina_ir(
     db: &DriverDataBase,
     top_mod: TopLevelMod<'_>,
@@ -2056,10 +2110,11 @@ pub fn emit_module_sonatina_bytecode(
     top_mod: TopLevelMod<'_>,
     opt_level: OptLevel,
     contract: Option<&str>,
+    trailers: &RuntimeTrailers,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     let package = build_runtime_package(db, top_mod)?;
     let package = select_runtime_package_contract(db, package, contract)?;
-    emit_runtime_package_sonatina_bytecode(db, &package, opt_level)
+    emit_runtime_package_sonatina_bytecode_with_options(db, &package, opt_level, false, trailers)
 }
 
 pub fn emit_module_sonatina_bytecode_with_observability(
@@ -2067,10 +2122,11 @@ pub fn emit_module_sonatina_bytecode_with_observability(
     top_mod: TopLevelMod<'_>,
     opt_level: OptLevel,
     contract: Option<&str>,
+    trailers: &RuntimeTrailers,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     let package = build_runtime_package(db, top_mod)?;
     let package = select_runtime_package_contract(db, package, contract)?;
-    emit_runtime_package_sonatina_bytecode_with_observability(db, &package, opt_level)
+    emit_runtime_package_sonatina_bytecode_with_options(db, &package, opt_level, true, trailers)
 }
 
 pub fn emit_ingot_sonatina_bytecode(
@@ -2078,8 +2134,9 @@ pub fn emit_ingot_sonatina_bytecode(
     ingot: Ingot<'_>,
     opt_level: OptLevel,
     contract: Option<&str>,
+    trailers: &RuntimeTrailers,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_ingot_sonatina_bytecode_with_options(db, ingot, opt_level, contract, false)
+    emit_ingot_sonatina_bytecode_with_options(db, ingot, opt_level, contract, false, trailers)
 }
 
 pub fn emit_ingot_sonatina_bytecode_with_observability(
@@ -2087,8 +2144,9 @@ pub fn emit_ingot_sonatina_bytecode_with_observability(
     ingot: Ingot<'_>,
     opt_level: OptLevel,
     contract: Option<&str>,
+    trailers: &RuntimeTrailers,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_ingot_sonatina_bytecode_with_options(db, ingot, opt_level, contract, true)
+    emit_ingot_sonatina_bytecode_with_options(db, ingot, opt_level, contract, true, trailers)
 }
 
 fn emit_ingot_sonatina_bytecode_with_options(
@@ -2097,6 +2155,7 @@ fn emit_ingot_sonatina_bytecode_with_options(
     opt_level: OptLevel,
     contract: Option<&str>,
     emit_observability: bool,
+    trailers: &RuntimeTrailers,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     let mut outputs = BTreeMap::new();
     for package in select_ingot_runtime_packages(db, ingot, contract)? {
@@ -2105,6 +2164,7 @@ fn emit_ingot_sonatina_bytecode_with_options(
             &package,
             opt_level,
             emit_observability,
+            trailers,
         )? {
             if outputs.insert(name.clone(), bytecode).is_some() {
                 return Err(LowerError::Internal(format!(
@@ -2125,12 +2185,15 @@ fn emit_ingot_sonatina_bytecode_with_options(
 
 /// Compile the tests of `top_mods` whose names contain `filter` into one
 /// object, or `None` when there is no such test.
+/// `trailers` end the runtime code of the contracts that tests deploy, so
+/// that they deploy the code `fe build` writes.
 pub fn emit_test_suite_sonatina(
     db: &DriverDataBase,
     top_mods: &[TopLevelMod<'_>],
     opt_level: OptLevel,
     options: SonatinaTestOptions,
     filter: Option<&str>,
+    trailers: &RuntimeTrailers,
 ) -> Result<Option<TestSuiteOutput>, LowerError> {
     let package = build_test_runtime_package(db, top_mods, filter)?;
     let Some(&object) = package.root_objects(db).first() else {
@@ -2171,6 +2234,7 @@ pub fn emit_test_suite_sonatina(
         package: &package,
         opt_level,
         emit_observability: options.emit_observability,
+        trailers,
         compiled: HashMap::new(),
         trace_owner: None,
         trace_facts: BTreeMap::new(),
@@ -2356,6 +2420,7 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
             code_bytes: 0,
             data_bytes: 0,
             embed_bytes: section_bytes,
+            trailer_bytes: 0,
             mapped_code_bytes: 0,
             unmapped_code_bytes: 0,
             unmapped_reason_coverage: Default::default(),
@@ -2476,6 +2541,7 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
             bytes: Vec::new(),
             symtab: Default::default(),
             observability: Some(test_embed_observability(0, &[])),
+            lowering: None,
         };
         let symbol_id = SymbolId::Embed(EmbedSymbol::from("embedded".to_string()));
         let err = required_embed_symbol(&section_artifact, &symbol_id, &embed_key, "embedded")
@@ -2522,6 +2588,7 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
             bytes: vec![0; 12],
             symtab,
             observability: Some(test_embed_observability(4, &[])),
+            lowering: None,
         };
         let err = required_embed_symbol_at(
             &artifact,
@@ -2569,8 +2636,14 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
             .get(&db, &file_url)
             .expect("file should be loaded");
         let top_mod = db.top_mod(file);
-        let bytecode = emit_module_sonatina_bytecode(&db, top_mod, OptLevel::O0, Some("Foo"))
-            .expect("selected contract should compile");
+        let bytecode = emit_module_sonatina_bytecode(
+            &db,
+            top_mod,
+            OptLevel::O0,
+            Some("Foo"),
+            &RuntimeTrailers::new(),
+        )
+        .expect("selected contract should compile");
         let keys = bytecode.keys().map(String::as_str).collect::<Vec<_>>();
 
         assert_eq!(
@@ -2935,6 +3008,7 @@ fn roundtrip() {
             OptLevel::O0,
             SonatinaTestOptions::default(),
             None,
+            &RuntimeTrailers::new(),
         )
         .expect(
             "if branches that both return should lower without empty unreachable Sonatina blocks",
