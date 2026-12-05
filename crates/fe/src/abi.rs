@@ -533,7 +533,8 @@ fn reverted_error_struct<'db>(
         return None;
     };
     if Some(func) != error_func
-        && runtime_builtin_func_kind(db, func) != Some(RuntimeBuiltinFuncKind::PanicWithValue)
+        && !runtime_builtin_func_kind(db, func)
+            .is_some_and(RuntimeBuiltinFuncKind::is_panic_with_value)
     {
         return None;
     }

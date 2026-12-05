@@ -444,7 +444,7 @@ fn runtime_terminator_display(terminator: &RTerminator<'_>) -> String {
         RTerminator::RevertEmpty => "revert_empty".to_string(),
         RTerminator::Panic { code } => format!("panic {code:?}"),
         RTerminator::SelfDestruct { beneficiary } => format!("selfdestruct {beneficiary:?}"),
-        RTerminator::Trap => "trap".to_string(),
+        RTerminator::Trap(kind) => format!("trap({})", kind.as_str()),
         RTerminator::Return(value) => format!("return {value:?}"),
         RTerminator::Yield { value, resume } => {
             format!("yield {value:?}, resume bb{}", resume.index())
@@ -578,7 +578,7 @@ fn terminator_edges(from: RBlockId, terminator: &RTerminator<'_>) -> Vec<Runtime
         | RTerminator::RevertEmpty
         | RTerminator::Panic { .. }
         | RTerminator::SelfDestruct { .. }
-        | RTerminator::Trap
+        | RTerminator::Trap(_)
         | RTerminator::Return(_)
         | RTerminator::Stop => Vec::new(),
     }

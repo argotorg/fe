@@ -48,6 +48,29 @@ fn build(source: &Path, out: &Path, level: &str, extra: &[&str]) -> Output {
     result
 }
 
+fn assert_panicked_header_and_frames(
+    stderr: &[u8],
+    header_prefix: &str,
+    header_suffix: &str,
+    expected_frames: &[&str],
+) {
+    let text = String::from_utf8_lossy(stderr);
+    let (header, bt) = text
+        .split_once("\nstack backtrace:\n")
+        .unwrap_or_else(|| panic!("expected `\\nstack backtrace:\\n` in stderr:\n{text}"));
+    assert!(
+        header.starts_with(header_prefix) && header.ends_with(header_suffix),
+        "expected header `{header_prefix}...{header_suffix}`, got:\n{header}\nfull stderr:\n{text}"
+    );
+    let mut search_from = 0usize;
+    for frame in expected_frames {
+        let rel = bt[search_from..].find(frame).unwrap_or_else(|| {
+            panic!("expected frame `{frame}` after byte {search_from} in backtrace:\n{text}")
+        });
+        search_from += rel + frame.len();
+    }
+}
+
 #[test]
 fn native_usize_and_pointers_are_64_bits() {
     let temp = tempdir().unwrap();
@@ -64,9 +87,15 @@ fn native_usize_and_pointers_are_64_bits() {
             Some(libc::SIGABRT),
             "O{level}: {overflow:?}"
         );
-        assert_eq!(
-            overflow.stderr, b"panicked: arithmetic overflow\n",
-            "O{level}: {overflow:?}"
+        assert_panicked_header_and_frames(
+            &overflow.stderr,
+            "panicked at word_widths.fe:17:",
+            ": arithmetic overflow",
+            if level == "0" {
+                &["__fe_native_main", "main"]
+            } else {
+                &["main"]
+            },
         );
     }
 }
@@ -85,10 +114,11 @@ fn native_reverts_report_their_data_in_hex() {
                 .output()
                 .unwrap();
             let digits: String = (0..len).map(|byte| format!("{byte:02x}")).collect();
-            assert_eq!(
-                String::from_utf8_lossy(&result.stderr),
-                format!("panicked: reverted with 0x{digits}\n"),
-                "O{level}/{len}"
+            assert_panicked_header_and_frames(
+                &result.stderr,
+                "panicked at ",
+                &format!(": reverted with 0x{digits}"),
+                &["__fe_native_main", "main"],
             );
         }
     }
@@ -209,9 +239,15 @@ fn native_allocations_the_host_cannot_make_run_out_of_memory() {
             Some(libc::SIGABRT),
             "O{level}: {result:?}"
         );
-        assert_eq!(
-            result.stderr, b"panicked: out of memory\n",
-            "O{level}: {result:?}"
+        assert_panicked_header_and_frames(
+            &result.stderr,
+            "panicked at core/src/",
+            ": out of memory",
+            if level == "0" {
+                &["__fe_native_main", "main"]
+            } else {
+                &["main"]
+            },
         );
     }
 }
@@ -221,14 +257,20 @@ fn native_panics_report_on_stderr_after_flushing_stdout() {
     let temp = tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native/panics.fe");
     let reports = [
-        "panicked\n",
-        "panicked: index out of bounds\n",
-        "panicked: arithmetic overflow\n",
-        "panicked: custom message\n",
-        "panicked: reverted with 0x4e487b710000000000000000000000000000000000000000000000000000000000000077\n",
-        "panicked: division by zero\n",
-        "panicked: reverted without data\n",
-        "panicked: index out of bounds\n",
+        ("panicked at panics.fe:10:", ": explicit panic"),
+        ("panicked at panics.fe:13:", ": index out of bounds"),
+        ("panicked at panics.fe:17:", ": arithmetic overflow"),
+        ("panicked at panics.fe:20:", ": custom message"),
+        (
+            "panicked at panics.fe:23:",
+            ": reverted with 0x4e487b710000000000000000000000000000000000000000000000000000000000000077",
+        ),
+        ("panicked at panics.fe:26:", ": division by zero"),
+        (
+            "panicked at std/src/evm/effects.fe:",
+            ": reverted without data",
+        ),
+        ("panicked at panics.fe:33:", ": index out of bounds"),
     ];
     for level in ["0", "1", "2"] {
         let out = temp.path().join(format!("out-{level}"));
@@ -236,7 +278,7 @@ fn native_panics_report_on_stderr_after_flushing_stdout() {
         let executable = out.join("panics");
         let result = Command::new(&executable).output().unwrap();
         assert!(result.status.success(), "O{level}: {result:?}");
-        for (kind, report) in reports.iter().enumerate() {
+        for (kind, (prefix, suffix)) in reports.iter().enumerate() {
             // Piped stdout is fully buffered; the panic flushes it.
             let result = Command::new(&executable)
                 .args(vec!["x"; kind + 1])
@@ -248,11 +290,12 @@ fn native_panics_report_on_stderr_after_flushing_stdout() {
                 "O{level}/{kind}: {result:?}"
             );
             assert_eq!(result.stdout, b"A\n", "O{level}/{kind}: {result:?}");
-            assert_eq!(
-                String::from_utf8_lossy(&result.stderr),
-                *report,
-                "O{level}/{kind}"
-            );
+            let expected_frames: &[&str] = match (kind, level) {
+                (6, "0") => &["revert_empty", "__fe_native_main", "main"],
+                (_, "0") => &["__fe_native_main", "main"],
+                _ => &["main"],
+            };
+            assert_panicked_header_and_frames(&result.stderr, prefix, suffix, expected_frames);
         }
     }
 }
@@ -2133,9 +2176,11 @@ fn native_static_libraries_link_into_c_programs() {
                 "O{level} {form}: {panicked:?}"
             );
             assert_eq!(panicked.stdout, b"42 zzz\n", "O{level} {form}");
-            assert_eq!(
-                panicked.stderr, b"panicked: arithmetic overflow\n",
-                "O{level} {form}"
+            assert_panicked_header_and_frames(
+                &panicked.stderr,
+                "panicked at ",
+                ": arithmetic overflow",
+                &["add"],
             );
         }
     }
@@ -2409,7 +2454,16 @@ pub fn main() -> i32 {
             Some(libc::SIGABRT),
             "O{level}: {result:?}"
         );
-        assert_eq!(result.stderr, b"hi\npanicked\n", "O{level}: {result:?}");
+        assert_panicked_header_and_frames(
+            &result.stderr,
+            "hi\npanicked at shared.fe:22:",
+            ": explicit panic",
+            if level == "0" {
+                &["__fe_native_main", "main"]
+            } else {
+                &["main"]
+            },
+        );
     }
 }
 
@@ -2536,26 +2590,39 @@ pub fn main() -> i32 uses (args: Args) {
 #[test]
 fn native_extern_declarations_must_not_name_compiler_symbols() {
     let temp = tempdir().unwrap();
-    let source = temp.path().join("reserved.fe");
-    fs::write(
-        &source,
-        "extern {\n    fn __fe_revert(_ data: *u8, _ len: usize)\n}\npub fn main() -> i32 {\n    unsafe { __fe_revert(core::ptr::alloc_bytes(1), 0) }\n    core::panic()\n}\n",
-    )
-    .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_fe"))
-        .args(["build", "--backend", "native", "--out-dir"])
-        .arg(temp.path().join("out"))
-        .arg(&source)
-        .output()
-        .unwrap();
-    let output = String::from_utf8_lossy(&result.stderr);
-    assert!(!result.status.success(), "{result:?}");
-    assert!(
-        output.contains(
-            "extern symbol `__fe_revert` is reserved: symbols starting with `__fe_` are the compiler's"
+    for (name, sig, call) in [
+        (
+            "__fe_revert",
+            "(_ data: *u8, _ len: usize)",
+            "unsafe { __fe_revert(core::ptr::alloc_bytes(1), 0) }\n    core::panic()",
         ),
-        "{output}"
-    );
+        (
+            "__fe_panic_buf",
+            "() -> *u8",
+            "let _ = unsafe { __fe_panic_buf() }\n    0",
+        ),
+    ] {
+        let source = temp.path().join(format!("reserved_{name}.fe"));
+        fs::write(
+            &source,
+            format!("extern {{\n    fn {name}{sig}\n}}\npub fn main() -> i32 {{\n    {call}\n}}\n"),
+        )
+        .unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_fe"))
+            .args(["build", "--backend", "native", "--out-dir"])
+            .arg(temp.path().join(format!("out_{name}")))
+            .arg(&source)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{name}: {result:?}");
+        assert!(
+            output.contains(&format!(
+                "extern symbol `{name}` is reserved: symbols starting with `__fe_` are the compiler's"
+            )),
+            "{name}: {output}"
+        );
+    }
 }
 
 #[test]
@@ -2592,9 +2659,15 @@ fn native_memory_copy_checks_native_ranges_and_ignores_empty_addresses() {
                     Some(libc::SIGABRT),
                     "{name}/O{level}: {result:?}"
                 );
-                assert_eq!(
-                    result.stderr, b"panicked: reverted without data\n",
-                    "{name}/O{level}: {result:?}"
+                assert_panicked_header_and_frames(
+                    &result.stderr,
+                    "panicked at ",
+                    ": reverted without data",
+                    if level == "0" {
+                        &["__fe_native_main", "main"]
+                    } else {
+                        &["main"]
+                    },
                 );
             }
         }
@@ -3974,9 +4047,22 @@ fn fallible(_ ok: bool) -> Result<PlainError, i32> {
     if ok { Result::Ok(0) } else { Result::Err(PlainError::Oops) }
 }
 
+fn fail_ref() -> Result<PlainError, ref u64> {
+    Result::Err(PlainError::Oops)
+}
+
 pub fn main() -> i32 uses (args: Args, fs: mut Fs) {
     if args.count() == 3 {
         let _ = fs.read("/no/such/file").unwrap()
+    }
+    if args.count() == 4 {
+        core::panic_with_value(PlainError::Oops)
+    }
+    if args.count() == 5 {
+        let run = || {
+            let _ = fail_ref().unwrap()
+        }
+        run()
     }
     fallible(args.count() == 1).unwrap()
 }
@@ -3989,16 +4075,43 @@ pub fn main() -> i32 uses (args: Args, fs: mut Fs) {
         let exe = out.join("unwrap");
         let ok = Command::new(&exe).output().unwrap();
         assert!(ok.status.success(), "O{level}: {ok:?}");
-        for args in [&["plain"][..], &["io", "error"]] {
+        for (args, loc_prefix, reason_suffix) in [
+            (
+                &["plain"][..],
+                "panicked at core/src/result.fe:",
+                ": unwrapped an Err value",
+            ),
+            (
+                &["io", "error"][..],
+                "panicked at core/src/result.fe:",
+                ": unwrapped an Err value",
+            ),
+            (
+                &["direct", "panic", "value"][..],
+                "panicked at unwrap.fe:",
+                ": explicit panic",
+            ),
+            (
+                &["closure", "sum", "shape", "unwrap"][..],
+                "panicked at unwrap.fe:",
+                ": unwrapped an Err value",
+            ),
+        ] {
             let result = Command::new(&exe).args(args).output().unwrap();
             assert_eq!(
                 result.status.signal(),
                 Some(libc::SIGABRT),
                 "O{level} {args:?}: {result:?}"
             );
-            assert_eq!(
-                result.stderr, b"panicked\n",
-                "O{level} {args:?}: {result:?}"
+            assert_panicked_header_and_frames(
+                &result.stderr,
+                loc_prefix,
+                reason_suffix,
+                if level == "0" {
+                    &["__fe_native_main", "main"]
+                } else {
+                    &["main"]
+                },
             );
         }
     }
@@ -4077,6 +4190,321 @@ fn native_stack_buffer_uses_zero_heap_allocations() {
             "allocations=0 releases=0 resizes=0\n",
             "O{level}"
         );
+    }
+}
+
+#[test]
+fn native_multi_frame_backtraces_and_source_locations() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("backtrace.fe");
+    fs::write(
+        &source,
+        r#"
+use std::env::Args
+use std::io::Stdout
+
+enum PlainError { Oops }
+
+fn fail_unwrap() -> i32 {
+    let err: Result<PlainError, i32> = Result::Err(PlainError::Oops)
+    err.unwrap()
+}
+
+#[inline(never)]
+fn inner(_ mode: usize, _ extra: u8) -> i32 uses (out: mut Stdout) {
+    println!("inner")
+    if mode == 1 {
+        core::panic()
+    }
+    if mode == 2 {
+        core::todo()
+    }
+    if mode == 3 {
+        assert!(false)
+    }
+    if mode == 4 {
+        assert!(false, "bad state")
+    }
+    if mode == 5 {
+        return fail_unwrap()
+    }
+    if mode == 6 {
+        let x: u8 = 255
+        return (x + extra) as i32
+    }
+    if mode == 7 {
+        let denom: usize = mode - 7
+        return (10 / denom).downcast_truncate()
+    }
+    if mode == 8 {
+        let arr: [u8; 2] = [10, 20]
+        return arr[mode] as i32
+    }
+    0
+}
+
+#[inline(never)]
+fn middle(_ mode: usize, _ extra: u8) -> i32 uses (out: mut Stdout) {
+    println!("middle")
+    let res = inner(mode, extra)
+    res + 1
+}
+
+#[inline(never)]
+fn outer(_ mode: usize, _ extra: u8) -> i32 uses (out: mut Stdout) {
+    println!("outer")
+    let res = middle(mode, extra)
+    res + 2
+}
+
+pub fn main() -> i32 uses (out: mut Stdout, args: Args) {
+    let mode = args.count() - 1
+    let extra: u8 = if mode == 6 { 1 } else { 0 }
+    let _ = outer(mode, extra)
+    0
+}
+"#,
+    )
+    .unwrap();
+    let cases = [
+        ("backtrace.fe:16:", ": explicit panic"),
+        ("backtrace.fe:19:", ": not yet implemented"),
+        ("backtrace.fe:22:", ": assertion failed"),
+        ("backtrace.fe:25:", ": bad state"),
+        ("core/src/result.fe:", ": unwrapped an Err value"),
+        ("backtrace.fe:32:", ": arithmetic overflow"),
+        ("backtrace.fe:36:", ": division by zero"),
+        ("backtrace.fe:40:", ": index out of bounds"),
+    ];
+    for level in ["0", "2"] {
+        let out = temp.path().join(format!("out-{level}"));
+        build(&source, &out, level, &[]);
+        let exe = out.join("backtrace");
+        let expected_frames: &[&str] = if level == "0" {
+            &["inner", "middle", "outer", "__fe_native_main", "main"]
+        } else {
+            &["inner", "middle", "outer", "main"]
+        };
+        for (idx, (loc_prefix, reason_suffix)) in cases.iter().enumerate() {
+            let result = Command::new(&exe)
+                .args(vec!["x"; idx + 1])
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.signal(),
+                Some(libc::SIGABRT),
+                "O{level} case {idx}: {result:?}"
+            );
+            assert_panicked_header_and_frames(
+                &result.stderr,
+                &format!("panicked at {loc_prefix}"),
+                reason_suffix,
+                expected_frames,
+            );
+        }
+    }
+}
+
+#[test]
+fn native_real_oom_reports_location_and_backtrace() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("real_oom.fe");
+    fs::write(
+        &source,
+        r#"
+use core::ptr
+
+#[unsafe(export)]
+pub fn malloc(_ size: usize) -> *u8 {
+    let null: usize = 0
+    null as *u8
+}
+
+fn allocate_buffer() -> *u8 {
+    ptr::alloc_bytes(64)
+}
+
+pub fn main() -> i32 {
+    let p = allocate_buffer()
+    unsafe { *p = 1 }
+    0
+}
+"#,
+    )
+    .unwrap();
+    for level in ["0", "2"] {
+        let out = temp.path().join(format!("out-{level}"));
+        build(&source, &out, level, &[]);
+        let result = Command::new(out.join("real_oom")).output().unwrap();
+        assert_eq!(
+            result.status.signal(),
+            Some(libc::SIGABRT),
+            "O{level}: {result:?}"
+        );
+        assert_panicked_header_and_frames(
+            &result.stderr,
+            "panicked at core/src/",
+            ": out of memory",
+            if level == "0" {
+                &["__fe_native_main", "main"]
+            } else {
+                &["main"]
+            },
+        );
+    }
+}
+
+#[test]
+fn native_staticlib_linked_from_stripped_c_fomit_frame_pointer() {
+    let temp = tempdir().unwrap();
+    let fe_source = temp.path().join("libpanic.fe");
+    fs::write(
+        &fe_source,
+        r#"
+#[inline(never)]
+fn fe_helper(_ x: u32) -> u32 {
+    if x > 5 {
+        core::todo()
+    }
+    x + 1
+}
+
+#[unsafe(export)]
+pub fn fe_entry(_ x: u32) -> u32 {
+    fe_helper(x)
+}
+"#,
+    )
+    .unwrap();
+    let c_harness = temp.path().join("main.c");
+    fs::write(
+        &c_harness,
+        r#"
+#include <stdint.h>
+extern uint32_t fe_entry(uint32_t x);
+__attribute__((noinline)) static uint32_t c_caller(uint32_t x) {
+    return fe_entry(x);
+}
+int main(int argc, char **argv) {
+    (void)argv;
+    return c_caller((uint32_t)argc) == 0 ? 1 : 0;
+}
+"#,
+    )
+    .unwrap();
+    test_utils::skip_crash_reports();
+    for level in ["0", "2"] {
+        let out = temp.path().join(format!("out-{level}"));
+        let built = Command::new(env!("CARGO_BIN_EXE_fe"))
+            .args([
+                "build",
+                "--backend",
+                "native",
+                "--emit",
+                "staticlib",
+                "-O",
+                level,
+            ])
+            .arg("--out-dir")
+            .arg(&out)
+            .arg(&fe_source)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "O{level}: {built:?}");
+        let lib = out.join("liblibpanic.a");
+        assert!(lib.is_file(), "missing staticlib {lib:?}");
+        let exe = out.join("c_linked");
+        let link = Command::new("cc")
+            .args([
+                "-std=c11",
+                "-O2",
+                "-fomit-frame-pointer",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ])
+            .arg(&c_harness)
+            .arg(&lib)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "O{level}: {}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let strip = Command::new("strip").arg(&exe).output().unwrap();
+        assert!(strip.status.success(), "strip failed: {strip:?}");
+
+        let ok = Command::new(&exe).output().unwrap();
+        assert!(ok.status.success(), "O{level}: {ok:?}");
+
+        let panicked = Command::new(&exe)
+            .args(["1", "2", "3", "4", "5", "6"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            panicked.status.signal(),
+            Some(libc::SIGABRT),
+            "O{level}: {panicked:?}"
+        );
+        assert_panicked_header_and_frames(
+            &panicked.stderr,
+            "panicked at libpanic.fe:5:",
+            ": not yet implemented",
+            &["fe_helper", "fe_entry"],
+        );
+    }
+}
+
+#[test]
+fn native_fe_test_trap_reports_location_and_backtrace() {
+    let temp = tempdir().unwrap();
+    let source = temp.path().join("trap_report.fe");
+    fs::write(
+        &source,
+        r#"
+fn helper_todo() {
+    core::todo()
+}
+
+#[test]
+fn hits_todo() {
+    helper_todo()
+}
+
+#[test(should_revert)]
+fn trap_is_not_revert() {
+    core::panic()
+}
+"#,
+    )
+    .unwrap();
+    test_utils::skip_crash_reports();
+    for level in ["0", "2"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_fe"))
+            .args(["test", "--backend", "native", "-O", level])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "O{level}: {result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.contains("0 passed; 2 failed"), "O{level}:\n{stdout}");
+        assert!(
+            stdout.contains("panicked at trap_report.fe:3:"),
+            "O{level}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(": not yet implemented"),
+            "O{level}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("panicked at trap_report.fe:13:")
+                && stdout.contains(": explicit panic"),
+            "O{level}:\n{stdout}"
+        );
+        assert!(stdout.contains("stack backtrace:"), "O{level}:\n{stdout}");
     }
 }
 

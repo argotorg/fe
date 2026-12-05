@@ -394,23 +394,25 @@ impl<'db> TyChecker<'db> {
     }
 
     /// The core function `unwrap` of the `Option` or `Result` `sum_ty` panics
-    /// with on its empty variant: `panic`, or `panic_with_value` of the error.
+    /// with on its empty variant: `panic`, or `panic_unwrap_err` of the error.
     fn sum_shape_panic(&mut self, sum_ty: TyId<'db>, span: DynLazySpan<'db>) -> Callable<'db> {
         let kind = sum_kind(self.db, self.env.scope(), sum_ty)
             .expect("a sum shape is an `Option` or a `Result`");
+        // `panic_unwrap_err` is `pub(ingot)`, and resolves from any scope
+        // here: resolving a library path doesn't check visibility.
         let path = match kind {
             SumKind::Option => "core::panic",
-            SumKind::Result => "core::panic_with_value",
+            SumKind::Result => "core::panic_unwrap_err",
         };
         let func = resolve_lib_func_path(self.db, self.env.scope(), path)
-            .expect("core declares `panic` and `panic_with_value`");
+            .expect("core declares `panic` and `panic_unwrap_err`");
         let func_ty = self.instantiate_to_term(TyId::func(self.db, CallableDef::Func(func)));
         let callable = Callable::new(self.db, func_ty, span, None)
             .unwrap_or_else(|_| panic!("`{path}` is callable"));
         if kind == SumKind::Result {
             self.table
                 .unify(callable.generic_args()[0], sum_ty.generic_args(self.db)[0])
-                .expect("`panic_with_value` takes any error");
+                .expect("`panic_unwrap_err` takes any error");
         }
         callable
     }

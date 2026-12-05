@@ -1677,6 +1677,27 @@ pub enum RStmt<'db> {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TrapKind {
+    Panic,
+    Todo,
+    UnwrapErr,
+    IndexOutOfBounds,
+    Unreachable,
+}
+
+impl TrapKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Panic => "panic",
+            Self::Todo => "todo",
+            Self::UnwrapErr => "unwrap_err",
+            Self::IndexOutOfBounds => "index_out_of_bounds",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum RTerminator<'db> {
     Goto(RBlockId),
@@ -1720,7 +1741,7 @@ pub enum RTerminator<'db> {
     SelfDestruct {
         beneficiary: RValueId,
     },
-    Trap,
+    Trap(TrapKind),
     Return(Option<RValueId>),
     /// A projection grants `value` to its caller; the caller's `End` of the
     /// session resumes at `resume`, which runs the slide and returns.
@@ -2156,7 +2177,7 @@ macro_rules! walks {
                     | Self::Revert { offset, len } => vec![offset, len],
                     Self::Goto(_)
                     | Self::RevertEmpty
-                    | Self::Trap
+                    | Self::Trap(_)
                     | Self::Return(None)
                     | Self::Yield { value: None, .. }
                     | Self::Stop => Vec::new(),
@@ -2186,7 +2207,7 @@ macro_rules! walks {
                     | Self::RevertEmpty
                     | Self::Panic { .. }
                     | Self::SelfDestruct { .. }
-                    | Self::Trap
+                    | Self::Trap(_)
                     | Self::Return(_)
                     | Self::Stop => Vec::new(),
                 }

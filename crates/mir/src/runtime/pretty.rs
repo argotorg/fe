@@ -654,7 +654,7 @@ fn format_terminator<'db>(db: &'db dyn MirDb, term: &RTerminator<'db>) -> String
         RTerminator::SelfDestruct { beneficiary } => {
             format!("selfdestruct {}", format_local_id(*beneficiary))
         }
-        RTerminator::Trap => "trap".to_string(),
+        RTerminator::Trap(kind) => format!("trap({})", kind.as_str()),
         RTerminator::Return(value) => value
             .map(|value| format!("return {}", format_local_id(value)))
             .unwrap_or_else(|| "return".to_string()),

@@ -45,7 +45,7 @@ use crate::{
         RuntimeBody, RuntimeBuiltin, RuntimeCarrier, RuntimeClass, RuntimeCodeRegion,
         RuntimeExitBehavior, RuntimeInterfaceSignature, RuntimeLocalRoot, RuntimePlace,
         RuntimeProviderBinding, RuntimeProviderBindingId, ScalarClass, ScalarRepr, ScalarRole,
-        VariantId,
+        TrapKind, VariantId,
         code_region::runtime_code_region_for_semantic_ref,
         layout_utils::RuntimeMemoryLayout,
         package::{LowerError, generated_call_error, runtime_instance_for_semantic},
@@ -3147,7 +3147,7 @@ impl<'db> RmirEmitter<'db> {
         );
         // No index is below zero, so the check always fails.
         if len == 0 {
-            self.set_terminator(bb, RTerminator::Trap);
+            self.set_terminator(bb, RTerminator::Trap(TrapKind::IndexOutOfBounds));
         }
     }
 
@@ -3206,12 +3206,19 @@ impl<'db> RmirEmitter<'db> {
         let call_input_plan =
             compile_call_input_plan_for_semantic(self.db, semantic, &[], &mut boundary_sites);
         let (args, _) = self.lower_visible_call_args(bb, args, &call_input_plan);
-        if kind == RuntimeBuiltinFuncKind::PanicWithValue {
+        if kind.is_panic_with_value() {
             let &[payload_ty] = semantic.key(self.db).subst(self.db).generic_args(self.db) else {
                 return None;
             };
+            // `Result::unwrap` panics through its own intrinsic, so a native
+            // trap can tell an unwrapped `Err` from an explicit panic.
+            let trap = if kind == RuntimeBuiltinFuncKind::PanicUnwrapErr {
+                TrapKind::UnwrapErr
+            } else {
+                TrapKind::Panic
+            };
             // A zero-sized payload is erased, and passes no argument.
-            return Some(self.lower_panic_with_value(bb, payload_ty, args.first().copied()));
+            return Some(self.lower_panic_with_value(bb, payload_ty, args.first().copied(), trap));
         }
         if kind == RuntimeBuiltinFuncKind::PanicCode {
             let [code] = args.as_slice() else {
@@ -3343,11 +3350,14 @@ impl<'db> RmirEmitter<'db> {
         self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased)
     }
 
+    /// Panics with `value`, a `payload_ty`: reverts with its encoding, or,
+    /// natively, where it has none, traps as `trap`.
     fn lower_panic_with_value(
         &mut self,
         bb: RBlockId,
         payload_ty: TyId<'db>,
         value: Option<RLocalId>,
+        trap: TrapKind,
     ) -> RLocalId {
         let impl_env = self.current_semantic_key().impl_env(self.db);
         // On EVM, admission rejects a payload without an encoding.
@@ -3359,7 +3369,7 @@ impl<'db> RmirEmitter<'db> {
         )
         .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, error)));
         let Some(revert) = revert else {
-            self.set_terminator(bb, RTerminator::Trap);
+            self.set_terminator(bb, RTerminator::Trap(trap));
             return self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased);
         };
         let revert = runtime_instance_for_semantic(self.db, SemanticInstance::new(self.db, revert));
@@ -4306,17 +4316,20 @@ impl<'db> RmirEmitter<'db> {
                 let [] = args else { return None };
                 LoweredBuiltinCall::Terminator(RTerminator::Stop)
             }
-            RuntimeBuiltinFuncKind::Panic | RuntimeBuiltinFuncKind::Todo => {
+            RuntimeBuiltinFuncKind::Panic => {
                 let [] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::Trap)
+                LoweredBuiltinCall::Terminator(RTerminator::Trap(TrapKind::Panic))
             }
-            RuntimeBuiltinFuncKind::PanicWithValue => {
-                let [_value] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::Trap)
+            RuntimeBuiltinFuncKind::Todo => {
+                let [] = args else { return None };
+                LoweredBuiltinCall::Terminator(RTerminator::Trap(TrapKind::Todo))
             }
-            // Lowered with its payload in `lower_panic_code`, by
-            // `lower_clear`, as nothing, and as a constant.
-            RuntimeBuiltinFuncKind::PanicCode
+            // Lowered with its payload in `lower_panic_with_value` and
+            // `lower_panic_code`, by `lower_clear`, as nothing, and as a
+            // constant.
+            RuntimeBuiltinFuncKind::PanicWithValue
+            | RuntimeBuiltinFuncKind::PanicUnwrapErr
+            | RuntimeBuiltinFuncKind::PanicCode
             | RuntimeBuiltinFuncKind::Clear
             | RuntimeBuiltinFuncKind::Forget
             | RuntimeBuiltinFuncKind::NeedsDrop => return None,
