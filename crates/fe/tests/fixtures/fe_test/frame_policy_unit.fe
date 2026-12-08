@@ -1,0 +1,99 @@
+// A validation policy is a function over `TxView`, so it runs with no virtual
+// machine and no frame transaction: the test provides a view of its own with
+// `with (TxView = ..)`. `owner_signed` is the policy of the account in
+// `cli_output/frame_tx/pq_wallet.fe`, copied unchanged.
+use std::evm::Address
+use std::evm::frame::{Claim, Grant, LeanSphincs, Msg, SphincsKey, TxView, Verifier, proves}
+
+pub fn owner_signed(_ pk: SphincsKey) -> bool uses (tx: TxView) {
+    proves<LeanSphincs>(key: pk, message: Msg::SigHash)
+}
+
+// A transaction whose signature hash is `hash` and which proves exactly one
+// claim: the leanSPHINCS verifier accepted a proof for `proven_key` over the
+// signature hash. A claim whose message is the explicit word `hash` is the same
+// claim.
+struct FakeTx { hash: u256, proven_key: u256 }
+
+impl TxView for FakeTx {
+    fn sig_hash(self) -> u256 {
+        self.hash
+    }
+    fn sender(self) -> Address {
+        Address::zero()
+    }
+    fn max_fee(self) -> u256 {
+        0
+    }
+    fn frame_count(self) -> u256 {
+        0
+    }
+    fn current(self) -> u256 {
+        0
+    }
+    fn frame_mode(self, _ i: u256) -> u256 {
+        0
+    }
+    fn frame_target(self, _ i: u256) -> Address {
+        Address::zero()
+    }
+    fn frame_scope(self, _ i: u256) -> u256 {
+        0
+    }
+    fn frame_value(self, _ i: u256) -> u256 {
+        0
+    }
+    fn frame_word(self, _ i: u256, offset: u256) -> u256 {
+        0
+    }
+    fn this_address(self) -> Address {
+        Address::zero()
+    }
+    fn has_claim(self, _ c: Claim) -> bool {
+        let message_is_the_hash = match c.message() {
+            Msg::SigHash => true,
+            Msg::Explicit(word) => word == self.hash,
+        }
+        c.verifier().word() == LeanSphincs::ADDRESS
+            && c.key() == self.proven_key
+            && message_is_the_hash
+    }
+}
+
+#[test]
+fn owner_signature_approves() {
+    let tx = FakeTx { hash: 1, proven_key: 7 }
+    let granted = with (TxView = tx) {
+        Grant::all_if(owner_signed(SphincsKey { word: 7 }))
+    }
+    assert(granted == Grant::both())
+}
+
+#[test]
+fn other_key_does_not() {
+    let tx = FakeTx { hash: 1, proven_key: 7 }
+    let granted = with (TxView = tx) {
+        Grant::all_if(owner_signed(SphincsKey { word: 8 }))
+    }
+    assert(granted == Grant::none())
+}
+
+#[test]
+fn explicit_hash_is_the_same_claim() {
+    let tx = FakeTx { hash: 1, proven_key: 7 }
+    assert(
+        with (TxView = tx) {
+            proves<LeanSphincs>(key: SphincsKey { word: 7 }, message: Msg::Explicit(1))
+        },
+    )
+}
+
+#[test]
+fn zero_is_not_the_signature_hash() {
+    let tx = FakeTx { hash: 1, proven_key: 7 }
+    assert(
+        !with (TxView = tx) {
+            proves<LeanSphincs>(key: SphincsKey { word: 7 }, message: Msg::Explicit(0))
+        },
+    )
+}
