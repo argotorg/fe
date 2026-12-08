@@ -4010,6 +4010,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "for_mut_index_base",
     "forward_delegatecall",
     "forwarded_projection_spaces",
+    "frame_self_call",
     "gcd",
     "generated_type_param_names",
     "immutable_aggregate_forwarding",
@@ -6051,4 +6052,93 @@ fn test_cli_build_frame_account_e2e_emits_the_frame_opcodes() {
             "runtime bytecode should hold {count} {name} ({opcode:#x}): {runtime_hex}"
         );
     }
+}
+
+fn pq_wallet_fixture() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/frame_tx/pq_wallet.fe")
+}
+
+#[test]
+fn test_cli_build_pq_wallet_for_bogota() {
+    let fixture_path = pq_wallet_fixture();
+    let fixture_path_str = fixture_path.to_str().expect("fixture path utf8");
+
+    let temp = tempdir().expect("tempdir");
+    let out_dir = temp.path().join("out");
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+
+    let (output, exit_code) = run_fe_main(&[
+        "build",
+        "--evm-version",
+        "bogota",
+        "--emit",
+        "runtime-bytecode",
+        "--contract",
+        "PqWallet",
+        "--optimize",
+        "2",
+        "--out-dir",
+        out_dir_str.as_str(),
+        fixture_path_str,
+    ]);
+    assert_eq!(exit_code, 0, "fe build failed:\n{output}");
+
+    let runtime_hex = fs::read_to_string(out_dir.join("PqWallet.runtime.bin"))
+        .expect("read runtime bytecode");
+    let runtime_hex = runtime_hex.trim().to_string();
+    let runtime = hex::decode(&runtime_hex).expect("runtime bytecode is hex");
+    let opcodes = evm_opcodes(&runtime);
+    // The entry check reads CALLER; validation reads the frame through TXPARAM
+    // and FRAMEPARAM, asks HASCLAIM for the owner's claim, and ends in APPROVE.
+    for (opcode, name) in [
+        (0x33, "CALLER"),
+        (0xb0, "TXPARAM"),
+        (0xb3, "FRAMEPARAM"),
+        (0xb4, "HASCLAIM"),
+        (0xaa, "APPROVE"),
+    ] {
+        assert!(
+            opcodes.iter().any(|(_, found)| *found == opcode),
+            "runtime bytecode should hold {name} ({opcode:#x}): {runtime_hex}"
+        );
+    }
+    // The bytecode is pinned: the next stage runs exactly these bytes.
+    snap_test!(
+        runtime_hex,
+        fixture_path
+            .with_file_name("pq_wallet_runtime_bytecode")
+            .to_str()
+            .expect("snapshot path utf8")
+    );
+}
+
+#[test]
+fn test_cli_build_pq_wallet_needs_bogota() {
+    let fixture_path = pq_wallet_fixture();
+    let fixture_path_str = fixture_path.to_str().expect("fixture path utf8");
+
+    let temp = tempdir().expect("tempdir");
+    let out_dir = temp.path().join("out");
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+
+    let (output, exit_code) = run_fe_main(&[
+        "build",
+        "--emit",
+        "runtime-bytecode",
+        "--contract",
+        "PqWallet",
+        "--out-dir",
+        out_dir_str.as_str(),
+        fixture_path_str,
+    ]);
+    assert_ne!(exit_code, 0, "fe build should fail:\n{output}");
+    assert!(
+        output.contains("bogota"),
+        "the error should name the required fork:\n{output}"
+    );
+    assert!(
+        !out_dir.join("PqWallet.runtime.bin").exists(),
+        "a failed build wrote bytecode"
+    );
 }
