@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/checked_overflowing.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {i8, i1};
 type @layout_3 = {i64, i1};
