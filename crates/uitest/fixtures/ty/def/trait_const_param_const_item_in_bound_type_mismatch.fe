@@ -1,0 +1,22 @@
+// A bound writes `{ C + 1 }` where a `usize` is expected, and `C` is a `u8`,
+// while a const parameter is typed by an associated type of an earlier
+// parameter. The mismatch is reported for every kind of owner, as it must not
+// be evaluated as a `usize` while the parameters settle; that made them differ
+// on every pass until the compiler gave up. `A` not found is a follow-on.
+const C: u8 = 1
+
+trait H<const K: usize> {
+    type A
+}
+
+trait OnTrait<T: H<{ C + 1 }, A = u8>, const M: T::A> {}
+
+struct OnStruct<T: H<{ C + 1 }, A = u8>, const M: T::A> {}
+
+enum OnEnum<T: H<{ C + 1 }, A = u8>, const M: T::A> {
+    Only,
+}
+
+fn on_fn<T: H<{ C + 1 }, A = u8>, const M: T::A>() {}
+
+type OnAlias<T: H<{ C + 1 }, A = u8>, const M: T::A> = T

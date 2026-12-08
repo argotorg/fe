@@ -1934,7 +1934,13 @@ pub(crate) fn evaluate_const_ty<'db>(
     // type). Only materialize it where the body can observe the capture.
     let capture_cell = OnceCell::new();
     let capture_subst = || capture_cell.get_or_init(|| capture.complete(db)).as_ref();
-    let has_captures = || capture_subst().is_some_and(|subst| !subst.values().is_empty());
+    // Whether the body can observe a capture does not depend on the formals
+    // being settled: asking `complete` would read them.
+    let has_captures = || match &capture {
+        ConstCaptureEnv::Empty => false,
+        ConstCaptureEnv::Identity(domain) => domain.has_formals(db),
+        ConstCaptureEnv::Bound(subst) => !subst.values().is_empty(),
+    };
 
     let Partial::Present(expr) = body.expr(db).data(db, body) else {
         return ConstTyId::invalid(db, InvalidCause::ParseError);
@@ -3272,10 +3278,20 @@ impl<'db> ConstCaptureEnv<'db> {
 
     /// The semantic substitution a captured body is evaluated under.
     pub(crate) fn generic_subst(&self, db: &'db dyn HirAnalysisDb) -> GenericSubst<'db> {
-        self.complete(db).map_or_else(
-            || GenericSubst::none(db),
-            |subst| GenericSubst::complete(db, subst),
-        )
+        // An identity capture of formals that a cycle has not settled yet is not
+        // recorded: they stand for answers still to come.
+        self.complete(db)
+            .filter(|subst| {
+                !matches!(self, Self::Identity(_))
+                    || !subst.values().iter().any(|formal| {
+                        matches!(formal.data(db), TyData::ConstTy(ct)
+                            if ct.ty(db).invalid_cause(db) == Some(InvalidCause::CycleRecovery))
+                    })
+            })
+            .map_or_else(
+                || GenericSubst::none(db),
+                |subst| GenericSubst::complete(db, subst),
+            )
     }
 
     /// Folds a bound capture's range values. Identity captures keep their

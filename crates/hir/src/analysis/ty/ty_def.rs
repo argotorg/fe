@@ -1744,6 +1744,11 @@ pub enum InvalidCause<'db> {
 
     RecursiveConstParamTy,
 
+    /// Marks a const parameter type that is still unknown during cycle recovery.
+    /// Lowered types can carry this marker in their assumptions. The marker
+    /// itself emits no diagnostic.
+    CycleRecovery,
+
     /// The given type doesn't match the expected const type.
     ConstTyMismatch {
         expected: TyId<'db>,
@@ -2071,6 +2076,7 @@ impl InvalidCause<'_> {
             | InvalidCause::TooManyGenericArgs { .. }
             | InvalidCause::InvalidConstParamTy
             | InvalidCause::RecursiveConstParamTy
+            | InvalidCause::CycleRecovery
             | InvalidCause::ParseError
             | InvalidCause::Other => format!("{self:?}"),
 
