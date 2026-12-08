@@ -1,0 +1,7 @@
+// Mistake 7: a grant without a VERIFY context. `deliver` is a method of the
+// context, not of `Grant`.
+use std::evm::frame::Grant
+
+fn approve_all() {
+    Grant::both().deliver()
+}
