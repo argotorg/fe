@@ -905,6 +905,14 @@ fn final_call_site_data_cycle_initial<'db>(
     }
 }
 
+fn call_site_finalization_diagnostic_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    instance: SemanticInstance<'db>,
+) -> Option<SemanticDiagnosticId<'db>> {
+    provisional_call_site_diagnostic(db, instance)
+}
+
 fn call_sites_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
@@ -1227,7 +1235,9 @@ impl<'db> SemanticInstance<'db> {
         final_call_site_data(db, self).for_loop_call_sites.clone()
     }
 
-    #[salsa::tracked(returns(copy))]
+    // This is `final_call_site_data`'s diagnostic, and it recovers from a
+    // cycle the same way.
+    #[salsa::tracked(returns(copy), cycle_initial=call_site_finalization_diagnostic_cycle_initial)]
     pub fn call_site_finalization_diagnostic(
         self,
         db: &'db dyn HirAnalysisDb,
