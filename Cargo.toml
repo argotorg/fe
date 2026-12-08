@@ -65,6 +65,20 @@ sonatina-wasm = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5
 sonatina-verifier = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
 sonatina-sp1 = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
 
+# Draft arrangement: build against the Sonatina draft branch that adds the
+# Bogota (EIP-8141, EIP-8298) instructions. To be replaced by a revision bump
+# of the pinned Sonatina once the draft is published.
+[patch."https://github.com/sbillig/sonatina"]
+sonatina-ir = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+sonatina-triple = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+sonatina-codegen = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+sonatina-cranelift = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+sonatina-wasm = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+sonatina-verifier = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+sonatina-sp1 = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+sonatina-macros = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+sonatina-parser = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+
 [profile.dev]
 # Set to 0 to make the build faster and debugging more difficult.
 debug = 0
