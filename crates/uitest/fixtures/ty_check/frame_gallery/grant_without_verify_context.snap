@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/frame_gallery/grant_without_verify_context.fe
+---
+error[2-0010]: no method named `deliver` found for struct `Grant`
+  ┌─ grant_without_verify_context.fe:6:19
+  │
+6 │     Grant::both().deliver()
+  │                   ^^^^^^^ method not found in `Grant`
