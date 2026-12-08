@@ -2069,41 +2069,8 @@ fn collect_written<'db>(
                         self.entries.push(WrittenEntry::ConstBodies(bodies));
                     }
                 }
-                // What a path requires is read from the resolutions its
-                // lowering used for its segments. A path of two or more
-                // segments passes through types that its lowering does not
-                // hold. A one-segment path lowers to what it resolves to, and
-                // its arguments are written types or anonymous constants of
-                // their own, so it requires no more than the bounds of the
-                // alias it may name: its own last resolution, the one its
-                // lowering kept. An alias's arguments are checked after
-                // expansion or as constants (`written_const_args`).
-                let (ty, resolutions) = match hir_ty.data(db) {
-                    TypeKind::Path(Partial::Present(path)) => {
-                        let (ty, resolutions) = lower_hir_ty_with_resolutions(
-                            db,
-                            hir_ty,
-                            scope,
-                            assumptions,
-                            position,
-                            ConstBodyLowering::Eager,
-                        );
-                        let resolutions = if path.len(db) > 1 {
-                            resolutions
-                        } else {
-                            let own = resolutions
-                                .into_iter()
-                                .rfind(|(resolved, _)| resolved == path);
-                            own.into_iter().collect()
-                        };
-                        (ty, resolutions)
-                    }
-                    _ => (lower_hir_ty(db, hir_ty, scope, assumptions), Vec::new()),
-                };
-                let mut requirements = PathRequirements::default();
-                for (_, res) in &resolutions {
-                    requirements.add(db, res);
-                }
+                let (ty, requirements) =
+                    lower_hir_ty_with_requirements(db, hir_ty, scope, assumptions, position);
                 ((!ty.has_invalid(db)).then_some(ty), requirements)
             } else {
                 (None, PathRequirements::default())
@@ -2142,6 +2109,69 @@ fn collect_written<'db>(
     collector.entries
 }
 
+/// Lowers `hir_ty` in `position` and collects the path requirements its
+/// resolution imposes.
+///
+/// What a path requires is read from the resolutions its lowering used for its
+/// segments. A path of two or more segments passes through types that its
+/// lowering does not hold. A one-segment path lowers to what it resolves to,
+/// and its arguments are written types or anonymous constants of their own, so
+/// it requires no more than the bounds of the alias it may name: its own last
+/// resolution, the one its lowering kept. An alias's arguments are checked
+/// after expansion or as constants (`written_const_args`).
+fn lower_hir_ty_with_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    hir_ty: crate::hir_def::TypeId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    position: TypePosition,
+) -> (TyId<'db>, PathRequirements<'db>) {
+    use crate::hir_def::TypeKind;
+    let (ty, resolutions) = match hir_ty.data(db) {
+        TypeKind::Path(Partial::Present(path)) => {
+            let (ty, resolutions) = lower_hir_ty_with_resolutions(
+                db,
+                hir_ty,
+                scope,
+                assumptions,
+                position,
+                ConstBodyLowering::Eager,
+            );
+            let resolutions = if path.len(db) > 1 {
+                resolutions
+            } else {
+                let own = resolutions
+                    .into_iter()
+                    .rfind(|(resolved, _)| resolved == path);
+                own.into_iter().collect()
+            };
+            (ty, resolutions)
+        }
+        _ => (
+            match position {
+                TypePosition::Type => lower_hir_ty(db, hir_ty, scope, assumptions),
+                TypePosition::GenericArg => {
+                    lower_hir_ty_with_resolutions(
+                        db,
+                        hir_ty,
+                        scope,
+                        assumptions,
+                        TypePosition::GenericArg,
+                        ConstBodyLowering::Eager,
+                    )
+                    .0
+                }
+            },
+            Vec::new(),
+        ),
+    };
+    let mut requirements = PathRequirements::default();
+    for (_, res) in &resolutions {
+        requirements.add(db, res);
+    }
+    (ty, requirements)
+}
+
 /// The unmet requirements of the types and anonymous constants written in
 /// `item` itself (`written_types`), each reported where it is written. A
 /// type's nested types are checked first. A failure one of them reported
@@ -2164,51 +2194,31 @@ fn written_type_check_query<'db>(
     let solve_cx = |scope| {
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enclosing_item(db, scope)))
     };
-    let ill_formed_diag = |span: &DynLazySpan<'db>, wf| match wf {
-        WellFormedness::IllFormed { goal, subgoal } => Some(FuncBodyDiag::Ty(
-            TraitConstraintDiag::TraitBoundNotSat {
-                span: span.clone(),
-                primary_goal: goal,
-                unsat_subgoal: subgoal,
-                required_by: None,
-            }
-            .into(),
-        )),
-        WellFormedness::WellFormed => None,
-    };
     let mut diags = Vec::new();
-    // The failing application and alias bound each entry reported, if any.
+    // The failing application each entry reported, if any.
     let mut reported: Vec<Option<TyId<'db>>> = Vec::with_capacity(entries.len());
-    let mut reported_bounds: Vec<Option<TraitInstId<'db>>> = Vec::with_capacity(entries.len());
     for entry in entries {
         // A use of an alias meets the bounds of its parameters, as a use of a
-        // struct does. Its requirements are checked once they hold.
-        let (report, bound) = match entry {
-            WrittenEntry::Projection(_) => (None, None),
+        // struct does (`written_bound_failures`). Its requirements are checked
+        // once they hold.
+        let report = match entry {
+            WrittenEntry::Projection(_) => None,
             WrittenEntry::ConstBodies(bodies) => {
                 for &(body, expected) in bodies {
                     diags.extend(anon_const_position_check(db, body, expected).diags);
                 }
-                (None, None)
+                None
             }
             WrittenEntry::Type(written) => {
-                let nested_bounds: FxHashSet<_> = reported_bounds[written.nested_from..]
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .collect();
-                let unmet_bound = written
-                    .requirements
-                    .bounds
-                    .iter()
-                    .filter(|bound| !nested_bounds.contains(bound))
-                    .find_map(|&bound| {
-                        let wf = check_goals_wf(db, solve_cx(written.scope), &[bound]);
-                        Some((bound, ill_formed_diag(&written.span, wf)?))
-                    });
-                if let Some((bound, diag)) = unmet_bound {
-                    diags.push(diag);
-                    (None, Some(bound))
+                let has_unmet_bound = !written.requirements.bounds.is_empty()
+                    && !check_goals_wf(
+                        db,
+                        solve_cx(written.scope),
+                        &written.requirements.bounds,
+                    )
+                    .is_wf();
+                if has_unmet_bound {
+                    None
                 } else {
                     let nested: FxHashSet<_> = reported[written.nested_from..]
                         .iter()
@@ -2227,7 +2237,7 @@ fn written_type_check_query<'db>(
                                     check_path_application(db, application, written.scope, &nested)
                                 })
                         });
-                    let report = unmet.map(|unmet| {
+                    unmet.map(|unmet| {
                         diags.push(unmet_requirement_diag(
                             written.span.clone(),
                             unmet.predicate,
@@ -2235,13 +2245,11 @@ fn written_type_check_query<'db>(
                             None,
                         ));
                         unmet.ty
-                    });
-                    (report, None)
+                    })
                 }
             }
         };
         reported.push(report);
-        reported_bounds.push(bound);
     }
     diags
 }
@@ -2338,38 +2346,52 @@ pub(super) fn written_bound_failures<'db>(
             continue;
         }
         let (assumptions, solve_cx) = env(written.scope);
-        let ty = match written.position {
-            TypePosition::Type => lower_hir_ty(db, written.hir_ty, written.scope, assumptions),
-            TypePosition::GenericArg => lower_hir_ty_with_resolutions(
-                db,
-                written.hir_ty,
-                written.scope,
-                assumptions,
-                TypePosition::GenericArg,
-                ConstBodyLowering::Eager,
-            )
-            .0,
-        };
-        // A partial application's bounds are those of the type it is applied
-        // in. A shape, such as `D::Step<ref>`, is checked like a type.
-        let checked = !ty.has_invalid(db)
-            && !matches!(ty.kind(db), Kind::Abs(_))
-            && !(ty.has_projection(db)
-                && normalize_ty(db, ty, written.scope, assumptions).has_invalid(db));
-        let failure = match checked.then(|| check_ty_wf(db, solve_cx, ty)) {
-            Some(WellFormedness::IllFormed { goal, subgoal }) => {
-                Some(TraitConstraintDiag::TraitBoundNotSat {
-                    span: written.span.clone(),
-                    primary_goal: goal,
-                    unsat_subgoal: subgoal,
-                    required_by: None,
-                })
+        let (ty, requirements) = lower_hir_ty_with_requirements(
+            db,
+            written.hir_ty,
+            written.scope,
+            assumptions,
+            written.position,
+        );
+        let alias_failure = requirements.bounds.iter().find_map(|&bound| {
+            match check_goals_wf(db, solve_cx, &[bound]) {
+                WellFormedness::IllFormed { goal, subgoal } => {
+                    Some(TraitConstraintDiag::TraitBoundNotSat {
+                        span: written.span.clone(),
+                        primary_goal: goal,
+                        unsat_subgoal: subgoal,
+                        required_by: None,
+                    })
+                }
+                WellFormedness::WellFormed => None,
             }
-            _ => None,
-        };
+        });
+        let failure = alias_failure.or_else(|| {
+            // A partial application's bounds are those of the type it is applied
+            // in. A shape, such as `D::Step<ref>`, is checked like a type.
+            let checked = !ty.has_invalid(db)
+                && !matches!(ty.kind(db), Kind::Abs(_))
+                && !(ty.has_projection(db)
+                    && normalize_ty(db, ty, written.scope, assumptions).has_invalid(db));
+            match checked.then(|| check_ty_wf(db, solve_cx, ty)) {
+                Some(WellFormedness::IllFormed { goal, subgoal }) => {
+                    Some(TraitConstraintDiag::TraitBoundNotSat {
+                        span: written.span.clone(),
+                        primary_goal: goal,
+                        unsat_subgoal: subgoal,
+                        required_by: None,
+                    })
+                }
+                _ => None,
+            }
+        });
         // Not every error makes a type invalid, as a function named as a type
-        // doesn't.
+        // doesn't. Const-like generic arguments cannot be checked via
+        // `check_written_ty` because it lowers in `TypePosition::Type`.
+        let is_const_generic_arg = written.position == TypePosition::GenericArg
+            && matches!(ty.data(db), TyData::ConstTy(_));
         let has_error = failure.is_some()
+            && !is_const_generic_arg
             && written.ty_span.clone().is_some_and(|span| {
                 !check_written_ty(
                     db,
