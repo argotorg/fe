@@ -1,0 +1,15 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/frame_gallery/shape_two_handler_frames.fe
+---
+error[8-0093]: const requirement is not satisfied
+    ┌─ shape_two_handler_frames.fe:8:14
+    │
+  8 │     let _v = frame::enter_verify<TwoHandlers>()
+    │              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ condition could not be established; the predicate must be a well-formed, evaluable bool
+    │
+    ┌─ src/evm/frame.fe:532:32
+    │
+532 │ uses (entry: FrameEntry) where S::WELL_FORMED
+    │                                -------------- required by this predicate

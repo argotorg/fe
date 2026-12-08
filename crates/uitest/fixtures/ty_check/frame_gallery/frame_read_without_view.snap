@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/frame_gallery/frame_read_without_view.fe
+---
+error[8-0036]: missing effect `TxView` required by `owner_signed`
+   ┌─ frame_read_without_view.fe:19:13
+   │
+19 │             owner_signed(SphincsKey { word: pk })
+   │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `owner_signed` requires effect `TxView` to be in scope
+   │
+   = require it in this function's signature with `uses (tx: TxView)`, so that its callers provide it
+   = or provide it to a block of this function with `with (TxView = value) { .. }`
