@@ -106,7 +106,7 @@ fn artifacts_from_admission<'db>(
     }
 }
 
-#[salsa::tracked(returns(clone))]
+#[salsa::tracked(returns(clone), cycle_initial=admission_cycle_initial)]
 fn admitted_semantic_body_query<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -120,6 +120,22 @@ fn admitted_semantic_body_query<'db>(
     }
     let raw = canonicalize_semantic_const_refs(db, instance, raw);
     normalize_and_verify(db, instance, &raw, instance.assumptions(db))
+}
+
+// Canonicalization evaluates the constants a body names, and evaluating one
+// can run the body being admitted, as a constant whose value calls a const fn
+// that names the constant does. Evaluation fails on this blocked body until the
+// fixpoint replaces it. A computed blocked admission always has causes, so no
+// fixpoint converges to this value.
+fn admission_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    instance: SemanticInstance<'db>,
+) -> SemanticBodyAdmission<'db> {
+    SemanticBodyAdmission::Blocked(BlockedSemanticBody {
+        instance,
+        causes: Box::new([]),
+    })
 }
 
 #[salsa::tracked(returns(clone))]
