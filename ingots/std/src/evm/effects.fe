@@ -980,7 +980,7 @@ impl Address {
 }
 
 /// Combined EVM capability: provides all EVM effects.
-pub trait Super: Ctx + RawOps + Log + Create + Call + FrameTx {}
+pub trait Super: Ctx + RawOps + Log + Create + Call {}
 
 struct Private {}
 
@@ -1598,6 +1598,11 @@ impl FrameMode {
 
 /// Frame transactions (EIP-8141), `SETCODEFROM` (EIP-8298) and the transaction
 /// trace (EIP-7906), all drafts of the Bogota fork as of 2026-12-05.
+///
+/// This is the raw layer, one method per instruction. It is not part of
+/// `Super`: a contract declares it where it needs it. Accounts use the typed
+/// layer in `std::evm::frame`, whose contexts make a frame instruction
+/// reachable only where it holds.
 ///
 /// The methods need `fe build --evm-version bogota`: a build for an earlier
 /// fork fails where one is used. Every method except `set_code_from` halts

@@ -6,7 +6,11 @@
 /// `LEANSPHINCS_VERIFIER` are provisional devnet assignments. Addresses are
 /// `u256` words as in `std::evm::crypto`; `Address::new` builds an `Address`.
 /// The instructions need `fe build --evm-version bogota`. `std::evm::FrameTx`
-/// is their typed surface.
+/// is their raw surface; the typed layer for accounts follows the constants below.
+use core::ptr
+use ingot::evm::ops
+use super::crypto::keccak_words
+use super::effects::{Address, Ctx, Evm, revert_error}
 
 /// The protocol-defined caller of `Default` frames (`ENTRY_POINT` in EIP-8141).
 pub const ENTRY_POINT: u256 = 0xaa
@@ -102,3 +106,708 @@ pub const TXTRACE_MAX_COST: u256 = 0x19
 /// The account that pays for the transaction, or 0 before any frame approved
 /// payment.
 pub const TXTRACE_PAYER: u256 = 0x1a
+
+// -----------------------------------------------------------------------------
+// The typed layer
+// -----------------------------------------------------------------------------
+//
+// An account takes part in a frame transaction through the types below, not
+// through the raw instructions of `std::evm::FrameTx`. A handler's context is a
+// value that only the entry code of this module can make, and the entry code
+// makes it only where the context holds. A policy reads the transaction through
+// `TxView`, so it can run with no virtual machine under a test view that
+// `with (TxView = ..)` provides.
+
+struct Private {}
+
+/// The request is not in a frame transaction: the caller is not the entry point.
+/// Selector `0x4c826f1c`.
+#[error]
+pub struct NotInFrame {}
+
+/// The frame is not in the mode the context needs. Selector `0x7b44194a`.
+#[error]
+pub struct WrongMode { pub expected: u256, pub actual: u256 }
+
+/// The frames of the transaction do not match the handler's shape. Selector
+/// `0x76481519`.
+#[error]
+pub struct ShapeMismatch {}
+
+/// The grant does not cover the scope the frame asked to approve, or the frame
+/// asked for none. `requested` and `granted` are scope words. Selector
+/// `0x5303d327`.
+#[error]
+pub struct Rejected { pub requested: u256, pub granted: u256 }
+
+/// A handler that only the account itself may call was called by another
+/// address. Selector `0xec7cdc0a`.
+#[error]
+pub struct NotSelfCall {}
+
+/// An assertion did not hold. Selector `0xc641ef0f`.
+#[error]
+pub struct VerdictFailed {}
+
+const MODE_VERIFY: u256 = 1
+const MODE_SENDER: u256 = 2
+const MODE_PROOF: u256 = 3
+const MODE_DEFAULT: u256 = 0
+const SCOPE_PAYMENT: u256 = 1
+const SCOPE_EXECUTION: u256 = 2
+const SCOPE_BOTH: u256 = 3
+
+// Grants and verdicts ---------------------------------------------------------
+
+/// The approvals a validation gives: a subset of {execution, payment}.
+///
+/// `&` keeps the scopes both grants give, `|` the scopes either gives. They are
+/// per scope: `Grant::execution() | Grant::payment()` is `Grant::both()`.
+pub struct Grant { exec: bool, pay: bool }
+
+impl Copy for Grant {}
+
+impl core::ops::Eq for Grant {
+    fn eq(self, _ other: Grant) -> bool {
+        self.exec == other.exec && self.pay == other.pay
+    }
+}
+
+impl core::ops::BitAnd for Grant {
+    fn bitand(own self, _ other: own Grant) -> Grant {
+        Grant { exec: self.exec && other.exec, pay: self.pay && other.pay }
+    }
+}
+
+impl core::ops::BitOr for Grant {
+    fn bitor(own self, _ other: own Grant) -> Grant {
+        Grant { exec: self.exec || other.exec, pay: self.pay || other.pay }
+    }
+}
+
+impl Grant {
+    /// No scope.
+    pub fn none() -> Grant {
+        Grant { exec: false, pay: false }
+    }
+
+    /// The execution scope: the sender's later frames may act for it.
+    pub fn execution() -> Grant {
+        Grant { exec: true, pay: false }
+    }
+
+    /// The payment scope: the account pays the gas of the transaction.
+    pub fn payment() -> Grant {
+        Grant { exec: false, pay: true }
+    }
+
+    /// Both scopes.
+    pub fn both() -> Grant {
+        Grant { exec: true, pay: true }
+    }
+
+    /// Both scopes when `c` holds, else none.
+    pub fn all_if(_ c: bool) -> Grant {
+        Grant { exec: c, pay: c }
+    }
+
+    /// The execution scope when `c` holds, else none.
+    pub fn execution_if(_ c: bool) -> Grant {
+        Grant { exec: c, pay: false }
+    }
+
+    /// The payment scope when `c` holds, else none.
+    pub fn payment_if(_ c: bool) -> Grant {
+        Grant { exec: false, pay: c }
+    }
+
+    /// Whether this grant holds every scope of `request`.
+    pub fn covers(self, _ request: Grant) -> bool {
+        (self.exec || !request.exec) && (self.pay || !request.pay)
+    }
+
+    /// The scope word `APPROVE` takes: payment is 1, execution is 2.
+    pub fn scope(self) -> u256 {
+        let e: u256 = if self.exec { SCOPE_EXECUTION } else { 0 }
+        let p: u256 = if self.pay { SCOPE_PAYMENT } else { 0 }
+        e | p
+    }
+
+    /// The grant of a scope word. Bits above the two scopes are ignored.
+    pub fn from_scope(_ word: u256) -> Grant {
+        Grant { exec: (word & SCOPE_EXECUTION) != 0, pay: (word & SCOPE_PAYMENT) != 0 }
+    }
+
+    pub fn grants_execution(self) -> bool {
+        self.exec
+    }
+
+    pub fn grants_payment(self) -> bool {
+        self.pay
+    }
+}
+
+/// The scope word `APPROVE` takes when a frame that asked to approve
+/// `requested` is given `granted`, or 0 when the frame is rejected. A frame
+/// that asked for no scope is always rejected.
+pub fn approved_scope(requested: Grant, granted: Grant) -> u256 {
+    let r = requested.scope()
+    if r != 0 && granted.covers(requested) {
+        r
+    } else {
+        0
+    }
+}
+
+/// The result of an assertion or a verifier, as opposed to an approval.
+pub struct Verdict { held: bool }
+
+impl Copy for Verdict {}
+
+impl core::ops::Eq for Verdict {
+    fn eq(self, _ other: Verdict) -> bool {
+        self.held == other.held
+    }
+}
+
+impl core::ops::BitAnd for Verdict {
+    fn bitand(own self, _ other: own Verdict) -> Verdict {
+        Verdict { held: self.held && other.held }
+    }
+}
+
+impl Verdict {
+    /// The verdict that holds exactly when `c` does.
+    pub fn holds(_ c: bool) -> Verdict {
+        Verdict { held: c }
+    }
+
+    pub fn held(self) -> bool {
+        self.held
+    }
+
+    /// Ends the call: stops when the verdict holds, else reverts with
+    /// `VerdictFailed`.
+    pub fn deliver(self) -> ! {
+        if self.held {
+            ops::stop()
+        } else {
+            revert_error(VerdictFailed {})
+        }
+    }
+}
+
+// Claims and verifiers --------------------------------------------------------
+
+/// The message a claim is about.
+pub enum Msg {
+    /// The signature hash of the transaction.
+    SigHash,
+    /// An explicit word.
+    Explicit(u256),
+}
+
+impl Copy for Msg {}
+
+/// A claim: that `verifier` accepted a proof for `key` and `message`. Only
+/// `claim_of` makes one, from a verifier type, so the verifier of a claim is
+/// never taken from input.
+pub struct Claim { verifier: u256, key: u256, message: Msg }
+
+impl Claim {
+    pub fn verifier(self) -> Address {
+        Address { inner: self.verifier }
+    }
+
+    pub fn key(self) -> u256 {
+        self.key
+    }
+
+    pub fn message(self) -> Msg {
+        self.message
+    }
+}
+
+/// A proof scheme with a fixed verifier address.
+pub trait Verifier {
+    /// The scheme's public key.
+    type Key
+    /// The address of the verifier, as a word.
+    const ADDRESS: u256
+    /// The length of a proof in bytes.
+    const PROOF_LEN: u256
+    /// The key as a word of a claim.
+    fn key_word(_ key: Self::Key) -> u256
+}
+
+/// The claim that `V` accepted a proof for `key` and `message`.
+pub fn claim_of<V: Verifier>(key: V::Key, message: Msg) -> Claim {
+    Claim { verifier: V::ADDRESS, key: V::key_word(key), message }
+}
+
+/// secp256k1 signatures: the key is the signer's address.
+pub struct Secp256k1 {}
+
+impl Verifier for Secp256k1 {
+    type Key = Address
+    const ADDRESS: u256 = SECP256K1_VERIFIER
+    const PROOF_LEN: u256 = 65
+    fn key_word(_ key: Address) -> u256 {
+        key.word()
+    }
+}
+
+/// P-256 signatures: the key is the address `P256Key::from_point` derives.
+pub struct P256 {}
+
+/// A P-256 public key by its address.
+pub struct P256Key { pub addr: Address }
+
+impl Copy for P256Key {}
+
+impl P256Key {
+    /// The key at the point `(qx, qy)`: the low 20 bytes of the hash of the
+    /// two coordinates.
+    pub fn from_point(qx: u256, qy: u256) -> P256Key {
+        P256Key { addr: Address::from_word_truncate(keccak_words([qx, qy])) }
+    }
+}
+
+impl Verifier for P256 {
+    type Key = P256Key
+    const ADDRESS: u256 = P256_VERIFIER
+    const PROOF_LEN: u256 = 128
+    fn key_word(_ key: P256Key) -> u256 {
+        key.addr.word()
+    }
+}
+
+/// leanSPHINCS signatures: the key is the 32-byte public key as a word.
+pub struct LeanSphincs {}
+
+/// A leanSPHINCS public key as a word.
+pub struct SphincsKey { pub word: u256 }
+
+impl Copy for SphincsKey {}
+
+impl Verifier for LeanSphincs {
+    type Key = SphincsKey
+    const ADDRESS: u256 = LEANSPHINCS_VERIFIER
+    const PROOF_LEN: u256 = 7740
+    fn key_word(_ key: SphincsKey) -> u256 {
+        key.word
+    }
+}
+
+// What validation may read -----------------------------------------------------
+
+/// What validation may read of a frame transaction. A handler's context
+/// implements it; a test provides its own with `with (TxView = ..)`.
+pub trait TxView {
+    fn sig_hash(self) -> u256
+    fn sender(self) -> Address
+    fn max_fee(self) -> u256
+    fn frame_count(self) -> u256
+    /// The index of the frame that is executing.
+    fn current(self) -> u256
+    /// The mode of frame `i`, as the `FRAMEPARAM` instruction returns it.
+    fn frame_mode(self, _ i: u256) -> u256
+    fn frame_target(self, _ i: u256) -> Address
+    /// The scope frame `i` was asked to approve: 0 to 3.
+    fn frame_scope(self, _ i: u256) -> u256
+    fn frame_value(self, _ i: u256) -> u256
+    /// The word at byte `offset` of the data of frame `i`.
+    fn frame_word(self, _ i: u256, offset: u256) -> u256
+    /// The address of the account that executes.
+    fn this_address(self) -> Address
+    /// Whether the transaction proves `c`.
+    fn has_claim(self, _ c: Claim) -> bool
+}
+
+/// Whether the transaction proves that `key` authorized `message` under `V`.
+pub fn proves<V: Verifier>(key: V::Key, message: Msg) -> bool uses (tx: TxView) {
+    tx.has_claim(claim_of<V>(key, message))
+}
+
+// Entry ------------------------------------------------------------------------
+
+/// The capability to make frame contexts. Only the contract's root `Evm`
+/// provides it, so an arm reaches typed entry by declaring it.
+pub trait FrameEntry: Ctx {}
+
+impl FrameEntry for Evm {}
+
+/// The context of a handler that runs in a VERIFY frame of a transaction that
+/// matches the shape `S`. `enter_verify` makes it, only where that holds.
+pub struct VerifyFrame<S> { unsafe seal: Private, index: u256, requested: Grant }
+
+impl<S> TxView for VerifyFrame<S> {
+    fn sig_hash(self) -> u256 {
+        ops::txparam(TXPARAM_SIG_HASH)
+    }
+    fn sender(self) -> Address {
+        Address { inner: ops::txparam(TXPARAM_SENDER) }
+    }
+    fn max_fee(self) -> u256 {
+        ops::txparam(TXPARAM_MAX_FEE)
+    }
+    fn frame_count(self) -> u256 {
+        ops::txparam(TXPARAM_FRAME_COUNT)
+    }
+    fn current(self) -> u256 {
+        self.index
+    }
+    fn frame_mode(self, _ i: u256) -> u256 {
+        ops::frameparam(frame_index: i, param: FRAMEPARAM_MODE)
+    }
+    fn frame_target(self, _ i: u256) -> Address {
+        Address { inner: ops::frameparam(frame_index: i, param: FRAMEPARAM_RESOLVED_TARGET) }
+    }
+    fn frame_scope(self, _ i: u256) -> u256 {
+        ops::frameparam(frame_index: i, param: FRAMEPARAM_ALLOWED_SCOPE)
+    }
+    fn frame_value(self, _ i: u256) -> u256 {
+        ops::frameparam(frame_index: i, param: FRAMEPARAM_VALUE)
+    }
+    fn frame_word(self, _ i: u256, offset: u256) -> u256 {
+        ops::framedataload(offset: offset, frame_index: i)
+    }
+    fn this_address(self) -> Address {
+        Address { inner: ops::address() }
+    }
+    fn has_claim(self, _ c: Claim) -> bool {
+        let message = match c.message {
+            Msg::SigHash => ops::txparam(TXPARAM_SIG_HASH),
+            Msg::Explicit(word) => word,
+        }
+        ops::hasclaim(verifier: c.verifier, key: c.key, message) != 0
+    }
+}
+
+impl<S> VerifyFrame<S> {
+    /// The scopes the frame was asked to approve.
+    pub fn requested(self) -> Grant {
+        self.requested
+    }
+
+    /// The index of this frame.
+    pub fn index(self) -> u256 {
+        self.index
+    }
+
+    /// Ends the frame with an approval of exactly the scope it was asked for,
+    /// when `granted` covers it. Otherwise reverts with `Rejected`: also when
+    /// the frame asked for no scope.
+    ///
+    /// This is the interim spelling of delivering a `Grant` result. The
+    /// destination is a handler that returns a `Grant` and is delivered by
+    /// frame entry in Fe-written dispatch, with no call here.
+    pub fn deliver(own self, _ granted: Grant) -> ! {
+        let scope = approved_scope(requested: self.requested, granted)
+        if scope != 0 {
+            unsafe {
+                ops::approve(offset: ptr::null<u8>(), len: 0, scope)
+            }
+        } else {
+            revert_error(
+                Rejected { requested: self.requested.scope(), granted: granted.scope() },
+            )
+        }
+    }
+}
+
+/// The context of a handler that only the account itself may call.
+pub struct SelfCall { unsafe seal: Private }
+
+/// Enters a handler that runs in a VERIFY frame of a transaction that matches
+/// the shape `S`. Reverts, in this order: `NotInFrame` when the caller is not
+/// the entry point, `WrongMode(1, mode)` when the current frame is not a VERIFY
+/// frame, `ShapeMismatch` when the frames do not match `S`.
+///
+/// Interim: an arm calls this itself, provides the result with `with (TxView =
+/// ..)` and delivers with `VerifyFrame::deliver`. The destination is frame entry
+/// in Fe-written dispatch, which makes the context and delivers the result of
+/// the handler by its type; this helper then goes away.
+pub fn enter_verify<S: Shape>() -> VerifyFrame<S>
+uses (entry: FrameEntry) where S::WELL_FORMED
+{
+    if entry.caller().word() != ENTRY_POINT {
+        revert_error(NotInFrame {})
+    }
+    let index = ops::txparam(TXPARAM_CURRENT_FRAME_INDEX)
+    let mode = ops::frameparam(frame_index: index, param: FRAMEPARAM_MODE)
+    if mode != MODE_VERIFY {
+        revert_error(WrongMode { expected: MODE_VERIFY, actual: mode })
+    }
+    let requested = Grant::from_scope(
+        ops::frameparam(frame_index: index, param: FRAMEPARAM_ALLOWED_SCOPE),
+    )
+    let candidate: VerifyFrame<S> = unsafe {
+        VerifyFrame { seal: Private {}, index, requested }
+    }
+    let matched = with (TxView = candidate) {
+        S::matches()
+    }
+    if !matched {
+        revert_error(ShapeMismatch {})
+    }
+    candidate
+}
+
+/// Enters a handler that only the account itself may call. Reverts with
+/// `NotSelfCall` when the caller is another address.
+pub fn enter_self() -> SelfCall uses (ctx: Ctx) {
+    if ctx.caller() != ctx.address() {
+        revert_error(NotSelfCall {})
+    }
+    unsafe {
+        SelfCall { seal: Private {} }
+    }
+}
+
+// Shapes -----------------------------------------------------------------------
+
+/// A scope a frame is asked to approve.
+pub trait RequestedScope {
+    const SCOPE: u256
+}
+
+/// The execution scope.
+pub struct Exec {}
+/// The payment scope.
+pub struct Pay {}
+/// Both scopes.
+pub struct ExecPay {}
+
+impl RequestedScope for Exec {
+    const SCOPE: u256 = SCOPE_EXECUTION
+}
+impl RequestedScope for Pay {
+    const SCOPE: u256 = SCOPE_PAYMENT
+}
+impl RequestedScope for ExecPay {
+    const SCOPE: u256 = SCOPE_BOTH
+}
+
+/// A part of a frame list. The constants describe it for the well-formedness
+/// rules of `shape_check`; `take` matches it against the transaction.
+pub trait Slot {
+    /// The earliest and the latest phase of the slot: proofs 0, validation 1,
+    /// actions 2.
+    const PHASE_MIN: u256
+    const PHASE_MAX: u256
+    /// Whether the phases of its parts are in order.
+    const ORDERED: bool
+    /// How many of its parts are the handler's own frame.
+    const THIS_COUNT: u256
+    /// The scopes its frames approve.
+    const APPROVES: u256
+    /// Whether some scope is approved twice.
+    const DOUBLE_APPROVAL: bool
+    /// Whether payment is approved before execution.
+    const PAY_BEFORE_EXEC: bool
+
+    /// The position after the frames this slot matches from `at`, or `None`
+    /// when it does not match there.
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView)
+}
+
+/// The frame lists a handler accepts.
+pub trait Shape {
+    /// Whether the shape is well formed. Reading it checks the rules of
+    /// `shape_check`, which is a compile-time error where one fails.
+    const WELL_FORMED: bool
+
+    fn matches() -> bool uses (tx: TxView)
+}
+
+/// Any number of PROOF frames.
+pub struct Proofs {}
+
+/// The handler's own VERIFY frame, targeting this account and asked to approve
+/// `R`.
+pub struct This<R> {}
+
+/// Another VERIFY frame, asked to approve payment: the payer's.
+pub struct Payer {}
+
+/// Any number of DEFAULT or SENDER frames.
+pub struct Body {}
+
+/// `A`, then `B` where `A` stopped.
+pub struct Then<A, B> {}
+
+/// A frame list that `S` matches from its first frame to its last.
+pub struct Whole<S> {}
+
+/// A frame list that `A` or `B` matches.
+pub struct Either<A, B> {}
+
+impl Slot for Proofs {
+    const PHASE_MIN: u256 = 0
+    const PHASE_MAX: u256 = 0
+    const ORDERED: bool = true
+    const THIS_COUNT: u256 = 0
+    const APPROVES: u256 = 0
+    const DOUBLE_APPROVAL: bool = false
+    const PAY_BEFORE_EXEC: bool = false
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        let n = tx.frame_count()
+        var j = at
+        while j < n && tx.frame_mode(j) == MODE_PROOF {
+            j += 1
+        }
+        Option::Some(j)
+    }
+}
+
+impl<R: RequestedScope> Slot for This<R> {
+    const PHASE_MIN: u256 = 1
+    const PHASE_MAX: u256 = 1
+    const ORDERED: bool = true
+    const THIS_COUNT: u256 = 1
+    const APPROVES: u256 = R::SCOPE
+    const DOUBLE_APPROVAL: bool = false
+    const PAY_BEFORE_EXEC: bool = R::SCOPE == SCOPE_PAYMENT
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        if at < tx.frame_count()
+            && at == tx.current()
+            && tx.frame_mode(at) == MODE_VERIFY
+            && tx.frame_target(at) == tx.this_address()
+            && tx.frame_scope(at) == R::SCOPE {
+            Option::Some(at + 1)
+        } else {
+            Option::None
+        }
+    }
+}
+
+impl Slot for Payer {
+    const PHASE_MIN: u256 = 1
+    const PHASE_MAX: u256 = 1
+    const ORDERED: bool = true
+    const THIS_COUNT: u256 = 0
+    const APPROVES: u256 = SCOPE_PAYMENT
+    const DOUBLE_APPROVAL: bool = false
+    const PAY_BEFORE_EXEC: bool = true
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        if at < tx.frame_count()
+            && at != tx.current()
+            && tx.frame_mode(at) == MODE_VERIFY
+            && tx.frame_scope(at) == SCOPE_PAYMENT {
+            Option::Some(at + 1)
+        } else {
+            Option::None
+        }
+    }
+}
+
+impl Slot for Body {
+    const PHASE_MIN: u256 = 2
+    const PHASE_MAX: u256 = 2
+    const ORDERED: bool = true
+    const THIS_COUNT: u256 = 0
+    const APPROVES: u256 = 0
+    const DOUBLE_APPROVAL: bool = false
+    const PAY_BEFORE_EXEC: bool = false
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        let n = tx.frame_count()
+        var j = at
+        while j < n && (tx.frame_mode(j) == MODE_DEFAULT || tx.frame_mode(j) == MODE_SENDER) {
+            j += 1
+        }
+        Option::Some(j)
+    }
+}
+
+impl<A: Slot, B: Slot> Slot for Then<A, B> {
+    const PHASE_MIN: u256 = A::PHASE_MIN
+    const PHASE_MAX: u256 = B::PHASE_MAX
+    const ORDERED: bool = A::ORDERED && B::ORDERED && A::PHASE_MAX <= B::PHASE_MIN
+    const THIS_COUNT: u256 = A::THIS_COUNT + B::THIS_COUNT
+    const APPROVES: u256 = A::APPROVES | B::APPROVES
+    const DOUBLE_APPROVAL: bool = A::DOUBLE_APPROVAL
+        || B::DOUBLE_APPROVAL
+        || (A::APPROVES & B::APPROVES) != 0
+    const PAY_BEFORE_EXEC: bool = A::PAY_BEFORE_EXEC
+        || (B::PAY_BEFORE_EXEC && (A::APPROVES & SCOPE_EXECUTION) == 0)
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        match A::take(at) {
+            Option::Some(next) => B::take(next),
+            Option::None => Option::None,
+        }
+    }
+}
+
+/// Checks the well-formedness rules of a shape, in this order, and fails to
+/// compile with the message of the first that does not hold.
+pub const fn shape_check(
+    _ ordered: bool,
+    _ this_count: u256,
+    _ approves: u256,
+    _ double_approval: bool,
+    _ pay_before_exec: bool,
+) -> bool {
+    assert!(
+        ordered,
+        "shape: proof frames come first, then validation frames, then actions",
+    )
+    assert!(
+        this_count == 1,
+        "shape: a shape names the handler's own frame exactly once (This<..>)",
+    )
+    assert!(
+        !double_approval,
+        "shape: a scope is approved twice; the second APPROVE reverts",
+    )
+    assert!(
+        !pay_before_exec,
+        "shape: payment is approved before execution; APPROVE of payment reverts unless an earlier frame approved execution",
+    )
+    assert!(
+        approves == SCOPE_BOTH,
+        "shape: the frames do not approve both execution and payment, so no valid transaction matches",
+    )
+    true
+}
+
+impl<S: Slot> Shape for Whole<S> {
+    const WELL_FORMED: bool = shape_check(
+        S::ORDERED,
+        S::THIS_COUNT,
+        S::APPROVES,
+        S::DOUBLE_APPROVAL,
+        S::PAY_BEFORE_EXEC,
+    )
+
+    fn matches() -> bool uses (tx: TxView) {
+        match S::take(0) {
+            Option::Some(end) => end == tx.frame_count(),
+            Option::None => false,
+        }
+    }
+}
+
+impl<A: Shape, B: Shape> Shape for Either<A, B> {
+    const WELL_FORMED: bool = A::WELL_FORMED && B::WELL_FORMED
+
+    fn matches() -> bool uses (tx: TxView) {
+        A::matches() || B::matches()
+    }
+}
+
+/// Proofs, the handler's own frame approving execution and payment, then
+/// actions.
+pub type SelfPaid = Whole<Then<Proofs, Then<This<ExecPay>, Body>>>
+
+/// Proofs, the handler's own frame approving execution, a payer's frame, then
+/// actions.
+pub type Sponsored = Whole<Then<Proofs, Then<This<Exec>, Then<Payer, Body>>>>
+
+/// Either of the two.
+pub type SelfOrSponsored = Either<SelfPaid, Sponsored>
