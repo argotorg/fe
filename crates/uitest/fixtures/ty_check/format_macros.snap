@@ -21,9 +21,9 @@ error[8-0023]: argument number mismatch
   58 │     write!()
      │     ^^^^^^^^ expected 2 arguments, but 1 given
      │
-     ┌─ src/ptr.fe:1100:12
+     ┌─ src/ptr.fe:1110:12
      │
-1100 │     pub fn extend_from(mut self, _ source: MemSpan) {
+1110 │     pub fn extend_from(mut self, _ source: MemSpan) {
      │            ----------- function defined here
 
 error[8-0031]: type annotation is needed

@@ -1,0 +1,17 @@
+name: Generate the Fe tree-sitter parser
+description: Build the pinned tree-sitter CLI from crates.io and generate the Fe parser
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version: 20
+    - name: Generate parser
+      working-directory: crates/tree-sitter-fe
+      shell: bash
+      run: |
+        # Use the npm lockfile's CLI version without its release-asset installer.
+        version=$(node -p 'require("./package-lock.json").packages["node_modules/tree-sitter-cli"].version')
+        install_root="$RUNNER_TEMP/tree-sitter-cli"
+        cargo install --locked --version "$version" --root "$install_root" tree-sitter-cli
+        "$install_root/bin/tree-sitter" generate --abi=14

@@ -5,34 +5,30 @@ use std::mem::size_of;
 use cranelift_entity::EntityRef;
 use hir::analysis::{
     semantic::{
-        BinaryOp, DropFlagPoint, EvalOutcome, FailReason, FieldIndex, Overflow, RuntimeSizeError,
-        SConst, SLocalId, SStmtId, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
-        SemanticCalleeRef, SemanticCodeRegionRef, SemanticCodeRegionTarget, SemanticConstRef,
-        SemanticInstance, SemanticInstanceKey, SemanticLocalRole, VariantIndex,
+        BinaryOp, DropFlagPoint, EvalOutcome, FailReason, FieldIndex, GeneratedCallError, Overflow,
+        RuntimeSizeError, SConst, SLocalId, SStmtId, SemConstId, SemConstScalar, SemConstValue,
+        SemOrigin, SemanticCalleeRef, SemanticCodeRegionRef, SemanticCodeRegionTarget,
+        SemanticConstRef, SemanticInstance, SemanticInstanceKey, SemanticLocalRole, VariantIndex,
         core_method_callee_key, eval_const_ref, generated_callee_key,
         normalized::{
             NBlockId, NDataPath, NDataProjection, NEffectArg, NExpr, NIndex, NOperand, NPlace,
             NPlaceBase, NRootKind, NStatement, NStatementId, NStatementKind, NSuccessor,
             NTerminator, NTerminatorKind, NValueDefinition, NValueId, ReadMode,
         },
-        panic_payload_encodable, reify_runtime_const_for_ty, runtime_size_bytes, sem_const_ty,
+        panic_payload_revert_key, reify_runtime_const_for_ty, runtime_size_bytes, sem_const_ty,
     },
     ty::{
         const_expr::ConstExpr,
         const_ty::ConstTyData,
         corelib::{
-            RuntimeBuiltinFuncKind, concrete_usize, resolve_core_trait, resolve_lib_func_path,
-            resolve_lib_type_path, runtime_builtin_func_kind,
-        },
-        trait_def::TraitInstId,
-        trait_resolution::{
-            GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable,
+            RuntimeBuiltinFuncKind, concrete_usize, resolve_lib_func_path,
+            runtime_builtin_func_kind,
         },
         ty_check::{BodyOwner, LocalBinding},
         ty_def::{BorrowKind, TyId},
     },
 };
-use hir::hir_def::{ArithBinOp, BinOp, CompBinOp, Expr, Func, Partial, UnOp, scope_graph::ScopeId};
+use hir::hir_def::{ArithBinOp, BinOp, CompBinOp, Expr, Func, Partial, UnOp};
 use hir::projection::IndexSource;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -44,11 +40,12 @@ use crate::{
         project_field_class, project_index_class, project_variant_field_class, runtime_place_lane,
     },
     runtime::{
-        ConstScalar, IntrinsicArithBinOp, Layout, LayoutId, PlaceElem, PlaceRoot, RBlock, RBlockId,
-        RExpr, RLocal, RLocalId, RStmt, RTerminator, RefKind, RefView, RuntimeBody, RuntimeBuiltin,
-        RuntimeCarrier, RuntimeClass, RuntimeCodeRegion, RuntimeExitBehavior,
-        RuntimeInterfaceSignature, RuntimeLocalRoot, RuntimePlace, RuntimeProviderBinding,
-        RuntimeProviderBindingId, ScalarClass, ScalarRepr, ScalarRole, VariantId,
+        ArrayLayout, ConstScalar, IntrinsicArithBinOp, Layout, LayoutId, LayoutKey, PlaceElem,
+        PlaceRoot, RBlock, RBlockId, RExpr, RLocal, RLocalId, RStmt, RTerminator, RefKind, RefView,
+        RuntimeBody, RuntimeBuiltin, RuntimeCarrier, RuntimeClass, RuntimeCodeRegion,
+        RuntimeExitBehavior, RuntimeInterfaceSignature, RuntimeLocalRoot, RuntimePlace,
+        RuntimeProviderBinding, RuntimeProviderBindingId, ScalarClass, ScalarRepr, ScalarRole,
+        TrapKind, VariantId,
         code_region::runtime_code_region_for_semantic_ref,
         layout_utils::RuntimeMemoryLayout,
         package::{LowerError, generated_call_error, runtime_instance_for_semantic},
@@ -69,6 +66,7 @@ use super::{
     consts::{
         aggregate_const_ref_class, const_scalar_for_class, const_scalar_from_value,
         enum_tag_scalar, evaluated_const_ref_value, lower_const_region,
+        sem_const_is_large_zero_aggregate,
     },
     conversion::{
         RuntimeConversionEmitter, RuntimeConversionError, RuntimeConversionPlanner,
@@ -337,27 +335,6 @@ fn builtin_arg_ty<'db>(
         return None;
     };
     Some(body.normalized.value(value.value)?.ty)
-}
-
-fn panic_payload_is_error_variant<'db>(
-    db: &'db dyn MirDb,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-    value_ty: TyId<'db>,
-) -> bool {
-    let Some(abi_ty) = resolve_lib_type_path(db, scope, "std::abi::Sol") else {
-        return false;
-    };
-    let Some(error_variant_trait) = resolve_core_trait(db, scope, &["error", "ErrorVariant"])
-    else {
-        return false;
-    };
-    let error_variant = TraitInstId::new_simple(db, error_variant_trait, vec![value_ty, abi_ty]);
-    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    matches!(
-        is_goal_satisfiable(db, solve_cx, error_variant),
-        GoalSatisfiability::Satisfied(_)
-    )
 }
 
 fn expr_requires_runtime_eval_when_erased(expr: &NExpr<'_>) -> bool {
@@ -1613,6 +1590,34 @@ impl<'db> RmirEmitter<'db> {
         {
             return None;
         }
+        if sem_const_is_large_zero_aggregate(self.db, value) {
+            match target {
+                RuntimeClass::AggregateValue { layout } => {
+                    let dst = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(target.clone()));
+                    self.push_stmt(
+                        bb,
+                        RStmt::Assign {
+                            dst,
+                            expr: RExpr::ZeroAggregate { layout: *layout },
+                        },
+                    );
+                    return Some(dst);
+                }
+                RuntimeClass::Ref {
+                    kind: RefKind::Object,
+                    pointee,
+                    view: RefView::Whole,
+                } => {
+                    if let RuntimeClass::AggregateValue { layout } = &**pointee {
+                        let obj =
+                            self.alloc_runtime_temp(ty, RuntimeCarrier::Value(target.clone()));
+                        self.emit_alloc_zero_object(bb, ty, *layout, obj);
+                        return Some(obj);
+                    }
+                }
+                _ => {}
+            }
+        }
         let handle = self.lower_sem_const_as_const_handle(bb, value, ty);
         Some(if self.value_class(handle) == Some(target) {
             handle
@@ -2037,6 +2042,29 @@ impl<'db> RmirEmitter<'db> {
         self.lower_aggregate_values(bb, dst, layout, &ctor_elems, &field_values);
     }
 
+    fn is_const_zero_local(&self, bb: RBlockId, mut local: RLocalId) -> bool {
+        let mut hops = 0;
+        while hops < 8 {
+            let Some(expr) = self.blocks[bb.index()].stmts.iter().rev().find_map(|stmt| {
+                let RStmt::Assign { dst, expr } = stmt else {
+                    return None;
+                };
+                (*dst == local).then_some(expr)
+            }) else {
+                return false;
+            };
+            match expr {
+                RExpr::ConstScalar(scalar) => return scalar.is_zero(),
+                RExpr::Use(inner) => {
+                    local = *inner;
+                    hops += 1;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn lower_array_repeat(&mut self, bb: RBlockId, dst: RLocalId, ty: TyId<'db>, value: NOperand) {
         let len = runtime_array_len(self.db, ty)
             .expect("valid runtime array length")
@@ -2046,7 +2074,84 @@ impl<'db> RmirEmitter<'db> {
                     ty.pretty_print(self.db)
                 )
             });
-        self.lower_aggregate_make(bb, dst, ty, &vec![value; len]);
+        if len == 0 {
+            self.lower_aggregate_make(bb, dst, ty, &[]);
+            return;
+        }
+        let elem_ty = self.aggregate_field_tys(ty, 1)[0];
+        let (elem_val, elem_class) = self.lower_ctor_field(bb, value, elem_ty);
+        let layout = LayoutId::new(
+            self.db,
+            LayoutKey::Array(ArrayLayout {
+                elem: elem_class.clone(),
+                len: len as u64,
+            }),
+        );
+        if !self.class_is_runtime_zst(&elem_class) && self.is_const_zero_local(bb, elem_val) {
+            let dst_class = self
+                .value_class(dst)
+                .cloned()
+                .expect("aggregate destination must have a runtime class");
+            match dst_class {
+                RuntimeClass::AggregateValue { .. } => {
+                    self.push_stmt(
+                        bb,
+                        RStmt::Assign {
+                            dst,
+                            expr: RExpr::ZeroAggregate { layout },
+                        },
+                    );
+                    return;
+                }
+                RuntimeClass::Ref {
+                    kind: RefKind::Object,
+                    ..
+                } => {
+                    self.emit_alloc_zero_object(bb, ty, layout, dst);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let ctor_elems = aggregate_ctor_elems_for_layout(self.db, layout, len);
+        self.lower_aggregate_values(bb, dst, layout, &ctor_elems, &vec![elem_val; len]);
+    }
+
+    fn emit_alloc_zero_object(
+        &mut self,
+        bb: RBlockId,
+        ty: TyId<'db>,
+        layout: LayoutId<'db>,
+        dst: RLocalId,
+    ) {
+        self.push_stmt(
+            bb,
+            RStmt::Assign {
+                dst,
+                expr: RExpr::AllocObject { layout },
+            },
+        );
+        let zero = self.alloc_runtime_temp(
+            ty,
+            RuntimeCarrier::Value(RuntimeClass::AggregateValue { layout }),
+        );
+        self.push_stmt(
+            bb,
+            RStmt::Assign {
+                dst: zero,
+                expr: RExpr::ZeroAggregate { layout },
+            },
+        );
+        self.push_stmt(
+            bb,
+            RStmt::CopyInto {
+                dst: RuntimePlace {
+                    root: PlaceRoot::Ref(dst),
+                    path: Box::default(),
+                },
+                src: zero,
+            },
+        );
     }
 
     fn lower_aggregate_values(
@@ -2377,78 +2482,80 @@ impl<'db> RmirEmitter<'db> {
         }
     }
 
+    /// Resolves `place` if it lies in memory, or allocates and reads its value
+    /// when a value or lane holds it.
+    pub(super) fn resolve_place_or_read_outside_memory(
+        &mut self,
+        bb: RBlockId,
+        place: &NPlace<'db>,
+        ty: TyId<'db>,
+        class: &RuntimeClass<'db>,
+    ) -> Result<RuntimePlace<'db>, RLocalId> {
+        if let Some((value, src_class)) = self.value_extract_source(place) {
+            let path = place.path.iter().copied().collect::<Vec<_>>();
+            let dst = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(class.clone()));
+            if self.lower_value_extract_from_value(bb, dst, value, src_class, &path) {
+                return Err(dst);
+            }
+        }
+        match self.resolve_place(bb, place) {
+            ResolvedPlace::Lane(lane) => {
+                let dst = self.alloc_runtime_temp(ty, RuntimeCarrier::Value(class.clone()));
+                let value = self.read_lane(bb, &lane);
+                let value = self.coerce_value(bb, value, class);
+                self.push_value_use(bb, dst, value);
+                Err(dst)
+            }
+            ResolvedPlace::Place(place) => Ok(place),
+        }
+    }
+
+    fn value_extract_source(&self, place: &NPlace<'db>) -> Option<(RLocalId, RuntimeClass<'db>)> {
+        let base = match place.base {
+            NPlaceBase::CapabilityTarget { carrier } => {
+                let local = self.semantic_body.value_local(carrier)?;
+                let value = self.normalized_value_temps[carrier.index()]
+                    .unwrap_or_else(|| self.runtime_value(local));
+                let class = self.value_class(value).cloned()?;
+                // Capability targets load through their emitted transport. A
+                // normalized call result may not share its source local's home.
+                if class.is_transport()
+                    || !matches!(self.locals[value.index()].root, RuntimeLocalRoot::None)
+                {
+                    return None;
+                }
+                return Some((value, class));
+            }
+            NPlaceBase::Deref { .. } => return None,
+            NPlaceBase::Root(root_id) => match &self.semantic_body.normalized.root(root_id)?.kind {
+                NRootKind::LocalSlot { .. }
+                | NRootKind::Temporary { .. }
+                | NRootKind::ParamPlace { .. } => self.semantic_body.root_local(root_id)?,
+                NRootKind::Provider { .. } => return None,
+                NRootKind::CapabilityRepresentation { carrier } => {
+                    self.semantic_body.value_local(*carrier)?
+                }
+            },
+        };
+        if !matches!(self.locals[base.index()].root, RuntimeLocalRoot::None) {
+            return None;
+        }
+        let value = self.runtime_value(base);
+        let class = self.value_class(value).cloned()?;
+        Some((value, class))
+    }
+
     fn lower_value_extract_place_read(
         &mut self,
         bb: RBlockId,
         dst: RLocalId,
         place: &NPlace<'db>,
     ) -> bool {
-        let base = match place.base {
-            NPlaceBase::CapabilityTarget { carrier } => {
-                let Some(local) = self.semantic_body.value_local(carrier) else {
-                    return false;
-                };
-                let value = self.normalized_value_temps[carrier.index()]
-                    .unwrap_or_else(|| self.runtime_value(local));
-                let Some(class) = self.value_class(value).cloned() else {
-                    return false;
-                };
-                // Capability targets load through their emitted transport. A
-                // normalized call result may not share its source local's home.
-                if class.is_transport()
-                    || !matches!(self.locals[value.index()].root, RuntimeLocalRoot::None)
-                {
-                    return false;
-                }
-                return self.lower_value_extract_from_value(
-                    bb,
-                    dst,
-                    value,
-                    class,
-                    &place.path.iter().copied().collect::<Vec<_>>(),
-                );
-            }
-            NPlaceBase::Deref { .. } => return false,
-            NPlaceBase::Root(root_id) => match self.semantic_body.normalized.root(root_id) {
-                Some(root) => match &root.kind {
-                    NRootKind::LocalSlot { .. }
-                    | NRootKind::Temporary { .. }
-                    | NRootKind::ParamPlace { .. } => {
-                        let Some(local) = self.semantic_body.root_local(root_id) else {
-                            return false;
-                        };
-                        local
-                    }
-                    NRootKind::Provider { .. } => return false,
-                    NRootKind::CapabilityRepresentation { carrier } => {
-                        let Some(local) = self.semantic_body.value_local(*carrier) else {
-                            return false;
-                        };
-                        local
-                    }
-                },
-                None => return false,
-            },
+        let Some((value, class)) = self.value_extract_source(place) else {
+            return false;
         };
         let path = place.path.iter().copied().collect::<Vec<_>>();
-        self.lower_value_extract_path_read(bb, dst, base, &path)
-    }
-
-    fn lower_value_extract_path_read(
-        &mut self,
-        bb: RBlockId,
-        dst: RLocalId,
-        base: SLocalId,
-        path: &[NDataProjection],
-    ) -> bool {
-        if !matches!(self.locals[base.index()].root, RuntimeLocalRoot::None) {
-            return false;
-        }
-        let value = self.runtime_value(base);
-        let Some(class) = self.value_class(value).cloned() else {
-            return false;
-        };
-        self.lower_value_extract_from_value(bb, dst, value, class, path)
+        self.lower_value_extract_from_value(bb, dst, value, class, &path)
     }
 
     fn lower_value_extract_from_value(
@@ -3040,7 +3147,7 @@ impl<'db> RmirEmitter<'db> {
         );
         // No index is below zero, so the check always fails.
         if len == 0 {
-            self.set_terminator(bb, RTerminator::Trap);
+            self.set_terminator(bb, RTerminator::Trap(TrapKind::IndexOutOfBounds));
         }
     }
 
@@ -3054,9 +3161,7 @@ impl<'db> RmirEmitter<'db> {
             return None;
         };
 
-        if self.target() != Target::Evm
-            && let Some(ret) = self.lower_keccak_routine_call(bb, semantic, func, args)
-        {
+        if let Some(ret) = self.lower_hash_routine_call(bb, semantic, func, args) {
             return Some(ret);
         }
         if let Some(ret) = self.lower_intrinsic_keccak256_call(bb, semantic, func, args) {
@@ -3101,11 +3206,19 @@ impl<'db> RmirEmitter<'db> {
         let call_input_plan =
             compile_call_input_plan_for_semantic(self.db, semantic, &[], &mut boundary_sites);
         let (args, _) = self.lower_visible_call_args(bb, args, &call_input_plan);
-        if kind == RuntimeBuiltinFuncKind::PanicWithValue {
-            let [value] = args.as_slice() else {
+        if kind.is_panic_with_value() {
+            let &[payload_ty] = semantic.key(self.db).subst(self.db).generic_args(self.db) else {
                 return None;
             };
-            return Some(self.lower_panic_with_value(bb, *value));
+            // `Result::unwrap` panics through its own intrinsic, so a native
+            // trap can tell an unwrapped `Err` from an explicit panic.
+            let trap = if kind == RuntimeBuiltinFuncKind::PanicUnwrapErr {
+                TrapKind::UnwrapErr
+            } else {
+                TrapKind::Panic
+            };
+            // A zero-sized payload is erased, and passes no argument.
+            return Some(self.lower_panic_with_value(bb, payload_ty, args.first().copied(), trap));
         }
         if kind == RuntimeBuiltinFuncKind::PanicCode {
             let [code] = args.as_slice() else {
@@ -3168,6 +3281,30 @@ impl<'db> RmirEmitter<'db> {
             }
             return Some(self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased));
         }
+        if matches!(
+            kind,
+            RuntimeBuiltinFuncKind::BytesPtr | RuntimeBuiltinFuncKind::BytesMutPtr
+        ) && args.is_empty()
+        {
+            // `[u8; 0]` is erased in MIR, so return a valid non-null aligned
+            // sentinel address matching `EMPTY_ALLOCATION`.
+            let addr = self.alloc_memory_int_const(bb, 16);
+            let ptr = self.alloc_runtime_temp(
+                semantic_return_ty(self.db, semantic),
+                RuntimeCarrier::Value(RuntimeClass::Scalar(self.memory_pointer_class())),
+            );
+            self.push_stmt(
+                bb,
+                RStmt::Assign {
+                    dst: ptr,
+                    expr: RExpr::Cast {
+                        value: addr,
+                        to: self.memory_pointer_class(),
+                    },
+                },
+            );
+            return Some(ptr);
+        }
         let lowered = self.lower_extern_builtin(semantic, &args)?;
         let ret_ty = semantic_return_ty(self.db, semantic);
         Some(match lowered {
@@ -3213,53 +3350,44 @@ impl<'db> RmirEmitter<'db> {
         self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased)
     }
 
-    fn lower_panic_with_value(&mut self, bb: RBlockId, value: RLocalId) -> RLocalId {
-        let value_ty = self.locals[value.index()].semantic_ty;
+    /// Panics with `value`, a `payload_ty`: reverts with its encoding, or,
+    /// natively, where it has none, traps as `trap`.
+    fn lower_panic_with_value(
+        &mut self,
+        bb: RBlockId,
+        payload_ty: TyId<'db>,
+        value: Option<RLocalId>,
+        trap: TrapKind,
+    ) -> RLocalId {
         let impl_env = self.current_semantic_key().impl_env(self.db);
-        // Outside the EVM a panic needs no revert data. On EVM, admission
-        // rejects a value without an encoding.
-        if self.target() != Target::Evm
-            && !panic_payload_encodable(
-                self.db,
-                impl_env.normalization_scope(self.db),
-                impl_env.assumptions(self.db),
-                value_ty,
-            )
-        {
-            self.set_terminator(bb, RTerminator::Trap);
+        // On EVM, admission rejects a payload without an encoding.
+        let revert = panic_payload_revert_key(
+            self.db,
+            impl_env.normalization_scope(self.db),
+            impl_env.assumptions(self.db),
+            payload_ty,
+        )
+        .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, error)));
+        let Some(revert) = revert else {
+            self.set_terminator(bb, RTerminator::Trap(trap));
             return self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased);
-        }
-        let revert = self.resolve_panic_payload_revert(value_ty);
-        let [param_class] = revert.key(self.db).params(self.db).as_slice() else {
-            panic!("panic payload revert should have one runtime parameter");
         };
-        let value = self.coerce_value_if_needed(bb, value, param_class);
+        let revert = runtime_instance_for_semantic(self.db, SemanticInstance::new(self.db, revert));
+        let args = match (revert.key(self.db).params(self.db).as_slice(), value) {
+            ([], _) => Box::new([]) as Box<[_]>,
+            ([param_class], Some(value)) => {
+                Box::new([self.coerce_value_if_needed(bb, value, param_class)])
+            }
+            _ => panic!("a panic payload's revert takes the payload, unless it is zero-sized"),
+        };
         self.set_terminator(
             bb,
             RTerminator::TerminalCall {
                 callee: revert,
-                args: Box::new([value]),
+                args,
             },
         );
         self.alloc_runtime_temp(TyId::unit(self.db), RuntimeCarrier::Erased)
-    }
-
-    fn resolve_panic_payload_revert(&self, value_ty: TyId<'db>) -> RuntimeInstance<'db> {
-        let key = self.current_semantic_key();
-        let impl_env = key.impl_env(self.db);
-        let scope = impl_env.normalization_scope(self.db);
-        let assumptions = impl_env.assumptions(self.db);
-        let func_path = if panic_payload_is_error_variant(self.db, scope, assumptions, value_ty) {
-            "std::evm::revert_error"
-        } else {
-            "std::evm::revert"
-        };
-        let func = resolve_lib_func_path(self.db, scope, func_path)
-            .unwrap_or_else(|| panic!("missing {func_path}"));
-        let semantic_key =
-            generated_callee_key(self.db, scope, assumptions, func, None, &[value_ty])
-                .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, func, error)));
-        runtime_instance_for_semantic(self.db, SemanticInstance::new(self.db, semantic_key))
     }
 
     fn lower_numeric_intrinsic_call(
@@ -3289,8 +3417,27 @@ impl<'db> RmirEmitter<'db> {
         let ret_class = self.top_level_class_for_ty(ret_ty, AddressSpace::Memory)?;
         let scalar = match &ret_class {
             RuntimeClass::Scalar(scalar) => scalar.clone(),
-            RuntimeClass::Ref { .. } => return None,
-            RuntimeClass::AggregateValue { .. } | RuntimeClass::RawAddr { .. } => return None,
+            RuntimeClass::AggregateValue { layout } => {
+                let (Some(GenericNumericIntrinsicKind::Overflowing(op)), [lhs, rhs]) =
+                    (kind, args.as_slice())
+                else {
+                    return None;
+                };
+                let RuntimeClass::Scalar(class) = self.value_class(*lhs)?.clone() else {
+                    return None;
+                };
+                let expr = RExpr::Builtin(crate::runtime::RuntimeBuiltin::Overflowing {
+                    op,
+                    lhs: *lhs,
+                    rhs: *rhs,
+                    class,
+                    layout: *layout,
+                });
+                let ret = self.alloc_runtime_temp(ret_ty, RuntimeCarrier::Value(ret_class.clone()));
+                self.push_stmt(bb, RStmt::Assign { dst: ret, expr });
+                return Some(ret);
+            }
+            RuntimeClass::Ref { .. } | RuntimeClass::RawAddr { .. } => return None,
         };
         let ret = self.alloc_runtime_temp(ret_ty, RuntimeCarrier::Value(ret_class.clone()));
         let expr = match kind {
@@ -3610,6 +3757,26 @@ impl<'db> RmirEmitter<'db> {
                     crate::runtime::RuntimeBuiltin::PtrOffsetBytes {
                         ptr: *ptr,
                         offset: *offset,
+                    },
+                    Some(RuntimeClass::Scalar(self.memory_pointer_class())),
+                )
+            }
+            RuntimeBuiltinFuncKind::BytesPtr | RuntimeBuiltinFuncKind::BytesMutPtr => {
+                let [value] = args else { return None };
+                let mutable = kind == RuntimeBuiltinFuncKind::BytesMutPtr;
+                // A `mut` place is never a constant or a copy: the address
+                // must be that of the caller's own storage.
+                if mutable {
+                    let class = self.value_class(*value)?;
+                    assert!(
+                        crate::runtime::class::bytes_ptr_operand_is_valid(class, true),
+                        "`bytes_mut_ptr` takes addressable storage, not {class:?}"
+                    );
+                }
+                builtin(
+                    crate::runtime::RuntimeBuiltin::BytesPtr {
+                        value: *value,
+                        mutable,
                     },
                     Some(RuntimeClass::Scalar(self.memory_pointer_class())),
                 )
@@ -4149,17 +4316,20 @@ impl<'db> RmirEmitter<'db> {
                 let [] = args else { return None };
                 LoweredBuiltinCall::Terminator(RTerminator::Stop)
             }
-            RuntimeBuiltinFuncKind::Panic | RuntimeBuiltinFuncKind::Todo => {
+            RuntimeBuiltinFuncKind::Panic => {
                 let [] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::Trap)
+                LoweredBuiltinCall::Terminator(RTerminator::Trap(TrapKind::Panic))
             }
-            RuntimeBuiltinFuncKind::PanicWithValue => {
-                let [_value] = args else { return None };
-                LoweredBuiltinCall::Terminator(RTerminator::Trap)
+            RuntimeBuiltinFuncKind::Todo => {
+                let [] = args else { return None };
+                LoweredBuiltinCall::Terminator(RTerminator::Trap(TrapKind::Todo))
             }
-            // Lowered with its payload in `lower_panic_code`, by
-            // `lower_clear`, as nothing, and as a constant.
-            RuntimeBuiltinFuncKind::PanicCode
+            // Lowered with its payload in `lower_panic_with_value` and
+            // `lower_panic_code`, by `lower_clear`, as nothing, and as a
+            // constant.
+            RuntimeBuiltinFuncKind::PanicWithValue
+            | RuntimeBuiltinFuncKind::PanicUnwrapErr
+            | RuntimeBuiltinFuncKind::PanicCode
             | RuntimeBuiltinFuncKind::Clear
             | RuntimeBuiltinFuncKind::Forget
             | RuntimeBuiltinFuncKind::NeedsDrop => return None,
@@ -4170,18 +4340,23 @@ impl<'db> RmirEmitter<'db> {
     }
 
     /// Calls the `core::hash` routine for a hash intrinsic, on a target with
-    /// no hash instruction. The routine takes the intrinsic's parameters.
-    fn lower_keccak_routine_call(
+    /// no instruction for it: Keccak-256 outside the EVM, and the SHA-256
+    /// compression on it. The routine takes the intrinsic's parameters.
+    fn lower_hash_routine_call(
         &mut self,
         bb: RBlockId,
         semantic: SemanticInstance<'db>,
         func: Func<'db>,
         args: &[NOperand],
     ) -> Option<RLocalId> {
-        let path = match runtime_builtin_func_kind(self.db, func)? {
-            RuntimeBuiltinFuncKind::Keccak256 => "core::hash::keccak_raw",
-            RuntimeBuiltinFuncKind::IntrinsicKeccak256 => "core::hash::keccak_packed",
-            RuntimeBuiltinFuncKind::IntrinsicKeccakWords => "core::hash::keccak_words",
+        let path = match (
+            runtime_builtin_func_kind(self.db, func)?,
+            self.target() == Target::Evm,
+        ) {
+            (RuntimeBuiltinFuncKind::Keccak256, false) => "core::hash::keccak_raw",
+            (RuntimeBuiltinFuncKind::IntrinsicKeccak256, false) => "core::hash::keccak_packed",
+            (RuntimeBuiltinFuncKind::IntrinsicKeccakWords, false) => "core::hash::keccak_words",
+            (RuntimeBuiltinFuncKind::Sha256Compress, true) => "core::hash::sha256_compress_routine",
             _ => return None,
         };
         let routine = resolve_lib_func_path(self.db, func.scope(), path)
@@ -4203,7 +4378,18 @@ impl<'db> RmirEmitter<'db> {
             None,
             &generic_args,
         )
-        .unwrap_or_else(|error| panic!("{}", generated_call_error(self.db, routine, error)));
+        .unwrap_or_else(|error| {
+            panic!(
+                "{}",
+                generated_call_error(
+                    self.db,
+                    GeneratedCallError::Callee {
+                        func: routine,
+                        error: Box::new(error),
+                    },
+                )
+            )
+        });
         let mut boundary_sites = BoundarySiteAllocator::default();
         let call_input_plan =
             compile_call_input_plan_for_semantic(self.db, semantic, &[], &mut boundary_sites);
@@ -4272,7 +4458,7 @@ impl<'db> RmirEmitter<'db> {
         Some(ret)
     }
 
-    /// Compresses `std::native::sha256_compress`'s state array by its block
+    /// Compresses `core::hash::sha256_compress`'s state array by its block
     /// array, each read as an array value.
     fn lower_sha256_compress(
         &mut self,

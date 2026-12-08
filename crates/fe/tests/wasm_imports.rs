@@ -1579,10 +1579,16 @@ fn a_module_that_can_panic_imports_the_revert_of_core_rt() {
             .map(|&(module, name, sig)| (module.to_string(), name.to_string(), sig.to_string()))
             .collect::<Vec<_>>()
     };
-    // A panic with a constant code passes constant data, so a module whose
-    // panics are those of `checked_double`, which can overflow, has nothing
-    // to allocate and no `abort`. A code that is a value needs its data
-    // allocated, and `abort` for when that fails.
+    // Panics with either a constant code (when reachable) or a runtime code
+    // format into static data without allocating, so neither needs `abort`.
+    // Both import `__fe_revert`; at `-O2`, `abort_guard` proves `checked_double`
+    // cannot overflow and prunes the dead panic helper along with `__fe_revert`.
+    let overflow = temp.path().join("overflow.fe");
+    fs::write(
+        &overflow,
+        "#[unsafe(export)]\npub fn double(x: i32) -> i32 {\n    x * 2\n}\n",
+    )
+    .unwrap();
     let dynamic = temp.path().join("dynamic.fe");
     fs::write(
         &dynamic,
@@ -1590,14 +1596,29 @@ fn a_module_that_can_panic_imports_the_revert_of_core_rt() {
     )
     .unwrap();
     for level in ["0", "2"] {
-        let bytes = build("abort_guard", Flavour::Host, level, temp.path());
-        assert_eq!(revert_imports(&bytes), expected(1), "O{level}");
+        let bytes = build_wasm(
+            &overflow,
+            level,
+            &temp.path().join(format!("overflow{level}")),
+        );
+        assert_eq!(revert_imports(&bytes), expected(1), "overflow O{level}");
         let bytes = build_wasm(
             &dynamic,
             level,
             &temp.path().join(format!("dynamic{level}")),
         );
-        assert_eq!(revert_imports(&bytes), expected(2), "O{level}");
+        assert_eq!(revert_imports(&bytes), expected(1), "dynamic O{level}");
+        let bytes = build("abort_guard", Flavour::Host, level, temp.path());
+        let abort_guard_expected = if level == "0" {
+            expected(1)
+        } else {
+            expected(0)
+        };
+        assert_eq!(
+            revert_imports(&bytes),
+            abort_guard_expected,
+            "abort_guard O{level}"
+        );
     }
     // A module that cannot panic imports nothing.
     let source = temp.path().join("plain.fe");

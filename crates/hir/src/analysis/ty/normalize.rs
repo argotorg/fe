@@ -14,6 +14,11 @@ use super::{
     canonical::Canonical,
     canonical::Canonicalized,
     closure::callable_out_ty,
+    const_expr::ConstExpr,
+    const_ty::{
+        ConstTyData, ConstTyId, abstract_const_ty_from_assoc_const_use,
+        const_ty_or_abstract_from_assoc_const_use,
+    },
     fold::{TyFoldable, TyFolder},
     shape::Shape,
     trait_def::{
@@ -23,12 +28,12 @@ use super::{
     trait_lower::complete_impl_assoc_ty,
     trait_resolution::{PredicateListId, TraitSolveCx, answering_assumption},
     ty_def::{
-        AssocTy, InvalidCause, ShapeCon, ShapeMode, TyBase, TyData, TyId, TyParam,
+        AssocTy, InvalidCause, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId, TyParam,
         collect_variables,
     },
     ty_error::first_invalid_ty_cause,
     unify::UnificationTable,
-    visitor::{TyVisitor, walk_ty},
+    visitor::{TyVisitor, collect_flags, walk_ty},
 };
 use crate::analysis::HirAnalysisDb;
 
@@ -215,9 +220,6 @@ fn normalize_projection<'db>(
     query: ProjectionQuery<'db>,
 ) -> NormalizedProjection<'db> {
     let (ty, budget) = (query.ty(db), query.budget(db));
-    let TyData::AssocTy(assoc) = ty.data(db) else {
-        unreachable!("only projections are normalized one at a time")
-    };
     let Some(size) = tree_size_within(db, ty, PROJECTION_WORK_LIMIT).filter(|_| budget > 0) else {
         return NormalizedProjection::Limit;
     };
@@ -234,22 +236,63 @@ fn normalize_projection<'db>(
             work: size,
         }),
     };
-    // An associated shape resolves to its impl's value at the mode it is
-    // named at; until it has one, it stays.
-    let resolved = match assoc.mode {
-        None if assoc.is_shape(db) => None,
-        mode => normalizer
-            .try_resolve_assoc_ty(ty, assoc)
-            .map(|replacement| {
-                mode.map_or(replacement, |mode| replacement.at_shape_mode(db, mode))
-            }),
-    };
-    let normalized = match resolved {
-        // An impl that defines the projection as itself.
-        Some(replacement) if replacement == ty => return NormalizedProjection::Limit,
-        Some(replacement) => normalizer.fold_ty(db, replacement),
-        // Not resolved; still fold internals (e.g., normalize self type)
-        None => ty.super_fold_with(db, &mut normalizer),
+    let normalized = match ty.data(db) {
+        TyData::AssocTy(assoc) => {
+            // An associated shape resolves to its impl's value at the mode it is
+            // named at; until it has one, it stays.
+            let resolved = match assoc.mode {
+                None if assoc.is_shape(db) => None,
+                mode => normalizer
+                    .try_resolve_assoc_ty(ty, assoc)
+                    .map(|replacement| {
+                        mode.map_or(replacement, |mode| replacement.at_shape_mode(db, mode))
+                    }),
+            };
+            match resolved {
+                // An impl that defines the projection as itself.
+                Some(replacement) if replacement == ty => return NormalizedProjection::Limit,
+                Some(replacement) => normalizer.fold_ty(db, replacement),
+                // Not resolved; still fold internals (e.g., normalize self type)
+                None => ty.super_fold_with(db, &mut normalizer),
+            }
+        }
+        // A trait constant's use carries the bounds it was lowered under.
+        // From an instantiated signature, those are the callee's bounds,
+        // which need not prove the selected impl's own: `T::COUNT` with
+        // `T = W<P>` selects `impl<P: Preset> Fields for W<P>` only where
+        // `P: Preset` holds. Select it under the bounds in scope here, and
+        // normalize the value it selects, which can name another constant.
+        TyData::ConstTy(const_ty)
+            if normalizer.resolve_impls
+                && let ConstTyData::Abstract(expr, _) = const_ty.data(db)
+                && matches!(expr.data(db), ConstExpr::TraitConst(_)) =>
+        {
+            let folded = ty.super_fold_with(db, &mut normalizer);
+            let resolved = if let TyData::ConstTy(const_ty) = folded.data(db)
+                && let ConstTyData::Abstract(expr, expected_ty) = const_ty.data(db)
+                && let ConstExpr::TraitConst(use_) = expr.data(db)
+                && !collect_flags(db, use_.inst()).contains(TyFlags::HAS_VAR)
+                && !expected_ty.has_var(db)
+            {
+                let use_ = use_.with_env(normalizer.scope, normalizer.assumptions);
+                let unresolved = abstract_const_ty_from_assoc_const_use(db, use_, *expected_ty);
+                const_ty_or_abstract_from_assoc_const_use(db, use_, *expected_ty)
+                    .filter(|&resolved| resolved != unresolved)
+            } else {
+                None
+            };
+            match resolved {
+                Some(resolved) => {
+                    let resolved_ty = TyId::const_ty(db, resolved);
+                    if resolved_ty == ty {
+                        return NormalizedProjection::Limit;
+                    }
+                    normalizer.fold_ty(db, resolved_ty)
+                }
+                None => folded,
+            }
+        }
+        _ => unreachable!("only projections and trait constants are normalized one at a time"),
     };
     let resolved = normalizer
         .resolved
@@ -422,44 +465,9 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                 }
                 ty
             }
-            // A limit reached while resolving a projection is the limit for
-            // all of it, so the rest is not resolved.
-            TyData::AssocTy(_) if self.resolved.as_ref().is_some_and(Resolved::exceeded) => {
-                TyId::invalid(db, InvalidCause::TypeNormalizationLimit)
-            }
             TyData::AssocTy(_) if self.fixed.contains(&ty) => ty,
             TyData::AssocTy(_) => {
-                let query = ProjectionQuery::new(
-                    db,
-                    ty,
-                    self.scope,
-                    self.assumptions,
-                    self.resolve_impls,
-                    self.mark_divergent,
-                    self.budget,
-                    self.fixed.clone(),
-                );
-                match normalize_projection(db, query) {
-                    NormalizedProjection::Ty { ty, resolved } => {
-                        let Some(own) = &mut self.resolved else {
-                            return ty;
-                        };
-                        for &(projection, size) in resolved.sizes(db) {
-                            own.add(projection, size);
-                        }
-                        if own.exceeded() {
-                            TyId::invalid(db, InvalidCause::TypeNormalizationLimit)
-                        } else {
-                            ty
-                        }
-                    }
-                    NormalizedProjection::Limit => {
-                        if let Some(own) = &mut self.resolved {
-                            own.work = usize::MAX;
-                        }
-                        TyId::invalid(db, InvalidCause::TypeNormalizationLimit)
-                    }
-                }
+                self.fold_projection(db, ty, || TyId::invalid(db, InvalidCause::TypeNormalizationLimit))
             }
             // The value or carrier type of a shape reduces once the shape is
             // known.
@@ -483,12 +491,66 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                     shape => self.fold_ty(db, shape.carrier_ty(db)),
                 }
             }
+            TyData::ConstTy(const_ty)
+                if self.resolve_impls
+                    && let ConstTyData::Abstract(expr, _) = const_ty.data(db)
+                    && matches!(expr.data(db), ConstExpr::TraitConst(_)) =>
+            {
+                self.fold_projection(db, ty, || {
+                    TyId::const_ty(
+                        db,
+                        ConstTyId::invalid(db, InvalidCause::TypeNormalizationLimit),
+                    )
+                })
+            }
             _ => ty.super_fold_with(db, self),
         }
     }
 }
 
 impl<'db> TypeNormalizer<'db> {
+    /// Normalizes one projection or trait constant via [`normalize_projection`],
+    /// accounting for its resolved work against the current projection's budget.
+    fn fold_projection(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        limit: impl FnOnce() -> TyId<'db>,
+    ) -> TyId<'db> {
+        // A limit reached while resolving a projection is the limit for
+        // all of it, so the rest is not resolved.
+        if self.resolved.as_ref().is_some_and(Resolved::exceeded) {
+            return limit();
+        }
+        let query = ProjectionQuery::new(
+            db,
+            ty,
+            self.scope,
+            self.assumptions,
+            self.resolve_impls,
+            self.mark_divergent,
+            self.budget,
+            self.fixed.clone(),
+        );
+        match normalize_projection(db, query) {
+            NormalizedProjection::Ty { ty, resolved } => {
+                let Some(own) = &mut self.resolved else {
+                    return ty;
+                };
+                for &(projection, size) in resolved.sizes(db) {
+                    own.add(projection, size);
+                }
+                if own.exceeded() { limit() } else { ty }
+            }
+            NormalizedProjection::Limit => {
+                if let Some(own) = &mut self.resolved {
+                    own.work = usize::MAX;
+                }
+                limit()
+            }
+        }
+    }
+
     fn try_resolve_assoc_ty(&mut self, ty: TyId<'db>, assoc: &AssocTy<'db>) -> Option<TyId<'db>> {
         // Equality evidence is separate from the projection's identity. Match
         // its entire trait reference before using an assumption's binding.
@@ -672,13 +734,13 @@ mod tests {
     use camino::Utf8PathBuf;
     use common::indexmap::IndexMap;
 
-    use super::normalize_ty;
+    use super::{normalize_from_assumptions, normalize_ty};
     use crate::analysis::ty::{
         trait_def::TraitInstId,
         trait_resolution::PredicateListId,
         ty_def::{ShapeMode, TyId},
     };
-    use crate::hir_def::{IdentId, ItemKind, ModeMarker};
+    use crate::hir_def::{CallableDef, IdentId, ItemKind, ModeMarker};
     use crate::test_db::HirAnalysisTestDb;
 
     /// An associated shape normalizes to its impl's value at the mode it is
@@ -747,5 +809,71 @@ fn probe(_ d: own Enumerate<Enumerate<Identity>>) {}
         };
         assert_eq!(at(ShapeMode::Ref), "(own usize, (own usize, ref u256))");
         assert_eq!(at(ShapeMode::Mut), "(own usize, (own usize, mut u256))");
+    }
+
+    /// A trait constant in an instantiated signature selects its impl under
+    /// the bounds normalization is given, and only where it may select impls.
+    #[test]
+    fn trait_consts_select_under_given_bounds() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("trait_consts_select_under_given_bounds.fe"),
+            r#"
+trait Preset {}
+
+trait Fields {
+    const COUNT: usize
+    fn values(self) -> [u8; Self::COUNT]
+}
+
+struct Generic<P> {}
+
+impl<P: Preset> Fields for Generic<P> {
+    const COUNT: usize = 2
+    fn values(self) -> [u8; 2] { [0, 1] }
+}
+
+impl<P: Preset> Generic<P> {
+    fn probe(self) {}
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let items: Vec<_> = top_mod.children_non_nested(&db).collect();
+        let values = items
+            .iter()
+            .find_map(|item| match item {
+                ItemKind::Trait(trait_) => trait_.methods(&db).next(),
+                _ => None,
+            })
+            .expect("missing values");
+        let impl_ = items
+            .iter()
+            .find_map(|item| match item {
+                ItemKind::Impl(impl_) => Some(*impl_),
+                _ => None,
+            })
+            .expect("missing impl");
+        let probe = impl_.funcs(&db).next().expect("missing probe");
+        let values_ty = CallableDef::Func(values)
+            .ret_ty(&db)
+            .instantiate(&db, &[impl_.ty(&db)]);
+        let (scope, assumptions) = (probe.scope(), probe.assumptions(&db));
+        let print = |ty: TyId<'_>| ty.pretty_print(&db).to_string();
+        assert_eq!(print(values_ty), "[u8; Generic<P>::COUNT]");
+        assert_eq!(
+            print(normalize_ty(&db, values_ty, scope, assumptions)),
+            "[u8; 2]"
+        );
+        assert_eq!(
+            print(normalize_from_assumptions(
+                &db,
+                values_ty,
+                scope,
+                assumptions
+            )),
+            "[u8; Generic<P>::COUNT]"
+        );
     }
 }

@@ -114,10 +114,10 @@ error[8-0006]: expected record variant or struct
 55 │     let p = <V<u16> as Ty>::A { x: 1 }
    │             ^^^^^^^^^^^^^^^^^ expected record variant or struct here, but found V<u16>::A
 
-error[8-0055]: cast is not provably lossless
+error[8-0055]: invalid cast
    ┌─ projection_trait_unproved.fe:32:5
    │
 32 │     x as <W<u16> as Ty>::A
    │     ^^^^^^^^^^^^^^^^^^^^^^ cannot cast `u8` to `W<u16>::A` with `as`
    │
-   = try using `.downcast()` for checked narrowing/sign changes, or `.downcast_truncate()` / `.downcast_saturate()` / `.downcast_unchecked()`
+   = `as` does not convert to `W<u16>::A`

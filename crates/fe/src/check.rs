@@ -13,7 +13,9 @@ use mir::build_runtime_package;
 use url::Url;
 
 use crate::BuildBackend;
-use crate::dependency_diagnostics::CompilationDiagnostics;
+use crate::dependency_diagnostics::{
+    CompilationDiagnostics, emit_lowering_error, format_lowering_error,
+};
 use crate::report::{
     copy_input_into_report, create_dir_all_utf8, create_report_staging_dir, enable_panic_report,
     normalize_report_out_path, tar_gz_dir, write_report_meta,
@@ -267,8 +269,14 @@ fn check_ingot_url(
         return true;
     }
 
-    let mut seen = HashSet::new();
-    check_ingot_and_dependencies(db, ingot_url, dump_mir, report, &mut seen)
+    check_ingot_and_dependencies(
+        db,
+        ingot_url,
+        dump_mir,
+        report,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,6 +338,7 @@ fn check_workspace(
     };
     let selected_member_paths: HashSet<Utf8PathBuf> = selected_member_paths.into_iter().collect();
 
+    let mut checked = HashSet::new();
     let mut seen = HashSet::new();
     let mut has_errors = false;
     for member in members {
@@ -343,25 +352,38 @@ fn check_workspace(
             has_errors = true;
             continue;
         }
-        let member_has_errors =
-            check_ingot_and_dependencies(db, &member_url, dump_mir, report, &mut seen);
+        let member_has_errors = check_ingot_and_dependencies(
+            db,
+            &member_url,
+            dump_mir,
+            report,
+            &mut checked,
+            &mut seen,
+        );
         has_errors |= member_has_errors;
     }
 
     has_errors
 }
 
+/// Checks the ingot at `ingot_url` whole, unless `checked` holds it, and type
+/// checks its dependencies that `seen` does not hold. `seen` holds the ingots
+/// whose type errors are reported: an ingot reported as an earlier ingot's
+/// dependency was analyzed only where that ingot reaches it, so it is still
+/// checked whole, but its type errors are not reported again.
 #[allow(clippy::too_many_arguments)]
 fn check_ingot_and_dependencies(
     db: &mut DriverDataBase,
     ingot_url: &Url,
     dump_mir: bool,
     report: Option<&ReportContext>,
+    checked: &mut HashSet<Url>,
     seen: &mut HashSet<Url>,
 ) -> bool {
-    if !seen.insert(ingot_url.clone()) {
+    if !checked.insert(ingot_url.clone()) {
         return false;
     }
+    let reported = !seen.insert(ingot_url.clone());
 
     let Some(ingot) = db.workspace().containing_ingot(db, ingot_url.clone()) else {
         eprintln!("Error: Could not resolve ingot {ingot_url}");
@@ -374,15 +396,14 @@ fn check_ingot_and_dependencies(
     }
 
     let diagnostics = CompilationDiagnostics::for_ingot_with_seen(db, ingot, seen);
-    let mut has_errors = false;
+    let mut has_errors = diagnostics.hir.has_errors(db);
 
-    if !diagnostics.hir.is_empty() {
+    if !diagnostics.hir.is_empty() && !reported {
         diagnostics.hir.emit(db);
         if let Some(report) = report {
             let formatted = diagnostics.hir.format_diags(db);
             write_report_file(report, "errors/diagnostics.txt", &formatted);
         }
-        has_errors = diagnostics.hir.has_errors(db);
     }
 
     if !diagnostics.mir.is_empty() {
@@ -504,7 +525,12 @@ fn dump_module_mir(db: &DriverDataBase, top_mod: TopLevelMod<'_>) {
             println!("=== Runtime Package for module ===");
             print!("{package:#?}");
         }
-        Err(err) => eprintln!("failed to build runtime package: {err}"),
+        Err(err) => emit_lowering_error(
+            db,
+            top_mod.ingot(db),
+            "failed to build runtime package",
+            &err.into(),
+        ),
     }
 }
 
@@ -539,7 +565,7 @@ fn write_check_artifacts(db: &DriverDataBase, top_mod: TopLevelMod<'_>, report: 
             write_report_file(
                 report,
                 "artifacts/runtime_package_error.txt",
-                &format!("{err}"),
+                &format_lowering_error(db, top_mod.ingot(db), &err.into()),
             );
         }
     }

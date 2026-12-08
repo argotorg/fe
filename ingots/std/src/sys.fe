@@ -3,7 +3,7 @@
 /// share: `errno` and its kinds, C strings, descriptors, `poll` and sockets,
 /// and the layouts and values that differ between hosts, which `linux` and
 /// `macos` give under the same names.
-use core::{MemBuffer, MemSpan, Option, Result}
+use core::{MemBuffer, MemSlice, MemSpan, MemVec, Option, Result}
 use core::ops::Drop
 use super::io::{Display, Error, ErrorKind, read, write}
 use super::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}
@@ -17,6 +17,12 @@ pub use macos::*
 extern {
     fn close(_ fd: i32) -> i32
     pub(ingot) fn fcntl(_ fd: i32, _ cmd: i32, ...) -> i32
+    // Signal sets and the calling thread's mask. A `sigset_t` is
+    // `SIGSET_SIZE` bytes.
+    pub(ingot) fn sigprocmask(_ how: i32, _ set: *u8, _ old: *u8) -> i32
+    pub(ingot) fn sigemptyset(_ set: *u8) -> i32
+    pub(ingot) fn sigaddset(_ set: *u8, _ signal: i32) -> i32
+    pub(ingot) fn sigismember(_ set: *u8, _ signal: i32) -> i32
     // `nfds` is an `nfds_t`, 32 bits on macOS, where the callee reads the low
     // half.
     fn poll(_ fds: *u8, _ nfds: u64, _ timeout: i32) -> i32
@@ -43,6 +49,7 @@ extern {
 pub const EPERM: i32 = 1
 pub const ENOENT: i32 = 2
 pub const EINTR: i32 = 4
+pub const EIO: i32 = 5
 pub const EBADF: i32 = 9
 pub const EACCES: i32 = 13
 pub const EEXIST: i32 = 17
@@ -50,6 +57,11 @@ pub const ENOTDIR: i32 = 20
 pub const EISDIR: i32 = 21
 pub const EINVAL: i32 = 22
 pub const EPIPE: i32 = 32
+
+// `flock` operations, the same on every supported host.
+pub const LOCK_EX: i32 = 2
+pub const LOCK_NB: i32 = 4
+pub const LOCK_UN: i32 = 8
 
 // `open` access modes, the same on every supported host.
 pub const O_RDONLY: i32 = 0
@@ -104,6 +116,16 @@ pub const POLLOUT: u16 = 0x4
 // The bytes of a `struct pollfd`: the descriptor, then 16 bits of events to
 // wait for and 16 of those that happened.
 const POLLFD_SIZE: usize = 8
+
+// Signals, and the dispositions every supported host shares.
+pub const SIGHUP: i32 = 1
+pub const SIGINT: i32 = 2
+pub const SIGQUIT: i32 = 3
+pub const SIGALRM: i32 = 14
+pub const SIGTERM: i32 = 15
+pub const SIGWINCH: i32 = 28
+pub const SIG_DFL: usize = 0
+pub const SIG_IGN: usize = 1
 
 /// The calling thread's `errno`.
 pub fn errno() -> i32 {
@@ -192,6 +214,45 @@ pub fn write_fd(_ fd: i32, _ bytes: MemSpan) -> Result<Error, usize> {
     let ptr = bytes.ptr()
     let len = io_len(bytes.len())
     retry(|| unsafe { write(fd, ptr, len) })
+}
+
+/// A `sigset_t` of `signals`.
+pub fn signal_set(_ signals: MemSlice<i32>) -> MemBuffer {
+    let set = MemBuffer::new(SIGSET_SIZE)
+    unsafe { sigemptyset(set.ptr()) }
+    for number in signals {
+        unsafe { sigaddset(set.ptr(), number) }
+    }
+    set
+}
+
+/// A `sigset_t` of a single `signal`.
+pub fn single_signal_set(_ signal: i32) -> MemBuffer {
+    let set = MemBuffer::new(SIGSET_SIZE)
+    unsafe { sigemptyset(set.ptr()) }
+    unsafe { sigaddset(set.ptr(), signal) }
+    set
+}
+
+/// Deduplicates `signals`, preserving first-seen order.
+pub fn unique_signals(_ signals: MemSlice<i32>) -> MemVec<i32> {
+    var unique = MemVec::new()
+    for number in signals {
+        if !contains_signal(unique.as_slice(), number) {
+            unique.push(number)
+        }
+    }
+    unique
+}
+
+/// Whether `signals` contains `target`.
+pub fn contains_signal(_ signals: MemSlice<i32>, _ target: i32) -> bool {
+    for number in signals {
+        if number == target {
+            return true
+        }
+    }
+    false
 }
 
 /// Makes `fd` non-blocking, or blocking.

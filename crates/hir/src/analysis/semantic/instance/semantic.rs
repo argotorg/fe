@@ -24,7 +24,8 @@ use crate::{
             closure::closure_regions,
             corelib::{
                 ContractMetadataKind, RuntimeBuiltinFuncKind, contract_metadata_kind,
-                resolve_core_trait, resolve_lib_type_path, runtime_builtin_func_kind,
+                resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path,
+                runtime_builtin_func_kind,
             },
             effects::{
                 EffectKeyKind, instantiate_trait_effect_key, place_effect_provider_param_index_map,
@@ -71,13 +72,13 @@ use crate::{
 use common::{compilation::Target, indexmap::IndexMap};
 use indexmap::IndexSet;
 use salsa::SalsaValue;
-use std::cell::LazyCell;
+use std::{cell::LazyCell, collections::BTreeMap};
 use thin_vec::ThinVec;
 
 use super::{
-    EffectProviderSubst, GenericSubst, ImplEnv,
+    EffectProviderSubst, GeneratedCallError, GenericSubst, ImplEnv,
     const_ref::{body_effect, is_ground, root_impl_env},
-    instantiate_typed_body, provisional_semantic_callee_key,
+    generated_callee_key, instantiate_typed_body, provisional_semantic_callee_key,
     semantic_callee_key_with_effect_providers, typed_body_template,
 };
 
@@ -267,14 +268,14 @@ pub(crate) enum RefinedInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 struct CallSiteFinalizationData<'db> {
-    call_sites: Vec<Option<CallSiteLowering<'db>>>,
+    call_sites: BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: Vec<Option<ForLoopCallSites<'db>>>,
     diagnostic: Option<crate::analysis::semantic::SemanticDiagnosticId<'db>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
-struct ProvisionalCallSiteData<'db, T: SalsaValue + PartialEq + Eq + Clone> {
-    sites: Vec<Option<T>>,
+struct ProvisionalCallSiteData<'db, S> {
+    sites: S,
     diagnostic: Option<SemanticDiagnosticId<'db>>,
 }
 
@@ -415,16 +416,16 @@ impl<'db> TyFolder<'db> for RowProviderSubst<'_, 'db> {
 fn provisional_call_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> ProvisionalCallSiteData<'db, CallSiteLowering<'db>> {
+) -> ProvisionalCallSiteData<'db, BTreeMap<ExprId, CallSiteLowering<'db>>> {
     let typed_body = instance.key(db).typed_body(db);
     let Some(body) = typed_body.body() else {
         return ProvisionalCallSiteData {
-            sites: Vec::new(),
+            sites: BTreeMap::new(),
             diagnostic: None,
         };
     };
     let assumptions = semantic_instance_base_assumptions_for_key(db, instance.key(db));
-    let mut sites = vec![None; body.exprs(db).len()];
+    let mut sites = BTreeMap::new();
     let mut diagnostic = None;
     let (regions, region) = (
         closure_regions(db, body),
@@ -450,7 +451,7 @@ fn provisional_call_sites<'db>(
             SemOrigin::Expr(expr),
             &mut diagnostic,
         );
-        sites[expr.index()] = Some(site);
+        sites.insert(expr, site);
     }
 
     ProvisionalCallSiteData { sites, diagnostic }
@@ -460,7 +461,7 @@ fn provisional_call_sites<'db>(
 fn provisional_for_loop_call_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> ProvisionalCallSiteData<'db, ForLoopCallSites<'db>> {
+) -> ProvisionalCallSiteData<'db, Vec<Option<ForLoopCallSites<'db>>>> {
     let typed_body = instance.key(db).typed_body(db);
     let Some(body) = typed_body.body() else {
         return ProvisionalCallSiteData {
@@ -469,7 +470,9 @@ fn provisional_for_loop_call_sites<'db>(
         };
     };
     let assumptions = semantic_instance_base_assumptions_for_key(db, instance.key(db));
-    let mut sites = vec![None; body.stmts(db).len()];
+    // The table runs to the body's last `for` loop, so a body without one has
+    // none.
+    let mut sites = Vec::new();
     let mut diagnostic = None;
     let (regions, region) = (
         closure_regions(db, body),
@@ -481,6 +484,9 @@ fn provisional_for_loop_call_sites<'db>(
         };
         if regions.stmt(stmt) != region {
             continue;
+        }
+        if sites.len() <= stmt.index() {
+            sites.resize(stmt.index() + 1, None);
         }
         sites[stmt.index()] = Some(ForLoopCallSites {
             sites: plan.calls.each_ref().map(|call| {
@@ -774,7 +780,7 @@ fn finalize_call_sites<'db>(
     instance: SemanticInstance<'db>,
     typed_body: &TypedBody<'db>,
     body: crate::hir_def::Body<'db>,
-    call_sites: &mut [Option<CallSiteLowering<'db>>],
+    call_sites: &mut BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &mut [Option<ForLoopCallSites<'db>>],
     by_site: &FxHashMap<CallSiteId, Vec<CallSiteProviderRefinement>>,
 ) -> Result<(), SemanticDiagnosticId<'db>> {
@@ -782,7 +788,7 @@ fn finalize_call_sites<'db>(
     let same_assumptions = instance.assumptions(db)
         == semantic_instance_base_assumptions_for_key(db, instance.key(db));
     for (expr, _) in body.exprs(db).iter() {
-        let Some(site) = call_sites.get_mut(expr.index()).and_then(Option::as_mut) else {
+        let Some(site) = call_sites.get_mut(&expr) else {
             continue;
         };
         let Some(callable) = typed_body
@@ -851,8 +857,8 @@ pub(crate) fn refined_callee<'db>(
             (
                 provisional_call_sites(db, instance)
                     .sites
-                    .get(expr.index())?
-                    .clone()?,
+                    .get(&expr)?
+                    .clone(),
                 callable,
                 typed_body.call_effect_args(expr).unwrap_or(&[]),
                 SemOrigin::Expr(expr),
@@ -903,7 +909,7 @@ fn call_sites_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     instance: SemanticInstance<'db>,
-) -> Vec<Option<CallSiteLowering<'db>>> {
+) -> BTreeMap<ExprId, CallSiteLowering<'db>> {
     provisional_call_sites(db, instance).sites.clone()
 }
 
@@ -916,13 +922,10 @@ fn for_loop_call_sites_cycle_initial<'db>(
 }
 
 fn call_sites_have_effect_args<'db>(
-    call_sites: &[Option<CallSiteLowering<'db>>],
+    call_sites: &BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &[Option<ForLoopCallSites<'db>>],
 ) -> bool {
-    call_sites
-        .iter()
-        .flatten()
-        .any(|site| !site.effect_args.is_empty())
+    call_sites.values().any(|site| !site.effect_args.is_empty())
         || for_loop_call_sites
             .iter()
             .flatten()
@@ -1114,6 +1117,17 @@ fn invalid_size_diagnostic<'db>(
     ty: TyId<'db>,
     error: RuntimeSizeError<'db>,
 ) -> SemanticDiagnosticId<'db> {
+    // The fault of an evaluation that reached this body's own check, or that
+    // is already an invalid size, is this body's fault as it stands. Wrapping
+    // it would grow it on each pass of the check's fixpoint.
+    if let RuntimeSizeError::InvalidType(InvalidCause::ConstEvalBodyCheck {
+        diagnostic: fault, ..
+    }) = &error
+        && (fault.diag(db).instance == instance
+            || fault.diag(db).kind == SemanticDiagnosticKind::InvalidConcreteType)
+    {
+        return *fault;
+    }
     let subject = match span {
         SemanticDiagnosticSpan::LocalSourceOrBody { .. } => "value",
         _ => "operation",
@@ -1132,6 +1146,22 @@ fn invalid_size_diagnostic<'db>(
         ),
         RuntimeSizeError::UnavailableConcrete => {
             "concrete type size could not be determined".to_string()
+        }
+        // The evaluated body's own error, with its labels.
+        RuntimeSizeError::InvalidType(InvalidCause::ConstEvalBodyCheck {
+            diagnostic: fault,
+            ..
+        }) => {
+            let fault = fault.diag(db);
+            let message = fault.kind.header(db, fault.instance);
+            diagnostic.push_secondary(
+                format!("{message}: {}", fault.primary.message),
+                fault.primary.span.clone(),
+            );
+            diagnostic
+                .secondaries
+                .extend(fault.secondaries.iter().cloned());
+            message
         }
         RuntimeSizeError::InvalidType(cause) => match cause.const_eval_fault() {
             Some((body, expr, message)) => {
@@ -1185,7 +1215,7 @@ impl<'db> SemanticInstance<'db> {
     }
 
     #[salsa::tracked(cycle_initial=call_sites_cycle_initial)]
-    pub fn call_sites(self, db: &'db dyn HirAnalysisDb) -> Vec<Option<CallSiteLowering<'db>>> {
+    pub fn call_sites(self, db: &'db dyn HirAnalysisDb) -> BTreeMap<ExprId, CallSiteLowering<'db>> {
         final_call_site_data(db, self).call_sites.clone()
     }
 
@@ -1909,19 +1939,20 @@ impl<'db> SemanticInstance<'db> {
         let BodyOwner::Func(func, _) = self.key(db).owner(db) else {
             return false;
         };
-        matches!(
-            runtime_builtin_func_kind(db, func),
-            Some(
+        let Some(kind) = runtime_builtin_func_kind(db, func) else {
+            return false;
+        };
+        kind.is_panic_with_value()
+            || matches!(
+                kind,
                 RuntimeBuiltinFuncKind::ReturnData
                     | RuntimeBuiltinFuncKind::Revert
                     | RuntimeBuiltinFuncKind::RevertEmpty
                     | RuntimeBuiltinFuncKind::SelfDestruct
                     | RuntimeBuiltinFuncKind::Stop
                     | RuntimeBuiltinFuncKind::Panic
-                    | RuntimeBuiltinFuncKind::PanicWithValue
                     | RuntimeBuiltinFuncKind::Todo
             )
-        )
     }
 }
 
@@ -1933,10 +1964,7 @@ fn instance_calls<'db>(
     let calls = provisional_call_sites(db, instance)
         .sites
         .iter()
-        .enumerate()
-        .filter_map(|(idx, site)| {
-            Some((SemOrigin::Expr(ExprId::new(idx)), site.as_ref()?.callee?))
-        });
+        .filter_map(|(&expr, site)| Some((SemOrigin::Expr(expr), site.callee?)));
     let loops = provisional_for_loop_call_sites(db, instance)
         .sites
         .iter()
@@ -1953,7 +1981,7 @@ fn instance_calls<'db>(
 }
 
 /// Whether `panic_with_value` can revert with a `ty`, as Sol-encoded data.
-pub fn panic_payload_encodable<'db>(
+fn panic_payload_encodable<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
@@ -1975,8 +2003,52 @@ pub fn panic_payload_encodable<'db>(
             .is_some_and(|size| satisfied(TraitInstId::new_simple(db, size, vec![ty])))
 }
 
+/// The function `panic_with_value` reverts through with a `ty` payload,
+/// called where `scope` and `assumptions` hold: `std::evm::revert_error` for
+/// a Sol `ErrorVariant`, else `std::evm::revert`. `None` where it calls
+/// none: outside the EVM, a payload that has no encoding traps.
+pub fn panic_payload_revert_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    ty: TyId<'db>,
+) -> Result<Option<SemanticInstanceKey<'db>>, GeneratedCallError<'db>> {
+    if db.compilation_settings().target(db) != Target::Evm
+        && !panic_payload_encodable(db, scope, assumptions, ty)
+    {
+        return Ok(None);
+    }
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    let error_variant = resolve_lib_type_path(db, scope, "std::abi::Sol")
+        .zip(resolve_core_trait(db, scope, &["error", "ErrorVariant"]))
+        .is_some_and(|(abi, error_variant)| {
+            matches!(
+                is_goal_satisfiable(
+                    db,
+                    solve_cx,
+                    TraitInstId::new_simple(db, error_variant, vec![ty, abi])
+                ),
+                GoalSatisfiability::Satisfied(_)
+            )
+        });
+    let path = if error_variant {
+        "std::evm::revert_error"
+    } else {
+        "std::evm::revert"
+    };
+    let func =
+        resolve_lib_func_path(db, scope, path).ok_or(GeneratedCallError::MissingItem(path))?;
+    generated_callee_key(db, scope, assumptions, func, None, &[ty])
+        .map(Some)
+        .map_err(|error| GeneratedCallError::Callee {
+            func,
+            error: Box::new(error),
+        })
+}
+
 /// The type `callee` panics with, called from `instance`, that can't be
-/// revert data: in its own `panic_with_value`, or in any instance it calls.
+/// revert data: in its own `panic_with_value` or `panic_unwrap_err`, or in
+/// any instance it calls.
 fn unencodable_call_panic<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -1985,7 +2057,7 @@ fn unencodable_call_panic<'db>(
     let is_panic = matches!(
         callee.key.owner(db),
         BodyOwner::Func(func, _)
-            if runtime_builtin_func_kind(db, func) == Some(RuntimeBuiltinFuncKind::PanicWithValue)
+            if runtime_builtin_func_kind(db, func).is_some_and(RuntimeBuiltinFuncKind::is_panic_with_value)
     );
     if !is_panic {
         return unencodable_panic(db, SemanticInstance::new(db, callee.key));
@@ -2451,12 +2523,12 @@ fn collect_semantic_callees<'db>(
 }
 
 fn collect_callees<'db>(
-    call_sites: &[Option<CallSiteLowering<'db>>],
+    call_sites: &BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &[Option<ForLoopCallSites<'db>>],
 ) -> Vec<SemanticCalleeRef<'db>> {
     let mut seen = FxHashSet::default();
     let mut callees = Vec::new();
-    for site in call_sites.iter().flatten().chain(
+    for site in call_sites.values().chain(
         for_loop_call_sites
             .iter()
             .flatten()
@@ -3046,8 +3118,8 @@ where
 mod tests {
     use super::*;
     use crate::{
-        analysis::semantic::identity_semantic_instance_key,
-        test_db::{HirAnalysisTestDb, find_func},
+        analysis::semantic::{identity_semantic_instance_key, lower::entry_bindings},
+        test_db::{HirAnalysisTestDb, find_contract, find_func},
     };
 
     #[test]
@@ -3078,6 +3150,140 @@ mod tests {
         assert_plain_call_plans(&db, instance);
     }
 
+    #[test]
+    fn provisional_entry_locals_are_the_entry_bindings() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "entry_bindings.fe".into(),
+            r#"
+struct Counter { value: u256 }
+
+fn bump(n: u256) uses (counter: mut Counter) {
+    counter.value = n
+}
+
+msg M {
+    #[selector = 1]
+    Set { v: u256, w: u256 } -> u256,
+}
+
+pub contract C {
+    mut counter: Counter,
+
+    recv M {
+        Set { v, w } -> u256 uses (mut counter) {
+            counter.value = v
+            w
+        }
+    }
+}
+"#,
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        // `n` and `counter`; `v`, `w` and `counter`.
+        for (owner, count) in [
+            (BodyOwner::Func(find_func(&db, module, "bump"), None), 2),
+            (
+                BodyOwner::ContractRecvArm {
+                    contract: find_contract(&db, module, "C"),
+                    recv_idx: 0,
+                    arm_idx: 0,
+                },
+                3,
+            ),
+        ] {
+            let instance = SemanticInstance::new(&db, identity_semantic_instance_key(&db, owner));
+            assert_eq!(provisional_entry_bindings(&db, instance), count);
+        }
+    }
+
+    /// Checks that `entry_bindings` lists the provisional body's entry
+    /// locals, and counts them.
+    #[salsa::tracked(returns(copy))]
+    fn provisional_entry_bindings<'db>(
+        db: &'db dyn HirAnalysisDb,
+        instance: SemanticInstance<'db>,
+    ) -> usize {
+        let raw = instance.provisional_body(db);
+        let sources: Vec<_> = raw
+            .entry_locals
+            .iter()
+            .filter_map(|local| raw.locals[local.index()].source)
+            .collect();
+        let key = instance.key(db);
+        let bindings = entry_bindings(
+            db,
+            instance,
+            key.owner(db),
+            key.typed_body(db),
+            BindingRoleMode::Provisional,
+        );
+        assert_eq!(sources, bindings);
+        bindings.len()
+    }
+
+    #[test]
+    fn for_loop_call_site_tables_end_at_the_last_loop() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "for_loop_tables.fe".into(),
+            "fn plain(x: u256) -> u256 {\n    let y = x + 1\n    y\n}\n\n\
+             fn looped(values: [u256; 3]) -> u256 {\n    var total: u256 = 0\n    \
+             for value in values {\n        total += value\n    }\n    total\n}",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let instance = |name| {
+            SemanticInstance::new(
+                &db,
+                identity_semantic_instance_key(
+                    &db,
+                    BodyOwner::Func(find_func(&db, module, name), None),
+                ),
+            )
+        };
+        assert!(instance("plain").for_loop_call_sites(&db).is_empty());
+        let looped = instance("looped").for_loop_call_sites(&db);
+        assert!(looped.last().is_some_and(Option::is_some));
+        assert_eq!(looped.iter().flatten().count(), 1);
+    }
+
+    #[test]
+    fn instances_without_generic_args_share_template_tables() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "shared_tables.fe".into(),
+            "fn plain(x: u256) -> u256 { x + 1 }\n\
+             fn generic<T>(x: T) -> T { x }",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let instance_of = |name, args| {
+            let owner = BodyOwner::Func(find_func(&db, module, name), None);
+            let subst = GenericSubst::for_body_owner(&db, owner, args);
+            let key = SemanticInstanceKey::of(
+                &db,
+                owner,
+                subst,
+                EffectProviderSubst::empty(&db),
+                root_impl_env(&db, owner, subst),
+                EvidenceList::none(&db),
+            );
+            (owner, key)
+        };
+        let (plain, plain_key) = instance_of("plain", Vec::new());
+        assert!(
+            plain_key
+                .typed_body(&db)
+                .shares_tables(&typed_body_template(&db, plain).body)
+        );
+        let (generic, generic_key) = instance_of("generic", vec![TyId::u256(&db)]);
+        let instantiated = generic_key.typed_body(&db);
+        assert!(!instantiated.shares_tables(&typed_body_template(&db, generic).body));
+        assert_eq!(instantiated.result_ty(), TyId::u256(&db));
+    }
+
     #[salsa::tracked]
     fn assert_plain_call_plans<'db>(db: &'db dyn HirAnalysisDb, instance: SemanticInstance<'db>) {
         let assumptions = instance.assumptions(db);
@@ -3098,7 +3304,7 @@ mod tests {
             };
             assert!(callable.trait_inst().is_none());
             assert!(callable.effect_providers().is_empty());
-            let site = provisional.sites[expr.index()].as_ref().unwrap();
+            let site = &provisional.sites[&expr];
             let mut replanned = site.clone();
             let (effect_args, effect_providers) = instance_effect_args(
                 db,
@@ -3118,7 +3324,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(site, &replanned);
-            assert_eq!(instance.call_sites(db)[expr.index()].as_ref(), Some(site));
+            assert_eq!(instance.call_sites(db).get(&expr), Some(site));
             calls += 1;
         }
         assert_eq!(calls, 3);
@@ -3229,9 +3435,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let mut site = provisional_call_sites(db, instance).sites[expr.index()]
-            .clone()
-            .unwrap();
+        let mut site = provisional_call_sites(db, instance).sites[&expr].clone();
         assert_eq!(site.effect_args.len(), 1);
         let before = site.clone();
         let refinement = CallSiteProviderRefinement {

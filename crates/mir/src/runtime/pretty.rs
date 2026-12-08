@@ -513,6 +513,9 @@ fn format_expr<'db>(db: &'db dyn MirDb, expr: &RExpr<'db>) -> String {
                 .join(", ");
             format!("aggregate_make {}({fields})", format_layout(db, *layout))
         }
+        RExpr::ZeroAggregate { layout } => {
+            format!("zero_aggregate {}", format_layout(db, *layout))
+        }
         RExpr::Call { callee, args } => {
             let args = args
                 .iter()
@@ -651,7 +654,7 @@ fn format_terminator<'db>(db: &'db dyn MirDb, term: &RTerminator<'db>) -> String
         RTerminator::SelfDestruct { beneficiary } => {
             format!("selfdestruct {}", format_local_id(*beneficiary))
         }
-        RTerminator::Trap => "trap".to_string(),
+        RTerminator::Trap(kind) => format!("trap({})", kind.as_str()),
         RTerminator::Return(value) => value
             .map(|value| format!("return {}", format_local_id(value)))
             .unwrap_or_else(|| "return".to_string()),
@@ -819,6 +822,11 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             format_local_id(*lhs),
             format_local_id(*rhs)
         ),
+        RuntimeBuiltin::Overflowing { op, lhs, rhs, .. } => format!(
+            "overflowing_{op:?} {}, {}",
+            format_local_id(*lhs),
+            format_local_id(*rhs)
+        ),
         RuntimeBuiltin::Address => "address".to_string(),
         RuntimeBuiltin::Caller => "caller".to_string(),
         RuntimeBuiltin::Origin => "origin".to_string(),
@@ -859,6 +867,14 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             format_local_id(*ptr),
             format_local_id(*offset)
         ),
+        RuntimeBuiltin::BytesPtr { value, mutable } => {
+            let name = if *mutable {
+                "bytes_mut_ptr"
+            } else {
+                "bytes_ptr"
+            };
+            format!("{name} {}", format_local_id(*value))
+        }
         RuntimeBuiltin::Call {
             gas,
             addr,

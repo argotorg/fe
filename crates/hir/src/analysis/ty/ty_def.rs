@@ -44,7 +44,7 @@ use super::{
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::PathRes,
-    semantic::int_const,
+    semantic::{SemanticDiagnosticId, int_const},
     ty::{adt_def::AdtRef, provider::AddressSpace, ty_error::emit_invalid_ty_error},
 };
 use crate::hir_def::CallableDef;
@@ -1618,6 +1618,58 @@ impl<'db> ClosureTy<'db> {
     }
 }
 
+/// The aborting call that stopped a constant evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ConstAbort<'db> {
+    /// `core::panic()`.
+    Panic,
+    /// `core::panic_code(code)`.
+    PanicCode(U256),
+    /// `core::panic_with_value(value)`, by the value's type.
+    PanicWithValue(TyId<'db>),
+    /// `core::todo()`.
+    Todo,
+    /// `std::evm::revert_empty()`.
+    RevertEmpty,
+}
+
+impl<'db> ConstAbort<'db> {
+    pub(crate) fn headline(self) -> &'static str {
+        match self {
+            Self::RevertEmpty => "revert in const context",
+            Self::Panic | Self::PanicCode(_) | Self::PanicWithValue(_) | Self::Todo => {
+                "panic in const context"
+            }
+        }
+    }
+
+    /// What the aborting call does, as a diagnostic label.
+    pub(crate) fn label(self, db: &'db dyn HirAnalysisDb) -> String {
+        match self {
+            Self::Panic => "panics here".into(),
+            Self::PanicCode(code) => format!("panics with code {code:#x}"),
+            Self::PanicWithValue(ty) => {
+                format!("panics with a value of type `{}`", ty.pretty_print(db))
+            }
+            Self::Todo => "reaches `todo()`".into(),
+            Self::RevertEmpty => "reverts here".into(),
+        }
+    }
+
+    /// What a constant evaluation that stopped here did.
+    pub(crate) fn reason(self, db: &'db dyn HirAnalysisDb) -> String {
+        match self {
+            Self::Panic => "panicked".into(),
+            Self::PanicCode(code) => format!("panicked with code {code:#x}"),
+            Self::PanicWithValue(ty) => {
+                format!("panicked with a value of type `{}`", ty.pretty_print(db))
+            }
+            Self::Todo => "reached `todo()`".into(),
+            Self::RevertEmpty => "reverted".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum InvalidCause<'db> {
     /// Type is not fully applied where it is required.
@@ -1711,11 +1763,11 @@ pub enum InvalidCause<'db> {
         message: Option<String>,
     },
 
-    /// `core::panic_code(code)` was reached in const evaluation.
-    ConstEvalPanicked {
+    /// An aborting call was reached in const evaluation.
+    ConstEvalAborted {
         body: Body<'db>,
         expr: ExprId,
-        code: U256,
+        abort: ConstAbort<'db>,
     },
 
     ConstEvalNonConstCall {
@@ -1800,6 +1852,14 @@ pub enum InvalidCause<'db> {
         expr: ExprId,
     },
 
+    /// Evaluation reached a body that fails its semantic analysis, which
+    /// `diagnostic` reports.
+    ConstEvalBodyCheck {
+        body: Body<'db>,
+        expr: ExprId,
+        diagnostic: SemanticDiagnosticId<'db>,
+    },
+
     /// Lowering this type re-entered itself (a `lower_hir_ty` salsa cycle
     /// that converged without resolving). Most cyclic shapes are caught by
     /// dedicated checks (alias cycles, recursive types, cyclic trait
@@ -1847,8 +1907,8 @@ impl<'db> InvalidCause<'db> {
                 *expr,
                 "assertion failed in const context".to_string(),
             )),
-            InvalidCause::ConstEvalPanicked { body, expr, .. } => {
-                Some((*body, *expr, "panic in const context".to_string()))
+            InvalidCause::ConstEvalAborted { body, expr, abort } => {
+                Some((*body, *expr, abort.headline().to_string()))
             }
             InvalidCause::ConstEvalNonConstCall { body, expr } => Some((
                 *body,
@@ -1927,6 +1987,11 @@ impl<'db> InvalidCause<'db> {
             InvalidCause::ConstEvalRecursiveConst { body, expr } => {
                 Some((*body, *expr, "recursive constant definition".to_string()))
             }
+            InvalidCause::ConstEvalBodyCheck { body, expr, .. } => Some((
+                *body,
+                *expr,
+                "evaluated body fails its analysis".to_string(),
+            )),
             _ => None,
         }
     }
@@ -2007,12 +2072,15 @@ impl InvalidCause<'_> {
             InvalidCause::IntLiteralOutOfRange { ty, .. } => {
                 format!("IntLiteralOutOfRange({})", ty.pretty_print(db))
             }
-            InvalidCause::ConstEvalPanicked { code, .. } => format!("ConstEvalPanicked({code:#x})"),
+            InvalidCause::ConstEvalAborted { abort, .. } => {
+                format!("ConstEvalAborted({})", abort.reason(db))
+            }
             InvalidCause::ConstEvalStepLimitExceeded { .. } => "ConstEvalStepLimitExceeded".into(),
             InvalidCause::ConstEvalRecursionLimitExceeded { .. } => {
                 "ConstEvalRecursionLimitExceeded".into()
             }
             InvalidCause::ConstEvalRecursiveConst { .. } => "ConstEvalRecursiveConst".into(),
+            InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),

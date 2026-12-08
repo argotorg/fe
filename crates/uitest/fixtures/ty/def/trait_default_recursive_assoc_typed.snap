@@ -1,0 +1,28 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/trait_default_recursive_assoc_typed.fe
+---
+error[3-0037]: recursive constant definition
+   ┌─ trait_default_recursive_assoc_typed.fe:15:17
+   │
+15 │ const K: u256 = B::T
+   │                 ^^^^ this constant requires its own value
+
+error[6-0017]: associated const `R` has a recursive definition
+   ┌─ trait_default_recursive_assoc_typed.fe:11:16
+   │
+11 │ impl Typed for A {
+   │                ^ `R` cannot be evaluated to a concrete value
+
+error[6-0017]: associated const `S` has a recursive definition
+   ┌─ trait_default_recursive_assoc_typed.fe:11:16
+   │
+11 │ impl Typed for A {
+   │                ^ `S` cannot be evaluated to a concrete value
+
+error[6-0017]: associated const `T` has a recursive definition
+   ┌─ trait_default_recursive_assoc_typed.fe:24:20
+   │
+24 │ impl Defaulted for B {
+   │                    ^ `T` cannot be evaluated to a concrete value

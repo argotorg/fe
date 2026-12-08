@@ -18,7 +18,7 @@ mod trust;
 
 use std::{collections::VecDeque, fmt, iter};
 
-use common::diagnostics::CompleteDiagnostic;
+use common::{compilation::Target, diagnostics::CompleteDiagnostic};
 use cranelift_entity::EntityRef;
 use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
@@ -34,8 +34,9 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget, SemanticInstance,
-            SemanticInstanceKey, core_method_callee_key,
+            SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
+            SemanticInstance, SemanticInstanceKey, contract_init_decode_key,
+            core_method_callee_key,
             diagnostics::{
                 BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
                 SemanticNormalizationFailure,
@@ -46,18 +47,21 @@ use crate::{
                 NStatementKind, NormalizedBody, SemanticBodyAdmission, normalize_semantic_body,
                 runtime_semantic_body_admission, semantic_body_admission,
             },
+            panic_payload_revert_key, recv_arm_decode_args_key, recv_arm_return_value_key,
             root_semantic_instance_key,
         },
         ty::{
+            corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
+            drop_glue::{adt_drop_impl, ty_has_drop_glue},
             provider::AddressSpace,
             ty_check::{BodyOwner, ReturnProjectionStep},
         },
     },
-    hir_def::{Contract, ExprId, ItemKind, StmtId, TopLevelMod},
+    hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
 use self::{
-    check::access_components,
+    check::{access_components, drop_components},
     place::Step,
     trust::{UnsafeTrust, UntrustedUnsafeUse},
 };
@@ -313,7 +317,7 @@ pub fn projection_component_spaces<'db>(
 // A projection's check reads its projection callees' result spaces, so
 // recursion through projections, which the check rejects, is a cycle.
 #[salsa::tracked(cycle_initial = body_check_cycle_initial)]
-fn body_check<'db>(
+pub(crate) fn body_check<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> SemanticAccessCheckResult<'db> {
@@ -434,11 +438,31 @@ fn collect_semantic_access_with_blocked<'db>(
         }
     }
     // Each instance carries the call in the module's own code that reached
-    // it, `None` for the module's own bodies.
+    // it, `None` for the module's own bodies. A build enters an entry with
+    // the target's root effect providing its effects, which may select other
+    // implementations than its identity instance does.
     let mut pending: VecDeque<_> = owners
         .into_iter()
-        .map(|owner| {
-            let key = identity_semantic_instance_key(db, owner);
+        .flat_map(|owner| {
+            let entry = match owner {
+                BodyOwner::Func(func, None) => {
+                    func.is_main_entry(db)
+                        || func.is_test(db)
+                        || func.is_exported(db)
+                        || func.manual_contract_root_attr(db).is_some()
+                }
+                BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => true,
+                BodyOwner::Func(..)
+                | BodyOwner::Const(_)
+                | BodyOwner::AnonConstBody { .. }
+                | BodyOwner::Closure { .. } => false,
+            };
+            let root = entry
+                .then(|| root_semantic_instance_key(db, owner).ok())
+                .flatten();
+            iter::once(identity_semantic_instance_key(db, owner)).chain(root)
+        })
+        .map(|key| {
             (
                 SemanticInstance::new(db, key),
                 None::<SemanticDiagnosticSpan>,
@@ -477,49 +501,43 @@ fn collect_semantic_access_with_blocked<'db>(
                             .map(|diag| Box::new(*diag) as Box<dyn DiagnosticVoucher + 'db>),
                     );
                 }
-                let callees: Vec<_> =
-                    match call {
-                        Some(call) => instance
-                            .callees(db)
-                            .iter()
-                            .map(|callee| callee.key)
-                            .chain(
-                                generated_callees(db, instance)
-                                    .into_iter()
-                                    .map(|(key, _)| key),
-                            )
-                            .map(|key| (key, call.clone()))
-                            .collect(),
-                        None => {
-                            let at = |origin| SemanticDiagnosticSpan::Origin { owner, origin };
-                            let calls = instance.call_sites(db).iter().enumerate().filter_map(
-                                |(idx, site)| {
-                                    Some((
-                                        site.as_ref()?.callee?.key,
-                                        at(SemOrigin::Expr(ExprId::new(idx))),
-                                    ))
-                                },
-                            );
-                            let loops = instance
-                                .for_loop_call_sites(db)
-                                .iter()
-                                .enumerate()
-                                .flat_map(|(idx, sites)| {
-                                    sites.iter().flat_map(move |sites| {
-                                        sites.sites.iter().filter_map(move |site| {
-                                            Some((
-                                                site.callee?.key,
-                                                at(SemOrigin::Stmt(StmtId::new(idx))),
-                                            ))
-                                        })
-                                    })
-                                });
-                            let generated = generated_callees(db, instance)
+                let callees: Vec<_> = match call {
+                    Some(call) => instance
+                        .callees(db)
+                        .iter()
+                        .map(|callee| callee.key)
+                        .chain(
+                            generated_callees(db, instance)
                                 .into_iter()
-                                .map(|(key, origin)| (key, at(origin)));
-                            calls.chain(loops).chain(generated).collect()
-                        }
-                    };
+                                .map(|(key, _)| key),
+                        )
+                        .map(|key| (key, call.clone()))
+                        .collect(),
+                    None => {
+                        let at = |origin| SemanticDiagnosticSpan::Origin { owner, origin };
+                        let calls = instance.call_sites(db).iter().filter_map(|(&expr, site)| {
+                            Some((site.callee?.key, at(SemOrigin::Expr(expr))))
+                        });
+                        let loops = instance
+                            .for_loop_call_sites(db)
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(idx, sites)| {
+                                sites.iter().flat_map(move |sites| {
+                                    sites.sites.iter().filter_map(move |site| {
+                                        Some((
+                                            site.callee?.key,
+                                            at(SemOrigin::Stmt(StmtId::new(idx))),
+                                        ))
+                                    })
+                                })
+                            });
+                        let generated = generated_callees(db, instance)
+                            .into_iter()
+                            .map(|(key, origin)| (key, at(origin)));
+                        calls.chain(loops).chain(generated).collect()
+                    }
+                };
                 pending.extend(
                     callees
                         .into_iter()
@@ -562,6 +580,16 @@ fn contract_bodies<'db>(
 /// - for each entry of a place it names, the collection's
 ///   `StateIndex::locate` and, for a collection that packs its elements
 ///   into lanes, its codec's `get` and `set`;
+/// - for each value it drops, the `Drop::drop` of each part of it whose
+///   type implements `Drop`;
+/// - for each constant it names, the constant's body, which compile-time
+///   evaluation runs;
+/// - for each `panic_with_value` or `panic_unwrap_err` of a concrete
+///   payload, the function that reverts with it (a generic payload's is
+///   found in each concrete instance);
+/// - for a contract's init, the `Decode` of its arguments, and for a recv
+///   arm, the `decode_runtime_args` that decodes its message and the
+///   `ContractHost::return_value` that encodes its result;
 /// - the bodies of a contract whose code it embeds to create it: a
 ///   high-level contract's, named by a `Contract` metadata builtin's type
 ///   argument, or a manual contract root named by a code region.
@@ -583,7 +611,72 @@ fn generated_callees<'db>(
     let body = admitted.body(db);
     let scope = instance.key(db).owner(db).scope();
     let assumptions = instance.assumptions(db);
-    let mut callees = Vec::new();
+    // Admission folds constants, so they are found before it.
+    let mut callees: Vec<_> = instance
+        .body(db)
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            SStmtKind::Assign {
+                expr: SExpr::Const(SConst::Ref(constant)),
+                ..
+            } => Some((constant.instance(db), stmt.origin)),
+            _ => None,
+        })
+        .collect();
+    let env = instance.key(db).impl_env(db);
+    callees.extend(instance.call_sites(db).iter().filter_map(|(&expr, site)| {
+        let callee = site.callee?.key;
+        let BodyOwner::Func(func, _) = callee.owner(db) else {
+            return None;
+        };
+        let &[ty] = callee.subst(db).generic_args(db) else {
+            return None;
+        };
+        if !runtime_builtin_func_kind(db, func)
+            .is_some_and(RuntimeBuiltinFuncKind::is_panic_with_value)
+            || ty.has_param(db)
+        {
+            return None;
+        }
+        let key =
+            panic_payload_revert_key(db, env.normalization_scope(db), env.assumptions(db), ty)
+                .ok()??;
+        Some((key, SemOrigin::Expr(expr)))
+    }));
+    // Only the EVM builds contracts.
+    if db.compilation_settings().target(db) == Target::Evm {
+        let owner = instance.key(db).owner(db);
+        let boundary = match owner {
+            BodyOwner::ContractInit { contract } => vec![contract_init_decode_key(db, contract)],
+            BodyOwner::ContractRecvArm {
+                contract,
+                recv_idx,
+                arm_idx,
+            } => contract
+                .recv(db, recv_idx)
+                .and_then(|recv| recv.arm(db, arm_idx))
+                .map_or_else(Vec::new, |arm| {
+                    vec![
+                        recv_arm_decode_args_key(db, arm),
+                        recv_arm_return_value_key(db, arm),
+                    ]
+                }),
+            BodyOwner::Func(..)
+            | BodyOwner::Const(_)
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::Closure { .. } => Vec::new(),
+        };
+        callees.extend(
+            boundary
+                .into_iter()
+                .filter_map(|key| key.ok().flatten())
+                .map(|key| (key, SemOrigin::Body(owner))),
+        );
+    }
+    // Each type's drop is followed once, whichever drop reaches it first.
+    let mut dropped = FxHashSet::default();
     for statement in body.blocks.iter().flat_map(|block| &block.statements) {
         let mut visit = |place: &NPlace<'db>| {
             for (idx, projection) in place.path.iter().enumerate() {
@@ -643,15 +736,57 @@ fn generated_callees<'db>(
                     );
                 }
             }
-            NStatementKind::Store { destination, .. }
-            | NStatementKind::Drop {
-                target: NDropTarget::Place(destination),
-            } => visit(destination),
-            NStatementKind::End { .. }
-            | NStatementKind::CheckIndex { .. }
-            | NStatementKind::Drop {
-                target: NDropTarget::Value(_),
-            } => {}
+            NStatementKind::Store { destination, .. } => visit(destination),
+            NStatementKind::Drop { target } => {
+                let ty = match target {
+                    NDropTarget::Place(place) => {
+                        visit(place);
+                        place.ty
+                    }
+                    NDropTarget::Value(value) => body.values[value.index()].ty,
+                };
+                // Destroying a value runs the `drop` of each part whose type
+                // implements `Drop`, and that `drop` destroys its `self`
+                // field by field.
+                let mut parts = vec![instance.normalized_ty(db, ty)];
+                while let Some(ty) = parts.pop() {
+                    if !dropped.insert(ty) || !ty_has_drop_glue(db, ty) {
+                        continue;
+                    }
+                    if ty
+                        .adt_def(db)
+                        .is_some_and(|adt| adt_drop_impl(db, adt.adt_ref(db)).is_some())
+                    {
+                        callees.extend(
+                            core_method_callee_key(
+                                db,
+                                scope,
+                                assumptions,
+                                &["ops", "Drop"],
+                                "drop",
+                                vec![ty],
+                            )
+                            .ok()
+                            .map(|key| (key, statement.origin)),
+                        );
+                    }
+                    // An array's elements share their type.
+                    if ty.is_array(db)
+                        && let Some(len) = ty.array_len(db)
+                    {
+                        parts.extend(
+                            (len > 0).then(|| instance.normalized_ty(db, ty.generic_args(db)[0])),
+                        );
+                    } else {
+                        parts.extend(
+                            drop_components(db, instance, ty)
+                                .into_iter()
+                                .map(|(_, ty)| ty),
+                        );
+                    }
+                }
+            }
+            NStatementKind::End { .. } | NStatementKind::CheckIndex { .. } => {}
         }
     }
     callees

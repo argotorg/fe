@@ -5,13 +5,16 @@ use super::{
     shape::Shape,
     trait_def::TraitInstId,
     ty_check::{RecordLike, TraitOps},
-    ty_def::{BorrowKind, Kind, TyData, TyId},
+    ty_def::{BorrowKind, ConstAbort, Kind, TyData, TyId},
 };
 use crate::visitor::prelude::*;
-use crate::{analysis::HirAnalysisDb, hir_def::Trait};
 use crate::{analysis::diagnostics::DiagnosticVoucher, hir_def::PathId};
 use crate::{analysis::name_resolution::diagnostics::PathResDiag, hir_def::ItemKind};
 use crate::{analysis::ty::ty_check::EffectParamOwner, span::DynLazySpan};
+use crate::{
+    analysis::{HirAnalysisDb, semantic::SemanticDiagnosticId},
+    hir_def::Trait,
+};
 use crate::{
     core::hir_def::{
         CallableDef, CompBinOp, Enum, FieldIndex, FieldParent, Func, GenericParamOwner, IdentId,
@@ -20,8 +23,8 @@ use crate::{
     core::semantic::ZeroInvalidReason,
     hir_def::TypeAlias,
 };
+use common::diagnostics::Severity;
 use either::Either;
-use ruint::aliases::U256;
 use salsa::SalsaValue;
 use smallvec1::SmallVec;
 use thin_vec::ThinVec;
@@ -34,6 +37,15 @@ pub enum FuncBodyDiag<'db> {
 }
 
 impl<'db> FuncBodyDiag<'db> {
+    /// How serious this is: the severity its completed diagnostic has. Only a
+    /// body diagnostic can be a warning.
+    pub(crate) fn severity(&self) -> Severity {
+        match self {
+            Self::Body(diag) => diag.severity(),
+            Self::Ty(_) | Self::NameRes(_) => Severity::Error,
+        }
+    }
+
     pub(super) fn to_voucher(&self) -> Box<dyn DiagnosticVoucher + 'db> {
         match self {
             Self::Ty(diag) => diag.to_voucher(),
@@ -274,9 +286,9 @@ pub enum TyLowerDiag<'db> {
         span: DynLazySpan<'db>,
         message: Option<String>,
     },
-    ConstEvalPanicked {
+    ConstEvalAborted {
         span: DynLazySpan<'db>,
-        code: U256,
+        abort: ConstAbort<'db>,
     },
     ConstEvalNonConstCall(DynLazySpan<'db>),
     ConstEvalDivisionByZero(DynLazySpan<'db>),
@@ -303,6 +315,9 @@ pub enum TyLowerDiag<'db> {
     ConstEvalStepLimitExceeded(DynLazySpan<'db>),
     ConstEvalRecursionLimitExceeded(DynLazySpan<'db>),
     ConstEvalRecursiveConst(DynLazySpan<'db>),
+    /// Evaluation reached a body that fails its semantic analysis: the
+    /// analysis's own diagnostic.
+    ConstEvalBodyCheck(SemanticDiagnosticId<'db>),
     TypeLoweringCycle(DynLazySpan<'db>),
     TypeNormalizationLimit(DynLazySpan<'db>),
 
@@ -457,7 +472,7 @@ impl TyLowerDiag<'_> {
             Self::InvalidConstTyExpr(_) => 15,
             Self::ConstEvalUnsupported(_) => 23,
             Self::ConstEvalAssertionFailed { .. } => 36,
-            Self::ConstEvalPanicked { .. } => 72,
+            Self::ConstEvalAborted { .. } => 72,
             Self::ConstEvalNonConstCall(_) => 24,
             Self::ConstEvalDivisionByZero(_) => 25,
             Self::ConstEvalOutOfBounds(_) => 50,
@@ -473,6 +488,7 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalStepLimitExceeded(_) => 26,
             Self::ConstEvalRecursionLimitExceeded(_) => 27,
             Self::ConstEvalRecursiveConst(_) => 37,
+            Self::ConstEvalBodyCheck(_) => 96,
             Self::TypeLoweringCycle(_) => 38,
             Self::TypeNormalizationLimit(_) => 58,
             Self::MixedRefSelfPrefixWithExplicitType { .. } => 28,
@@ -726,6 +742,8 @@ pub enum BodyDiag<'db> {
         key: HirTypeId<'db>,
         is_mut: bool,
         closure: DynLazySpan<'db>,
+        /// Where the string literal the call waits on is written, if it does.
+        literal: Option<DynLazySpan<'db>>,
     },
 
     EffectTypeMismatch {
@@ -784,6 +802,13 @@ pub enum BodyDiag<'db> {
     },
 
     TypeMustBeKnown(DynLazySpan<'db>),
+    /// An operation needs the type of a string literal that its context has not
+    /// decided: see `waits_on_open_string_literal`.
+    StringLiteralTypeNeeded {
+        primary: DynLazySpan<'db>,
+        /// Where the literal is written, if known.
+        literal: Option<DynLazySpan<'db>>,
+    },
     TypeSizeOverflow {
         primary: DynLazySpan<'db>,
         ty: TyId<'db>,
@@ -816,6 +841,13 @@ pub enum BodyDiag<'db> {
         call: DynLazySpan<'db>,
         fault: Box<TyDiagCollection<'db>>,
     },
+    /// A constant in a field's type fails to evaluate for the generic
+    /// arguments of this initializer, as `[u256; N - 1]` does at `N = 0`.
+    /// `fault` is the evaluation failure, reported at the constant.
+    FieldTypeConstFault {
+        field: DynLazySpan<'db>,
+        fault: Box<TyDiagCollection<'db>>,
+    },
     WhereConstPredicateFailed(DynLazySpan<'db>),
     WhereTypeBoundMissing(DynLazySpan<'db>),
     GenericConstPredicateUnsupported(DynLazySpan<'db>),
@@ -825,7 +857,7 @@ pub enum BodyDiag<'db> {
     ConstRequirementNotSatisfied {
         primary: DynLazySpan<'db>,
         predicate: DynLazySpan<'db>,
-        reason: crate::analysis::ty::ty_check::RequirementFailure,
+        reason: crate::analysis::ty::ty_check::RequirementFailure<'db>,
         /// The failing type, when only inference gives it at `primary`, so
         /// that nothing written there shows it.
         inferred: Option<TyId<'db>>,
@@ -839,7 +871,10 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         from: TyId<'db>,
         to: TyId<'db>,
-        hint: Option<String>,
+        /// Whether both sides are integers, so that `as` refused the cast
+        /// only for possibly losing information.
+        lossy: bool,
+        note: String,
     },
 
     AccessedFieldNotFound {
@@ -973,6 +1008,8 @@ pub enum BodyDiag<'db> {
     /// `ref p`, `mut p`, or a tuple or sum yield shape used as a value.
     AccessNotValue {
         primary: DynLazySpan<'db>,
+        /// Where the string literal the call waits on is written, if it does.
+        literal: Option<DynLazySpan<'db>>,
     },
 
     /// An `if` or `match` outside a projection's yield whose branches end in
@@ -1461,6 +1498,15 @@ pub enum BodyDiag<'db> {
 }
 
 impl<'db> BodyDiag<'db> {
+    /// How serious this is. Every body diagnostic is an error except the ones
+    /// listed here; the voucher and every other consumer take it from here.
+    pub(crate) fn severity(&self) -> Severity {
+        match self {
+            Self::MutAccessCopied { .. } => Severity::Warning,
+            _ => Severity::Error,
+        }
+    }
+
     pub(super) fn unit_variant_expected(
         db: &'db dyn HirAnalysisDb,
         primary: DynLazySpan<'db>,
@@ -1576,6 +1622,7 @@ impl<'db> BodyDiag<'db> {
             Self::AmbiguousEffect { .. } => 40,
             Self::ReturnedTypeMismatch { .. } => 13,
             Self::TypeMustBeKnown(..) => 14,
+            Self::StringLiteralTypeNeeded { .. } => 14,
             Self::TypeSizeOverflow { .. } => 88,
             Self::NoStorageLayout { .. } => 128,
             Self::InvalidCast { .. } => 55,
@@ -1584,6 +1631,7 @@ impl<'db> BodyDiag<'db> {
             Self::ConstDependencyMustBeKnown { .. } => 90,
             Self::ConstEvaluationFailed { .. } => 89,
             Self::CallReturnTypeConstFault { .. } => 96,
+            Self::FieldTypeConstFault { .. } => 163,
             Self::WhereConstPredicateFailed(..) => 91,
             Self::GenericConstPredicateUnsupported(..) => 92,
             Self::RecursiveConstRequirement(..) => 94,

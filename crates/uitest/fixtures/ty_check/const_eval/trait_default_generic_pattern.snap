@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/trait_default_generic_pattern.fe
+---
+error[8-0155]: unsupported constant pattern
+   ┌─ trait_default_generic_pattern.fe:16:9
+   │
+16 │         Wrap<T>::D => 1
+   │         ^^^^^^^^^^ a constant pattern can't depend on generic parameters

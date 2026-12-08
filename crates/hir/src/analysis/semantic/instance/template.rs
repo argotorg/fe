@@ -159,11 +159,13 @@ pub fn instantiate_typed_body<'db>(
             "semantic substitution belongs to a different function",
         );
     }
-    subst
-        .mapping(db)
-        .as_ref()
-        .map_or(template.body.clone(), |mapping| {
+    // A declaration without generic parameters has nothing to substitute,
+    // so its instance shares its template's tables.
+    match subst.mapping(db) {
+        Some(mapping) if !mapping.domain().schema(db).keys(db).is_empty() => {
             substitute_complete(db, template.body, mapping)
                 .expect("typed body must use its semantic substitution domain")
-        })
+        }
+        _ => template.body,
+    }
 }

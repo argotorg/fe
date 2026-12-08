@@ -495,7 +495,7 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'db> {
         if let Some((path, Ok(resolved))) = resolved {
             let is_const_like = match resolved {
                 PathRes::Const(..) | PathRes::TraitConst(..) | PathRes::InherentConst(..) => true,
-                PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => {
+                PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => {
                     matches!(ty.data(self.db), TyData::ConstTy(_))
                 }
                 PathRes::EnumVariant(v) => v.ty.is_unit_variant_only_enum(self.db),
@@ -511,7 +511,7 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'db> {
                     // position.
                     let scope = ctxt.scope();
                     let mut invisible = None;
-                    let mut check_visibility = |path: PathId<'db>, reso: &PathRes<'db>| {
+                    let mut check_visibility = |path: PathId<'db>, reso: &mut PathRes<'db>| {
                         if invisible.is_some() {
                             return;
                         }
@@ -649,7 +649,7 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'db> {
         let path_span = ctxt.span().unwrap();
 
         let mut invisible = None;
-        let mut check_visibility = |path: PathId<'db>, reso: &PathRes<'db>| {
+        let mut check_visibility = |path: PathId<'db>, reso: &mut PathRes<'db>| {
             if invisible.is_some() {
                 return;
             }
@@ -988,9 +988,9 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         }
         .into(),
 
-        InvalidCause::ConstEvalPanicked { body, expr, code } => TyLowerDiag::ConstEvalPanicked {
+        InvalidCause::ConstEvalAborted { body, expr, abort } => TyLowerDiag::ConstEvalAborted {
             span: expr.span(body).into(),
-            code,
+            abort,
         }
         .into(),
 
@@ -1072,6 +1072,10 @@ pub(crate) fn diag_from_invalid_cause<'db>(
 
         InvalidCause::ConstEvalRecursiveConst { body, expr } => {
             TyLowerDiag::ConstEvalRecursiveConst(expr.span(body).into()).into()
+        }
+
+        InvalidCause::ConstEvalBodyCheck { diagnostic, .. } => {
+            TyLowerDiag::ConstEvalBodyCheck(diagnostic).into()
         }
 
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),

@@ -2,6 +2,7 @@
 pub mod _macro_support;
 pub mod deadline;
 pub mod fixtures;
+pub mod git;
 pub mod normalize;
 pub mod url_utils;
 pub use tracing::Level;

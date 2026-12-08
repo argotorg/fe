@@ -533,7 +533,8 @@ fn reverted_error_struct<'db>(
         return None;
     };
     if Some(func) != error_func
-        && runtime_builtin_func_kind(db, func) != Some(RuntimeBuiltinFuncKind::PanicWithValue)
+        && !runtime_builtin_func_kind(db, func)
+            .is_some_and(RuntimeBuiltinFuncKind::is_panic_with_value)
     {
         return None;
     }
@@ -784,7 +785,7 @@ fn resolve_sol_abi_ty<'db>(
 
     let assumptions = PredicateListId::empty_list(db);
     match resolve_path(db, sol_path, scope, assumptions, false) {
-        Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty)) => Ok(ty),
+        Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => Ok(ty),
         Ok(other) => Err(format!(
             "expected `std::abi::Sol` to resolve to a type, got `{other:?}`"
         )),

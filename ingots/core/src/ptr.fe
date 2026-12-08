@@ -425,12 +425,14 @@ impl<T> MemVec<T> {
 
     /// As `reserve`, but `false`, leaving the vector as it was, when the
     /// allocation fails or would exceed `MAX_ALLOCATION` bytes.
+    #[must_use]
     pub fn try_reserve(mut self, _ additional: usize) -> bool {
         // `len` never exceeds `capacity`.
         additional <= self.capacity.wrapping_sub(self.len) || self.try_grow(additional)
     }
 
     /// As `grow`, for `try_reserve`.
+    #[must_use]
     #[inline(never)]
     fn try_grow(mut self, _ additional: usize) -> bool {
         let size = size_of<T>()
@@ -442,8 +444,7 @@ impl<T> MemVec<T> {
         // `capacity` elements fit in `MAX_ALLOCATION` bytes, and the resized
         // allocation keeps the elements in use.
         unsafe {
-            let ptr = try_realloc_raw(byte_ptr(self.ptr), self.as_slice().byte_len(), capacity * size)
-            if is_null(ptr) {
+            let Option::Some(ptr) = try_realloc_bytes(byte_ptr(self.ptr), used: self.as_slice().byte_len(), size: capacity * size) else {
                 return false
             }
             self.ptr = cast<u8, T>(ptr)
@@ -566,6 +567,7 @@ impl<T> MemVec<T> {
 
     /// As `resize`, but `false`, leaving the vector as it was, when growing
     /// the allocation fails.
+    #[must_use]
     pub fn try_resize(mut self, _ len: usize) -> bool
         where T: Clearable
     {
@@ -603,6 +605,13 @@ impl<T> MemVec<T> {
 
     /// The elements as a fixed-length array, in the same allocation.
     pub fn into_array(own self) -> MemArray<T> {
+        if self.len == 0 {
+            if size_of<T>() != 0 && self.capacity != 0 {
+                unsafe { dealloc(self.ptr) }
+            }
+            forget(self)
+            return unsafe { MemArray { ptr: cast<u8, T>(alloc_bytes_unchecked(0)), len: 0 } }
+        }
         // The first `len` elements are in use, and the array takes over the
         // allocation from the vector, which is gone.
         let array = unsafe { MemArray { ptr: self.ptr, len: self.len } }
@@ -1048,6 +1057,7 @@ impl MemBuffer {
 
     /// As `reserve`, but `false`, leaving the buffer as it was, when the
     /// allocation fails or would exceed `MAX_ALLOCATION` bytes.
+    #[must_use]
     pub fn try_reserve(mut self, _ additional: usize) -> bool {
         if additional <= self.capacity - self.len {
             return true
@@ -1060,8 +1070,7 @@ impl MemBuffer {
         // `capacity` is at most `MAX_ALLOCATION`, and the resized allocation
         // keeps the logical extent.
         unsafe {
-            let ptr = try_realloc_raw(self.ptr, self.len, capacity)
-            if is_null(ptr) {
+            let Option::Some(ptr) = try_realloc_bytes(self.ptr, used: self.len, size: capacity) else {
                 return false
             }
             self.ptr = ptr
@@ -1080,6 +1089,7 @@ impl MemBuffer {
 
     /// As `resize`, but `false`, leaving the buffer as it was, when growing
     /// the allocation fails.
+    #[must_use]
     pub fn try_resize(mut self, _ len: usize) -> bool {
         if len > self.len && !self.try_reserve(len - self.len) {
             return false
@@ -1307,7 +1317,9 @@ impl<T> Box<T> {
         // The value leaves the allocation before it is freed, and the box
         // is gone.
         let value = unsafe { *self.ptr }
-        unsafe { dealloc(self.ptr) }
+        if size_of<T>() != 0 {
+            unsafe { dealloc(self.ptr) }
+        }
         forget(self)
         value
     }
@@ -1378,6 +1390,25 @@ pub fn try_alloc_bytes(_ len: usize) -> Option<*u8> {
     if len > MAX_ALLOCATION {
         return Option::None
     }
+    try_alloc_ptr(len)
+}
+
+#[cfg(target = "evm")]
+#[inline(always)]
+fn try_alloc_ptr(_ len: usize) -> Option<*u8> {
+    Option::Some(alloc_raw(len))
+}
+
+#[cfg(target = "native")]
+#[inline(always)]
+fn try_alloc_ptr(_ len: usize) -> Option<*u8> {
+    let ptr = try_alloc_raw(len)
+    if is_null(ptr) { Option::None } else { Option::Some(ptr) }
+}
+
+#[cfg(target = "wasm")]
+#[inline(always)]
+fn try_alloc_ptr(_ len: usize) -> Option<*u8> {
     let ptr = try_alloc_raw(len)
     if is_null(ptr) { Option::None } else { Option::Some(ptr) }
 }
@@ -1404,6 +1435,34 @@ unsafe fn realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> *u8 {
         panic_code(PANIC_OUT_OF_MEMORY)
     }
     realloc_raw(ptr, used, size)
+}
+
+/// Resizes the allocation at `ptr` to `size` bytes, keeping its first `used`
+/// bytes, or `None` when the native host cannot allocate. Its callers bound
+/// `size`.
+#[cfg(target = "evm")]
+#[inline(always)]
+unsafe fn try_realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> Option<*u8> {
+    Option::Some(unsafe { realloc_raw(ptr, used, size) })
+}
+
+/// Resizes the allocation at `ptr` to `size` bytes, keeping its first `used`
+/// bytes, or `None` when the native host cannot allocate. Its callers bound
+/// `size`.
+#[cfg(target = "native")]
+#[inline(always)]
+unsafe fn try_realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> Option<*u8> {
+    let resized = unsafe { try_realloc_raw(ptr, used, size) }
+    if is_null(resized) { Option::None } else { Option::Some(resized) }
+}
+
+/// Resizes the allocation at `ptr` to `size` bytes, keeping its first `used`
+/// bytes, or `None` when the host cannot allocate. Its callers bound `size`.
+#[cfg(target = "wasm")]
+#[inline(always)]
+unsafe fn try_realloc_bytes(_ ptr: *u8, used: usize, size: usize) -> Option<*u8> {
+    let resized = unsafe { try_realloc_raw(ptr, used, size) }
+    if is_null(resized) { Option::None } else { Option::Some(resized) }
 }
 
 /// Allocates `len` bytes, without initializing them or bounding `len`. The
@@ -1540,9 +1599,13 @@ impl<T> Index<usize> for MemSlice<T> {
 impl<T> Drop for MemArray<T> {
     fn drop(own self) {
         // The array owns its elements and its allocation.
-        unsafe {
-            drop_in_place_n(self.ptr, self.len)
-            dealloc(self.ptr)
+        if self.len != 0 {
+            unsafe {
+                drop_in_place_n(self.ptr, self.len)
+                if size_of<T>() != 0 {
+                    dealloc(self.ptr)
+                }
+            }
         }
     }
 }
@@ -1551,21 +1614,29 @@ impl<T> Drop for MemVec<T> {
     fn drop(own self) {
         // The vector owns its elements in use and its allocation.
         unsafe {
-            drop_in_place_n(self.ptr, self.len)
-            dealloc(self.ptr)
+            if self.len != 0 {
+                drop_in_place_n(self.ptr, self.len)
+            }
+            if size_of<T>() != 0 && self.capacity != 0 {
+                dealloc(self.ptr)
+            }
         }
     }
 }
 
 impl Drop for MemBuffer {
     fn drop(own self) {
-        unsafe { dealloc(self.ptr) }
+        if self.capacity != 0 {
+            unsafe { dealloc(self.ptr) }
+        }
     }
 }
 
 impl<const N: usize> Drop for FixedMemBuffer<N> {
     fn drop(own self) {
-        unsafe { dealloc(self.ptr) }
+        if N != 0 {
+            unsafe { dealloc(self.ptr) }
+        }
     }
 }
 
@@ -1573,8 +1644,12 @@ impl<T> Drop for Box<T> {
     fn drop(own self) {
         // The box owns its value and the allocation.
         unsafe {
-            drop_in_place(self.ptr)
-            dealloc(self.ptr)
+            if needs_drop<T>() {
+                drop_in_place(self.ptr)
+            }
+            if size_of<T>() != 0 {
+                dealloc(self.ptr)
+            }
         }
     }
 }
@@ -1693,7 +1768,7 @@ impl Index<usize> for MemBuffer {
 }
 
 // Out-of-range indices and ranges fail like Solidity index errors.
-pub(ingot) fn index_out_of_bounds() -> ! {
+pub(ingot) const fn index_out_of_bounds() -> ! {
     panic_code(PANIC_INDEX_OUT_OF_BOUNDS)
 }
 
@@ -1756,4 +1831,194 @@ pub(ingot) fn bytes_order_before(_ a: MemSpan, _ b: MemSpan) -> bool {
         if x != y { return x < y }
     }
     a.len() < b.len()
+}
+
+extern {
+    /// Raw memory address of a byte array `[u8; N]` on native and WebAssembly
+    /// targets, for reading only: the address may be that of a copy, so
+    /// nothing may be written through it. Lowered directly to stack
+    /// materialization without heap allocation.
+    unsafe fn bytes_ptr<const N: usize>(_ bytes: [u8; N]) -> *u8
+
+    /// Raw memory address of the byte array `[u8; N]` that `bytes` borrows,
+    /// on native and WebAssembly targets. Writes through it land in that
+    /// array's own storage.
+    unsafe fn bytes_mut_ptr<const N: usize>(_ bytes: mut [u8; N]) -> *u8
+}
+
+/// A view over a byte array's bytes at the access mode the array is borrowed
+/// at. One body per mode, so that a `mut` view always takes the address of
+/// the borrowed storage itself, never that of a copy.
+trait StackBytes {
+    fn bytes_span(mut? self) -> mut? MemSpan
+}
+
+impl<const N: usize> StackBytes for [u8; N] {
+    #[inline(always)]
+    fn bytes_span(self) -> ref MemSpan {
+        unsafe { MemSpan::from_raw_parts(ptr: bytes_ptr(self), len: N) }
+    }
+
+    #[inline(always)]
+    fn bytes_span(mut self) -> mut MemSpan {
+        unsafe { MemSpan::from_raw_parts(ptr: bytes_mut_ptr(mut self), len: N) }
+    }
+}
+
+/// A fixed-size byte buffer allocated on the stack natively (and in
+/// linear memory's transient static arena on EVM when non-escaping).
+///
+/// Unlike `FixedMemBuffer`, `StackBuffer` does not support `into_buffer` and
+/// does not heap-allocate on native targets.
+#[cfg(target = "native")]
+pub struct StackBuffer<const N: usize> {
+    bytes: [u8; N],
+}
+
+/// A fixed-size byte buffer allocated on the stack natively (and in
+/// linear memory's transient static arena on EVM when non-escaping).
+///
+/// Unlike `FixedMemBuffer`, `StackBuffer` does not support `into_buffer` and
+/// does not heap-allocate on native targets.
+#[cfg(target = "wasm")]
+pub struct StackBuffer<const N: usize> {
+    bytes: [u8; N],
+}
+
+/// A fixed-size byte buffer allocated on the stack natively (and in
+/// linear memory's transient static arena on EVM when non-escaping).
+///
+/// Unlike `FixedMemBuffer`, `StackBuffer` does not support `into_buffer` and
+/// does not heap-allocate on native targets.
+#[cfg(target = "evm")]
+pub struct StackBuffer<const N: usize> {
+    inner: FixedMemBuffer<N>,
+}
+
+#[cfg(target = "native")]
+impl<const N: usize> StackBuffer<N> {
+    /// A buffer of `N` zero bytes.
+    #[inline(always)]
+    pub fn zeroed() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A buffer of `N` bytes; the caller must write every byte before anything
+    /// reads it.
+    #[inline(always)]
+    pub unsafe fn uninit() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A view over the buffer's `N` bytes.
+    #[inline(always)]
+    pub fn span(mut? self) -> mut? MemSpan {
+        self.bytes.bytes_span()
+    }
+}
+
+#[cfg(target = "wasm")]
+impl<const N: usize> StackBuffer<N> {
+    /// A buffer of `N` zero bytes.
+    #[inline(always)]
+    pub fn zeroed() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A buffer of `N` bytes; the caller must write every byte before anything
+    /// reads it.
+    #[inline(always)]
+    pub unsafe fn uninit() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A view over the buffer's `N` bytes.
+    #[inline(always)]
+    pub fn span(mut? self) -> mut? MemSpan {
+        self.bytes.bytes_span()
+    }
+}
+
+#[cfg(target = "evm")]
+impl<const N: usize> StackBuffer<N> {
+    /// A buffer of `N` zero bytes.
+    #[inline(always)]
+    pub fn zeroed() -> Self {
+        Self { inner: FixedMemBuffer::alloc() }
+    }
+
+    /// A buffer of `N` bytes holding whatever the memory held.
+    ///
+    /// The caller must write every byte before anything reads it.
+    #[inline(always)]
+    pub unsafe fn uninit() -> Self {
+        Self { inner: FixedMemBuffer::alloc_uninit() }
+    }
+
+    /// A view over the buffer's `N` bytes.
+    #[inline(always)]
+    pub fn span(mut? self) -> mut? MemSpan {
+        self.inner.span()
+    }
+}
+
+impl<const N: usize> StackBuffer<N> {
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        N
+    }
+
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        N == 0
+    }
+
+    /// The bytes `offset..offset + len`.
+    #[inline(always)]
+    pub fn slice(mut? self, offset: usize, len: usize) -> mut? MemSpan {
+        self.span().slice(offset, len)
+    }
+
+    /// The `size_of<T>()` bytes from `offset` on, which need not be aligned,
+    /// as a big-endian integer. Reverts unless all of them lie in the buffer.
+    #[inline(always)]
+    pub fn read_be<T: IntWord>(self, _ offset: usize) -> T {
+        self.span().read_be<T>(offset)
+    }
+
+    /// As `read_be`, reading the bytes little-endian.
+    #[inline(always)]
+    pub fn read_le<T: IntWord>(self, _ offset: usize) -> T {
+        self.span().read_le<T>(offset)
+    }
+
+    /// The 32 bytes from `offset` on as a big-endian word; see `read_be`.
+    #[inline(always)]
+    pub fn read_word(self, _ offset: usize) -> u256 {
+        self.span().read_word(offset)
+    }
+
+    /// Writes `value` big-endian over the `size_of<T>()` bytes from `offset`
+    /// on, which need not be aligned. Reverts unless all of them lie in the
+    /// buffer.
+    #[inline(always)]
+    pub fn write_be<T: IntWord>(mut self, offset: usize, value: T) {
+        let span = mut self.span()
+        span.write_be<T>(offset, value)
+    }
+
+    /// As `write_be`, writing `value` little-endian.
+    #[inline(always)]
+    pub fn write_le<T: IntWord>(mut self, offset: usize, value: T) {
+        let span = mut self.span()
+        span.write_le<T>(offset, value)
+    }
+
+    /// Writes `value` big-endian over the 32 bytes from `offset` on; see
+    /// `write_be`.
+    #[inline(always)]
+    pub fn write_word(mut self, offset: usize, value: u256) {
+        let span = mut self.span()
+        span.write_word(offset, value)
+    }
 }

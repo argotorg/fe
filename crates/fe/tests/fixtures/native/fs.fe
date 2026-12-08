@@ -63,6 +63,10 @@ pub fn main() -> i32 uses (out: mut Stdout, args: Args, fs: mut Fs) {
         },
         Result::Err(error) => failed("open a/lines", error),
     }
+    match extensions(dir) {
+        Result::Ok(_) => {}
+        Result::Err(error) => failed("extensions", error),
+    }
     0
 }
 
@@ -100,6 +104,123 @@ fn files<T: Display>(_ dir: T) -> Result<Error, ()> uses (out: mut Stdout, fs: m
     fresh.write_all(format!("fresh").span())?
     println!("create_new a/fresh: ", fs.read(format!(dir, "/a/fresh"))?)
     println!("a/lines holds: ", fs.read(path)?.len(), " bytes")
+    Result::Ok(())
+}
+
+// Tests `OpenOptions::mode`, positioned I/O, `set_len`, `sync_*`, `open_at`,
+// `flock`, `create_dir`, `rename`, `remove_*`, and `symlink_metadata`.
+fn extensions<T: Display>(_ dir: T) -> Result<Error, ()> uses (out: mut Stdout, fs: mut Fs) {
+    let secret_path = format!(dir, "/a/secret")
+    let secret = fs.open_with(secret_path, OpenOptions::new().write(true).create_new(true).mode(0o600))?
+    let secret_meta = secret.metadata()?
+    core::assert(secret_meta.is_file() && !secret_meta.is_symlink())
+    println!("mode 0o600: ", secret_meta.permissions() == 0o600)
+
+    let pos_path = format!(dir, "/a/positioned")
+    var pos = fs.open_with(pos_path, OpenOptions::new().read(true).write(true).create_new(true))?
+    pos.write_all(format!("abcdef").span())?
+    pos.write_all_at(format!("XY").span(), offset: 2)?
+    var two = MemBuffer::new(2)
+    core::assert(pos.read_at(two.span(), offset: 0)? == 2)
+    core::assert(two.span() == "ab")
+    var mid = MemBuffer::new(4)
+    pos.read_exact_at(mid.span(), offset: 2)?
+    core::assert(mid.span() == "XYef")
+    // Sequential offset remains at 6 (EOF) after positioned reads/writes.
+    var tail = MemBuffer::new(4)
+    core::assert(pos.read(tail.span())? == 0)
+    core::assert(pos.write_at(format!("ZZ").span(), offset: 4)? == 2)
+    pos.set_len(4)?
+    core::assert(pos.metadata()?.len() == 4)
+    pos.set_len(8)?
+    core::assert(pos.metadata()?.len() == 8)
+    var ext = MemBuffer::new(8)
+    pos.read_exact_at(ext.span(), offset: 0)?
+    core::assert(ext[0] == b'a' && ext[3] == b'Y' && ext[4] == 0 && ext[7] == 0)
+    match pos.read_exact_at(ext.span(), offset: 4) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("read_exact_at eof: ", kind_name(error.kind())),
+    }
+    match pos.read_at(ext.span(), offset: u64::max()) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("read_at overflow: ", kind_name(error.kind())),
+    }
+    match pos.write_all_at(format!("a").span(), offset: u64::max()) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("write_all_at overflow: ", kind_name(error.kind())),
+    }
+    var append_pos = fs.open_with(pos_path, OpenOptions::new().append(true))?
+    match append_pos.write_at(format!("NO").span(), offset: 0) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("write_at append: ", kind_name(error.kind())),
+    }
+    match append_pos.write_all_at(format!("NO").span(), offset: 0) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("write_all_at append: ", kind_name(error.kind())),
+    }
+    let after = fs.read(pos_path)?
+    core::assert(after.len() == 8 && after[0] == b'a' && after[1] == b'b' && after[2] == b'X' && after[3] == b'Y' && after[4] == 0 && after[7] == 0)
+    pos.sync_data()?
+    pos.sync_all()?
+
+    let a_dir = fs.open(format!(dir, "/a"))?
+    a_dir.sync_all()?
+    var at_created = fs.open_at(a_dir, "at_file", OpenOptions::new().read(true).write(true).create_new(true).mode(0o600))?
+    at_created.write_all(format!("at").span())?
+    core::assert(at_created.metadata()?.permissions() == 0o600)
+    let at_read = fs.open_at(a_dir, "at_file", OpenOptions::new().read(true))?
+    var at_buf = MemBuffer::new(2)
+    at_read.read_exact_at(at_buf.span(), offset: 0)?
+    core::assert(at_buf.span() == "at")
+    match fs.open_at(at_read, "x", OpenOptions::new().read(true)) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("open_at file: ", kind_name(error.kind())),
+    }
+    var nul_name = format!("a")
+    nul_name.push(0)
+    match fs.open_at(a_dir, nul_name, OpenOptions::new().read(true)) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("open_at nul: ", kind_name(error.kind())),
+    }
+
+    let lock1 = fs.open(format!(dir, "/a/at_file"))?
+    let lock2 = fs.open(format!(dir, "/a/at_file"))?
+    lock1.try_lock()?
+    match lock2.try_lock() {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("try_lock contended: ", kind_name(error.kind())),
+    }
+    lock1.unlock()?
+    lock2.try_lock()?
+    lock2.unlock()?
+    lock1.lock()?
+    lock1.unlock()?
+
+    let sym_meta = fs.symlink_metadata(format!(dir, "/link"))?
+    let follow_meta = fs.metadata(format!(dir, "/link"))?
+    println!("symlink_metadata: ", sym_meta.is_symlink(), " ", sym_meta.is_file(), " ", follow_meta.is_file(), " ", follow_meta.is_symlink())
+
+    done("create_dir a/sub", fs.create_dir(format!(dir, "/a/sub")))
+    match fs.create_dir(format!(dir, "/a/sub")) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("create_dir existing: ", kind_name(error.kind())),
+    }
+    done("rename at_file", fs.rename(format!(dir, "/a/at_file"), format!(dir, "/a/sub/moved")))
+    core::assert(fs.read(format!(dir, "/a/sub/moved"))?.span() == "at")
+    match fs.remove_dir(format!(dir, "/a/sub")) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(_) => println!("remove_dir non-empty: err"),
+    }
+    done("remove_file a/sub/moved", fs.remove_file(format!(dir, "/a/sub/moved")))
+    match fs.remove_file(format!(dir, "/a/sub/moved")) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("remove_file missing: ", kind_name(error.kind())),
+    }
+    done("remove_dir a/sub", fs.remove_dir(format!(dir, "/a/sub")))
+    match fs.remove_dir(format!(dir, "/a/sub")) {
+        Result::Ok(_) => core::assert(false),
+        Result::Err(error) => println!("remove_dir missing: ", kind_name(error.kind())),
+    }
     Result::Ok(())
 }
 

@@ -16,12 +16,17 @@ pub use wasm::{
 #[cfg(feature = "wasm")]
 pub use wasm_tests::{WasmTestModule, emit_test_wasm};
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    slice,
+};
 
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
+use lower_runtime::finalize_panic_state_accessors;
 #[cfg(feature = "cranelift")]
 use lower_runtime::{HostState, NativePanics};
 
-use common::ingot::Ingot;
+use common::{diagnostics::CompleteDiagnostic, ingot::Ingot};
 use driver::DriverDataBase;
 #[cfg(feature = "cranelift")]
 use hir::analysis::ty::ty_def::{PrimTy, TyBase, TyData, TyId};
@@ -58,16 +63,21 @@ use sonatina_ir::{
 };
 #[cfg(feature = "cranelift")]
 use sonatina_ir::{
-    Signature, Type,
+    HasInst, Signature, Type,
     builder::ModuleBuilder,
     func_cursor::InstInserter,
     inst::{
-        cast::Bitcast,
+        cast::{Bitcast, IntToPtr},
         control_flow::{Call, Return},
-        data::Mstore,
+        data::{Mstore, SymAddr},
     },
     ir_writer::IrWrite,
     isa::{Isa, native::Native},
+};
+#[cfg(all(not(feature = "cranelift"), feature = "wasm"))]
+use sonatina_ir::{
+    HasInst,
+    inst::{cast::IntToPtr, control_flow::Return, data::SymAddr},
 };
 use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
 use sonatina_verifier::{
@@ -97,6 +107,25 @@ impl std::fmt::Display for LowerError {
 }
 
 impl std::error::Error for LowerError {}
+
+impl LowerError {
+    /// The analysis diagnostic of a body that lowering refused.
+    pub fn diagnostic(&self) -> Option<&CompleteDiagnostic> {
+        match self {
+            LowerError::RuntimeLower(err) => err.diagnostic(),
+            LowerError::Unsupported(_) | LowerError::Internal(_) => None,
+        }
+    }
+
+    /// The error as text: a refused body's diagnostic as analysis errors are
+    /// formatted, or else the error's message.
+    pub fn format(&self, db: &DriverDataBase) -> String {
+        match self.diagnostic() {
+            Some(diagnostic) => db.format_complete_diagnostics(slice::from_ref(diagnostic)),
+            None => self.to_string(),
+        }
+    }
+}
 
 impl From<mir::LowerError> for LowerError {
     fn from(err: mir::LowerError) -> Self {
@@ -765,6 +794,10 @@ fn all_unmapped_observability(
     }
 }
 
+/// Lowers `package` to a Sonatina module. Its instructions carry no
+/// frontend origins: those are recorded only for the trace views, by
+/// `emit_observable_module_trace_facts` and
+/// `emit_observable_ingot_trace_facts`.
 pub fn compile_runtime_package_sonatina(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
@@ -932,6 +965,8 @@ pub fn emit_module_native_artifacts(
     let mut compile = Compile::new(module, CraneliftObjectBackend::new())
         .with_opt_level(to_sonatina_opt_level(opt_level));
     compile.optimize();
+    let isa = create_native_isa()?;
+    finalize_module_panic_state(compile.module(), isa.inst_set())?;
     debug_ensure_module_sonatina_ir_valid(compile.module())?;
     let ir = outputs
         .ir
@@ -949,11 +984,9 @@ pub fn emit_module_native_artifacts(
     Ok(NativeArtifacts { ir, object })
 }
 
-/// Removes the functions no public function calls. A native package holds
-/// every `core::rt` function, of which a module calls only some, and an
-/// unused C import would still need a definition when the module links.
+/// Returns the functions reachable from public entry points.
 #[cfg(any(feature = "cranelift", feature = "wasm"))]
-fn remove_unreachable_functions(module: &Module) {
+fn reachable_funcs(module: &Module) -> FxHashSet<FuncRef> {
     let calls = CallGraph::build_graph(module);
     let mut reached = module
         .funcs()
@@ -968,7 +1001,26 @@ fn remove_unreachable_functions(module: &Module) {
             }
         }
     }
+    reached
+}
+
+/// Removes the functions no public function calls. A native package holds
+/// every `core::rt` function, of which a module calls only some, and an
+/// unused C import would still need a definition when the module links.
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
+fn remove_unreachable_functions(module: &Module) {
+    let reached = reachable_funcs(module);
     module.retain_defined_funcs(|func| reached.contains(&func));
+}
+
+#[cfg(any(feature = "cranelift", feature = "wasm"))]
+fn finalize_module_panic_state<I>(module: &Module, inst_set: &I) -> Result<(), LowerError>
+where
+    I: HasInst<SymAddr> + HasInst<IntToPtr> + HasInst<Return>,
+{
+    let reached = reachable_funcs(module);
+    module.retain_defined_funcs(|func| reached.contains(&func));
+    finalize_panic_state_accessors(module, inst_set, &reached)
 }
 
 #[cfg(feature = "cranelift")]
@@ -1678,6 +1730,7 @@ impl<'db> IsolatedObjectCompiler<'db, '_> {
             self.db,
             &isolated,
             &external_code,
+            self.trace_owner.is_some(),
         )?;
         debug_ensure_module_sonatina_ir_valid(&module)?;
         // Each isolated module has its own IDs. Keep pre/post-opt facts and
@@ -2209,6 +2262,9 @@ mod tests {
         let mut compile = Compile::new(module, CraneliftObjectBackend::new())
             .with_opt_level(SonatinaOptLevel::O0);
         compile.optimize();
+        let isa = create_native_isa().expect("host native ISA should construct");
+        finalize_module_panic_state(compile.module(), isa.inst_set())
+            .expect("panic state accessors should finalize");
         ensure_module_sonatina_ir_valid(compile.module()).expect("native IR should verify");
         let ir = ModuleWriter::new(compile.module()).dump_string();
         let object = compile

@@ -1,0 +1,22 @@
+use core::ptr::{MemSpan, StackBuffer}
+
+struct HoldSpan {
+    span: MemSpan,
+}
+
+fn return_span_by_value() -> MemSpan {
+    let buf = StackBuffer<16>::zeroed()
+    buf.span()
+}
+
+fn return_local_mut_span() -> mut MemSpan {
+    var buf = StackBuffer<16>::zeroed()
+    mut buf.span()
+}
+
+fn take_owned_span(_ span: own MemSpan) {}
+
+fn store_span_in_struct() {
+    let buf = StackBuffer<16>::zeroed()
+    let _holder = HoldSpan { span: buf.span() }
+}
