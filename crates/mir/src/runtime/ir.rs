@@ -1405,6 +1405,20 @@ pub enum RuntimeBuiltin<'db> {
         frame_index: RValueId,
         param: RValueId,
     },
+    /// `TXTRACE` (EIP-7906): the value `param` selects of the net change of the
+    /// transaction, at the entry `index`.
+    TxTrace {
+        param: RValueId,
+        index: RValueId,
+    },
+    /// `EVENTDATACOPY` (EIP-7906): `len` bytes of the data of event `index`
+    /// from `offset` on, copied to `dst`.
+    EventDataCopy {
+        index: RValueId,
+        dst: RValueId,
+        offset: RValueId,
+        len: RValueId,
+    },
     /// `HASCLAIM` (EIP-8141): whether a proof frame proves `(verifier, key, msg)`.
     HasClaim {
         verifier: RValueId,
@@ -1811,6 +1825,7 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::CallDataCopy { .. }
             | Self::CodeCopy { .. }
             | Self::FrameDataCopy { .. }
+            | Self::EventDataCopy { .. }
             | Self::SetCodeFrom { .. }
             | Self::ExtCodeCopy { .. }
             | Self::BlackBox { .. }
@@ -1870,6 +1885,7 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::TxParam { .. }
             | Self::FrameDataLoad { .. }
             | Self::FrameParam { .. }
+            | Self::TxTrace { .. }
             | Self::HasClaim { .. }
             | Self::Gas
             | Self::CurrentCodeRegionLen
@@ -1955,6 +1971,10 @@ macro_rules! walks {
                         frame_index: a,
                         param: b,
                     }
+                    | Self::TxTrace {
+                        param: a,
+                        index: b,
+                    }
                     | Self::Log0 { offset: a, len: b } => vec![a, b],
                     Self::Mcopy {
                         dst: a,
@@ -2016,6 +2036,12 @@ macro_rules! walks {
                         offset: b,
                         len: c,
                         frame_index: d,
+                    }
+                    | Self::EventDataCopy {
+                        index: a,
+                        dst: b,
+                        offset: c,
+                        len: d,
                     }
                     | Self::ExtCodeCopy {
                         addr: a,

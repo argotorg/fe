@@ -1,5 +1,5 @@
-/// Constants of frame transactions (EIP-8141, draft) and `SETCODEFROM`
-/// (EIP-8298, draft).
+/// Constants of frame transactions (EIP-8141, draft), `SETCODEFROM` (EIP-8298,
+/// draft) and the transaction trace (EIP-7906, draft).
 ///
 /// The values follow the drafts as of 2026-12-05 and may change with them. The
 /// verifier addresses `SECP256K1_VERIFIER`, `P256_VERIFIER` and
@@ -40,3 +40,65 @@ pub const FRAMEPARAM_VALUE: u256 = 0x08
 pub const FRAMEPARAM_STATE_GAS_LIMIT: u256 = 0x09
 pub const FRAMEPARAM_EXECUTION_GAS_USED: u256 = 0x0a
 pub const FRAMEPARAM_STATE_GAS_USED: u256 = 0x0b
+
+// `TXTRACE` parameters (EIP-7906, draft), which read the net change of the
+// transaction so far, in an assertion frame. The table lists the accounts whose
+// balance, code hash or nonce changed, the storage slots whose value changed
+// and the events, each by index. The count parameters and the payer parameters
+// take index 0. The words of a `before` and an `after` parameter compare the
+// value at the start of the transaction with the value now.
+/// The number of accounts whose balance changed.
+pub const TXTRACE_BALANCE_COUNT: u256 = 0x00
+/// The number of slots whose value changed.
+pub const TXTRACE_SLOT_COUNT: u256 = 0x01
+/// The number of accounts whose code hash changed.
+pub const TXTRACE_CODE_COUNT: u256 = 0x02
+/// The number of accounts whose nonce changed.
+pub const TXTRACE_NONCE_COUNT: u256 = 0x03
+/// The address of a balance entry.
+pub const TXTRACE_BALANCE_ADDRESS: u256 = 0x04
+/// The balance of a balance entry's address before the transaction.
+pub const TXTRACE_BALANCE_BEFORE: u256 = 0x05
+/// The balance of a balance entry's address now.
+pub const TXTRACE_BALANCE_AFTER: u256 = 0x06
+/// The address of a slot entry.
+pub const TXTRACE_SLOT_ADDRESS: u256 = 0x07
+/// The value of a slot entry before the transaction.
+pub const TXTRACE_SLOT_BEFORE: u256 = 0x08
+/// The value of a slot entry now.
+pub const TXTRACE_SLOT_AFTER: u256 = 0x09
+/// The key of a slot entry.
+pub const TXTRACE_SLOT_KEY: u256 = 0x0a
+/// The address of a code entry.
+pub const TXTRACE_CODE_ADDRESS: u256 = 0x0b
+/// The code hash of a code entry's address before the transaction.
+pub const TXTRACE_CODE_HASH_BEFORE: u256 = 0x0c
+/// The code hash of a code entry's address now.
+pub const TXTRACE_CODE_HASH_AFTER: u256 = 0x0d
+/// The address of a nonce entry.
+pub const TXTRACE_NONCE_ADDRESS: u256 = 0x0e
+/// The nonce of a nonce entry's address before the transaction.
+pub const TXTRACE_NONCE_BEFORE: u256 = 0x0f
+/// The nonce of a nonce entry's address now.
+pub const TXTRACE_NONCE_AFTER: u256 = 0x10
+/// The number of events of the frames that completed.
+pub const TXTRACE_EVENT_COUNT: u256 = 0x11
+/// The address that emitted an event.
+pub const TXTRACE_EVENT_ADDRESS: u256 = 0x12
+/// The number of topics of an event.
+pub const TXTRACE_EVENT_TOPIC_COUNT: u256 = 0x13
+/// The first topic of an event. Halts when the event has no such topic.
+pub const TXTRACE_EVENT_TOPIC_0: u256 = 0x14
+/// The second topic of an event. Halts when the event has no such topic.
+pub const TXTRACE_EVENT_TOPIC_1: u256 = 0x15
+/// The third topic of an event. Halts when the event has no such topic.
+pub const TXTRACE_EVENT_TOPIC_2: u256 = 0x16
+/// The fourth topic of an event. Halts when the event has no such topic.
+pub const TXTRACE_EVENT_TOPIC_3: u256 = 0x17
+/// The length in bytes of the data of an event.
+pub const TXTRACE_EVENT_DATA_LENGTH: u256 = 0x18
+/// The escrow of the payer: the most the transaction can cost.
+pub const TXTRACE_MAX_COST: u256 = 0x19
+/// The account that pays for the transaction, or 0 before any frame approved
+/// payment.
+pub const TXTRACE_PAYER: u256 = 0x1a

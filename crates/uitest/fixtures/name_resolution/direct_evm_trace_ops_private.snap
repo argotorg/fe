@@ -1,0 +1,26 @@
+---
+source: crates/uitest/tests/name_resolution.rs
+expression: diags
+input_file: fixtures/name_resolution/direct_evm_trace_ops_private.fe
+---
+error[2-0003]: `txtrace` is not visible
+    ┌─ direct_evm_trace_ops_private.fe:5:10
+    │
+  5 │     ops::txtrace(param: 0x11, index: 0)
+    │          ^^^^^^^ `txtrace` is not visible
+    │
+    ┌─ src/evm/ops.fe:164:19
+    │
+164 │     pub(ingot) fn txtrace(param: u256, index: u256) -> u256
+    │                   ------- `txtrace` is defined here
+
+error[2-0003]: `eventdatacopy` is not visible
+    ┌─ direct_evm_trace_ops_private.fe:9:19
+    │
+  9 │     unsafe { ops::eventdatacopy(index: 0, dest: ptr::null<u8>(), offset: 0, len: 0) }
+    │                   ^^^^^^^^^^^^^ `eventdatacopy` is not visible
+    │
+    ┌─ src/evm/ops.fe:169:26
+    │
+169 │     pub(ingot) unsafe fn eventdatacopy(index: u256, dest: *u8, offset: u256, len: u256)
+    │                          ------------- `eventdatacopy` is defined here

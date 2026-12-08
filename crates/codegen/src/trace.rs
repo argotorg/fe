@@ -1315,6 +1315,9 @@ fn evm_mnemonic(opcode: u8) -> String {
         0xb2 => "FRAMEDATACOPY",
         0xb3 => "FRAMEPARAM",
         0xb4 => "HASCLAIM",
+        // Draft instructions of EIP-7906, which builds on frame transactions.
+        0xb6 => "TXTRACE",
+        0xb7 => "EVENTDATACOPY",
         0xf0 => "CREATE",
         0xf1 => "CALL",
         0xf2 => "CALLCODE",
@@ -1404,6 +1407,8 @@ fn evm_static_gas(opcode: u8) -> Option<(u64, Option<DynamicGasKind>)> {
         0xb0 | 0xb3 => (2, None),                           // TXPARAM, FRAMEPARAM
         0xb1 | 0xb4 => (3, None),                           // FRAMEDATALOAD, HASCLAIM
         0xb2 => (3, Some(DynamicGasKind::Copy)),            // FRAMEDATACOPY, as CALLDATACOPY
+        0xb6 => (100, None),                                // TXTRACE
+        0xb7 => (3, Some(DynamicGasKind::Copy)),            // EVENTDATACOPY, as CALLDATACOPY
         0xf0 | 0xf5 => (32000, Some(DynamicGasKind::Unknown)), // CREATE, CREATE2
         0xf1 | 0xf2 | 0xf4 | 0xfa => (100, Some(DynamicGasKind::Call)),
         0xf3 | 0xfd => (0, Some(DynamicGasKind::MemoryExpansion)), // RETURN, REVERT
