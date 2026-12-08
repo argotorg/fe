@@ -1,0 +1,42 @@
+/// Constants of frame transactions (EIP-8141, draft) and `SETCODEFROM`
+/// (EIP-8298, draft).
+///
+/// The values follow the drafts as of 2026-12-05 and may change with them. The
+/// verifier addresses `SECP256K1_VERIFIER`, `P256_VERIFIER` and
+/// `LEANSPHINCS_VERIFIER` are provisional devnet assignments. Addresses are
+/// `u256` words as in `std::evm::crypto`; `Address::new` builds an `Address`.
+/// The instructions need `fe build --evm-version bogota`. `std::evm::FrameTx`
+/// is their typed surface.
+
+/// The protocol-defined caller of `Default` frames (`ENTRY_POINT` in EIP-8141).
+pub const ENTRY_POINT: u256 = 0xaa
+
+pub const SECP256K1_VERIFIER: u256 = 0x81a1
+pub const P256_VERIFIER: u256 = 0x81a2
+pub const LEANSPHINCS_VERIFIER: u256 = 0x81a3
+
+// `TXPARAM` parameters.
+pub const TXPARAM_TYPE: u256 = 0x00
+pub const TXPARAM_NONCE: u256 = 0x01
+pub const TXPARAM_SENDER: u256 = 0x02
+pub const TXPARAM_MAX_PRIORITY_FEE_PER_GAS: u256 = 0x03
+pub const TXPARAM_MAX_FEE: u256 = 0x04
+pub const TXPARAM_BLOB_COUNT: u256 = 0x07
+pub const TXPARAM_SIG_HASH: u256 = 0x08
+pub const TXPARAM_FRAME_COUNT: u256 = 0x09
+pub const TXPARAM_CURRENT_FRAME_INDEX: u256 = 0x0a
+pub const TXPARAM_STATE_GAS_LEFT: u256 = 0x0b
+
+// `FRAMEPARAM` parameters.
+pub const FRAMEPARAM_RESOLVED_TARGET: u256 = 0x00
+pub const FRAMEPARAM_EXECUTION_GAS_LIMIT: u256 = 0x01
+pub const FRAMEPARAM_MODE: u256 = 0x02
+pub const FRAMEPARAM_FLAGS: u256 = 0x03
+pub const FRAMEPARAM_DATA_LENGTH: u256 = 0x04
+pub const FRAMEPARAM_STATUS: u256 = 0x05
+pub const FRAMEPARAM_ALLOWED_SCOPE: u256 = 0x06
+pub const FRAMEPARAM_ATOMIC_BATCH: u256 = 0x07
+pub const FRAMEPARAM_VALUE: u256 = 0x08
+pub const FRAMEPARAM_STATE_GAS_LIMIT: u256 = 0x09
+pub const FRAMEPARAM_EXECUTION_GAS_USED: u256 = 0x0a
+pub const FRAMEPARAM_STATE_GAS_USED: u256 = 0x0b

@@ -195,7 +195,7 @@ Builds use the Sonatina codegen pipeline and generate EVM bytecode directly.
 ### Synopsis
 
 ```
-fe build [--standalone] [--contract <name>] [--optimize <level>] [--out-dir <dir>] [--report [--report-out <out>] [--report-failed-only]] [path]
+fe build [--standalone] [--contract <name>] [--optimize <level>] [--evm-version <fork>] [--out-dir <dir>] [--report [--report-out <out>] [--report-failed-only]] [path]
 fe build --from-metadata <PATH|-> [--contract <name>] [--optimize <level>] [--out-dir <dir>] [--emit <artifacts>]
 ```
 
@@ -276,6 +276,15 @@ Defaults:
   - `s`: size-oriented
   - `1`: balanced (default)
   - `2`: aggressive
+
+### EVM version
+
+`--evm-version <osaka|amsterdam|bogota>` selects the Ethereum fork that EVM code is compiled for. It
+defaults to `osaka`. Frame transaction instructions (EIP-8141, draft) and `SETCODEFROM`
+(EIP-8298, draft) need `bogota`; building code that uses them for an earlier fork fails with an error
+naming the instruction and the required fork. The option requires the `sonatina` backend and cannot
+be combined with `--from-metadata`, which uses `settings.evmVersion`. The contract test harness
+(`fe test`) always runs on Osaka rules.
 
 
 ### Artifacts and filenames
@@ -524,7 +533,7 @@ The `metadata.json` artifact follows the Solidity Contract Metadata schema (`ver
     "optimizer": { "level": "0|1|2|s" },
     "arithmetic": "checked|unchecked",
     "dependencyArithmetic": "defer|checked|unchecked",
-    "evmVersion": "osaka",
+    "evmVersion": "osaka|amsterdam|bogota",
     "ingots": [
       {
         "name": "<ingot>", "version": "<semver>|null", "namespace": "<prefix>",
@@ -578,6 +587,7 @@ Behavior:
   `--contract <name>` overrides it.
 - **Optimizer level**: defaults to `settings.optimizer.level`; an explicit `-O`/`--optimize` wins,
   with a warning on stderr that the rebuilt bytecode will not match the verified artifact.
+- **EVM version**: `settings.evmVersion` selects the fork; an unsupported name is an error.
 - **Arithmetic**: the per-ingot effective `arithmetic` values from the metadata are applied via
   the regenerated `fe.toml` files (`dependency-arithmetic` is deliberately not re-applied; the
   metadata records post-forcing values).
