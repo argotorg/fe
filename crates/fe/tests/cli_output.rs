@@ -6104,12 +6104,10 @@ fn test_cli_build_pq_wallet_for_bogota() {
         );
     }
     // The bytecode is pinned: the next stage runs exactly these bytes.
+    let snapshot_path = fixture_path.with_file_name("pq_wallet_runtime_bytecode");
     snap_test!(
         runtime_hex,
-        fixture_path
-            .with_file_name("pq_wallet_runtime_bytecode")
-            .to_str()
-            .expect("snapshot path utf8")
+        snapshot_path.to_str().expect("snapshot path utf8")
     );
 }
 
