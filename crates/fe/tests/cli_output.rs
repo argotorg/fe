@@ -6007,3 +6007,48 @@ fn test_cli_build_evm_version_bogota_emits_transaction_trace_opcodes() {
         "EVENTDATACOPY should have the event index on top of the stack: {runtime_hex}"
     );
 }
+
+#[test]
+fn test_cli_build_frame_account_e2e_emits_the_frame_opcodes() {
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/frame_tx/frame_account_e2e.fe");
+    let fixture_path_str = fixture_path.to_str().expect("fixture path utf8");
+
+    let temp = tempdir().expect("tempdir");
+    let out_dir = temp.path().join("out");
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+
+    let (output, exit_code) = run_fe_main(&[
+        "build",
+        "--evm-version",
+        "bogota",
+        "--emit",
+        "runtime-bytecode",
+        "--contract",
+        "FrameE2eAccount",
+        "--out-dir",
+        out_dir_str.as_str(),
+        fixture_path_str,
+    ]);
+    assert_eq!(exit_code, 0, "fe build failed:\n{output}");
+
+    let runtime_hex = fs::read_to_string(out_dir.join("FrameE2eAccount.runtime.bin"))
+        .expect("read runtime bytecode");
+    let runtime = hex::decode(runtime_hex.trim()).expect("runtime bytecode is hex");
+    let opcodes = evm_opcodes(&runtime);
+    // The source uses TXPARAM four times (frame count, current frame index twice,
+    // signature hash), and each of the others once.
+    for (opcode, name, count) in [
+        (0xb0, "TXPARAM", 4),
+        (0xb1, "FRAMEDATALOAD", 1),
+        (0xb3, "FRAMEPARAM", 1),
+        (0xb4, "HASCLAIM", 1),
+        (0xaa, "APPROVE", 1),
+    ] {
+        assert_eq!(
+            opcodes.iter().filter(|(_, found)| *found == opcode).count(),
+            count,
+            "runtime bytecode should hold {count} {name} ({opcode:#x}): {runtime_hex}"
+        );
+    }
+}
