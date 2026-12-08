@@ -1,0 +1,28 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/stack_buffer_borrow_escape.fe
+---
+error[16-0001]: access conflict in `fn write_while_ref_span_live`
+  ┌─ stack_buffer_borrow_escape.fe:6:5
+  │
+5 │     let span = buf.span()
+  │                ---------- projection opened here
+6 │     buf.write_le<u64>(offset: 0, value: 42)
+  │     ^^^ cannot mutably access this place while a `ref` projection of it is open
+
+error[16-0001]: access conflict in `fn write_while_slice_live`
+   ┌─ stack_buffer_borrow_escape.fe:13:5
+   │
+12 │     let slice = buf.slice(offset: 0, len: 8)
+   │                 ---------------------------- projection opened here
+13 │     buf.write_le<u64>(offset: 0, value: 42)
+   │     ^^^ cannot mutably access this place while a `ref` projection of it is open
+
+error[16-0001]: access conflict in `fn read_while_mut_span_live`
+   ┌─ stack_buffer_borrow_escape.fe:20:13
+   │
+19 │     let span = mut buf.span()
+   │                    --- access opened here
+20 │     let x = buf.read_le<u64>(0)
+   │             ^^^ cannot read this place while a `mut` access of it is open

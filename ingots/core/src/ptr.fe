@@ -1832,3 +1832,193 @@ pub(ingot) fn bytes_order_before(_ a: MemSpan, _ b: MemSpan) -> bool {
     }
     a.len() < b.len()
 }
+
+extern {
+    /// Raw memory address of a byte array `[u8; N]` on native and WebAssembly
+    /// targets, for reading only: the address may be that of a copy, so
+    /// nothing may be written through it. Lowered directly to stack
+    /// materialization without heap allocation.
+    unsafe fn bytes_ptr<const N: usize>(_ bytes: [u8; N]) -> *u8
+
+    /// Raw memory address of the byte array `[u8; N]` that `bytes` borrows,
+    /// on native and WebAssembly targets. Writes through it land in that
+    /// array's own storage.
+    unsafe fn bytes_mut_ptr<const N: usize>(_ bytes: mut [u8; N]) -> *u8
+}
+
+/// A view over a byte array's bytes at the access mode the array is borrowed
+/// at. One body per mode, so that a `mut` view always takes the address of
+/// the borrowed storage itself, never that of a copy.
+trait StackBytes {
+    fn bytes_span(mut? self) -> mut? MemSpan
+}
+
+impl<const N: usize> StackBytes for [u8; N] {
+    #[inline(always)]
+    fn bytes_span(self) -> ref MemSpan {
+        unsafe { MemSpan::from_raw_parts(ptr: bytes_ptr(self), len: N) }
+    }
+
+    #[inline(always)]
+    fn bytes_span(mut self) -> mut MemSpan {
+        unsafe { MemSpan::from_raw_parts(ptr: bytes_mut_ptr(mut self), len: N) }
+    }
+}
+
+/// A fixed-size byte buffer allocated on the stack natively (and in
+/// linear memory's transient static arena on EVM when non-escaping).
+///
+/// Unlike `FixedMemBuffer`, `StackBuffer` does not support `into_buffer` and
+/// does not heap-allocate on native targets.
+#[cfg(target = "native")]
+pub struct StackBuffer<const N: usize> {
+    bytes: [u8; N],
+}
+
+/// A fixed-size byte buffer allocated on the stack natively (and in
+/// linear memory's transient static arena on EVM when non-escaping).
+///
+/// Unlike `FixedMemBuffer`, `StackBuffer` does not support `into_buffer` and
+/// does not heap-allocate on native targets.
+#[cfg(target = "wasm")]
+pub struct StackBuffer<const N: usize> {
+    bytes: [u8; N],
+}
+
+/// A fixed-size byte buffer allocated on the stack natively (and in
+/// linear memory's transient static arena on EVM when non-escaping).
+///
+/// Unlike `FixedMemBuffer`, `StackBuffer` does not support `into_buffer` and
+/// does not heap-allocate on native targets.
+#[cfg(target = "evm")]
+pub struct StackBuffer<const N: usize> {
+    inner: FixedMemBuffer<N>,
+}
+
+#[cfg(target = "native")]
+impl<const N: usize> StackBuffer<N> {
+    /// A buffer of `N` zero bytes.
+    #[inline(always)]
+    pub fn zeroed() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A buffer of `N` bytes; the caller must write every byte before anything
+    /// reads it.
+    #[inline(always)]
+    pub unsafe fn uninit() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A view over the buffer's `N` bytes.
+    #[inline(always)]
+    pub fn span(mut? self) -> mut? MemSpan {
+        self.bytes.bytes_span()
+    }
+}
+
+#[cfg(target = "wasm")]
+impl<const N: usize> StackBuffer<N> {
+    /// A buffer of `N` zero bytes.
+    #[inline(always)]
+    pub fn zeroed() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A buffer of `N` bytes; the caller must write every byte before anything
+    /// reads it.
+    #[inline(always)]
+    pub unsafe fn uninit() -> Self {
+        Self { bytes: [0; N] }
+    }
+
+    /// A view over the buffer's `N` bytes.
+    #[inline(always)]
+    pub fn span(mut? self) -> mut? MemSpan {
+        self.bytes.bytes_span()
+    }
+}
+
+#[cfg(target = "evm")]
+impl<const N: usize> StackBuffer<N> {
+    /// A buffer of `N` zero bytes.
+    #[inline(always)]
+    pub fn zeroed() -> Self {
+        Self { inner: FixedMemBuffer::alloc() }
+    }
+
+    /// A buffer of `N` bytes holding whatever the memory held.
+    ///
+    /// The caller must write every byte before anything reads it.
+    #[inline(always)]
+    pub unsafe fn uninit() -> Self {
+        Self { inner: FixedMemBuffer::alloc_uninit() }
+    }
+
+    /// A view over the buffer's `N` bytes.
+    #[inline(always)]
+    pub fn span(mut? self) -> mut? MemSpan {
+        self.inner.span()
+    }
+}
+
+impl<const N: usize> StackBuffer<N> {
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        N
+    }
+
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        N == 0
+    }
+
+    /// The bytes `offset..offset + len`.
+    #[inline(always)]
+    pub fn slice(mut? self, offset: usize, len: usize) -> mut? MemSpan {
+        self.span().slice(offset, len)
+    }
+
+    /// The `size_of<T>()` bytes from `offset` on, which need not be aligned,
+    /// as a big-endian integer. Reverts unless all of them lie in the buffer.
+    #[inline(always)]
+    pub fn read_be<T: IntWord>(self, _ offset: usize) -> T {
+        self.span().read_be<T>(offset)
+    }
+
+    /// As `read_be`, reading the bytes little-endian.
+    #[inline(always)]
+    pub fn read_le<T: IntWord>(self, _ offset: usize) -> T {
+        self.span().read_le<T>(offset)
+    }
+
+    /// The 32 bytes from `offset` on as a big-endian word; see `read_be`.
+    #[inline(always)]
+    pub fn read_word(self, _ offset: usize) -> u256 {
+        self.span().read_word(offset)
+    }
+
+    /// Writes `value` big-endian over the `size_of<T>()` bytes from `offset`
+    /// on, which need not be aligned. Reverts unless all of them lie in the
+    /// buffer.
+    #[inline(always)]
+    pub fn write_be<T: IntWord>(mut self, offset: usize, value: T) {
+        let span = mut self.span()
+        span.write_be<T>(offset, value)
+    }
+
+    /// As `write_be`, writing `value` little-endian.
+    #[inline(always)]
+    pub fn write_le<T: IntWord>(mut self, offset: usize, value: T) {
+        let span = mut self.span()
+        span.write_le<T>(offset, value)
+    }
+
+    /// Writes `value` big-endian over the 32 bytes from `offset` on; see
+    /// `write_be`.
+    #[inline(always)]
+    pub fn write_word(mut self, offset: usize, value: u256) {
+        let span = mut self.span()
+        span.write_word(offset, value)
+    }
+}

@@ -266,6 +266,12 @@ pub fn expr_result_class<'db>(
             }
             Some(RuntimeClass::AggregateValue { layout: *layout })
         }
+        RExpr::ZeroAggregate { layout } => match layout.data(db) {
+            Layout::Struct(_) | Layout::Array(_) => {
+                Some(RuntimeClass::AggregateValue { layout: *layout })
+            }
+            Layout::Enum(_) => return Err(VerifyError::InvalidExprClass(dst)),
+        },
         RExpr::Call { callee, .. } => program.interface_signature(*callee).ret.clone(),
         RExpr::ProviderRefToRaw { value } => {
             if !matches!(
@@ -601,6 +607,15 @@ fn builtin_result_class<'db>(
             verify_memory_int(db, body, *offset)?;
             Ok(Some(pointer))
         }
+        RuntimeBuiltin::BytesPtr { value, mutable } => {
+            if !bytes_ptr_operand_is_valid(runtime_value_class(body, *value)?, *mutable) {
+                return Err(VerifyError::InvalidExprClass(*value));
+            }
+            Ok(Some(RuntimeClass::Scalar(pointer_class(
+                db,
+                AddressSpace::Memory,
+            ))))
+        }
         RuntimeBuiltin::Call {
             gas,
             addr,
@@ -740,6 +755,35 @@ fn builtin_result_class<'db>(
     }
 }
 
+/// Whether `class` is a valid operand of a `BytesPtr` builtin.
+///
+/// Both take the address of memory storage. Only the read-only one may take
+/// a constant, whose address is that of a fresh copy: a write through it
+/// would be lost, so the mutable one takes addressable storage alone.
+pub(crate) fn bytes_ptr_operand_is_valid(class: &RuntimeClass<'_>, mutable: bool) -> bool {
+    match class {
+        RuntimeClass::Ref {
+            kind:
+                RefKind::Object
+                | RefKind::Provider {
+                    space: AddressSpace::Memory,
+                    ..
+                }
+                | RefKind::Native,
+            ..
+        }
+        | RuntimeClass::RawAddr {
+            space: AddressSpace::Memory,
+            ..
+        } => true,
+        RuntimeClass::Ref {
+            kind: RefKind::Const,
+            ..
+        } => !mutable,
+        _ => false,
+    }
+}
+
 pub(crate) fn verify_word_value<'db>(
     body: &RuntimeBody<'db>,
     value: crate::runtime::RValueId,
@@ -819,5 +863,78 @@ fn word_scalar_class<'db>() -> ScalarClass<'db> {
             signed: false,
         },
         role: ScalarRole::Plain,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use driver::DriverDataBase;
+    use hir::analysis::ty::{AddressSpace, ty_def::TyId};
+
+    use super::bytes_ptr_operand_is_valid;
+    use crate::runtime::{
+        ArrayLayout, LayoutId, LayoutKey, RefKind, RefView, RuntimeClass, ScalarClass, ScalarRepr,
+        ScalarRole,
+    };
+
+    #[test]
+    fn mutable_bytes_ptr_rejects_constants_and_copied_values() {
+        let db = DriverDataBase::default();
+        let byte = RuntimeClass::Scalar(ScalarClass {
+            repr: ScalarRepr::Int {
+                bits: 8,
+                signed: false,
+            },
+            role: ScalarRole::Plain,
+        });
+        let layout = LayoutId::new(
+            &db,
+            LayoutKey::Array(ArrayLayout {
+                elem: byte.clone(),
+                len: 64,
+            }),
+        );
+        let bytes = RuntimeClass::AggregateValue { layout };
+        let provider = |space| RuntimeClass::Ref {
+            pointee: Box::new(bytes.clone()),
+            kind: RefKind::Provider {
+                provider_ty: TyId::u256(&db),
+                space,
+            },
+            view: RefView::Whole,
+        };
+        let native = RuntimeClass::Ref {
+            pointee: Box::new(bytes.clone()),
+            kind: RefKind::Native,
+            view: RefView::Whole,
+        };
+
+        // Addressable storage: both builtins take its own address.
+        for storage in [
+            RuntimeClass::object_ref(layout),
+            native,
+            provider(AddressSpace::Memory),
+            RuntimeClass::raw_addr(&db, AddressSpace::Memory, bytes.clone()),
+        ] {
+            assert!(bytes_ptr_operand_is_valid(&storage, false), "{storage:?}");
+            assert!(bytes_ptr_operand_is_valid(&storage, true), "{storage:?}");
+        }
+
+        // A constant has no storage to write: only the read-only builtin
+        // takes it, by the address of a fresh copy.
+        let constant = RuntimeClass::const_ref(layout);
+        assert!(bytes_ptr_operand_is_valid(&constant, false));
+        assert!(!bytes_ptr_operand_is_valid(&constant, true));
+
+        // Values and storage outside memory have no memory address at all.
+        for other in [
+            bytes.clone(),
+            byte,
+            provider(AddressSpace::Storage),
+            RuntimeClass::raw_addr(&db, AddressSpace::Storage, bytes.clone()),
+        ] {
+            assert!(!bytes_ptr_operand_is_valid(&other, false), "{other:?}");
+            assert!(!bytes_ptr_operand_is_valid(&other, true), "{other:?}");
+        }
     }
 }
