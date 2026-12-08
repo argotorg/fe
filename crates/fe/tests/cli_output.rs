@@ -6084,8 +6084,8 @@ fn test_cli_build_pq_wallet_for_bogota() {
     ]);
     assert_eq!(exit_code, 0, "fe build failed:\n{output}");
 
-    let runtime_hex = fs::read_to_string(out_dir.join("PqWallet.runtime.bin"))
-        .expect("read runtime bytecode");
+    let runtime_hex =
+        fs::read_to_string(out_dir.join("PqWallet.runtime.bin")).expect("read runtime bytecode");
     let runtime_hex = runtime_hex.trim().to_string();
     let runtime = hex::decode(&runtime_hex).expect("runtime bytecode is hex");
     let opcodes = evm_opcodes(&runtime);
