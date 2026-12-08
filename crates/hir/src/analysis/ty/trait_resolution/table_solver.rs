@@ -25,10 +25,12 @@ use crate::analysis::{
     ty::{
         canonical::{Canonical, Solution},
         clearable::{clearable_implementor, clearable_needs_impls},
-        closure::{CallableValue, callable_implementor},
+        closure::{CallableTrait, CallableValue, callable_implementor},
+        const_expr::ConstExpr,
+        const_ty::ConstTyData,
         fold::{TyFoldable, TyFolder},
         normalize::{normalize_from_assumptions, normalize_ty},
-        sol_codec::sol_codec_implementor,
+        sol_codec::{SolCodecImpl, sol_codec_implementor},
         trait_def::{ImplementorId, TraitInstId, impl_header_matches, impls_for_trait_in_ingots},
         trait_lower::complete_candidate_impl_assoc_ty,
         ty_def::{AssocTy, BorrowKind, TyData, TyId, TyVarSort},
@@ -135,7 +137,32 @@ fn names_resolvable_projection<'db>(
         }
 
         fn visit_ty(&mut self, ty: TyId<'db>) {
-            self.found |= matches!(ty.data(self.db), TyData::QualifiedTy(_));
+            match ty.data(self.db) {
+                TyData::QualifiedTy(_) => self.found = true,
+                TyData::ConstTy(const_ty)
+                    if let ConstTyData::Abstract(expr, _) = const_ty.data(self.db)
+                        && let ConstExpr::TraitConst(use_) = expr.data(self.db) =>
+                {
+                    let inst = use_.inst();
+                    let (primary, secondary) =
+                        TraitSolveCx::search_ingots_for_trait_inst_with_origin(
+                            self.db,
+                            self.origin_ingot,
+                            inst,
+                        );
+                    self.found |= impl_header_matches(
+                        self.db,
+                        primary,
+                        secondary,
+                        Canonical::new(self.db, inst),
+                    );
+                    if !self.found {
+                        inst.visit_with(self);
+                    }
+                    return;
+                }
+                _ => {}
+            }
             if !self.found {
                 walk_ty(self, ty);
             }
@@ -148,7 +175,8 @@ fn names_resolvable_projection<'db>(
                 self.origin_ingot,
                 inst,
             );
-            self.found |= CallableValue::of(self.db, inst.self_ty(self.db)).is_some()
+            self.found |= (CallableTrait::of(self.db, inst.def(self.db)).is_some()
+                && CallableValue::of(self.db, inst.self_ty(self.db)).is_some())
                 || impl_header_matches(self.db, primary, secondary, Canonical::new(self.db, inst));
             if !self.found {
                 walk_assoc_ty(self, assoc);
@@ -183,15 +211,28 @@ where
         /// The search's origin ingot, to open only the projections an impl
         /// could resolve, or none to open every projection.
         resolvable_from: Option<crate::Ingot<'db>>,
+        opened: FxHashMap<TyId<'db>, TyId<'db>>,
     }
     impl<'db> TyFolder<'db> for OpenProjections<'_, 'db> {
         fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-            if matches!(ty.data(db), TyData::AssocTy(_) | TyData::QualifiedTy(_))
+            let is_projection = match ty.data(db) {
+                TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
+                TyData::ConstTy(const_ty) => matches!(
+                    const_ty.data(db),
+                    ConstTyData::Abstract(expr, _)
+                        if matches!(expr.data(db), ConstExpr::TraitConst(_))
+                ),
+                _ => false,
+            };
+            if is_projection
                 && self
                     .resolvable_from
                     .is_none_or(|ingot| names_resolvable_projection(db, ingot, ty))
             {
-                self.table.new_var(TyVarSort::General, ty.kind(db))
+                *self
+                    .opened
+                    .entry(ty)
+                    .or_insert_with(|| self.table.new_var(TyVarSort::General, ty.kind(db)))
             } else {
                 ty.super_fold_with(db, self)
             }
@@ -213,6 +254,7 @@ where
             let mut open = OpenProjections {
                 table,
                 resolvable_from,
+                opened: FxHashMap::default(),
             };
             let (a, b) = (a.fold_with(db, &mut open), b.fold_with(db, &mut open));
             let unifies = table.unify(a, b).is_ok();
@@ -306,7 +348,9 @@ pub(crate) fn answering_assumption<'db>(
         return None;
     }
     query.assumptions.list(db).iter().position(|&assumption| {
-        assumption_answers(db, &mut table.clone(), assumption, goal, scope, solve_cx).is_ok()
+        let mut scratch = table.clone();
+        assumption_answers(db, &mut scratch, assumption, goal, scope, solve_cx).is_ok()
+            && goal.fold_with(db, &mut scratch) == goal
     })
 }
 
@@ -620,15 +664,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
         // that it is undecided: which impls apply depends on the projection.
         // So is whether a struct or an enum is clearable.
         if !self.resolve_impls
-            && ((goal
-                .args(self.db)
-                .iter()
-                .any(|ty| ty.has_projection(self.db))
-                || goal
-                    .assoc_type_bindings(self.db)
-                    .values()
-                    .any(|ty| ty.has_projection(self.db)))
-                && names_resolvable_projection(self.db, self.origin_ingot, goal)
+            && (names_resolvable_projection(self.db, self.origin_ingot, goal)
                 || clearable_needs_impls(self.db, goal))
         {
             self.undecided = true;
@@ -657,16 +693,16 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
         if clearable_implementor(self.db, prepared.normalized_goal).is_some() {
             clauses.push(Clause::Clearable);
         }
-        if sol_codec_implementor(
+        match sol_codec_implementor(
             self.db,
             prepared.normalized_goal,
             prepared.scope,
             prepared.query.assumptions,
             self.resolve_impls,
-        )
-        .is_some()
-        {
-            clauses.push(Clause::SolCodec);
+        ) {
+            SolCodecImpl::Implementor(_) => clauses.push(Clause::SolCodec),
+            SolCodecImpl::Undecided => self.undecided = true,
+            SolCodecImpl::None => {}
         }
         clauses.extend(assumption_clauses);
         Ok(CallbackOutcome::Continue(clauses))
@@ -793,18 +829,17 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 };
                 return Ok(self.continue_branch(key, branch, query.assumptions));
             }
-            Clause::SolCodec => {
-                let Some(implementor) = sol_codec_implementor(
-                    self.db,
-                    normalized_goal,
-                    scope,
-                    query.assumptions,
-                    self.resolve_impls,
-                ) else {
-                    return Ok(Transition::Reject);
-                };
-                implementor
-            }
+            Clause::SolCodec => match sol_codec_implementor(
+                self.db,
+                normalized_goal,
+                scope,
+                query.assumptions,
+                self.resolve_impls,
+            ) {
+                SolCodecImpl::Implementor(implementor) => implementor,
+                SolCodecImpl::Undecided => return Ok(self.mismatch_transition(Mismatch::Undecided)),
+                SolCodecImpl::None => return Ok(Transition::Reject),
+            },
             Clause::Callable => {
                 let Some(implementor) = callable_implementor(self.db, normalized_goal) else {
                     return Ok(Transition::Reject);
@@ -1153,10 +1188,59 @@ where
 
 #[cfg(test)]
 mod tests {
+    use camino::Utf8PathBuf;
+    use common::indexmap::IndexMap;
+    use num_bigint::BigInt;
+
     use super::{
-        Completion, MAXIMUM_TYPE_GROWTH, StopReason, TraitSolveCompletion, map_completion,
-        type_depth_growth_exceeded,
+        Completion, MAXIMUM_TYPE_GROWTH, Mismatch, StopReason, TraitSolveCompletion,
+        answering_assumption, map_completion, names_resolvable_projection,
+        type_depth_growth_exceeded, unify_or_undecided,
     };
+    use crate::analysis::{
+        semantic::int_const,
+        ty::{
+            AdtRef,
+            assoc_const::AssocConstUse,
+            const_ty::{abstract_const_ty_from_assoc_const_use, const_ty_from_sem_const},
+            trait_def::TraitInstId,
+            trait_resolution::{
+                GoalSatisfiability, PredicateListId, TraitSolveCx, is_goal_satisfiable,
+            },
+            ty_def::{Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
+            ty_lower::collect_generic_params,
+            unify::PersistentUnificationTable,
+        },
+    };
+    use crate::hir_def::{CallableDef, IdentId, ItemKind, ModeMarker, TopLevelMod, Trait};
+    use crate::test_db::{HirAnalysisTestDb, find_func};
+
+    fn named_trait<'db>(
+        db: &'db HirAnalysisTestDb,
+        top_mod: TopLevelMod<'db>,
+        name: &str,
+    ) -> Trait<'db> {
+        top_mod
+            .all_traits(db)
+            .iter()
+            .copied()
+            .find(|t| t.name(db).to_opt().is_some_and(|n| n.data(db) == name))
+            .unwrap_or_else(|| panic!("missing `{name}` trait"))
+    }
+
+    fn named_struct_ty<'db>(
+        db: &'db HirAnalysisTestDb,
+        top_mod: TopLevelMod<'db>,
+        name: &str,
+    ) -> TyId<'db> {
+        let s = top_mod
+            .all_structs(db)
+            .iter()
+            .copied()
+            .find(|s| s.name(db).to_opt().is_some_and(|n| n.data(db) == name))
+            .unwrap_or_else(|| panic!("missing `{name}` struct"));
+        TyId::adt(db, AdtRef::from(s).as_adt(db))
+    }
 
     #[test]
     fn completion_mapping_preserves_engine_stop_reasons() {
@@ -1198,5 +1282,321 @@ mod tests {
             initial_depth + MAXIMUM_TYPE_GROWTH + 1,
         ));
         assert!(!type_depth_growth_exceeded(initial_depth, 1));
+    }
+
+    #[test]
+    fn unify_or_undecided_preserves_repeated_projection_identity() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("unify_repeated_projection_identity.fe"),
+            r#"
+trait Seq {
+    type Tail
+}
+
+trait Pick<A, B> {}
+
+struct S {}
+
+impl Seq for S {
+    type Tail = u8
+}
+
+fn probe<T: Seq, U>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let seq = named_trait(&db, top_mod, "Seq");
+        let pick = named_trait(&db, top_mod, "Pick");
+        let s_ty = named_struct_ty(&db, top_mod, "S");
+        let probe = find_func(&db, top_mod, "probe");
+        let params = collect_generic_params(&db, probe.into()).explicit_params(&db);
+        let (t_param, u_param) = (params[0], params[1]);
+        let tail = IdentId::new(&db, "Tail");
+
+        let t_seq = TraitInstId::new(&db, seq, vec![t_param], IndexMap::new(), ModeMarker::None);
+        let s_seq = TraitInstId::new(&db, seq, vec![s_ty], IndexMap::new(), ModeMarker::None);
+        let p_assumption = TyId::assoc_ty(&db, t_seq.trait_ref(&db), tail);
+        let p_impl = TyId::assoc_ty(&db, s_seq.trait_ref(&db), tail);
+
+        let solve_cx = TraitSolveCx::new(&db, probe.scope())
+            .with_assumptions(PredicateListId::new(&db, vec![t_seq]))
+            .without_impl_normalization();
+
+        let pick_u8_u16 = TraitInstId::new(
+            &db,
+            pick,
+            vec![
+                u_param,
+                TyId::u8(&db),
+                TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U16))),
+            ],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let pick_u8_u8 = TraitInstId::new(
+            &db,
+            pick,
+            vec![u_param, TyId::u8(&db), TyId::u8(&db)],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let pick_assumption_pp = TraitInstId::new(
+            &db,
+            pick,
+            vec![u_param, p_assumption, p_assumption],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let pick_impl_pp = TraitInstId::new(
+            &db,
+            pick,
+            vec![u_param, p_impl, p_impl],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+
+        let mut table = PersistentUnificationTable::new(&db);
+        assert_eq!(
+            unify_or_undecided(&db, &mut table, pick_assumption_pp, pick_u8_u16, solve_cx),
+            Err(Mismatch::Rejected)
+        );
+        assert_eq!(
+            unify_or_undecided(&db, &mut table, pick_impl_pp, pick_u8_u16, solve_cx),
+            Err(Mismatch::Rejected)
+        );
+        assert_eq!(
+            unify_or_undecided(&db, &mut table, pick_impl_pp, pick_u8_u8, solve_cx),
+            Err(Mismatch::Undecided)
+        );
+    }
+
+    #[test]
+    fn answering_assumption_does_not_bind_goal_vars() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("answering_assumption_does_not_bind_goal_vars.fe"),
+            r#"
+trait Tr {}
+
+struct Concrete {}
+
+impl Tr for Concrete {}
+
+fn probe<T>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let tr = named_trait(&db, top_mod, "Tr");
+        let concrete_ty = named_struct_ty(&db, top_mod, "Concrete");
+        let probe = find_func(&db, top_mod, "probe");
+        let t_param = collect_generic_params(&db, probe.into()).explicit_params(&db)[0];
+
+        let concrete_tr =
+            TraitInstId::new(&db, tr, vec![concrete_ty], IndexMap::new(), ModeMarker::None);
+        let t_tr = TraitInstId::new(&db, tr, vec![t_param], IndexMap::new(), ModeMarker::None);
+        let assumptions = PredicateListId::new(&db, vec![concrete_tr, t_tr]);
+        let solve_cx = TraitSolveCx::new(&db, probe.scope()).with_assumptions(assumptions);
+
+        let mut table = PersistentUnificationTable::new(&db);
+        let var = table.new_var(TyVarSort::General, &Kind::Star);
+        let var_tr = TraitInstId::new(&db, tr, vec![var], IndexMap::new(), ModeMarker::None);
+
+        assert_eq!(answering_assumption(&db, solve_cx, var_tr), None);
+        assert_eq!(answering_assumption(&db, solve_cx, concrete_tr), None);
+        assert_eq!(answering_assumption(&db, solve_cx, t_tr), Some(1));
+    }
+
+    #[test]
+    fn trait_const_acts_as_projection_without_impl_normalization() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("trait_const_acts_as_projection.fe"),
+            r#"
+trait Preset {}
+
+trait Fields {
+    const COUNT: usize
+}
+
+trait Check {}
+
+trait Pick<const A: usize, const B: usize> {}
+
+trait NonCallable {
+    type Out
+}
+
+struct Concrete {}
+
+impl Fields for Concrete {
+    const COUNT: usize = 2
+}
+
+struct Generic<P> {}
+
+impl<P: Preset> Fields for Generic<P> {
+    const COUNT: usize = 2
+}
+
+impl Check for [u8; 2] {}
+
+fn probe<T: Fields, P: Preset, U>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let fields = named_trait(&db, top_mod, "Fields");
+        let check = named_trait(&db, top_mod, "Check");
+        let pick = named_trait(&db, top_mod, "Pick");
+        let non_callable = named_trait(&db, top_mod, "NonCallable");
+        let concrete_ty = named_struct_ty(&db, top_mod, "Concrete");
+        let generic_ty = named_struct_ty(&db, top_mod, "Generic");
+        let probe = find_func(&db, top_mod, "probe");
+        let params = collect_generic_params(&db, probe.into()).explicit_params(&db);
+        let (t_param, p_param, u_param) = (params[0], params[1], params[2]);
+
+        let count_ident = IdentId::new(&db, "COUNT");
+        let usize_ty = TyId::usize(&db);
+        let concrete_fields = TraitInstId::new(
+            &db,
+            fields,
+            vec![concrete_ty],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let generic_p = TyId::app(&db, generic_ty, p_param);
+        let generic_fields = TraitInstId::new(
+            &db,
+            fields,
+            vec![generic_p],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let t_fields =
+            TraitInstId::new(&db, fields, vec![t_param], IndexMap::new(), ModeMarker::None);
+        let assumptions = PredicateListId::new(&db, vec![t_fields]);
+
+        let concrete_count = TyId::const_ty(
+            &db,
+            abstract_const_ty_from_assoc_const_use(
+                &db,
+                AssocConstUse::new(probe.scope(), assumptions, concrete_fields, count_ident),
+                usize_ty,
+            ),
+        );
+        let generic_count = TyId::const_ty(
+            &db,
+            abstract_const_ty_from_assoc_const_use(
+                &db,
+                AssocConstUse::new(probe.scope(), assumptions, generic_fields, count_ident),
+                usize_ty,
+            ),
+        );
+        let t_count = TyId::const_ty(
+            &db,
+            abstract_const_ty_from_assoc_const_use(
+                &db,
+                AssocConstUse::new(probe.scope(), assumptions, t_fields, count_ident),
+                usize_ty,
+            ),
+        );
+
+        let array_con = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Array)));
+        let arr_u8 = TyId::app(&db, array_con, TyId::u8(&db));
+        let arr_concrete = TyId::app_structural(&db, arr_u8, concrete_count);
+        let arr_t = TyId::app_structural(&db, arr_u8, t_count);
+
+        let solve_cx = TraitSolveCx::new(&db, probe.scope())
+            .with_assumptions(assumptions)
+            .without_impl_normalization();
+
+        let goal_concrete = TraitInstId::new(
+            &db,
+            check,
+            vec![arr_concrete],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        assert!(matches!(
+            is_goal_satisfiable(&db, solve_cx, goal_concrete),
+            GoalSatisfiability::NeedsConfirmation {
+                completion: TraitSolveCompletion::UnresolvedProjection,
+                ..
+            }
+        ));
+
+        let goal_t = TraitInstId::new(&db, check, vec![arr_t], IndexMap::new(), ModeMarker::None);
+        assert!(matches!(
+            is_goal_satisfiable(&db, solve_cx, goal_t),
+            GoalSatisfiability::UnSat(_)
+        ));
+
+        let one = TyId::const_ty(
+            &db,
+            const_ty_from_sem_const(&db, int_const(&db, usize_ty, BigInt::from(1))),
+        );
+        let two = TyId::const_ty(
+            &db,
+            const_ty_from_sem_const(&db, int_const(&db, usize_ty, BigInt::from(2))),
+        );
+        let pick_gg = TraitInstId::new(
+            &db,
+            pick,
+            vec![u_param, generic_count, generic_count],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let pick_12 = TraitInstId::new(
+            &db,
+            pick,
+            vec![u_param, one, two],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let pick_22 = TraitInstId::new(
+            &db,
+            pick,
+            vec![u_param, two, two],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let mut table = PersistentUnificationTable::new(&db);
+        assert_eq!(
+            unify_or_undecided(&db, &mut table, pick_gg, pick_12, solve_cx),
+            Err(Mismatch::Rejected)
+        );
+        assert_eq!(
+            unify_or_undecided(&db, &mut table, pick_gg, pick_22, solve_cx),
+            Err(Mismatch::Undecided)
+        );
+
+        let helper = top_mod
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Func(f) => Some(f),
+                _ => None,
+            })
+            .expect("missing func");
+        let fn_ty = TyId::func(&db, CallableDef::Func(helper));
+        let non_callable_inst = TraitInstId::new(
+            &db,
+            non_callable,
+            vec![fn_ty],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let non_callable_out = TyId::assoc_ty(
+            &db,
+            non_callable_inst.trait_ref(&db),
+            IdentId::new(&db, "Out"),
+        );
+        assert!(!names_resolvable_projection(
+            &db,
+            top_mod.ingot(&db),
+            non_callable_out
+        ));
     }
 }

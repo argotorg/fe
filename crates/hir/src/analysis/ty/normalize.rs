@@ -240,20 +240,27 @@ fn normalize_projection<'db>(
         TyData::AssocTy(assoc) => {
             // An associated shape resolves to its impl's value at the mode it is
             // named at; until it has one, it stays.
-            let resolved = match assoc.mode {
-                None if assoc.is_shape(db) => None,
-                mode => normalizer
-                    .try_resolve_assoc_ty(ty, assoc)
-                    .map(|replacement| {
-                        mode.map_or(replacement, |mode| replacement.at_shape_mode(db, mode))
-                    }),
-            };
-            match resolved {
-                // An impl that defines the projection as itself.
-                Some(replacement) if replacement == ty => return NormalizedProjection::Limit,
-                Some(replacement) => normalizer.fold_ty(db, replacement),
-                // Not resolved; still fold internals (e.g., normalize self type)
-                None => ty.super_fold_with(db, &mut normalizer),
+            if assoc.mode.is_none() && assoc.is_shape(db) {
+                ty.super_fold_with(db, &mut normalizer)
+            } else {
+                match normalizer.try_resolve_assoc_ty(ty, assoc) {
+                    Ok(replacement) => {
+                        let replacement = assoc
+                            .mode
+                            .map_or(replacement, |mode| replacement.at_shape_mode(db, mode));
+                        // An impl that defines the projection as itself.
+                        if replacement == ty {
+                            return NormalizedProjection::Limit;
+                        }
+                        normalizer.fold_ty(db, replacement)
+                    }
+                    Err(target) => {
+                        let folded = TyId::assoc_ty(db, target, assoc.name);
+                        assoc
+                            .mode
+                            .map_or(folded, |mode| folded.with_shape_mode(db, mode))
+                    }
+                }
             }
         }
         // A trait constant's use carries the bounds it was lowered under.
@@ -268,6 +275,9 @@ fn normalize_projection<'db>(
                 && matches!(expr.data(db), ConstExpr::TraitConst(_)) =>
         {
             let folded = ty.super_fold_with(db, &mut normalizer);
+            if normalizer.resolved.as_ref().is_some_and(Resolved::exceeded) {
+                return NormalizedProjection::Limit;
+            }
             let resolved = if let TyData::ConstTy(const_ty) = folded.data(db)
                 && let ConstTyData::Abstract(expr, expected_ty) = const_ty.data(db)
                 && let ConstExpr::TraitConst(use_) = expr.data(db)
@@ -338,6 +348,19 @@ pub(crate) fn impl_assoc_ty_diverges<'db>(
         .and_then(|view| view.ty(db))
     else {
         return false;
+    };
+    let is_shape = impl_
+        .trait_def(db)
+        .and_then(|trait_| trait_.assoc_ty(db, name))
+        .is_some_and(|decl| decl.is_shape())
+        || impl_
+            .types(db)
+            .iter()
+            .any(|def| def.name.to_opt() == Some(name) && def.is_shape);
+    let ty = if is_shape {
+        ty.at_shape_mode(db, ShapeMode::Ref)
+    } else {
+        ty
     };
     // Normalized without marking divergent definitions, so that whether one
     // diverges doesn't depend on whether another does.
@@ -551,7 +574,11 @@ impl<'db> TypeNormalizer<'db> {
         }
     }
 
-    fn try_resolve_assoc_ty(&mut self, ty: TyId<'db>, assoc: &AssocTy<'db>) -> Option<TyId<'db>> {
+    fn try_resolve_assoc_ty(
+        &mut self,
+        ty: TyId<'db>,
+        assoc: &AssocTy<'db>,
+    ) -> Result<TyId<'db>, TraitRefId<'db>> {
         // Equality evidence is separate from the projection's identity. Match
         // its entire trait reference before using an assumption's binding.
         let target = assoc.trait_.fold_with(self.db, self);
@@ -572,29 +599,30 @@ impl<'db> TypeNormalizer<'db> {
             .collect();
         self.fixed.pop();
         if matching_bounds.len() > 1 {
-            return None;
+            return Err(target);
         }
         if let Some(&bound) = matching_bounds.first() {
-            return (bound != ty).then_some(bound);
+            return if bound != ty { Ok(bound) } else { Err(target) };
         }
 
         if !self.resolve_impls {
-            return None;
+            return Err(target);
         }
 
-        if let Some(&shape) = assoc.trait_.args(self.db).get(1)
+        if let Some(&shape) = target.args(self.db).get(1)
             && let Some(out) = callable_out_ty(
                 self.db,
-                self.fold_ty(self.db, assoc.trait_.self_ty(self.db)),
-                assoc.trait_.def(self.db),
-                self.fold_ty(self.db, shape),
+                target.self_ty(self.db),
+                target.def(self.db),
+                shape,
                 assoc.name,
             )
         {
-            return Some(out);
+            return Ok(out);
         }
 
-        self.try_resolve_assoc_ty_from_impls(assoc)
+        self.try_resolve_assoc_ty_from_impls(target, assoc.name)
+            .ok_or(target)
     }
 
     /// The bindings of `binding` that the assumptions on `target` give, as
@@ -651,8 +679,12 @@ impl<'db> TypeNormalizer<'db> {
     /// `fn f<T: Seq>(..) where W<T::Tail>: Tr` is called with `Nil` for
     /// `T::Tail`. An impl then gives the definition only if its where clauses
     /// hold.
-    fn try_resolve_assoc_ty_from_impls(&mut self, assoc: &AssocTy<'db>) -> Option<TyId<'db>> {
-        let trait_inst = assoc.trait_.fold_with(self.db, self).as_predicate(self.db);
+    fn try_resolve_assoc_ty_from_impls(
+        &mut self,
+        target: TraitRefId<'db>,
+        name: IdentId<'db>,
+    ) -> Option<TyId<'db>> {
+        let trait_inst = target.as_predicate(self.db);
         let canonical_inst = Canonical::new(self.db, trait_inst);
 
         let solve_cx = TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions);
@@ -688,8 +720,7 @@ impl<'db> TypeNormalizer<'db> {
             let target_inst = cx.query();
             let original_target = cx.try_extract::<TraitInstId<'db>>(target_inst);
             for implementor in candidates {
-                let Some(completed) = complete_impl_assoc_ty(self.db, implementor, assoc.name)
-                else {
+                let Some(completed) = complete_impl_assoc_ty(self.db, implementor, name) else {
                     continue;
                 };
                 // Extracted into the caller's inference environment, so
@@ -697,7 +728,7 @@ impl<'db> TypeNormalizer<'db> {
                 let candidate = cx.with_impl_assoc_ty(
                     completed,
                     target_inst.self_ty(self.db),
-                    assoc.name,
+                    name,
                     |cx, inst, assoc_ty| {
                         cx.unify::<TraitInstId<'db>>(inst, target_inst).ok()?;
                         if cx.try_extract::<TraitInstId<'db>>(target_inst) != original_target {
@@ -720,7 +751,7 @@ impl<'db> TypeNormalizer<'db> {
         };
         Some(match implementor.origin(self.db) {
             ImplementorOrigin::Hir(impl_)
-                if self.mark_divergent && impl_assoc_ty_diverges(self.db, impl_, assoc.name) =>
+                if self.mark_divergent && impl_assoc_ty_diverges(self.db, impl_, name) =>
             {
                 TyId::invalid(self.db, InvalidCause::DivergentAssocTy)
             }
@@ -875,5 +906,179 @@ impl<P: Preset> Generic<P> {
             )),
             "[u8; Generic<P>::COUNT]"
         );
+    }
+
+    #[test]
+    fn divergent_associated_shape_is_detected_at_impl() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("divergent_associated_shape_is_detected_at_impl.fe"),
+            r#"
+trait Driver {
+    shape Step
+}
+
+struct Bad {}
+
+impl Driver for Bad {
+    shape Step = <Bad as Driver>::Step
+}
+
+struct Good {}
+
+impl Driver for Good {
+    shape Step = own u256
+}
+
+struct Enumerate<D> {}
+
+impl<D: Driver> Driver for Enumerate<D> {
+    shape Step = (own usize, D::Step)
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let mut driver = None;
+        let mut bad_impl = None;
+        let mut good_impl = None;
+        let mut enum_impl = None;
+        for item in top_mod.children_non_nested(&db) {
+            match item {
+                ItemKind::Trait(trait_) => driver = Some(trait_),
+                ItemKind::ImplTrait(impl_) => {
+                    let ty_name = impl_.ty(&db).pretty_print(&db).to_string();
+                    match ty_name.as_str() {
+                        "Bad" => bad_impl = Some(impl_),
+                        "Good" => good_impl = Some(impl_),
+                        _ => enum_impl = Some(impl_),
+                    }
+                }
+                _ => {}
+            }
+        }
+        let driver = driver.expect("missing Driver");
+        let bad_impl = bad_impl.expect("missing Bad impl");
+        let good_impl = good_impl.expect("missing Good impl");
+        let enum_impl = enum_impl.expect("missing Enumerate impl");
+        let step = IdentId::new(&db, "Step");
+
+        assert!(super::impl_assoc_ty_diverges(&db, bad_impl, step));
+        assert!(!super::impl_assoc_ty_diverges(&db, good_impl, step));
+        assert!(!super::impl_assoc_ty_diverges(&db, enum_impl, step));
+
+        let bad_diags = bad_impl
+            .assoc_types(&db)
+            .find(|view| view.name(&db) == Some(step))
+            .expect("missing Step on Bad impl")
+            .ty_diags(&db);
+        assert!(
+            bad_diags
+                .iter()
+                .any(|diag| format!("{diag:?}").contains("TypeNormalizationLimit")),
+            "expected TypeNormalizationLimit diagnostic on Bad impl, got: {bad_diags:?}"
+        );
+
+        let bad_inst = TraitInstId::new(
+            &db,
+            driver,
+            vec![bad_impl.ty(&db)],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let bad_step = TyId::assoc_ty(&db, bad_inst.trait_ref(&db), step).with_shape_mode(&db, ShapeMode::Ref);
+        let normalized = normalize_ty(
+            &db,
+            bad_step,
+            bad_impl.scope(),
+            PredicateListId::empty_list(&db),
+        );
+        assert_eq!(
+            super::first_invalid_ty_cause(&db, normalized),
+            Some(super::InvalidCause::DivergentAssocTy)
+        );
+    }
+
+    #[test]
+    fn normalizing_assoc_ty_with_var_and_unrelated_assumption_resolves_impl() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("normalizing_assoc_ty_with_var_and_unrelated_assumption.fe"),
+            r#"
+trait Marker {}
+
+trait Assoc {
+    type Out
+}
+
+struct Concrete {}
+
+impl Marker for Concrete {}
+
+struct Wrap<T> {}
+
+impl<T: Marker> Assoc for Wrap<T> {
+    type Out = u8
+}
+
+fn probe() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let marker = top_mod
+            .all_traits(&db)
+            .iter()
+            .copied()
+            .find(|t| t.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Marker"))
+            .expect("missing Marker");
+        let assoc = top_mod
+            .all_traits(&db)
+            .iter()
+            .copied()
+            .find(|t| t.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Assoc"))
+            .expect("missing Assoc");
+        let concrete_ty = top_mod
+            .all_structs(&db)
+            .iter()
+            .copied()
+            .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Concrete"))
+            .map(|s| TyId::adt(&db, crate::analysis::ty::AdtRef::from(s).as_adt(&db)))
+            .expect("missing Concrete");
+        let wrap_ty = top_mod
+            .all_structs(&db)
+            .iter()
+            .copied()
+            .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Wrap"))
+            .map(|s| TyId::adt(&db, crate::analysis::ty::AdtRef::from(s).as_adt(&db)))
+            .expect("missing Wrap");
+        let probe = top_mod
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                ItemKind::Func(f) => Some(f),
+                _ => None,
+            })
+            .expect("missing probe");
+
+        let mut table = super::UnificationTable::new(&db);
+        let var = table.new_var(crate::analysis::ty::ty_def::TyVarSort::General, &crate::analysis::ty::ty_def::Kind::Star);
+        let wrap_var = TyId::app(&db, wrap_ty, var);
+        let assoc_inst = TraitInstId::new(
+            &db,
+            assoc,
+            vec![wrap_var],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let proj = TyId::assoc_ty(&db, assoc_inst.trait_ref(&db), IdentId::new(&db, "Out"));
+        let marker_concrete = TraitInstId::new(
+            &db,
+            marker,
+            vec![concrete_ty],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
+        let assumptions = PredicateListId::new(&db, vec![marker_concrete]);
+        let normalized = normalize_ty(&db, proj, probe.scope(), assumptions);
+        assert_eq!(normalized.pretty_print(&db), "u8");
     }
 }

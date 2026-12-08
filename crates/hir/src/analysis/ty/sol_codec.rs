@@ -22,24 +22,37 @@ use crate::{
     hir_def::scope_graph::ScopeId,
 };
 
+/// Whether the compiler implements `SolLanes: LaneCodec<T>` for `goal`.
+pub(crate) enum SolCodecImpl<'db> {
+    Implementor(ImplementorId<'db>),
+    /// Without impl normalization, `T: SolPacked` could not be decided yet.
+    Undecided,
+    None,
+}
+
 /// The implementation proving `goal` when it is `SolLanes: LaneCodec<T>`
 /// for a `T` that is not `SolPacked` under `assumptions`. A `T` still to be
-/// inferred, or one whose encoding is undecided, has none. Whether `T` is
-/// `SolPacked` is solved as the goal is, with or without resolving
-/// projections through impls (`resolve_impls`): a search that resolves none
-/// would otherwise depend on what they resolve to.
+/// inferred has none; without impl normalization, an undecided `SolPacked`
+/// check reports [`SolCodecImpl::Undecided`]. Whether `T` is `SolPacked` is
+/// solved as the goal is, with or without resolving projections through
+/// impls (`resolve_impls`): a search that resolves none would otherwise depend
+/// on what they resolve to.
 pub(crate) fn sol_codec_implementor<'db>(
     db: &'db dyn HirAnalysisDb,
     goal: TraitInstId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     resolve_impls: bool,
-) -> Option<ImplementorId<'db>> {
-    let (std_scope, elem) = sol_codec_elem(db, goal)?;
+) -> SolCodecImpl<'db> {
+    let Some((std_scope, elem)) = sol_codec_elem(db, goal) else {
+        return SolCodecImpl::None;
+    };
     if elem.has_var(db) || elem.has_invalid(db) {
-        return None;
+        return SolCodecImpl::None;
     }
-    let sol_packed = resolve_lib_trait_path(db, std_scope, "std::evm::SolPacked")?;
+    let Some(sol_packed) = resolve_lib_trait_path(db, std_scope, "std::evm::SolPacked") else {
+        return SolCodecImpl::None;
+    };
     let packed = TraitInstId::new_simple(db, sol_packed, vec![elem]);
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     let solve_cx = if resolve_impls {
@@ -47,19 +60,19 @@ pub(crate) fn sol_codec_implementor<'db>(
     } else {
         solve_cx.without_impl_normalization()
     };
-    matches!(
-        is_goal_satisfiable(db, solve_cx, packed),
-        GoalSatisfiability::UnSat(_)
-    )
-    .then(|| {
-        ImplementorId::new(
+    match is_goal_satisfiable(db, solve_cx, packed) {
+        GoalSatisfiability::UnSat(_) => SolCodecImpl::Implementor(ImplementorId::new(
             db,
             goal,
             Vec::new(),
             IndexMap::new(),
             ImplementorOrigin::Structural,
-        )
-    })
+        )),
+        GoalSatisfiability::NeedsConfirmation { .. } if !resolve_impls => SolCodecImpl::Undecided,
+        GoalSatisfiability::Satisfied(_)
+        | GoalSatisfiability::NeedsConfirmation { .. }
+        | GoalSatisfiability::ContainsInvalid => SolCodecImpl::None,
+    }
 }
 
 /// `BITS` of the compiler's `SolLanes: LaneCodec<T>` that `resolved` selects:
