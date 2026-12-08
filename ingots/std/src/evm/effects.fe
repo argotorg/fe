@@ -1563,6 +1563,9 @@ pub enum FrameMode {
     Sender,
     /// Proves a claim with the verifier at the frame's target.
     Proof,
+    /// Checks the outcome of the transaction, read-only, in the trailing frames
+    /// (EIP-7906, draft).
+    Assert,
 }
 
 impl Copy for FrameMode {}
@@ -1576,23 +1579,25 @@ impl FrameMode {
             1 => FrameMode::Verify,
             2 => FrameMode::Sender,
             3 => FrameMode::Proof,
+            4 => FrameMode::Assert,
             _ => ops::revert_empty(),
         }
     }
 
-    /// The mode as the `FRAMEPARAM` instruction returns it: 0 to 3.
+    /// The mode as the `FRAMEPARAM` instruction returns it: 0 to 4.
     pub fn to_word(self) -> u256 {
         match self {
             FrameMode::Default => 0,
             FrameMode::Verify => 1,
             FrameMode::Sender => 2,
             FrameMode::Proof => 3,
+            FrameMode::Assert => 4,
         }
     }
 }
 
-/// Frame transactions (EIP-8141) and `SETCODEFROM` (EIP-8298), both drafts of
-/// the Bogota fork as of 2026-12-05.
+/// Frame transactions (EIP-8141), `SETCODEFROM` (EIP-8298) and the transaction
+/// trace (EIP-7906), all drafts of the Bogota fork as of 2026-12-05.
 ///
 /// The methods need `fe build --evm-version bogota`: a build for an earlier
 /// fork fails where one is used. Every method except `set_code_from` halts
@@ -1603,6 +1608,10 @@ impl FrameMode {
 /// frame with `approve`. Frame indices count from 0. A frame index past the
 /// last frame, the data of a `Proof` frame, and the status of the current or a
 /// later frame halt.
+///
+/// `tx_trace` and `event_data_copy` (EIP-7906) read the net change of the
+/// transaction so far. They work only in an assertion frame (`FrameMode::Assert`)
+/// and halt in any other frame, and when the request names nothing.
 pub trait FrameTx: EvmCapabilitySeal {
     /// The transaction value `TXPARAM` returns for `param`, one of the
     /// `std::evm::frame::TXPARAM_*` constants.
@@ -1645,6 +1654,22 @@ pub trait FrameTx: EvmCapabilitySeal {
     /// replaces it at the end of the transaction (EIP-8298). Returns whether
     /// `source` is a valid source: when it is not, nothing is recorded.
     fn set_code_from(mut self, _ source: Address) -> bool
+    /// The value `TXTRACE` returns for `param` at the entry `index`, one of the
+    /// `std::evm::frame::TXTRACE_*` constants. The count parameters and the
+    /// payer parameters take index 0. Halts outside an assertion frame, and
+    /// when the entry does not exist.
+    fn tx_trace(self, _ param: u256, index: u256) -> u256
+    /// As `frame_data_copy`, from the data of event `event` of the transaction
+    /// (EIP-7906). Halts outside an assertion frame, and when the range passes
+    /// the end of the data of the event.
+    fn event_data_copy(
+        mut self,
+        event: u256,
+        dest: mut MemBuffer,
+        dest_offset: u256,
+        src_offset: u256,
+        len: u256,
+    )
 }
 
 impl FrameTx for Evm {
@@ -1716,5 +1741,38 @@ impl FrameTx for Evm {
     }
     fn set_code_from(mut self, _ source: Address) -> bool {
         ops::setcodefrom(source.inner) != 0
+    }
+    fn tx_trace(self, _ param: u256, index: u256) -> u256 {
+        ops::txtrace(param: param, index: index)
+    }
+    fn event_data_copy(
+        mut self,
+        event: u256,
+        dest: mut MemBuffer,
+        dest_offset: u256,
+        src_offset: u256,
+        len: u256,
+    ) {
+        let dest_ptr = prepare_copy_destination(
+            dest: mut dest,
+            dest_offset,
+            len,
+        )
+        // A zero-length copy still halts outside an assertion frame, and for a
+        // range past the end of the data, so the instruction always runs.
+        unsafe {
+            ops::eventdatacopy(
+                index: event,
+                dest: dest_ptr,
+                offset: src_offset,
+                len,
+            )
+        }
+        if len != 0 {
+            let end: usize = (dest_offset + len).downcast_unchecked()
+            if end > dest.len() {
+                unsafe { dest.set_len(end) }
+            }
+        }
     }
 }

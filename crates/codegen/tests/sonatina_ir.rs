@@ -630,7 +630,17 @@ fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
     let top_mod = db.top_mod(file);
     let output = emit_module_sonatina_ir(&db, top_mod).expect("Sonatina IR should emit");
 
-    for instruction in ["evm_tx_param", "evm_has_claim", "evm_approve"] {
+    // The instructions each fixture exercises.
+    let fixture_stem = Path::new(fixture.path())
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("fixture file name");
+    let instructions: &[&str] = match fixture_stem {
+        "frame_account" => &["evm_tx_param", "evm_has_claim", "evm_approve"],
+        "tx_trace_check" => &["evm_tx_trace", "evm_event_data_copy"],
+        other => panic!("no expected instructions for the fixture `{other}`"),
+    };
+    for instruction in instructions {
         assert!(
             output.contains(instruction),
             "missing {instruction}:\n{output}"
@@ -641,7 +651,11 @@ fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
     let approves: Vec<usize> = (0..lines.len())
         .filter(|&line| lines[line].trim_start().starts_with("evm_approve "))
         .collect();
-    assert!(!approves.is_empty(), "no evm_approve statement:\n{output}");
+    assert_eq!(
+        !approves.is_empty(),
+        instructions.contains(&"evm_approve"),
+        "unexpected evm_approve statements:\n{output}"
+    );
     for line in approves {
         let next = lines.get(line + 1).map_or("", |next| next.trim());
         assert!(

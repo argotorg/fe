@@ -1,0 +1,12 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/frame_tx_trace_mut_authority.fe
+---
+error[8-0066]: mutable borrow requires a mutable place
+  ┌─ frame_tx_trace_mut_authority.fe:5:5
+  │
+4 │ fn event_data_copy_without_mut(_ buf: mut MemBuffer) uses (frame: FrameTx) {
+  │                                                            -------------- `frame` does not provide mutable access
+5 │     frame.event_data_copy(event: 0, dest: mut buf, dest_offset: 0, src_offset: 0, len: 32)
+  │     ^^^^^ cannot borrow as `mut`

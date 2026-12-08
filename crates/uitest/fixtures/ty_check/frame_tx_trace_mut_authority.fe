@@ -1,0 +1,14 @@
+use core::ptr::MemBuffer
+use std::evm::FrameTx
+
+fn event_data_copy_without_mut(_ buf: mut MemBuffer) uses (frame: FrameTx) {
+    frame.event_data_copy(event: 0, dest: mut buf, dest_offset: 0, src_offset: 0, len: 32)
+}
+
+fn event_data_copy_with_mut(_ buf: mut MemBuffer) uses (frame: mut FrameTx) {
+    frame.event_data_copy(event: 0, dest: mut buf, dest_offset: 0, src_offset: 0, len: 32)
+}
+
+fn tx_trace_without_mut() -> u256 uses (frame: FrameTx) {
+    frame.tx_trace(0x11, index: 0)
+}

@@ -463,6 +463,10 @@ fn builtin_result_class<'db>(
         | RuntimeBuiltin::FrameParam {
             frame_index: first,
             param: second,
+        }
+        | RuntimeBuiltin::TxTrace {
+            param: first,
+            index: second,
         } => {
             verify_word_value(body, *first)?;
             verify_word_value(body, *second)?;
@@ -484,6 +488,18 @@ fn builtin_result_class<'db>(
             verify_word_value(body, *offset)?;
             verify_word_value(body, *len)?;
             verify_word_value(body, *frame_index)?;
+            Ok(None)
+        }
+        RuntimeBuiltin::EventDataCopy {
+            index,
+            dst,
+            offset,
+            len,
+        } => {
+            verify_word_value(body, *index)?;
+            verify_address_operand(db, body, *dst, AddressSpace::Memory)?;
+            verify_word_value(body, *offset)?;
+            verify_word_value(body, *len)?;
             Ok(None)
         }
         RuntimeBuiltin::Sload { slot } => {

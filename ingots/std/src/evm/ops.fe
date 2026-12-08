@@ -153,4 +153,18 @@ extern {
     pub(ingot) unsafe fn approve(offset: *u8, len: u256, scope: u256) -> !
     pub(ingot) fn selfdestruct(_: u256) -> !
     pub(ingot) fn stop() -> !
+
+    // -------------------------------------------------------------------------
+    // Transaction trace (EIP-7906)
+    // -------------------------------------------------------------------------
+    // Draft instructions of the Bogota fork, which build on frame transactions.
+    // Building code that uses them needs `--evm-version bogota`. Both halt
+    // unless they run in an assertion frame of a frame transaction;
+    // `std::evm::FrameTx` is the typed surface.
+    pub(ingot) fn txtrace(param: u256, index: u256) -> u256
+    /// Copies `len` bytes from `offset` of the data of event `index` to `dest`.
+    /// Unlike `calldatacopy`, a range past the end of the data halts. Note that
+    /// the event index comes first here, where `framedatacopy` takes its frame
+    /// index last.
+    pub(ingot) unsafe fn eventdatacopy(index: u256, dest: *u8, offset: u256, len: u256)
 }

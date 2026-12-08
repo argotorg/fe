@@ -280,11 +280,11 @@ Defaults:
 ### EVM version
 
 `--evm-version <osaka|amsterdam|bogota>` selects the Ethereum fork that EVM code is compiled for. It
-defaults to `osaka`. Frame transaction instructions (EIP-8141, draft) and `SETCODEFROM`
-(EIP-8298, draft) need `bogota`; building code that uses them for an earlier fork fails with an error
-naming the instruction and the required fork. The option requires the `sonatina` backend and cannot
-be combined with `--from-metadata`, which uses `settings.evmVersion`. The contract test harness
-(`fe test`) always runs on Osaka rules.
+defaults to `osaka`. Frame transaction instructions (EIP-8141, draft), `SETCODEFROM`
+(EIP-8298, draft) and the transaction trace instructions (EIP-7906, draft) need `bogota`; building
+code that uses them for an earlier fork fails with an error naming the instruction and the required
+fork. The option requires the `sonatina` backend and cannot be combined with `--from-metadata`,
+which uses `settings.evmVersion`. The contract test harness (`fe test`) always runs on Osaka rules.
 
 
 ### Artifacts and filenames

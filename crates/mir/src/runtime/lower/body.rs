@@ -4004,6 +4004,30 @@ impl<'db> RmirEmitter<'db> {
                     Some(word.clone()),
                 )
             }
+            RuntimeBuiltinFuncKind::TxTrace => {
+                let [param, index] = args else { return None };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::TxTrace {
+                        param: *param,
+                        index: *index,
+                    },
+                    Some(word.clone()),
+                )
+            }
+            RuntimeBuiltinFuncKind::EventDataCopy => {
+                let [index, dst, offset, len] = args else {
+                    return None;
+                };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::EventDataCopy {
+                        index: *index,
+                        dst: *dst,
+                        offset: *offset,
+                        len: *len,
+                    },
+                    None,
+                )
+            }
             RuntimeBuiltinFuncKind::HasClaim => {
                 let [verifier, key, msg] = args else {
                     return None;

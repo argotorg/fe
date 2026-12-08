@@ -71,15 +71,15 @@ use sonatina_ir::{
             EvmAddMod, EvmAddress, EvmApprove, EvmBalance, EvmBaseFee, EvmBlobBaseFee, EvmBlobHash,
             EvmBlockHash, EvmByte, EvmCall, EvmCallValue, EvmCalldataCopy, EvmCalldataLoad,
             EvmCalldataSize, EvmCaller, EvmChainId, EvmCodeCopy, EvmCodeLoad, EvmCodeSize,
-            EvmCoinBase, EvmCreate, EvmCreate2, EvmDelegateCall, EvmExp, EvmExtCodeCopy,
-            EvmExtCodeHash, EvmExtCodeSize, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam,
-            EvmGas, EvmGasLimit, EvmGasPrice, EvmHasClaim, EvmInvalid, EvmKeccak256,
+            EvmCoinBase, EvmCreate, EvmCreate2, EvmDelegateCall, EvmEventDataCopy, EvmExp,
+            EvmExtCodeCopy, EvmExtCodeHash, EvmExtCodeSize, EvmFrameDataCopy, EvmFrameDataLoad,
+            EvmFrameParam, EvmGas, EvmGasLimit, EvmGasPrice, EvmHasClaim, EvmInvalid, EvmKeccak256,
             EvmKeccak256Words, EvmLog0, EvmLog1, EvmLog2, EvmLog3, EvmLog4, EvmMalloc, EvmMcopy,
             EvmMloadBytes, EvmMsize, EvmMstore8, EvmMulMod, EvmNumber, EvmOrigin, EvmPrevRandao,
             EvmReturn, EvmReturnCode, EvmReturnDataCopy, EvmReturnDataSize, EvmRevert, EvmSdiv,
             EvmSelfBalance, EvmSelfDestruct, EvmSetCodeFrom, EvmSignExtend, EvmSload, EvmSmod,
             EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore, EvmTxParam,
-            EvmUdiv, EvmUmod,
+            EvmTxTrace, EvmUdiv, EvmUmod,
         },
         logic::{And, Bswap, Clz, Ctz, Not, Or, Xor},
     },
@@ -3361,6 +3361,33 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     ),
                     Type::I256,
                 )
+            }
+            RuntimeBuiltin::TxTrace { param, index } => {
+                let param = self.local_value(*param)?;
+                let index = self.local_value(*index)?;
+                self.fb.insert_inst(
+                    EvmTxTrace::new(self.module.required_inst::<EvmTxTrace>()?, param, index),
+                    Type::I256,
+                )
+            }
+            RuntimeBuiltin::EventDataCopy {
+                index,
+                dst,
+                offset,
+                len,
+            } => {
+                let index = self.local_value(*index)?;
+                let dst = self.local_value(*dst)?;
+                let offset = self.local_value(*offset)?;
+                let len = self.local_value(*len)?;
+                self.fb.insert_inst_no_result(EvmEventDataCopy::new(
+                    self.module.required_inst::<EvmEventDataCopy>()?,
+                    index,
+                    dst,
+                    offset,
+                    len,
+                ));
+                zero_for_type(&mut self.fb, Type::Unit)
             }
             RuntimeBuiltin::HasClaim { verifier, key, msg } => {
                 let verifier = self.local_value(*verifier)?;

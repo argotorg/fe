@@ -872,6 +872,23 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
             format_local_id(*frame_index),
             format_local_id(*param)
         ),
+        RuntimeBuiltin::TxTrace { param, index } => format!(
+            "txtrace {}, {}",
+            format_local_id(*param),
+            format_local_id(*index)
+        ),
+        RuntimeBuiltin::EventDataCopy {
+            index,
+            dst,
+            offset,
+            len,
+        } => format!(
+            "eventdatacopy {}, {}, {}, {}",
+            format_local_id(*index),
+            format_local_id(*dst),
+            format_local_id(*offset),
+            format_local_id(*len)
+        ),
         RuntimeBuiltin::HasClaim { verifier, key, msg } => format!(
             "hasclaim {}, {}, {}",
             format_local_id(*verifier),

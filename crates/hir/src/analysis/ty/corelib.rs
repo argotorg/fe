@@ -252,6 +252,8 @@ define_runtime_intrinsics! {
     FrameDataLoad => (Std, ["evm", "ops", "framedataload"]),
     FrameDataCopy => (Std, ["evm", "ops", "framedatacopy"]),
     FrameParam => (Std, ["evm", "ops", "frameparam"]),
+    TxTrace => (Std, ["evm", "ops", "txtrace"]),
+    EventDataCopy => (Std, ["evm", "ops", "eventdatacopy"]),
     HasClaim => (Std, ["evm", "ops", "hasclaim"]),
     SetCodeFrom => (Std, ["evm", "ops", "setcodefrom"]),
     Gas => (Std, ["evm", "ops", "gas"]),
