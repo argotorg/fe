@@ -1,0 +1,9 @@
+// Mistake 5: actions before validation.
+use std::evm::frame
+use std::evm::frame::{Body, ExecPay, FrameEntry, This, Then, Whole}
+
+type ActionsFirst = Whole<Then<Body, This<ExecPay>>>
+
+fn enter() uses (entry: FrameEntry) {
+    let _v = frame::enter_verify<ActionsFirst>()
+}

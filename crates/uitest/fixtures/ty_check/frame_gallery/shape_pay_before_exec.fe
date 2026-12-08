@@ -1,0 +1,9 @@
+// Mistake 3: payment is approved before execution.
+use std::evm::frame
+use std::evm::frame::{Body, Exec, FrameEntry, Payer, Proofs, This, Then, Whole}
+
+type PayFirst = Whole<Then<Proofs, Then<Payer, Then<This<Exec>, Body>>>>
+
+fn enter() uses (entry: FrameEntry) {
+    let _v = frame::enter_verify<PayFirst>()
+}

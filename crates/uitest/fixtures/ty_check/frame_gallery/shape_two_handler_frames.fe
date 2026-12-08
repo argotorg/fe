@@ -1,0 +1,9 @@
+// Mistake 4: two handler frames.
+use std::evm::frame
+use std::evm::frame::{Body, Exec, FrameEntry, Pay, This, Then, Whole}
+
+type TwoHandlers = Whole<Then<This<Exec>, Then<This<Pay>, Body>>>
+
+fn enter() uses (entry: FrameEntry) {
+    let _v = frame::enter_verify<TwoHandlers>()
+}

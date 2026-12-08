@@ -1,0 +1,9 @@
+// A scope approved twice: the second APPROVE would revert (rule W3).
+use std::evm::frame
+use std::evm::frame::{Body, ExecPay, FrameEntry, Payer, Proofs, This, Then, Whole}
+
+type Twice = Whole<Then<Proofs, Then<This<ExecPay>, Then<Payer, Body>>>>
+
+fn enter() uses (entry: FrameEntry) {
+    let _v = frame::enter_verify<Twice>()
+}

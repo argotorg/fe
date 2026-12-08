@@ -1,0 +1,9 @@
+// The frames approve only execution, so no valid transaction matches (rule W5).
+use std::evm::frame
+use std::evm::frame::{Body, Exec, FrameEntry, Proofs, This, Then, Whole}
+
+type ExecOnly = Whole<Then<Proofs, Then<This<Exec>, Body>>>
+
+fn enter() uses (entry: FrameEntry) {
+    let _v = frame::enter_verify<ExecOnly>()
+}
