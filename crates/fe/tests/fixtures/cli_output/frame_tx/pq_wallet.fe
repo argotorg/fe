@@ -1,0 +1,50 @@
+// Account (a): one post-quantum key. Validation approves exactly the scope the
+// frame requested when the owner's leanSPHINCS key signed the transaction's
+// signature hash; `rotate` replaces the key and runs only when the account
+// calls itself. Build with `fe build --evm-version bogota`.
+use std::abi::Bytes32
+use std::evm::Ctx
+use std::evm::frame
+use std::evm::frame::{
+    FrameEntry,
+    Grant,
+    LeanSphincs,
+    Msg,
+    SelfOrSponsored,
+    SphincsKey,
+    TxView,
+    proves,
+}
+
+msg WalletMsg {
+    #[selector = sol("validate()")]
+    Validate,
+    #[selector = sol("rotate(bytes32)")]
+    Rotate { key: Bytes32 },
+}
+
+/// The owner's leanSPHINCS key signed this transaction's signature hash.
+pub fn owner_signed(_ pk: SphincsKey) -> bool uses (tx: TxView) {
+    proves<LeanSphincs>(key: pk, message: Msg::SigHash)
+}
+
+pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
+    mut pk: u256,
+
+    init(key: u256) uses (mut pk) { pk = key }
+
+    recv WalletMsg {
+        Validate {} uses (pk, entry) {
+            let v = frame::enter_verify<SelfOrSponsored>()
+            let g = with (TxView = v) {
+                Grant::all_if(owner_signed(SphincsKey { word: pk }))
+            }
+            v.deliver(g)
+        }
+
+        Rotate { key } uses (mut pk, ctx) {
+            let _caller_is_self = frame::enter_self()
+            pk = key.val
+        }
+    }
+}
