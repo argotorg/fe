@@ -5840,3 +5840,95 @@ fn test_cli_build_payable_return_abi() {
         serde_json::json!([{"name": "", "type": "uint256"}])
     );
 }
+
+fn frame_account_fixture() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/frame_tx/frame_account.fe")
+}
+
+#[test]
+fn test_cli_build_evm_version_bogota_emits_frame_transaction_opcodes() {
+    let fixture_path = frame_account_fixture();
+    let fixture_path_str = fixture_path.to_str().expect("fixture path utf8");
+
+    let temp = tempdir().expect("tempdir");
+    let out_dir = temp.path().join("out");
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+
+    let (output, exit_code) = run_fe_main(&[
+        "build",
+        "--evm-version",
+        "bogota",
+        "--emit",
+        "runtime-bytecode,metadata",
+        "--contract",
+        "FrameAccount",
+        "--out-dir",
+        out_dir_str.as_str(),
+        fixture_path_str,
+    ]);
+    assert_eq!(exit_code, 0, "fe build failed:\n{output}");
+
+    let runtime_hex = fs::read_to_string(out_dir.join("FrameAccount.runtime.bin"))
+        .expect("read runtime bytecode");
+    let runtime = hex::decode(runtime_hex.trim()).expect("runtime bytecode is hex");
+    // TXPARAM, HASCLAIM and APPROVE, as of the drafts of 2026-12-05.
+    for (opcode, name) in [(0xb0, "TXPARAM"), (0xb4, "HASCLAIM"), (0xaa, "APPROVE")] {
+        assert!(
+            runtime.contains(&opcode),
+            "runtime bytecode lacks {name} ({opcode:#x}): {runtime_hex}"
+        );
+    }
+
+    let metadata: Value = serde_json::from_str(
+        &fs::read_to_string(out_dir.join("FrameAccount.metadata.json")).expect("read metadata"),
+    )
+    .expect("parse metadata");
+    assert_eq!(metadata["settings"]["evmVersion"], "bogota");
+}
+
+#[test]
+fn test_cli_build_frame_transaction_opcodes_need_bogota() {
+    let fixture_path = frame_account_fixture();
+    let fixture_path_str = fixture_path.to_str().expect("fixture path utf8");
+
+    let temp = tempdir().expect("tempdir");
+    let out_dir = temp.path().join("out");
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+
+    for extra in [&[][..], &["--evm-version", "amsterdam"][..]] {
+        let mut args = vec!["build"];
+        args.extend_from_slice(extra);
+        args.extend([
+            "--emit",
+            "runtime-bytecode",
+            "--out-dir",
+            out_dir_str.as_str(),
+            fixture_path_str,
+        ]);
+        let (output, exit_code) = run_fe_main(&args);
+        assert_ne!(exit_code, 0, "fe build {extra:?} should fail:\n{output}");
+        assert!(
+            output.contains("bogota"),
+            "the error should name the required fork ({extra:?}):\n{output}"
+        );
+        assert!(
+            !out_dir.join("FrameAccount.runtime.bin").exists(),
+            "a failed build wrote bytecode ({extra:?})"
+        );
+    }
+}
+
+#[test]
+fn test_cli_build_rejects_unknown_evm_version() {
+    let fixture_path = frame_account_fixture();
+    let fixture_path_str = fixture_path.to_str().expect("fixture path utf8");
+
+    let (output, exit_code) =
+        run_fe_main(&["build", "--evm-version", "frontier", fixture_path_str]);
+    assert_eq!(exit_code, 2, "expected an argument error:\n{output}");
+    assert!(
+        output.contains("invalid value 'frontier'") && output.contains("bogota"),
+        "the error should name the value and the choices:\n{output}"
+    );
+}

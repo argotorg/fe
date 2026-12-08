@@ -9,6 +9,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use codegen::{OptLevel, SonatinaContractBytecode};
 #[cfg(feature = "sp1")]
 use common::cache::cache_dir;
+use common::compilation::EvmVersion;
 #[cfg(feature = "cranelift")]
 use common::compilation::Platform;
 use common::{
@@ -26,6 +27,7 @@ use driver::project_target::dependency_target_mismatch;
 use hir::hir_def::{HirIngot, TopLevelMod};
 use hir::lower::map_file_to_mod;
 use mir::build_runtime_package;
+use salsa::Setter;
 use smol_str::SmolStr;
 #[cfg(feature = "sp1")]
 use sonatina_sp1::{Sp1Runtime, Sp1Toolchain};
@@ -298,6 +300,7 @@ pub fn build(
     contract: Option<&str>,
     backend: BuildBackend,
     opt_level: OptLevel,
+    evm_version: EvmVersion,
     emit: &[BuildEmit],
     link: NativeLink<'_>,
     wasm_stack_size: Option<u32>,
@@ -314,6 +317,9 @@ pub fn build(
         std::process::exit(1);
     }
     let mut db = backend.database(profile, use_recovery_mode);
+    db.compilation_settings()
+        .set_evm_version(&mut db)
+        .to(evm_version);
 
     let report_root = match report_out
         .map(|out| -> Result<_, String> {
@@ -613,7 +619,20 @@ pub fn build_from_metadata(
 
     let out_dir = out_dir.cloned().unwrap_or_else(|| Utf8PathBuf::from("out"));
 
+    // The metadata records the fork; rebuilding for another one would not
+    // reproduce the artifact.
+    let evm_version = match metadata["settings"]["evmVersion"].as_str() {
+        None => EvmVersion::default(),
+        Some(name) => EvmVersion::parse(name).unwrap_or_else(|| {
+            eprintln!("Error: metadata records unsupported `settings.evmVersion` `{name}`");
+            std::process::exit(1);
+        }),
+    };
+
     let mut db = backend.database(profile, use_recovery_mode);
+    db.compilation_settings()
+        .set_evm_version(&mut db)
+        .to(evm_version);
 
     let had_errors = build_directory(
         &mut db,
@@ -2444,7 +2463,7 @@ fn write_metadata_artifacts(
                 "optimizer": { "level": opt_level.to_string() },
                 "arithmetic": root_arithmetic,
                 "dependencyArithmetic": root_dep_arithmetic,
-                "evmVersion": "osaka",
+                "evmVersion": db.compilation_settings().evm_version(db).name(),
                 "ingots": ingots_arr.clone(),
             },
             "output": { "abi": abi_value },

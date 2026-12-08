@@ -26,10 +26,11 @@ use std::sync::OnceLock;
 use build::{NativeLink, build};
 use camino::Utf8PathBuf;
 use check::check;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, value_parser};
 use colored::Colorize;
 use common::InputDb;
-use common::compilation::{Platform, Target};
+use common::compilation::{EvmVersion, Platform, Target};
 use driver::DriverDataBase;
 use driver::project_target::{TargetConflict, project_target};
 use fmt as fe_fmt;
@@ -269,6 +270,13 @@ pub struct OptimizeArgs {
     optimize: Option<String>,
 }
 
+/// Parses the name of an EVM fork, listing the known ones in the help and in
+/// the error for an unknown name.
+fn evm_version_parser() -> impl TypedValueParser<Value = EvmVersion> {
+    PossibleValuesParser::new(EvmVersion::ALL.map(EvmVersion::name))
+        .map(|name| EvmVersion::parse(&name).expect("a possible value names an EVM version"))
+}
+
 impl OptimizeArgs {
     fn as_deref(&self) -> Option<&str> {
         self.optimize.as_deref()
@@ -305,7 +313,8 @@ pub enum Command {
                 "report",
                 "link",
                 "link_lib",
-                "wasm_stack_size"
+                "wasm_stack_size",
+                "evm_version"
             ]
         )]
         from_metadata: Option<Utf8PathBuf>,
@@ -318,6 +327,11 @@ pub enum Command {
         backend: Option<BuildBackend>,
         #[command(flatten)]
         optimize: OptimizeArgs,
+        /// Ethereum fork to compile EVM code for. A fork before `bogota` rejects
+        /// the frame transaction instructions (EIP-8141) and `SETCODEFROM`
+        /// (EIP-8298). Requires the `sonatina` backend.
+        #[arg(long, value_name = "FORK", value_parser = evm_version_parser(), default_value = "osaka")]
+        evm_version: EvmVersion,
         /// Output directory for artifacts.
         #[arg(long)]
         out_dir: Option<Utf8PathBuf>,
@@ -852,6 +866,7 @@ pub fn run(opts: &Options) {
             contract,
             backend,
             optimize,
+            evm_version,
             out_dir,
             profile,
             emit,
@@ -889,6 +904,12 @@ pub fn run(opts: &Options) {
                 );
                 return;
             }
+            if *evm_version != EvmVersion::default() && backend.target() != Target::Evm {
+                eprintln!(
+                    "Error: `--evm-version` applies to EVM code and requires `--backend sonatina`"
+                );
+                std::process::exit(1);
+            }
             let opt_level = match effective_opt_level(optimize.as_deref()) {
                 Ok(level) => level,
                 Err(err) => {
@@ -903,6 +924,7 @@ pub fn run(opts: &Options) {
                 contract.as_deref(),
                 backend,
                 opt_level,
+                *evm_version,
                 &emit,
                 NativeLink {
                     paths: link,

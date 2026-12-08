@@ -604,3 +604,72 @@ fn maybe_mut_bodies_share_callees(fixture: Fixture<&str>) {
         "both bodies of `slot` should call one instance of `note`:\n{ir}"
     );
 }
+
+/// Frame transaction instructions (EIP-8141, draft) need the `bogota` fork, so
+/// the fixtures of `sonatina_ir_bogota` compile for it and no other fixture
+/// does. Compiling them to bytecode for the default fork fails.
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_bogota", glob: "*.fe")]
+fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
+    use common::compilation::EvmVersion;
+    use salsa::Setter;
+
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_evm_version(&mut db)
+        .to(EvmVersion::Bogota);
+    let file_url = Url::from_file_path(fixture.path()).expect("fixture path should be absolute");
+    db.workspace().touch(
+        &mut db,
+        file_url.clone(),
+        Some(fixture.content().to_string()),
+    );
+    let file = db
+        .workspace()
+        .get(&db, &file_url)
+        .expect("file should be loaded");
+    let top_mod = db.top_mod(file);
+    let output = emit_module_sonatina_ir(&db, top_mod).expect("Sonatina IR should emit");
+
+    for instruction in ["evm_tx_param", "evm_has_claim", "evm_approve"] {
+        assert!(
+            output.contains(instruction),
+            "missing {instruction}:\n{output}"
+        );
+    }
+    // `approve` ends its block: nothing follows it before the block ends.
+    let lines: Vec<&str> = output.lines().collect();
+    let approves: Vec<usize> = (0..lines.len())
+        .filter(|&line| lines[line].trim_start().starts_with("evm_approve "))
+        .collect();
+    assert!(!approves.is_empty(), "no evm_approve statement:\n{output}");
+    for line in approves {
+        let next = lines.get(line + 1).map_or("", |next| next.trim());
+        assert!(
+            next.is_empty() || next.starts_with("block") || next == "}",
+            "`evm_approve` should end its block, but `{next}` follows it:\n{output}"
+        );
+    }
+
+    let fixture_path = Path::new(fixture.path());
+    let fixture_name = fixture_path.file_stem().unwrap().to_str().unwrap();
+    let mut settings = Settings::new();
+    settings.set_snapshot_path(fixture_path.parent().unwrap());
+    settings.set_input_file(fixture.path());
+    settings.set_prepend_module_to_snapshot(false);
+    settings.bind(|| {
+        _insta::assert_snapshot!(fixture_name, output);
+    });
+}
+
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_bogota", glob: "*.fe")]
+fn sonatina_ir_frame_instructions_need_bogota(fixture: Fixture<&str>) {
+    let message = with_top_mod_for_source(&fixture, |db, top_mod| {
+        fe_codegen::emit_module_sonatina_bytecode(db, top_mod, OptLevel::O1, None)
+            .expect_err("the default fork has no frame transaction instructions")
+            .to_string()
+    });
+    assert!(
+        message.contains("bogota"),
+        "unexpected error message:\n{message}"
+    );
+}

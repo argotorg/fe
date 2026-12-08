@@ -1372,6 +1372,41 @@ pub enum RuntimeBuiltin<'db> {
         index: RValueId,
     },
     BlobBaseFee,
+    /// `TXPARAM` (EIP-8141): the transaction value `param` selects.
+    TxParam {
+        param: RValueId,
+    },
+    /// `FRAMEDATALOAD` (EIP-8141): the word at byte `offset` of the data of
+    /// frame `frame_index`.
+    FrameDataLoad {
+        offset: RValueId,
+        frame_index: RValueId,
+    },
+    /// `FRAMEDATACOPY` (EIP-8141): `len` bytes of the data of frame
+    /// `frame_index` from `offset` on, copied to `dst`.
+    FrameDataCopy {
+        dst: RValueId,
+        offset: RValueId,
+        len: RValueId,
+        frame_index: RValueId,
+    },
+    /// `FRAMEPARAM` (EIP-8141): the value `param` of frame `frame_index`.
+    FrameParam {
+        frame_index: RValueId,
+        param: RValueId,
+    },
+    /// `HASCLAIM` (EIP-8141): whether a proof frame proves `(verifier, key, msg)`.
+    HasClaim {
+        verifier: RValueId,
+        key: RValueId,
+        msg: RValueId,
+    },
+    /// `SETCODEFROM` (EIP-8298): records the code of `source` as the current
+    /// account's pending code, and yields 1, or 0 when `source` is no valid
+    /// source.
+    SetCodeFrom {
+        source: RValueId,
+    },
     Gas,
     CurrentCodeRegionLen,
     CodeRegionOffset {
@@ -1702,6 +1737,13 @@ pub enum RTerminator<'db> {
         offset: RValueId,
         len: RValueId,
     },
+    /// `APPROVE` (EIP-8141): ends the call successfully like `ReturnData`, and
+    /// approves the transaction as the `scope` bitmask says.
+    Approve {
+        offset: RValueId,
+        len: RValueId,
+        scope: RValueId,
+    },
     ReturnCode {
         offset: RValueId,
         len: RValueId,
@@ -1744,6 +1786,8 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::ReturnDataCopy { .. }
             | Self::CallDataCopy { .. }
             | Self::CodeCopy { .. }
+            | Self::FrameDataCopy { .. }
+            | Self::SetCodeFrom { .. }
             | Self::ExtCodeCopy { .. }
             | Self::BlackBox { .. }
             | Self::Free { .. }
@@ -1799,6 +1843,10 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::BlockHash { .. }
             | Self::BlobHash { .. }
             | Self::BlobBaseFee
+            | Self::TxParam { .. }
+            | Self::FrameDataLoad { .. }
+            | Self::FrameParam { .. }
+            | Self::HasClaim { .. }
             | Self::Gas
             | Self::CurrentCodeRegionLen
             | Self::CodeRegionOffset { .. }
@@ -1856,6 +1904,8 @@ macro_rules! walks {
                     | Self::BlackBox { value }
                     | Self::BlockHash { block: value }
                     | Self::BlobHash { index: value }
+                    | Self::TxParam { param: value }
+                    | Self::SetCodeFrom { source: value }
                     | Self::Malloc { size: value }
                     | Self::TryMalloc { size: value }
                     | Self::Free { ptr: value } => vec![value],
@@ -1871,6 +1921,14 @@ macro_rules! walks {
                     | Self::Saturating { lhs: a, rhs: b, .. }
                     | Self::Overflowing { lhs: a, rhs: b, .. }
                     | Self::PtrOffsetBytes { ptr: a, offset: b }
+                    | Self::FrameDataLoad {
+                        offset: a,
+                        frame_index: b,
+                    }
+                    | Self::FrameParam {
+                        frame_index: a,
+                        param: b,
+                    }
                     | Self::Log0 { offset: a, len: b } => vec![a, b],
                     Self::Mcopy {
                         dst: a,
@@ -1917,12 +1975,23 @@ macro_rules! walks {
                         offset: b,
                         len: c,
                     }
+                    | Self::HasClaim {
+                        verifier: a,
+                        key: b,
+                        msg: c,
+                    }
                     | Self::Log1 {
                         offset: a,
                         len: b,
                         topic0: c,
                     } => vec![a, b, c],
-                    Self::ExtCodeCopy {
+                    Self::FrameDataCopy {
+                        dst: a,
+                        offset: b,
+                        len: c,
+                        frame_index: d,
+                    }
+                    | Self::ExtCodeCopy {
                         addr: a,
                         dst: b,
                         offset: c,
@@ -2148,6 +2217,7 @@ macro_rules! walks {
                     Self::ReturnData { offset, len }
                     | Self::ReturnCode { offset, len }
                     | Self::Revert { offset, len } => vec![offset, len],
+                    Self::Approve { offset, len, scope } => vec![offset, len, scope],
                     Self::Goto(_)
                     | Self::RevertEmpty
                     | Self::Trap(_)
@@ -2175,6 +2245,7 @@ macro_rules! walks {
                         .collect(),
                     Self::TerminalCall { .. }
                     | Self::ReturnData { .. }
+                    | Self::Approve { .. }
                     | Self::ReturnCode { .. }
                     | Self::Revert { .. }
                     | Self::RevertEmpty

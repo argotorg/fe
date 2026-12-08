@@ -980,7 +980,7 @@ impl Address {
 }
 
 /// Combined EVM capability: provides all EVM effects.
-pub trait Super: Ctx + RawOps + Log + Create + Call {}
+pub trait Super: Ctx + RawOps + Log + Create + Call + FrameTx {}
 
 struct Private {}
 
@@ -1510,5 +1510,211 @@ impl ContractHost for Evm {
             let out = encode_return_alloc<A, T>(value)
             self.return_bytes(data: out.span())
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Frame transactions and SETCODEFROM
+// -----------------------------------------------------------------------------
+
+use super::frame::{
+    FRAMEPARAM_DATA_LENGTH,
+    FRAMEPARAM_MODE,
+    FRAMEPARAM_RESOLVED_TARGET,
+    TXPARAM_CURRENT_FRAME_INDEX,
+    TXPARAM_FRAME_COUNT,
+    TXPARAM_SENDER,
+    TXPARAM_SIG_HASH,
+}
+
+/// The approval an account gives a frame transaction with `FrameTx::approve`
+/// (EIP-8141, draft).
+pub enum ApprovalScope {
+    /// The account pays the gas of the transaction.
+    Payment,
+    /// The sender account lets the later frames of the transaction call on its
+    /// behalf. Only the transaction's sender can give it.
+    Execution,
+    /// Both of the above.
+    ExecutionAndPayment,
+}
+
+impl Copy for ApprovalScope {}
+
+impl ApprovalScope {
+    /// The scope as the `APPROVE` instruction takes it: 1, 2 or 3.
+    pub fn to_word(self) -> u256 {
+        match self {
+            ApprovalScope::Payment => 1,
+            ApprovalScope::Execution => 2,
+            ApprovalScope::ExecutionAndPayment => 3,
+        }
+    }
+}
+
+/// The mode of a frame of a frame transaction (EIP-8141, draft), which sets
+/// the context the frame executes in.
+pub enum FrameMode {
+    /// Executes as the entry point, `std::evm::frame::ENTRY_POINT`.
+    Default,
+    /// Identifies as the transaction's validation. Its code may approve.
+    Verify,
+    /// Executes as the transaction's sender.
+    Sender,
+    /// Proves a claim with the verifier at the frame's target.
+    Proof,
+}
+
+impl Copy for FrameMode {}
+
+impl FrameMode {
+    /// The mode `word` encodes. Other values revert without data, like
+    /// `PostOpMode::from_u8`.
+    pub fn from_word(_ word: u256) -> Self {
+        match word {
+            0 => FrameMode::Default,
+            1 => FrameMode::Verify,
+            2 => FrameMode::Sender,
+            3 => FrameMode::Proof,
+            _ => ops::revert_empty(),
+        }
+    }
+
+    /// The mode as the `FRAMEPARAM` instruction returns it: 0 to 3.
+    pub fn to_word(self) -> u256 {
+        match self {
+            FrameMode::Default => 0,
+            FrameMode::Verify => 1,
+            FrameMode::Sender => 2,
+            FrameMode::Proof => 3,
+        }
+    }
+}
+
+/// Frame transactions (EIP-8141) and `SETCODEFROM` (EIP-8298), both drafts of
+/// the Bogota fork as of 2026-12-05.
+///
+/// The methods need `fe build --evm-version bogota`: a build for an earlier
+/// fork fails where one is used. Every method except `set_code_from` halts
+/// outside a frame transaction.
+///
+/// An account validates a transaction in a `Verify` frame: it checks the
+/// transaction, usually through `sig_hash` and `has_claim`, and ends the
+/// frame with `approve`. Frame indices count from 0. A frame index past the
+/// last frame, the data of a `Proof` frame, and the status of the current or a
+/// later frame halt.
+pub trait FrameTx: EvmCapabilitySeal {
+    /// The transaction value `TXPARAM` returns for `param`, one of the
+    /// `std::evm::frame::TXPARAM_*` constants.
+    fn tx_param(self, _ param: u256) -> u256
+    /// The hash of the transaction a signature or proof covers.
+    fn sig_hash(self) -> u256
+    fn tx_sender(self) -> Address
+    fn frame_count(self) -> u256
+    /// The index of the frame that is executing, also in nested calls.
+    fn current_frame_index(self) -> u256
+    /// The value `FRAMEPARAM` returns for `param` of frame `frame`, one of the
+    /// `std::evm::frame::FRAMEPARAM_*` constants.
+    fn frame_param(self, frame: u256, _ param: u256) -> u256
+    /// The account a frame executes in, once resolved. A frame whose target
+    /// is null executes in the transaction's sender.
+    fn frame_target(self, frame: u256) -> Address
+    fn frame_mode(self, frame: u256) -> FrameMode
+    fn frame_data_len(self, frame: u256) -> u256
+    /// The word at byte `offset` of the data of frame `frame`, zero-padded
+    /// like `calldataload`.
+    fn frame_data_load(self, frame: u256, offset: u256) -> u256
+    /// As `RawOps::calldatacopy`, from the data of frame `frame`.
+    fn frame_data_copy(
+        mut self,
+        frame: u256,
+        dest: mut MemBuffer,
+        dest_offset: u256,
+        src_offset: u256,
+        len: u256,
+    )
+    /// Whether a proof frame of the transaction proves the claim `(verifier,
+    /// key, message)`: that `verifier` accepted a proof for `key` and `message`. A
+    /// claim is as sound as its verifier, so pass one the account trusts.
+    fn has_claim(self, verifier: Address, key: u256, message: u256) -> bool
+    /// Ends the frame successfully with empty return data, and approves the
+    /// transaction as `scope` says. Reverts when the frame may not give that
+    /// scope.
+    fn approve(mut self, _ scope: ApprovalScope) -> !
+    /// Records the code of `source` as the code of the current account, which
+    /// replaces it at the end of the transaction (EIP-8298). Returns whether
+    /// `source` is a valid source: when it is not, nothing is recorded.
+    fn set_code_from(mut self, _ source: Address) -> bool
+}
+
+impl FrameTx for Evm {
+    fn tx_param(self, _ param: u256) -> u256 {
+        ops::txparam(param)
+    }
+    fn sig_hash(self) -> u256 {
+        ops::txparam(TXPARAM_SIG_HASH)
+    }
+    fn tx_sender(self) -> Address {
+        Address { inner: ops::txparam(TXPARAM_SENDER) }
+    }
+    fn frame_count(self) -> u256 {
+        ops::txparam(TXPARAM_FRAME_COUNT)
+    }
+    fn current_frame_index(self) -> u256 {
+        ops::txparam(TXPARAM_CURRENT_FRAME_INDEX)
+    }
+    fn frame_param(self, frame: u256, _ param: u256) -> u256 {
+        ops::frameparam(frame_index: frame, param: param)
+    }
+    fn frame_target(self, frame: u256) -> Address {
+        Address { inner: ops::frameparam(frame_index: frame, param: FRAMEPARAM_RESOLVED_TARGET) }
+    }
+    fn frame_mode(self, frame: u256) -> FrameMode {
+        FrameMode::from_word(ops::frameparam(frame_index: frame, param: FRAMEPARAM_MODE))
+    }
+    fn frame_data_len(self, frame: u256) -> u256 {
+        ops::frameparam(frame_index: frame, param: FRAMEPARAM_DATA_LENGTH)
+    }
+    fn frame_data_load(self, frame: u256, offset: u256) -> u256 {
+        ops::framedataload(offset: offset, frame_index: frame)
+    }
+    fn frame_data_copy(
+        mut self,
+        frame: u256,
+        dest: mut MemBuffer,
+        dest_offset: u256,
+        src_offset: u256,
+        len: u256,
+    ) {
+        let dest_ptr = prepare_copy_destination(
+            dest: mut dest,
+            dest_offset,
+            len,
+        )
+        // Unlike `calldatacopy`, a zero-length copy still halts for a frame
+        // whose data is unreadable, so the instruction always runs.
+        unsafe {
+            ops::framedatacopy(
+                dest: dest_ptr,
+                offset: src_offset,
+                len,
+                frame_index: frame,
+            )
+        }
+        if len != 0 {
+            let end: usize = (dest_offset + len).downcast_unchecked()
+            if end > dest.len() {
+                unsafe { dest.set_len(end) }
+            }
+        }
+    }
+    fn has_claim(self, verifier: Address, key: u256, message: u256) -> bool {
+        ops::hasclaim(verifier: verifier.inner, key, message) != 0
+    }
+    fn approve(mut self, _ scope: ApprovalScope) -> ! {
+        unsafe { ops::approve(offset: ptr::null<u8>(), len: 0, scope: scope.to_word()) }
+    }
+    fn set_code_from(mut self, _ source: Address) -> bool {
+        ops::setcodefrom(source.inner) != 0
     }
 }

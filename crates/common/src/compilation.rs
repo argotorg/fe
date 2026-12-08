@@ -85,6 +85,42 @@ impl Target {
     }
 }
 
+/// The Ethereum fork whose instruction set EVM code may use. Newer forks add
+/// instructions, which the compiler rejects when the selected fork predates
+/// them. The standard library and the contract test harness run on Osaka.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EvmVersion {
+    #[default]
+    Osaka,
+    Amsterdam,
+    Bogota,
+}
+
+impl EvmVersion {
+    pub const ALL: [EvmVersion; 3] = [EvmVersion::Osaka, EvmVersion::Amsterdam, EvmVersion::Bogota];
+
+    /// The version `name` names, as `--evm-version` and the `evmVersion`
+    /// metadata field spell it.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|version| version.name() == name)
+    }
+
+    /// The lowercase name of the fork.
+    pub fn name(self) -> &'static str {
+        match self {
+            EvmVersion::Osaka => "osaka",
+            EvmVersion::Amsterdam => "amsterdam",
+            EvmVersion::Bogota => "bogota",
+        }
+    }
+}
+
+impl fmt::Display for EvmVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// The operating system native code runs on, which `#[cfg(target_os = ..)]`
 /// selects items by. It doesn't change layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -223,13 +259,21 @@ pub struct CompilationSettings {
     /// system, such as an SP1 guest.
     #[returns(copy)]
     pub platform: Option<Platform>,
+    /// The fork EVM code is compiled for. Other targets ignore it.
+    #[returns(copy)]
+    pub evm_version: EvmVersion,
 }
 
 #[salsa::tracked]
 impl CompilationSettings {
     pub fn default(db: &dyn InputDb) -> Self {
-        Self::builder(SmolStr::new("dev"), Target::Evm, None)
-            .durability(Durability::MEDIUM)
-            .new(db)
+        Self::builder(
+            SmolStr::new("dev"),
+            Target::Evm,
+            None,
+            EvmVersion::default(),
+        )
+        .durability(Durability::MEDIUM)
+        .new(db)
     }
 }

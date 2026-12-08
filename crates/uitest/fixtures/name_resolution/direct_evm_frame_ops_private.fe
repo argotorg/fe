@@ -1,0 +1,23 @@
+use core::ptr
+use std::evm::{ApprovalScope, FrameTx}
+use std::evm::ops
+
+fn direct_approve() {
+    unsafe { ops::approve(offset: ptr::null<u8>(), len: 0, scope: 1) }
+}
+
+fn direct_txparam() -> u256 {
+    ops::txparam(8)
+}
+
+fn direct_setcodefrom() -> u256 {
+    ops::setcodefrom(0)
+}
+
+fn approve_through_trait() uses (frame: mut FrameTx) {
+    frame.approve(ApprovalScope::Payment)
+}
+
+fn sig_hash_through_trait() -> u256 uses (frame: FrameTx) {
+    frame.sig_hash()
+}

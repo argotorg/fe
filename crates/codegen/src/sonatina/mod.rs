@@ -184,11 +184,18 @@ pub enum NativeTarget {
     Sp1,
 }
 
-pub(crate) fn create_evm_isa() -> Evm {
+/// The Sonatina EVM target for the fork the compilation selected.
+pub(crate) fn create_evm_isa(version: common::compilation::EvmVersion) -> Evm {
+    use common::compilation::EvmVersion as Fork;
+    let version = match version {
+        Fork::Osaka => EvmVersion::Osaka,
+        Fork::Amsterdam => EvmVersion::Amsterdam,
+        Fork::Bogota => EvmVersion::Bogota,
+    };
     Evm::new(TargetTriple::new(
         Architecture::Evm,
         Vendor::Ethereum,
-        OperatingSystem::Evm(EvmVersion::Osaka),
+        OperatingSystem::Evm(version),
     ))
 }
 

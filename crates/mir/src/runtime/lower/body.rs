@@ -3959,6 +3959,71 @@ impl<'db> RmirEmitter<'db> {
                     Some(word.clone()),
                 )
             }
+            RuntimeBuiltinFuncKind::TxParam => {
+                let [param] = args else { return None };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::TxParam { param: *param },
+                    Some(word.clone()),
+                )
+            }
+            RuntimeBuiltinFuncKind::FrameDataLoad => {
+                let [offset, frame_index] = args else {
+                    return None;
+                };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::FrameDataLoad {
+                        offset: *offset,
+                        frame_index: *frame_index,
+                    },
+                    Some(word.clone()),
+                )
+            }
+            RuntimeBuiltinFuncKind::FrameDataCopy => {
+                let [dst, offset, len, frame_index] = args else {
+                    return None;
+                };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::FrameDataCopy {
+                        dst: *dst,
+                        offset: *offset,
+                        len: *len,
+                        frame_index: *frame_index,
+                    },
+                    None,
+                )
+            }
+            RuntimeBuiltinFuncKind::FrameParam => {
+                let [frame_index, param] = args else {
+                    return None;
+                };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::FrameParam {
+                        frame_index: *frame_index,
+                        param: *param,
+                    },
+                    Some(word.clone()),
+                )
+            }
+            RuntimeBuiltinFuncKind::HasClaim => {
+                let [verifier, key, msg] = args else {
+                    return None;
+                };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::HasClaim {
+                        verifier: *verifier,
+                        key: *key,
+                        msg: *msg,
+                    },
+                    Some(word.clone()),
+                )
+            }
+            RuntimeBuiltinFuncKind::SetCodeFrom => {
+                let [source] = args else { return None };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::SetCodeFrom { source: *source },
+                    Some(word.clone()),
+                )
+            }
             RuntimeBuiltinFuncKind::BlobBaseFee => {
                 let [] = args else { return None };
                 builtin(
@@ -4130,6 +4195,16 @@ impl<'db> RmirEmitter<'db> {
                 LoweredBuiltinCall::Terminator(RTerminator::ReturnData {
                     offset: *offset,
                     len: *len,
+                })
+            }
+            RuntimeBuiltinFuncKind::Approve => {
+                let [offset, len, scope] = args else {
+                    return None;
+                };
+                LoweredBuiltinCall::Terminator(RTerminator::Approve {
+                    offset: *offset,
+                    len: *len,
+                    scope: *scope,
                 })
             }
             RuntimeBuiltinFuncKind::SelfDestruct => {

@@ -1,0 +1,37 @@
+---
+source: crates/uitest/tests/name_resolution.rs
+expression: diags
+input_file: fixtures/name_resolution/direct_evm_frame_ops_private.fe
+---
+error[2-0003]: `approve` is not visible
+    ┌─ direct_evm_frame_ops_private.fe:6:19
+    │
+  6 │     unsafe { ops::approve(offset: ptr::null<u8>(), len: 0, scope: 1) }
+    │                   ^^^^^^^ `approve` is not visible
+    │
+    ┌─ src/evm/ops.fe:153:26
+    │
+153 │     pub(ingot) unsafe fn approve(offset: *u8, len: u256, scope: u256) -> !
+    │                          ------- `approve` is defined here
+
+error[2-0003]: `txparam` is not visible
+   ┌─ direct_evm_frame_ops_private.fe:10:10
+   │
+10 │     ops::txparam(8)
+   │          ^^^^^^^ `txparam` is not visible
+   │
+   ┌─ src/evm/ops.fe:84:19
+   │
+84 │     pub(ingot) fn txparam(_ param: u256) -> u256
+   │                   ------- `txparam` is defined here
+
+error[2-0003]: `setcodefrom` is not visible
+   ┌─ direct_evm_frame_ops_private.fe:14:10
+   │
+14 │     ops::setcodefrom(0)
+   │          ^^^^^^^^^^^ `setcodefrom` is not visible
+   │
+   ┌─ src/evm/ops.fe:92:19
+   │
+92 │     pub(ingot) fn setcodefrom(_ source: u256) -> u256
+   │                   ----------- `setcodefrom` is defined here

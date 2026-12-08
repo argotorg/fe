@@ -1945,7 +1945,8 @@ impl<'db> SemanticInstance<'db> {
         kind.is_panic_with_value()
             || matches!(
                 kind,
-                RuntimeBuiltinFuncKind::ReturnData
+                RuntimeBuiltinFuncKind::Approve
+                    | RuntimeBuiltinFuncKind::ReturnData
                     | RuntimeBuiltinFuncKind::Revert
                     | RuntimeBuiltinFuncKind::RevertEmpty
                     | RuntimeBuiltinFuncKind::SelfDestruct
