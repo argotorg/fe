@@ -1,0 +1,11 @@
+struct Box<T> {
+    v: T,
+}
+
+fn bad() -> (Box, u8) {
+    todo()
+}
+
+fn bad2() -> (mut Box, u8) {
+    todo()
+}

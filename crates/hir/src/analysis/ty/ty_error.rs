@@ -1,7 +1,7 @@
 use crate::{
     hir_def::{
-        GenericArg, GenericArgListId, ItemKind, PathId, PathKind, TraitRefId, TypeId, TypeKind,
-        TypeMode, scope_graph::ScopeId,
+        GenericArg, GenericArgListId, IdentId, ItemKind, PathId, PathKind, TraitRefId, TypeId,
+        TypeKind, TypeMode, scope_graph::ScopeId,
     },
     span::{
         params::{LazyGenericArgListSpan, LazyGenericArgSpan},
@@ -687,19 +687,21 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'db> {
             }
         };
 
-        if !matches!(res, PathRes::Ty(_) | PathRes::TyAlias(..)) {
-            let ident = path.ident(self.db).unwrap();
+        if !matches!(res, PathRes::Ty(_) | PathRes::TyAlias(..))
+            && let Some(ident) = path.ident(self.db).to_opt()
+        {
             let span = path_span.clone().segment(path.segment_index(self.db));
             self.diags
                 .push(PathResDiag::ExpectedType(span.into(), ident, res.kind_name()).into());
         }
-        if let Some((path, deriv_span)) = invisible {
+        if let Some((path, deriv_span)) = invisible
+            && let Some(ident) = path.ident(self.db).to_opt()
+        {
             let span = path_span
                 .clone()
                 .segment(path.segment_index(self.db))
                 .ident();
-            let ident = path.ident(self.db);
-            let diag = PathResDiag::Invisible(span.into(), ident.unwrap(), deriv_span);
+            let diag = PathResDiag::Invisible(span.into(), ident, deriv_span);
             self.diags.push(diag.into());
         }
 
@@ -744,27 +746,34 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'db> {
             Ok(res) => {
                 if !matches!(res, crate::analysis::name_resolution::PathRes::Trait(_)) {
                     // Expected a trait in this context
-                    let ident = path.ident(self.db).unwrap();
-                    let seg_span = span.clone().name();
-                    self.diags.push(
-                        crate::analysis::name_resolution::diagnostics::PathResDiag::ExpectedTrait(
-                            seg_span.into(),
-                            ident,
-                            res.kind_name(),
-                        )
-                        .into(),
-                    );
+                    if let Some(ident) = path.ident(self.db).to_opt() {
+                        let seg_span = span.clone().name();
+                        self.diags.push(
+                            PathResDiag::ExpectedTrait(seg_span.into(), ident, res.kind_name())
+                                .into(),
+                        );
+                    } else {
+                        let ident = IdentId::new(self.db, path.pretty_print(self.db));
+                        self.diags.push(
+                            PathResDiag::ExpectedTrait(
+                                span.clone().path().into(),
+                                ident,
+                                res.kind_name(),
+                            )
+                            .into(),
+                        );
+                    }
                 }
 
-                if let Some((_p, deriv_span)) = invisible {
-                    let seg_span = span.clone().name();
-                    let ident = path.ident(self.db).unwrap();
-                    let diag =
-                        crate::analysis::name_resolution::diagnostics::PathResDiag::Invisible(
-                            seg_span.into(),
-                            ident,
-                            deriv_span,
-                        );
+                if let Some((p, deriv_span)) = invisible
+                    && let Some(ident) = p.ident(self.db).to_opt()
+                {
+                    let seg_span = span
+                        .clone()
+                        .path()
+                        .segment(p.segment_index(self.db))
+                        .ident();
+                    let diag = PathResDiag::Invisible(seg_span.into(), ident, deriv_span);
                     self.diags.push(diag.into());
                 }
             }

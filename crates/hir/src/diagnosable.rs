@@ -956,7 +956,9 @@ impl<'db> Impl<'db> {
         }
         let mut out = Vec::new();
         match self.inherent_impl_admissibility(db) {
-            InherentImplAdmissibility::NotAllowed { ty, is_nominal } => {
+            InherentImplAdmissibility::NotAllowed { ty, is_nominal }
+                if !self.ty_is_ill_formed(db) =>
+            {
                 let base = ty.base_ty(db);
                 out.push(
                     ImplDiag::InherentImplIsNotAllowed {
@@ -992,6 +994,7 @@ impl<'db> Impl<'db> {
                 );
             }
             InherentImplAdmissibility::Admissible { .. }
+            | InherentImplAdmissibility::NotAllowed { .. }
             | InherentImplAdmissibility::IllFormed { .. } => {}
         }
         out
@@ -1716,16 +1719,17 @@ impl<'db> ImplTrait<'db> {
                     ConstBodyLowering::Eager,
                 )
             });
+            if !errors.is_empty()
+                || impl_const
+                    .hir_ty(db)
+                    .is_some_and(|hir_ty| written_type_bounds(db, self.into()).is_ill_formed(hir_ty))
+            {
+                diags.extend(errors);
+                continue;
+            }
             if impl_header_ty.has_invalid(db) {
-                match errors {
-                    errors if !errors.is_empty() => diags.extend(errors),
-                    _ => {
-                        if let Some(diag) =
-                            impl_header_ty.emit_diag(db, impl_const.span().ty().into())
-                        {
-                            diags.push(diag);
-                        }
-                    }
+                if let Some(diag) = impl_header_ty.emit_diag(db, impl_const.span().ty().into()) {
+                    diags.push(diag);
                 }
                 continue;
             }
@@ -1734,7 +1738,6 @@ impl<'db> ImplTrait<'db> {
                 impl_const.span().ty().into(),
                 impl_header_ty,
             ));
-            diags.extend(errors);
 
             let Some(trait_const) = trait_hir.const_(db, name) else {
                 continue;
@@ -1880,6 +1883,14 @@ impl<'db> ImplTrait<'db> {
 
         for assoc in implementor.assoc_type_views(db) {
             let Some(name) = assoc.name(db) else { continue };
+            if self.types(db).iter().any(|def| {
+                def.name.to_opt() == Some(name)
+                    && def.type_ref.to_opt().is_some_and(|hir_ty| {
+                        written_type_bounds(db, self.into()).is_ill_formed(hir_ty)
+                    })
+            }) {
+                continue;
+            }
 
             for bound_inst in assoc.bounds(db) {
                 let bound_inst = Binder::bind(implementor.trait_def(db).into(), bound_inst)
@@ -2618,41 +2629,40 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
         let mut out = self.diags_header_trait_ref_args(db);
 
-        // Early path/domain/WF checks; bail out on errors to avoid noisy follow-ups
+        // Early path/domain/WF checks; bail out on impl-body follow-ups on error,
+        // while still checking where-clauses and generic parameters.
         let (implementor_opt, validity_diags) = self.diags_implementor_validity(db);
         out.extend(validity_diags);
-        let Some(implementor) = implementor_opt else {
-            return out;
-        };
-
-        // The effects of a `drop` are diagnosed as such, not as bounds the
-        // trait's method lacks.
-        match self.drop_with_effects(db, implementor) {
-            Some(func) => out.push(
-                ty::diagnostics::ImplDiag::DropEffects {
-                    primary: func.span().effects().into(),
-                }
-                .into(),
-            ),
-            None => out.extend(implementor.diags_method_conformance(db)),
+        if let Some(implementor) = implementor_opt {
+            // The effects of a `drop` are diagnosed as such, not as bounds the
+            // trait's method lacks.
+            match self.drop_with_effects(db, implementor) {
+                Some(func) => out.push(
+                    ty::diagnostics::ImplDiag::DropEffects {
+                        primary: func.span().effects().into(),
+                    }
+                    .into(),
+                ),
+                None => out.extend(implementor.diags_method_conformance(db)),
+            }
+            out.extend(self.diags_blanket_copy(db, implementor));
+            out.extend(self.diags_view_copy(db, implementor));
+            out.extend(self.diags_state_only_copy(db, implementor));
+            out.extend(self.diags_copy_fields(db, implementor));
+            out.extend(self.diags_drop(db, implementor));
+            out.extend(self.diags_compiler_implemented_trait(db, implementor));
+            out.extend(self.diags_pin(db, implementor));
+            out.extend(self.diags_unsafe_impl(db, implementor));
+            out.extend(self.diags_trait_ref_and_wf(db));
+            out.extend(self.diags_assoc_types_wf(db));
+            out.extend(self.diags_assoc_types(db));
+            out.extend(self.diags_super_trait_shapes(db, implementor));
+            out.extend(self.diags_access_items(db));
+            out.extend(self.diags_assoc_types_bounds(db));
+            out.extend(self.diags_missing_assoc_consts(db));
+            out.extend(self.diags_assoc_consts(db));
+            out.extend(self.diags_assoc_const_evaluability(db));
         }
-        out.extend(self.diags_blanket_copy(db, implementor));
-        out.extend(self.diags_view_copy(db, implementor));
-        out.extend(self.diags_state_only_copy(db, implementor));
-        out.extend(self.diags_copy_fields(db, implementor));
-        out.extend(self.diags_drop(db, implementor));
-        out.extend(self.diags_compiler_implemented_trait(db, implementor));
-        out.extend(self.diags_pin(db, implementor));
-        out.extend(self.diags_unsafe_impl(db, implementor));
-        out.extend(self.diags_trait_ref_and_wf(db));
-        out.extend(self.diags_assoc_types_wf(db));
-        out.extend(self.diags_assoc_types(db));
-        out.extend(self.diags_super_trait_shapes(db, implementor));
-        out.extend(self.diags_access_items(db));
-        out.extend(self.diags_assoc_types_bounds(db));
-        out.extend(self.diags_missing_assoc_consts(db));
-        out.extend(self.diags_assoc_consts(db));
-        out.extend(self.diags_assoc_const_evaluability(db));
         for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
             out.extend(pred.diags(db));
         }

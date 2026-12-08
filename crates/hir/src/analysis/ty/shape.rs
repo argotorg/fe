@@ -1055,20 +1055,42 @@ pub(crate) fn check_return_shape<'db>(
     match ty.data(db) {
         TypeKind::Mode(TypeMode::Mut | TypeMode::MaybeMut | TypeMode::Ref, inner) => inner
             .to_opt()
-            .map(|inner| check(inner, span.into_mode_type().inner()))
-            .unwrap_or_default(),
-        TypeKind::Tuple(elems) => elems
-            .data(db)
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, elem)| {
-                Some(shape(
-                    elem.to_opt()?,
-                    span.clone().into_tuple_type().elem_ty(idx),
-                ))
+            .map(|inner| {
+                let span = span.into_mode_type().inner();
+                let errors = check(inner, span.clone());
+                if errors.is_empty()
+                    && !lower_hir_ty(db, inner, scope, assumptions).is_star_kind(db)
+                {
+                    vec![TyLowerDiag::ExpectedStarKind(span.into()).into()]
+                } else {
+                    errors
+                }
             })
-            .flatten()
-            .collect(),
+            .unwrap_or_default(),
+        TypeKind::Tuple(elems) => {
+            let mut diags: Vec<_> = elems
+                .data(db)
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, elem)| {
+                    Some(shape(
+                        elem.to_opt()?,
+                        span.clone().into_tuple_type().elem_ty(idx),
+                    ))
+                })
+                .flatten()
+                .collect();
+            if diags.is_empty()
+                && !mentions_mode(db, ty)
+                && !matches!(
+                    lower_return_shape(db, ty, scope, assumptions, None),
+                    Shape::Tuple(_)
+                )
+            {
+                diags.extend(check(ty, span));
+            }
+            diags
+        }
         TypeKind::Path(Partial::Present(path))
             if let Some((_, _, arg)) = sum_shape_slot(db, *path, scope, assumptions)
                 && let Some(args) = sum_type_args(db, *path)

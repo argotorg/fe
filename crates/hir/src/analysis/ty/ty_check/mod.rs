@@ -3557,11 +3557,16 @@ impl<'db> TyChecker<'db> {
             self.push_diag(diag);
         }
         // Avoid cascading kind errors for already-invalid types
-        if reported && ty.has_invalid(self.db) {
+        if reported
+            && (ty.has_invalid(self.db)
+                || (ty.has_projection(self.db)
+                    && normalize_ty(self.db, ty, self.env.scope(), self.env.assumptions())
+                        .has_invalid(self.db)))
+        {
             return TyId::invalid(self.db, InvalidCause::Other);
         }
 
-        if star_kind_required && ty.is_star_kind(self.db) {
+        if !star_kind_required || ty.is_star_kind(self.db) {
             ty
         } else {
             let diag: TyDiagCollection = TyLowerDiag::ExpectedStarKind(span.into()).into();

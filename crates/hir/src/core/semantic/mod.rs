@@ -3639,23 +3639,22 @@ impl<'db> TypeAlias<'db> {
             return Vec::new();
         };
         let assumptions = constraints_for(db, self.into());
-        let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-        if ty.has_invalid(db) {
-            check_written_ty(
-                db,
-                self.scope(),
-                hir_ty,
-                self.span().ty(),
-                assumptions,
-                ConstBodyLowering::Eager,
-            )
-        } else if let Some(cause) = demanded_ground_const_cause(db, ty) {
-            diag_from_invalid_cause(self.span().ty().into(), &cause)
-                .into_iter()
-                .collect()
-        } else {
-            Vec::new()
+        let diags = check_written_ty(
+            db,
+            self.scope(),
+            hir_ty,
+            self.span().ty(),
+            assumptions,
+            ConstBodyLowering::Eager,
+        );
+        if !diags.is_empty() {
+            return diags;
         }
+        let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
+        demanded_ground_const_cause(db, ty)
+            .and_then(|cause| diag_from_invalid_cause(self.span().ty().into(), &cause))
+            .into_iter()
+            .collect()
     }
 }
 
