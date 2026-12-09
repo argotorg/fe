@@ -565,6 +565,20 @@ pub fn enter_self() -> SelfCall uses (ctx: Ctx) {
     }
 }
 
+/// Whether this call is the top-level call of a VERIFY frame: the caller is the
+/// entry point, which no ordinary call has, and the executing frame is in VERIFY
+/// mode. Never halts, in a frame transaction or outside one: the frame
+/// instructions are reached only after the caller check, which fails in every
+/// ordinary call. An account that treats empty call data as its validation entry
+/// in a VERIFY frame and as a plain transfer anywhere else asks this first.
+pub fn in_verify_frame() -> bool uses (entry: FrameEntry) {
+    if entry.caller().word() != ENTRY_POINT {
+        return false
+    }
+    let index = ops::txparam(TXPARAM_CURRENT_FRAME_INDEX)
+    ops::frameparam(frame_index: index, param: FRAMEPARAM_MODE) == MODE_VERIFY
+}
+
 // Shapes -----------------------------------------------------------------------
 
 /// A scope a frame is asked to approve.
