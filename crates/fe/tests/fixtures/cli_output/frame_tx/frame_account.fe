@@ -1,8 +1,9 @@
+use std::evm::frame::Grant
 // An account that validates a frame transaction (EIP-8141, draft) with a
 // proof frame: it approves when the verifier of its key proved a claim over
 // the transaction's signature hash, and reverts otherwise. Building it needs
 // `--evm-version bogota`.
-use std::evm::{Address, ApprovalScope, Ctx, FrameTx}
+use std::evm::{Address, Ctx, FrameTx}
 use std::evm::frame::SECP256K1_VERIFIER
 
 msg AccountMsg {
@@ -25,7 +26,7 @@ pub contract FrameAccount uses (frame: mut FrameTx) {
                 key: owner_key,
                 message: hash,
             ) {
-                frame.approve(ApprovalScope::ExecutionAndPayment)
+                frame.approve(Grant::both())
             }
             std::evm::revert_empty()
         }

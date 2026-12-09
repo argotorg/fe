@@ -1,5 +1,6 @@
+use std::evm::frame::Grant
 use core::ptr
-use std::evm::{ApprovalScope, FrameTx}
+use std::evm::{FrameTx}
 use std::evm::ops
 
 fn direct_approve() {
@@ -15,7 +16,7 @@ fn direct_setcodefrom() -> u256 {
 }
 
 fn approve_through_trait() uses (frame: mut FrameTx) {
-    frame.approve(ApprovalScope::Payment)
+    frame.approve(Grant::payment())
 }
 
 fn sig_hash_through_trait() -> u256 uses (frame: FrameTx) {

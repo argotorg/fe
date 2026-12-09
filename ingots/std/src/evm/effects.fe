@@ -27,7 +27,19 @@ use ingot::abi::Sol
 use ingot::abi::sol::{decode_input_at, decode_output}
 use super::calldata::CallData
 use super::contract_field_slot
-use super::frame::SelfCall
+use super::frame::{
+    FrameMode,
+    Grant,
+    SelfCall,
+    read_sig_hash,
+    read_sender,
+    read_frame_count,
+    read_frame_mode,
+    read_frame_target,
+    read_frame_word,
+    FRAMEPARAM_DATA_LENGTH,
+    TXPARAM_CURRENT_FRAME_INDEX,
+}
 use super::panic::{PANIC_OVERFLOW, Panic}
 use super::units::{Timestamp, Wei}
 use ingot::evm::ops
@@ -1518,85 +1530,6 @@ impl ContractHost for Evm {
 // Frame transactions
 // -----------------------------------------------------------------------------
 
-use super::frame::{
-    FRAMEPARAM_DATA_LENGTH,
-    FRAMEPARAM_MODE,
-    FRAMEPARAM_RESOLVED_TARGET,
-    TXPARAM_CURRENT_FRAME_INDEX,
-    TXPARAM_FRAME_COUNT,
-    TXPARAM_SENDER,
-    TXPARAM_SIG_HASH,
-}
-
-/// The approval an account gives a frame transaction with `FrameTx::approve`
-/// (EIP-8141, draft).
-pub enum ApprovalScope {
-    /// The account pays the gas of the transaction.
-    Payment,
-    /// The sender account lets the later frames of the transaction call on its
-    /// behalf. Only the transaction's sender can give it.
-    Execution,
-    /// Both of the above.
-    ExecutionAndPayment,
-}
-
-impl Copy for ApprovalScope {}
-
-impl ApprovalScope {
-    /// The scope as the `APPROVE` instruction takes it: 1, 2 or 3.
-    pub fn to_word(self) -> u256 {
-        match self {
-            ApprovalScope::Payment => 1,
-            ApprovalScope::Execution => 2,
-            ApprovalScope::ExecutionAndPayment => 3,
-        }
-    }
-}
-
-/// The mode of a frame of a frame transaction (EIP-8141, draft), which sets
-/// the context the frame executes in.
-pub enum FrameMode {
-    /// Executes as the entry point, `std::evm::frame::ENTRY_POINT`.
-    Default,
-    /// Identifies as the transaction's validation. Its code may approve.
-    Verify,
-    /// Executes as the transaction's sender.
-    Sender,
-    /// Proves a claim with the verifier at the frame's target.
-    Proof,
-    /// Checks the outcome of the transaction, read-only, in the trailing frames
-    /// (EIP-7906, draft).
-    Assert,
-}
-
-impl Copy for FrameMode {}
-
-impl FrameMode {
-    /// The mode `word` encodes. Other values revert without data, like
-    /// `PostOpMode::from_u8`.
-    pub fn from_word(_ word: u256) -> Self {
-        match word {
-            0 => FrameMode::Default,
-            1 => FrameMode::Verify,
-            2 => FrameMode::Sender,
-            3 => FrameMode::Proof,
-            4 => FrameMode::Assert,
-            _ => ops::revert_empty(),
-        }
-    }
-
-    /// The mode as the `FRAMEPARAM` instruction returns it: 0 to 4.
-    pub fn to_word(self) -> u256 {
-        match self {
-            FrameMode::Default => 0,
-            FrameMode::Verify => 1,
-            FrameMode::Sender => 2,
-            FrameMode::Proof => 3,
-            FrameMode::Assert => 4,
-        }
-    }
-}
-
 /// Bogota frame transactions (EIP-8141) and transaction traces (EIP-7906).
 ///
 /// This is the raw layer, one method per instruction. It is not part of
@@ -1654,7 +1587,7 @@ pub trait FrameTx: EvmCapabilitySeal {
     /// Ends the frame successfully with empty return data, and approves the
     /// transaction as `scope` says. Reverts when the frame may not give that
     /// scope.
-    fn approve(mut self, _ scope: ApprovalScope) -> !
+    fn approve(mut self, _ scope: Grant) -> !
     /// Passes the scope word directly to `APPROVE` with empty return data.
     /// The instruction rejects zero or any scope beyond what the frame allows.
     fn approve_raw(mut self, _ scope: u256) -> !
@@ -1681,13 +1614,13 @@ impl FrameTx for Evm {
         ops::txparam(param)
     }
     fn sig_hash(self) -> u256 {
-        ops::txparam(TXPARAM_SIG_HASH)
+        read_sig_hash()
     }
     fn tx_sender(self) -> Address {
-        Address { inner: ops::txparam(TXPARAM_SENDER) }
+        read_sender()
     }
     fn frame_count(self) -> u256 {
-        ops::txparam(TXPARAM_FRAME_COUNT)
+        read_frame_count()
     }
     fn current_frame_index(self) -> u256 {
         ops::txparam(TXPARAM_CURRENT_FRAME_INDEX)
@@ -1696,16 +1629,16 @@ impl FrameTx for Evm {
         ops::frameparam(frame_index: frame, param: param)
     }
     fn frame_target(self, frame: u256) -> Address {
-        Address { inner: ops::frameparam(frame_index: frame, param: FRAMEPARAM_RESOLVED_TARGET) }
+        read_frame_target(frame)
     }
     fn frame_mode(self, frame: u256) -> FrameMode {
-        FrameMode::from_word(ops::frameparam(frame_index: frame, param: FRAMEPARAM_MODE))
+        read_frame_mode(frame)
     }
     fn frame_data_len(self, frame: u256) -> u256 {
         ops::frameparam(frame_index: frame, param: FRAMEPARAM_DATA_LENGTH)
     }
     fn frame_data_load(self, frame: u256, offset: u256) -> u256 {
-        ops::framedataload(offset: offset, frame_index: frame)
+        read_frame_word(frame, offset)
     }
     fn frame_data_copy(
         mut self,
@@ -1740,8 +1673,8 @@ impl FrameTx for Evm {
     fn has_claim(self, verifier: Address, key: u256, message: u256) -> bool {
         ops::hasclaim(verifier: verifier.inner, key, message) != 0
     }
-    fn approve(mut self, _ scope: ApprovalScope) -> ! {
-        unsafe { ops::approve(offset: ptr::null<u8>(), len: 0, scope: scope.to_word()) }
+    fn approve(mut self, _ scope: Grant) -> ! {
+        self.approve_raw(scope.scope())
     }
     fn approve_raw(mut self, _ scope: u256) -> ! {
         unsafe { ops::approve(offset: ptr::null<u8>(), len: 0, scope: scope) }

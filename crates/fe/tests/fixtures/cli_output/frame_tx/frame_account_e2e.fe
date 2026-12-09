@@ -1,3 +1,4 @@
+use std::evm::frame::Grant
 // An account for an end-to-end run of compiler output in a frame transaction
 // (EIP-8141, draft). Its key is fixed: the secp256k1 address of the private
 // key 1. Building it needs `--evm-version bogota`.
@@ -10,7 +11,7 @@
 // `record()` is for a `Sender` frame. It stores the frame count (TXPARAM) and
 // the first word of its own frame data (FRAMEDATALOAD), so a run can read the
 // effect back.
-use std::evm::{Address, ApprovalScope, FrameTx}
+use std::evm::{Address, FrameTx}
 use std::evm::frame::SECP256K1_VERIFIER
 
 const OWNER_KEY: u256 = 0x7e5f4552091a69125d5dfcb7b8c2659029395bdf
@@ -39,7 +40,7 @@ pub contract FrameE2eAccount uses (frame: mut FrameTx) {
                 key: OWNER_KEY,
                 message: hash,
             ) {
-                frame.approve(ApprovalScope::ExecutionAndPayment)
+                frame.approve(Grant::both())
             }
             std::evm::revert_empty()
         }

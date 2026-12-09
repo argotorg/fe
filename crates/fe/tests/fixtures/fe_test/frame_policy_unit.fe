@@ -2,7 +2,7 @@
 // machine and no frame transaction: the test provides a view of its own with
 // `with (TxView = ..)`. `owner_signed` is the policy of the account in
 // `cli_output/frame_tx/pq_wallet.fe`, copied unchanged.
-use std::evm::Address
+use std::evm::{Address, FrameMode}
 use std::evm::frame::{Claim, Grant, LeanSphincs, Msg, SphincsKey, TxView, Verifier, proves}
 
 pub fn owner_signed(_ pk: SphincsKey) -> bool uses (tx: TxView) {
@@ -31,8 +31,8 @@ impl TxView for FakeTx {
     fn current(self) -> u256 {
         0
     }
-    fn frame_mode(self, _ i: u256) -> u256 {
-        0
+    fn frame_mode(self, _ i: u256) -> FrameMode {
+        FrameMode::Default
     }
     fn frame_target(self, _ i: u256) -> Address {
         Address::zero()
