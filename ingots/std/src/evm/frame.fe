@@ -506,7 +506,7 @@ impl<S> VerifyFrame<S> {
         let scope = approved_scope(requested: self.requested, granted)
         if scope != 0 {
             unsafe {
-                ops::approve(offset: ptr::null<u8>(), len: 0, scope)
+                ops::approve_verify(offset: ptr::null<u8>(), len: 0, scope)
             }
         } else {
             revert_error(

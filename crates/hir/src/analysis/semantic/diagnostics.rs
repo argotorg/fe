@@ -295,7 +295,7 @@ pub(crate) fn resolve_local_source_span<'db>(
         .or_else(|| hir_body.and_then(|body| body.span().resolve(db)))
 }
 
-pub(crate) fn span_for_origin_from_body<'db>(
+pub fn span_for_origin_from_body<'db>(
     db: &'db dyn SpannedHirAnalysisDb,
     body: Option<Body<'db>>,
     origin: SemOrigin<'db>,

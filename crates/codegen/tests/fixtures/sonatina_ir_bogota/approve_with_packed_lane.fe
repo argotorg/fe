@@ -1,0 +1,18 @@
+use std::evm::FrameTx
+
+struct Packed { enabled: u8, reserved: u8 }
+
+fn enable(_ enabled: mut u8) -> ! uses (frame: mut FrameTx) {
+    enabled = 1
+    frame.approve_raw(1)
+}
+
+pub contract PackedAccount uses (frame: mut FrameTx) {
+    mut packed: Packed
+
+    recv {
+        _ uses (mut packed, mut frame) {
+            enable(mut packed.enabled)
+        }
+    }
+}

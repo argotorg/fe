@@ -1,0 +1,18 @@
+use std::evm::frame::{FrameEntry, Grant, SelfOrSponsored, VerifyFrame, enter_verify}
+
+struct Packed { enabled: u8, reserved: u8 }
+
+fn validate(_ v: VerifyFrame<SelfOrSponsored>, _ enabled: mut u8) -> ! {
+    v.deliver(Grant::all_if(enabled != 0))
+}
+
+pub contract PackedAccount uses (entry: FrameEntry) {
+    mut packed: Packed
+
+    recv {
+        _ uses (mut packed, entry) {
+            let v = enter_verify<SelfOrSponsored>()
+            validate(v, mut packed.enabled)
+        }
+    }
+}
