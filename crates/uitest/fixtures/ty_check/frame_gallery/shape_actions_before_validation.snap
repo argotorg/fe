@@ -7,9 +7,17 @@ error[8-0093]: const requirement is not satisfied
     ┌─ shape_actions_before_validation.fe:8:14
     │
   8 │     let _v = frame::enter_verify<ActionsFirst>()
-    │              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ condition could not be established; the predicate must be a well-formed, evaluable bool
+    │              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ constant evaluation stops at a failed assertion
     │
     ┌─ src/evm/frame.fe:532:32
     │
-532 │ uses (entry: FrameEntry) where S::WELL_FORMED
-    │                                -------------- required by this predicate
+532 │   uses (entry: FrameEntry) where S::WELL_FORMED
+    │                                  -------------- required by this predicate
+    ·
+756 │ ╭     assert!(
+757 │ │         ordered,
+758 │ │         "shape: proof frames come first, then validation frames, then actions",
+759 │ │     )
+    │ ╰─────' `assert!` evaluated to `false`
+    │
+    = assertion message: shape: proof frames come first, then validation frames, then actions

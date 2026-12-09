@@ -1,0 +1,18 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_where/requirement_shows_assertion_message.fe
+---
+error[8-0093]: const requirement is not satisfied
+   ┌─ requirement_shows_assertion_message.fe:21:5
+   │
+14 │     assert!(width > 0, "width must be positive")
+   │     -------------------------------------------- `assert!` evaluated to `false`
+   ·
+18 │ fn enter<S: Shape>() where S::VALID {}
+   │                            -------- required by this predicate
+   ·
+21 │     enter<Width<0>>()
+   │     ^^^^^^^^^^^^^^^^^ constant evaluation stops at a failed assertion
+   │
+   = assertion message: width must be positive

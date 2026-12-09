@@ -7,9 +7,17 @@ error[8-0093]: const requirement is not satisfied
     ┌─ shape_two_handler_frames.fe:8:14
     │
   8 │     let _v = frame::enter_verify<TwoHandlers>()
-    │              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ condition could not be established; the predicate must be a well-formed, evaluable bool
+    │              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ constant evaluation stops at a failed assertion
     │
     ┌─ src/evm/frame.fe:532:32
     │
-532 │ uses (entry: FrameEntry) where S::WELL_FORMED
-    │                                -------------- required by this predicate
+532 │   uses (entry: FrameEntry) where S::WELL_FORMED
+    │                                  -------------- required by this predicate
+    ·
+760 │ ╭     assert!(
+761 │ │         this_count == 1,
+762 │ │         "shape: a shape names the handler's own frame exactly once (This<..>)",
+763 │ │     )
+    │ ╰─────' `assert!` evaluated to `false`
+    │
+    = assertion message: shape: a shape names the handler's own frame exactly once (This<..>)
