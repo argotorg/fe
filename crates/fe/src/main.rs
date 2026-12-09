@@ -272,19 +272,19 @@ pub struct OptimizeArgs {
 #[derive(Debug, Clone, Args)]
 pub struct EvmTargetArgs {
     /// EVM fork with optional +EIP and -EIP suffixes, such as bogota+7906.
-    #[arg(long, value_name = "FORK", default_value = "osaka")]
-    evm_version: EvmTarget,
+    #[arg(long, value_name = "FORK")]
+    evm_version: Option<EvmTarget>,
 }
 
 impl EvmTargetArgs {
     fn resolve(&self, target: Target) -> EvmTarget {
-        if self.evm_version != EvmTarget::default() && target != Target::Evm {
+        if self.evm_version.is_some() && target != Target::Evm {
             eprintln!(
                 "Error: `--evm-version` applies to EVM code and requires `--backend sonatina`"
             );
             std::process::exit(1);
         }
-        self.evm_version
+        self.evm_version.unwrap_or_default()
     }
 }
 
