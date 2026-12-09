@@ -328,8 +328,8 @@ pub enum Command {
         #[command(flatten)]
         optimize: OptimizeArgs,
         /// Ethereum fork to compile EVM code for. A fork before `bogota` rejects
-        /// the frame transaction instructions (EIP-8141) and `SETCODEFROM`
-        /// (EIP-8298). Requires the `sonatina` backend.
+        /// the frame transaction instructions (EIP-8141) and the delegation instructions `SETCODEFROM` (EIP-8298)
+        /// and `SETSELFDELEGATE` (EIP-7851). Requires the `sonatina` backend.
         #[arg(long, value_name = "FORK", value_parser = evm_version_parser(), default_value = "osaka")]
         evm_version: EvmVersion,
         /// Output directory for artifacts.

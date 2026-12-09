@@ -1,0 +1,19 @@
+use std::evm::{Address, Ctx, FrameTx, RawOps, revert_empty}
+
+pub contract LeanMigrator uses (ctx: Ctx, raw: RawOps, frame: mut FrameTx) {
+    mut key: u256
+
+    recv {
+        #[payable]
+        _ uses (ctx, raw, mut frame, mut key) {
+            if ctx.caller() != ctx.address() || raw.calldatasize() < 64 {
+                revert_empty()
+            }
+            key = raw.calldataload(0)
+            let delegate = Address::from_word_truncate(raw.calldataload(32))
+            if !frame.set_self_delegate(delegate) {
+                revert_empty()
+            }
+        }
+    }
+}

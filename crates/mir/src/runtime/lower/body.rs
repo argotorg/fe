@@ -4048,6 +4048,15 @@ impl<'db> RmirEmitter<'db> {
                     Some(word.clone()),
                 )
             }
+            RuntimeBuiltinFuncKind::SetSelfDelegate => {
+                let [delegate] = args else { return None };
+                builtin(
+                    crate::runtime::RuntimeBuiltin::SetSelfDelegate {
+                        delegate: *delegate,
+                    },
+                    Some(word.clone()),
+                )
+            }
             RuntimeBuiltinFuncKind::BlobBaseFee => {
                 let [] = args else { return None };
                 builtin(

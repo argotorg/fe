@@ -898,6 +898,9 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
         RuntimeBuiltin::SetCodeFrom { source } => {
             format!("setcodefrom {}", format_local_id(*source))
         }
+        RuntimeBuiltin::SetSelfDelegate { delegate } => {
+            format!("setselfdelegate {}", format_local_id(*delegate))
+        }
         RuntimeBuiltin::Gas => "gas".to_string(),
         RuntimeBuiltin::CurrentCodeRegionLen => "current_code_region_len".to_string(),
         RuntimeBuiltin::CodeRegionOffset { region } => format!("code_region_offset {region:?}"),

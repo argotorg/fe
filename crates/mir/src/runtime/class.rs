@@ -452,7 +452,9 @@ fn builtin_result_class<'db>(
             verify_word_value(body, *index)?;
             Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
         }
-        RuntimeBuiltin::TxParam { param: word } | RuntimeBuiltin::SetCodeFrom { source: word } => {
+        RuntimeBuiltin::TxParam { param: word }
+        | RuntimeBuiltin::SetCodeFrom { source: word }
+        | RuntimeBuiltin::SetSelfDelegate { delegate: word } => {
             verify_word_value(body, *word)?;
             Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
         }

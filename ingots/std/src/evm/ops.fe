@@ -167,4 +167,7 @@ extern {
     /// the event index comes first here, where `framedatacopy` takes its frame
     /// index last.
     pub(ingot) unsafe fn eventdatacopy(index: u256, dest: *u8, offset: u256, len: u256)
+
+    /// Schedules a delegation update with ECDSA disabled (EIP-7851).
+    pub(ingot) fn setselfdelegate(_ delegate: u256) -> u256
 }

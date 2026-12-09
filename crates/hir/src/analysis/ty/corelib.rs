@@ -256,6 +256,7 @@ define_runtime_intrinsics! {
     EventDataCopy => (Std, ["evm", "ops", "eventdatacopy"]),
     HasClaim => (Std, ["evm", "ops", "hasclaim"]),
     SetCodeFrom => (Std, ["evm", "ops", "setcodefrom"]),
+    SetSelfDelegate => (Std, ["evm", "ops", "setselfdelegate"]),
     Gas => (Std, ["evm", "ops", "gas"]),
     Call => (Std, ["evm", "ops", "call"]),
     StaticCall => (Std, ["evm", "ops", "staticcall"]),

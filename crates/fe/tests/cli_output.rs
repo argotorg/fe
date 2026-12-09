@@ -6140,3 +6140,88 @@ fn test_cli_build_pq_wallet_needs_bogota() {
         "a failed build wrote bytecode"
     );
 }
+
+fn devnet_fixture(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/frame_tx/devnet")
+        .join(format!("{name}.fe"))
+}
+
+fn assert_devnet_runtime(name: &str, contract: &str, opcode: u8) {
+    let fixture = devnet_fixture(name);
+    let temp = tempdir().expect("tempdir");
+    let out_dir = temp.path().join("out");
+    let (output, exit_code) = run_fe_main(&[
+        "build",
+        "--evm-version",
+        "bogota",
+        "--emit",
+        "runtime-bytecode",
+        "--contract",
+        contract,
+        "--optimize",
+        "2",
+        "--out-dir",
+        out_dir.to_str().expect("UTF-8 output directory"),
+        fixture.to_str().expect("UTF-8 fixture path"),
+    ]);
+    assert_eq!(exit_code, 0, "fe build failed:\n{output}");
+    let hex = fs::read_to_string(out_dir.join(format!("{contract}.runtime.bin")))
+        .expect("runtime bytecode");
+    let runtime = hex::decode(hex.trim()).expect("hex bytecode");
+    assert_eq!(
+        evm_opcodes(&runtime)
+            .iter()
+            .filter(|&&(_, found)| found == opcode)
+            .count(),
+        1,
+        "{contract} should contain one opcode {opcode:#04x}: {hex}"
+    );
+    let snapshot_path = fixture.with_file_name(format!("{name}_runtime_bytecode"));
+    snap_test!(
+        hex.trim().to_owned(),
+        snapshot_path.to_str().expect("UTF-8 snapshot path")
+    );
+}
+
+#[test]
+fn test_cli_build_devnet_lean_account() {
+    assert_devnet_runtime("lean_account", "LeanAccount", 0xaa);
+}
+
+#[test]
+fn test_cli_build_devnet_lean_migrator() {
+    assert_devnet_runtime("lean_migrator", "LeanMigrator", 0xa7);
+}
+
+#[test]
+fn test_cli_build_devnet_paymaster() {
+    assert_devnet_runtime("paymaster", "Paymaster", 0xaa);
+}
+
+#[test]
+fn test_cli_build_setselfdelegate_needs_bogota() {
+    let fixture = devnet_fixture("lean_migrator");
+    let temp = tempdir().expect("tempdir");
+    for fork in ["osaka", "amsterdam"] {
+        let out_dir = temp.path().join(fork);
+        let (output, exit_code) = run_fe_main(&[
+            "build",
+            "--evm-version",
+            fork,
+            "--emit",
+            "runtime-bytecode",
+            "--contract",
+            "LeanMigrator",
+            "--out-dir",
+            out_dir.to_str().expect("UTF-8 output directory"),
+            fixture.to_str().expect("UTF-8 fixture path"),
+        ]);
+        assert_ne!(exit_code, 0, "SETSELFDELEGATE compiled for {fork}");
+        assert!(
+            output.contains("bogota") && output.contains("evm_set_self_delegate"),
+            "{output}"
+        );
+        assert!(!out_dir.join("LeanMigrator.runtime.bin").exists());
+    }
+}

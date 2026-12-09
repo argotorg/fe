@@ -77,9 +77,9 @@ use sonatina_ir::{
             EvmKeccak256Words, EvmLog0, EvmLog1, EvmLog2, EvmLog3, EvmLog4, EvmMalloc, EvmMcopy,
             EvmMloadBytes, EvmMsize, EvmMstore8, EvmMulMod, EvmNumber, EvmOrigin, EvmPrevRandao,
             EvmReturn, EvmReturnCode, EvmReturnDataCopy, EvmReturnDataSize, EvmRevert, EvmSdiv,
-            EvmSelfBalance, EvmSelfDestruct, EvmSetCodeFrom, EvmSignExtend, EvmSload, EvmSmod,
-            EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore, EvmTxParam,
-            EvmTxTrace, EvmUdiv, EvmUmod,
+            EvmSelfBalance, EvmSelfDestruct, EvmSetCodeFrom, EvmSetSelfDelegate, EvmSignExtend,
+            EvmSload, EvmSmod, EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload,
+            EvmTstore, EvmTxParam, EvmTxTrace, EvmUdiv, EvmUmod,
         },
         logic::{And, Bswap, Clz, Ctz, Not, Or, Xor},
     },
@@ -3407,6 +3407,16 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 let source = self.local_value(*source)?;
                 self.fb.insert_inst(
                     EvmSetCodeFrom::new(self.module.required_inst::<EvmSetCodeFrom>()?, source),
+                    Type::I256,
+                )
+            }
+            RuntimeBuiltin::SetSelfDelegate { delegate } => {
+                let delegate = self.local_value(*delegate)?;
+                self.fb.insert_inst(
+                    EvmSetSelfDelegate::new(
+                        self.module.required_inst::<EvmSetSelfDelegate>()?,
+                        delegate,
+                    ),
                     Type::I256,
                 )
             }

@@ -1514,7 +1514,7 @@ impl ContractHost for Evm {
 }
 
 // -----------------------------------------------------------------------------
-// Frame transactions and SETCODEFROM
+// Frame transactions and delegation
 // -----------------------------------------------------------------------------
 
 use super::frame::{
@@ -1596,8 +1596,8 @@ impl FrameMode {
     }
 }
 
-/// Frame transactions (EIP-8141), `SETCODEFROM` (EIP-8298) and the transaction
-/// trace (EIP-7906), all drafts of the Bogota fork as of 2026-12-05.
+/// Bogota frame transactions (EIP-8141), transaction traces (EIP-7906),
+/// `SETCODEFROM` (EIP-8298), and `SETSELFDELEGATE` (EIP-7851).
 ///
 /// This is the raw layer, one method per instruction. It is not part of
 /// `Super`: a contract declares it where it needs it. Accounts use the typed
@@ -1605,8 +1605,8 @@ impl FrameMode {
 /// reachable only where it holds.
 ///
 /// The methods need `fe build --evm-version bogota`: a build for an earlier
-/// fork fails where one is used. Every method except `set_code_from` halts
-/// outside a frame transaction.
+/// fork fails where one is used. The frame inspection and approval methods
+/// halt outside a frame transaction.
 ///
 /// An account validates a transaction in a `Verify` frame: it checks the
 /// transaction, usually through `sig_hash` and `has_claim`, and ends the
@@ -1655,10 +1655,17 @@ pub trait FrameTx: EvmCapabilitySeal {
     /// transaction as `scope` says. Reverts when the frame may not give that
     /// scope.
     fn approve(mut self, _ scope: ApprovalScope) -> !
+    /// Passes the scope word directly to `APPROVE` with empty return data.
+    /// The instruction rejects zero or any scope beyond what the frame allows.
+    fn approve_raw(mut self, _ scope: u256) -> !
     /// Records the code of `source` as the code of the current account, which
     /// replaces it at the end of the transaction (EIP-8298). Returns whether
     /// `source` is a valid source: when it is not, nothing is recorded.
     fn set_code_from(mut self, _ source: Address) -> bool
+    /// Schedules delegation to the given address with ECDSA disabled (EIP-7851).
+    /// Returns false for the zero address. Halts in a static context or without
+    /// an existing delegation indicator.
+    fn set_self_delegate(mut self, _ delegate: Address) -> bool
     /// The value `TXTRACE` returns for `param` at the entry `index`, one of the
     /// `std::evm::frame::TXTRACE_*` constants. The count parameters and the
     /// payer parameters take index 0. Halts outside an assertion frame, and
@@ -1744,8 +1751,14 @@ impl FrameTx for Evm {
     fn approve(mut self, _ scope: ApprovalScope) -> ! {
         unsafe { ops::approve(offset: ptr::null<u8>(), len: 0, scope: scope.to_word()) }
     }
+    fn approve_raw(mut self, _ scope: u256) -> ! {
+        unsafe { ops::approve(offset: ptr::null<u8>(), len: 0, scope: scope) }
+    }
     fn set_code_from(mut self, _ source: Address) -> bool {
         ops::setcodefrom(source.inner) != 0
+    }
+    fn set_self_delegate(mut self, _ delegate: Address) -> bool {
+        ops::setselfdelegate(delegate.inner) != 0
     }
     fn tx_trace(self, _ param: u256, index: u256) -> u256 {
         ops::txtrace(param: param, index: index)

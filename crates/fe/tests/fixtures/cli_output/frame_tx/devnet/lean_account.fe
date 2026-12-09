@@ -1,0 +1,35 @@
+use std::evm::{Address, Ctx, FrameTx, revert_empty}
+use std::evm::frame::{ENTRY_POINT, FRAMEPARAM_ALLOWED_SCOPE, FRAMEPARAM_MODE, LEANSPHINCS_VERIFIER}
+
+const VERIFY_MODE: u256 = 1
+
+pub contract LeanAccount uses (ctx: Ctx, frame: mut FrameTx) {
+    mut key: u256
+
+    #[payable]
+    init(initial_key: u256) uses (mut key) {
+        key = initial_key
+    }
+
+    recv {
+        #[payable]
+        _ uses (ctx, mut frame, key) {
+            if ctx.caller() != Address::new(ENTRY_POINT) {
+                return
+            }
+            let current = frame.current_frame_index()
+            if frame.frame_param(frame: current, FRAMEPARAM_MODE) != VERIFY_MODE {
+                return
+            }
+            if !frame.has_claim(
+                verifier: Address::new(LEANSPHINCS_VERIFIER),
+                key,
+                message: frame.sig_hash(),
+            ) {
+                revert_empty()
+            }
+            let allowed = frame.frame_param(frame: current, FRAMEPARAM_ALLOWED_SCOPE)
+            frame.approve_raw(allowed)
+        }
+    }
+}

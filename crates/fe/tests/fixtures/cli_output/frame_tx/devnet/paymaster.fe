@@ -1,0 +1,133 @@
+use std::evm::{Address, ApprovalScope, Call, Ctx, FrameTx, Log, RawOps, revert_empty, revert_error, wei}
+
+use std::evm::frame::ENTRY_POINT
+
+const DELAY: u256 = 43200
+
+#[error]
+pub struct NotOwner {}
+#[error]
+pub struct ZeroAddress {}
+#[error]
+pub struct InvalidProof {}
+#[error]
+pub struct NoPendingWithdrawal {}
+#[error]
+pub struct WithdrawalNotReady {}
+#[error]
+pub struct TransferFailed {}
+
+#[event]
+pub struct WithdrawalRequested {
+    #[indexed]
+    to: Address,
+    amount: u256,
+    ready_at: u256,
+}
+
+#[event]
+pub struct WithdrawalExecuted {
+    #[indexed]
+    to: Address,
+    amount: u256,
+}
+
+msg PaymasterMsg {
+    #[selector = sol("owner()")]
+    Owner -> Address,
+    #[selector = sol("pendingWithdrawalTo()")]
+    PendingWithdrawalTo -> Address,
+    #[selector = sol("pendingWithdrawalAmount()")]
+    PendingWithdrawalAmount -> u256,
+    #[selector = sol("pendingWithdrawalReadyAt()")]
+    PendingWithdrawalReadyAt -> u256,
+    #[selector = sol("secp256k1Verifier()")]
+    Secp256k1Verifier -> Address,
+    #[selector = sol("WITHDRAWAL_DELAY()")]
+    WithdrawalDelay -> u256,
+    #[selector = sol("requestWithdrawal(address,uint256)")]
+    RequestWithdrawal { to: Address, amount: u256 },
+    #[selector = sol("executeWithdrawal()")]
+    ExecuteWithdrawal,
+}
+
+pub contract Paymaster uses (ctx: Ctx, raw: RawOps, frame: mut FrameTx, log: mut Log, call: mut Call) {
+    mut owner: Address
+    mut pending_to: Address
+    mut pending_amount: u256
+    mut pending_ready_at: u256
+    verifier: Address
+
+    #[payable]
+    init(owner_: Address, verifier_: Address) uses (mut owner, mut verifier) {
+        if owner_ == Address::zero() || verifier_ == Address::zero() {
+            revert_error(ZeroAddress {})
+        }
+        owner = owner_
+        verifier = verifier_
+    }
+
+    recv PaymasterMsg {
+        Owner {} -> Address uses (owner) { owner }
+        PendingWithdrawalTo {} -> Address uses (pending_to) { pending_to }
+        PendingWithdrawalAmount {} -> u256 uses (pending_amount) { pending_amount }
+        PendingWithdrawalReadyAt {} -> u256 uses (pending_ready_at) { pending_ready_at }
+        Secp256k1Verifier {} -> Address uses (verifier) { verifier }
+        WithdrawalDelay {} -> u256 { DELAY }
+
+        RequestWithdrawal { to, amount } uses (ctx, mut log, owner, mut pending_to, mut pending_amount, mut pending_ready_at) {
+            if ctx.caller() != owner {
+                revert_error(NotOwner {})
+            }
+            if to == Address::zero() {
+                revert_error(ZeroAddress {})
+            }
+            let ready_at = ctx.timestamp().as_seconds() + DELAY
+            pending_to = to
+            pending_amount = amount
+            pending_ready_at = ready_at
+            log.emit(WithdrawalRequested { to, amount, ready_at })
+        }
+
+        ExecuteWithdrawal {} uses (ctx, mut log, mut call, owner, mut pending_to, mut pending_amount, mut pending_ready_at) {
+            if ctx.caller() != owner {
+                revert_error(NotOwner {})
+            }
+            let to = pending_to
+            let amount = pending_amount
+            let ready_at = pending_ready_at
+            if ready_at == 0 {
+                revert_error(NoPendingWithdrawal {})
+            }
+            if ctx.timestamp().as_seconds() < ready_at {
+                revert_error(WithdrawalNotReady {})
+            }
+            pending_to = Address::zero()
+            pending_amount = 0
+            pending_ready_at = 0
+            if !call.send_value(addr: to, gas: ctx.gas(), value: wei(amount)).success() {
+                revert_error(TransferFailed {})
+            }
+            log.emit(WithdrawalExecuted { to, amount })
+        }
+    }
+
+    recv {
+        #[payable]
+        _ uses (ctx, raw, mut frame, owner, verifier) {
+            if raw.calldatasize() != 0 {
+                revert_empty()
+            }
+            if ctx.value().as_wei() != 0 {
+                return
+            }
+            if ctx.caller() != Address::new(ENTRY_POINT) {
+                revert_empty()
+            }
+            if !frame.has_claim(verifier: verifier, key: owner.word(), message: frame.sig_hash()) {
+                revert_error(InvalidProof {})
+            }
+            frame.approve(ApprovalScope::Payment)
+        }
+    }
+}

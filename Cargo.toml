@@ -65,19 +65,18 @@ sonatina-wasm = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5
 sonatina-verifier = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
 sonatina-sp1 = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
 
-# Draft arrangement: build against the Sonatina draft branch that adds the
-# Bogota (EIP-8141, EIP-8298) instructions. To be replaced by a revision bump
-# of the pinned Sonatina once the draft is published.
+# Use the local Sonatina worktree for the Bogota draft instructions until a
+# published revision is available.
 [patch."https://github.com/sbillig/sonatina"]
-sonatina-ir = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
-sonatina-triple = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
-sonatina-codegen = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
-sonatina-cranelift = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
-sonatina-wasm = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
-sonatina-verifier = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
-sonatina-sp1 = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
-sonatina-macros = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
-sonatina-parser = { git = "https://github.com/micahscopes/sonatina", rev = "362584f48868084b39f31d6b9bbf849f2a73afc2" }
+sonatina-ir = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/ir" }
+sonatina-triple = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/triple" }
+sonatina-codegen = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/codegen" }
+sonatina-cranelift = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/cranelift" }
+sonatina-wasm = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/wasm" }
+sonatina-verifier = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/verifier" }
+sonatina-sp1 = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/sp1" }
+sonatina-macros = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/macros" }
+sonatina-parser = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/parser" }
 
 [profile.dev]
 # Set to 0 to make the build faster and debugging more difficult.
