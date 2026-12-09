@@ -1,0 +1,1 @@
+Select the EVM fork and optional proposals with `--evm-version` on `fe build`, `fe check`, and `fe test`. Calls to unavailable instructions report their source location and the target that enables the instruction.
