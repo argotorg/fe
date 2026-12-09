@@ -3931,6 +3931,14 @@ fn test_fe_test(fixture: Fixture<&str>) {
         "fe test failed for {path}:\n{output}\n\nTo reproduce:\n  cargo run --bin fe -- test --jobs 1 {path}",
         path = fixture.path(),
     );
+    if matches!(
+        Path::new(fixture.path())
+            .file_stem()
+            .and_then(|stem| stem.to_str()),
+        Some("frame_laws" | "frame_policy_unit" | "frame_self_call")
+    ) {
+        snap_test!(output, fixture.path());
+    }
 }
 
 #[cfg(any(feature = "wasm", all(feature = "cranelift", native_host)))]
