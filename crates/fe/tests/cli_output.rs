@@ -6128,7 +6128,7 @@ fn test_cli_eip_documentation_matches_proposals() {
         )
         .unwrap();
     }
-    let cli = include_str!("../../../CLI.md");
+    let cli = include_str!("../../../CLI.md").replace("\r\n", "\n");
     assert!(
         cli.contains(&table),
         "expected the following proposal table in CLI.md:\n{table}"
