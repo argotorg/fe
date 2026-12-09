@@ -157,7 +157,9 @@ fn emit_observable_package_trace_facts(
             &owner,
             &bytecode,
             &sonatina_facts,
-            common::InputDb::compilation_settings(db).evm_version(db),
+            common::InputDb::compilation_settings(db)
+                .evm_target(db)
+                .version(),
         )?;
         facts.extend(sonatina_facts);
         facts.extend(observed);

@@ -1,7 +1,7 @@
 // An account that checks the outcome of a frame transaction in an assertion
 // frame (EIP-7906, draft). It returns the number of events the transaction
 // emitted so far, or the first word of the data of an event. Building it needs
-// `--evm-version bogota`.
+// `--evm-version bogota+7906`.
 use core::ptr::MemBuffer
 use std::evm::FrameTx
 use std::evm::frame::TXTRACE_EVENT_COUNT

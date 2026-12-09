@@ -1,0 +1,20 @@
+use std::evm::{Create, Evm, Wei, FrameTx}
+
+msg ProbeMsg {
+    #[selector = sol("run()")]
+    Run -> u256,
+}
+
+pub contract Probe uses (frame: mut FrameTx) {
+    recv ProbeMsg {
+        Run -> u256 uses (frame) {
+            frame.tx_trace(0x11, index: 0)
+        }
+    }
+}
+
+// Deployment places the runtime in the harness without executing a trace instruction.
+#[test]
+fn deploys_trace_probe() uses (evm: mut Evm) {
+    let _ = evm.create2<Probe>(value: Wei::zero(), args: (), salt: 0)
+}

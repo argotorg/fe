@@ -26,11 +26,10 @@ use std::sync::OnceLock;
 use build::{NativeLink, build};
 use camino::Utf8PathBuf;
 use check::check;
-use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, value_parser};
 use colored::Colorize;
 use common::InputDb;
-use common::compilation::{EvmVersion, Platform, Target};
+use common::compilation::{EvmTarget, Platform, Target};
 use driver::DriverDataBase;
 use driver::project_target::{TargetConflict, project_target};
 use fmt as fe_fmt;
@@ -270,11 +269,23 @@ pub struct OptimizeArgs {
     optimize: Option<String>,
 }
 
-/// Parses the name of an EVM fork, listing the known ones in the help and in
-/// the error for an unknown name.
-fn evm_version_parser() -> impl TypedValueParser<Value = EvmVersion> {
-    PossibleValuesParser::new(EvmVersion::ALL.map(EvmVersion::name))
-        .map(|name| EvmVersion::parse(&name).expect("a possible value names an EVM version"))
+#[derive(Debug, Clone, Args)]
+pub struct EvmTargetArgs {
+    /// EVM fork with optional +EIP and -EIP suffixes, such as bogota+7906.
+    #[arg(long, value_name = "FORK", default_value = "osaka")]
+    evm_version: EvmTarget,
+}
+
+impl EvmTargetArgs {
+    fn resolve(&self, target: Target) -> EvmTarget {
+        if self.evm_version != EvmTarget::default() && target != Target::Evm {
+            eprintln!(
+                "Error: `--evm-version` applies to EVM code and requires `--backend sonatina`"
+            );
+            std::process::exit(1);
+        }
+        self.evm_version
+    }
 }
 
 impl OptimizeArgs {
@@ -327,11 +338,8 @@ pub enum Command {
         backend: Option<BuildBackend>,
         #[command(flatten)]
         optimize: OptimizeArgs,
-        /// Ethereum fork to compile EVM code for. A fork before `bogota` rejects
-        /// the frame transaction instructions (EIP-8141) and the delegation instructions `SETCODEFROM` (EIP-8298)
-        /// and `SETSELFDELEGATE` (EIP-7851). Requires the `sonatina` backend.
-        #[arg(long, value_name = "FORK", value_parser = evm_version_parser(), default_value = "osaka")]
-        evm_version: EvmVersion,
+        #[command(flatten)]
+        evm: EvmTargetArgs,
         /// Output directory for artifacts.
         #[arg(long)]
         out_dir: Option<Utf8PathBuf>,
@@ -457,6 +465,8 @@ pub enum Command {
     },
     /// Run Fe tests in a file or directory.
     Test {
+        #[command(flatten)]
+        evm: EvmTargetArgs,
         /// Execution backend for tests. Defaults to the one for the `target` in
         /// `fe.toml`, or `sonatina`.
         #[arg(long, value_enum)]
@@ -866,7 +876,7 @@ pub fn run(opts: &Options) {
             contract,
             backend,
             optimize,
-            evm_version,
+            evm,
             out_dir,
             profile,
             emit,
@@ -904,12 +914,7 @@ pub fn run(opts: &Options) {
                 );
                 return;
             }
-            if *evm_version != EvmVersion::default() && backend.target() != Target::Evm {
-                eprintln!(
-                    "Error: `--evm-version` applies to EVM code and requires `--backend sonatina`"
-                );
-                std::process::exit(1);
-            }
+            let evm_target = evm.resolve(backend.target());
             let opt_level = match effective_opt_level(optimize.as_deref()) {
                 Ok(level) => level,
                 Err(err) => {
@@ -924,7 +929,7 @@ pub fn run(opts: &Options) {
                 contract.as_deref(),
                 backend,
                 opt_level,
-                *evm_version,
+                evm_target,
                 &emit,
                 NativeLink {
                     paths: link,
@@ -1015,6 +1020,7 @@ pub fn run(opts: &Options) {
             run_fmt(path.as_ref(), *check);
         }
         Command::Test {
+            evm,
             backend,
             native_timeout_secs,
             native_output_limit_kib,
@@ -1057,6 +1063,7 @@ pub fn run(opts: &Options) {
                 paths.clone()
             };
             let backend = resolve_test_backend(*backend, &paths, ingot.as_deref());
+            let evm_target = evm.resolve(backend.target());
             match test::run_tests(
                 &paths,
                 ingot.as_deref(),
@@ -1067,6 +1074,7 @@ pub fn run(opts: &Options) {
                 profile,
                 opt_level,
                 backend,
+                evm_target,
                 *native_timeout_secs,
                 *native_output_limit_kib,
                 emit,

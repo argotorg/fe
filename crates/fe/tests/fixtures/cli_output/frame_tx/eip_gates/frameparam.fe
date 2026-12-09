@@ -1,0 +1,14 @@
+use std::evm::FrameTx
+
+msg ProbeMsg {
+    #[selector = sol("run()")]
+    Run -> u256,
+}
+
+pub contract Probe uses (frame: mut FrameTx) {
+    recv ProbeMsg {
+        Run -> u256 uses (frame) {
+            frame.frame_param(frame: 0, 2)
+        }
+    }
+}
