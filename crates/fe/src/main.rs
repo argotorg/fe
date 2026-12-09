@@ -398,6 +398,8 @@ pub enum Command {
         /// `sonatina`.
         #[arg(long, value_enum)]
         backend: Option<BuildBackend>,
+        #[command(flatten)]
+        evm: EvmTargetArgs,
         /// Compilation profile to use when resolving profile-aware config.
         #[arg(long, default_value = "dev", value_name = "PROFILE")]
         profile: String,
@@ -948,6 +950,7 @@ pub fn run(opts: &Options) {
             ingot,
             standalone,
             backend,
+            evm,
             profile,
             dump_mir,
             report,
@@ -955,11 +958,13 @@ pub fn run(opts: &Options) {
             report_failed_only,
             recovery_mode,
         } => {
+            let backend = resolve_backend(*backend, path, ingot.as_deref(), *standalone);
             match check(
                 path,
                 ingot.as_deref(),
                 *standalone,
-                resolve_backend(*backend, path, ingot.as_deref(), *standalone),
+                backend,
+                evm.resolve(backend.target()),
                 profile,
                 *dump_mir,
                 (*report).then_some(report_out),

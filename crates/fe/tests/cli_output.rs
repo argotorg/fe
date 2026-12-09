@@ -6010,9 +6010,26 @@ fn test_cli_eip_intrinsics(fixture: Fixture<&str>) {
     let runtime_hex = fs::read_to_string(runtime_path).expect("read runtime bytecode");
     let runtime = hex::decode(runtime_hex.trim()).expect("runtime bytecode is hex");
     let opcodes = evm_opcodes(&runtime);
-    let count = |opcode| opcodes.iter().filter(|&&(_, found)| found == opcode).count();
-    assert_eq!(count(opcode), 1, "expected one {instruction}: {runtime_hex}");
+    let count = |opcode| {
+        opcodes
+            .iter()
+            .filter(|&&(_, found)| found == opcode)
+            .count()
+    };
+    assert_eq!(
+        count(opcode),
+        1,
+        "expected one {instruction}: {runtime_hex}"
+    );
     assert_eq!(count(0xa7), usize::from(opcode == 0xa7), "{runtime_hex}");
+    let (checked, exit_code) = run_fe_main(&["check", "--evm-version", disabled, fixture.path()]);
+    assert_eq!(exit_code, 1, "{checked}");
+    assert!(
+        checked.contains("instruction unavailable") && checked.contains("--evm-version"),
+        "{checked}"
+    );
+    let (checked, exit_code) = run_fe_main(&["check", "--evm-version", enabled, fixture.path()]);
+    assert_eq!(exit_code, 0, "{checked}");
     snap_test!(output, fixture.path());
 }
 
@@ -6035,7 +6052,7 @@ fn test_cli_eip_test_uses_proposal_selection() {
 
 #[test]
 fn test_cli_eip_validation_and_help() {
-    for subcommand in ["build", "test"] {
+    for subcommand in ["build", "check", "test"] {
         for (target, message) in [
             (
                 "bogota+8298",
@@ -6406,7 +6423,7 @@ fn test_cli_build_setselfdelegate_needs_bogota() {
         ]);
         assert_ne!(exit_code, 0, "SETSELFDELEGATE compiled for {fork}");
         assert!(
-            output.contains("bogota") && output.contains("evm_set_self_delegate"),
+            output.contains("--evm-version bogota") && output.contains("`set_self_delegate`"),
             "{output}"
         );
         assert!(!out_dir.join("LeanMigrator.runtime.bin").exists());
