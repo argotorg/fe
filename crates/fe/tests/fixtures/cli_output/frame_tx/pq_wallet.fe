@@ -10,19 +10,40 @@
 // data. Build with `fe build --evm-version bogota`.
 use core::abi::ByteSource
 use std::abi::Bytes32
-use std::evm::{CallData, Ctx, revert_empty}
+use std::evm::{CallData, Ctx, Evm, Wei, is_error, revert_empty, wei}
 use std::evm::frame
 use std::evm::frame::{
     FrameEntry,
     Grant,
     LeanSphincs,
     Msg,
+    NotInFrame,
+    NotSelfCall,
     SelfOrSponsored,
     SelfCall,
     SphincsKey,
     TxView,
     VerifyFrame,
     proves,
+}
+
+#[test(balance = 100)]
+fn ordinary_calls_cannot_validate_or_rotate() uses (evm: mut Evm) {
+    let addr = evm.create2<PqWallet>(value: Wei::zero(), args: (42,), salt: 0)
+    let validation = evm.try_call(addr, gas: 100000, value: Wei::zero(), message: WalletMsg::Validate {})
+    assert!(!validation.success())
+    assert!(is_error<NotInFrame>(validation.returndata()))
+
+    let rotation = evm.try_call(
+        addr, gas: 100000, value: Wei::zero(), message: WalletMsg::Rotate { key: Bytes32 { val: 7 } },
+    )
+    assert!(!rotation.success())
+    assert!(is_error<NotSelfCall>(rotation.returndata()))
+
+    let transfer = evm.try_call_raw(addr, gas: 100000, value: wei(5), args: core::ptr::MemSpan::empty())
+    assert!(transfer.success())
+    assert!(transfer.returndata_len() == 0)
+    assert!(evm.balance(addr).as_wei() == 5)
 }
 
 msg WalletMsg {

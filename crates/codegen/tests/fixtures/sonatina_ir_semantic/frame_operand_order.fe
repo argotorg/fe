@@ -1,0 +1,32 @@
+use core::ptr::MemBuffer
+use std::evm::FrameTx
+use std::evm::frame::FRAMEPARAM_MODE
+
+msg Query {
+    #[selector = sol("frameMode()")]
+    Mode -> u256,
+    #[selector = sol("copyFrame()")]
+    CopyFrame -> u256,
+    #[selector = sol("copyEvent()")]
+    CopyEvent -> u256,
+}
+
+pub contract FrameQueries uses (frame: mut FrameTx) {
+    recv Query {
+        Mode -> u256 uses (frame) {
+            frame.frame_param(frame: 7, FRAMEPARAM_MODE)
+        }
+
+        CopyFrame -> u256 uses (mut frame) {
+            var data = MemBuffer::new(64)
+            frame.frame_data_copy(frame: 7, dest: mut data, dest_offset: 11, src_offset: 5, len: 32)
+            data.read_word(11)
+        }
+
+        CopyEvent -> u256 uses (mut frame) {
+            var data = MemBuffer::new(64)
+            frame.event_data_copy(event: 9, dest: mut data, dest_offset: 17, src_offset: 13, len: 33)
+            data.read_word(17)
+        }
+    }
+}

@@ -299,6 +299,16 @@ fn bogota_wallet_contains_the_validation_path() {
 }
 
 #[test]
+fn wallet_ordinary_calls_run_on_osaka() {
+    let fixture = frame_tx_fixture("pq_wallet.fe");
+    let (output, code) = run_fe_main(&[
+        "test", "--jobs", "1", "--evm-version", "bogota", fixture.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("1 passed; 0 failed"), "{output}");
+}
+
+#[test]
 fn bogota_devnet_contracts_emit_the_selected_instruction() {
     for (fixture, contract, opcode) in [
         ("devnet/lean_account.fe", "LeanAccount", op::APPROVE),
