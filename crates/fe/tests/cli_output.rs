@@ -6009,12 +6009,10 @@ fn test_cli_eip_intrinsics(fixture: Fixture<&str>) {
     assert_eq!(exit_code, 0, "expected a successful build:\n{accepted}");
     let runtime_hex = fs::read_to_string(runtime_path).expect("read runtime bytecode");
     let runtime = hex::decode(runtime_hex.trim()).expect("runtime bytecode is hex");
-    assert!(
-        evm_opcodes(&runtime)
-            .iter()
-            .any(|&(_, found)| found == opcode),
-        "runtime is missing {instruction}: {runtime_hex}"
-    );
+    let opcodes = evm_opcodes(&runtime);
+    let count = |opcode| opcodes.iter().filter(|&&(_, found)| found == opcode).count();
+    assert_eq!(count(opcode), 1, "expected one {instruction}: {runtime_hex}");
+    assert_eq!(count(0xa7), usize::from(opcode == 0xa7), "{runtime_hex}");
     snap_test!(output, fixture.path());
 }
 
