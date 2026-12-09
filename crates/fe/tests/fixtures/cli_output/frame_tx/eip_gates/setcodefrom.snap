@@ -1,9 +1,0 @@
----
-source: crates/fe/tests/cli_output.rs
-expression: output
-input_file: tests/fixtures/cli_output/frame_tx/eip_gates/setcodefrom.fe
----
-=== STDERR ===
-Error: Failed to compile Sonatina bytecode: unsupported: SETCODEFROM requires EIP-8298; use --evm-version bogota-7851+8298
-
-=== EXIT CODE: 1 ===

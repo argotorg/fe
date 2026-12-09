@@ -1,9 +1,0 @@
----
-source: crates/fe/tests/cli_output.rs
-expression: output
-input_file: tests/fixtures/cli_output/frame_tx/eip_gates/eventdatacopy.fe
----
-=== STDERR ===
-Error: Failed to compile Sonatina bytecode: unsupported: EVENTDATACOPY requires EIP-7906; use --evm-version bogota+7906
-
-=== EXIT CODE: 1 ===
