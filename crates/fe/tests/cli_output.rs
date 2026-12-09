@@ -6209,7 +6209,7 @@ fn test_cli_build_evm_version_bogota_emits_transaction_trace_opcodes() {
             "runtime bytecode should hold one {name} ({opcode:#x}): {runtime_hex}"
         );
     }
-    // `tx_trace(TXTRACE_EVENT_COUNT, index: 0)`: the index 0 is pushed first and
+    // `tx_trace(TXTRACE_EVENTS_COUNT, index: 0)`: the index 0 is pushed first and
     // the parameter 0x11 last, so the parameter is on top of the stack.
     let trace_args = [0x5f, 0x60, 0x11, 0xb6];
     assert!(

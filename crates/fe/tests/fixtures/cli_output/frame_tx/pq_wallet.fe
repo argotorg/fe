@@ -1,4 +1,4 @@
-// Account (a): one post-quantum key. Validation approves exactly the scope the
+// A wallet with one post-quantum key. Validation approves exactly the scope the
 // frame requested when the owner's leanSPHINCS key signed the transaction's
 // signature hash; `rotate` replaces the key and runs only when the account
 // calls itself. Validation is the entry `validate()` and also the empty call
@@ -21,6 +21,7 @@ use std::evm::frame::{
     SelfCall,
     SphincsKey,
     TxView,
+    VerifyFrame,
     proves,
 }
 
@@ -40,6 +41,13 @@ fn rotate_key(_ authorization: own SelfCall, _ key: Bytes32, _ stored_key: mut u
     stored_key = key.val
 }
 
+fn approve_owner(_ v: own VerifyFrame<SelfOrSponsored>, _ key: u256) -> ! {
+    let grant = with (TxView = v) {
+        Grant::all_if(owner_signed(SphincsKey { word: key }))
+    }
+    v.deliver(grant)
+}
+
 pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
     mut pk: u256,
 
@@ -48,10 +56,7 @@ pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
     recv WalletMsg {
         Validate {} uses (pk, entry) {
             let v = frame::enter_verify<SelfOrSponsored>()
-            let g = with (TxView = v) {
-                Grant::all_if(owner_signed(SphincsKey { word: pk }))
-            }
-            v.deliver(g)
+            approve_owner(v, pk)
         }
 
         Rotate { key } uses (mut pk, ctx) {
@@ -63,19 +68,15 @@ pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
         /// Empty call data validates in a VERIFY frame and is a plain transfer
         /// of ether anywhere else, with any value. The fallback arm also
         /// receives call data shorter than a selector and unknown selectors;
-        /// those revert without data, as before.
+        /// those revert without data.
         #[payable]
         _ uses (pk, entry) {
             if CallData::new().size() != 0 {
                 revert_empty()
             }
             if frame::in_verify_frame() {
-                // The body of `Validate`, which reads the key only after the entry checks.
                 let v = frame::enter_verify<SelfOrSponsored>()
-                let g = with (TxView = v) {
-                    Grant::all_if(owner_signed(SphincsKey { word: pk }))
-                }
-                v.deliver(g)
+                approve_owner(v, pk)
             }
         }
     }

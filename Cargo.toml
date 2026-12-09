@@ -65,8 +65,7 @@ sonatina-wasm = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5
 sonatina-verifier = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
 sonatina-sp1 = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
 
-# Use the local Sonatina worktree for the Bogota draft instructions until a
-# published revision is available.
+# Pin the Sonatina revision that implements the Bogota instructions.
 [patch."https://github.com/sbillig/sonatina"]
 sonatina-ir = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
 sonatina-triple = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }

@@ -1532,14 +1532,9 @@ impl ContractHost for Evm {
 
 /// Bogota frame transactions (EIP-8141) and transaction traces (EIP-7906).
 ///
-/// This is the raw layer, one method per instruction. It is not part of
-/// `Super`: a contract declares it where it needs it. Accounts use the typed
-/// layer in `std::evm::frame`, whose contexts make a frame instruction
-/// reachable only where it holds.
-///
-/// The methods need `fe build --evm-version bogota`: a build for an earlier
-/// fork fails where one is used. The frame inspection and approval methods
-/// halt outside a frame transaction.
+/// Contracts declare this effect where they need raw frame instructions.
+/// The frame inspection and approval methods require EIP-8141 and halt
+/// outside a frame transaction. The trace methods require EIP-7906.
 ///
 /// An account validates a transaction in a `Verify` frame: it checks the
 /// transaction, usually through `sig_hash` and `has_claim`, and ends the
