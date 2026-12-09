@@ -64,45 +64,25 @@ pub const FRAMEPARAM_STATE_GAS_USED: u256 = 0x0b
 // and the events, each by index. The count parameters and the payer parameters
 // take index 0. The words of a `before` and an `after` parameter compare the
 // value at the start of the transaction with the value now.
-/// The number of accounts whose balance changed.
 pub const TXTRACE_BALANCES_CHANGED: u256 = 0x00
-/// The number of slots whose value changed.
 pub const TXTRACE_SLOTS_CHANGED: u256 = 0x01
-/// The number of accounts whose code hash changed.
 pub const TXTRACE_CODES_CHANGED: u256 = 0x02
-/// The number of accounts whose nonce changed.
 pub const TXTRACE_NONCES_CHANGED: u256 = 0x03
-/// The address of a balance entry.
 pub const TXTRACE_BALANCE_ADDRESS: u256 = 0x04
-/// The balance of a balance entry's address before the transaction.
 pub const TXTRACE_BALANCE_BEFORE: u256 = 0x05
-/// The balance of a balance entry's address now.
 pub const TXTRACE_BALANCE_AFTER: u256 = 0x06
-/// The address of a slot entry.
 pub const TXTRACE_SLOT_ADDRESS: u256 = 0x07
-/// The value of a slot entry before the transaction.
 pub const TXTRACE_SLOT_BEFORE: u256 = 0x08
-/// The value of a slot entry now.
 pub const TXTRACE_SLOT_AFTER: u256 = 0x09
-/// The key of a slot entry.
 pub const TXTRACE_SLOT_KEY: u256 = 0x0a
-/// The address of a code entry.
 pub const TXTRACE_CODE_ADDRESS: u256 = 0x0b
-/// The code hash of a code entry's address before the transaction.
 pub const TXTRACE_CODE_BEFORE: u256 = 0x0c
-/// The code hash of a code entry's address now.
 pub const TXTRACE_CODE_AFTER: u256 = 0x0d
-/// The address of a nonce entry.
 pub const TXTRACE_NONCE_ADDRESS: u256 = 0x0e
-/// The nonce of a nonce entry's address before the transaction.
 pub const TXTRACE_NONCE_BEFORE: u256 = 0x0f
-/// The nonce of a nonce entry's address now.
 pub const TXTRACE_NONCE_AFTER: u256 = 0x10
-/// The number of events of the frames that completed.
 pub const TXTRACE_EVENTS_COUNT: u256 = 0x11
-/// The address that emitted an event.
 pub const TXTRACE_EVENT_ADDRESS: u256 = 0x12
-/// The number of topics of an event.
 pub const TXTRACE_EVENT_TOPIC_COUNT: u256 = 0x13
 /// The first topic of an event. Halts when the event has no such topic.
 pub const TXTRACE_EVENT_TOPIC0: u256 = 0x14
@@ -112,12 +92,9 @@ pub const TXTRACE_EVENT_TOPIC1: u256 = 0x15
 pub const TXTRACE_EVENT_TOPIC2: u256 = 0x16
 /// The fourth topic of an event. Halts when the event has no such topic.
 pub const TXTRACE_EVENT_TOPIC3: u256 = 0x17
-/// The length in bytes of the data of an event.
 pub const TXTRACE_EVENT_DATA_LEN: u256 = 0x18
-/// The escrow of the payer: the most the transaction can cost.
 pub const TXTRACE_GAS_PRE_CHARGE: u256 = 0x19
-/// The account that pays for the transaction, or 0 before any frame approved
-/// payment.
+/// The address charged the gas pre-charge.
 pub const TXTRACE_GAS_PAYER: u256 = 0x1a
 
 // -----------------------------------------------------------------------------
@@ -294,8 +271,8 @@ impl Grant {
 
     /// The scope word `APPROVE` takes: payment is 1, execution is 2.
     pub const fn scope(self) -> u256 {
-        let e: u256 = if self.exec { APPROVE_EXECUTION } else { 0 }
-        let p: u256 = if self.pay { APPROVE_PAYMENT } else { 0 }
+        let e: u256 = if self.exec { APPROVE_EXECUTION } else { APPROVE_NONE }
+        let p: u256 = if self.pay { APPROVE_PAYMENT } else { APPROVE_NONE }
         e | p
     }
 
@@ -318,7 +295,7 @@ impl Grant {
 /// that asked for no scope is always rejected.
 pub fn approved_scope(requested: Grant, granted: Grant) -> u256 {
     let r = requested.scope()
-    if r != 0 && granted.covers(requested) {
+    if r != APPROVE_NONE && granted.covers(requested) {
         r
     } else {
         0
@@ -590,7 +567,7 @@ impl<S> VerifyFrame<S> {
     /// the frame asked for no scope.
     pub fn deliver(own self, _ granted: Grant) -> ! {
         let scope = approved_scope(requested: self.requested, granted)
-        if scope != 0 {
+        if scope != APPROVE_NONE {
             unsafe {
                 ops::approve_verify(offset: ptr::null<u8>(), len: 0, scope)
             }
@@ -684,6 +661,10 @@ impl RequestedScope for ExecPay {
     const SCOPE: u256 = APPROVE_BOTH
 }
 
+pub const PHASE_PROOFS: u256 = 0
+pub const PHASE_VALIDATION: u256 = 1
+pub const PHASE_ACTIONS: u256 = 2
+
 /// A part of a frame list. The constants describe it for the well-formedness
 /// rules of `shape_check`; `take` matches it against the transaction.
 pub trait Slot {
@@ -739,8 +720,8 @@ pub struct Whole<S> {}
 pub struct Either<A, B> {}
 
 impl Slot for Proofs {
-    const PHASE_MIN: u256 = 0
-    const PHASE_MAX: u256 = 0
+    const PHASE_MIN: u256 = PHASE_PROOFS
+    const PHASE_MAX: u256 = PHASE_PROOFS
     const ORDERED: bool = true
     const THIS_COUNT: u256 = 0
     const APPROVES: u256 = 0
@@ -758,8 +739,8 @@ impl Slot for Proofs {
 }
 
 impl<R: RequestedScope> Slot for This<R> {
-    const PHASE_MIN: u256 = 1
-    const PHASE_MAX: u256 = 1
+    const PHASE_MIN: u256 = PHASE_VALIDATION
+    const PHASE_MAX: u256 = PHASE_VALIDATION
     const ORDERED: bool = true
     const THIS_COUNT: u256 = 1
     const APPROVES: u256 = R::SCOPE
@@ -780,8 +761,8 @@ impl<R: RequestedScope> Slot for This<R> {
 }
 
 impl Slot for Payer {
-    const PHASE_MIN: u256 = 1
-    const PHASE_MAX: u256 = 1
+    const PHASE_MIN: u256 = PHASE_VALIDATION
+    const PHASE_MAX: u256 = PHASE_VALIDATION
     const ORDERED: bool = true
     const THIS_COUNT: u256 = 0
     const APPROVES: u256 = APPROVE_PAYMENT
@@ -801,8 +782,8 @@ impl Slot for Payer {
 }
 
 impl Slot for Body {
-    const PHASE_MIN: u256 = 2
-    const PHASE_MAX: u256 = 2
+    const PHASE_MIN: u256 = PHASE_ACTIONS
+    const PHASE_MAX: u256 = PHASE_ACTIONS
     const ORDERED: bool = true
     const THIS_COUNT: u256 = 0
     const APPROVES: u256 = 0

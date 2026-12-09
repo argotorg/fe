@@ -1,7 +1,6 @@
+// Validates a leanSPHINCS claim and approves the requested scope.
 use std::evm::{Address, Ctx, FrameTx, revert_empty}
-use std::evm::frame::{ENTRY_POINT, FRAMEPARAM_ALLOWED_SCOPE, FRAMEPARAM_MODE, LEANSPHINCS_VERIFIER}
-
-const VERIFY_MODE: u256 = 1
+use std::evm::frame::{ENTRY_POINT, FRAMEPARAM_ALLOWED_SCOPE, FRAMEPARAM_MODE, FRAME_MODE_VERIFY, LEANSPHINCS_VERIFIER}
 
 pub contract LeanAccount uses (ctx: Ctx, frame: mut FrameTx) {
     mut key: u256
@@ -18,7 +17,7 @@ pub contract LeanAccount uses (ctx: Ctx, frame: mut FrameTx) {
                 return
             }
             let current = frame.current_frame_index()
-            if frame.frame_param(frame: current, FRAMEPARAM_MODE) != VERIFY_MODE {
+            if frame.frame_param(frame: current, FRAMEPARAM_MODE) != FRAME_MODE_VERIFY {
                 return
             }
             if !frame.has_claim(

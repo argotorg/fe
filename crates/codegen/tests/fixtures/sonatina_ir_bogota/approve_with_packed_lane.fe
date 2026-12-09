@@ -1,10 +1,11 @@
 use std::evm::FrameTx
+use std::evm::frame::APPROVE_PAYMENT
 
 struct Packed { enabled: u8, reserved: u8 }
 
 fn enable(_ enabled: mut u8) -> ! uses (frame: mut FrameTx) {
     enabled = 1
-    frame.approve_raw(1)
+    frame.approve_raw(APPROVE_PAYMENT)
 }
 
 pub contract PackedAccount uses (frame: mut FrameTx) {
