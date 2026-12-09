@@ -4230,7 +4230,7 @@ impl<'db> RmirEmitter<'db> {
                     len: *len,
                 })
             }
-            RuntimeBuiltinFuncKind::Approve => {
+            RuntimeBuiltinFuncKind::Approve | RuntimeBuiltinFuncKind::ApproveVerify => {
                 let [offset, len, scope] = args else {
                     return None;
                 };
@@ -4238,6 +4238,7 @@ impl<'db> RmirEmitter<'db> {
                     offset: *offset,
                     len: *len,
                     scope: *scope,
+                    verify_only: kind == RuntimeBuiltinFuncKind::ApproveVerify,
                 })
             }
             RuntimeBuiltinFuncKind::SelfDestruct => {

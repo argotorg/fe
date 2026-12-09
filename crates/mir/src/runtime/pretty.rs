@@ -636,7 +636,9 @@ fn format_terminator<'db>(db: &'db dyn MirDb, term: &RTerminator<'db>) -> String
             format_local_id(*offset),
             format_local_id(*len)
         ),
-        RTerminator::Approve { offset, len, scope } => format!(
+        RTerminator::Approve {
+            offset, len, scope, ..
+        } => format!(
             "approve {}, {}, {}",
             format_local_id(*offset),
             format_local_id(*len),

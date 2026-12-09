@@ -1975,6 +1975,7 @@ impl<'db> SemanticInstance<'db> {
             || matches!(
                 kind,
                 RuntimeBuiltinFuncKind::Approve
+                    | RuntimeBuiltinFuncKind::ApproveVerify
                     | RuntimeBuiltinFuncKind::ReturnData
                     | RuntimeBuiltinFuncKind::Revert
                     | RuntimeBuiltinFuncKind::RevertEmpty
@@ -2031,7 +2032,7 @@ fn unavailable_evm_instruction<'db>(
             FrameDataCopy => "evm_frame_data_copy",
             FrameParam => "evm_frame_param",
             HasClaim => "evm_has_claim",
-            Approve => "evm_approve",
+            Approve | ApproveVerify => "evm_approve",
             SetSelfDelegate => "evm_set_self_delegate",
             SetCodeFrom => "evm_set_code_from",
             TxTrace => "evm_tx_trace",

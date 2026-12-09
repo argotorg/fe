@@ -644,6 +644,7 @@ fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
     let instructions: &[&str] = match fixture_stem {
         "frame_account" => &["evm_tx_param", "evm_has_claim", "evm_approve"],
         "tx_trace_check" => &["evm_tx_trace", "evm_event_data_copy"],
+        "approve_with_packed_lane" => &["evm_sstore", "evm_mcopy", "evm_approve"],
         other => panic!("no expected instructions for the fixture `{other}`"),
     };
     for instruction in instructions {
@@ -679,6 +680,27 @@ fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
     settings.bind(|| {
         _insta::assert_snapshot!(fixture_name, output);
     });
+}
+
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "verify_approval_with_packed_lane.fe")]
+fn verify_approval_rejects_held_packed_lane(fixture: Fixture<&str>) {
+    use salsa::Setter;
+
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_evm_target(&mut db)
+        .to("bogota".parse().unwrap());
+    let url = Url::from_file_path(fixture.path()).unwrap();
+    db.workspace()
+        .touch(&mut db, url.clone(), Some(fixture.content().to_owned()));
+    let file = db.workspace().get(&db, &url).unwrap();
+    let error = emit_module_sonatina_ir(&db, db.top_mod(file)).unwrap_err();
+    let diagnostic = error.diagnostic().expect("a Fe diagnostic");
+    assert_eq!(
+        diagnostic.message,
+        "cannot hold mutable access to a packed storage field across VERIFY approval"
+    );
+    assert_eq!(diagnostic.primary_span().unwrap().file, file);
 }
 
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_bogota", glob: "*.fe")]

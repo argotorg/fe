@@ -273,6 +273,7 @@ define_runtime_intrinsics! {
     RevertEmpty => (Std, ["evm", "ops", "revert_empty"]),
     ReturnData => (Std, ["evm", "ops", "return_data"]),
     Approve => (Std, ["evm", "ops", "approve"]),
+    ApproveVerify => (Std, ["evm", "ops", "approve_verify"]),
     SelfDestruct => (Std, ["evm", "ops", "selfdestruct"]),
     Stop => (Std, ["evm", "ops", "stop"]),
     Panic => (Core, ["panic"]),

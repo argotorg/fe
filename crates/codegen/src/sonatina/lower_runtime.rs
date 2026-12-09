@@ -3958,7 +3958,9 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     len,
                 ));
             }
-            RTerminator::Approve { offset, len, scope } => {
+            RTerminator::Approve {
+                offset, len, scope, ..
+            } => {
                 let offset = self.local_value(*offset)?;
                 let len = self.local_value(*len)?;
                 let scope = self.local_value(*scope)?;

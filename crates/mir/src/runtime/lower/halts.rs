@@ -20,10 +20,13 @@
 
 use std::collections::BTreeSet;
 
+use common::diagnostics::{
+    CompleteDiagnostic, DiagnosticPass, GlobalErrorCode, LabelStyle, Severity, SubDiagnostic,
+};
 use cranelift_entity::EntityRef;
 use hir::{
     analysis::{
-        semantic::{FieldIndex, SemOrigin},
+        semantic::{FieldIndex, SemOrigin, diagnostics::span_for_origin_from_body},
         ty::{AddressSpace, ty_def::TyId},
     },
     hir_def::{ArithBinOp, BinOp, CompBinOp},
@@ -38,8 +41,8 @@ use crate::{
         runtime::{get_or_build_runtime_instance, runtime_body_with_lane_holds},
     },
     runtime::{
-        ConstScalar, LayoutId, LayoutKey, PlaceElem, PlaceRoot, RBlock, RBlockId, RExpr, RLocal,
-        RLocalId, RStmt, RTerminator, RefKind, RefView, RuntimeBody, RuntimeBuiltin,
+        ConstScalar, LayoutId, LayoutKey, LowerError, PlaceElem, PlaceRoot, RBlock, RBlockId,
+        RExpr, RLocal, RLocalId, RStmt, RTerminator, RefKind, RefView, RuntimeBody, RuntimeBuiltin,
         RuntimeCarrier, RuntimeClass, RuntimeLocalRoot, RuntimeParam, RuntimePlace, ScalarClass,
         ScalarRepr, ScalarRole, StructLayout, TrapKind, synthetic::uint_scalar,
     },
@@ -54,16 +57,26 @@ enum HaltKind {
     Stop = 2,
     SelfDestruct = 3,
     Approve = 4,
+    ApproveVerify = 5,
 }
 
 impl HaltKind {
-    const ALL: [Self; 4] = [Self::Return, Self::Stop, Self::SelfDestruct, Self::Approve];
+    const ALL: [Self; 5] = [
+        Self::Return,
+        Self::Stop,
+        Self::SelfDestruct,
+        Self::Approve,
+        Self::ApproveVerify,
+    ];
 
     fn of(terminator: &RTerminator<'_>) -> Option<Self> {
         match terminator {
             RTerminator::ReturnData { .. } => Some(Self::Return),
             RTerminator::Stop => Some(Self::Stop),
             RTerminator::SelfDestruct { .. } => Some(Self::SelfDestruct),
+            RTerminator::Approve {
+                verify_only: true, ..
+            } => Some(Self::ApproveVerify),
             RTerminator::Approve { .. } => Some(Self::Approve),
             _ => None,
         }
@@ -259,7 +272,10 @@ fn held_at_entry(body: &RuntimeBody<'_>) -> Vec<Option<Held>> {
 }
 
 /// Resolves the lane holds `body` marks (see the module docs).
-pub(crate) fn unwind_halts<'db>(db: &'db dyn MirDb, body: &mut RuntimeBody<'db>) {
+pub(crate) fn unwind_halts<'db>(
+    db: &'db dyn MirDb,
+    body: &mut RuntimeBody<'db>,
+) -> Result<(), LowerError> {
     let unwinds = body.key.unwinds(db);
     let flushes: FxHashMap<RLocalId, Box<[RStmt<'db>]>> = body
         .blocks
@@ -271,7 +287,7 @@ pub(crate) fn unwind_halts<'db>(db: &'db dyn MirDb, body: &mut RuntimeBody<'db>)
         })
         .collect();
     if flushes.is_empty() && !unwinds {
-        return;
+        return Ok(());
     }
     let entry = held_at_entry(body);
     let mut unwinder = Unwinder {
@@ -296,11 +312,12 @@ pub(crate) fn unwind_halts<'db>(db: &'db dyn MirDb, body: &mut RuntimeBody<'db>)
         unwinder.record = Some(PlaceRoot::Ref(param));
     }
     for (block, held) in entry.into_iter().enumerate() {
-        unwinder.rewrite_block(RBlockId::new(block), held);
+        unwinder.rewrite_block(RBlockId::new(block), held)?;
     }
     if !flag_inits.is_empty() {
         unwinder.prepend_entry(flag_inits);
     }
+    Ok(())
 }
 
 struct Unwinder<'a, 'db> {
@@ -639,7 +656,7 @@ impl<'db> Unwinder<'_, 'db> {
                 let len = self.load_record(block, WORD, word_class(), origin);
                 RTerminator::ReturnData { offset, len }
             }
-            HaltKind::Approve => {
+            HaltKind::Approve | HaltKind::ApproveVerify => {
                 let pointer = RuntimeClass::Scalar(pointer_class(self.db, AddressSpace::Memory));
                 let base = self.load_record(block, DATA, pointer.clone(), origin);
                 let len = self.load_record(block, WORD, word_class(), origin);
@@ -659,7 +676,12 @@ impl<'db> Unwinder<'_, 'db> {
                     }),
                     origin,
                 );
-                RTerminator::Approve { offset, len, scope }
+                RTerminator::Approve {
+                    offset,
+                    len,
+                    scope,
+                    verify_only: kind == HaltKind::ApproveVerify,
+                }
             }
             HaltKind::Stop => RTerminator::Stop,
             HaltKind::SelfDestruct => RTerminator::SelfDestruct {
@@ -703,7 +725,9 @@ impl<'db> Unwinder<'_, 'db> {
                 self.store_record(block, DATA, data, origin);
                 self.store_record(block, WORD, len, origin);
             }
-            RTerminator::Approve { offset, len, scope } => {
+            RTerminator::Approve {
+                offset, len, scope, ..
+            } => {
                 let header = self.word_const(block, APPROVE_HEADER_BYTES, origin);
                 let size = self.assign(
                     block,
@@ -778,7 +802,44 @@ impl<'db> Unwinder<'_, 'db> {
         self.terminate(block, RTerminator::Return(value), origin);
     }
 
-    fn rewrite_block(&mut self, block: RBlockId, held: Option<Held>) {
+    /// Packed copies must be written back when they may have changed. A
+    /// VERIFY frame cannot store back, so a potentially live copy is an error.
+    fn check_verify_halt(
+        &self,
+        held: &Held,
+        kinds: HaltKinds,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), LowerError> {
+        if held.may.is_empty() || !kinds.iter().any(|kind| kind == HaltKind::ApproveVerify) {
+            return Ok(());
+        }
+        let message = "cannot hold mutable access to a packed storage field across VERIFY approval";
+        let span = self.body.key.semantic(self.db).and_then(|instance| {
+            let owner = instance.key(self.db).owner(self.db);
+            let body = owner.body(self.db);
+            span_for_origin_from_body(self.db, body, origin)
+                .or_else(|| span_for_origin_from_body(self.db, body, SemOrigin::Body(owner)))
+        });
+        let Some(span) = span else {
+            return Err(LowerError::Unsupported(message.into()));
+        };
+        Err(LowerError::Analysis(CompleteDiagnostic::new(
+            Severity::Error,
+            message.into(),
+            vec![SubDiagnostic::new(
+                LabelStyle::Primary,
+                "this call can approve while the access is still active".into(),
+                Some(span),
+            )],
+            vec![
+                "VERIFY frames are read-only. End the mutable access before calling deliver."
+                    .into(),
+            ],
+            GlobalErrorCode::new(DiagnosticPass::Mir, 1),
+        )))
+    }
+
+    fn rewrite_block(&mut self, block: RBlockId, held: Option<Held>) -> Result<(), LowerError> {
         let stmts = std::mem::take(&mut self.body.blocks[block.index()].stmts);
         let origins = std::mem::take(&mut self.body.stmt_origins[block.index()]);
         let terminator = std::mem::replace(
@@ -794,7 +855,7 @@ impl<'db> Unwinder<'_, 'db> {
                 }
             }
             self.terminate(block, terminator, terminator_origin);
-            return;
+            return Ok(());
         };
         let mut current = block;
         for (stmt, origin) in stmts.into_iter().zip(origins) {
@@ -817,6 +878,7 @@ impl<'db> Unwinder<'_, 'db> {
                     dst,
                     expr: RExpr::Call { callee, args },
                 } if let Some(kinds) = self.unwound(callee, &held) => {
+                    self.check_verify_halt(&held, kinds, origin)?;
                     let (callee, args) = self.unwinding_call(current, callee, &args, origin);
                     self.push(
                         current,
@@ -860,6 +922,7 @@ impl<'db> Unwinder<'_, 'db> {
             RTerminator::TerminalCall { callee, args }
                 if let Some(kinds) = self.unwound(callee, &held) =>
             {
+                self.check_verify_halt(&held, kinds, origin)?;
                 let (callee, args) = self.unwinding_call(current, callee, &args, origin);
                 let dst = match runtime_declaration_signature(self.db, callee.key(self.db)).ret {
                     Some(class) => self.value(class),
@@ -877,6 +940,11 @@ impl<'db> Unwinder<'_, 'db> {
                 self.finish_halt(current, kinds, origin);
             }
             terminator if self.handles_halt(&terminator, &held) => {
+                self.check_verify_halt(
+                    &held,
+                    HaltKinds::default().with(HaltKind::of(&terminator).expect("successful halt")),
+                    origin,
+                )?;
                 let current = self.flush(current, &held, origin);
                 if self.unwinds {
                     self.record_halt(current, terminator, origin);
@@ -886,5 +954,6 @@ impl<'db> Unwinder<'_, 'db> {
             }
             terminator => self.terminate(current, terminator, origin),
         }
+        Ok(())
     }
 }

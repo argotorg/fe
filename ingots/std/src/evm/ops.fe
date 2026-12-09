@@ -151,6 +151,8 @@ extern {
     /// Ends the call successfully like `return_data`, and approves the
     /// transaction as the `scope` bitmask says: 1 payment, 2 execution, 3 both.
     pub(ingot) unsafe fn approve(offset: *u8, len: u256, scope: u256) -> !
+    /// APPROVE after entry has established that the frame is VERIFY.
+    pub(ingot) unsafe fn approve_verify(offset: *u8, len: u256, scope: u256) -> !
     pub(ingot) fn selfdestruct(_: u256) -> !
     pub(ingot) fn stop() -> !
 

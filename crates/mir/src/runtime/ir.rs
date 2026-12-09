@@ -1761,6 +1761,8 @@ pub enum RTerminator<'db> {
         offset: RValueId,
         len: RValueId,
         scope: RValueId,
+        /// The typed entry point checked that this is a read-only VERIFY frame.
+        verify_only: bool,
     },
     ReturnCode {
         offset: RValueId,
@@ -2249,7 +2251,7 @@ macro_rules! walks {
                     Self::ReturnData { offset, len }
                     | Self::ReturnCode { offset, len }
                     | Self::Revert { offset, len } => vec![offset, len],
-                    Self::Approve { offset, len, scope } => vec![offset, len, scope],
+                    Self::Approve { offset, len, scope, .. } => vec![offset, len, scope],
                     Self::Goto(_)
                     | Self::RevertEmpty
                     | Self::Trap(_)

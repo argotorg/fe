@@ -415,7 +415,9 @@ fn verify_terminator<'db>(
             verify_word_value(body, *len)?;
             Ok(())
         }
-        RTerminator::Approve { offset, len, scope } => {
+        RTerminator::Approve {
+            offset, len, scope, ..
+        } => {
             verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
             verify_word_value(body, *len)?;
             verify_word_value(body, *scope)?;
