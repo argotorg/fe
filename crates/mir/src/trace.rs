@@ -39,8 +39,7 @@ use hir::{
 /// registers, final instructions, and codegen events are emitted by codegen.
 pub fn emit_mir_facts<'db>(db: &'db dyn MirDb, package: RuntimePackage<'db>) -> Vec<TraceFact> {
     let mut facts = Vec::new();
-    let mut emitted_source_file_nodes = BTreeSet::new();
-    let mut emitted_source_file_records = BTreeSet::new();
+    let mut emitted_source_files = BTreeSet::new();
     let mut emitted_hir_body_facts = BTreeSet::new();
     // A package can contain the same source function monomorphized more than
     // once (one copy per monomorphization root, e.g. per contract in a
@@ -62,8 +61,7 @@ pub fn emit_mir_facts<'db>(db: &'db dyn MirDb, package: RuntimePackage<'db>) -> 
                 db,
                 &mut facts,
                 &mut emitted_hir_body_facts,
-                &mut emitted_source_file_nodes,
-                &mut emitted_source_file_records,
+                &mut emitted_source_files,
                 hir_owner_key,
                 hir_body,
             );
@@ -73,8 +71,7 @@ pub fn emit_mir_facts<'db>(db: &'db dyn MirDb, package: RuntimePackage<'db>) -> 
             instance,
             &mut facts,
             &mut emitted_hir_body_facts,
-            &mut emitted_source_file_nodes,
-            &mut emitted_source_file_records,
+            &mut emitted_source_files,
         );
         let function_key = RuntimeFunctionOrigin::new(instance).export_key(&owner_key);
         facts.push(origin_node(
@@ -850,47 +847,23 @@ fn origin_node(key: common::origin::OriginExportKey, kind: &str) -> TraceFact {
     TraceFact::OriginNode(OriginNodeFact::new(key, OriginNodeKind::new(kind)))
 }
 
-fn extend_with_deduped_source_files(
-    facts: &mut Vec<TraceFact>,
-    emitted_source_file_nodes: &mut BTreeSet<common::origin::OriginExportKey>,
-    emitted_source_file_records: &mut BTreeSet<common::origin::OriginExportKey>,
-    new_facts: Vec<TraceFact>,
-) {
-    for fact in new_facts {
-        match &fact {
-            TraceFact::OriginNode(node) if node.key.kind() == "source.file" => {
-                if emitted_source_file_nodes.insert(node.key.clone()) {
-                    facts.push(fact);
-                }
-            }
-            TraceFact::SourceFile(source_file) => {
-                if emitted_source_file_records.insert(source_file.file_key.clone()) {
-                    facts.push(fact);
-                }
-            }
-            _ => facts.push(fact),
-        }
-    }
-}
-
 fn extend_with_hir_body_facts_once<'db>(
     db: &'db dyn MirDb,
     facts: &mut Vec<TraceFact>,
     emitted_hir_body_facts: &mut BTreeSet<String>,
-    emitted_source_file_nodes: &mut BTreeSet<common::origin::OriginExportKey>,
-    emitted_source_file_records: &mut BTreeSet<common::origin::OriginExportKey>,
+    emitted_source_files: &mut BTreeSet<common::origin::OriginExportKey>,
     hir_owner_key: &HirOriginBodyOwnerKey,
     hir_body: hir::hir_def::Body<'db>,
 ) {
     if !emitted_hir_body_facts.insert(hir_owner_key.as_str().to_string()) {
         return;
     }
-    extend_with_deduped_source_files(
-        facts,
-        emitted_source_file_nodes,
-        emitted_source_file_records,
-        hir::trace::emit_hir_body_facts_with_source_spans(db, hir_owner_key, hir_body),
-    );
+    facts.extend(hir::trace::emit_hir_body_facts_with_source_spans(
+        db,
+        hir_owner_key,
+        hir_body,
+        emitted_source_files,
+    ));
 }
 
 fn hir_body_for_instance<'db>(
@@ -905,8 +878,7 @@ fn synthetic_context_hir_roots<'db>(
     instance: RuntimeInstance<'db>,
     facts: &mut Vec<TraceFact>,
     emitted_hir_body_facts: &mut BTreeSet<String>,
-    emitted_source_file_nodes: &mut BTreeSet<common::origin::OriginExportKey>,
-    emitted_source_file_records: &mut BTreeSet<common::origin::OriginExportKey>,
+    emitted_source_files: &mut BTreeSet<common::origin::OriginExportKey>,
 ) -> Vec<common::origin::OriginExportKey> {
     let mut roots = Vec::new();
     let mut visited = BTreeSet::new();
@@ -915,8 +887,7 @@ fn synthetic_context_hir_roots<'db>(
         instance,
         facts,
         emitted_hir_body_facts,
-        emitted_source_file_nodes,
-        emitted_source_file_records,
+        emitted_source_files,
         &mut visited,
         &mut roots,
     );
@@ -926,14 +897,12 @@ fn synthetic_context_hir_roots<'db>(
     roots
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_synthetic_context_hir_roots<'db>(
     db: &'db dyn MirDb,
     instance: RuntimeInstance<'db>,
     facts: &mut Vec<TraceFact>,
     emitted_hir_body_facts: &mut BTreeSet<String>,
-    emitted_source_file_nodes: &mut BTreeSet<common::origin::OriginExportKey>,
-    emitted_source_file_records: &mut BTreeSet<common::origin::OriginExportKey>,
+    emitted_source_files: &mut BTreeSet<common::origin::OriginExportKey>,
     visited: &mut BTreeSet<String>,
     roots: &mut Vec<common::origin::OriginExportKey>,
 ) {
@@ -953,8 +922,7 @@ fn collect_synthetic_context_hir_roots<'db>(
                 db,
                 facts,
                 emitted_hir_body_facts,
-                emitted_source_file_nodes,
-                emitted_source_file_records,
+                emitted_source_files,
                 &hir_owner_key,
                 hir_body,
             );
@@ -967,8 +935,7 @@ fn collect_synthetic_context_hir_roots<'db>(
                     context,
                     facts,
                     emitted_hir_body_facts,
-                    emitted_source_file_nodes,
-                    emitted_source_file_records,
+                    emitted_source_files,
                     visited,
                     roots,
                 );
