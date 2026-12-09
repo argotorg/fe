@@ -6077,6 +6077,36 @@ fn test_cli_eip_validation_and_help() {
 }
 
 #[test]
+fn test_cli_eip_documentation_matches_proposals() {
+    use common::compilation::{EVM_PROPOSALS, evm_instruction_mnemonic};
+
+    let mut table = String::from(
+        "| Proposal | Enabled by Bogota | Instructions and scope |\n| --- | --- | --- |\n",
+    );
+    for proposal in EVM_PROPOSALS {
+        let mut scope: Vec<_> = proposal
+            .instructions
+            .iter()
+            .map(|&(name, _)| format!("`{}`", evm_instruction_mnemonic(name)))
+            .collect();
+        scope.extend(proposal.additional_scope.map(str::to_owned));
+        let default = if proposal.bogota_default { "Yes" } else { "No" };
+        use std::fmt::Write;
+        writeln!(
+            table,
+            "| EIP-{} | {default} | {} |",
+            proposal.number,
+            scope.join(", "),
+        )
+        .unwrap();
+    }
+    let cli = include_str!("../../../CLI.md");
+    assert!(
+        cli.contains(&table),
+        "expected the following proposal table in CLI.md:\n{table}"
+    );
+}
+#[test]
 fn test_cli_eip_metadata_round_trips_the_selected_proposals() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/cli_output/frame_tx/eip_gates/setcodefrom.fe");
