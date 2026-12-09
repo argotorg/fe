@@ -14,10 +14,10 @@ error[8-0093]: const requirement is not satisfied
 532 │   uses (entry: FrameEntry) where S::WELL_FORMED
     │                                  -------------- required by this predicate
     ·
-772 │ ╭     assert!(
-773 │ │         approves == SCOPE_BOTH,
-774 │ │         "shape: the frames do not approve both execution and payment, so no valid transaction matches",
-775 │ │     )
+786 │ ╭     assert!(
+787 │ │         approves == SCOPE_BOTH,
+788 │ │         "shape: the frames do not approve both execution and payment, so no valid transaction matches",
+789 │ │     )
     │ ╰─────' `assert!` evaluated to `false`
     │
     = assertion message: shape: the frames do not approve both execution and payment, so no valid transaction matches

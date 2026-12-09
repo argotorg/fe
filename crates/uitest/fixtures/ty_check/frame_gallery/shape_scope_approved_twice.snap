@@ -14,10 +14,10 @@ error[8-0093]: const requirement is not satisfied
 532 │   uses (entry: FrameEntry) where S::WELL_FORMED
     │                                  -------------- required by this predicate
     ·
-764 │ ╭     assert!(
-765 │ │         !double_approval,
-766 │ │         "shape: a scope is approved twice; the second APPROVE reverts",
-767 │ │     )
+778 │ ╭     assert!(
+779 │ │         !double_approval,
+780 │ │         "shape: a scope is approved twice; the second APPROVE reverts",
+781 │ │     )
     │ ╰─────' `assert!` evaluated to `false`
     │
     = assertion message: shape: a scope is approved twice; the second APPROVE reverts

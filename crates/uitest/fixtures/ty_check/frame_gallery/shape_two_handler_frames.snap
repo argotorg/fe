@@ -14,10 +14,10 @@ error[8-0093]: const requirement is not satisfied
 532 │   uses (entry: FrameEntry) where S::WELL_FORMED
     │                                  -------------- required by this predicate
     ·
-760 │ ╭     assert!(
-761 │ │         this_count == 1,
-762 │ │         "shape: a shape names the handler's own frame exactly once (This<..>)",
-763 │ │     )
+774 │ ╭     assert!(
+775 │ │         this_count == 1,
+776 │ │         "shape: a shape names the handler's own frame exactly once (This<..>)",
+777 │ │     )
     │ ╰─────' `assert!` evaluated to `false`
     │
     = assertion message: shape: a shape names the handler's own frame exactly once (This<..>)
