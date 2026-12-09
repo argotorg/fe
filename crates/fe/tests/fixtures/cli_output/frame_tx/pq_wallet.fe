@@ -18,6 +18,7 @@ use std::evm::frame::{
     LeanSphincs,
     Msg,
     SelfOrSponsored,
+    SelfCall,
     SphincsKey,
     TxView,
     proves,
@@ -35,6 +36,10 @@ pub fn owner_signed(_ pk: SphincsKey) -> bool uses (tx: TxView) {
     proves<LeanSphincs>(key: pk, message: Msg::SigHash)
 }
 
+fn rotate_key(_ authorization: own SelfCall, _ key: Bytes32, _ stored_key: mut u256) {
+    stored_key = key.val
+}
+
 pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
     mut pk: u256,
 
@@ -50,8 +55,7 @@ pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
         }
 
         Rotate { key } uses (mut pk, ctx) {
-            let _caller_is_self = frame::enter_self()
-            pk = key.val
+            rotate_key(frame::enter_self(), key, mut pk)
         }
     }
 
