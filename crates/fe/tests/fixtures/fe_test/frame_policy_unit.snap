@@ -1,0 +1,14 @@
+---
+source: crates/fe/tests/cli_output.rs
+expression: output
+input_file: tests/fixtures/fe_test/frame_policy_unit.fe
+---
+=== STDOUT ===
+PASS  [<time>] owner_signature_approves
+PASS  [<time>] other_key_does_not
+PASS  [<time>] explicit_hash_is_the_same_claim
+PASS  [<time>] zero_is_not_the_signature_hash
+
+test result: ok. 4 passed; 0 failed
+
+=== EXIT CODE: 0 ===
