@@ -1,9 +1,14 @@
 // Account (a): one post-quantum key. Validation approves exactly the scope the
 // frame requested when the owner's leanSPHINCS key signed the transaction's
 // signature hash; `rotate` replaces the key and runs only when the account
-// calls itself. Build with `fe build --evm-version bogota`.
+// calls itself. A call with empty call data is a plain transfer of ether: it
+// is accepted with any value, changes nothing and returns nothing (the
+// payable fallback arm below). Any other call that names no entry, such as
+// call data of one to three bytes or an unknown selector, reverts without data.
+// Build with `fe build --evm-version bogota`.
+use core::abi::ByteSource
 use std::abi::Bytes32
-use std::evm::Ctx
+use std::evm::{CallData, Ctx, revert_empty}
 use std::evm::frame
 use std::evm::frame::{
     FrameEntry,
@@ -45,6 +50,18 @@ pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
         Rotate { key } uses (mut pk, ctx) {
             let _caller_is_self = frame::enter_self()
             pk = key.val
+        }
+    }
+
+    recv {
+        /// Empty call data: a plain transfer of ether, accepted with any value.
+        /// The fallback arm also receives call data shorter than a selector and
+        /// unknown selectors; those revert without data, as before.
+        #[payable]
+        _ {
+            if CallData::new().size() != 0 {
+                revert_empty()
+            }
         }
     }
 }
