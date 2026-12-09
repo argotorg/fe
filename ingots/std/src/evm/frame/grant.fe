@@ -1,0 +1,142 @@
+//! Approval scopes and assertion verdicts.
+
+use ingot::evm::ops
+use super::{APPROVE_EXECUTION, APPROVE_NONE, APPROVE_PAYMENT, VerdictFailed, revert_error}
+
+/// The approvals a validation gives: a subset of {execution, payment}.
+///
+/// `&` keeps the scopes both grants give, `|` the scopes either gives. They are
+/// per scope: `Grant::execution() | Grant::payment()` is `Grant::both()`.
+pub struct Grant { exec: bool, pay: bool }
+
+impl Copy for Grant {}
+
+impl core::ops::Eq for Grant {
+    fn eq(self, _ other: Grant) -> bool {
+        self.exec == other.exec && self.pay == other.pay
+    }
+}
+
+impl core::ops::BitAnd for Grant {
+    fn bitand(own self, _ other: own Grant) -> Grant {
+        Grant { exec: self.exec && other.exec, pay: self.pay && other.pay }
+    }
+}
+
+impl core::ops::BitOr for Grant {
+    fn bitor(own self, _ other: own Grant) -> Grant {
+        Grant { exec: self.exec || other.exec, pay: self.pay || other.pay }
+    }
+}
+
+impl Grant {
+    /// No scope.
+    pub const fn none() -> Grant {
+        Grant { exec: false, pay: false }
+    }
+
+    /// The execution scope: the sender's later frames may act for it.
+    pub const fn execution() -> Grant {
+        Grant { exec: true, pay: false }
+    }
+
+    /// The payment scope: the account pays the gas of the transaction.
+    pub const fn payment() -> Grant {
+        Grant { exec: false, pay: true }
+    }
+
+    /// Both scopes.
+    pub const fn both() -> Grant {
+        Grant { exec: true, pay: true }
+    }
+
+    /// Both scopes when `c` holds, else none.
+    pub fn all_if(_ c: bool) -> Grant {
+        Grant { exec: c, pay: c }
+    }
+
+    /// The execution scope when `c` holds, else none.
+    pub fn execution_if(_ c: bool) -> Grant {
+        Grant { exec: c, pay: false }
+    }
+
+    /// The payment scope when `c` holds, else none.
+    pub fn payment_if(_ c: bool) -> Grant {
+        Grant { exec: false, pay: c }
+    }
+
+    /// Whether this grant holds every scope of `request`.
+    pub fn covers(self, _ request: Grant) -> bool {
+        (self.exec || !request.exec) && (self.pay || !request.pay)
+    }
+
+    /// The scope word `APPROVE` takes: payment is 1, execution is 2.
+    pub const fn scope(self) -> u256 {
+        let e: u256 = if self.exec { APPROVE_EXECUTION } else { APPROVE_NONE }
+        let p: u256 = if self.pay { APPROVE_PAYMENT } else { APPROVE_NONE }
+        e | p
+    }
+
+    /// The grant of a scope word. Bits above the two scopes are ignored.
+    pub const fn from_scope(_ word: u256) -> Grant {
+        Grant { exec: (word & APPROVE_EXECUTION) != 0, pay: (word & APPROVE_PAYMENT) != 0 }
+    }
+
+    pub fn grants_execution(self) -> bool {
+        self.exec
+    }
+
+    pub fn grants_payment(self) -> bool {
+        self.pay
+    }
+}
+
+/// The scope word `APPROVE` takes when a frame that asked to approve
+/// `requested` is given `granted`, or 0 when the frame is rejected. A frame
+/// that asked for no scope is always rejected.
+pub fn approved_scope(requested: Grant, granted: Grant) -> u256 {
+    let r = requested.scope()
+    if r != APPROVE_NONE && granted.covers(requested) {
+        r
+    } else {
+        0
+    }
+}
+
+/// The result of an assertion or a verifier, as opposed to an approval.
+pub struct Verdict { held: bool }
+
+impl Copy for Verdict {}
+
+impl core::ops::Eq for Verdict {
+    fn eq(self, _ other: Verdict) -> bool {
+        self.held == other.held
+    }
+}
+
+impl core::ops::BitAnd for Verdict {
+    fn bitand(own self, _ other: own Verdict) -> Verdict {
+        Verdict { held: self.held && other.held }
+    }
+}
+
+impl Verdict {
+    /// The verdict that holds exactly when `c` does.
+    pub fn holds(_ c: bool) -> Verdict {
+        Verdict { held: c }
+    }
+
+    pub fn held(self) -> bool {
+        self.held
+    }
+
+    /// Ends the call: stops when the verdict holds, else reverts with
+    /// `VerdictFailed`.
+    pub fn deliver(self) -> ! {
+        if self.held {
+            ops::stop()
+        } else {
+            revert_error(VerdictFailed {})
+        }
+    }
+}
