@@ -6092,6 +6092,19 @@ fn test_cli_eip_validation_and_help() {
 }
 
 #[test]
+fn test_cli_evm_version_requires_evm_backend() {
+    for subcommand in ["build", "check", "test"] {
+        let (output, code) =
+            run_fe_main(&[subcommand, "--backend", "native", "--evm-version", "osaka"]);
+        assert_eq!(code, 1, "{output}");
+        assert!(
+            output.contains("`--evm-version` applies to EVM code"),
+            "{output}"
+        );
+    }
+}
+
+#[test]
 fn test_cli_eip_documentation_matches_proposals() {
     use common::compilation::{EVM_PROPOSALS, evm_instruction_mnemonic};
 
