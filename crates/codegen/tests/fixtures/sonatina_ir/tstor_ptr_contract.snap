@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/tstor_ptr_contract.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {i256};
 type @layout_1 = {i256};

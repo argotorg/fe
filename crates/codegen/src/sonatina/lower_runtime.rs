@@ -183,6 +183,24 @@ define_lowering_inst_set!(
 /// small, and smaller when the words are mostly zeros.
 const MIN_CODE_COPY_BYTES: usize = 96;
 
+/// Fe's EVM fixed memory region is `[0x00, 0x40)`: the `[0x00, 0x20)`
+/// `init_abi -> init_root` immutable-pointer handoff and `[0x00, 0x24)` panic
+/// revert payloads, strictly below Sonatina's backend-owned `0x40..0x60` and
+/// `0x80..0xa0` slots.
+const FE_EVM_FIXED_MEMORY_LIMIT: u32 = 0x40;
+
+/// The module context Fe lowers into. An EVM module declares Fe's fixed memory
+/// region, which the verifier checks constant addresses against and the
+/// backend keeps its static arena above (Sonatina `docs/memory.md`, E2).
+pub(super) fn fe_module_ctx(isa: &impl Isa) -> ModuleCtx {
+    let ctx = ModuleCtx::new(isa);
+    if ctx.triple.architecture == Architecture::Evm {
+        ctx.with_evm_fixed_memory_limit(FE_EVM_FIXED_MEMORY_LIMIT)
+    } else {
+        ctx
+    }
+}
+
 pub(super) fn compile_runtime_package_sonatina(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
@@ -211,7 +229,7 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
     origins: bool,
 ) -> Result<Module, LowerError> {
     let isa = super::create_evm_isa();
-    let builder = ModuleBuilder::new(ModuleCtx::new(&isa));
+    let builder = ModuleBuilder::new(fe_module_ctx(&isa));
     let mut lowerer = ModuleLowerer::new(
         db,
         builder,
@@ -323,7 +341,7 @@ where
     I: Isa,
     I::InstSet: LoweringInstSet,
 {
-    let builder = ModuleBuilder::new(ModuleCtx::new(isa));
+    let builder = ModuleBuilder::new(fe_module_ctx(isa));
     let mut lowerer = ModuleLowerer::new(
         db,
         builder,

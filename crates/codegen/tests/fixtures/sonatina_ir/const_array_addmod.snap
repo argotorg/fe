@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/const_array_addmod.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 global private const [i256; 3] $const_region_0 = [10, 20, 30];
 
