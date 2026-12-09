@@ -7,9 +7,17 @@ error[8-0093]: const requirement is not satisfied
     ┌─ shape_pay_before_exec.fe:8:14
     │
   8 │     let _v = frame::enter_verify<PayFirst>()
-    │              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ condition could not be established; the predicate must be a well-formed, evaluable bool
+    │              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ constant evaluation stops at a failed assertion
     │
     ┌─ src/evm/frame.fe:532:32
     │
-532 │ uses (entry: FrameEntry) where S::WELL_FORMED
-    │                                -------------- required by this predicate
+532 │   uses (entry: FrameEntry) where S::WELL_FORMED
+    │                                  -------------- required by this predicate
+    ·
+768 │ ╭     assert!(
+769 │ │         !pay_before_exec,
+770 │ │         "shape: payment is approved before execution; APPROVE of payment reverts unless an earlier frame approved execution",
+771 │ │     )
+    │ ╰─────' `assert!` evaluated to `false`
+    │
+    = assertion message: shape: payment is approved before execution; APPROVE of payment reverts unless an earlier frame approved execution

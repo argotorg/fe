@@ -258,10 +258,25 @@ pub enum EvaluationStop<'db> {
     RecursiveConst,
     /// Evaluation reached a body that fails its semantic analysis.
     BodyCheck(SemanticDiagnosticId<'db>),
+    /// Evaluation reached an `assert!` that failed.
+    AssertionFailed(FailedAssertion<'db>),
+}
+
+/// An `assert!` that failed during constant evaluation: the expression that
+/// failed, and the message it was written with. Interned so that the
+/// failure stays `Copy`.
+#[salsa::interned]
+#[derive(Debug)]
+pub struct FailedAssertion<'db> {
+    #[returns(copy)]
+    pub body: Body<'db>,
+    #[returns(copy)]
+    pub expr: ExprId,
+    pub message: Option<String>,
 }
 
 impl<'db> RequirementFailure<'db> {
-    fn from_evaluation(cause: &InvalidCause<'db>) -> Self {
+    fn from_evaluation(db: &'db dyn HirAnalysisDb, cause: &InvalidCause<'db>) -> Self {
         Self::Evaluation(match cause {
             InvalidCause::ConstEvalDivisionByZero { .. } => EvaluationStop::DivisionByZero,
             InvalidCause::ConstEvalArithmeticOverflow { .. } => EvaluationStop::Overflow,
@@ -271,6 +286,16 @@ impl<'db> RequirementFailure<'db> {
             InvalidCause::ConstEvalBodyCheck { diagnostic, .. } => {
                 EvaluationStop::BodyCheck(*diagnostic)
             }
+            InvalidCause::ConstEvalAssertionFailed {
+                body,
+                expr,
+                message,
+            } => EvaluationStop::AssertionFailed(FailedAssertion::new(
+                db,
+                *body,
+                *expr,
+                message.clone(),
+            )),
             _ => return Self::NotEstablished,
         })
     }
@@ -1605,7 +1630,7 @@ fn discharge_requirement<'db>(
                 ConditionOutcome::False => return Discharge::Fails(RequirementFailure::False),
                 // A body that fails its analysis fails whatever the arguments.
                 ConditionOutcome::Failed(cause @ InvalidCause::ConstEvalBodyCheck { .. }) => {
-                    return Discharge::Fails(RequirementFailure::from_evaluation(&cause));
+                    return Discharge::Fails(RequirementFailure::from_evaluation(db, &cause));
                 }
                 ConditionOutcome::NotBool
                 | ConditionOutcome::Blocked(_)
@@ -1647,7 +1672,7 @@ fn discharge_requirement<'db>(
             Discharge::Fails(RequirementFailure::NotEstablished)
         }
         ConditionOutcome::Failed(cause) => {
-            Discharge::Fails(RequirementFailure::from_evaluation(&cause))
+            Discharge::Fails(RequirementFailure::from_evaluation(db, &cause))
         }
     }
 }
