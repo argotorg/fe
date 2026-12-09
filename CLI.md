@@ -277,15 +277,33 @@ Defaults:
   - `1`: balanced (default)
   - `2`: aggressive
 
-### EVM version
+### EVM version and proposals
 
-`--evm-version <osaka|amsterdam|bogota>` selects the Ethereum fork that EVM code is compiled for. It
-defaults to `osaka`. Frame transaction instructions (EIP-8141), transaction trace instructions
-(EIP-7906), `SETCODEFROM` (EIP-8298), and `SETSELFDELEGATE` (EIP-7851) need `bogota`.
-For earlier forks, an error names the instruction and the required fork.
-The option requires the `sonatina` backend and cannot be combined with `--from-metadata`,
-which uses `settings.evmVersion`. The contract test harness (`fe test`) always runs on Osaka rules.
+`--evm-version <fork>` selects `osaka` (the default), `amsterdam`, or `bogota` for
+`fe build` and `fe test` with the Sonatina EVM backend. Bogota enables the
+execution-layer proposals of `hegota-devnet-0` by default. Add or remove proposals
+with `+NUMBER` or `-NUMBER` suffixes on `bogota`.
 
+```sh
+fe build --evm-version bogota account.fe
+fe build --evm-version bogota+7906 trace.fe
+fe build --evm-version bogota-7851+8298 migrator.fe
+```
+
+| Proposal | Enabled by Bogota | Instructions and scope |
+| --- | --- | --- |
+| EIP-8141 | Yes | `TXPARAM`, `FRAMEDATALOAD`, `FRAMEDATACOPY`, `FRAMEPARAM`, `HASCLAIM`, `APPROVE` |
+| EIP-7851 | Yes | `SETSELFDELEGATE` |
+| EIP-8151 | Yes | ECRECOVER rules |
+| EIP-8483 | Yes | Post-quantum registration system contracts |
+| EIP-7906 | No | `TXTRACE`, `EVENTDATACOPY`, ASSERT frames |
+| EIP-8298 | No | `SETCODEFROM` |
+| EIP-8250 | No | Keyed nonces |
+
+`SETSELFDELEGATE` and `SETCODEFROM` share opcode `0xa7`. For an instruction whose
+proposal is off, Fe reports the target value that enables it. Test compilation
+uses that target, and the test interpreter runs on Osaka rules. Building from
+metadata restores the combined value recorded in `settings.evmVersion`.
 
 ### Artifacts and filenames
 
@@ -587,7 +605,7 @@ Behavior:
   `--contract <name>` overrides it.
 - **Optimizer level**: defaults to `settings.optimizer.level`; an explicit `-O`/`--optimize` wins,
   with a warning on stderr that the rebuilt bytecode will not match the verified artifact.
-- **EVM version**: `settings.evmVersion` selects the fork; an unsupported name is an error.
+- **EVM version**: `settings.evmVersion` stores the fork and optional proposal suffixes.
 - **Arithmetic**: the per-ingot effective `arithmetic` values from the metadata are applied via
   the regenerated `fe.toml` files (`dependency-arithmetic` is deliberately not re-applied; the
   metadata records post-forcing values).
@@ -770,7 +788,7 @@ Runs Fe tests via the test harness (revm-based execution).
 ### Synopsis
 
 ```
-fe test [--backend <sonatina|native|wasm>] [--filter <pattern>] [--jobs <n>] [--grouped] [--show-logs] [--optimize <level>] [--trace-evm] [--trace-evm-keep <n>] [--trace-evm-stack-n <n>] [--debug-dir <dir>] [--report [--report-out <out>]] [--report-dir <dir> [--report-failed-only]] [--call-trace] [path]...
+fe test [--backend <sonatina|native|wasm>] [--evm-version <fork>] [--filter <pattern>] [--jobs <n>] [--grouped] [--show-logs] [--optimize <level>] [--trace-evm] [--trace-evm-keep <n>] [--trace-evm-stack-n <n>] [--debug-dir <dir>] [--report [--report-out <out>]] [--report-dir <dir> [--report-failed-only]] [--call-trace] [path]...
 ```
 
 ### Inputs
