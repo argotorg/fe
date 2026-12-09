@@ -1,18 +1,30 @@
-/// Constants of frame transactions (EIP-8141, draft), `SETCODEFROM` (EIP-8298,
-/// draft) and the transaction trace (EIP-7906, draft).
-///
-/// The values follow the drafts as of 2026-12-05 and may change with them. The
-/// verifier addresses `SECP256K1_VERIFIER`, `P256_VERIFIER` and
-/// `LEANSPHINCS_VERIFIER` are provisional devnet assignments. Addresses are
-/// `u256` words as in `std::evm::crypto`; `Address::new` builds an `Address`.
-/// The instructions need `fe build --evm-version bogota`. `std::evm::FrameTx`
-/// is their raw surface; the typed layer for accounts follows the constants below.
+//! Typed entry and approval for EIP-8141 frame transactions.
+//!
+//! A validation arm declares `FrameEntry`, calls `enter_verify<S>()`, and
+//! provides the returned context with `with (TxView = context)` while checking
+//! its policy. It calls `context.deliver(grant)` to finish validation.
+//!
+//! Entry checks the top-level caller, VERIFY mode, and the chosen shape.
+//! Delivery either approves exactly the requested nonzero scope or reverts.
+//! `enter_self` checks the current caller before producing a `SelfCall` for
+//! operations that require the account to call itself.
+//!
+//! Library shapes describe proof frames, self-validation, separate payers, and
+//! actions. They exclude deploy, expiry, and ASSERT frames, and separate payers
+//! targeting the account itself. `Shape`, `Slot`, and `Verifier` are open
+//! extension points. Shape checks depend on the slot declarations, and a
+//! claim uses the address declared by its verifier type.
+//!
+//! Policies can construct grants directly and can provide their own `TxView`.
+//! The type of a grant does not establish that a policy checked evidence.
+//! `std::evm::FrameTx` exposes raw operations independently of typed entry.
+//! Storage writes halt VERIFY frames.
 use core::ptr
 use ingot::evm::ops
 use super::crypto::keccak_words
 use super::effects::{Address, Ctx, Evm, revert_error}
 
-/// The protocol-defined caller of `Default` frames (`ENTRY_POINT` in EIP-8141).
+/// The protocol-defined caller of DEFAULT, VERIFY, PROOF, and ASSERT frames.
 pub const ENTRY_POINT: u256 = 0xaa
 
 pub const SECP256K1_VERIFIER: u256 = 0x81a1

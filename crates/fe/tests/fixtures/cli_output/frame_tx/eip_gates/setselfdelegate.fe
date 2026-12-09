@@ -1,14 +1,15 @@
-use std::evm::{Address, FrameTx}
+use std::evm::{Address, Ctx, Delegation}
+use std::evm::frame::enter_self
 
 msg ProbeMsg {
     #[selector = sol("run()")]
     Run -> u256,
 }
 
-pub contract Probe uses (frame: mut FrameTx) {
+pub contract Probe uses (ctx: Ctx, delegation: mut Delegation) {
     recv ProbeMsg {
-        Run -> u256 uses (mut frame) {
-            if frame.set_self_delegate(Address::new(0x1234)) {
+        Run -> u256 uses (ctx, mut delegation) {
+            if delegation.set_self_delegate(Address::new(0x1234), authorization: enter_self()) {
                 1
             } else {
                 0
