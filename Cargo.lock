@@ -7030,6 +7030,7 @@ dependencies = [
 [[package]]
 name = "sonatina-codegen"
 version = "0.1.0"
+source = "git+https://github.com/micahscopes/sonatina?rev=3f3e28ad152f31c1a802853c189e52ee3c0ea871#3f3e28ad152f31c1a802853c189e52ee3c0ea871"
 dependencies = [
  "bit-set",
  "cranelift-entity 0.136.1",
@@ -7049,6 +7050,7 @@ dependencies = [
 [[package]]
 name = "sonatina-cranelift"
 version = "0.1.0"
+source = "git+https://github.com/micahscopes/sonatina?rev=3f3e28ad152f31c1a802853c189e52ee3c0ea871#3f3e28ad152f31c1a802853c189e52ee3c0ea871"
 dependencies = [
  "cranelift-codegen 0.135.2",
  "cranelift-entity 0.136.1",
@@ -7067,6 +7069,7 @@ dependencies = [
 [[package]]
 name = "sonatina-ir"
 version = "0.1.0"
+source = "git+https://github.com/micahscopes/sonatina?rev=3f3e28ad152f31c1a802853c189e52ee3c0ea871#3f3e28ad152f31c1a802853c189e52ee3c0ea871"
 dependencies = [
  "bit-set",
  "bitflags 2.11.0",
@@ -7091,6 +7094,7 @@ dependencies = [
 [[package]]
 name = "sonatina-macros"
 version = "0.1.0"
+source = "git+https://github.com/micahscopes/sonatina?rev=3f3e28ad152f31c1a802853c189e52ee3c0ea871#3f3e28ad152f31c1a802853c189e52ee3c0ea871"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7100,6 +7104,7 @@ dependencies = [
 [[package]]
 name = "sonatina-parser"
 version = "0.1.0"
+source = "git+https://github.com/micahscopes/sonatina?rev=3f3e28ad152f31c1a802853c189e52ee3c0ea871#3f3e28ad152f31c1a802853c189e52ee3c0ea871"
 dependencies = [
  "annotate-snippets",
  "bimap",
@@ -7120,6 +7125,7 @@ dependencies = [
 [[package]]
 name = "sonatina-sp1"
 version = "0.1.0"
+source = "git+https://github.com/micahscopes/sonatina?rev=3f3e28ad152f31c1a802853c189e52ee3c0ea871#3f3e28ad152f31c1a802853c189e52ee3c0ea871"
 dependencies = [
  "object",
  "tempfile",
@@ -7129,6 +7135,7 @@ dependencies = [
 [[package]]
 name = "sonatina-triple"
 version = "0.1.0"
+source = "git+https://github.com/micahscopes/sonatina?rev=3f3e28ad152f31c1a802853c189e52ee3c0ea871#3f3e28ad152f31c1a802853c189e52ee3c0ea871"
 dependencies = [
  "thiserror 2.0.18",
 ]
@@ -7136,6 +7143,7 @@ dependencies = [
 [[package]]
 name = "sonatina-verifier"
 version = "0.1.0"
+source = "git+https://github.com/micahscopes/sonatina?rev=3f3e28ad152f31c1a802853c189e52ee3c0ea871#3f3e28ad152f31c1a802853c189e52ee3c0ea871"
 dependencies = [
  "cranelift-entity 0.136.1",
  "rpds",
@@ -7151,6 +7159,7 @@ dependencies = [
 [[package]]
 name = "sonatina-wasm"
 version = "0.1.0"
+source = "git+https://github.com/micahscopes/sonatina?rev=3f3e28ad152f31c1a802853c189e52ee3c0ea871#3f3e28ad152f31c1a802853c189e52ee3c0ea871"
 dependencies = [
  "rustc-hash 2.1.1",
  "sonatina-codegen",

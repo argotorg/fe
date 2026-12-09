@@ -68,15 +68,15 @@ sonatina-sp1 = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5e
 # Use the local Sonatina worktree for the Bogota draft instructions until a
 # published revision is available.
 [patch."https://github.com/sbillig/sonatina"]
-sonatina-ir = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/ir" }
-sonatina-triple = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/triple" }
-sonatina-codegen = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/codegen" }
-sonatina-cranelift = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/cranelift" }
-sonatina-wasm = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/wasm" }
-sonatina-verifier = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/verifier" }
-sonatina-sp1 = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/sp1" }
-sonatina-macros = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/macros" }
-sonatina-parser = { path = "../../sonatina/local-pq-20261207-fe-pin/crates/parser" }
+sonatina-ir = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
+sonatina-triple = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
+sonatina-codegen = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
+sonatina-cranelift = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
+sonatina-wasm = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
+sonatina-verifier = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
+sonatina-sp1 = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
+sonatina-macros = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
+sonatina-parser = { git = "https://github.com/micahscopes/sonatina", rev = "3f3e28ad152f31c1a802853c189e52ee3c0ea871" }
 
 [profile.dev]
 # Set to 0 to make the build faster and debugging more difficult.
