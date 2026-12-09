@@ -610,13 +610,23 @@ fn maybe_mut_bodies_share_callees(fixture: Fixture<&str>) {
 /// does. Compiling them to bytecode for the default fork fails.
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_bogota", glob: "*.fe")]
 fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
-    use common::compilation::EvmVersion;
+    use common::compilation::EvmTarget;
     use salsa::Setter;
 
     let mut db = DriverDataBase::default();
+    let fixture_stem = Path::new(fixture.path())
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("fixture file name");
+    let evm_target = match fixture_stem {
+        "tx_trace_check" => "bogota+7906",
+        _ => "bogota",
+    }
+    .parse::<EvmTarget>()
+    .expect("valid EVM target");
     db.compilation_settings()
-        .set_evm_version(&mut db)
-        .to(EvmVersion::Bogota);
+        .set_evm_target(&mut db)
+        .to(evm_target);
     let file_url = Url::from_file_path(fixture.path()).expect("fixture path should be absolute");
     db.workspace().touch(
         &mut db,
@@ -631,10 +641,6 @@ fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
     let output = emit_module_sonatina_ir(&db, top_mod).expect("Sonatina IR should emit");
 
     // The instructions each fixture exercises.
-    let fixture_stem = Path::new(fixture.path())
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .expect("fixture file name");
     let instructions: &[&str] = match fixture_stem {
         "frame_account" => &["evm_tx_param", "evm_has_claim", "evm_approve"],
         "tx_trace_check" => &["evm_tx_trace", "evm_event_data_copy"],

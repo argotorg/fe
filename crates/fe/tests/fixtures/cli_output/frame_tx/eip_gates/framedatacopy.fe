@@ -1,0 +1,23 @@
+use core::ptr::MemBuffer
+use std::evm::FrameTx
+
+msg ProbeMsg {
+    #[selector = sol("run()")]
+    Run -> u256,
+}
+
+pub contract Probe uses (frame: mut FrameTx) {
+    recv ProbeMsg {
+        Run -> u256 uses (mut frame) {
+            var data = MemBuffer::new(32)
+            frame.frame_data_copy(
+                    frame: 0,
+                    dest: mut data,
+                    dest_offset: 0,
+                    src_offset: 0,
+                    len: 32,
+                )
+            data.read_word(0)
+        }
+    }
+}

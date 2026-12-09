@@ -27,6 +27,7 @@ use codegen::{
 use colored::Colorize;
 use common::{
     InputDb,
+    compilation::EvmTarget,
     config::{Config, WorkspaceMemberSelection},
     ingot::Ingot,
 };
@@ -37,6 +38,7 @@ use driver::project_target::dependency_target_mismatch;
 use hir::hir_def::{HirIngot, TopLevelMod};
 use mir::{build_runtime_package, build_test_runtime_package, format_runtime_package};
 use rustc_hash::{FxHashMap, FxHashSet};
+use salsa::Setter;
 use std::{
     fmt::{self, Write as _},
     io,
@@ -251,6 +253,7 @@ struct WorkerSharedConfig {
     profile: String,
     opt_level: OptLevel,
     backend: BuildBackend,
+    evm_target: EvmTarget,
     #[cfg(any(feature = "cranelift", feature = "wasm"))]
     limits: TestLimits,
     emit: TestEmitSelection,
@@ -801,6 +804,7 @@ pub fn run_tests(
     profile: &str,
     opt_level: OptLevel,
     backend: BuildBackend,
+    evm_target: EvmTarget,
     native_timeout_secs: Option<u64>,
     native_output_limit_kib: Option<usize>,
     emit: &[TestEmit],
@@ -895,6 +899,7 @@ pub fn run_tests(
         profile: profile.to_string(),
         opt_level,
         backend,
+        evm_target,
         #[cfg(any(feature = "cranelift", feature = "wasm"))]
         limits,
         emit: TestEmitSelection::from_requested(emit),
@@ -1553,9 +1558,15 @@ fn prepare_suite_job(
     let cached = databases.take(workspace_url);
     let initialized_workspace = cached.is_some();
     let mut db = cached.unwrap_or_else(|| {
-        shared
+        let mut db = shared
             .backend
-            .database(&shared.profile, shared.use_recovery)
+            .database(&shared.profile, shared.use_recovery);
+        if shared.evm_target != EvmTarget::default() {
+            db.compilation_settings()
+                .set_evm_target(&mut db)
+                .to(shared.evm_target);
+        }
+        db
     });
     let prep = if plan.path.is_file() && plan.path.extension() == Some("fe") {
         prepare_tests_single_file(
@@ -2995,6 +3006,7 @@ mod tests {
                 profile: "test".into(),
                 opt_level: OptLevel::O0,
                 backend: BuildBackend::Sonatina,
+                evm_target: EvmTarget::default(),
                 #[cfg(any(feature = "cranelift", feature = "wasm"))]
                 limits: TestLimits {
                     timeout: Duration::from_secs(60),

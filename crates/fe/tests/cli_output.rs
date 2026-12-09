@@ -5956,6 +5956,157 @@ fn evm_opcodes(code: &[u8]) -> Vec<(usize, u8)> {
     opcodes
 }
 
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/tests/fixtures/cli_output/frame_tx/eip_gates",
+    glob: "*.fe",
+)]
+fn test_cli_eip_intrinsics(fixture: Fixture<&str>) {
+    let instruction = Path::new(fixture.path())
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let (opcode, enabled, disabled) = match instruction {
+        "txparam" => (0xb0, "bogota", "bogota-8141"),
+        "framedataload" => (0xb1, "bogota", "bogota-8141"),
+        "framedatacopy" => (0xb2, "bogota", "bogota-8141"),
+        "frameparam" => (0xb3, "bogota", "bogota-8141"),
+        "hasclaim" => (0xb4, "bogota", "bogota-8141"),
+        "approve" => (0xaa, "bogota", "bogota-8141"),
+        "setselfdelegate" => (0xa7, "bogota", "bogota-7851+8298"),
+        "setcodefrom" => (0xa7, "bogota-7851+8298", "bogota"),
+        "txtrace" => (0xb6, "bogota+7906", "bogota"),
+        "eventdatacopy" => (0xb7, "bogota+7906", "bogota"),
+        _ => panic!("missing expected opcode for {instruction}"),
+    };
+    let temp = tempdir().expect("tempdir");
+    let build = |target| {
+        run_fe_main(&[
+            "build",
+            "--evm-version",
+            target,
+            "--emit",
+            "runtime-bytecode",
+            "--out-dir",
+            temp.path().to_str().unwrap(),
+            fixture.path(),
+        ])
+    };
+    let (output, exit_code) = build(disabled);
+    assert_eq!(exit_code, 1, "expected a compile error:\n{output}");
+    let runtime_path = temp.path().join("Probe.runtime.bin");
+    assert!(!runtime_path.exists(), "a failed build wrote bytecode");
+    // Verify the enabled case even on the first run, before any snapshot exists.
+    let (accepted, exit_code) = build(enabled);
+    assert_eq!(exit_code, 0, "expected a successful build:\n{accepted}");
+    let runtime_hex = fs::read_to_string(runtime_path).expect("read runtime bytecode");
+    let runtime = hex::decode(runtime_hex.trim()).expect("runtime bytecode is hex");
+    assert!(
+        evm_opcodes(&runtime)
+            .iter()
+            .any(|&(_, found)| found == opcode),
+        "runtime is missing {instruction}: {runtime_hex}"
+    );
+    snap_test!(output, fixture.path());
+}
+
+#[test]
+fn test_cli_eip_test_uses_proposal_selection() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/frame_tx/eip_gates/txtrace.fe");
+    let fixture = fixture.to_str().unwrap();
+    let run = |target| run_fe_main(&["test", "--jobs", "1", "--evm-version", target, fixture]);
+    let (output, exit_code) = run("bogota");
+    assert_eq!(exit_code, 1, "missing proposal should fail:\n{output}");
+    assert!(
+        output.contains("TXTRACE requires EIP-7906; use --evm-version bogota+7906"),
+        "{output}"
+    );
+    let (output, exit_code) = run("bogota+7906");
+    assert_eq!(exit_code, 0, "test should deploy the probe:\n{output}");
+    assert!(output.contains("1 passed; 0 failed"), "{output}");
+}
+
+#[test]
+fn test_cli_eip_validation_and_help() {
+    for subcommand in ["build", "test"] {
+        for (target, message) in [
+            (
+                "bogota+8298",
+                "EIP-8298 and EIP-7851 both define opcode 0xa7; write bogota-7851+8298",
+            ),
+            (
+                "bogota-7906",
+                "EIP-7906 is already off; write bogota to leave it off",
+            ),
+            (
+                "amsterdam+7906",
+                "proposal suffixes require `bogota`; write `amsterdam` without a suffix",
+            ),
+            (
+                "bogota+9999",
+                "use one of 8141, 7851, 8151, 8483, 7906, 8298, 8250",
+            ),
+            ("bogota+", "expected a proposal number after `+`"),
+        ] {
+            let (output, exit_code) = run_fe_main(&[subcommand, "--evm-version", target]);
+            assert_eq!(exit_code, 2, "{subcommand} {target}: {output}");
+            assert!(output.contains(message), "{subcommand} {target}: {output}");
+        }
+        let (output, exit_code) = run_fe_main(&[subcommand, "--help"]);
+        assert_eq!(exit_code, 0, "{output}");
+        for expected in [
+            "--evm-version <FORK>",
+            "EVM fork with optional +EIP and -EIP suffixes, such as bogota+7906",
+        ] {
+            assert!(output.contains(expected), "missing {expected} in {output}");
+        }
+        assert!(
+            !output.contains("--no-eip") && !output.contains("--eip "),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_eip_metadata_round_trips_the_selected_proposals() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cli_output/frame_tx/eip_gates/setcodefrom.fe");
+    let temp = tempdir().expect("tempdir");
+    let original = temp.path().join("original");
+    let rebuilt = temp.path().join("rebuilt");
+    let (output, exit_code) = run_fe_main(&[
+        "build",
+        "--evm-version",
+        "bogota-7851-8151-8483+7906+8298+8250",
+        "--emit",
+        "metadata,runtime-bytecode",
+        "--out-dir",
+        original.to_str().unwrap(),
+        fixture.to_str().unwrap(),
+    ]);
+    assert_eq!(exit_code, 0, "{output}");
+    let metadata_path = original.join("Probe.metadata.json");
+    let metadata: Value = serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    assert_eq!(
+        metadata["settings"]["evmVersion"],
+        "bogota-7851-8151-8483+7906+8298+8250",
+    );
+    let (output, exit_code) = run_fe_main(&[
+        "build",
+        "--from-metadata",
+        metadata_path.to_str().unwrap(),
+        "--emit",
+        "runtime-bytecode",
+        "--out-dir",
+        rebuilt.to_str().unwrap(),
+    ]);
+    assert_eq!(exit_code, 0, "{output}");
+    assert_eq!(
+        fs::read(original.join("Probe.runtime.bin")).unwrap(),
+        fs::read(rebuilt.join("Probe.runtime.bin")).unwrap(),
+    );
+}
 #[test]
 fn test_cli_build_evm_version_bogota_emits_transaction_trace_opcodes() {
     let fixture_path = tx_trace_fixture();
@@ -5968,7 +6119,7 @@ fn test_cli_build_evm_version_bogota_emits_transaction_trace_opcodes() {
     let (output, exit_code) = run_fe_main(&[
         "build",
         "--evm-version",
-        "bogota",
+        "bogota+7906",
         "--emit",
         "runtime-bytecode",
         "--contract",

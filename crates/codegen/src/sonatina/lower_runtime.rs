@@ -20,7 +20,10 @@ use common::InputDb;
 use common::diagnostics::SpanKind;
 use common::ingot::IngotKind;
 use common::origin::OriginExportKey;
-use common::{compilation::Target, layout::StorageLane};
+use common::{
+    compilation::{EvmVersion, Target},
+    layout::StorageLane,
+};
 use driver::DriverDataBase;
 use hir::{
     analysis::{
@@ -188,7 +191,7 @@ pub(super) fn compile_runtime_package_sonatina(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
 ) -> Result<Module, LowerError> {
-    let isa = super::create_evm_isa(db.compilation_settings().evm_version(db));
+    let isa = super::create_evm_isa(db.compilation_settings().evm_target(db).version());
     compile_runtime_package_sonatina_for_isa(db, package, &isa, true, &[], NativePanics::Trap)
         .map(|(module, _)| module)
 }
@@ -211,7 +214,7 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
     external_code: &[((String, mir::RuntimeSectionName), Vec<u8>)],
     origins: bool,
 ) -> Result<Module, LowerError> {
-    let isa = super::create_evm_isa(db.compilation_settings().evm_version(db));
+    let isa = super::create_evm_isa(db.compilation_settings().evm_target(db).version());
     let builder = ModuleBuilder::new(ModuleCtx::new(&isa));
     let mut lowerer = ModuleLowerer::new(
         db,
@@ -228,7 +231,31 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
     lowerer.declare_external_code(external_code);
     lowerer.lower_bodies()?;
     lowerer.declare_objects()?;
-    Ok(lowerer.finish().0)
+    let (module, _) = lowerer.finish();
+    check_evm_proposals(db, &module)?;
+    Ok(module)
+}
+
+fn check_evm_proposals(db: &DriverDataBase, module: &Module) -> Result<(), LowerError> {
+    let target = db.compilation_settings().evm_target(db);
+    // Sonatina already reports the minimum-fork error on earlier bytecode targets.
+    if module.ctx.triple.architecture != Architecture::Evm || target.version() < EvmVersion::Bogota
+    {
+        return Ok(());
+    }
+
+    for func in module.funcs() {
+        let error = module.func_store.view(func, |function| {
+            function
+                .layout
+                .iter_all_insts()
+                .find_map(|inst| target.instruction_error(function.dfg.inst(inst).as_text()))
+        });
+        if let Some(error) = error {
+            return Err(LowerError::Unsupported(error));
+        }
+    }
+    Ok(())
 }
 
 fn is_native_architecture(architecture: Architecture) -> bool {
@@ -342,7 +369,9 @@ where
     if declare_objects {
         lowerer.declare_objects()?;
     }
-    Ok(lowerer.finish())
+    let compiled = lowerer.finish();
+    check_evm_proposals(db, &compiled.0)?;
+    Ok(compiled)
 }
 
 struct ModuleLowerer<'db, 'a, I: 'static> {

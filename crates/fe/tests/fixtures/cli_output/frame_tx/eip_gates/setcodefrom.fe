@@ -1,0 +1,18 @@
+use std::evm::{Address, FrameTx}
+
+msg ProbeMsg {
+    #[selector = sol("run()")]
+    Run -> u256,
+}
+
+pub contract Probe uses (frame: mut FrameTx) {
+    recv ProbeMsg {
+        Run -> u256 uses (mut frame) {
+            if frame.set_code_from(Address::new(0x1234)) {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}

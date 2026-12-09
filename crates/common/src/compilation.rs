@@ -5,6 +5,9 @@ use smol_str::SmolStr;
 
 use crate::{InputDb, layout::MemoryLayout};
 
+mod evm;
+pub use evm::{EVM_PROPOSALS, EvmProposal, EvmTarget, EvmVersion, evm_instruction_mnemonic};
+
 /// The machine a compilation is for. Integer widths, layouts and destruction
 /// depend on it, so a database compiles for one target at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -82,42 +85,6 @@ impl Target {
     /// aggregate in memory is an object in place. EVM memory packs fields.
     pub fn memory_has_object_layout(self) -> bool {
         self != Target::Evm
-    }
-}
-
-/// The Ethereum fork whose instruction set EVM code may use. Newer forks add
-/// instructions, which the compiler rejects when the selected fork predates
-/// them. The standard library and the contract test harness run on Osaka.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EvmVersion {
-    #[default]
-    Osaka,
-    Amsterdam,
-    Bogota,
-}
-
-impl EvmVersion {
-    pub const ALL: [EvmVersion; 3] = [EvmVersion::Osaka, EvmVersion::Amsterdam, EvmVersion::Bogota];
-
-    /// The version `name` names, as `--evm-version` and the `evmVersion`
-    /// metadata field spell it.
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|version| version.name() == name)
-    }
-
-    /// The lowercase name of the fork.
-    pub fn name(self) -> &'static str {
-        match self {
-            EvmVersion::Osaka => "osaka",
-            EvmVersion::Amsterdam => "amsterdam",
-            EvmVersion::Bogota => "bogota",
-        }
-    }
-}
-
-impl fmt::Display for EvmVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
     }
 }
 
@@ -259,21 +226,16 @@ pub struct CompilationSettings {
     /// system, such as an SP1 guest.
     #[returns(copy)]
     pub platform: Option<Platform>,
-    /// The fork EVM code is compiled for. Other targets ignore it.
+    /// The fork and proposals EVM code is compiled for. Other targets ignore them.
     #[returns(copy)]
-    pub evm_version: EvmVersion,
+    pub evm_target: EvmTarget,
 }
 
 #[salsa::tracked]
 impl CompilationSettings {
     pub fn default(db: &dyn InputDb) -> Self {
-        Self::builder(
-            SmolStr::new("dev"),
-            Target::Evm,
-            None,
-            EvmVersion::default(),
-        )
-        .durability(Durability::MEDIUM)
-        .new(db)
+        Self::builder(SmolStr::new("dev"), Target::Evm, None, EvmTarget::default())
+            .durability(Durability::MEDIUM)
+            .new(db)
     }
 }
