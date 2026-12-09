@@ -415,7 +415,7 @@ fn deploy_with_body<'db>(
     let isa = create_evm_isa();
     let mut lowerer = ModuleLowerer::new(
         db,
-        ModuleBuilder::new(ModuleCtx::new(&isa)),
+        ModuleBuilder::new(fe_module_ctx(&isa)),
         isa.inst_set(),
         &package,
         &[],
@@ -1009,7 +1009,7 @@ pub contract UninhabitedContract {
     let isa = create_evm_isa();
     let mut lowerer = ModuleLowerer::new(
         &db,
-        ModuleBuilder::new(ModuleCtx::new(&isa)),
+        ModuleBuilder::new(fe_module_ctx(&isa)),
         isa.inst_set(),
         &package,
         &[],
@@ -1078,7 +1078,7 @@ pub contract UninhabitedContract {
     for opt in [OptLevel::O0, OptLevel::O2] {
         let mut lowerer = ModuleLowerer::new(
             &db,
-            ModuleBuilder::new(ModuleCtx::new(&isa)),
+            ModuleBuilder::new(fe_module_ctx(&isa)),
             isa.inst_set(),
             &package,
             &[],
@@ -1242,7 +1242,7 @@ pub contract Contract {
     for opt in [OptLevel::O0, OptLevel::O2] {
         let mut lowerer = ModuleLowerer::new(
             &db,
-            ModuleBuilder::new(ModuleCtx::new(&isa)),
+            ModuleBuilder::new(fe_module_ctx(&isa)),
             isa.inst_set(),
             &package,
             &[],
@@ -1308,7 +1308,7 @@ pub contract Adder {
     let attributed_insts = |origins| {
         let mut lowerer = ModuleLowerer::new(
             &db,
-            ModuleBuilder::new(ModuleCtx::new(&isa)),
+            ModuleBuilder::new(fe_module_ctx(&isa)),
             isa.inst_set(),
             &package,
             &[],
