@@ -14,10 +14,10 @@ error[8-0093]: const requirement is not satisfied
 532 │   uses (entry: FrameEntry) where S::WELL_FORMED
     │                                  -------------- required by this predicate
     ·
-756 │ ╭     assert!(
-757 │ │         ordered,
-758 │ │         "shape: proof frames come first, then validation frames, then actions",
-759 │ │     )
+770 │ ╭     assert!(
+771 │ │         ordered,
+772 │ │         "shape: proof frames come first, then validation frames, then actions",
+773 │ │     )
     │ ╰─────' `assert!` evaluated to `false`
     │
     = assertion message: shape: proof frames come first, then validation frames, then actions
