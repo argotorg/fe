@@ -1,7 +1,7 @@
 ---
 source: crates/uitest/tests/ty_check.rs
 expression: diags
-input_file: fixtures/ty_check/frame_gallery/claim_verifier_from_input.fe
+input_file: fixtures/ty_check/frame/claim_verifier_from_input.fe
 ---
 error[2-0003]: `verifier` is not visible
     ┌─ claim_verifier_from_input.fe:8:26

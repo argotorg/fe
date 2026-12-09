@@ -1,4 +1,4 @@
-// Mistake 6: a frame read where no frame context is provided. The arm `Peek`
+// A frame read where no frame context is provided. The arm `Peek`
 // declares no `TxView`, and nothing provides one.
 use std::evm::frame::{LeanSphincs, Msg, SphincsKey, TxView, proves}
 

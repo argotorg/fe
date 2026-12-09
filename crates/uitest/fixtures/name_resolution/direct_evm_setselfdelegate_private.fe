@@ -1,5 +1,0 @@
-use std::evm::ops
-
-fn direct_setselfdelegate() -> u256 {
-    ops::setselfdelegate(0)
-}

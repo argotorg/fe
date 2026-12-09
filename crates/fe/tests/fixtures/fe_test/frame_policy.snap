@@ -1,7 +1,7 @@
 ---
 source: crates/fe/tests/cli_output.rs
 expression: output
-input_file: tests/fixtures/fe_test/frame_policy_unit.fe
+input_file: tests/fixtures/fe_test/frame_policy.fe
 ---
 === STDOUT ===
 PASS  [<time>] owner_signature_approves
