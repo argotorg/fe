@@ -1365,6 +1365,7 @@ impl<'db> TyChecker<'db> {
     fn check_try(&mut self, expr: ExprId, inner: ExprId) -> ExprProp<'db> {
         let prop = self.check_expr_unknown(inner);
         let ty = prop.ty.fold_with(self.db, &mut self.table);
+        let ty = self.normalize_ty(ty);
         if ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
         }
@@ -1376,7 +1377,8 @@ impl<'db> TyChecker<'db> {
             });
             return ExprProp::invalid(self.db);
         };
-        let ret = self.expected.fold_with(self.db, &mut self.table);
+        let ret_expected = self.expected.fold_with(self.db, &mut self.table);
+        let ret = self.normalize_ty(ret_expected);
         let carries_exit = sum_kind(self.db, scope, ret) == Some(kind)
             && (kind == SumKind::Option
                 || self
@@ -1388,7 +1390,7 @@ impl<'db> TyChecker<'db> {
                 self.push_diag(BodyDiag::TryReturnMismatch {
                     primary: expr.span(self.body()).into(),
                     operand: ty,
-                    ret,
+                    ret: ret_expected,
                 });
             }
             return ExprProp::invalid(self.db);
