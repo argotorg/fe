@@ -4,7 +4,7 @@
 // `--evm-version bogota+7906`.
 use core::ptr::MemBuffer
 use std::evm::FrameTx
-use std::evm::frame::TXTRACE_EVENT_COUNT
+use std::evm::frame::TXTRACE_EVENTS_COUNT
 
 msg TraceMsg {
     #[selector = sol("eventCount()")]
@@ -16,7 +16,7 @@ msg TraceMsg {
 pub contract TraceCheck uses (frame: mut FrameTx) {
     recv TraceMsg {
         EventCount -> u256 uses (frame) {
-            frame.tx_trace(TXTRACE_EVENT_COUNT, index: 0)
+            frame.tx_trace(TXTRACE_EVENTS_COUNT, index: 0)
         }
 
         EventWord { event } -> u256 uses (mut frame) {

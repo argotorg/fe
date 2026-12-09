@@ -1309,7 +1309,7 @@ fn evm_mnemonic(opcode: u8) -> String {
         0x5d => "TSTORE",
         0x5e => "MCOPY",
         0x5f => "PUSH0",
-        // Draft instructions of EIP-8298, EIP-7851 and EIP-8141 (Bogota), as of 2026-12-05.
+        // The two selectable delegation proposals share one opcode.
         0xa7 => "SETCODEFROM/SETSELFDELEGATE",
         0xaa => "APPROVE",
         0xb0 => "TXPARAM",
