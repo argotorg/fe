@@ -1,7 +1,7 @@
 ---
 source: crates/uitest/tests/ty_check.rs
 expression: diags
-input_file: fixtures/ty_check/frame_gallery/zero_as_claim_message.fe
+input_file: fixtures/ty_check/frame/zero_as_claim_message.fe
 ---
 error[8-0000]: type mismatch
   ┌─ zero_as_claim_message.fe:7:43

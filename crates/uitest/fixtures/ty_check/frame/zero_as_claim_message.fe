@@ -1,4 +1,4 @@
-// Mistake 2: zero as the claim message. A message is `Msg::SigHash` or
+// Zero as the claim message. A message is `Msg::SigHash` or
 // `Msg::Explicit(word)`, never a bare word, so the proof frame's zero message
 // cannot be passed by accident.
 use std::evm::frame::{LeanSphincs, SphincsKey, TxView, proves}

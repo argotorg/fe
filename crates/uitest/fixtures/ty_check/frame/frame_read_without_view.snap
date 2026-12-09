@@ -1,7 +1,7 @@
 ---
 source: crates/uitest/tests/ty_check.rs
 expression: diags
-input_file: fixtures/ty_check/frame_gallery/frame_read_without_view.fe
+input_file: fixtures/ty_check/frame/frame_read_without_view.fe
 ---
 error[8-0036]: missing effect `TxView` required by `owner_signed`
    ┌─ frame_read_without_view.fe:19:13

@@ -23,7 +23,31 @@ fixture_shards!(
 
 fn run_ty_check(db: &mut DriverDataBase, fixture: &Fixture) {
     let diags = diagnostics(db, fixture.path(), fixture.content());
-    snap_test!(diags, fixture.path());
+    match std::path::Path::new(fixture.path()).file_name().and_then(|name| name.to_str()) {
+        Some("ill_formed_shapes.fe") => {
+            let errors: Vec<_> = diags.lines().filter(|line| line.starts_with("error[")).collect();
+            assert_eq!(errors, ["error[8-0093]: const requirement is not satisfied"; 7], "{diags}");
+            for (message, count) in [
+                ("shape: proof frames come first, then validation frames, then actions", 2),
+                ("shape: a shape names the handler's own frame exactly once (This<..>)", 1),
+                ("shape: a scope is approved twice; the second APPROVE reverts", 1),
+                ("shape: payment is approved before execution; APPROVE of payment reverts unless an earlier frame approved execution", 1),
+                ("shape: the frames do not approve both execution and payment, so no valid transaction matches", 1),
+            ] {
+                assert_eq!(diags.matches(&format!("assertion message: {message}")).count(), count, "{diags}");
+            }
+            assert_eq!(diags.matches("assertion message:").count(), 6, "{diags}");
+        }
+        Some("mutable_authority.fe") => {
+            let errors: Vec<_> = diags.lines().filter(|line| line.starts_with("error[")).collect();
+            assert_eq!(errors, ["error[8-0066]: mutable borrow requires a mutable place"; 4], "{diags}");
+        }
+        Some("entry_authority.fe") => {
+            let errors: Vec<_> = diags.lines().filter(|line| line.starts_with("error[")).collect();
+            assert_eq!(errors, ["error[8-0036]: missing effect `FrameEntry` required by `enter_verify`"], "{diags}");
+        }
+        _ => { snap_test!(diags, fixture.path()); }
+    }
 }
 
 /// The diagnostics of a program checked as a standalone file.
