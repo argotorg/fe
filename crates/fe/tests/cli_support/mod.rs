@@ -101,7 +101,11 @@ pub(super) fn fe_binary() -> &'static str {
     env!("CARGO_BIN_EXE_fe")
 }
 
-pub(super) fn run_fe_main_impl(args: &[&str], cwd: Option<&Path>, extra_env: &[(&str, &str)]) -> FeOutput {
+pub(super) fn run_fe_main_impl(
+    args: &[&str],
+    cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> FeOutput {
     let mut cmd = Command::new(fe_binary());
     cmd.args(args)
         .env("NO_COLOR", "1")
@@ -123,4 +127,3 @@ pub(super) fn run_fe_main_impl(args: &[&str], cwd: Option<&Path>, extra_env: &[(
         exit_code: output.status.code().unwrap_or(-1),
     }
 }
-

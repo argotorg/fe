@@ -26,12 +26,22 @@ fn run_name_resolution(db: &mut DriverDataBase, fixture: &Fixture) {
         .file_name()
         .is_some_and(|name| name == "direct_evm_frame_ops_private.fe")
     {
-        let mut errors: Vec<_> = diags.lines().filter(|line| line.starts_with("error[")).collect();
+        let mut errors: Vec<_> = diags
+            .lines()
+            .filter(|line| line.starts_with("error["))
+            .collect();
         errors.sort_unstable();
         assert_eq!(
             errors,
-            ["approve", "eventdatacopy", "setcodefrom", "setselfdelegate", "txparam", "txtrace"]
-                .map(|operation| format!("error[2-0003]: `{operation}` is not visible")),
+            [
+                "approve",
+                "eventdatacopy",
+                "setcodefrom",
+                "setselfdelegate",
+                "txparam",
+                "txtrace"
+            ]
+            .map(|operation| format!("error[2-0003]: `{operation}` is not visible")),
             "{diags}"
         );
     } else {

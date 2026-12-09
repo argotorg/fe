@@ -2,7 +2,11 @@ use codegen::trace::evm_push_immediate_len;
 use common::compilation::{EVM_PROPOSALS, evm_instruction_mnemonic};
 use dir_test::{Fixture, dir_test};
 use serde_json::Value;
-use std::{fmt::Write, fs, path::{Path, PathBuf}};
+use std::{
+    fmt::Write,
+    fs,
+    path::{Path, PathBuf},
+};
 use tempfile::tempdir;
 use test_utils::normalize::normalize_newlines;
 
@@ -37,8 +41,13 @@ fn frame_tx_fixture(relative: &str) -> PathBuf {
 
 fn build(fixture: &Path, out: &Path, target: &str, extra: &[&str]) -> (String, i32) {
     let mut args = vec![
-        "build", "--evm-version", target, "--emit", "runtime-bytecode,metadata",
-        "--out-dir", out.to_str().unwrap(),
+        "build",
+        "--evm-version",
+        target,
+        "--emit",
+        "runtime-bytecode,metadata",
+        "--out-dir",
+        out.to_str().unwrap(),
     ];
     args.extend_from_slice(extra);
     args.push(fixture.to_str().unwrap());
@@ -83,10 +92,18 @@ fn assert_instruction_bytes(code: &[u8], expected: &[u8]) {
 #[test]
 fn bogota_emits_frame_transaction_opcodes() {
     let out = tempdir().unwrap();
-    let (output, code) = build(&frame_tx_fixture("frame_account.fe"), out.path(), "bogota", &[]);
+    let (output, code) = build(
+        &frame_tx_fixture("frame_account.fe"),
+        out.path(),
+        "bogota",
+        &[],
+    );
     assert_eq!(code, 0, "{output}");
     let runtime = runtime(out.path(), "FrameAccount");
-    assert_counts(&runtime, &[(op::TXPARAM, 1), (op::HASCLAIM, 1), (op::APPROVE, 1)]);
+    assert_counts(
+        &runtime,
+        &[(op::TXPARAM, 1), (op::HASCLAIM, 1), (op::APPROVE, 1)],
+    );
     let metadata: Value =
         serde_json::from_slice(&fs::read(out.path().join("FrameAccount.metadata.json")).unwrap())
             .unwrap();
@@ -112,10 +129,16 @@ fn frame_instructions_need_bogota() {
         }
     }
     let (output, code) = run_fe_main(&[
-        "build", "--evm-version", "frontier", frame_tx_fixture("frame_account.fe").to_str().unwrap(),
+        "build",
+        "--evm-version",
+        "frontier",
+        frame_tx_fixture("frame_account.fe").to_str().unwrap(),
     ]);
     assert_eq!(code, 2, "{output}");
-    assert!(output.contains("invalid value 'frontier'") && output.contains("bogota"), "{output}");
+    assert!(
+        output.contains("invalid value 'frontier'") && output.contains("bogota"),
+        "{output}"
+    );
 }
 
 #[dir_test(
@@ -127,15 +150,45 @@ fn test_cli_eip_intrinsics(fixture: Fixture<&str>) {
     let instruction = path.file_stem().unwrap().to_str().unwrap();
     let (opcode, eip, function, enabled, disabled) = match instruction {
         "txparam" => (op::TXPARAM, 8141, "tx_param", "bogota", "bogota-8141"),
-        "framedataload" => (op::FRAMEDATALOAD, 8141, "frame_data_load", "bogota", "bogota-8141"),
-        "framedatacopy" => (op::FRAMEDATACOPY, 8141, "frame_data_copy", "bogota", "bogota-8141"),
+        "framedataload" => (
+            op::FRAMEDATALOAD,
+            8141,
+            "frame_data_load",
+            "bogota",
+            "bogota-8141",
+        ),
+        "framedatacopy" => (
+            op::FRAMEDATACOPY,
+            8141,
+            "frame_data_copy",
+            "bogota",
+            "bogota-8141",
+        ),
         "frameparam" => (op::FRAMEPARAM, 8141, "frame_param", "bogota", "bogota-8141"),
         "hasclaim" => (op::HASCLAIM, 8141, "has_claim", "bogota", "bogota-8141"),
         "approve" => (op::APPROVE, 8141, "approve", "bogota", "bogota-8141"),
-        "setselfdelegate" => (op::DELEGATION, 7851, "set_self_delegate", "bogota", "bogota-7851+8298"),
-        "setcodefrom" => (op::DELEGATION, 8298, "set_code_from", "bogota-7851+8298", "bogota"),
+        "setselfdelegate" => (
+            op::DELEGATION,
+            7851,
+            "set_self_delegate",
+            "bogota",
+            "bogota-7851+8298",
+        ),
+        "setcodefrom" => (
+            op::DELEGATION,
+            8298,
+            "set_code_from",
+            "bogota-7851+8298",
+            "bogota",
+        ),
         "txtrace" => (op::TXTRACE, 7906, "tx_trace", "bogota+7906", "bogota"),
-        "eventdatacopy" => (op::EVENTDATACOPY, 7906, "event_data_copy", "bogota+7906", "bogota"),
+        "eventdatacopy" => (
+            op::EVENTDATACOPY,
+            7906,
+            "event_data_copy",
+            "bogota+7906",
+            "bogota",
+        ),
         _ => panic!("missing expected opcode for {instruction}"),
     };
     let out = tempdir().unwrap();
@@ -153,15 +206,25 @@ fn test_cli_eip_intrinsics(fixture: Fixture<&str>) {
         assert!(output.contains("error[16-0019]"), "{output}");
         assert!(output.contains(&expected), "{output}");
         assert!(
-            output.lines().any(|line| line.contains(&format!("{instruction}.fe:")))
-                && output.lines().any(|line| line.contains(&format!(".{function}("))),
+            output
+                .lines()
+                .any(|line| line.contains(&format!("{instruction}.fe:")))
+                && output
+                    .lines()
+                    .any(|line| line.contains(&format!(".{function}("))),
             "{output}",
         );
     }
     let (output, code) = build(path, out.path(), enabled, &[]);
     assert_eq!(code, 0, "{output}");
     let runtime = runtime(out.path(), "Probe");
-    assert_counts(&runtime, &[(opcode, 1), (op::DELEGATION, usize::from(opcode == op::DELEGATION))]);
+    assert_counts(
+        &runtime,
+        &[
+            (opcode, 1),
+            (op::DELEGATION, usize::from(opcode == op::DELEGATION)),
+        ],
+    );
     let (output, code) = check(enabled);
     assert_eq!(code, 0, "{output}");
 }
@@ -169,10 +232,22 @@ fn test_cli_eip_intrinsics(fixture: Fixture<&str>) {
 #[test]
 fn test_cli_eip_test_uses_proposal_selection() {
     let path = frame_tx_fixture("eip_gates/txtrace.fe");
-    let run = |target| run_fe_main(&["test", "--jobs", "1", "--evm-version", target, path.to_str().unwrap()]);
+    let run = |target| {
+        run_fe_main(&[
+            "test",
+            "--jobs",
+            "1",
+            "--evm-version",
+            target,
+            path.to_str().unwrap(),
+        ])
+    };
     let (output, code) = run("bogota");
     assert_eq!(code, 1, "{output}");
-    assert!(output.contains("TXTRACE requires EIP-7906; use --evm-version bogota+7906"), "{output}");
+    assert!(
+        output.contains("TXTRACE requires EIP-7906; use --evm-version bogota+7906"),
+        "{output}"
+    );
     let (output, code) = run("bogota+7906");
     assert_eq!(code, 0, "{output}");
     assert!(output.contains("1 passed; 0 failed"), "{output}");
@@ -182,10 +257,22 @@ fn test_cli_eip_test_uses_proposal_selection() {
 fn test_cli_eip_validation_and_help() {
     for subcommand in ["build", "check", "test"] {
         for (target, message) in [
-            ("bogota+8298", "EIP-8298 and EIP-7851 both define opcode 0xa7; write bogota-7851+8298"),
-            ("bogota-7906", "EIP-7906 is already off; write bogota to leave it off"),
-            ("amsterdam+7906", "proposal suffixes require `bogota`; write `amsterdam` without a suffix"),
-            ("bogota+9999", "use one of 8141, 7851, 8151, 8483, 7906, 8298, 8250"),
+            (
+                "bogota+8298",
+                "EIP-8298 and EIP-7851 both define opcode 0xa7; write bogota-7851+8298",
+            ),
+            (
+                "bogota-7906",
+                "EIP-7906 is already off; write bogota to leave it off",
+            ),
+            (
+                "amsterdam+7906",
+                "proposal suffixes require `bogota`; write `amsterdam` without a suffix",
+            ),
+            (
+                "bogota+9999",
+                "use one of 8141, 7851, 8151, 8483, 7906, 8298, 8250",
+            ),
             ("bogota+", "expected a proposal number after `+`"),
         ] {
             let (output, code) = run_fe_main(&[subcommand, "--evm-version", target]);
@@ -200,16 +287,23 @@ fn test_cli_eip_validation_and_help() {
         ] {
             assert!(output.contains(expected), "missing {expected} in {output}");
         }
-        assert!(!output.contains("--no-eip") && !output.contains("--eip "), "{output}");
+        assert!(
+            !output.contains("--no-eip") && !output.contains("--eip "),
+            "{output}"
+        );
     }
 }
 
 #[test]
 fn test_cli_evm_version_requires_evm_backend() {
     for subcommand in ["build", "check", "test"] {
-        let (output, code) = run_fe_main(&[subcommand, "--backend", "native", "--evm-version", "osaka"]);
+        let (output, code) =
+            run_fe_main(&[subcommand, "--backend", "native", "--evm-version", "osaka"]);
         assert_eq!(code, 1, "{output}");
-        assert!(output.contains("`--evm-version` applies to EVM code"), "{output}");
+        assert!(
+            output.contains("`--evm-version` applies to EVM code"),
+            "{output}"
+        );
     }
 }
 
@@ -219,11 +313,20 @@ fn test_cli_eip_documentation_matches_proposals() {
         "| Proposal | Enabled by Bogota | Instructions and scope |\n| --- | --- | --- |\n",
     );
     for proposal in EVM_PROPOSALS {
-        let mut scope: Vec<_> = proposal.instructions.iter()
-            .map(|&(name, _)| format!("`{}`", evm_instruction_mnemonic(name))).collect();
+        let mut scope: Vec<_> = proposal
+            .instructions
+            .iter()
+            .map(|&(name, _)| format!("`{}`", evm_instruction_mnemonic(name)))
+            .collect();
         scope.extend(proposal.additional_scope.map(str::to_owned));
         let default = if proposal.bogota_default { "Yes" } else { "No" };
-        writeln!(table, "| EIP-{} | {default} | {} |", proposal.number, scope.join(", ")).unwrap();
+        writeln!(
+            table,
+            "| EIP-{} | {default} | {} |",
+            proposal.number,
+            scope.join(", ")
+        )
+        .unwrap();
     }
     let cli = include_str!("../../../CLI.md");
     let crlf = normalize_newlines(cli).replace('\n', "\r\n");
@@ -238,7 +341,11 @@ fn test_cli_eip_documentation_matches_proposals() {
 #[test]
 fn test_cli_eip_metadata_round_trips_the_selected_proposals() {
     for (fixture, target, contract) in [
-        ("eip_gates/setcodefrom.fe", "bogota-7851-8151-8483+7906+8298+8250", "Probe"),
+        (
+            "eip_gates/setcodefrom.fe",
+            "bogota-7851-8151-8483+7906+8298+8250",
+            "Probe",
+        ),
         ("frame_account.fe", "bogota", "FrameAccount"),
     ] {
         let original = tempdir().unwrap();
@@ -248,13 +355,23 @@ fn test_cli_eip_metadata_round_trips_the_selected_proposals() {
         let path = original.path().join(format!("{contract}.metadata.json"));
         let mut metadata: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(metadata["settings"]["evmVersion"], target);
-        let rebuild = || run_fe_main(&[
-            "build", "--from-metadata", path.to_str().unwrap(), "--emit", "runtime-bytecode",
-            "--out-dir", rebuilt.path().to_str().unwrap(),
-        ]);
+        let rebuild = || {
+            run_fe_main(&[
+                "build",
+                "--from-metadata",
+                path.to_str().unwrap(),
+                "--emit",
+                "runtime-bytecode",
+                "--out-dir",
+                rebuilt.path().to_str().unwrap(),
+            ])
+        };
         let (output, code) = rebuild();
         assert_eq!(code, 0, "{output}");
-        assert_eq!(runtime(original.path(), contract), runtime(rebuilt.path(), contract));
+        assert_eq!(
+            runtime(original.path(), contract),
+            runtime(rebuilt.path(), contract)
+        );
         metadata["settings"]["evmVersion"] = Value::from("frontier");
         fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
         let (output, code) = rebuild();
@@ -266,7 +383,12 @@ fn test_cli_eip_metadata_round_trips_the_selected_proposals() {
 #[test]
 fn bogota_trace_opcodes_and_operands() {
     let out = tempdir().unwrap();
-    let (output, code) = build(&frame_tx_fixture("tx_trace_check.fe"), out.path(), "bogota+7906", &[]);
+    let (output, code) = build(
+        &frame_tx_fixture("tx_trace_check.fe"),
+        out.path(),
+        "bogota+7906",
+        &[],
+    );
     assert_eq!(code, 0, "{output}");
     let runtime = runtime(out.path(), "TraceCheck");
     assert_counts(&runtime, &[(op::TXTRACE, 1), (op::EVENTDATACOPY, 1)]);
@@ -279,22 +401,47 @@ fn bogota_trace_opcodes_and_operands() {
 #[test]
 fn frame_account_e2e_emits_the_frame_opcodes() {
     let out = tempdir().unwrap();
-    let (output, code) = build(&frame_tx_fixture("frame_account_e2e.fe"), out.path(), "bogota", &[]);
+    let (output, code) = build(
+        &frame_tx_fixture("frame_account_e2e.fe"),
+        out.path(),
+        "bogota",
+        &[],
+    );
     assert_eq!(code, 0, "{output}");
     assert_counts(
         &runtime(out.path(), "FrameE2eAccount"),
-        &[(op::TXPARAM, 4), (op::FRAMEDATALOAD, 1), (op::FRAMEPARAM, 1), (op::HASCLAIM, 1), (op::APPROVE, 1)],
+        &[
+            (op::TXPARAM, 4),
+            (op::FRAMEDATALOAD, 1),
+            (op::FRAMEPARAM, 1),
+            (op::HASCLAIM, 1),
+            (op::APPROVE, 1),
+        ],
     );
 }
 
 #[test]
 fn bogota_wallet_contains_the_validation_path() {
     let out = tempdir().unwrap();
-    let (output, code) = build(&frame_tx_fixture("pq_wallet.fe"), out.path(), "bogota", &["-O2"]);
+    let (output, code) = build(
+        &frame_tx_fixture("pq_wallet.fe"),
+        out.path(),
+        "bogota",
+        &["-O2"],
+    );
     assert_eq!(code, 0, "{output}");
     let code = runtime(out.path(), "PqWallet");
-    for opcode in [op::CALLER, op::TXPARAM, op::FRAMEPARAM, op::HASCLAIM, op::APPROVE] {
-        assert!(opcodes(&code).any(|(_, found)| found == opcode), "missing {opcode:#04x}");
+    for opcode in [
+        op::CALLER,
+        op::TXPARAM,
+        op::FRAMEPARAM,
+        op::HASCLAIM,
+        op::APPROVE,
+    ] {
+        assert!(
+            opcodes(&code).any(|(_, found)| found == opcode),
+            "missing {opcode:#04x}"
+        );
     }
 }
 
@@ -302,7 +449,12 @@ fn bogota_wallet_contains_the_validation_path() {
 fn wallet_ordinary_calls_run_on_osaka() {
     let fixture = frame_tx_fixture("pq_wallet.fe");
     let (output, code) = run_fe_main(&[
-        "test", "--jobs", "1", "--evm-version", "bogota", fixture.to_str().unwrap(),
+        "test",
+        "--jobs",
+        "1",
+        "--evm-version",
+        "bogota",
+        fixture.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "{output}");
     assert!(output.contains("1 passed; 0 failed"), "{output}");

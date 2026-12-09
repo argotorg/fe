@@ -712,13 +712,18 @@ fn sonatina_ir_frame_instructions_need_bogota(fixture: Fixture<&str>) {
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "frame_operand_order.fe")]
 fn frame_instruction_operand_order(fixture: Fixture<&str>) {
     let ir = with_frame_target(&fixture, "bogota+7906", |db, top_mod| {
-        emit_module_sonatina_ir_optimized(db, top_mod, OptLevel::O2, None)
-            .expect("optimized IR")
+        emit_module_sonatina_ir_optimized(db, top_mod, OptLevel::O2, None).expect("optimized IR")
     });
     for (instruction, expected) in [
         ("evm_frame_param", &["7.i256", "2.i256"][..]),
-        ("evm_frame_data_copy", &["<destination>", "5.i256", "32.i256", "7.i256"]),
-        ("evm_event_data_copy", &["9.i256", "<destination>", "13.i256", "33.i256"]),
+        (
+            "evm_frame_data_copy",
+            &["<destination>", "5.i256", "32.i256", "7.i256"],
+        ),
+        (
+            "evm_event_data_copy",
+            &["9.i256", "<destination>", "13.i256", "33.i256"],
+        ),
     ] {
         let line = ir
             .lines()
@@ -726,7 +731,11 @@ fn frame_instruction_operand_order(fixture: Fixture<&str>) {
             .unwrap_or_else(|| panic!("missing {instruction}:\n{ir}"))
             .1;
         let operands: Vec<_> = line.split_whitespace().collect();
-        assert_eq!(operands.len(), expected.len(), "{instruction}: {operands:?}");
+        assert_eq!(
+            operands.len(),
+            expected.len(),
+            "{instruction}: {operands:?}"
+        );
         for (operand, expected) in operands.into_iter().zip(expected) {
             if *expected == "<destination>" {
                 assert!(operand.starts_with('v'), "{instruction}: {line}");
