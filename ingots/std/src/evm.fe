@@ -11,7 +11,7 @@ pub use erc165::{self}
 pub use erc4337::{self}
 pub use signature::{self}
 pub use event::{self, *}
-pub use frame::{self}
+pub use frame::{self, FrameMode}
 pub use panic::{self, *}
 pub use ops::{self, byte, signextend}
 pub use returndata::{self, *}

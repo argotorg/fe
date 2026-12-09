@@ -1,7 +1,8 @@
-use std::evm::{Address, ApprovalScope, CodeAdoption, FrameTx}
+use std::evm::frame::Grant
+use std::evm::{Address, CodeAdoption, FrameTx}
 
 fn approve_without_mut() uses (frame: FrameTx) {
-    frame.approve(ApprovalScope::Payment)
+    frame.approve(Grant::payment())
 }
 
 fn set_code_from_without_mut() -> bool uses (adoption: CodeAdoption) {
@@ -9,7 +10,7 @@ fn set_code_from_without_mut() -> bool uses (adoption: CodeAdoption) {
 }
 
 fn approve_with_mut() uses (frame: mut FrameTx) {
-    frame.approve(ApprovalScope::ExecutionAndPayment)
+    frame.approve(Grant::both())
 }
 
 fn set_code_from_with_mut() -> bool uses (adoption: mut CodeAdoption) {

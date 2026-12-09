@@ -5,7 +5,7 @@
 //
 // The laws are G1 to G4 (grants), D1 to D3 (delivery), V1 (verdicts), C1
 // (claims) and S1, S2 (shapes). Scope words are payment 1, execution 2.
-use std::evm::Address
+use std::evm::{Address, FrameMode}
 use std::evm::frame::{
     Claim,
     LeanSphincs,
@@ -287,8 +287,8 @@ impl TxView for FakeFrames {
     fn current(self) -> u256 {
         self.cur
     }
-    fn frame_mode(self, _ i: u256) -> u256 {
-        frame_byte(self.packed, i) & 3
+    fn frame_mode(self, _ i: u256) -> FrameMode {
+        FrameMode::from_word(mode_of(self.packed, i))
     }
     fn frame_target(self, _ i: u256) -> Address {
         if (frame_byte(self.packed, i) & 16) != 0 {

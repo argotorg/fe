@@ -1,4 +1,5 @@
-use std::evm::{ApprovalScope, FrameTx}
+use std::evm::frame::Grant
+use std::evm::{FrameTx}
 
 msg ProbeMsg {
     #[selector = sol("run()")]
@@ -8,7 +9,7 @@ msg ProbeMsg {
 pub contract Probe uses (frame: mut FrameTx) {
     recv ProbeMsg {
         Run {} uses (mut frame) {
-            frame.approve(ApprovalScope::Execution)
+            frame.approve(Grant::execution())
         }
     }
 }

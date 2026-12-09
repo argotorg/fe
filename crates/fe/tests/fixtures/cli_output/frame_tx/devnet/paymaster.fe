@@ -1,4 +1,5 @@
-use std::evm::{Address, ApprovalScope, Call, Ctx, FrameTx, Log, RawOps, revert_empty, revert_error, wei}
+use std::evm::frame::Grant
+use std::evm::{Address, Call, Ctx, FrameTx, Log, RawOps, revert_empty, revert_error, wei}
 
 use std::evm::frame::ENTRY_POINT
 
@@ -127,7 +128,7 @@ pub contract Paymaster uses (ctx: Ctx, raw: RawOps, frame: mut FrameTx, log: mut
             if !frame.has_claim(verifier: verifier, key: owner.word(), message: frame.sig_hash()) {
                 revert_error(InvalidProof {})
             }
-            frame.approve(ApprovalScope::Payment)
+            frame.approve(Grant::payment())
         }
     }
 }
