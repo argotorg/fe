@@ -1307,8 +1307,8 @@ fn evm_mnemonic(opcode: u8) -> String {
         0x5d => "TSTORE",
         0x5e => "MCOPY",
         0x5f => "PUSH0",
-        // Draft instructions of EIP-8298 and EIP-8141 (Bogota), as of 2026-12-05.
-        0xa7 => "SETCODEFROM",
+        // Draft instructions of EIP-8298, EIP-7851 and EIP-8141 (Bogota), as of 2026-12-05.
+        0xa7 => "SETCODEFROM/SETSELFDELEGATE",
         0xaa => "APPROVE",
         0xb0 => "TXPARAM",
         0xb1 => "FRAMEDATALOAD",
@@ -1400,8 +1400,8 @@ fn evm_static_gas(opcode: u8) -> Option<(u64, Option<DynamicGasKind>)> {
             375 * (1 + u64::from(opcode - 0xa0)),
             Some(DynamicGasKind::Unknown),
         ),
-        // SETCODEFROM (EIP-8298): the cost is dynamic, it charges for accessing
-        // the source and for the code it records.
+        // Bogota alone cannot distinguish EIP-8298's dynamic cost from
+        // EIP-7851's flat cost at this byte.
         0xa7 => (0, Some(DynamicGasKind::Unknown)),
         0xaa => (0, Some(DynamicGasKind::MemoryExpansion)), // APPROVE, as RETURN
         0xb0 | 0xb3 => (2, None),                           // TXPARAM, FRAMEPARAM

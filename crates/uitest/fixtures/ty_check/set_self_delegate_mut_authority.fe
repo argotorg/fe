@@ -1,0 +1,9 @@
+use std::evm::{Address, FrameTx}
+
+fn without_mut() -> bool uses (frame: FrameTx) {
+    frame.set_self_delegate(Address::zero())
+}
+
+fn with_mut() -> bool uses (frame: mut FrameTx) {
+    frame.set_self_delegate(Address::zero())
+}

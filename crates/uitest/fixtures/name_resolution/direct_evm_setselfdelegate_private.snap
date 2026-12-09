@@ -1,0 +1,15 @@
+---
+source: crates/uitest/tests/name_resolution.rs
+expression: diags
+input_file: fixtures/name_resolution/direct_evm_setselfdelegate_private.fe
+---
+error[2-0003]: `setselfdelegate` is not visible
+    ┌─ direct_evm_setselfdelegate_private.fe:4:10
+    │
+  4 │     ops::setselfdelegate(0)
+    │          ^^^^^^^^^^^^^^^ `setselfdelegate` is not visible
+    │
+    ┌─ src/evm/ops.fe:172:19
+    │
+172 │     pub(ingot) fn setselfdelegate(_ delegate: u256) -> u256
+    │                   --------------- `setselfdelegate` is defined here

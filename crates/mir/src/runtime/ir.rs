@@ -1431,6 +1431,10 @@ pub enum RuntimeBuiltin<'db> {
     SetCodeFrom {
         source: RValueId,
     },
+    /// Schedules code-controlled delegation of the current account (EIP-7851).
+    SetSelfDelegate {
+        delegate: RValueId,
+    },
     Gas,
     CurrentCodeRegionLen,
     CodeRegionOffset {
@@ -1827,6 +1831,7 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::FrameDataCopy { .. }
             | Self::EventDataCopy { .. }
             | Self::SetCodeFrom { .. }
+            | Self::SetSelfDelegate { .. }
             | Self::ExtCodeCopy { .. }
             | Self::BlackBox { .. }
             | Self::Free { .. }
@@ -1947,6 +1952,7 @@ macro_rules! walks {
                     | Self::BlobHash { index: value }
                     | Self::TxParam { param: value }
                     | Self::SetCodeFrom { source: value }
+                    | Self::SetSelfDelegate { delegate: value }
                     | Self::Malloc { size: value }
                     | Self::TryMalloc { size: value }
                     | Self::Free { ptr: value }
