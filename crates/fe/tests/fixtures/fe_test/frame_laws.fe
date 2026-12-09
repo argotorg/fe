@@ -1,12 +1,15 @@
-// Laws of the typed frame layer in `std::evm::frame`. They need no virtual
-// machine and no frame transaction: grants, verdicts and claims are values, and
-// shapes read the transaction through `TxView`, which `with (TxView = ..)`
-// provides here from a packed list of frames.
-//
-// The laws are G1 to G4 (grants), D1 to D3 (delivery), V1 (verdicts), C1
-// (claims) and S1, S2 (shapes). Scope words are payment 1, execution 2.
+// Laws for grants, claims, and frame shapes. A packed test view supplies
+// frame data without a frame transaction.
 use std::evm::{Address, FrameMode}
 use std::evm::frame::{
+    APPROVE_BOTH,
+    APPROVE_EXECUTION,
+    APPROVE_NONE,
+    APPROVE_PAYMENT,
+    FRAME_MODE_DEFAULT,
+    FRAME_MODE_PROOF,
+    FRAME_MODE_SENDER,
+    FRAME_MODE_VERIFY,
     Claim,
     LeanSphincs,
     Msg,
@@ -30,7 +33,7 @@ fn grant(_ w: u256) -> Grant {
     Grant::from_scope(w)
 }
 
-// G1: meet is intersection.
+// meet is intersection.
 #[test]
 fn grant_meet_is_intersection() {
     var a: u256 = 0
@@ -44,7 +47,7 @@ fn grant_meet_is_intersection() {
     }
 }
 
-// G2: join is union.
+// join is union.
 #[test]
 fn grant_join_is_union() {
     var a: u256 = 0
@@ -58,7 +61,7 @@ fn grant_join_is_union() {
     }
 }
 
-// G3: lattice laws, for all 64 triples.
+// lattice laws, for all 64 triples.
 #[test]
 fn grant_lattice_laws() {
     var a: u256 = 0
@@ -89,7 +92,7 @@ fn grant_lattice_laws() {
     }
 }
 
-// G4: scope words round-trip, and the named grants have their words.
+// scope words round-trip, and the named grants have their words.
 #[test]
 fn grant_scope_words_round_trip() {
     var w: u256 = 0
@@ -137,7 +140,7 @@ fn row(_ requested: u256, _ e0: u256, _ e1: u256, _ e2: u256, _ e3: u256) {
     )
 }
 
-// D1: the delivery decision. The table is the specification's, with the
+// the delivery decision. The table is the specification's, with the
 // requested scope down and the granted scope across; 0 means rejected.
 #[test]
 fn delivery_table() {
@@ -160,7 +163,7 @@ fn delivery_table() {
     }
 }
 
-// D2: delivery respects meet, for every requested scope but none.
+// delivery respects meet, for every requested scope but none.
 #[test]
 fn delivery_respects_meet() {
     var r: u256 = 1
@@ -181,7 +184,7 @@ fn delivery_respects_meet() {
     }
 }
 
-// D3: join is per scope. A frame that asks for both is approved by the join of
+// join is per scope. A frame that asks for both is approved by the join of
 // an execution grant and a payment grant, and by neither alone.
 #[test]
 fn join_is_per_scope() {
@@ -200,7 +203,7 @@ fn join_is_per_scope() {
     )
 }
 
-// V1: verdicts conjoin, and holding is the identity.
+// verdicts conjoin, and holding is the identity.
 #[test]
 fn verdicts_conjoin() {
     assert(Verdict::holds(true).held())
@@ -231,7 +234,7 @@ fn explicit_word(_ m: Msg) -> u256 {
     }
 }
 
-// C1: a claim carries its verifier's address, the key as the verifier's word,
+// a claim carries its verifier's address, the key as the verifier's word,
 // and the message, whatever the key type.
 #[test]
 fn claim_of_fields() {
@@ -291,14 +294,14 @@ impl TxView for FakeFrames {
         FrameMode::from_word(mode_of(self.packed, i))
     }
     fn frame_target(self, _ i: u256) -> Address {
-        if (frame_byte(self.packed, i) & 16) != 0 {
+        if is_self(self.packed, i) {
             Address::from_word_truncate(0xacc0)
         } else {
             Address::from_word_truncate(0xbeef)
         }
     }
     fn frame_scope(self, _ i: u256) -> u256 {
-        (frame_byte(self.packed, i) >> 2) & 3
+        scope_of(self.packed, i)
     }
     fn frame_value(self, _ i: u256) -> u256 {
         0
@@ -322,14 +325,14 @@ fn shape_matches<S: Shape>() -> bool uses (tx: TxView) {
 // VERIFY frames by requested scope and target.
 fn symbol_byte(_ sym: u256) -> u256 {
     if sym == 0 {
-        0x00
+        FRAME_MODE_DEFAULT
     } else if sym == 1 {
-        0x02
+        FRAME_MODE_SENDER
     } else if sym == 2 {
-        0x03
+        FRAME_MODE_PROOF
     } else {
         let v = sym - 3
-        0x01 | ((v / 2) << 2) | ((v % 2) << 4)
+        FRAME_MODE_VERIFY | ((v / 2) << 2) | ((v % 2) << 4)
     }
 }
 
@@ -346,7 +349,7 @@ fn is_self(_ p: u256, _ j: u256) -> bool {
 // The number of leading PROOF frames.
 fn leading_proofs(_ p: u256, _ n: u256) -> u256 {
     var a: u256 = 0
-    while a < n && mode_of(p, a) == 3 {
+    while a < n && mode_of(p, a) == FRAME_MODE_PROOF {
         a += 1
     }
     a
@@ -356,7 +359,7 @@ fn leading_proofs(_ p: u256, _ n: u256) -> u256 {
 fn only_actions_from(_ p: u256, _ n: u256, _ from: u256) -> bool {
     var j = from
     while j < n {
-        if mode_of(p, j) != 0 && mode_of(p, j) != 2 {
+        if mode_of(p, j) != FRAME_MODE_DEFAULT && mode_of(p, j) != FRAME_MODE_SENDER {
             return false
         }
         j += 1
@@ -367,8 +370,8 @@ fn only_actions_from(_ p: u256, _ n: u256, _ from: u256) -> bool {
 fn ref_self_paid(_ p: u256, _ n: u256, _ cur: u256) -> bool {
     let a = leading_proofs(p, n)
     a < n
-        && mode_of(p, a) == 1
-        && scope_of(p, a) == 3
+        && mode_of(p, a) == FRAME_MODE_VERIFY
+        && scope_of(p, a) == APPROVE_BOTH
         && is_self(p, a)
         && a == cur
         && only_actions_from(p, n, a + 1)
@@ -377,12 +380,12 @@ fn ref_self_paid(_ p: u256, _ n: u256, _ cur: u256) -> bool {
 fn ref_sponsored(_ p: u256, _ n: u256, _ cur: u256) -> bool {
     let a = leading_proofs(p, n)
     a + 1 < n
-        && mode_of(p, a) == 1
-        && scope_of(p, a) == 2
+        && mode_of(p, a) == FRAME_MODE_VERIFY
+        && scope_of(p, a) == APPROVE_EXECUTION
         && is_self(p, a)
         && a == cur
-        && mode_of(p, a + 1) == 1
-        && scope_of(p, a + 1) == 1
+        && mode_of(p, a + 1) == FRAME_MODE_VERIFY
+        && scope_of(p, a + 1) == APPROVE_PAYMENT
         && only_actions_from(p, n, a + 2)
 }
 
@@ -412,7 +415,7 @@ fn check_length(_ n: u256) -> (u256, u256, u256, u256) {
         }
         var cur: u256 = 0
         while cur < n {
-            if mode_of(packed, cur) == 1 {
+            if mode_of(packed, cur) == FRAME_MODE_VERIFY {
                 cases += 1
                 let fake = FakeFrames { packed, count: n, cur }
                 let sp = with (TxView = fake) {
@@ -440,40 +443,36 @@ fn check_length(_ n: u256) -> (u256, u256, u256, u256) {
     (cases, self_paid, sponsored, either)
 }
 
-// S2: the standard shapes are well formed. Each ill-formed shape is refused
-// when it is used, at compile time: see the `frame_gallery` fixtures of the
+// the standard shapes are well formed. Each ill-formed shape is refused
+// when it is used, at compile time: see the frame fixtures of the
 // type-checking tests.
 fn standard_shapes_are_well_formed() -> bool {
     SelfPaid::WELL_FORMED && Sponsored::WELL_FORMED && SelfOrSponsored::WELL_FORMED
 }
 
-// S1, frame lists of length 1: 8 cases, `SelfPaid` matches 1.
+// Frame lists of length 1: 8 cases, `SelfPaid` matches 1.
+fn assert_shape_counts(_ length: u256, _ expected: (u256, u256, u256, u256)) {
+    let (cases, self_paid, sponsored, either) = check_length(length)
+    assert(cases == expected.0)
+    assert(self_paid == expected.1)
+    assert(sponsored == expected.2)
+    assert(either == expected.3)
+}
+
 #[test]
 fn shapes_agree_with_the_reference_length_1() {
     assert(standard_shapes_are_well_formed())
-    let (cases, self_paid, sponsored, either) = check_length(1)
-    assert(cases == 8)
-    assert(self_paid == 1)
-    assert(sponsored == 0)
-    assert(either == 1)
+    assert_shape_counts(1, (8, 1, 0, 1))
 }
 
-// S1, length 2: 176 cases, `SelfPaid` matches 3 and `Sponsored` 2.
+// Length 2: 176 cases, `SelfPaid` matches 3 and `Sponsored` 2.
 #[test]
 fn shapes_agree_with_the_reference_length_2() {
-    let (cases, self_paid, sponsored, either) = check_length(2)
-    assert(cases == 176)
-    assert(self_paid == 3)
-    assert(sponsored == 2)
-    assert(either == 5)
+    assert_shape_counts(2, (176, 3, 2, 5))
 }
 
-// S1, length 3: 2904 cases, `SelfPaid` matches 7 and `Sponsored` 6.
+// Length 3: 2904 cases, `SelfPaid` matches 7 and `Sponsored` 6.
 #[test]
 fn shapes_agree_with_the_reference_length_3() {
-    let (cases, self_paid, sponsored, either) = check_length(3)
-    assert(cases == 2904)
-    assert(self_paid == 7)
-    assert(sponsored == 6)
-    assert(either == 13)
+    assert_shape_counts(3, (2904, 7, 6, 13))
 }

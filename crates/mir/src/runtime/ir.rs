@@ -1376,14 +1376,12 @@ pub enum RuntimeBuiltin<'db> {
     TxParam {
         param: RValueId,
     },
-    /// `FRAMEDATALOAD` (EIP-8141): the word at byte `offset` of the data of
-    /// frame `frame_index`.
+    /// Reads a word of frame data.
     FrameDataLoad {
         offset: RValueId,
         frame_index: RValueId,
     },
-    /// `FRAMEDATACOPY` (EIP-8141): `len` bytes of the data of frame
-    /// `frame_index` from `offset` on, copied to `dst`.
+    /// Copies a frame data slice to memory.
     FrameDataCopy {
         dst: RValueId,
         offset: RValueId,
@@ -1395,14 +1393,12 @@ pub enum RuntimeBuiltin<'db> {
         frame_index: RValueId,
         param: RValueId,
     },
-    /// `TXTRACE` (EIP-7906): the value `param` selects of the net change of the
-    /// transaction, at the entry `index`.
+    /// Reads a transaction trace entry.
     TxTrace {
         param: RValueId,
         index: RValueId,
     },
-    /// `EVENTDATACOPY` (EIP-7906): `len` bytes of the data of event `index`
-    /// from `offset` on, copied to `dst`.
+    /// Copies event data to memory.
     EventDataCopy {
         index: RValueId,
         dst: RValueId,
@@ -1415,9 +1411,7 @@ pub enum RuntimeBuiltin<'db> {
         key: RValueId,
         msg: RValueId,
     },
-    /// `SETCODEFROM` (EIP-8298): records the code of `source` as the current
-    /// account's pending code, and yields 1, or 0 when `source` is no valid
-    /// source.
+    /// Records replacement code from an eligible account.
     SetCodeFrom {
         source: RValueId,
     },

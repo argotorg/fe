@@ -1,10 +1,8 @@
-// `enter_self` and `Verdict::deliver` of `std::evm::frame`. No frame
-// instruction is reachable from this contract, so it runs under `fe test`. The
-// success path of `enter_self`, the account calling itself, is tested in a
-// frame transaction, where a SENDER frame makes that call.
-use std::evm::{Ctx, Evm, Wei}
-use std::evm::frame
-use std::evm::frame::Verdict
+use core::abi::Encode
+use core::message::MsgVariant
+use std::abi::Sol
+use std::evm::{CallOutcome, Ctx, Evm, Wei, is_error}
+use std::evm::frame::{NotSelfCall, Verdict, VerdictFailed, enter_self}
 
 msg ProbeMsg {
     #[selector = sol("poke()")]
@@ -16,7 +14,7 @@ msg ProbeMsg {
 pub contract SelfProbe uses (ctx: Ctx) {
     recv ProbeMsg {
         Poke {} uses (ctx) {
-            let _caller_is_self = frame::enter_self()
+            let _authorization = enter_self()
         }
 
         Judge { ok } {
@@ -25,37 +23,26 @@ pub contract SelfProbe uses (ctx: Ctx) {
     }
 }
 
-// cast sig "NotSelfCall()"
-#[test(should_revert, selector = 0xec7cdc0a)]
+fn call_probe<M: MsgVariant<Sol> + Encode<Sol>>(_ message: own M) -> CallOutcome uses (evm: mut Evm) {
+    let addr = evm.create2<SelfProbe>(value: Wei::zero(), args: (), salt: 0)
+    evm.try_call(addr, gas: 5000000, value: Wei::zero(), message)
+}
+
+#[test]
 fn poke_from_outside_is_refused() uses (evm: mut Evm) {
-    let c = evm.create2<SelfProbe>(value: Wei::zero(), args: (), salt: 0)
-    evm.call(
-        addr: c,
-        gas: 5000000,
-        value: Wei::zero(),
-        message: ProbeMsg::Poke {},
-    )
+    let result = call_probe(ProbeMsg::Poke {})
+    assert!(!result.success())
+    assert!(is_error<NotSelfCall>(result.returndata()))
 }
 
 #[test]
 fn judge_true_stops() uses (evm: mut Evm) {
-    let c = evm.create2<SelfProbe>(value: Wei::zero(), args: (), salt: 0)
-    evm.call(
-        addr: c,
-        gas: 5000000,
-        value: Wei::zero(),
-        message: ProbeMsg::Judge { ok: true },
-    )
+    assert!(call_probe(ProbeMsg::Judge { ok: true }).success())
 }
 
-// cast sig "VerdictFailed()"
-#[test(should_revert, selector = 0xc641ef0f)]
+#[test]
 fn judge_false_reverts() uses (evm: mut Evm) {
-    let c = evm.create2<SelfProbe>(value: Wei::zero(), args: (), salt: 0)
-    evm.call(
-        addr: c,
-        gas: 5000000,
-        value: Wei::zero(),
-        message: ProbeMsg::Judge { ok: false },
-    )
+    let result = call_probe(ProbeMsg::Judge { ok: false })
+    assert!(!result.success())
+    assert!(is_error<VerdictFailed>(result.returndata()))
 }

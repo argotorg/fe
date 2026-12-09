@@ -1,9 +1,9 @@
-use std::evm::frame::Grant
-use std::evm::{Address, Call, Ctx, FrameTx, Log, RawOps, revert_empty, revert_error, wei}
+// A frame-transaction payer with a delayed withdrawal.
+use std::evm::{Address, Call, Ctx, FrameTx, Log, RawOps, hours, revert_empty, revert_error, wei}
 
-use std::evm::frame::ENTRY_POINT
+use std::evm::frame::{ENTRY_POINT, Grant}
 
-const DELAY: u256 = 43200
+const DELAY: u256 = hours(12).as_seconds()
 
 #[error]
 pub struct NotOwner {}
