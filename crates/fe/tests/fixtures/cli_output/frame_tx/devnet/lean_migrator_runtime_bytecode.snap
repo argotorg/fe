@@ -1,5 +1,0 @@
----
-source: crates/fe/tests/cli_output.rs
-expression: hex.trim().to_owned()
----
-3330141560205736604090106020575f355f556020355f1960601c16a76024575b5f5ffd5b5f5ff3

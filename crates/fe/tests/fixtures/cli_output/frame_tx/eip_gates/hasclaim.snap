@@ -1,9 +1,0 @@
----
-source: crates/fe/tests/cli_output.rs
-expression: output
-input_file: tests/fixtures/cli_output/frame_tx/eip_gates/hasclaim.fe
----
-=== STDERR ===
-Error: Failed to compile Sonatina bytecode: unsupported: HASCLAIM requires EIP-8141; use --evm-version bogota
-
-=== EXIT CODE: 1 ===

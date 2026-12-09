@@ -1222,7 +1222,8 @@ fn bytecode_content_hash(bytecode: &[u8]) -> String {
     format!("blake3:{}", blake3::hash(bytecode).to_hex())
 }
 
-fn evm_push_immediate_len(opcode: u8) -> usize {
+/// The number of immediate bytes after an EVM opcode.
+pub fn evm_push_immediate_len(opcode: u8) -> usize {
     if (0x60..=0x7f).contains(&opcode) {
         (opcode - 0x5f) as usize
     } else {
