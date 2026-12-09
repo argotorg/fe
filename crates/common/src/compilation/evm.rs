@@ -148,11 +148,7 @@ impl EvmTarget {
     }
 
     /// Diagnoses disabled instructions and suggests a valid target for them.
-    /// Sonatina handles the minimum-fork diagnostic on earlier bytecode targets.
     pub fn instruction_error(self, instruction: &str) -> Option<String> {
-        if self.version < EvmVersion::Bogota {
-            return None;
-        }
         let (index, proposal) = EVM_PROPOSALS.iter().enumerate().find(|(_, proposal)| {
             proposal
                 .instructions
@@ -162,8 +158,12 @@ impl EvmTarget {
         if self.has(index) {
             return None;
         }
-        let mut suggested = self;
-        for (other, enabled) in self.enabled() {
+        let mut suggested = if self.version < EvmVersion::Bogota {
+            Self::new(EvmVersion::Bogota)
+        } else {
+            self
+        };
+        for (other, enabled) in suggested.enabled() {
             if proposal.shared_opcode(enabled).is_some() {
                 suggested.set(other, false);
             }

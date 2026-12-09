@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use camino::Utf8PathBuf;
 use common::{
     InputDb,
+    compilation::EvmTarget,
     config::{Config, WorkspaceConfig},
 };
 use driver::DriverDataBase;
@@ -10,6 +11,7 @@ use driver::cli_target::{CliTarget, resolve_cli_target};
 use driver::project_target::dependency_target_mismatch;
 use hir::hir_def::{HirIngot, TopLevelMod};
 use mir::build_runtime_package;
+use salsa::Setter;
 use url::Url;
 
 use crate::BuildBackend;
@@ -44,6 +46,7 @@ pub fn check(
     ingot: Option<&str>,
     force_standalone: bool,
     backend: BuildBackend,
+    evm_target: EvmTarget,
     profile: &str,
     dump_mir: bool,
     report_out: Option<&Utf8PathBuf>,
@@ -51,6 +54,9 @@ pub fn check(
     recovery_mode: bool,
 ) -> Result<bool, String> {
     let mut db = backend.database(profile, recovery_mode);
+    db.compilation_settings()
+        .set_evm_target(&mut db)
+        .to(evm_target);
 
     let report_root = report_out
         .map(|out| -> Result<_, String> {

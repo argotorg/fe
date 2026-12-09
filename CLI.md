@@ -280,7 +280,7 @@ Defaults:
 ### EVM version and proposals
 
 `--evm-version <fork>` selects `osaka` (the default), `amsterdam`, or `bogota` for
-`fe build` and `fe test` with the Sonatina EVM backend. Bogota enables the
+`fe build`, `fe check`, and `fe test` with the Sonatina EVM backend. Bogota enables the
 execution-layer proposals of `hegota-devnet-0` by default. Add or remove proposals
 with `+NUMBER` or `-NUMBER` suffixes on `bogota`.
 
@@ -301,7 +301,8 @@ fe build --evm-version bogota-7851+8298 migrator.fe
 | EIP-8250 | No | Keyed nonces |
 
 `SETSELFDELEGATE` and `SETCODEFROM` share opcode `0xa7`. For an instruction whose
-proposal is off, Fe reports the target value that enables it. Test compilation
+proposal is off, Fe points to the call and reports the target value that enables
+it. Test compilation
 uses that target, and the test interpreter runs on Osaka rules. Building from
 metadata restores the combined value recorded in `settings.evmVersion`.
 
