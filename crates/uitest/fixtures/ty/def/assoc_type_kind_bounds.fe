@@ -1,0 +1,41 @@
+trait StarMarker {}
+trait HktMarker
+where
+    Self: * -> *,
+{}
+
+trait ContradictStarThenArrow {
+    type Out: * + * -> *
+}
+
+trait ContradictArrowThenStar {
+    type Out: * -> * + *
+}
+
+trait ContradictThree {
+    type Out: * + (* -> *) + ((* -> *) -> *)
+}
+
+trait ContradictWithDefault {
+    type Out: * + * -> * = u8
+}
+
+trait TraitKindMismatchStarTraitOnArrow {
+    type Out: StarMarker + * -> *
+}
+
+trait TraitKindMismatchHktTraitOnStar {
+    type Out: HktMarker
+}
+
+trait TraitKindMismatchHktTraitWithExplicitStar {
+    type Out: HktMarker + *
+}
+
+trait ValidBounds {
+    type Plain: * + StarMarker
+    type Higher: (* -> *) + HktMarker
+    type RepeatedStar: * + *
+    type RepeatedArrow: (* -> *) + (* -> *)
+    shape Step
+}

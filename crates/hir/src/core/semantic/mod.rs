@@ -5679,6 +5679,22 @@ impl<'db> TraitAssocTypeView<'db> {
         idxs.into_iter()
             .map(move |idx| AssocTypeBoundView { owner: self, idx })
     }
+
+    /// Iterate kind bounds with their positions in the associated type's bound list.
+    pub(crate) fn kind_bounds(
+        self,
+        db: &'db dyn HirDb,
+    ) -> impl Iterator<Item = (usize, Kind)> + 'db {
+        self.bounds_raw(db)
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, bound)| match bound {
+                TypeBound::Kind(crate::hir_def::Partial::Present(kb)) => {
+                    Some((idx, lower_hir_kind_local(kb)))
+                }
+                _ => None,
+            })
+    }
 }
 
 impl<'db> AssocTypeBoundView<'db> {
