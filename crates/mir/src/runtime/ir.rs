@@ -1808,6 +1808,11 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::CodeCopy { .. }
             | Self::FrameDataCopy { .. }
             | Self::EventDataCopy { .. }
+            | Self::TxParam { .. }
+            | Self::FrameDataLoad { .. }
+            | Self::FrameParam { .. }
+            | Self::TxTrace { .. }
+            | Self::HasClaim { .. }
             | Self::SetCodeFrom { .. }
             | Self::SetSelfDelegate { .. }
             | Self::ExtCodeCopy { .. }
@@ -1865,11 +1870,6 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::BlockHash { .. }
             | Self::BlobHash { .. }
             | Self::BlobBaseFee
-            | Self::TxParam { .. }
-            | Self::FrameDataLoad { .. }
-            | Self::FrameParam { .. }
-            | Self::TxTrace { .. }
-            | Self::HasClaim { .. }
             | Self::Gas
             | Self::CurrentCodeRegionLen
             | Self::CodeRegionOffset { .. }
