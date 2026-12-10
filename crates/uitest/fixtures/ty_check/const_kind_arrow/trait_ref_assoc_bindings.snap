@@ -1,0 +1,118 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/trait_ref_assoc_bindings.fe
+---
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:20:42
+   │
+20 │ fn eff_uses_bad_str() uses (e: Fft<Out = String>) {}
+   │                                          ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:21:41
+   │
+21 │ fn eff_uses_bad_u8() uses (e: Fft<Out = u8>) {}
+   │                                         ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:41:28
+   │
+41 │     uses E = (e: Fft<Out = String>)
+   │                            ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:53:28
+   │
+53 │     uses E = (e: Fft<Out = u8>)
+   │                            ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:59:41
+   │
+59 │ contract BadContract uses (e: Fft<Out = String>) {
+   │                                         ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:60:31
+   │
+60 │     init() uses (e: Fft<Out = String>) {}
+   │                               ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:64:21
+   │
+64 │     <S as Fft<Out = String>>::tag()
+   │                     ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:68:21
+   │
+68 │     <S as Fft<Out = u8>>::tag()
+   │                     ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:71:36
+   │
+71 │ type QualProjStr = <S as Fft<Out = String>>::Out<u8>
+   │                                    ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:72:35
+   │
+72 │ type QualProjU8 = <S as Fft<Out = u8>>::Out<u8>
+   │                                   ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:77:39
+   │
+77 │ impl<T> Tag1 for T where T: Fft<Out = String> {
+   │                                       ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:86:39
+   │
+86 │ impl<T> Tag2 for T where T: Fft<Out = u8> {
+   │                                       ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:93:19
+   │
+93 │ impl<T: Fft<Out = String>> Tag3 for T {}
+   │                   ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:98:38
+   │
+98 │ impl<T> Holder<T> where T: Fft<Out = String> {
+   │                                      ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[8-0036]: missing effect `Fft<Out = Opt>` required by `use_fft_opt`
+   ┌─ trait_ref_assoc_bindings.fe:25:9
+   │
+25 │         use_fft_opt()
+   │         ^^^^^^^^^^^^^ `use_fft_opt` requires effect `Fft<Out = Opt>` to be in scope
+   │
+   = require it in this function's signature with `uses (e: Fft<Out = Opt>)`, so that its callers provide it
+   = or provide it to a block of this function with `with (Fft<Out = Opt> = value) { .. }`
+
+error[8-0036]: missing effect `Fft<Out = Opt>` required by `use_fft_opt`
+   ┌─ trait_ref_assoc_bindings.fe:31:9
+   │
+31 │         use_fft_opt()
+   │         ^^^^^^^^^^^^^ `use_fft_opt` requires effect `Fft<Out = Opt>` to be in scope
+   │
+   = require it in this function's signature with `uses (e: Fft<Out = Opt>)`, so that its callers provide it
+   = or provide it to a block of this function with `with (Fft<Out = Opt> = value) { .. }`
+
+error[8-0075]: keyed effect binding `Fft<Out = String>` requires `S` to implement `Fft`
+   ┌─ trait_ref_assoc_bindings.fe:24:31
+   │
+24 │     with (Fft<Out = String> = s) {
+   │                               ^ `S` does not implement `Fft` for effect `Fft<Out = String>`
+
+error[8-0075]: keyed effect binding `Fft<Out = u8>` requires `S` to implement `Fft`
+   ┌─ trait_ref_assoc_bindings.fe:30:27
+   │
+30 │     with (Fft<Out = u8> = s) {
+   │                           ^ `S` does not implement `Fft` for effect `Fft<Out = u8>`
