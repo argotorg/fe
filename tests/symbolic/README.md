@@ -1,10 +1,43 @@
 # Symbolic library tests
 
 Run `make test-symbolic` from the repository root with Python 3, HEVM 0.57.0,
-Z3 and solc on `PATH`. The target builds the two test ingots with the Fe
+Z3 and solc on `PATH`. The target runs the Fe properties and builds the two HEVM test ingots with the Fe
 compiler and libraries from the checkout. Set `FE` to the absolute path of
 a prebuilt compiler to test its embedded libraries. This target runs separately
 from `make test`.
+
+## Fe specification library
+
+Run `fe test --engine symbolic tests/symbolic/spec` with Z3 on `PATH`.
+An ordinary test can draw fresh values, restrict them and assert a property.
+
+```fe
+use core::spec::{any, assume, assert}
+
+#[test]
+fn shift_round_trip() {
+    let byte = any<u8>()
+    let shift = any<u256>()
+    assume(shift <= 248)
+    let word = byte as u256
+    assert(((word << shift) >> shift) == word)
+}
+```
+
+Each call to `any` draws a fresh input, including calls in a helper or a loop.
+Implement `Sym` to build a domain type from other symbolic values.
+`std::spec` re-exports the same API. The runner checks the selected functions
+in unoptimized Sonatina IR. A counterexample lists the input bit patterns in
+draw order. An unsupported instruction, an exhausted exploration limit, or
+assumptions that exclude every execution give an inconclusive result and a
+failing exit status. One test can explore up to 256 paths, 32 visits per block
+per call, 32 call frames and 10,000 instructions per path. Z3 gets 30 seconds
+per query.
+
+The suite also runs the shift property with its bound widened to 249 and
+checks the reported inputs against 256-bit shift arithmetic.
+
+## EVM library properties
 
 Each entry point asserts a property, then returns true. HEVM compares its
 compiled runtime with a second contract that has the same ABI and returns

@@ -760,7 +760,7 @@ Runs Fe tests via the test harness (revm-based execution).
 ### Synopsis
 
 ```
-fe test [--backend <sonatina|native|wasm>] [--filter <pattern>] [--jobs <n>] [--grouped] [--show-logs] [--optimize <level>] [--trace-evm] [--trace-evm-keep <n>] [--trace-evm-stack-n <n>] [--debug-dir <dir>] [--report [--report-out <out>]] [--report-dir <dir> [--report-failed-only]] [--call-trace] [path]...
+fe test [--engine <concrete|symbolic>] [--backend <sonatina|native|wasm>] [--filter <pattern>] [--jobs <n>] [--grouped] [--show-logs] [--optimize <level>] [--trace-evm] [--trace-evm-keep <n>] [--trace-evm-stack-n <n>] [--debug-dir <dir>] [--report [--report-out <out>]] [--report-dir <dir> [--report-failed-only]] [--call-trace] [path]...
 ```
 
 ### Inputs
@@ -779,6 +779,15 @@ fe test [--backend <sonatina|native|wasm>] [--filter <pattern>] [--jobs <n>] [--
 - `--jobs <n>` controls how many suites run in parallel (`0` = auto).
 - By default, parallel execution uses per-test jobs after suite discovery.
 - `--grouped` keeps suite-by-suite execution (each worker runs whole suites).
+
+### Symbolic execution
+
+`fe test --engine symbolic` checks ordinary `#[test]` functions in unoptimized
+Sonatina IR with Z3 on `PATH`. Use `core::spec::any<T>()` for a fresh input,
+`assume(condition)` to restrict inputs and `assert(condition)` for the property.
+A failing execution prints the input values. Unsupported instructions and
+resource limits also make the command exit unsuccessfully. The default engine
+remains concrete. [Examples and exploration limits](tests/symbolic/README.md)
 
 ### Debugging
 

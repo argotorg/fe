@@ -1,0 +1,8 @@
+[package]
+name = "fe-symbolic"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+sonatina-ir.workspace = true

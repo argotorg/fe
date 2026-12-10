@@ -1,0 +1,74 @@
+pub use mem::{self, *}
+
+use super::num::IntWord
+use super::{Option, Result}
+
+// The symbolic test host implements these two operations.
+extern {
+    fn __fe_spec_word(_ mask: u256) -> u256
+    fn __fe_spec_assume(_ cond: bool)
+}
+
+/// A type that can be instantiated symbolically.
+pub trait Sym {
+    fn sym() -> Self
+}
+
+/// Construct an unconstrained symbolic value of type `T`.
+pub fn any<T: Sym>() -> T {
+    T::sym()
+}
+
+/// Assert that `cond` holds.
+///
+/// In symbolic mode, a failing assertion produces a counterexample.
+pub fn assert(_ cond: own bool) {
+    if !cond { super::panic() }
+}
+
+/// Constrain symbolic inputs.
+///
+/// This is intended for symbolic testing only and prunes paths where `cond` is false.
+pub fn assume(_ cond: own bool) {
+    __fe_spec_assume(cond)
+}
+
+impl<T: IntWord> Sym for T {
+    fn sym() -> Self {
+        T::from_word(__fe_spec_word(T::MASK))
+    }
+}
+
+impl Sym for bool {
+    fn sym() -> Self {
+        __fe_spec_word(1) != 0
+    }
+}
+
+impl Sym for () {
+    fn sym() -> Self {
+        ()
+    }
+}
+
+impl<T: Sym> Sym for Option<T> {
+    fn sym() -> Self {
+        let choose_some: bool = any<bool>()
+        if choose_some {
+            Option::Some(any<T>())
+        } else {
+            Option::None
+        }
+    }
+}
+
+impl<E: Sym, T: Sym> Sym for Result<E, T> {
+    fn sym() -> Self {
+        let choose_ok: bool = any<bool>()
+        if choose_ok {
+            Result::Ok(any<T>())
+        } else {
+            Result::Err(any<E>())
+        }
+    }
+}
