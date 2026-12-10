@@ -1,22 +1,20 @@
 ---
 source: crates/codegen/tests/sonatina_ir.rs
-assertion_line: 657
+assertion_line: 678
 expression: output
 input_file: crates/codegen/tests/fixtures/sonatina_ir_bogota/frame_account.fe
 ---
 target = "evm-ethereum-bogota"
 
+type @layout_0 = {i1, i1};
 type @layout_1 = {i256, i256};
 type @layout_2 = {i256, i256};
 type @layout_3 = {i256};
 type @layout_4 = {};
 type @layout_5 = {@layout_4};
 type @layout_6 = {i256};
-type @layout_0 = enum {
-    #variant_0,
-    #variant_1,
-    #variant_2,
-};
+
+global private const @layout_0 $const_region_0 = {1, 1};
 
 func private %__FrameAccount_init(v0.i256, noalias nocapture v1.objref<i256>) {
     block0:
@@ -39,7 +37,7 @@ func private %__FrameAccount_recv_0_0(v0.i256) {
         br v6 block2 block3;
 
     block2:
-        v7.@layout_0 = enum.make @layout_0 #variant_2;
+        v7.constref<@layout_0> = const.ref $const_region_0;
         call %approve v7;
         unreachable;
 
@@ -51,14 +49,23 @@ func private %__FrameAccount_recv_0_0(v0.i256) {
         unreachable;
 }
 
-func private %approve(v0.@layout_0) {
+func private %approve(v0.constref<@layout_0>) {
+    block0:
+        jump block1;
+
+    block1:
+        v2.i256 = call %scope v0;
+        call %approve_raw v2;
+        unreachable;
+}
+
+func private %approve_raw(v0.i256) {
     block0:
         jump block1;
 
     block1:
         v1.i256 = call %null;
-        v4.i256 = call %impl_ApprovalScope__to_word v0;
-        evm_approve v1 0.i256 v4;
+        evm_approve v1 0.i256 v0;
 }
 
 func private %base(noalias nocapture readonly v0.objref<@layout_1>) -> i256 {
@@ -468,6 +475,15 @@ func private %ptr(noalias nocapture readonly v0.objref<@layout_2>) -> i256 {
         return v4;
 }
 
+func private %read_sig_hash() -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = evm_tx_param 8.i256;
+        return v1;
+}
+
 func inline(always) private %read_word(noalias nocapture v0.objref<@layout_1>, noalias nocapture readonly v1.objref<@layout_2>) -> i256 {
     block0:
         jump block1;
@@ -517,6 +533,39 @@ func private %revert_empty() {
         evm_revert 0.i256 0.i256;
 }
 
+func private %scope(v0.constref<@layout_0>) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v3.constref<i1> = const.proj v0 0.i256;
+        v4.i1 = const.load v3;
+        br v4 block2 block3;
+
+    block2:
+        jump block4;
+
+    block3:
+        jump block4;
+
+    block4:
+        v6.i256 = phi (2.i256 block2) (0.i256 block3);
+        v9.constref<i1> = const.proj v0 1.i256;
+        v10.i1 = const.load v9;
+        br v10 block5 block6;
+
+    block5:
+        jump block7;
+
+    block6:
+        jump block7;
+
+    block7:
+        v11.i256 = phi (1.i256 block5) (0.i256 block6);
+        v13.i256 = or v6 v11;
+        return v13;
+}
+
 func private %set_base(noalias nocapture v0.objref<@layout_1>, v1.i256) {
     block0:
         jump block1;
@@ -542,8 +591,8 @@ func private %sig_hash() -> i256 {
         jump block1;
 
     block1:
-        v1.i256 = evm_tx_param 8.i256;
-        return v1;
+        v0.i256 = call %read_sig_hash;
+        return v0;
 }
 
 func private %sign_extend(v0.i256, v1.i256, v2.i256) -> i256 {
@@ -610,28 +659,6 @@ func private %impl_trait_MemSlice__size(noalias nocapture readonly v0.objref<@la
         v2.i256 = call %len__g79ff v0;
         v3.i64 = call %downcast_truncate__g3ef4 v2;
         return v3;
-}
-
-func private %impl_ApprovalScope__to_word(v0.@layout_0) -> i256 {
-    block0:
-        jump block1;
-
-    block1:
-        v2.enumtag(@layout_0) = enum.tag v0;
-        br_table v2 (0.enumtag(@layout_0) block3) (1.enumtag(@layout_0) block4) (2.enumtag(@layout_0) block5);
-
-    block2:
-        v6.i256 = phi (1.i256 block3) (2.i256 block4) (3.i256 block5);
-        return v6;
-
-    block3:
-        jump block2;
-
-    block4:
-        jump block2;
-
-    block5:
-        jump block2;
 }
 
 func private %impl_trait_u256__to_word(v0.i256) -> i256 {

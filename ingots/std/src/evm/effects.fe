@@ -602,15 +602,6 @@ fn prepare_copy_destination(
     ptr::offset_bytes(dest.ptr(), dest_offset.downcast_unchecked())
 }
 
-fn finish_copy_destination(dest: mut MemBuffer, dest_offset: u256, len: u256) {
-    if len != 0 {
-        let end: usize = (dest_offset + len).downcast_unchecked()
-        if end > dest.len() {
-            unsafe { dest.set_len(end) }
-        }
-    }
-}
-
 /// High-level contract calls with ABI encoding/decoding.
 pub trait Call: EvmCapabilitySeal {
     /// Low-level `CALL` opcode with explicit input and output regions.
@@ -1115,7 +1106,10 @@ impl Ctx for Evm {
                 len,
             )
         }
-        finish_copy_destination(dest: mut dest, dest_offset, len)
+        let end: usize = (dest_offset + len).downcast_unchecked()
+        if end > dest.len() {
+            unsafe { dest.set_len(end) }
+        }
     }
     fn extcodehash(self, _ addr: Address) -> u256 {
         ops::extcodehash(addr.inner)
@@ -1163,7 +1157,10 @@ impl RawOps for Evm {
                 len,
             )
         }
-        finish_copy_destination(dest: mut dest, dest_offset, len)
+        let end: usize = (dest_offset + len).downcast_unchecked()
+        if end > dest.len() {
+            unsafe { dest.set_len(end) }
+        }
     }
 
     fn returndatasize(self) -> u256 {
@@ -1191,7 +1188,10 @@ impl RawOps for Evm {
                 len,
             )
         }
-        finish_copy_destination(dest: mut dest, dest_offset, len)
+        let end: usize = (dest_offset + len).downcast_unchecked()
+        if end > dest.len() {
+            unsafe { dest.set_len(end) }
+        }
     }
 
     fn codecopy(
@@ -1216,7 +1216,10 @@ impl RawOps for Evm {
                 len,
             )
         }
-        finish_copy_destination(dest: mut dest, dest_offset, len)
+        let end: usize = (dest_offset + len).downcast_unchecked()
+        if end > dest.len() {
+            unsafe { dest.set_len(end) }
+        }
     }
 
     fn codesize(self) -> u256 {
@@ -1693,6 +1696,15 @@ impl FrameTx for Evm {
             )
         }
         finish_copy_destination(dest: mut dest, dest_offset, len)
+    }
+}
+
+fn finish_copy_destination(dest: mut MemBuffer, dest_offset: u256, len: u256) {
+    if len != 0 {
+        let end: usize = (dest_offset + len).downcast_unchecked()
+        if end > dest.len() {
+            unsafe { dest.set_len(end) }
+        }
     }
 }
 

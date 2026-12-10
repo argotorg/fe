@@ -1,5 +1,6 @@
 ---
 source: crates/codegen/tests/sonatina_ir.rs
+assertion_line: 678
 expression: output
 input_file: crates/codegen/tests/fixtures/sonatina_ir_bogota/tx_trace_check.fe
 ---
@@ -599,13 +600,22 @@ func private %event_data_copy(v0.i256, noalias nocapture v1.objref<@layout_1>, v
     block1:
         v8.i256 = call %prepare_copy_destination v1 v2 v4;
         evm_event_data_copy v0 v8 v3 v4;
-        v13.i1 = eq v4 0.i256;
-        v14.i1 = is_zero v13;
-        br v14 block2 block3;
+        call %finish_copy_destination v1 v2 v4;
+        return;
+}
+
+func private %finish_copy_destination(noalias nocapture v0.objref<@layout_1>, v1.i256, v2.i256) {
+    block0:
+        jump block1;
+
+    block1:
+        v5.i1 = eq v2 0.i256;
+        v6.i1 = is_zero v5;
+        br v6 block2 block3;
 
     block2:
-        (v17.i256, v18.i1) = uaddo v2 v4;
-        br v18 block8 block9;
+        (v9.i256, v10.i1) = uaddo v1 v2;
+        br v10 block8 block9;
 
     block3:
         jump block4;
@@ -614,7 +624,7 @@ func private %event_data_copy(v0.i256, noalias nocapture v1.objref<@layout_1>, v
         return;
 
     block5:
-        call %set_len v1 v23;
+        call %set_len v0 v15;
         jump block7;
 
     block6:
@@ -629,10 +639,10 @@ func private %event_data_copy(v0.i256, noalias nocapture v1.objref<@layout_1>, v
         evm_revert 0.i256 36.i256;
 
     block9:
-        v23.i256 = call %downcast_unchecked v17;
-        v25.i256 = call %impl_MemBuffer__len v1;
-        v26.i1 = gt v23 v25;
-        br v26 block5 block6;
+        v15.i256 = call %downcast_unchecked v9;
+        v17.i256 = call %impl_MemBuffer__len v0;
+        v18.i1 = gt v15 v17;
+        br v18 block5 block6;
 }
 
 func inline(always) private %from_raw_parts(v0.i256, v1.i256) -> @layout_5 {
