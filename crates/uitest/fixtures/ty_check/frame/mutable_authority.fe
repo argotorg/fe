@@ -10,7 +10,7 @@ fn adopt_without_mut() -> bool uses (adoption: CodeAdoption) {
     adoption.set_code_from(Address::zero())
 }
 
-fn delegate_without_mut(_ authorization: own SelfCall) -> bool uses (delegation: Delegation) {
+fn delegate_without_mut(_ authorization: own SelfCall) uses (delegation: Delegation) {
     delegation.set_self_delegate(Address::zero(), authorization)
 }
 
@@ -26,7 +26,7 @@ fn adopt_with_mut() -> bool uses (adoption: mut CodeAdoption) {
     adoption.set_code_from(Address::zero())
 }
 
-fn delegate_with_mut(_ authorization: own SelfCall) -> bool uses (delegation: mut Delegation) {
+fn delegate_with_mut(_ authorization: own SelfCall) uses (delegation: mut Delegation) {
     delegation.set_self_delegate(Address::zero(), authorization)
 }
 

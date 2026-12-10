@@ -1,0 +1,137 @@
+---
+source: crates/codegen/tests/sonatina_ir.rs
+assertion_line: 683
+expression: output
+input_file: crates/codegen/tests/fixtures/sonatina_ir_bogota/set_self_delegate_with_packed_lane.fe
+---
+target = "evm-ethereum-bogota"
+evm_fixed_memory_limit = 0x40
+
+type @layout_0 = {i256};
+type @layout_1 = {i256, i256, i256};
+
+func private %__PackedMigrator_recv_0_0(v0.i256) {
+    block0:
+        v1.objref<i8> = obj.alloc i8;
+        v2.objref<@layout_1> = obj.alloc @layout_1;
+        jump block1;
+
+    block1:
+        v4.i256 = evm_sload v0;
+        v5.i8 = trunc v4 i8;
+        obj.store v1 v5;
+        v7.@layout_0 = agg.make @layout_0 4660.i256;
+        v9.objref<i256> = obj.proj v2 0.i256;
+        obj.store v9 0.i256;
+        call %migrate v1 v7 v2;
+        v11.i8 = obj.load v1;
+        v12.i256 = zext v11 i256;
+        v14.i256 = and v12 255.i256;
+        v15.i256 = evm_sload v0;
+        v17.i256 = and v15 -256.i256;
+        v18.i256 = or v17 v14;
+        evm_sstore v0 v18;
+        v20.objref<i256> = obj.proj v2 2.i256;
+        v21.i256 = obj.load v20;
+        evm_set_self_delegate v21;
+}
+
+func inline(always) private %contract_init_abi_PackedMigrator() {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = evm_call_value;
+        v2.i1 = eq v1 0.i256;
+        v3.i1 = is_zero v2;
+        br v3 block2 block3;
+
+    block2:
+        evm_revert 0.i256 0.i256;
+
+    block3:
+        return;
+}
+
+func private %contract_init_root_PackedMigrator() {
+    block0:
+        jump block1;
+
+    block1:
+        call %contract_init_abi_PackedMigrator;
+        v2.i256 = sym_addr &PackedMigrator_runtime;
+        v3.i256 = sym_size &PackedMigrator_runtime;
+        evm_return_code v2 v3;
+}
+
+func private %contract_recv_abi_PackedMigrator_fallback() {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = evm_call_value;
+        v2.i1 = eq v1 0.i256;
+        v3.i1 = is_zero v2;
+        br v3 block2 block3;
+
+    block2:
+        evm_revert 0.i256 0.i256;
+
+    block3:
+        call %__PackedMigrator_recv_0_0 0.i256;
+        evm_return 0.i256 0.i256;
+}
+
+func private %contract_runtime_root_PackedMigrator() {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = evm_calldata_size;
+        v2.i1 = lt v1 4.i256;
+        br v2 block3 block2;
+
+    block2:
+        v4.i256 = evm_calldata_load 0.i256;
+        v6.i256 = shr 224.i256 v4;
+        v7.i32 = trunc v6 i32;
+        br_table v7 block3;
+
+    block3:
+        call %contract_recv_abi_PackedMigrator_fallback;
+        unreachable;
+}
+
+func private %migrate(noalias nocapture v0.objref<i8>, v1.@layout_0, nocapture v2.objref<@layout_1>) {
+    block0:
+        jump block1;
+
+    block1:
+        obj.store v0 1.i8;
+        call %set_self_delegate_raw v1 v2;
+        return;
+}
+
+func private %set_self_delegate_raw(v0.@layout_0, nocapture v1.objref<@layout_1>) {
+    block0:
+        jump block1;
+
+    block1:
+        v4.i256 = extract_value v0 0.i256;
+        v7.objref<i256> = obj.proj v1 2.i256;
+        obj.store v7 v4;
+        v9.objref<i256> = obj.proj v1 0.i256;
+        obj.store v9 6.i256;
+        return;
+}
+
+
+object @PackedMigrator {
+    section init {
+        entry %contract_init_root_PackedMigrator;
+        embed .runtime as &PackedMigrator_runtime;
+    }
+    section runtime {
+        entry %contract_runtime_root_PackedMigrator;
+    }
+}

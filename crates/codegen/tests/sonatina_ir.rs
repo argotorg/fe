@@ -649,6 +649,7 @@ fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
         "frame_account" => &["evm_tx_param", "evm_has_claim", "evm_approve"],
         "tx_trace_check" => &["evm_tx_trace", "evm_event_data_copy"],
         "approve_with_packed_lane" => &["evm_sstore", "evm_mcopy", "evm_approve"],
+        "set_self_delegate_with_packed_lane" => &["evm_sstore", "evm_set_self_delegate"],
         _ => &[],
     };
     for instruction in instructions {
@@ -657,17 +658,21 @@ fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
             "missing {instruction}:\n{output}"
         );
     }
-    // `approve` ends its block: nothing follows it before the block ends.
+    // `approve` and `set_self_delegate` end their blocks: nothing follows
+    // either instruction before the block ends.
     let lines: Vec<&str> = output.lines().collect();
-    let approves: Vec<usize> = (0..lines.len())
-        .filter(|&line| lines[line].trim_start().starts_with("evm_approve "))
-        .collect();
-    for line in approves {
-        let next = lines.get(line + 1).map_or("", |next| next.trim());
-        assert!(
-            next.is_empty() || next.starts_with("block") || next == "}",
-            "`evm_approve` should end its block, but `{next}` follows it:\n{output}"
-        );
+    for terminator in ["evm_approve ", "evm_set_self_delegate "] {
+        let positions: Vec<usize> = (0..lines.len())
+            .filter(|&line| lines[line].trim_start().starts_with(terminator))
+            .collect();
+        for line in positions {
+            let next = lines.get(line + 1).map_or("", |next| next.trim());
+            assert!(
+                next.is_empty() || next.starts_with("block") || next == "}",
+                "`{}` should end its block, but `{next}` follows it:\n{output}",
+                terminator.trim_end(),
+            );
+        }
     }
 
     let mut settings = Settings::new();

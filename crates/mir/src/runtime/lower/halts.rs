@@ -2,7 +2,7 @@
 //!
 //! A `mut` access of a lane works on a memory copy, which the end of the
 //! access stores back (`hold_lane`). A successful halt (RETURN, STOP,
-//! SELFDESTRUCT, APPROVE) ends the execution with storage as it stands, so
+//! SELFDESTRUCT, APPROVE, SETSELFDELEGATE) ends the execution with storage as it stands, so
 //! every copy held anywhere on the call stack must be stored back first.
 //! Lowering marks where each copy is held (`RStmt::HoldLane`,
 //! `RStmt::ReleaseLane`); once projections are inlined, `unwind_halts` resolves
@@ -58,15 +58,17 @@ enum HaltKind {
     SelfDestruct = 3,
     Approve = 4,
     ApproveVerify = 5,
+    SetSelfDelegate = 6,
 }
 
 impl HaltKind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Return,
         Self::Stop,
         Self::SelfDestruct,
         Self::Approve,
         Self::ApproveVerify,
+        Self::SetSelfDelegate,
     ];
 
     fn of(terminator: &RTerminator<'_>) -> Option<Self> {
@@ -78,6 +80,7 @@ impl HaltKind {
                 verify_only: true, ..
             } => Some(Self::ApproveVerify),
             RTerminator::Approve { .. } => Some(Self::Approve),
+            RTerminator::SetSelfDelegate { .. } => Some(Self::SetSelfDelegate),
             _ => None,
         }
     }
@@ -151,7 +154,8 @@ fn halt_kinds_cycle_initial<'db>(
 }
 
 /// The halt record an unwinding variant takes last: the halt's kind, its
-/// return data's address and its length or beneficiary, in that order.
+/// return data's address and its length, beneficiary, or delegate, in that
+/// order.
 ///
 /// An approval has one more value, its scope. Its record's address is that of
 /// an allocation of its own that holds the scope word and then the return
@@ -687,6 +691,9 @@ impl<'db> Unwinder<'_, 'db> {
             HaltKind::SelfDestruct => RTerminator::SelfDestruct {
                 beneficiary: self.load_record(block, WORD, word_class(), origin),
             },
+            HaltKind::SetSelfDelegate => RTerminator::SetSelfDelegate {
+                delegate: self.load_record(block, WORD, word_class(), origin),
+            },
         };
         self.terminate(block, terminator, origin);
     }
@@ -784,6 +791,9 @@ impl<'db> Unwinder<'_, 'db> {
             }
             RTerminator::SelfDestruct { beneficiary } => {
                 self.store_record(block, WORD, beneficiary, origin);
+            }
+            RTerminator::SetSelfDelegate { delegate } => {
+                self.store_record(block, WORD, delegate, origin);
             }
             _ => {}
         }

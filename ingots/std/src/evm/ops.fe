@@ -167,6 +167,7 @@ extern {
     /// Records replacement code for the current account (EIP-8298).
     pub(ingot) fn setcodefrom(_ source: u256) -> u256
 
-    /// Schedules a delegation update with ECDSA disabled (EIP-7851).
-    pub(ingot) fn setselfdelegate(_ delegate: u256) -> u256
+    /// Schedules a delegation update with ECDSA disabled and exits the
+    /// current call frame cleanly with empty return data (EIP-7851).
+    pub(ingot) fn setselfdelegate(_ delegate: u256) -> !
 }

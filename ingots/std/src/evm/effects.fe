@@ -1710,22 +1710,24 @@ fn finish_copy_destination(dest: mut MemBuffer, dest_offset: u256, len: u256) {
 
 /// Authority to update the current account's delegation under EIP-7851.
 pub trait Delegation: EvmCapabilitySeal {
-    /// Schedules delegation with ECDSA disabled. Requires a call from the
-    /// account itself. Returns false for the zero address. Halts in a static
-    /// context or without an existing delegation indicator.
-    fn set_self_delegate(mut self, _ delegate: Address, authorization: own SelfCall) -> bool
-    /// Schedules the same update after a manual self-call check.
+    /// Schedules delegation with ECDSA disabled and exits the current call
+    /// frame cleanly with empty return data. Requires a call from the account
+    /// itself. Halts in a static context, for the zero address, or without an
+    /// existing delegation indicator.
+    fn set_self_delegate(mut self, _ delegate: Address, authorization: own SelfCall) -> !
+    /// Schedules the same update after a manual self-call check and exits the
+    /// current call frame cleanly with empty return data.
     ///
     /// The caller must establish that the current caller is this account.
-    unsafe fn set_self_delegate_raw(mut self, _ delegate: Address) -> bool
+    unsafe fn set_self_delegate_raw(mut self, _ delegate: Address) -> !
 }
 
 impl Delegation for Evm {
-    fn set_self_delegate(mut self, _ delegate: Address, authorization: own SelfCall) -> bool {
+    fn set_self_delegate(mut self, _ delegate: Address, authorization: own SelfCall) -> ! {
         unsafe { self.set_self_delegate_raw(delegate) }
     }
-    unsafe fn set_self_delegate_raw(mut self, _ delegate: Address) -> bool {
-        ops::setselfdelegate(delegate.inner) != 0
+    unsafe fn set_self_delegate_raw(mut self, _ delegate: Address) -> ! {
+        ops::setselfdelegate(delegate.inner)
     }
 }
 

@@ -17,9 +17,7 @@ pub contract LeanMigratorGuarded uses (ctx: Ctx, raw: RawOps, delegation: mut De
             }
             key = raw.calldataload(0)
             let delegate = Address::from_word_truncate(raw.calldataload(WORD_BYTES as u256))
-            if !delegation.set_self_delegate(delegate, authorization) {
-                revert_empty()
-            }
+            delegation.set_self_delegate(delegate, authorization)
         }
     }
 }

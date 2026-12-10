@@ -659,6 +659,9 @@ fn format_terminator<'db>(db: &'db dyn MirDb, term: &RTerminator<'db>) -> String
         RTerminator::SelfDestruct { beneficiary } => {
             format!("selfdestruct {}", format_local_id(*beneficiary))
         }
+        RTerminator::SetSelfDelegate { delegate } => {
+            format!("setselfdelegate {}", format_local_id(*delegate))
+        }
         RTerminator::Trap(kind) => format!("trap({})", kind.as_str()),
         RTerminator::Return(value) => value
             .map(|value| format!("return {}", format_local_id(value)))
@@ -899,9 +902,6 @@ fn format_builtin<'db>(db: &'db dyn MirDb, builtin: &RuntimeBuiltin<'db>) -> Str
         ),
         RuntimeBuiltin::SetCodeFrom { source } => {
             format!("setcodefrom {}", format_local_id(*source))
-        }
-        RuntimeBuiltin::SetSelfDelegate { delegate } => {
-            format!("setselfdelegate {}", format_local_id(*delegate))
         }
         RuntimeBuiltin::Gas => "gas".to_string(),
         RuntimeBuiltin::CurrentCodeRegionLen => "current_code_region_len".to_string(),

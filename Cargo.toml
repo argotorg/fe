@@ -67,15 +67,15 @@ sonatina-sp1 = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5e
 
 # Pin the Sonatina revision that implements the Bogota instructions.
 [patch."https://github.com/sbillig/sonatina"]
-sonatina-ir = { git = "https://github.com/micahscopes/sonatina", rev = "eeaf2fddca291326550ba4c5a5e7663ec5fc7053" }
-sonatina-triple = { git = "https://github.com/micahscopes/sonatina", rev = "eeaf2fddca291326550ba4c5a5e7663ec5fc7053" }
-sonatina-codegen = { git = "https://github.com/micahscopes/sonatina", rev = "eeaf2fddca291326550ba4c5a5e7663ec5fc7053" }
-sonatina-cranelift = { git = "https://github.com/micahscopes/sonatina", rev = "eeaf2fddca291326550ba4c5a5e7663ec5fc7053" }
-sonatina-wasm = { git = "https://github.com/micahscopes/sonatina", rev = "eeaf2fddca291326550ba4c5a5e7663ec5fc7053" }
-sonatina-verifier = { git = "https://github.com/micahscopes/sonatina", rev = "eeaf2fddca291326550ba4c5a5e7663ec5fc7053" }
-sonatina-sp1 = { git = "https://github.com/micahscopes/sonatina", rev = "eeaf2fddca291326550ba4c5a5e7663ec5fc7053" }
-sonatina-macros = { git = "https://github.com/micahscopes/sonatina", rev = "eeaf2fddca291326550ba4c5a5e7663ec5fc7053" }
-sonatina-parser = { git = "https://github.com/micahscopes/sonatina", rev = "eeaf2fddca291326550ba4c5a5e7663ec5fc7053" }
+sonatina-ir = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
+sonatina-triple = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
+sonatina-codegen = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
+sonatina-cranelift = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
+sonatina-wasm = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
+sonatina-verifier = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
+sonatina-sp1 = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
+sonatina-macros = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
+sonatina-parser = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
 
 [profile.dev]
 # Set to 0 to make the build faster and debugging more difficult.
