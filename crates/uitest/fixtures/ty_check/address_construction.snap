@@ -1,5 +1,6 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 93
 expression: diags
 input_file: fixtures/ty_check/address_construction.fe
 ---
@@ -9,9 +10,9 @@ error[2-0003]: `inner` is not visible
 11 │     Address { inner: 1 }
    │               ^^^^^^^^ `inner` is not visible
    │
-   ┌─ src/evm/effects.fe:48:33
+   ┌─ src/evm/effects.fe:61:33
    │
-48 │ pub struct Address { pub(ingot) inner: u256 }
+61 │ pub struct Address { pub(ingot) inner: u256 }
    │                                 ----- `inner` is defined here
 
 error[2-0003]: `inner` is not visible
@@ -20,9 +21,9 @@ error[2-0003]: `inner` is not visible
 15 │     address.inner
    │             ^^^^^ `inner` is not visible
    │
-   ┌─ src/evm/effects.fe:48:33
+   ┌─ src/evm/effects.fe:61:33
    │
-48 │ pub struct Address { pub(ingot) inner: u256 }
+61 │ pub struct Address { pub(ingot) inner: u256 }
    │                                 ----- `inner` is defined here
 
 error[3-0073]: panic in const context
@@ -31,9 +32,9 @@ error[3-0073]: panic in const context
  8 │ const DIRTY: Address = Address::new((1 << 160) | 1)
    │                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
    │
-   ┌─ src/evm/effects.fe:55:13
+   ┌─ src/evm/effects.fe:68:13
    │
-55 │             core::panic_code(PANIC_OVERFLOW)
+68 │             core::panic_code(PANIC_OVERFLOW)
    │             -------------------------------- panics with code 0x11
 
 error[8-0055]: invalid cast
