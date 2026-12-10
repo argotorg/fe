@@ -124,6 +124,10 @@ pub enum PathResErrorKind<'db> {
         expected: Kind<'db>,
         given: TyId<'db>,
     },
+    AssocArgKindMismatch {
+        expected: Kind<'db>,
+        given: TyId<'db>,
+    },
     ArgTypeMismatch {
         expected: Option<TyId<'db>>,
         given: Option<TyId<'db>>,
@@ -239,7 +243,8 @@ impl<'db> PathResError<'db> {
             PathResErrorKind::ArgNumMismatch { expected, given } => {
                 format!("Incorrect number of generic args; expected {expected}, given {given}.")
             }
-            PathResErrorKind::ArgKindMisMatch { .. } => {
+            PathResErrorKind::ArgKindMisMatch { .. }
+            | PathResErrorKind::AssocArgKindMismatch { .. } => {
                 "Generic argument kind mismatch".to_string()
             }
             PathResErrorKind::ArgTypeMismatch { .. } => {
@@ -387,12 +392,15 @@ impl<'db> PathResError<'db> {
                 given,
             },
 
-            PathResErrorKind::ArgKindMisMatch { expected, given } => PathResDiag::ArgKindMismatch {
-                span,
-                ident,
-                expected,
-                given,
-            },
+            PathResErrorKind::ArgKindMisMatch { expected, given }
+            | PathResErrorKind::AssocArgKindMismatch { expected, given } => {
+                PathResDiag::ArgKindMismatch {
+                    span,
+                    ident,
+                    expected,
+                    given,
+                }
+            }
 
             PathResErrorKind::ArgTypeMismatch { expected, given } => PathResDiag::ArgTypeMismatch {
                 span,
@@ -940,6 +948,21 @@ pub(crate) fn shadowed_trait<'db>(
         Some(outer)
     } else {
         None
+    }
+}
+
+/// Resolves the trait declaration named by `path` in `scope`, including when
+/// a bare name is lexically shadowed by an enclosing trait's associated type.
+pub(crate) fn resolve_trait_path_definition<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+) -> Option<Trait<'db>> {
+    let definition = resolve_type_path_definition(db, path, scope)?;
+    let kind = shadowed_trait(db, path, scope, definition).map_or(definition, |outer| outer.kind);
+    match kind {
+        NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) => Some(trait_),
+        _ => None,
     }
 }
 

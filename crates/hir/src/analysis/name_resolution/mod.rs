@@ -17,7 +17,6 @@ pub use name_resolver::{
     EarlyNameQueryId, NameDerivation, NameDomain, NameRes, NameResBucket, NameResKind,
     NameResolutionError, QueryDirective,
 };
-pub(crate) use path_resolver::resolve_type_path_definition;
 pub(crate) use path_resolver::{FindAssociatedTypeError, find_associated_type};
 pub use path_resolver::{
     PathRes, PathResError, PathResErrorKind, ResolvedVariant, resolve_ident_to_bucket, resolve_path,
@@ -30,6 +29,7 @@ pub(crate) use path_resolver::{
 pub(crate) use path_resolver::{
     earliest_conflicting_inherent_const_impl, shadowed_inherent_fn_for_const,
 };
+pub(crate) use path_resolver::{resolve_trait_path_definition, resolve_type_path_definition};
 use tracing::debug;
 pub use traits_in_scope::available_traits_in_scope;
 

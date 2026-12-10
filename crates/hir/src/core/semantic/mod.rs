@@ -92,8 +92,8 @@ use crate::analysis::ty::trait_def::{
     ImplementorId, ImplementorOrigin, TraitInstId, does_impl_trait_conflict, impls_for_trait_def,
 };
 use crate::analysis::ty::trait_lower::{
-    TraitRefLowerError, collect_implementor_methods, collect_trait_impls, lower_impl_trait,
-    lower_trait_ref, lower_trait_ref_deferred,
+    TraitRefLowerError, assoc_ty_mismatch_expected_kind, collect_implementor_methods,
+    collect_trait_impls, lower_impl_trait, lower_trait_ref, lower_trait_ref_deferred,
 };
 use crate::analysis::ty::trait_resolution::constraint::{
     collect_candidate_constraints, collect_constraints, collect_func_decl_constraints,
@@ -4953,6 +4953,17 @@ impl<'db> ImplTrait<'db> {
         trait_inst: TraitInstId<'db>,
         defer_const_bodies: bool,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
+        let trait_def = trait_inst.def(db);
+        let sanitize = |name, ty| match assoc_ty_mismatch_expected_kind(db, trait_def, name, ty) {
+            Some(expected) => TyId::invalid(
+                db,
+                InvalidCause::KindMismatch {
+                    expected: Some(expected),
+                    given: ty,
+                },
+            ),
+            None => ty,
+        };
         // Semantic associated type implementations in this impl-trait block.
         let mut types: IndexMap<_, _> = self
             .assoc_types(db)
@@ -4962,7 +4973,8 @@ impl<'db> ImplTrait<'db> {
                 } else {
                     view.ty(db)
                 };
-                view.name(db).zip(ty)
+                let (name, ty) = view.name(db).zip(ty)?;
+                Some((name, sanitize(name, ty)))
             })
             .collect();
 
@@ -4970,7 +4982,6 @@ impl<'db> ImplTrait<'db> {
         // the trait's own scope and then instantiated with this impl's concrete args
         // (including Self). This ensures defaults like `type Output = Self` resolve
         // to the implementor's concrete self type rather than remaining as `Self`.
-        let trait_def = trait_inst.def(db);
         for view in trait_def.assoc_types(db) {
             let default = if defer_const_bodies {
                 view.candidate_default_ty(db)
@@ -4982,8 +4993,9 @@ impl<'db> ImplTrait<'db> {
             };
 
             types.entry(name).or_insert_with(|| {
-                Binder::bind(trait_inst.def(db).into(), default)
-                    .instantiate(db, trait_inst.args(db))
+                let instantiated = Binder::bind(trait_inst.def(db).into(), default)
+                    .instantiate(db, trait_inst.args(db));
+                sanitize(name, instantiated)
             });
         }
 
@@ -5084,13 +5096,17 @@ impl<'db> ImplTrait<'db> {
                     ImplTraitLowerError::ParseError => {}
                     ImplTraitLowerError::TraitRef(lower_err) => match lower_err {
                         // The header's argument diagnostics report a path
-                        // written in an argument that names no type.
+                        // written in an argument that names no type, or an
+                        // ill-kinded associated type binding.
                         TraitRefLowerError::PathResError(err) => {
-                            if !matches!(err.kind, PathResErrorKind::TraitGenericArgType { .. })
-                                && let Some(path) = self
-                                    .trait_ref(db)
-                                    .to_opt()
-                                    .and_then(|tr| tr.path(db).to_opt())
+                            if !matches!(
+                                err.kind,
+                                PathResErrorKind::TraitGenericArgType { .. }
+                                    | PathResErrorKind::AssocArgKindMismatch { .. }
+                            ) && let Some(path) = self
+                                .trait_ref(db)
+                                .to_opt()
+                                .and_then(|tr| tr.path(db).to_opt())
                             {
                                 diags.extend(err.into_diag(
                                     db,

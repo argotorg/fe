@@ -3363,7 +3363,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let effect = owner.effects(db).data(db).get(idx);
                 let is_labeled = effect.and_then(|e| e.name).is_some();
                 let is_contract_scoped_uses = match owner {
-                    EffectParamOwner::Contract(_) => false,
+                    EffectParamOwner::Contract(_) | EffectParamOwner::ImplTraitRow { .. } => false,
                     EffectParamOwner::ContractInit { .. } => true,
                     EffectParamOwner::ContractRecvArm { .. } => true,
                     EffectParamOwner::Func(func) => matches!(

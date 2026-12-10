@@ -793,17 +793,30 @@ pub(crate) fn invalid_effect_key_diags<'db>(
                 }
                 Ok(PathRes::Trait(_)) => arg_diags(),
                 // A fault in the reference's own arguments, such as a const
-                // argument failing evaluation, is reported where it is written.
+                // argument failing evaluation or an ill-kinded associated-type
+                // binding, is reported where it is written.
                 Err(err)
                     if !matches!(
                         err.kind,
                         PathResErrorKind::NotFound { .. }
                             | PathResErrorKind::TraitGenericArgType { .. }
+                            | PathResErrorKind::AssocArgKindMismatch { .. }
                     ) =>
                 {
-                    err.into_diag(db, *path, path_span, ExpectedPathKind::Trait)
+                    let check_args = matches!(
+                        err.kind,
+                        PathResErrorKind::ArgKindMisMatch { .. }
+                            | PathResErrorKind::ArgNumMismatch { .. }
+                            | PathResErrorKind::ArgTypeMismatch { .. }
+                    );
+                    let mut diags: Vec<_> = err
+                        .into_diag(db, *path, path_span.clone(), ExpectedPathKind::Trait)
                         .into_iter()
-                        .collect()
+                        .collect();
+                    if check_args {
+                        diags.extend(arg_diags());
+                    }
+                    diags
                 }
                 Err(_) => arg_diags(),
                 Ok(_) => Vec::new(),
@@ -856,6 +869,95 @@ pub(crate) fn effect_key_wf_diag<'db>(
         }
         .into(),
     ))
+}
+
+fn check_effect_key_at<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: EffectParamOwner<'db>,
+    idx: usize,
+    key_ty: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    solve_cx: TraitSolveCx<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let key = resolve_effect_key(db, key_ty, scope, assumptions);
+    if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+        invalid_effect_key_diags(db, owner, idx, key_ty, scope, assumptions)
+    } else if let Some(diag) = effect_key_wf_diag(db, owner, idx, &key, solve_cx) {
+        vec![diag]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Validates every effect key written in an `impl Trait` block's `uses E = (...)`
+/// rows at the row declaration's own spans.
+pub(crate) fn check_impl_trait_row_effect_keys<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    if lower_impl_trait(db, impl_trait).is_none() {
+        return Vec::new();
+    }
+    let scope = impl_trait.scope();
+    let assumptions = crate::semantic::param_env(db, impl_trait.into());
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    let mut diags = Vec::new();
+    for (row_idx, row) in impl_trait.rows(db).iter().enumerate() {
+        let Some(effects) = row.effects else {
+            continue;
+        };
+        let owner = EffectParamOwner::ImplTraitRow {
+            impl_trait,
+            row_idx: row_idx as u32,
+        };
+        for (idx, effect) in effects.data(db).iter().enumerate() {
+            if let Some(key_ty) = effect.key_ty.to_opt() {
+                diags.extend(check_effect_key_at(
+                    db,
+                    owner,
+                    idx,
+                    key_ty,
+                    scope,
+                    assumptions,
+                    solve_cx,
+                ));
+            }
+        }
+    }
+    diags
+}
+
+/// Validates every written effect key on a function without a body (a bodyless
+/// trait method or `extern` function).
+fn check_bodyless_func_effect_keys<'db>(
+    db: &'db dyn HirAnalysisDb,
+    func: Func<'db>,
+    mode: Option<BorrowKind>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let scope = func.scope();
+    let assumptions = crate::semantic::func_body_assumptions(db, func)
+        .at_mode(db, mode)
+        .extend_all_bounds(db);
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
+    let mut diags = Vec::new();
+    for (idx, effect) in func.effects(db).data(db).iter().enumerate() {
+        if func.effect_from_row(db, idx) {
+            continue;
+        }
+        if let Some(key_ty) = effect.key_ty.to_opt() {
+            diags.extend(check_effect_key_at(
+                db,
+                EffectParamOwner::Func(func),
+                idx,
+                key_ty,
+                scope,
+                assumptions,
+                solve_cx,
+            ));
+        }
+    }
+    diags
 }
 
 #[salsa::tracked]
@@ -1078,17 +1180,17 @@ fn infer_body_query<'db>(
         return (Vec::new(), body);
     }
     let Ok(mut checker) = TyChecker::new(db, owner) else {
-        return (
-            Vec::new(),
-            match owner {
-                BodyOwner::Func(func, mode) => typed_body_for_bodyless_func(db, func, mode),
-                BodyOwner::Const(_)
-                | BodyOwner::AnonConstBody { .. }
-                | BodyOwner::ContractInit { .. }
-                | BodyOwner::ContractRecvArm { .. }
-                | BodyOwner::Closure { .. } => TypedBody::empty(db),
-            },
-        );
+        return match owner {
+            BodyOwner::Func(func, mode) => (
+                check_bodyless_func_effect_keys(db, func, mode),
+                typed_body_for_bodyless_func(db, func, mode),
+            ),
+            BodyOwner::Const(_)
+            | BodyOwner::AnonConstBody { .. }
+            | BodyOwner::ContractInit { .. }
+            | BodyOwner::ContractRecvArm { .. }
+            | BodyOwner::Closure { .. } => (Vec::new(), TypedBody::empty(db)),
+        };
     };
 
     checker.run();
@@ -1794,26 +1896,34 @@ impl<'db> TyChecker<'db> {
             let Some(key_ty) = effect.key_ty.to_opt() else {
                 continue;
             };
+            // An effect spliced from an `impl` row is validated at the row
+            // declaration (`check_impl_trait_row_effect_keys`).
+            let from_row = func.effect_from_row(self.db, idx);
 
             let key = resolve_effect_key(self.db, key_ty, func.scope(), self.env.assumptions());
             if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
-                for diag in invalid_effect_key_diags(
+                if !from_row {
+                    for diag in invalid_effect_key_diags(
+                        self.db,
+                        EffectParamOwner::Func(func),
+                        idx,
+                        key_ty,
+                        func.scope(),
+                        self.env.assumptions(),
+                    ) {
+                        self.push_diag(diag);
+                    }
+                }
+            } else if !from_row
+                && let Some(diag) = effect_key_wf_diag(
                     self.db,
                     EffectParamOwner::Func(func),
                     idx,
-                    key_ty,
-                    func.scope(),
-                    self.env.assumptions(),
-                ) {
-                    self.push_diag(diag);
-                }
-            } else if let Some(diag) = effect_key_wf_diag(
-                self.db,
-                EffectParamOwner::Func(func),
-                idx,
-                &key,
-                TraitSolveCx::new(self.db, func.scope()).with_assumptions(self.env.assumptions()),
-            ) {
+                    &key,
+                    TraitSolveCx::new(self.db, func.scope())
+                        .with_assumptions(self.env.assumptions()),
+                )
+            {
                 self.push_diag(diag);
             } else if let Some(root_ty) = root_ty {
                 // The root provides a trait it implements, and a type key

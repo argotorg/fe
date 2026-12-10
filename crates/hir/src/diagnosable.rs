@@ -109,9 +109,13 @@ fn trait_bound_lowering_diag<'db>(
 
     match error {
         // The reference's argument diagnostics report a path written in an
-        // argument that names no type.
+        // argument that names no type, or an ill-kinded associated type binding.
         TraitRefLowerError::PathResError(err)
-            if matches!(err.kind, PathResErrorKind::TraitGenericArgType { .. }) =>
+            if matches!(
+                err.kind,
+                PathResErrorKind::TraitGenericArgType { .. }
+                    | PathResErrorKind::AssocArgKindMismatch { .. }
+            ) =>
         {
             None
         }

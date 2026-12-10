@@ -3,7 +3,7 @@ use crate::hir_def::{Expr, ExprId, ItemKind, Partial, params::FuncParamMode};
 use crate::span::{DynLazySpan, types::LazyTySpan};
 use crate::{
     analysis::HirAnalysisDb,
-    hir_def::{Body, Const, Contract, EffectParamListId, Func, scope_graph::ScopeId},
+    hir_def::{Body, Const, Contract, EffectParamListId, Func, ImplTrait, scope_graph::ScopeId},
     span::item::LazyRecvArmSpan,
 };
 use salsa::SalsaValue;
@@ -50,6 +50,10 @@ pub enum EffectParamOwner<'db> {
         recv_idx: u32,
         arm_idx: u32,
     },
+    ImplTraitRow {
+        impl_trait: ImplTrait<'db>,
+        row_idx: u32,
+    },
 }
 
 impl<'db> EffectParamOwner<'db> {
@@ -68,6 +72,14 @@ impl<'db> EffectParamOwner<'db> {
             } => contract
                 .recv_arm(db, recv_idx as usize, arm_idx as usize)
                 .map_or_else(|| EffectParamListId::new(db, Vec::new()), |arm| arm.effects),
+            EffectParamOwner::ImplTraitRow {
+                impl_trait,
+                row_idx,
+            } => impl_trait
+                .rows(db)
+                .get(row_idx as usize)
+                .and_then(|row| row.effects)
+                .unwrap_or_else(|| EffectParamListId::new(db, Vec::new())),
         }
     }
 
@@ -92,6 +104,15 @@ impl<'db> EffectParamOwner<'db> {
                 .arms()
                 .arm(arm_idx as usize)
                 .effects()
+                .param_idx(idx)
+                .ty(),
+            EffectParamOwner::ImplTraitRow {
+                impl_trait,
+                row_idx,
+            } => impl_trait
+                .span()
+                .item_list()
+                .assoc_row(row_idx as usize)
                 .param_idx(idx)
                 .ty(),
         }
