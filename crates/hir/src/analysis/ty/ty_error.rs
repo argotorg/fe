@@ -24,10 +24,10 @@ use crate::analysis::{
 
 use super::{
     const_ty::{ConstTyData, LoweringContext, ty_is_fully_ground},
-    diagnostics::{ImplDiag, TraitConstraintDiag, TyDiagCollection, TyLowerDiag},
+    diagnostics::{ImplDiag, TyDiagCollection, TyLowerDiag},
     normalize::normalize_ty,
     shape::{lower_shape_list, lower_shape_value, param_product_diags, shape_value_diags},
-    trait_resolution::{PredicateListId, TraitSolveCx, WellFormedness, check_ty_wf},
+    trait_resolution::{PredicateListId, TraitSolveCx, check_ty_wf},
     ty_def::{InvalidCause, Kind, ShapeMode, TyData, TyId},
     ty_lower::{lower_hir_ty, lower_hir_ty_in_mode, lower_kind_in_bounds},
 };
@@ -939,18 +939,10 @@ pub(crate) fn qualified_path_wf_diags<'db>(
             {
                 let ty = lower_hir_ty(self.db, hir_ty, ctxt.scope(), self.assumptions);
                 if !ty.has_invalid(self.db)
-                    && let WellFormedness::IllFormed { goal, subgoal } =
-                        check_ty_wf(self.db, self.solve_cx, ty)
+                    && let Some(diag) =
+                        check_ty_wf(self.db, self.solve_cx, ty).diag(span.into(), true)
                 {
-                    self.diags.push(
-                        TraitConstraintDiag::TraitBoundNotSat {
-                            span: span.into(),
-                            primary_goal: goal,
-                            unsat_subgoal: subgoal,
-                            required_by: None,
-                        }
-                        .into(),
-                    );
+                    self.diags.push(diag);
                     return;
                 }
             }

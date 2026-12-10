@@ -221,7 +221,7 @@ impl<'db> WherePredicateBoundView<'db> {
         subject: ty::ty_def::TyId<'db>,
     ) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_lower;
-        use ty::trait_resolution::{WellFormedness, check_trait_inst_wf};
+        use ty::trait_resolution::check_trait_inst_wf;
 
         let mut out = Vec::new();
         let owner_item = ItemKind::from(self.pred.clause.owner);
@@ -260,25 +260,15 @@ impl<'db> WherePredicateBoundView<'db> {
                 // For trait-level `Self: Bound` constraints, treat as preconditions;
                 // do not emit unsatisfied bound diagnostics here.
                 if !is_trait_self_subject {
-                    match check_trait_inst_wf(
-                        db,
-                        ty::trait_resolution::TraitSolveCx::new(db, scope)
-                            .with_assumptions(param_env(db, owner_item)),
-                        inst,
-                    ) {
-                        WellFormedness::WellFormed => {}
-                        WellFormedness::IllFormed { goal, .. } => {
-                            out.push(
-                                TraitConstraintDiag::TraitBoundNotSat {
-                                    span: span.into(),
-                                    primary_goal: goal,
-                                    unsat_subgoal: None,
-                                    required_by: None,
-                                }
-                                .into(),
-                            );
-                        }
-                    }
+                    out.extend(
+                        check_trait_inst_wf(
+                            db,
+                            ty::trait_resolution::TraitSolveCx::new(db, scope)
+                                .with_assumptions(param_env(db, owner_item)),
+                            inst,
+                        )
+                        .diag(span.into(), false),
+                    );
                 }
             }
             Err(error) => out.extend(trait_bound_lowering_diag(
@@ -360,22 +350,14 @@ impl<'db> Func<'db> {
                 diags.push(TyLowerDiag::NormalTypeExpected { span, given: ret }.into());
             } else if !ret.is_star_kind(db) {
                 diags.push(TyLowerDiag::ExpectedStarKind(span).into());
-            } else if let ty::trait_resolution::WellFormedness::IllFormed { goal, subgoal } =
-                ty::trait_resolution::check_ty_wf(db, solve_cx, ret)
+            } else if let wf = ty::trait_resolution::check_ty_wf(db, solve_cx, ret)
+                && !wf.is_wf()
             {
                 // Point at the written type inside a qualified path when that
                 // is what is ill-formed.
                 let precise = self.ret_ty_qualified_path_wf_diags(db, solve_cx);
                 if precise.is_empty() {
-                    diags.push(
-                        TraitConstraintDiag::TraitBoundNotSat {
-                            span,
-                            primary_goal: goal,
-                            unsat_subgoal: subgoal,
-                            required_by: None,
-                        }
-                        .into(),
-                    );
+                    diags.extend(wf.diag(span, true));
                 } else {
                     diags.extend(precise);
                 }
@@ -799,9 +781,7 @@ impl<'db> Trait<'db> {
     /// bounds that are `mut?`, references that fail to lower, and the types
     /// their arguments and bindings write.
     pub fn diags_assoc_type_bounds(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        use ty::trait_resolution::{
-            TraitSolveCx, WellFormedness, check_trait_inst_wf_without_self,
-        };
+        use ty::trait_resolution::{TraitSolveCx, check_trait_inst_wf_without_self};
 
         let scope = self.scope();
         let assumptions = constraints_for(db, self.into());
@@ -872,19 +852,10 @@ impl<'db> Trait<'db> {
                                 .into(),
                             );
                         }
-                        if let WellFormedness::IllFormed { goal, subgoal } =
+                        diags.extend(
                             check_trait_inst_wf_without_self(db, solve_cx, inst)
-                        {
-                            diags.push(
-                                TraitConstraintDiag::TraitBoundNotSat {
-                                    span: span.into(),
-                                    primary_goal: goal,
-                                    unsat_subgoal: subgoal,
-                                    required_by: None,
-                                }
-                                .into(),
-                            );
-                        }
+                                .diag(span.into(), true),
+                        );
                     }
                     Err(error) => diags.extend(trait_bound_lowering_diag(
                         db,
@@ -928,7 +899,7 @@ impl<'db> Trait<'db> {
     /// trait, one whose implementor kind `Self` does not match, and one that
     /// is not well-formed.
     pub fn diags_super_traits(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        use ty::trait_resolution::{WellFormedness, check_trait_inst_wf};
+        use ty::trait_resolution::check_trait_inst_wf;
 
         let mut diags = Vec::new();
         let scope = self.scope();
@@ -964,25 +935,15 @@ impl<'db> Trait<'db> {
                 }
             };
 
-            match check_trait_inst_wf(
-                db,
-                ty::trait_resolution::TraitSolveCx::new(db, scope)
-                    .with_assumptions(param_env(db, self.into())),
-                inst,
-            ) {
-                WellFormedness::WellFormed => {}
-                WellFormedness::IllFormed { goal, subgoal } => {
-                    diags.push(
-                        TraitConstraintDiag::TraitBoundNotSat {
-                            span: view.span().into(),
-                            primary_goal: goal,
-                            unsat_subgoal: subgoal,
-                            required_by: None,
-                        }
-                        .into(),
-                    );
-                }
-            }
+            diags.extend(
+                check_trait_inst_wf(
+                    db,
+                    ty::trait_resolution::TraitSolveCx::new(db, scope)
+                        .with_assumptions(param_env(db, self.into())),
+                    inst,
+                )
+                .diag(view.span().into(), true),
+            );
         }
         diags
     }
@@ -1018,16 +979,8 @@ impl<'db> Impl<'db> {
                 }
                 return out;
             }
-            InherentImplAdmissibility::IllFormed { goal, subgoal, .. } => {
-                out.push(
-                    TraitConstraintDiag::TraitBoundNotSat {
-                        span: self.span().target_ty().into(),
-                        primary_goal: goal,
-                        unsat_subgoal: subgoal,
-                        required_by: None,
-                    }
-                    .into(),
-                );
+            InherentImplAdmissibility::IllFormed { wf, .. } => {
+                out.extend(wf.diag(self.span().target_ty().into(), true));
             }
         }
 
@@ -1940,7 +1893,7 @@ impl<'db> ImplTrait<'db> {
     /// Diagnostics for trait-ref WF and satisfiability for this impl-trait.
     pub fn diags_trait_ref_and_wf(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_lower::lower_impl_trait;
-        use ty::trait_resolution::{self, GoalSatisfiability, WellFormedness, check_trait_inst_wf};
+        use ty::trait_resolution::{self, GoalSatisfiability, check_trait_inst_wf};
 
         let mut diags = Vec::new();
         let Some(implementor) = lower_impl_trait(db, self) else {
@@ -1952,18 +1905,10 @@ impl<'db> ImplTrait<'db> {
         let solve_cx = trait_resolution::TraitSolveCx::new(db, self.scope())
             .with_assumptions(param_env(db, self.into()));
 
-        if let WellFormedness::IllFormed { goal, subgoal } =
-            check_trait_inst_wf(db, solve_cx, trait_inst)
+        if let Some(diag) =
+            check_trait_inst_wf(db, solve_cx, trait_inst).diag(self.span().trait_ref().into(), true)
         {
-            diags.push(
-                TraitConstraintDiag::TraitBoundNotSat {
-                    span: self.span().trait_ref().into(),
-                    primary_goal: goal,
-                    unsat_subgoal: subgoal,
-                    required_by: None,
-                }
-                .into(),
-            );
+            diags.push(diag);
             return diags;
         }
 
@@ -2040,7 +1985,7 @@ impl<'db> VariantView<'db> {
     pub fn diags_tuple_elems_wf(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use crate::hir_def::types::TypeKind as HirTyKind;
         use name_resolution::{PathRes, resolve_path};
-        use ty::trait_resolution::{TraitSolveCx, WellFormedness, check_ty_wf};
+        use ty::trait_resolution::{TraitSolveCx, check_ty_wf};
         use ty::ty_lower::lower_hir_ty;
 
         let mut out = Vec::new();
@@ -2120,24 +2065,14 @@ impl<'db> VariantView<'db> {
             }
 
             // Trait-bound well-formedness for element type.
-            match check_ty_wf(
-                db,
-                TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enum_.into())),
-                ty,
-            ) {
-                WellFormedness::WellFormed => {}
-                WellFormedness::IllFormed { goal, subgoal } => {
-                    out.push(
-                        TraitConstraintDiag::TraitBoundNotSat {
-                            span: span.clone().into(),
-                            primary_goal: goal,
-                            unsat_subgoal: subgoal,
-                            required_by: None,
-                        }
-                        .into(),
-                    );
-                }
-            }
+            out.extend(
+                check_ty_wf(
+                    db,
+                    TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enum_.into())),
+                    ty,
+                )
+                .diag(span.clone().into(), true),
+            );
         }
 
         out
@@ -2385,7 +2320,7 @@ impl<'db> GenericParamOwner<'db> {
 
     pub fn diags_trait_bounds(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_lower;
-        use ty::trait_resolution::{WellFormedness, check_trait_inst_wf};
+        use ty::trait_resolution::check_trait_inst_wf;
 
         let mut out = Vec::new();
         let param_set = ty::ty_lower::collect_generic_params(db, self);
@@ -2433,23 +2368,15 @@ impl<'db> GenericParamOwner<'db> {
                             continue;
                         }
 
-                        match check_trait_inst_wf(
-                            db,
-                            ty::trait_resolution::TraitSolveCx::new(db, scope)
-                                .with_assumptions(param_env(db, self.into())),
-                            inst,
-                        ) {
-                            WellFormedness::WellFormed => {}
-                            WellFormedness::IllFormed { goal, .. } => out.push(
-                                TraitConstraintDiag::TraitBoundNotSat {
-                                    span: span.into(),
-                                    primary_goal: goal,
-                                    unsat_subgoal: None,
-                                    required_by: None,
-                                }
-                                .into(),
-                            ),
-                        }
+                        out.extend(
+                            check_trait_inst_wf(
+                                db,
+                                ty::trait_resolution::TraitSolveCx::new(db, scope)
+                                    .with_assumptions(param_env(db, self.into())),
+                                inst,
+                            )
+                            .diag(span.into(), false),
+                        );
                     }
                     Err(error) => {
                         out.extend(trait_bound_lowering_diag(
