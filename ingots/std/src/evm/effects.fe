@@ -1714,10 +1714,17 @@ pub trait Delegation: EvmCapabilitySeal {
     /// account itself. Returns false for the zero address. Halts in a static
     /// context or without an existing delegation indicator.
     fn set_self_delegate(mut self, _ delegate: Address, authorization: own SelfCall) -> bool
+    /// Schedules the same update after a manual self-call check.
+    ///
+    /// The caller must establish that the current caller is this account.
+    unsafe fn set_self_delegate_raw(mut self, _ delegate: Address) -> bool
 }
 
 impl Delegation for Evm {
     fn set_self_delegate(mut self, _ delegate: Address, authorization: own SelfCall) -> bool {
+        unsafe { self.set_self_delegate_raw(delegate) }
+    }
+    unsafe fn set_self_delegate_raw(mut self, _ delegate: Address) -> bool {
         ops::setselfdelegate(delegate.inner) != 0
     }
 }

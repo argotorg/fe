@@ -144,13 +144,19 @@ fn frame_instructions_need_bogota() {
         ("frame_account.fe", "FrameAccount"),
         ("pq_wallet.fe", "PqWallet"),
         ("devnet/lean_migrator.fe", "LeanMigrator"),
+        ("lean_migrator_guarded.fe", "LeanMigratorGuarded"),
     ] {
         for target in ["osaka", "amsterdam"] {
             let (output, code) = build(&frame_tx_fixture(fixture), out.path(), target, &[]);
             assert_eq!(code, 1, "{output}");
             assert!(output.contains("--evm-version bogota"), "{output}");
-            if contract == "LeanMigrator" {
-                assert!(output.contains("`set_self_delegate`"), "{output}");
+            let delegation_method = match contract {
+                "LeanMigrator" => Some("`set_self_delegate_raw`"),
+                "LeanMigratorGuarded" => Some("`set_self_delegate`"),
+                _ => None,
+            };
+            if let Some(method) = delegation_method {
+                assert!(output.contains(method), "{output}");
             }
             assert!(!out.path().join(format!("{contract}.runtime.bin")).exists());
         }
@@ -485,6 +491,22 @@ fn wallet_ordinary_calls_run_on_osaka() {
     ]);
     assert_eq!(code, 0, "{output}");
     assert!(output.contains("1 passed; 0 failed"), "{output}");
+}
+
+#[test]
+fn bogota_guarded_migrator_checks_the_caller_and_updates_delegation() {
+    let out = tempdir().unwrap();
+    let (output, code) = build(
+        &frame_tx_fixture("lean_migrator_guarded.fe"),
+        out.path(),
+        "bogota",
+        &["-O2"],
+    );
+    assert_eq!(code, 0, "{output}");
+    assert_counts(
+        &runtime(out.path(), "LeanMigratorGuarded"),
+        &[(op::CALLER, 1), (op::DELEGATION, 1)],
+    );
 }
 
 #[test]
