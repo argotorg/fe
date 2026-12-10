@@ -816,6 +816,20 @@ impl<'db> Trait<'db> {
                 continue;
             };
             let subject = TyId::assoc_ty(db, formal, name);
+            let actual_kind = subject.kind(db);
+            for (idx, expected) in assoc.kind_bounds(db) {
+                if !actual_kind.does_match(&expected) {
+                    let span = assoc.span().bounds().bound(idx).kind_bound();
+                    diags.push(
+                        TyLowerDiag::InconsistentKindBound {
+                            span: span.into(),
+                            ty: subject,
+                            bound: expected,
+                        }
+                        .into(),
+                    );
+                }
+            }
             for bound in assoc.bounds(db) {
                 let bound_span = assoc.span().bounds().bound(bound.index());
                 // A trait has no mode for a `mut?` bound to be at.
@@ -839,10 +853,25 @@ impl<'db> Trait<'db> {
                     assumptions,
                     Some(self_ty),
                 ) {
+                    // A bound gives an associated shape no mode.
+                    Ok(inst) if ty::shape::names_shape_without_mode(db, &inst) => {
+                        diags.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
+                    }
                     // The arguments a bound passes, and the bound trait's
                     // requirements on them, must hold; its requirements on
                     // the associated type fall to the impls that define it.
                     Ok(inst) => {
+                        let expected = inst.def(db).self_param(db).kind(db);
+                        if !expected.does_match(actual_kind) {
+                            diags.push(
+                                TraitConstraintDiag::TraitArgKindMismatch {
+                                    span: span.clone(),
+                                    expected: expected.clone(),
+                                    actual: subject,
+                                }
+                                .into(),
+                            );
+                        }
                         if let WellFormedness::IllFormed { goal, subgoal } =
                             check_trait_inst_wf_without_self(db, solve_cx, inst)
                         {
