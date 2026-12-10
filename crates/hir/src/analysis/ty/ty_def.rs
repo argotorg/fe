@@ -1019,7 +1019,7 @@ impl<'db> TyId<'db> {
     ) -> Self {
         let ty_var = TyVar {
             sort,
-            kind: ty.kind(db).clone(),
+            kind: Kind::Const,
             key,
         };
 
@@ -1247,13 +1247,13 @@ impl<'db> TyId<'db> {
     /// Returns the property of the type that can be applied to the `self`.
     pub fn applicable_ty(self, db: &'db dyn HirAnalysisDb) -> Option<ApplicableTyProp<'db>> {
         match self.kind(db) {
-            Kind::Star | Kind::Shape => None,
+            Kind::Star | Kind::Shape | Kind::Const => None,
             Kind::Abs(inner) => Some(ApplicableTyProp {
                 kind: inner.0.clone(),
                 const_ty: None,
             }),
             Kind::ConstAbs(inner) => Some(ApplicableTyProp {
-                kind: Kind::Star,
+                kind: Kind::Const,
                 const_ty: Some(
                     inner
                         .0
@@ -2109,6 +2109,11 @@ pub enum Kind<'db> {
     /// a list of parameter shapes, each `own T`, `ref T`, `mut T` or a
     /// product of them. Never the kind of a value.
     Shape,
+
+    /// Internal kind of a compile-time constant value or const parameter
+    /// (e.g. `4` or `const N: usize`). Never matches `*`, `shape`, or any
+    /// arrow kind, so type-only positions reject const values automatically.
+    Const,
 }
 
 fn find_const_where_type_expected<'db>(
@@ -2135,7 +2140,9 @@ impl<'db> Kind<'db> {
 
     pub fn does_match(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Star, Self::Star) | (Self::Shape, Self::Shape) => true,
+            (Self::Star, Self::Star) | (Self::Shape, Self::Shape) | (Self::Const, Self::Const) => {
+                true
+            }
             (Self::Abs(a), Self::Abs(b)) => a.0.does_match(&b.0) && a.1.does_match(&b.1),
             (Self::ConstAbs(a), Self::ConstAbs(b)) => {
                 (a.0.is_none() || b.0.is_none() || a.0 == b.0) && a.1.does_match(&b.1)
@@ -2148,7 +2155,7 @@ impl<'db> Kind<'db> {
 
     fn contains_const_abs(&self) -> bool {
         match self {
-            Self::Star | Self::Any | Self::Shape => false,
+            Self::Star | Self::Any | Self::Shape | Self::Const => false,
             Self::Abs(inner) => inner.0.contains_const_abs() || inner.1.contains_const_abs(),
             Self::ConstAbs(_) => true,
         }
@@ -2158,6 +2165,7 @@ impl<'db> Kind<'db> {
         match self {
             Self::Star => "*".to_string(),
             Self::Shape => "shape".to_string(),
+            Self::Const => "const".to_string(),
             Self::Any => "_".to_string(),
             Self::Abs(inner) => {
                 let lhs = inner.0.pretty_print_const_arrow(db, true);
@@ -2197,11 +2205,12 @@ impl<'db> Kind<'db> {
             Self::ConstAbs(_) => unreachable!("handled above"),
             Self::Any => "Any".to_string(),
             Self::Shape => "shape".to_string(),
+            Self::Const => "const".to_string(),
         }
     }
 
     /// Plain-language explanation when `actual` takes a const argument where
-    /// `self` expects a type argument.
+    /// `self` expects a type.
     pub fn const_slot_mismatch_detail(
         &self,
         db: &dyn HirAnalysisDb,
@@ -2914,7 +2923,10 @@ impl<'db> HasKind<'db> for TyData<'db> {
                 _ => Kind::Any,
             },
 
-            TyData::ConstTy(const_ty) => const_ty.ty(db).kind(db).clone(),
+            TyData::ConstTy(const_ty) => match const_ty.data(db) {
+                ConstTyData::Invalid(_) => Kind::Any,
+                _ => Kind::Const,
+            },
 
             TyData::Never => Kind::Star,
 
@@ -3329,6 +3341,12 @@ mod tests {
         assert_eq!(array_kind.pretty_print(&db), "* -> const usize -> *");
         assert_eq!(higher_const.pretty_print(&db), "(const usize -> *) -> *");
 
+        assert!(!Kind::Star.does_match(&Kind::Const));
+        assert!(!Kind::Const.does_match(&Kind::Star));
+        assert!(Kind::Const.does_match(&Kind::Const));
+        assert!(Kind::Any.does_match(&Kind::Const));
+        assert!(Kind::Const.does_match(&Kind::Any));
+
         assert_eq!(
             ty_arrow.const_slot_mismatch_detail(&db, &const_usize, Some("String")),
             Some("`String` takes a const of type `usize` where a type is expected".to_string())
@@ -3363,7 +3381,7 @@ mod tests {
         assert_eq!(
             string.applicable_ty(&db),
             Some(ApplicableTyProp {
-                kind: Kind::Star,
+                kind: Kind::Const,
                 const_ty: Some(usize_ty),
             })
         );
@@ -3386,9 +3404,14 @@ mod tests {
         assert_eq!(
             array_u8.applicable_ty(&db),
             Some(ApplicableTyProp {
-                kind: Kind::Star,
+                kind: Kind::Const,
                 const_ty: Some(usize_ty),
             })
         );
+
+        let four = TyId::const_ty(&db, ConstTyId::integer(&db, usize_ty, 4usize.into()));
+        assert_eq!(four.kind(&db), &Kind::Const);
+        assert!(!four.is_star_kind(&db));
+        assert_eq!(four.applicable_ty(&db), None);
     }
 }

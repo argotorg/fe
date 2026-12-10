@@ -352,10 +352,10 @@ impl<'db> Func<'db> {
             ) {
                 return vec![diag];
             }
-            if !ret.is_star_kind(db) {
-                diags.push(TyLowerDiag::ExpectedStarKind(span).into());
-            } else if ret.is_const_ty(db) {
+            if ret.is_const_ty(db) {
                 diags.push(TyLowerDiag::NormalTypeExpected { span, given: ret }.into());
+            } else if !ret.is_star_kind(db) {
+                diags.push(TyLowerDiag::ExpectedStarKind(span).into());
             } else if let ty::trait_resolution::WellFormedness::IllFormed { goal, subgoal } =
                 ty::trait_resolution::check_ty_wf(db, solve_cx, ret)
             {
@@ -2089,10 +2089,6 @@ impl<'db> VariantView<'db> {
             if ty.has_invalid(db) {
                 continue;
             }
-            if !ty.is_star_kind(db) {
-                out.push(TyLowerDiag::ExpectedStarKind(span.clone().into()).into());
-                continue;
-            }
             if ty.is_const_ty(db) {
                 out.push(
                     TyLowerDiag::NormalTypeExpected {
@@ -2101,6 +2097,10 @@ impl<'db> VariantView<'db> {
                     }
                     .into(),
                 );
+                continue;
+            }
+            if !ty.is_star_kind(db) {
+                out.push(TyLowerDiag::ExpectedStarKind(span.clone().into()).into());
                 continue;
             }
             if ty.is_view(db) {

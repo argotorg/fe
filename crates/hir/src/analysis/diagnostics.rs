@@ -50,6 +50,18 @@ fn format_kind_mismatch<'db>(
     given: Option<&str>,
     actual: &Kind<'db>,
 ) -> String {
+    if *actual == Kind::Const {
+        return match given {
+            Some(given) => format!(
+                "expected `{}` kind, but `{given}` is a const value where a type is expected",
+                expected.pretty_print(db),
+            ),
+            None => format!(
+                "expected `{}` kind, but a const value is given",
+                expected.pretty_print(db),
+            ),
+        };
+    }
     let base = match given {
         Some(given) => format!(
             "expected `{}` kind, but `{given}` has `{}` kind",

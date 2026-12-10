@@ -82,6 +82,9 @@ fn lower_hir_ty_impl<'db>(
             let tuple = TyId::tuple(db, len);
             elems.iter().enumerate().fold(tuple, |acc, (idx, &elem)| {
                 let elem_ty = lower_child(elem, idx);
+                if elem_ty.is_const_ty(db) {
+                    return TyId::invalid(db, InvalidCause::NormalTypeExpected { given: elem_ty });
+                }
                 if !elem_ty.is_star_kind(db) {
                     return TyId::invalid(db, InvalidCause::NotFullyApplied);
                 }

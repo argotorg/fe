@@ -1592,12 +1592,6 @@ impl<'db> FuncParamView<'db> {
             out.push(TyLowerDiag::ShapeWithoutMode(ty_span).into());
             return out;
         }
-        if !ty.is_star_kind(db) {
-            out.push(TyDiagCollection::from(TyLowerDiag::ExpectedStarKind(
-                ty_span.clone(),
-            )));
-            return out;
-        }
         if ty.is_const_ty(db) {
             out.push(
                 TyLowerDiag::NormalTypeExpected {
@@ -1606,6 +1600,12 @@ impl<'db> FuncParamView<'db> {
                 }
                 .into(),
             );
+            return out;
+        }
+        if !ty.is_star_kind(db) {
+            out.push(TyDiagCollection::from(TyLowerDiag::ExpectedStarKind(
+                ty_span.clone(),
+            )));
             return out;
         }
 
@@ -6172,10 +6172,6 @@ impl<'db> FieldView<'db> {
         let ty = self.ty(db);
         let span = self.ty_span();
 
-        if !ty.is_star_kind(db) {
-            out.push(TyLowerDiag::ExpectedStarKind(span.clone()).into());
-            return out;
-        }
         if ty.is_const_ty(db) {
             out.push(
                 TyLowerDiag::NormalTypeExpected {
@@ -6184,6 +6180,10 @@ impl<'db> FieldView<'db> {
                 }
                 .into(),
             );
+            return out;
+        }
+        if !ty.is_star_kind(db) {
+            out.push(TyLowerDiag::ExpectedStarKind(span.clone()).into());
             return out;
         }
         if ty.is_view(db) {

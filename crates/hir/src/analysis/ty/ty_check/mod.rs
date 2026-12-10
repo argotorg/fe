@@ -230,6 +230,13 @@ pub(crate) fn const_type_diag<'db>(
     ty: TyId<'db>,
 ) -> Option<TyDiagCollection<'db>> {
     if !ty.is_star_kind(db) {
+        if ty.is_const_ty(db) {
+            // An invalid const type has already been reported where it was written.
+            if ty.has_invalid(db) {
+                return None;
+            }
+            return Some(TyLowerDiag::NormalTypeExpected { span, given: ty }.into());
+        }
         return Some(TyLowerDiag::ExpectedStarKind(span).into());
     }
     if let Some(view) = ty.is_view(db).then_some(ty).or_else(|| ty.view_part(db)) {
@@ -3535,6 +3542,14 @@ impl<'db> TyChecker<'db> {
 
         if star_kind_required && ty.is_star_kind(self.db) {
             ty
+        } else if ty.is_const_ty(self.db) {
+            let diag: TyDiagCollection = TyLowerDiag::NormalTypeExpected {
+                span: span.into(),
+                given: ty,
+            }
+            .into();
+            self.push_diag(diag);
+            TyId::invalid(self.db, InvalidCause::Other)
         } else {
             let diag: TyDiagCollection = TyLowerDiag::ExpectedStarKind(span.into()).into();
             self.push_diag(diag);
