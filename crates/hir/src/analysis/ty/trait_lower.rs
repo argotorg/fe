@@ -534,7 +534,7 @@ pub(crate) enum TraitArgError<'db> {
     },
     ArgKindMisMatch {
         // TODO: add index, improve diag display
-        expected: Kind,
+        expected: Kind<'db>,
         given: TyId<'db>,
     },
     ArgTypeMismatch {
@@ -819,7 +819,7 @@ pub(crate) enum TraitRefLowerError<'db> {
     PathResError(PathResError<'db>),
     InvalidDomain(PathRes<'db>),
     SelfKindMismatch {
-        expected: Kind,
+        expected: Kind<'db>,
         actual: TyId<'db>,
     },
     Cycle,

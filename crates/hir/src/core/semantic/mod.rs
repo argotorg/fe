@@ -60,7 +60,7 @@ pub use symbol::{
     item_kind_to_url_suffix, qualify_path_with_ingot_name, scope_to_doc_path,
 };
 
-pub fn lower_hir_kind_local(k: &HirKindBound) -> Kind {
+pub fn lower_hir_kind_local<'db>(k: &HirKindBound) -> Kind<'db> {
     use crate::hir_def::Partial;
     match k {
         HirKindBound::Mono => Kind::Star,
@@ -3519,7 +3519,7 @@ impl<'db> WherePredicateView<'db> {
     }
 
     /// Lowered kind bound sourced from the where-clause, if present.
-    pub fn kind(self, db: &'db dyn HirAnalysisDb) -> Option<Kind> {
+    pub fn kind(self, db: &'db dyn HirAnalysisDb) -> Option<Kind<'db>> {
         use crate::hir_def::Partial;
         for b in &self.hir_pred(db).bounds {
             if let TypeBound::Kind(Partial::Present(kb)) = b {
@@ -5668,7 +5668,7 @@ impl<'db> TraitAssocTypeView<'db> {
     pub(crate) fn kind_bounds(
         self,
         db: &'db dyn HirDb,
-    ) -> impl Iterator<Item = (usize, Kind)> + 'db {
+    ) -> impl Iterator<Item = (usize, Kind<'db>)> + 'db {
         self.bounds_raw(db)
             .iter()
             .enumerate()

@@ -121,7 +121,7 @@ pub enum PathResErrorKind<'db> {
         given: usize,
     },
     ArgKindMisMatch {
-        expected: Kind,
+        expected: Kind<'db>,
         given: TyId<'db>,
     },
     ArgTypeMismatch {

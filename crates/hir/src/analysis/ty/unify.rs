@@ -447,7 +447,7 @@ where
         }
     }
 
-    pub fn new_var(&mut self, sort: TyVarSort, kind: &Kind) -> TyId<'db> {
+    pub fn new_var(&mut self, sort: TyVarSort, kind: &Kind<'db>) -> TyId<'db> {
         let key = self.new_key(kind, sort);
         TyId::ty_var(self.db, sort, kind.clone(), key)
     }
@@ -521,7 +521,7 @@ where
         )
     }
 
-    pub fn new_key(&mut self, kind: &Kind, sort: TyVarSort) -> InferenceKey<'db> {
+    pub fn new_key(&mut self, kind: &Kind<'db>, sort: TyVarSort) -> InferenceKey<'db> {
         self.table
             .new_key(InferenceValue::Unbound(kind.clone(), sort))
     }
@@ -733,7 +733,7 @@ pub struct InferenceKey<'db>(pub(super) u32, pub(super) PhantomData<&'db ()>);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InferenceValue<'db> {
     Bound(TyId<'db>),
-    Unbound(Kind, TyVarSort),
+    Unbound(Kind<'db>, TyVarSort),
 }
 
 impl<'db> UnifyKey for InferenceKey<'db> {

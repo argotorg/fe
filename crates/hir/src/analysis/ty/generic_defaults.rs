@@ -341,7 +341,7 @@ pub(crate) struct GenericArgError<'db> {
 fn check_argument<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: TyId<'db>,
-    kind: &Kind,
+    kind: &Kind<'db>,
     expected: Option<TyId<'db>>,
     evaluate: bool,
 ) -> Result<TyId<'db>, InvalidCause<'db>> {

@@ -1549,7 +1549,7 @@ impl<'db> GenericParamCollector<'db> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub struct TyParamPrecursor<'db> {
     name: Partial<IdentId<'db>>,
-    kind: Option<Kind>,
+    kind: Option<Kind<'db>>,
     variant: Variant<'db>,
     default_hir_ty: Option<HirTyId<'db>>, // Only used for type params
     default_hir_const: Option<Body<'db>>, // Only used for const params
@@ -1628,7 +1628,7 @@ impl<'db> TyParamPrecursor<'db> {
 
     fn ty_param(
         name: Partial<IdentId<'db>>,
-        kind: Option<Kind>,
+        kind: Option<Kind<'db>>,
         default_hir_ty: Option<HirTyId<'db>>,
     ) -> Self {
         Self {
@@ -1664,7 +1664,7 @@ impl<'db> TyParamPrecursor<'db> {
         }
     }
 
-    fn trait_self(db: &'db dyn HirAnalysisDb, kind: Option<Kind>) -> Self {
+    fn trait_self(db: &'db dyn HirAnalysisDb, kind: Option<Kind<'db>>) -> Self {
         let name = Partial::Present(IdentId::make_self_ty(db));
         Self {
             name,
@@ -1696,7 +1696,7 @@ impl<'db> TyParamPrecursor<'db> {
     }
 }
 
-pub(super) fn lower_kind(kind: &HirKindBound) -> Kind {
+pub(super) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
     match kind {
         HirKindBound::Mono => Kind::Star,
         HirKindBound::Shape => Kind::Shape,
@@ -1717,7 +1717,7 @@ pub(super) fn lower_kind(kind: &HirKindBound) -> Kind {
 
 /// Helper for extracting a lowered kind from a slice of HIR `TypeBound`s.
 /// Returns the first kind bound if present.
-pub(crate) fn lower_kind_in_bounds<'db>(bounds: &[TypeBound<'db>]) -> Option<Kind> {
+pub(crate) fn lower_kind_in_bounds<'db>(bounds: &[TypeBound<'db>]) -> Option<Kind<'db>> {
     for bound in bounds {
         if let TypeBound::Kind(Partial::Present(k)) = bound {
             return Some(lower_kind(k));
