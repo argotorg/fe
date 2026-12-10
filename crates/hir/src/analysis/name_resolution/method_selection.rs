@@ -852,21 +852,15 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let mut table = UnificationTable::new(self.db);
         // Seed the table with receiver's canonical variables so that subsequent
         // canonicalization can safely probe them.
-        let _ = self.receiver.canonical().extract_identity(&mut table);
+        let receiver_ty = self.receiver.canonical().extract_identity(&mut table);
 
-        // If the receiver is a type parameter (e.g. `D` in `fn f<D: Trait>(d: D)`),
-        // prefer preserving any trait arguments coming from bounds rather than
-        // introducing fresh inference vars. Otherwise, unconstrained trait args
-        // can trigger spurious "type annotation needed" diagnostics on method calls
-        // whose signatures don't mention those args (e.g. `AbiDecoder<A>::read_word`).
-        let receiver_is_ty_param = receiver_is_ty_param_like(self.db, self.receiver.original());
-
+        // `inst` comes from an in-scope assumption (or an intrinsic callable
+        // shape), so its `TyParam`s are rigid outer parameters of the enclosing
+        // scope rather than universally quantified impl parameters. Preserve
+        // them across all receiver forms, and unify `self_ty` against
+        // `receiver_ty` so any inference variables in `receiver_ty` (such as
+        // `Option::None`) bind to the assumption's `Self` type.
         let query = CanonicalGoalQuery::new(self.db, inst, self.assumptions);
-        let inst = if receiver_is_ty_param {
-            inst
-        } else {
-            table.instantiate_with_fresh_vars(inst)
-        };
 
         match is_goal_query_satisfiable(
             self.db,
@@ -874,16 +868,13 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             &query,
         ) {
             GoalSatisfiability::Satisfied(solution) => {
-                // Map back the solution to the current context.
+                // Map back the solution to the current context without erasing
+                // rigid outer type parameters.
                 let solution = query.extract_solution(&mut table, solution).inst;
-                // Replace TyParams in the solved instance with fresh inference vars so
-                // downstream unification can bind them (e.g., T = u32). For receiver type
-                // parameters, keep the bound's args intact.
-                let solution = if receiver_is_ty_param {
-                    solution
-                } else {
-                    table.instantiate_with_fresh_vars(solution)
-                };
+                let sol_self_ty = table.instantiate_to_term(solution.self_ty(self.db));
+                let receiver_term = table.instantiate_to_term(receiver_ty);
+                let _ = table.unify(sol_self_ty, receiver_term);
+                let solution = solution.fold_with(self.db, &mut table);
 
                 MethodCandidate::TraitMethod(TraitMethodCand::new(
                     self.receiver
@@ -895,6 +886,11 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             GoalSatisfiability::NeedsConfirmation { .. }
             | GoalSatisfiability::ContainsInvalid
             | GoalSatisfiability::UnSat(_) => {
+                let inst_self_ty = table.instantiate_to_term(inst.self_ty(self.db));
+                let receiver_term = table.instantiate_to_term(receiver_ty);
+                let _ = table.unify(inst_self_ty, receiver_term);
+                let inst = inst.fold_with(self.db, &mut table);
+
                 MethodCandidate::NeedsConfirmation(TraitMethodCand::new(
                     self.receiver
                         .canonicalize_solution(self.db, &mut table, inst),

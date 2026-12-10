@@ -136,16 +136,43 @@ fn assumption_answers<'db>(
     scope: ScopeId<'db>,
     assumptions: super::PredicateListId<'db>,
 ) -> bool {
-    (!goal.is_mut(db) || assumption.is_mut(db))
-        && unify_trait_inst_with_normalized_assoc_bindings(
-            db,
-            table,
-            assumption,
-            goal,
-            scope,
-            assumptions,
-        )
-        .is_ok()
+    if assumption.def(db) != goal.def(db) || (goal.is_mut(db) && !assumption.is_mut(db)) {
+        return false;
+    }
+    let mut trial = table.clone();
+    if unify_trait_inst_with_normalized_assoc_bindings(
+        db,
+        &mut trial,
+        assumption,
+        goal,
+        scope,
+        assumptions,
+    )
+    .is_ok()
+    {
+        *table = trial;
+        return true;
+    }
+    let normalized_assumption =
+        normalize_trait_inst_preserving_validity(db, assumption, scope, assumptions);
+    if normalized_assumption == assumption {
+        return false;
+    }
+    let mut trial = table.clone();
+    if unify_trait_inst_with_normalized_assoc_bindings(
+        db,
+        &mut trial,
+        normalized_assumption,
+        goal,
+        scope,
+        assumptions,
+    )
+    .is_ok()
+    {
+        *table = trial;
+        return true;
+    }
+    false
 }
 
 /// The position, in `solve_cx`'s extended assumption list, of the first
