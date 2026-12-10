@@ -1,0 +1,161 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/qualified_call_self_kind_mismatch.fe
+---
+error[2-0002]: `Unknown` is not found
+    ┌─ qualified_call_self_kind_mismatch.fe:129:6
+    │
+129 │     <Unknown as Tag>::v()
+    │      ^^^^^^^ `Unknown` is not found
+
+error[2-0010]: no method named `v` found for struct `Opt`
+   ┌─ qualified_call_self_kind_mismatch.fe:87:10
+   │
+87 │     Opt::v()
+   │          ^ method not found in `Opt`
+
+error[2-0010]: no method named `m` found for struct `Opt`
+   ┌─ qualified_call_self_kind_mismatch.fe:91:7
+   │
+91 │     x.m()
+   │       ^ method not found in `Opt`
+
+error[2-0010]: no method named `hv` found for u8 `u8`
+   ┌─ qualified_call_self_kind_mismatch.fe:95:9
+   │
+95 │     u8::hv()
+   │         ^^ method not found in `u8`
+
+error[2-0010]: no method named `v` found for T `T`
+    ┌─ qualified_call_self_kind_mismatch.fe:102:8
+    │
+102 │     T::v()
+    │        ^ method not found in `T`
+
+error[2-0010]: no method named `v` found for T `T`
+    ┌─ qualified_call_self_kind_mismatch.fe:106:8
+    │
+106 │     T::v()
+    │        ^ method not found in `T`
+
+error[2-0010]: no method named `hv` found for T `T`
+    ┌─ qualified_call_self_kind_mismatch.fe:110:8
+    │
+110 │     T::hv()
+    │        ^^ method not found in `T`
+
+error[2-0010]: no method named `hv` found for Self `Self`
+    ┌─ qualified_call_self_kind_mismatch.fe:115:15
+    │
+115 │         Self::hv()
+    │               ^^ method not found in `Self`
+
+error[2-0010]: no method named `hv` found for X::Out `X::Out`
+    ┌─ qualified_call_self_kind_mismatch.fe:124:13
+    │
+124 │     X::Out::hv()
+    │             ^^ method not found in `X::Out`
+
+error[2-0012]: invalid type argument kind for `Tag`
+   ┌─ qualified_call_self_kind_mismatch.fe:53:13
+   │
+53 │     <Opt as Tag>::v()
+   │             ^^^ expected `*` kind, but `Opt` has `(* -> *)` kind
+
+error[2-0012]: invalid type argument kind for `Tag`
+   ┌─ qualified_call_self_kind_mismatch.fe:57:21
+   │
+57 │     let _ = <Opt as Tag>::v
+   │                     ^^^ expected `*` kind, but `Opt` has `(* -> *)` kind
+
+error[2-0012]: invalid type argument kind for `Tag`
+   ┌─ qualified_call_self_kind_mismatch.fe:61:13
+   │
+61 │     <Opt as Tag>::m(x)
+   │             ^^^ expected `*` kind, but `Opt` has `(* -> *)` kind
+
+error[2-0012]: invalid type argument kind for `Tag`
+   ┌─ qualified_call_self_kind_mismatch.fe:65:13
+   │
+65 │     <Opt as Tag>::C
+   │             ^^^ expected `*` kind, but `Opt` has `(* -> *)` kind
+
+error[2-0012]: invalid type argument kind for `Tag`
+   ┌─ qualified_call_self_kind_mismatch.fe:68:33
+   │
+68 │ fn qual_assoc_type(_ x: <Opt as Tag>::Item) {}
+   │                                 ^^^ expected `*` kind, but `Opt` has `(* -> *)` kind
+
+error[2-0012]: invalid type argument kind for `Hkt`
+   ┌─ qualified_call_self_kind_mismatch.fe:71:12
+   │
+71 │     <u8 as Hkt>::hv()
+   │            ^^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[2-0012]: invalid type argument kind for `Tag`
+   ┌─ qualified_call_self_kind_mismatch.fe:75:11
+   │
+75 │     <T as Tag>::v()
+   │           ^^^ expected `*` kind, but `T` has `(* -> *)` kind
+
+error[2-0012]: invalid type argument kind for `Tag`
+   ┌─ qualified_call_self_kind_mismatch.fe:79:14
+   │
+79 │     <T::S as Tag>::v()
+   │              ^^^ expected `*` kind, but `T::S` has `shape` kind
+
+error[2-0012]: invalid type argument kind for `Tag`
+   ┌─ qualified_call_self_kind_mismatch.fe:82:34
+   │
+82 │ const CONST_QUAL: u256 = <Opt as Tag>::v()
+   │                                  ^^^ expected `*` kind, but `Opt` has `(* -> *)` kind
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ qualified_call_self_kind_mismatch.fe:29:10
+   │
+29 │     fn m(self) -> u256 {
+   │          ^^^^ expected `*` kind here
+
+error[6-0002]: given trait argument kind mismatch
+   ┌─ qualified_call_self_kind_mismatch.fe:23:6
+   │
+23 │ impl Tag for Opt {
+   │      ^^^ expected `*` kind, but `Opt` has `(* -> *)` kind
+
+error[6-0002]: given trait argument kind mismatch
+   ┌─ qualified_call_self_kind_mismatch.fe:34:6
+   │
+34 │ impl Hkt for u8 {
+   │      ^^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ qualified_call_self_kind_mismatch.fe:100:8
+    │
+100 │     T: Tag,
+    │        ^^^ expected `*` kind, but `T` has `(* -> *)` kind
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ qualified_call_self_kind_mismatch.fe:105:36
+    │
+105 │ fn bound_inline_call<T: (* -> *) + Tag>() -> u256 {
+    │                                    ^^^ expected `*` kind, but `T` has `(* -> *)` kind
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ qualified_call_self_kind_mismatch.fe:109:25
+    │
+109 │ fn bound_star_on_hkt<T: Hkt>() -> u256 {
+    │                         ^^^ expected `(* -> *)` kind, but `T` has `*` kind
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ qualified_call_self_kind_mismatch.fe:113:12
+    │
+113 │ trait Sub: Hkt {
+    │            ^^^ expected `(* -> *)` kind, but `Self` has `*` kind
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ qualified_call_self_kind_mismatch.fe:120:15
+    │
+120 │     type Out: Hkt
+    │               ^^^ expected `(* -> *)` kind, but `Self::Out` has `*` kind

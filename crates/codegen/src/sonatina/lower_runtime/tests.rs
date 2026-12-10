@@ -49,7 +49,7 @@ use sonatina_ir::ir_writer::ModuleWriter;
 use sonatina_ir::{builder::ModuleBuilder, isa::Isa, module::ModuleCtx};
 use url::Url;
 
-use super::{FunctionLowerer, ModuleLowerer, NativePanics};
+use super::{FunctionLowerer, ModuleLowerer, NativePanics, fe_module_ctx};
 use crate::{
     OptLevel,
     sonatina::{create_evm_isa, emit_runtime_module_sonatina_bytecode_with_options},
@@ -415,7 +415,7 @@ fn deploy_with_body<'db>(
     let isa = create_evm_isa();
     let mut lowerer = ModuleLowerer::new(
         db,
-        ModuleBuilder::new(ModuleCtx::new(&isa)),
+        ModuleBuilder::new(fe_module_ctx(&isa)),
         isa.inst_set(),
         &package,
         &[],
@@ -1009,7 +1009,7 @@ pub contract UninhabitedContract {
     let isa = create_evm_isa();
     let mut lowerer = ModuleLowerer::new(
         &db,
-        ModuleBuilder::new(ModuleCtx::new(&isa)),
+        ModuleBuilder::new(fe_module_ctx(&isa)),
         isa.inst_set(),
         &package,
         &[],
@@ -1078,7 +1078,7 @@ pub contract UninhabitedContract {
     for opt in [OptLevel::O0, OptLevel::O2] {
         let mut lowerer = ModuleLowerer::new(
             &db,
-            ModuleBuilder::new(ModuleCtx::new(&isa)),
+            ModuleBuilder::new(fe_module_ctx(&isa)),
             isa.inst_set(),
             &package,
             &[],
@@ -1188,7 +1188,7 @@ pub contract Contract {
     let isa = create_evm_isa();
     let mut lowerer = ModuleLowerer::new(
         &db,
-        ModuleBuilder::new(ModuleCtx::new(&isa)),
+        ModuleBuilder::new(fe_module_ctx(&isa)),
         isa.inst_set(),
         &package,
         &[],
@@ -1202,10 +1202,7 @@ pub contract Contract {
     lowerer.declare_objects().unwrap();
     let (module, _) = lowerer.finish();
 
-    let report = verify_module(
-        &module,
-        &VerifierConfig::for_level(VerificationLevel::Full).with_evm_fixed_memory_limit(0x40),
-    );
+    let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
     assert!(report.is_ok(), "Sonatina verification failed:\n{report:?}");
 
     let mut saw_return_code = false;
@@ -1245,7 +1242,7 @@ pub contract Contract {
     for opt in [OptLevel::O0, OptLevel::O2] {
         let mut lowerer = ModuleLowerer::new(
             &db,
-            ModuleBuilder::new(ModuleCtx::new(&isa)),
+            ModuleBuilder::new(fe_module_ctx(&isa)),
             isa.inst_set(),
             &package,
             &[],
@@ -1311,7 +1308,7 @@ pub contract Adder {
     let attributed_insts = |origins| {
         let mut lowerer = ModuleLowerer::new(
             &db,
-            ModuleBuilder::new(ModuleCtx::new(&isa)),
+            ModuleBuilder::new(fe_module_ctx(&isa)),
             isa.inst_set(),
             &package,
             &[],

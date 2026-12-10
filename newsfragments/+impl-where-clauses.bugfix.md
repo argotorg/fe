@@ -1,0 +1,1 @@
+`where` clauses on inherent `impl` and `impl Trait` declarations are now validated for kind bounds, trait bounds, subject types, and associated shape modes, including when an `impl Trait` header fails to lower.

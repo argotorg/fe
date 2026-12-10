@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/method_infer_by_constraints.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {i64};
 type @layout_1 = {i64, i64};

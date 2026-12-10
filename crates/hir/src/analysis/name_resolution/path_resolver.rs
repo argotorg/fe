@@ -1365,6 +1365,16 @@ fn resolve_segment<'db>(
                         PathResErrorKind::QualifiedTypeTrait(Box::new(Ok(res))),
                         trait_path,
                     ),
+                    TraitRefLowerError::SelfKindMismatch { expected, actual } => PathResError::new(
+                        PathResErrorKind::QualifiedTypeTrait(Box::new(Err(PathResError::new(
+                            PathResErrorKind::ArgKindMisMatch {
+                                expected,
+                                given: actual,
+                            },
+                            trait_path,
+                        )))),
+                        path,
+                    ),
                     TraitRefLowerError::Cycle => PathResError::new(
                         PathResErrorKind::InfiniteBoundRecursion {
                             context: "qualified trait reference",

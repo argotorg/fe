@@ -4521,10 +4521,6 @@ pub(crate) enum ImplTraitLowerError<'db> {
         primary: ImplTrait<'db>,
         conflict: ImplTrait<'db>,
     },
-    KindMismatch {
-        expected: Kind,
-        actual: TyId<'db>,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4634,17 +4630,6 @@ impl<'db> ImplTrait<'db> {
                     conflict: self,
                 });
             }
-        }
-
-        // Kind check
-        let expected_kind = implementor.trait_def(db).self_param(db).kind(db);
-
-        let self_ty = self.ty(db);
-        if self_ty.kind(db) != expected_kind {
-            return Err(ImplTraitLowerError::KindMismatch {
-                expected: expected_kind.clone(),
-                actual: implementor.self_ty(db),
-            });
         }
 
         Ok(implementor)
@@ -5083,6 +5068,16 @@ impl<'db> ImplTrait<'db> {
                                 );
                             }
                         }
+                        TraitRefLowerError::SelfKindMismatch { expected, actual } => {
+                            diags.push(
+                                TraitConstraintDiag::TraitArgKindMismatch {
+                                    span: self.span().trait_ref(),
+                                    expected,
+                                    actual,
+                                }
+                                .into(),
+                            );
+                        }
                         TraitRefLowerError::Cycle => {
                             diags.push(TraitLowerDiag::CyclicTraitRef(self).into());
                         }
@@ -5119,16 +5114,6 @@ impl<'db> ImplTrait<'db> {
                                 .into(),
                             );
                         }
-                    }
-                    ImplTraitLowerError::KindMismatch { expected, actual } => {
-                        diags.push(
-                            TraitConstraintDiag::TraitArgKindMismatch {
-                                span: self.span().trait_ref(),
-                                expected,
-                                actual,
-                            }
-                            .into(),
-                        );
                     }
                 }
                 (None, diags)
@@ -5648,6 +5633,27 @@ impl<'db> TraitAssocTypeView<'db> {
             .collect();
         idxs.into_iter()
             .map(move |idx| AssocTypeBoundView { owner: self, idx })
+    }
+
+    /// Iterate written kind bounds with their positions in the associated type's bound list.
+    ///
+    /// Associated `shape` declarations carry a synthetic `KindBound::Shape` with no AST bound
+    /// list and are excluded so every emitted diagnostic has a source span.
+    pub(crate) fn kind_bounds(
+        self,
+        db: &'db dyn HirDb,
+    ) -> impl Iterator<Item = (usize, Kind)> + 'db {
+        self.bounds_raw(db)
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, bound)| match bound {
+                TypeBound::Kind(crate::hir_def::Partial::Present(kb))
+                    if !matches!(kb, crate::hir_def::KindBound::Shape) =>
+                {
+                    Some((idx, lower_hir_kind_local(kb)))
+                }
+                _ => None,
+            })
     }
 }
 

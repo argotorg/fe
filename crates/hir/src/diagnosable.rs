@@ -125,6 +125,14 @@ fn trait_bound_lowering_diag<'db>(
             let ident = trait_ref.path(db).to_opt()?.ident(db).to_opt()?;
             Some(PathResDiag::ExpectedTrait(span.path().into(), ident, res.kind_name()).into())
         }
+        TraitRefLowerError::SelfKindMismatch { expected, actual } => Some(
+            TraitConstraintDiag::TraitArgKindMismatch {
+                span,
+                expected,
+                actual,
+            }
+            .into(),
+        ),
         TraitRefLowerError::Cycle => Some(cyclic_trait_ref_diag(span.path().into(), context)),
         TraitRefLowerError::UnsafeLocalBoundBlanketImpl | TraitRefLowerError::Ignored => None,
     }
@@ -188,8 +196,8 @@ impl<'db> WherePredicateView<'db> {
             return Some(TraitConstraintDiag::ConstTyBound(span, subject).into());
         }
 
-        // An impl's where clause may bound a concrete type: it decides where
-        // the impl applies.
+        // An impl's where clause may bound a concrete type to decide when the
+        // impl applies.
         if !subject.has_invalid(db)
             && !subject.has_param(db)
             && !subject.has_projection(db)
@@ -245,18 +253,6 @@ impl<'db> WherePredicateBoundView<'db> {
                 out.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
             }
             Ok(inst) => {
-                let expected = inst.def(db).self_param(db).kind(db);
-                if !expected.does_match(subject.kind(db)) {
-                    out.push(
-                        TraitConstraintDiag::TraitArgKindMismatch {
-                            span: span.clone(),
-                            expected: expected.clone(),
-                            actual: subject,
-                        }
-                        .into(),
-                    );
-                }
-
                 // A bound on an associated type of a parameter is the caller's
                 // to prove. Its subject, as any written type, has its bounds
                 // checked with the item's written types.
@@ -789,6 +785,20 @@ impl<'db> Trait<'db> {
                 continue;
             };
             let subject = TyId::assoc_ty(db, formal, name);
+            let actual_kind = subject.kind(db);
+            for (idx, expected) in assoc.kind_bounds(db) {
+                if !actual_kind.does_match(&expected) {
+                    let span = assoc.span().bounds().bound(idx).kind_bound();
+                    diags.push(
+                        TyLowerDiag::InconsistentKindBound {
+                            span: span.into(),
+                            ty: subject,
+                            bound: expected,
+                        }
+                        .into(),
+                    );
+                }
+            }
             for bound in assoc.bounds(db) {
                 let bound_span = assoc.span().bounds().bound(bound.index());
                 // A trait has no mode for a `mut?` bound to be at.
@@ -812,6 +822,10 @@ impl<'db> Trait<'db> {
                     assumptions,
                     Some(self_ty),
                 ) {
+                    // A bound gives an associated shape no mode.
+                    Ok(inst) if ty::shape::names_shape_without_mode(db, &inst) => {
+                        diags.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
+                    }
                     // The arguments a bound passes, and the bound trait's
                     // requirements on them, must hold; its requirements on
                     // the associated type fall to the impls that define it.
@@ -907,18 +921,6 @@ impl<'db> Trait<'db> {
                     continue;
                 }
             };
-
-            let expected = inst.def(db).self_param(db).kind(db);
-            if !expected.does_match(self_ty.kind(db)) {
-                diags.push(
-                    TraitConstraintDiag::TraitArgKindMismatch {
-                        span: view.span(),
-                        expected: expected.clone(),
-                        actual: self_ty,
-                    }
-                    .into(),
-                );
-            }
 
             match check_trait_requirements(
                 db,
@@ -2399,18 +2401,6 @@ impl<'db> GenericParamOwner<'db> {
                         out.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
                     }
                     Ok(inst) => {
-                        let expected = inst.def(db).self_param(db).kind(db);
-                        if !expected.does_match(subject.kind(db)) {
-                            out.push(
-                                TraitConstraintDiag::TraitArgKindMismatch {
-                                    span: span.clone(),
-                                    expected: expected.clone(),
-                                    actual: subject,
-                                }
-                                .into(),
-                            );
-                        }
-
                         if inst.self_ty(db).contains_assoc_ty_of_param(db) {
                             continue;
                         }

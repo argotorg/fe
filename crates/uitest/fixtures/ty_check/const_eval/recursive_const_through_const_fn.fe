@@ -1,0 +1,67 @@
+// A constant whose value calls a const fn that names the constant is
+// recursive. Admitting the const fn's body evaluates the constant, which runs
+// the const fn again.
+const fn plus_one() -> usize {
+    DIRECT + 1
+}
+
+const DIRECT: usize = plus_one()
+
+const fn generic<T>() -> usize {
+    GENERIC + 1
+}
+
+const GENERIC: usize = generic<u8>()
+
+const fn with_param<const K: usize>() -> usize {
+    K + WITH_PARAM
+}
+
+const WITH_PARAM: usize = with_param<1>()
+
+const fn outer() -> usize {
+    inner() + 1
+}
+
+const fn inner() -> usize {
+    THROUGH_TWO
+}
+
+const THROUGH_TWO: usize = outer()
+
+const fn taken(_ b: bool) -> usize {
+    if b { TAKEN } else { 1 }
+}
+
+const TAKEN: usize = taken(true)
+
+struct Methods {}
+
+impl Methods {
+    const fn method() -> usize {
+        METHOD + 1
+    }
+
+    const ASSOC: usize = Methods::assoc()
+
+    const fn assoc() -> usize {
+        Methods::ASSOC + 1
+    }
+}
+
+const METHOD: usize = Methods::method()
+
+const fn ping() -> usize {
+    PONG + 1
+}
+
+const fn pong() -> usize {
+    PING + 1
+}
+
+const PING: usize = ping()
+const PONG: usize = pong()
+
+fn runtime() -> usize {
+    DIRECT + plus_one()
+}
