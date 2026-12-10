@@ -5,6 +5,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/cast_u8_usize_cmp.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 global private const [i8; 8] $const_region_0 = [1, 2, 3, 4, 5, 6, 7, 8];
 

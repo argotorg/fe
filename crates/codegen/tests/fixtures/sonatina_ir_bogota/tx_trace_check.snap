@@ -5,6 +5,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/sonatina_ir_bogota/tx_trace_check.fe
 ---
 target = "evm-ethereum-bogota"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {i256};
 type @layout_1 = {i256, i256, i256};

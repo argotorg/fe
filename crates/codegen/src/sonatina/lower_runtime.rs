@@ -187,6 +187,17 @@ define_lowering_inst_set!(
 /// small, and smaller when the words are mostly zeros.
 const MIN_CODE_COPY_BYTES: usize = 96;
 
+fn runtime_module_builder(isa: &impl Isa) -> ModuleBuilder {
+    let ctx = ModuleCtx::new(isa);
+    let ctx = match ctx.triple.architecture {
+        // The init ABI hands off the immutable pointer at 0x00, and a panic
+        // payload uses bytes through 0x23. Sonatina owns slots at 0x40 and 0x80.
+        Architecture::Evm => ctx.with_evm_fixed_memory_limit(0x40),
+        _ => ctx,
+    };
+    ModuleBuilder::new(ctx)
+}
+
 pub(super) fn compile_runtime_package_sonatina(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
@@ -215,7 +226,7 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
     origins: bool,
 ) -> Result<Module, LowerError> {
     let isa = super::create_evm_isa(db.compilation_settings().evm_target(db).version());
-    let builder = ModuleBuilder::new(ModuleCtx::new(&isa));
+    let builder = runtime_module_builder(&isa);
     let mut lowerer = ModuleLowerer::new(
         db,
         builder,
@@ -351,7 +362,7 @@ where
     I: Isa,
     I::InstSet: LoweringInstSet,
 {
-    let builder = ModuleBuilder::new(ModuleCtx::new(isa));
+    let builder = runtime_module_builder(isa);
     let mut lowerer = ModuleLowerer::new(
         db,
         builder,
