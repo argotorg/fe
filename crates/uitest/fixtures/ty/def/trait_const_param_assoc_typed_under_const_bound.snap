@@ -1,0 +1,6 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/trait_const_param_assoc_typed_under_const_bound.fe
+---
+

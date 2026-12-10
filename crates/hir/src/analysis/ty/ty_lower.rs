@@ -787,9 +787,16 @@ fn evaluate_params_precursor_cycle_initial<'db>(
     _: salsa::Id,
     set: GenericParamTypeSet<'db>,
 ) -> Vec<TyId<'db>> {
+    // Preserve parameter identities so substitutions can match their slots.
+    // A const parameter keeps its slot while its declared type is unknown.
     set.params_precursor(db)
         .iter()
-        .map(|_| TyId::invalid(db, InvalidCause::Other))
+        .enumerate()
+        .map(|(i, p)| {
+            p.evaluate_with(db, set.scope(db), i, set.offset_to_explicit(db), || {
+                TyId::invalid(db, InvalidCause::CycleRecovery)
+            })
+        })
         .collect()
 }
 
@@ -1564,6 +1571,21 @@ impl<'db> TyParamPrecursor<'db> {
         lowered_idx: usize,
         explicit_offset: usize,
     ) -> TyId<'db> {
+        self.evaluate_with(db, scope, lowered_idx, explicit_offset, || {
+            self.declared_const_ty(db, scope)
+                .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other))
+        })
+    }
+
+    /// The parameter, with `const_ty` giving the type of a const parameter.
+    fn evaluate_with(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        lowered_idx: usize,
+        explicit_offset: usize,
+        const_ty: impl FnOnce() -> TyId<'db>,
+    ) -> TyId<'db> {
         let Partial::Present(name) = self.name else {
             return TyId::invalid(db, InvalidCause::Other);
         };
@@ -1597,10 +1619,7 @@ impl<'db> TyParamPrecursor<'db> {
                     scope,
                     lowered_idx.checked_sub(explicit_offset),
                 );
-                let ty = self
-                    .declared_const_ty(db, scope)
-                    .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other));
-                let const_ty = ConstTyId::new(db, ConstTyData::TyParam(param, ty));
+                let const_ty = ConstTyId::new(db, ConstTyData::TyParam(param, const_ty()));
                 TyId::new(db, TyData::ConstTy(const_ty))
             }
             Variant::Const(None) => TyId::invalid(db, InvalidCause::Other),
