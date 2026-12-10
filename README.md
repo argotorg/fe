@@ -49,6 +49,8 @@ For optimized tests with debug assertions enabled, use
 `cargo nextest run --cargo-profile test-release --workspace`. CI and `make test`
 use this optimized profile too.
 
+Run `make test-symbolic` for the [core and std symbolic properties](tests/symbolic/README.md).
+
 Snapshot tests use [`insta`](https://insta.rs/):
 
 ```bash

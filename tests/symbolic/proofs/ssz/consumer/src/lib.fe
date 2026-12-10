@@ -1,0 +1,15 @@
+use std::abi::sol
+use std::evm::ssz::u64_chunk
+
+msg DepositData {
+    #[selector = sol("amountChunk(uint64)")]
+    AmountChunk { amount_gwei: u64 } -> u256,
+}
+
+pub contract DepositAmount {
+    recv DepositData {
+        AmountChunk { amount_gwei } -> u256 {
+            u64_chunk(amount_gwei)
+        }
+    }
+}

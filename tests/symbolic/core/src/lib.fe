@@ -1,0 +1,53 @@
+use core::fixed::Wad
+use core::sort::lower_bound
+use std::abi::sol
+use std::evm::effects::assert
+
+msg CoreChecks {
+    #[selector = sol("checkLowerBound(uint8,uint8,uint8,uint8,uint8)")]
+    LowerBound { a: u8, b: u8, c: u8, d: u8, needle: u8 } -> bool,
+
+    #[selector = sol("checkRescale(uint256)")]
+    Rescale { raw: u256 } -> bool,
+}
+
+pub contract CoreProperties {
+    recv CoreChecks {
+        LowerBound { a, b, c, d, needle } -> bool {
+            if a <= b && b <= c && c <= d {
+                let values: [u8; 4] = [a, b, c, d]
+                let expected: usize = if a >= needle {
+                    0
+                } else if b >= needle {
+                    1
+                } else if c >= needle {
+                    2
+                } else if d >= needle { 3 } else { 4 }
+                assert(lower_bound(values, needle) == expected)
+            }
+            true
+        }
+
+        Rescale { raw } -> bool {
+            let source = Wad::from_raw(raw)
+            let floor = raw / 1_000_000_000_000
+            let remainder = raw % 1_000_000_000_000
+            assert(source.rescale<6>().raw() == floor)
+            let ceiling = if remainder == 0 { floor } else { floor + 1 }
+            assert(source.rescale_up<6>().raw() == ceiling)
+            true
+        }
+    }
+}
+
+// The same ABI lets HEVM check that every valid call returns successfully.
+pub contract CoreExpected {
+    recv CoreChecks {
+        LowerBound { .. } -> bool {
+            true
+        }
+        Rescale { .. } -> bool {
+            true
+        }
+    }
+}
