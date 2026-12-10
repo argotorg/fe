@@ -56,6 +56,8 @@ pub enum ColorChoice {
 pub enum BuildEmit {
     Bytecode,
     RuntimeBytecode,
+    /// Geas source for the contract's deployment bytecode (`<Contract>.geas`).
+    Geas,
     Ir,
     Abi,
     Metadata,

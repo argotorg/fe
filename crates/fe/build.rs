@@ -1,5 +1,5 @@
 use std::{
-    env,
+    env, fs,
     path::{Path, PathBuf},
 };
 
@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FE_GIT_HASH");
 
     emit_native_host_cfg();
+    emit_sonatina_revision();
 
     let repo = git_repo();
     if let Some(repo) = &repo {
@@ -59,6 +60,40 @@ fn emit_native_host_cfg() {
 
 fn repo_head_commit(repo: Option<&gix::Repository>) -> Option<String> {
     Some(repo?.head_id().ok()?.to_string())
+}
+
+fn emit_sonatina_revision() {
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let Some(lockfile) = [
+        manifest_dir.join("Cargo.lock"),
+        manifest_dir.join("../../Cargo.lock"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file()) else {
+        return;
+    };
+    emit_rerun_path(&lockfile);
+    let Ok(lock) = fs::read_to_string(lockfile) else {
+        return;
+    };
+    if let Some(revision) = lock
+        .split("[[package]]")
+        .find(|package| {
+            package
+                .lines()
+                .any(|line| line == "name = \"sonatina-codegen\"")
+        })
+        .and_then(|package| {
+            package.lines().find_map(|line| {
+                let source = line.strip_prefix("source = \"git+")?.strip_suffix('"')?;
+                let (_, revision) = source.rsplit_once('#')?;
+                (revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .then_some(revision)
+            })
+        })
+    {
+        println!("cargo:rustc-env=FE_SONATINA_REV={revision}");
+    }
 }
 
 fn git_repo() -> Option<gix::Repository> {

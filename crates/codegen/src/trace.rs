@@ -1516,6 +1516,7 @@ mod tests {
                 SonatinaContractBytecode {
                     deploy: Vec::new(),
                     runtime: vec![0x00],
+                    deploy_geas: None,
                     deploy_observability: None,
                     runtime_observability: Some(observability),
                 },
@@ -1560,6 +1561,7 @@ mod tests {
             SonatinaContractBytecode {
                 deploy: vec![0x5f, 0xf3, 0x60, 0x01],
                 runtime: vec![0x5f],
+                deploy_geas: None,
                 deploy_observability: Some(creation_observability),
                 runtime_observability: None,
             },

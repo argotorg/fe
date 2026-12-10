@@ -348,6 +348,7 @@ mod tests {
         SonatinaContractBytecode {
             deploy,
             runtime,
+            deploy_geas: None,
             deploy_observability,
             runtime_observability,
         }
