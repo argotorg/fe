@@ -6609,13 +6609,47 @@ impl DiagnosticVoucher for ImplDiag<'_> {
                 trait_m,
                 impl_m,
                 param_idx,
+                expected_const_ty,
+                given_const_ty,
             } => {
-                let message = format_kind_mismatch(
-                    db,
-                    trait_m.explicit_params(db)[*param_idx].kind(db),
-                    None,
-                    impl_m.explicit_params(db)[*param_idx].kind(db),
-                );
+                let trait_param = trait_m.explicit_params(db)[*param_idx];
+                let impl_param = impl_m.explicit_params(db)[*param_idx];
+                let message = match (*expected_const_ty, *given_const_ty) {
+                    (None, None) => {
+                        format_kind_mismatch(db, trait_param.kind(db), None, impl_param.kind(db))
+                    }
+                    (None, Some(impl_const_ty)) => {
+                        let trait_kind = trait_param.kind(db).pretty_print(db);
+                        if impl_const_ty.has_invalid(db) {
+                            format!(
+                                "expected a type parameter of `{trait_kind}` kind, but a const parameter is given"
+                            )
+                        } else {
+                            format!(
+                                "expected a type parameter of `{trait_kind}` kind, but a const parameter of type `{}` is given",
+                                impl_const_ty.pretty_print(db),
+                            )
+                        }
+                    }
+                    (Some(trait_const_ty), None) => {
+                        let impl_kind = impl_param.kind(db).pretty_print(db);
+                        if trait_const_ty.has_invalid(db) {
+                            format!(
+                                "expected a const parameter, but a type parameter of `{impl_kind}` kind is given"
+                            )
+                        } else {
+                            format!(
+                                "expected a const parameter of type `{}`, but a type parameter of `{impl_kind}` kind is given",
+                                trait_const_ty.pretty_print(db),
+                            )
+                        }
+                    }
+                    (Some(trait_const_ty), Some(impl_const_ty)) => format!(
+                        "expected a const parameter of type `{}`, but a const parameter of type `{}` is given",
+                        trait_const_ty.pretty_print(db),
+                        impl_const_ty.pretty_print(db),
+                    ),
+                };
 
                 // Prefer to highlight the specific generic type parameter that
                 // mismatches, falling back to the whole parameter list if we

@@ -1857,6 +1857,8 @@ pub enum ImplDiag<'db> {
         trait_m: CallableDef<'db>,
         impl_m: CallableDef<'db>,
         param_idx: usize,
+        expected_const_ty: Option<TyId<'db>>,
+        given_const_ty: Option<TyId<'db>>,
     },
 
     MethodArgNumMismatch {
