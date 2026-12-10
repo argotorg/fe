@@ -1246,63 +1246,25 @@ impl<'db> TyId<'db> {
 
     /// Returns the property of the type that can be applied to the `self`.
     pub fn applicable_ty(self, db: &'db dyn HirAnalysisDb) -> Option<ApplicableTyProp<'db>> {
-        let (base, args) = self.decompose_ty_app(db);
-        if let TyData::TyBase(TyBase::Adt(adt_def)) = base.data(db) {
-            let params = adt_def.params(db);
-            if let Some(expected) = params.get(args.len()).copied() {
-                return Some(ApplicableTyProp {
-                    kind: expected.kind(db).clone(),
-                    const_ty: expected.const_ty_ty(db),
-                });
-            }
-
-            return None;
-        }
-
-        let applicable_kind = match self.kind(db) {
-            Kind::Star | Kind::Shape => return None,
-            Kind::Abs(inner) => inner.0.clone(),
-            Kind::ConstAbs(_) => Kind::Star,
-            Kind::Any => Kind::Any,
-        };
-
-        let TyData::TyBase(base) = base.data(db) else {
-            return Some(ApplicableTyProp {
-                kind: applicable_kind,
+        match self.kind(db) {
+            Kind::Star | Kind::Shape => None,
+            Kind::Abs(inner) => Some(ApplicableTyProp {
+                kind: inner.0.clone(),
                 const_ty: None,
-            });
-        };
-
-        let const_ty = match base {
-            TyBase::Func(func_def) => {
-                let params = func_def.params(db);
-                let param = params.get(args.len()).copied();
-                param.and_then(|ty| ty.const_ty_ty(db))
-            }
-
-            TyBase::Prim(PrimTy::Array) => {
-                if args.len() == 1 {
-                    Some(TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))))
-                } else {
-                    None
-                }
-            }
-
-            TyBase::Prim(PrimTy::String) => {
-                if args.is_empty() {
-                    Some(TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))))
-                } else {
-                    None
-                }
-            }
-
-            _ => None,
-        };
-
-        Some(ApplicableTyProp {
-            kind: applicable_kind,
-            const_ty,
-        })
+            }),
+            Kind::ConstAbs(inner) => Some(ApplicableTyProp {
+                kind: Kind::Star,
+                const_ty: Some(
+                    inner
+                        .0
+                        .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other)),
+                ),
+            }),
+            Kind::Any => Some(ApplicableTyProp {
+                kind: Kind::Any,
+                const_ty: None,
+            }),
+        }
     }
 
     /// Returns the number of fields for tuple types and structs
@@ -2981,37 +2943,47 @@ impl<'db> HasKind<'db> for TyBase<'db> {
 }
 
 impl<'db> HasKind<'db> for PrimTy {
-    fn kind(&self, _: &'db dyn HirAnalysisDb) -> Kind<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         match self {
-            Self::Array => (0..2).fold(Kind::Star, |acc, _| Kind::abs(Kind::Star, acc)),
+            Self::Array => {
+                let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+                Kind::abs(Kind::Star, Kind::const_abs(Some(usize_ty), Kind::Star))
+            }
             Self::Tuple(n) => (0..*n).fold(Kind::Star, |acc, _| Kind::abs(Kind::Star, acc)),
             Self::Ptr(_) => Kind::abs(Kind::Star, Kind::Star),
-            Self::String => Kind::abs(Kind::Star, Kind::Star),
+            Self::String => {
+                let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+                Kind::const_abs(Some(usize_ty), Kind::Star)
+            }
             Self::View | Self::BorrowMut | Self::BorrowRef => Kind::abs(Kind::Star, Kind::Star),
             _ => Kind::Star,
         }
     }
 }
 
+fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
+    let mut kind = Kind::Star;
+    for param in params.iter().rev() {
+        kind = if let Some(const_ty) = param.const_ty_ty(db) {
+            let const_ty = (!const_ty.has_invalid(db)).then_some(const_ty);
+            Kind::const_abs(const_ty, kind)
+        } else {
+            Kind::abs(param.kind(db).clone(), kind)
+        };
+    }
+
+    kind
+}
+
 impl<'db> HasKind<'db> for AdtDef<'db> {
     fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
-        let mut kind = Kind::Star;
-        for param in self.params(db).iter().rev() {
-            kind = Kind::abs(param.kind(db).clone(), kind);
-        }
-
-        kind
+        kind_from_params(db, self.params(db))
     }
 }
 
 impl<'db> HasKind<'db> for CallableDef<'db> {
     fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
-        let mut kind = Kind::Star;
-        for param in self.params(db).iter().rev() {
-            kind = Kind::abs(param.kind(db).clone(), kind);
-        }
-
-        kind
+        kind_from_params(db, self.params(db))
     }
 }
 
@@ -3377,6 +3349,46 @@ mod tests {
                 Some("Higher")
             ),
             None
+        );
+    }
+
+    #[test]
+    fn builtin_constructor_kinds_and_applicable_ty() {
+        let db = HirAnalysisTestDb::default();
+        let usize_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+        let u8_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U8)));
+
+        let string = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::String)));
+        assert_eq!(string.kind(&db).pretty_print(&db), "const usize -> *");
+        assert_eq!(
+            string.applicable_ty(&db),
+            Some(ApplicableTyProp {
+                kind: Kind::Star,
+                const_ty: Some(usize_ty),
+            })
+        );
+
+        let array_ctor = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Array)));
+        assert_eq!(
+            array_ctor.kind(&db).pretty_print(&db),
+            "* -> const usize -> *"
+        );
+        assert_eq!(
+            array_ctor.applicable_ty(&db),
+            Some(ApplicableTyProp {
+                kind: Kind::Star,
+                const_ty: None,
+            })
+        );
+
+        let array_u8 = TyId::array(&db, u8_ty);
+        assert_eq!(array_u8.kind(&db).pretty_print(&db), "const usize -> *");
+        assert_eq!(
+            array_u8.applicable_ty(&db),
+            Some(ApplicableTyProp {
+                kind: Kind::Star,
+                const_ty: Some(usize_ty),
+            })
         );
     }
 }
