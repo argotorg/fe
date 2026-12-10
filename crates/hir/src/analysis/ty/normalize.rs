@@ -8,7 +8,7 @@ use std::collections::hash_map::Entry;
 
 use crate::core::hir_def::{ImplTrait, scope_graph::ScopeId};
 use common::indexmap::IndexMap;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     canonical::Canonical,
@@ -56,6 +56,29 @@ where
 {
     let mut normalizer = TypeNormalizer::new(db, scope, assumptions);
     ty.fold_with(db, &mut normalizer)
+}
+
+/// Whether `projection` is defined by itself under `assumptions`, as `Out` is
+/// by `Out = (Out, u8)`: no type is one of its own parts. A shape named
+/// without a mode is one if it is at either mode.
+pub(crate) fn defined_by_itself<'db>(
+    db: &'db dyn HirAnalysisDb,
+    projection: TyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> bool {
+    let modes: &[Option<ShapeMode>] = match projection.data(db) {
+        TyData::AssocTy(assoc) if assoc.mode.is_none() && assoc.is_shape(db) => {
+            &[Some(ShapeMode::Ref), Some(ShapeMode::Mut)]
+        }
+        _ => &[None],
+    };
+    modes.iter().any(|mode| {
+        let projection = mode.map_or(projection, |mode| projection.with_shape_mode(db, mode));
+        let mut normalizer = TypeNormalizer::new(db, scope, assumptions);
+        normalizer.fold_ty(db, projection);
+        normalizer.self_defined.contains(&projection)
+    })
 }
 
 /// Apply declared associated equalities without implementation selection.
@@ -111,6 +134,25 @@ pub struct TypeNormalizer<'db> {
     /// Size of the projections resolved so far, counted against
     /// [`PROJECTION_WORK_LIMIT`].
     projection_work: usize,
+    /// The reductions in progress, outermost first.
+    open: Vec<Open<'db>>,
+    /// Reductions that ended while one further out, at this index of `open`,
+    /// was in progress and had been met again: their results hold it
+    /// unresolved, so they are not cached.
+    provisional: Vec<(usize, TyId<'db>)>,
+    /// Types left unreduced because their reduction mentions them.
+    self_defined: FxHashSet<TyId<'db>>,
+}
+
+/// A reduction in progress.
+#[derive(Clone, Copy)]
+struct Open<'db> {
+    ty: TyId<'db>,
+    /// Whether the type was met again while it was being reduced.
+    met_again: bool,
+    /// The outermost reduction met again since this one began, by its index:
+    /// this one's result depends on that one's.
+    within: Option<usize>,
 }
 
 impl<'db> TypeNormalizer<'db> {
@@ -127,7 +169,93 @@ impl<'db> TypeNormalizer<'db> {
             cache: FxHashMap::default(),
             projection_depth: 0,
             projection_work: 0,
+            open: Vec::new(),
+            provisional: Vec::new(),
+            self_defined: FxHashSet::default(),
         }
+    }
+
+    /// Starts reducing `ty`, or returns what it is known to reduce to. A type
+    /// met again while it is being reduced stays as it is there.
+    fn begin(&mut self, ty: TyId<'db>) -> Option<TyId<'db>> {
+        match self.cache.get(&ty) {
+            Some(Some(known)) => return Some(*known),
+            Some(None) => {
+                let outer = self
+                    .open
+                    .iter()
+                    .position(|open| open.ty == ty)
+                    .expect("a reduction in progress is open");
+                self.open[outer].met_again = true;
+                for open in &mut self.open[outer + 1..] {
+                    open.within = Some(open.within.map_or(outer, |within| within.min(outer)));
+                }
+                return Some(ty);
+            }
+            None => {}
+        }
+        self.cache.insert(ty, None);
+        self.open.push(Open {
+            ty,
+            met_again: false,
+            within: None,
+        });
+        None
+    }
+
+    /// Ends the reduction `begin` started, which gave `reduced` if the type
+    /// reduces at all.
+    ///
+    /// A type defined by itself, such as `Out` by `Out = (Out, u8)`, has no
+    /// normal form: each reduction would wrap it again. It stays unreduced,
+    /// as do the types its definition goes through, whichever is met first.
+    fn end(&mut self, db: &'db dyn HirAnalysisDb, reduced: Option<TyId<'db>>) -> TyId<'db> {
+        let index = self.open.len() - 1;
+        let ty = self.open[index].ty;
+        // An unreduced type still has its parts normalized, such as the self
+        // type of a projection.
+        let value = reduced.unwrap_or_else(|| ty.super_fold_with(db, self));
+        let Open {
+            met_again, within, ..
+        } = self.open.pop().expect("a reduction is open");
+        if let Some(outer) = within {
+            // The result was found with a type still being reduced left as
+            // it is, so it is not cached. If it holds one, it is part of that
+            // type's definition.
+            self.cache.remove(&ty);
+            if self.open[outer..]
+                .iter()
+                .any(|open| mentions(db, value, open.ty))
+            {
+                for (of, _) in &mut self.provisional {
+                    if *of == index {
+                        *of = outer;
+                    }
+                }
+                self.provisional.push((outer, ty));
+            } else {
+                self.provisional.retain(|(of, _)| *of != index);
+            }
+            return value;
+        }
+        let through: Vec<_> = self
+            .provisional
+            .extract_if(.., |(of, _)| *of == index)
+            .map(|(_, through)| through)
+            .collect();
+        let value = if met_again && value != ty && mentions(db, value, ty) {
+            for part in through.into_iter().chain([ty]) {
+                self.self_defined.insert(part);
+                self.cache.insert(part, Some(part));
+            }
+            // With the cycle's types settled, its parts are normalized as
+            // those of any unreduced type are.
+            ty.super_fold_with(db, self)
+        } else {
+            value
+        };
+        self.cache.insert(ty, Some(value));
+        value
     }
 
     /// Starts resolving the projection `ty`, or returns an invalid type if
@@ -150,6 +278,23 @@ impl<'db> TypeNormalizer<'db> {
             _ => Err(TyId::invalid(self.db, InvalidCause::TypeNormalizationLimit)),
         }
     }
+}
+
+/// Whether `part` is `ty` or one of the types `ty` is made of.
+fn mentions<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, part: TyId<'db>) -> bool {
+    fn search<'db>(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        part: TyId<'db>,
+        seen: &mut FxHashSet<TyId<'db>>,
+    ) -> bool {
+        ty == part
+            || (seen.insert(ty)
+                && children(db, ty)
+                    .into_iter()
+                    .any(|child| search(db, child, part, seen)))
+    }
+    search(db, ty, part, &mut FxHashSet::default())
 }
 
 /// The types `ty` is made of, one level down.
@@ -262,17 +407,11 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                 ty
             }
             TyData::AssocTy(assoc_ty) => {
-                match self.cache.entry(ty) {
-                    Entry::Occupied(entry) => match entry.get() {
-                        Some(cached) => return *cached,
-                        None => return ty, // cycle: leave unresolved
-                    },
-                    Entry::Vacant(entry) => {
-                        entry.insert(None);
-                    }
+                if let Some(known) = self.begin(ty) {
+                    return known;
                 }
-
                 if let Err(limit) = self.enter_projection(ty) {
+                    self.open.pop();
                     self.cache.insert(ty, Some(limit));
                     return limit;
                 }
@@ -287,15 +426,7 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                     }),
                 };
                 self.projection_depth -= 1;
-                if let Some(normalized) = resolved {
-                    self.cache.insert(ty, Some(normalized));
-                    return normalized;
-                }
-
-                // Not resolved; still fold internals (e.g., normalize self type)
-                let folded = ty.super_fold_with(db, self);
-                self.cache.insert(ty, Some(folded));
-                folded
+                self.end(db, resolved)
             }
             // The value or carrier type of a shape reduces once the shape is
             // known.
@@ -313,11 +444,15 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                     }
                     _ => shape,
                 };
-                match self.fold_ty(db, shape).as_shape_part(db) {
+                if let Some(known) = self.begin(ty) {
+                    return known;
+                }
+                let reduced = match self.fold_ty(db, shape).as_shape_part(db) {
                     Shape::Opaque(term) => TyId::shape_part(db, *con, term),
                     shape if *con == ShapeCon::Value => self.fold_ty(db, shape.erased_ty(db)),
                     shape => self.fold_ty(db, shape.carrier_ty(db)),
-                }
+                };
+                self.end(db, Some(reduced))
             }
             // A trait constant's use carries the bounds it was lowered under.
             // From an instantiated signature, those are the callee's bounds,

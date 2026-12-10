@@ -20,11 +20,11 @@ use crate::analysis::ty::effects::EffectKeyKind;
 use crate::analysis::ty::generic_defaults::{default_dependencies, type_default_diags};
 use crate::analysis::ty::method_cmp::{ConstraintEntailment, classify_constraint_entailment};
 use crate::analysis::ty::method_table::{MethodProbe, probe_method};
-use crate::analysis::ty::normalize::normalize_ty;
+use crate::analysis::ty::normalize::{defined_by_itself, normalize_ty};
 use crate::analysis::ty::shape::Shape;
 use crate::analysis::ty::trait_lower::lower_impl_trait;
 use crate::analysis::ty::trait_resolution::{
-    TraitSolveCx, constraint::collect_constraints, is_goal_satisfiable,
+    PredicateListId, TraitSolveCx, constraint::collect_constraints, is_goal_satisfiable,
 };
 use crate::analysis::ty::ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyData, TyId};
 use crate::analysis::ty::ty_error::{
@@ -35,12 +35,13 @@ use crate::hir_def::{
     Contract, Enum, EnumVariant, FieldParent, Func, FuncParamMode, GenericArg, GenericParam,
     GenericParamOwner, GenericParamView, IdentId, Impl, ImplTrait, ItemKind, ModeMarker, Partial,
     PathId, Struct, Trait, TypeAlias, TypeBound, VariantKind, WhereClauseOwner,
+    scope_graph::ScopeId,
 };
 use crate::span::DynLazySpan;
 
 use crate::analysis::ty::adt_def::AdtRef;
 use crate::analysis::ty::binder::Binder;
-use crate::analysis::ty::trait_def::{ImplementorId, impls_for_trait_def};
+use crate::analysis::ty::trait_def::{ImplementorId, TraitInstId, impls_for_trait_def};
 use crate::semantic::{
     EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
     VariantView, WherePredicateBoundView, WherePredicateView, assoc_ty_value_diags,
@@ -126,6 +127,30 @@ fn trait_bound_lowering_diag<'db>(
         TraitRefLowerError::Cycle => Some(cyclic_trait_ref_diag(span.path().into(), context)),
         TraitRefLowerError::UnsafeLocalBoundBlanketImpl | TraitRefLowerError::Ignored => None,
     }
+}
+
+/// Reports the associated types `inst` binds that the bounds in scope define
+/// by themselves, as `T: A<Out = (T::Out, u8)>` defines `Out`.
+fn self_defined_assoc_ty_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    inst: TraitInstId<'db>,
+    span: DynLazySpan<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Vec<TyDiagCollection<'db>> {
+    inst.assoc_type_bindings(db)
+        .keys()
+        .filter_map(|binding| {
+            let projection = inst.project_assoc_ty(db, binding.name)?;
+            Some(
+                binding
+                    .mode
+                    .map_or(projection, |mode| projection.with_shape_mode(db, mode)),
+            )
+        })
+        .filter(|&projection| defined_by_itself(db, projection, scope, assumptions))
+        .map(|projection| TraitConstraintDiag::SelfDefinedAssocTy(span.clone(), projection).into())
+        .collect()
 }
 
 impl<'db> WherePredicateView<'db> {
@@ -246,6 +271,13 @@ impl<'db> WherePredicateBoundView<'db> {
                         .into(),
                     );
                 }
+                out.extend(self_defined_assoc_ty_diags(
+                    db,
+                    inst,
+                    span.clone().into(),
+                    scope,
+                    param_env(db, owner_item),
+                ));
 
                 if inst.self_ty(db).contains_assoc_ty_of_param(db) {
                     return out;
@@ -837,6 +869,13 @@ impl<'db> Trait<'db> {
                     // requirements on them, must hold; its requirements on
                     // the associated type fall to the impls that define it.
                     Ok(inst) => {
+                        diags.extend(self_defined_assoc_ty_diags(
+                            db,
+                            inst,
+                            span.clone().into(),
+                            scope,
+                            param_env(db, self.into()),
+                        ));
                         if let WellFormedness::IllFormed { goal, subgoal } =
                             check_trait_inst_wf_without_self(db, solve_cx, inst)
                         {
@@ -940,6 +979,13 @@ impl<'db> Trait<'db> {
                     .into(),
                 );
             }
+            diags.extend(self_defined_assoc_ty_diags(
+                db,
+                inst,
+                view.span().into(),
+                scope,
+                param_env(db, self.into()),
+            ));
 
             match check_trait_inst_wf(
                 db,
@@ -1454,6 +1500,17 @@ impl<'db> ImplTrait<'db> {
                     }
                     .into(),
                 ),
+                Some(_)
+                    if let Some(projection) = implementor.trait_(db).project_assoc_ty(db, name)
+                        && defined_by_itself(
+                            db,
+                            projection,
+                            self.scope(),
+                            param_env(db, self.into()),
+                        ) =>
+                {
+                    diags.push(TraitConstraintDiag::SelfDefinedAssocTy(primary, projection).into())
+                }
                 Some(_) => {}
             }
         }
@@ -1470,6 +1527,20 @@ impl<'db> ImplTrait<'db> {
                         trait_: trait_hir,
                     }
                     .into(),
+                );
+            }
+            // A default the impl takes over is the impl's definition.
+            if has_default
+                && !self
+                    .types(db)
+                    .iter()
+                    .any(|written| written.name.to_opt() == Some(name))
+                && let Some(projection) = implementor.trait_(db).project_assoc_ty(db, name)
+                && defined_by_itself(db, projection, self.scope(), param_env(db, self.into()))
+            {
+                diags.push(
+                    TraitConstraintDiag::SelfDefinedAssocTy(self.span().ty().into(), projection)
+                        .into(),
                 );
             }
         }
@@ -2417,6 +2488,14 @@ impl<'db> GenericParamOwner<'db> {
                                 .into(),
                             );
                         }
+
+                        out.extend(self_defined_assoc_ty_diags(
+                            db,
+                            inst,
+                            span.clone().into(),
+                            scope,
+                            param_env(db, self.into()),
+                        ));
 
                         if inst.self_ty(db).contains_assoc_ty_of_param(db) {
                             continue;
