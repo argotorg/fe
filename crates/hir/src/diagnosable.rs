@@ -1720,9 +1720,9 @@ impl<'db> ImplTrait<'db> {
                 )
             });
             if !errors.is_empty()
-                || impl_const
-                    .hir_ty(db)
-                    .is_some_and(|hir_ty| written_type_bounds(db, self.into()).is_ill_formed(hir_ty))
+                || impl_const.hir_ty(db).is_some_and(|hir_ty| {
+                    written_type_bounds(db, self.into()).is_ill_formed(hir_ty)
+                })
             {
                 diags.extend(errors);
                 continue;

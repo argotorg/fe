@@ -1855,8 +1855,8 @@ fn collect_written<'db>(
     use crate::visitor::{
         Visitor, VisitorCtxt,
         prelude::{
-            LazyBodySpan, LazyExprSpan, LazyGenericArgSpan, LazyItemSpan, LazyPathSpan, LazyStmtSpan,
-            LazyTraitRefSpan,
+            LazyBodySpan, LazyExprSpan, LazyGenericArgSpan, LazyItemSpan, LazyPathSpan,
+            LazyStmtSpan, LazyTraitRefSpan,
         },
         walk_body, walk_expr, walk_generic_arg, walk_item, walk_path, walk_stmt, walk_trait_ref,
         walk_type,
@@ -1935,14 +1935,9 @@ fn collect_written<'db>(
             let scope = ctxt.scope();
             let ty_span = ctxt.span();
             let span = ty_span.clone().map(Into::into);
-            self.written_type(
-                hir_ty,
-                scope,
-                span,
-                ty_span,
-                TypePosition::Type,
-                |this| walk_type(this, ctxt, hir_ty),
-            );
+            self.written_type(hir_ty, scope, span, ty_span, TypePosition::Type, |this| {
+                walk_type(this, ctxt, hir_ty)
+            });
         }
 
         // A type argument is lowered as the constant its path names, if it
@@ -2211,12 +2206,8 @@ fn written_type_check_query<'db>(
             }
             WrittenEntry::Type(written) => {
                 let has_unmet_bound = !written.requirements.bounds.is_empty()
-                    && !check_goals_wf(
-                        db,
-                        solve_cx(written.scope),
-                        &written.requirements.bounds,
-                    )
-                    .is_wf();
+                    && !check_goals_wf(db, solve_cx(written.scope), &written.requirements.bounds)
+                        .is_wf();
                 if has_unmet_bound {
                     None
                 } else {

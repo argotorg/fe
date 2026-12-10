@@ -489,9 +489,9 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                 ty
             }
             TyData::AssocTy(_) if self.fixed.contains(&ty) => ty,
-            TyData::AssocTy(_) => {
-                self.fold_projection(db, ty, || TyId::invalid(db, InvalidCause::TypeNormalizationLimit))
-            }
+            TyData::AssocTy(_) => self.fold_projection(db, ty, || {
+                TyId::invalid(db, InvalidCause::TypeNormalizationLimit)
+            }),
             // The value or carrier type of a shape reduces once the shape is
             // known.
             TyData::TyApp(..)
@@ -985,7 +985,8 @@ impl<D: Driver> Driver for Enumerate<D> {
             IndexMap::new(),
             ModeMarker::None,
         );
-        let bad_step = TyId::assoc_ty(&db, bad_inst.trait_ref(&db), step).with_shape_mode(&db, ShapeMode::Ref);
+        let bad_step =
+            TyId::assoc_ty(&db, bad_inst.trait_ref(&db), step).with_shape_mode(&db, ShapeMode::Ref);
         let normalized = normalize_ty(
             &db,
             bad_step,
@@ -1029,7 +1030,11 @@ fn probe() {}
             .all_traits(&db)
             .iter()
             .copied()
-            .find(|t| t.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Marker"))
+            .find(|t| {
+                t.name(&db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(&db) == "Marker")
+            })
             .expect("missing Marker");
         let assoc = top_mod
             .all_traits(&db)
@@ -1041,7 +1046,11 @@ fn probe() {}
             .all_structs(&db)
             .iter()
             .copied()
-            .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Concrete"))
+            .find(|s| {
+                s.name(&db)
+                    .to_opt()
+                    .is_some_and(|n| n.data(&db) == "Concrete")
+            })
             .map(|s| TyId::adt(&db, crate::analysis::ty::AdtRef::from(s).as_adt(&db)))
             .expect("missing Concrete");
         let wrap_ty = top_mod
@@ -1060,7 +1069,10 @@ fn probe() {}
             .expect("missing probe");
 
         let mut table = super::UnificationTable::new(&db);
-        let var = table.new_var(crate::analysis::ty::ty_def::TyVarSort::General, &crate::analysis::ty::ty_def::Kind::Star);
+        let var = table.new_var(
+            crate::analysis::ty::ty_def::TyVarSort::General,
+            &crate::analysis::ty::ty_def::Kind::Star,
+        );
         let wrap_var = TyId::app(&db, wrap_ty, var);
         let assoc_inst = TraitInstId::new(
             &db,

@@ -1394,8 +1394,13 @@ fn probe<T>() {}
         let probe = find_func(&db, top_mod, "probe");
         let t_param = collect_generic_params(&db, probe.into()).explicit_params(&db)[0];
 
-        let concrete_tr =
-            TraitInstId::new(&db, tr, vec![concrete_ty], IndexMap::new(), ModeMarker::None);
+        let concrete_tr = TraitInstId::new(
+            &db,
+            tr,
+            vec![concrete_ty],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
         let t_tr = TraitInstId::new(&db, tr, vec![t_param], IndexMap::new(), ModeMarker::None);
         let assumptions = PredicateListId::new(&db, vec![concrete_tr, t_tr]);
         let solve_cx = TraitSolveCx::new(&db, probe.scope()).with_assumptions(assumptions);
@@ -1475,8 +1480,13 @@ fn probe<T: Fields, P: Preset, U>() {}
             IndexMap::new(),
             ModeMarker::None,
         );
-        let t_fields =
-            TraitInstId::new(&db, fields, vec![t_param], IndexMap::new(), ModeMarker::None);
+        let t_fields = TraitInstId::new(
+            &db,
+            fields,
+            vec![t_param],
+            IndexMap::new(),
+            ModeMarker::None,
+        );
         let assumptions = PredicateListId::new(&db, vec![t_fields]);
 
         let concrete_count = TyId::const_ty(
