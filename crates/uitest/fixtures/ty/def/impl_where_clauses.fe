@@ -1,0 +1,134 @@
+trait Marker {}
+trait Unimplemented {}
+trait Hkt
+where
+    Self: * -> *,
+{}
+trait HasOut {
+    type Out
+}
+trait Driver {
+    shape Step
+}
+trait Tr1 {}
+trait Tr2 {}
+trait Tr3 {}
+trait Tr4 {}
+trait Tr5 {}
+trait Tr6 {}
+
+struct Holder<P: * -> *> {}
+struct Wrap<T> {}
+struct ConstWrap<const N: usize> {}
+struct Plain {}
+
+impl Marker for u32 {}
+
+// Conflicting kind bounds on inherent impl and impl Trait.
+impl<P: * -> *> Holder<P>
+where
+    P: *,
+{}
+
+impl<P: * -> *> Tr1 for Holder<P>
+where
+    P: *,
+{}
+
+// Unknown trait and unknown subject in impl where clauses.
+impl<T> Wrap<T>
+where
+    T: UnknownTrait,
+{}
+
+impl<T> Tr2 for Wrap<T>
+where
+    T: UnknownTrait,
+{}
+
+impl<T> Wrap<T>
+where
+    NoSuchType: Marker,
+{}
+
+// ImplTrait with invalid header still validates its where clause.
+impl<P: * -> *> Tr3 for UnknownSelf
+where
+    P: *,
+    P: UnknownTrait,
+{}
+
+impl<P: * -> *> UnknownTraitHeader for Holder<P>
+where
+    P: *,
+{}
+
+// Concrete subject on impl: valid trait bounds (even unsatisfied preconditions)
+// stay accepted, while invalid kind bounds and Self-kind mismatches are caught.
+impl Plain
+where
+    u32: Marker,
+{
+    fn ok() -> u8 {
+        1
+    }
+}
+
+impl Plain
+where
+    u32: Unimplemented,
+{}
+
+impl Tr4 for Plain
+where
+    u32: Marker,
+{}
+
+impl Plain
+where
+    u32: * -> *,
+{}
+
+impl Plain
+where
+    (u32, u8): * -> *,
+{}
+
+impl Plain
+where
+    u32: Hkt,
+{}
+
+// Const subject in impl where clause.
+impl<const N: usize> ConstWrap<N>
+where
+    N: Marker,
+{}
+
+// Projection subject and trait-bound Self kind mismatch.
+impl<T: HasOut> Wrap<T>
+where
+    T::Out: * -> *,
+{}
+
+impl<T> Tr5 for Wrap<T>
+where
+    T: Hkt,
+{}
+
+// Unmoded associated shape in impl where clause.
+impl<D: Driver> Wrap<D>
+where
+    D: Fn(D::Step) -> bool,
+{}
+
+// Valid mut? bound on inherent impl and impl Trait.
+impl<T> Wrap<T>
+where
+    T: mut? Marker,
+{}
+
+impl<T> Tr6 for Wrap<T>
+where
+    T: mut? Marker,
+{}

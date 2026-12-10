@@ -186,7 +186,13 @@ impl<'db> WherePredicateView<'db> {
             return Some(TraitConstraintDiag::ConstTyBound(span, subject).into());
         }
 
-        if !subject.has_invalid(db) && !subject.has_param(db) && !subject.has_projection(db) {
+        // An impl's where clause may bound a concrete type to decide when the
+        // impl applies.
+        if !subject.has_invalid(db)
+            && !subject.has_param(db)
+            && !subject.has_projection(db)
+            && !matches!(owner_item, ItemKind::Impl(_) | ItemKind::ImplTrait(_))
+        {
             return Some(TraitConstraintDiag::ConcreteTypeBound(span, subject).into());
         }
 
@@ -2621,6 +2627,9 @@ impl<'db> Diagnosable<'db> for Impl<'db> {
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
         let mut out = self.diags_preconditions(db);
         out.extend(self.diags_assoc_consts(db));
+        for pred in WhereClauseOwner::Impl(self).clause(db).predicates(db) {
+            out.extend(pred.diags(db));
+        }
         out.extend(GenericParamOwner::Impl(self).diags(db));
         out
     }
@@ -2631,6 +2640,12 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
         let mut out = self.diags_header_trait_ref_args(db);
+
+        // Validate where-clause predicates even when the impl header fails to
+        // lower cleanly.
+        for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
+            out.extend(pred.diags(db));
+        }
 
         // Early path/domain/WF checks; bail out on errors to avoid noisy follow-ups
         let (implementor_opt, validity_diags) = self.diags_implementor_validity(db);
