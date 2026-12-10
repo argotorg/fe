@@ -105,6 +105,14 @@ It checks loop counts and value sums for the empty, single-item, and two-item
 cases. A separate EVM and native fixture checks the corresponding compiled
 paths at O0 and O2.
 
+The [binary search tests](binary_search/src/lib.fe) use a sorted virtual sequence
+of zeros followed by twos. Its length and the position where the twos begin are
+independent symbolic words. Every index access asserts its bounds. The
+[loop proof](binary_search/Proofs.lean) shows that the interval contains the
+insertion position and shrinks on each iteration. This covers empty sequences,
+duplicates, missing keys and maximum-length sequences in the exported model.
+Both complete goals run under `make test-lean`.
+
 The signed-byte set property checks that packed storage returns eight bits while
 the set's value and mapping key retain the original sign-extended word. The Lean
 kernel checks all 256 signed byte patterns. A separate language property checks

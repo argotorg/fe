@@ -1,0 +1,46 @@
+use core::ops::{Index, Len}
+use core::sort::{binary_search, lower_bound}
+use core::spec::{any, assert}
+
+// A sorted sequence of zeros followed by twos. Even a maximum-length
+// sequence can be indexed without allocating its elements.
+struct Runs { length: usize, cut: usize }
+
+impl Len for Runs {
+    fn len(self) -> usize {
+        self.length
+    }
+}
+
+impl Index<usize> for Runs {
+    type Output = usize
+
+    fn index(self, _ index: usize) -> ref usize {
+        assert(index < self.length)
+        let value: usize = if index < self.cut { 0 } else { 2 }
+        ref value
+    }
+}
+
+fn check_insertion(_ length: usize, _ cut: usize) {
+    let seq = Runs { length, cut }
+    let expected = if cut < length { cut } else { length }
+    assert(lower_bound(seq, 1) == expected)
+}
+
+#[test]
+fn lower_bound_finds_the_gap() {
+    check_insertion(any<usize>(), any<usize>())
+}
+
+fn check_search(_ length: usize, _ cut: usize) {
+    let seq = Runs { length, cut }
+    let first = if cut < length { Some(cut) } else { None }
+    assert(binary_search(seq, 2) == first)
+    assert(binary_search(seq, 1).is_none())
+}
+
+#[test]
+fn binary_search_finds_first_duplicate_and_rejects_gap() {
+    check_search(any<usize>(), any<usize>())
+}
