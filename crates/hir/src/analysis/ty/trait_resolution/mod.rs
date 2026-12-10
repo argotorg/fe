@@ -411,7 +411,11 @@ pub fn goal_holds<'db>(
 
 /// Checks if the given type is well-formed, i.e., the arguments of the given
 /// type applications satisfies the constraints under the given assumptions.
-#[salsa::tracked(returns(copy))]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = check_ty_wf_cycle_initial,
+    cycle_fn = check_ty_wf_cycle_fn
+)]
 pub(crate) fn check_ty_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
@@ -458,6 +462,44 @@ pub(crate) fn check_ty_wf<'db>(
     }
 
     check_goals_wf(db, solve_cx, ty_constraints(db, ty).list(db))
+}
+
+/// A well-formedness check that re-enters itself (for example through an
+/// impl or constraint whose own header mentions the same type) is
+/// provisionally well formed until the fixpoint settles.
+fn check_ty_wf_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _solve_cx: TraitSolveCx<'db>,
+    _ty: TyId<'db>,
+) -> WellFormedness<'db> {
+    WellFormedness::WellFormed
+}
+
+/// Keeps an oscillating ill-formed cycle from toggling back to `WellFormed`
+/// past the bounded fixpoint window, while leaving normal multi-round
+/// convergence (such as impl-env assembly) unconstrained on early iterations.
+fn wf_cycle_fn<'db>(
+    cycle: &salsa::Cycle,
+    last: &WellFormedness<'db>,
+    value: WellFormedness<'db>,
+) -> WellFormedness<'db> {
+    if cycle.iteration() >= 8 && !last.is_wf() {
+        *last
+    } else {
+        value
+    }
+}
+
+fn check_ty_wf_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &WellFormedness<'db>,
+    value: WellFormedness<'db>,
+    _solve_cx: TraitSolveCx<'db>,
+    _ty: TyId<'db>,
+) -> WellFormedness<'db> {
+    wf_cycle_fn(cycle, last, value)
 }
 
 /// Whether `goals`, the bounds that a use of a declaration instantiates, hold
@@ -704,13 +746,40 @@ impl WellFormedness<'_> {
 
 /// Checks if the given trait instance are well-formed, i.e., the arguments of
 /// the trait satisfies all constraints under the given assumptions.
-#[salsa::tracked(returns(copy))]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = check_trait_inst_wf_cycle_initial,
+    cycle_fn = check_trait_inst_wf_cycle_fn
+)]
 pub(crate) fn check_trait_inst_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
 ) -> WellFormedness<'db> {
     trait_inst_wf(db, solve_cx, trait_inst, true)
+}
+
+/// A trait-instance well-formedness check that re-enters itself is
+/// provisionally well formed until the fixpoint settles, matching
+/// [`check_ty_wf_cycle_initial`].
+fn check_trait_inst_wf_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _solve_cx: TraitSolveCx<'db>,
+    _trait_inst: TraitInstId<'db>,
+) -> WellFormedness<'db> {
+    WellFormedness::WellFormed
+}
+
+fn check_trait_inst_wf_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &WellFormedness<'db>,
+    value: WellFormedness<'db>,
+    _solve_cx: TraitSolveCx<'db>,
+    _trait_inst: TraitInstId<'db>,
+) -> WellFormedness<'db> {
+    wf_cycle_fn(cycle, last, value)
 }
 
 /// [`check_trait_inst_wf`] for a trait reference whose `Self` stands for a
