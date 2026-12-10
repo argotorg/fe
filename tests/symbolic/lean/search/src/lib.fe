@@ -1,0 +1,28 @@
+use core::ptr::MemSpan
+use core::text::{Pattern, Text}
+use core::spec::{any, assert}
+
+// A one-byte pattern using the default Text search.
+struct Needle {}
+
+impl Text for Needle {
+    fn text_len(self) -> usize {
+        1
+    }
+    fn text_byte(self, _ index: usize) -> u8 {
+        b'x'
+    }
+}
+
+#[test]
+fn empty_search_all_offsets() {
+    let from = any<usize>()
+    assert(Needle {}.pattern_find(MemSpan::empty(), from).is_none())
+}
+
+#[test]
+fn literal_search_empty_span() {
+    let from = any<usize>()
+    let needle: String<1> = "x"
+    assert(needle.pattern_find(MemSpan::empty(), from).is_none())
+}

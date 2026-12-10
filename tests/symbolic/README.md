@@ -1,7 +1,7 @@
 # Symbolic library tests
 
 Run `make test-symbolic` from the repository root with Python 3, HEVM 0.57.0,
-Z3 and solc on `PATH`. The target runs the Fe properties and builds the two HEVM test ingots with the Fe
+Z3 and solc on `PATH`. The target runs the Fe properties and builds the HEVM test ingots with the Fe
 compiler and libraries from the checkout. Set `FE` to the absolute path of
 a prebuilt compiler to test its embedded libraries. This target runs separately
 from `make test`.
@@ -37,9 +37,15 @@ per query.
 The suite also runs the shift property with its bound widened to 249 and
 checks the reported inputs against 256-bit shift arithmetic.
 
+## Lean-backed Fe tests
+
+Run `make test-lean` to export ordinary `#[test]` functions and replay the
+corresponding Lean proofs. The [authoring procedure](lean/README.md) covers
+creating a test, generating its obligation, reusing a lemma, and sharing a proof.
+
 ## EVM library properties
 
-Each entry point asserts a property, then returns true. HEVM compares its
+Each entry point checks a property. HEVM compares its
 compiled runtime with a second contract that has the same ABI and returns
 true. An assertion panic, an unexpected revert on valid input, or an
 inconclusive comparison fails the check.
@@ -48,8 +54,22 @@ inconclusive comparison fails the check.
 | --- | --- |
 | `lower_bound` | All sorted four-element `u8` arrays and every `u8` needle. Return the first qualifying index, or four. |
 | `rescale` and `rescale_up` | Every raw `u256`. Converting from 18 decimals to 6 gives the floor and ceiling of division by 10¹². |
+| `size_of<Self>()` | For a two-word implementor, a buffer of its size plus one accepts exactly offsets 0 through 64. |
+| `storage_slots<T>()` | For every word-sized index, the offset of a two-slot element equals the index doubled modulo 2²⁵⁶. |
 | `u64_chunk` | Every `u64`. Its eight little-endian bytes are followed by 24 zero bytes. |
 | `SolWord.set` and `get` | Every initial word, every `u16` and byte offsets 0 through 30. The field round-trips, occupies the intended two bytes, and leaves all other bits intact. |
+
+The layout tests also reproduce the two compiler bugs fixed in Fe #2080. With
+Fe binaries built at `fb0c6748a` and `25afa1cd1`, run the same Fe source
+through each compiler. The replay requires HEVM, Z3 and Foundry's `cast`.
+
+```sh
+python3 tests/symbolic/layout/backtest.py /path/to/fe-before /path/to/fe-after
+```
+
+The script requires symbolic discrepancies on the older bytecode and equivalence
+on the fixed bytecode. It also checks five concrete inputs for each entry point
+on each revision, including the shared failing input of one.
 
 ## Replaying the SSZ proof
 

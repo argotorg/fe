@@ -1,0 +1,12 @@
+use core::spec::{any, assert}
+use layout_properties::{frame_property, stride_property}
+
+#[test]
+fn frame_observes_implementor_layout() {
+    assert(frame_property(any<usize>()))
+}
+
+#[test]
+fn stride_observes_element_layout() {
+    assert(stride_property(any<u256>()))
+}

@@ -10,7 +10,11 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-SUITES = {"core": ["checkLowerBound", "checkRescale"], "std": ["checkSsz", "checkSolWord"]}
+SUITES = {
+    "core": ["checkLowerBound", "checkRescale"],
+    "layout": ["checkFrame", "checkStride"],
+    "std": ["checkSsz", "checkSolWord"],
+}
 
 
 def expected_failure(command):

@@ -35,6 +35,11 @@ test: treesitter-generate
 test-symbolic:
 	python3 tests/symbolic/check.py
 
+.PHONY: test-lean
+test-lean:
+	python3 tests/symbolic/lean/check.py
+	python3 tests/symbolic/lean/check.py --suite tests/symbolic/lean/search --fresh-memory --proofs tests/symbolic/lean/search/Proofs.lean
+
 .PHONY: check-wasm
 check-wasm:
 	@echo "Checking core crates for wasm32-unknown-unknown..."

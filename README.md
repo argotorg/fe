@@ -50,6 +50,7 @@ For optimized tests with debug assertions enabled, use
 use this optimized profile too.
 
 Run `make test-symbolic` for the [core and std symbolic properties](tests/symbolic/README.md).
+Run `make test-lean` to [replay Lean proofs for Fe tests](tests/symbolic/lean/README.md).
 
 Snapshot tests use [`insta`](https://insta.rs/):
 
