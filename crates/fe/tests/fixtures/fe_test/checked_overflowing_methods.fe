@@ -331,3 +331,56 @@ fn const_overflowing_and_checked() {
     assert(ISIZE_CHECKED_DIV.is_none())
     assert(ISIZE_CHECKED_REM == Some(0))
 }
+
+// Widen the reconstruction so the quotient and remainder can be checked without dividing again.
+fn check_signed_division(_ x: i8, _ d: i8) {
+    let quotient = x.checked_div(d)
+    let remainder = x.checked_rem(d)
+    if d == 0 {
+        assert(quotient.is_none() && remainder.is_none())
+        return
+    }
+    let r = remainder.unwrap() as i32
+    if x == -128 && d == -1 {
+        assert(quotient.is_none() && r == 0)
+        return
+    }
+    let q = quotient.unwrap() as i32
+    let divisor = d as i32
+    assert(q * divisor + r == x as i32)
+    assert(r == 0 || ((r < 0) == (x < 0)))
+    let magnitude = if divisor < 0 { -divisor } else { divisor }
+    assert(r > -magnitude && r < magnitude)
+}
+
+#[test]
+fn all_signed_byte_divisions() {
+    for divisor_bits in 0 .. 256 {
+        let divisor: i8 = black_box(divisor_bits).downcast_truncate()
+        for bits in 0 .. 256 {
+            let value: i8 = black_box(bits).downcast_truncate()
+            check_signed_division(value, divisor)
+        }
+    }
+}
+
+// The exponent exceeds 32 bits. CTFE and both backends must retain its high bits
+// while handling bases whose powers still fit in i256.
+const LARGE_POWER: i256 = (1 as i256) << 200
+const LARGE_ODD_POWER: i256 = LARGE_POWER + 1
+const ZERO_TO_LARGE_POWER: i256 = (0 as i256) ** LARGE_POWER
+const ONE_TO_LARGE_POWER: i256 = (1 as i256) ** LARGE_POWER
+const NEG_ONE_TO_LARGE_POWER: i256 = (-1 as i256) ** LARGE_POWER
+const NEG_ONE_TO_LARGE_ODD_POWER: i256 = (-1 as i256) ** LARGE_ODD_POWER
+
+#[test]
+fn checked_power_with_large_exponent() {
+    assert!(ZERO_TO_LARGE_POWER == 0)
+    assert!(ONE_TO_LARGE_POWER == 1)
+    assert!(NEG_ONE_TO_LARGE_POWER == 1)
+    assert!(NEG_ONE_TO_LARGE_ODD_POWER == -1)
+    assert!(black_box(0 as i256) ** black_box(LARGE_POWER) == 0)
+    assert!(black_box(1 as i256) ** black_box(LARGE_POWER) == 1)
+    assert!(black_box(-1 as i256) ** black_box(LARGE_POWER) == 1)
+    assert!(black_box(-1 as i256) ** black_box(LARGE_ODD_POWER) == -1)
+}

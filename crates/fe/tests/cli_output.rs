@@ -4090,6 +4090,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "sol_slot",
     "sol_storage_collections",
     "specialized_adt_array_extent",
+    "ssz_hash_tree",
     "state_only_sum_shapes",
     "state_pointers",
     "staticcall_decode",
@@ -5087,7 +5088,7 @@ fn test_sol_storage_collections_execute_at_o0() {
     let (output, exit_code) = run_fe_main(&["test", "--jobs", "1", "-O0", fixture]);
     assert_eq!(exit_code, 0, "fe test -O0 failed:\n{output}");
     assert!(
-        output.contains("19 passed; 0 failed"),
+        output.contains("21 passed; 0 failed"),
         "expected every storage collection test to run at -O0:\n{output}"
     );
 }

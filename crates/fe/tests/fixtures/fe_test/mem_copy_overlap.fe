@@ -1,0 +1,82 @@
+use core::ptr::{self, MemArray, MemBuffer, MemSpan}
+
+#[test]
+fn byte_overlap_matrix() {
+    var bytes = MemArray<u8>::new_zeroed(35)
+    for source in [0 as usize, 1, 2, 7, 15, 16, 30, 31, 32, 33, 34] {
+        for dest in [0 as usize, 1, 2, 7, 15, 16, 30, 31, 32, 33, 34] {
+            for len in [0 as usize, 1, 2, 3, 7, 15, 31, 32, 33, 34, 35] {
+                if source + len <= 35 && dest + len <= 35 {
+                    for i in 0 .. 35 {
+                        bytes[i] = ((i * 73 + 11) % 256).downcast_truncate()
+                    }
+                    bytes.as_slice().copy_within(source, dest, len)
+                    for i in 0 .. 35 {
+                        let from = if i >= dest && i < dest + len {
+                            source + i - dest
+                        } else {
+                            i
+                        }
+                        assert!(bytes[i] == ((from * 73 + 11) % 256).downcast_truncate())
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn word_overlap_matrix() {
+    var words = MemArray<u256>::new_zeroed(10)
+    for source in [0 as usize, 1, 3, 4, 8, 9] {
+        for dest in [0 as usize, 1, 3, 4, 8, 9] {
+            for len in [0 as usize, 1, 2, 3, 7, 9, 10] {
+                if source + len <= 10 && dest + len <= 10 {
+                    for i in 0 .. 10 {
+                        words[i] = ((1 as u256) << ((i * 24) as u256)) + i as u256
+                    }
+                    words.as_slice().copy_within(source, dest, len)
+                    for i in 0 .. 10 {
+                        let from = if i >= dest && i < dest + len {
+                            source + i - dest
+                        } else {
+                            i
+                        }
+                        assert!(
+                            words[i] == ((1 as u256) << ((from * 24) as u256)) + from as u256,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn buffer_alias_copy_matrix() {
+    var buffer = MemBuffer::with_capacity(64)
+    buffer.resize(35)
+    for source in [0 as usize, 1, 2, 7, 15, 16, 30, 31, 32, 33, 34] {
+        for dest in [0 as usize, 1, 2, 7, 15, 16, 30, 31, 32, 33, 34] {
+            for len in [0 as usize, 1, 2, 3, 7, 15, 31, 32, 33, 34, 35] {
+                if source + len <= 35 && dest + len <= 35 {
+                    for i in 0 .. 35 {
+                        buffer[i] = ((i * 73 + 11) % 256).downcast_truncate()
+                    }
+                    let alias = unsafe {
+                        MemSpan::from_raw_parts(ptr: ptr::offset_bytes(buffer.ptr(), source), len)
+                    }
+                    buffer.copy_from(dest_offset: dest, source: alias)
+                    for i in 0 .. 35 {
+                        let from = if i >= dest && i < dest + len {
+                            source + i - dest
+                        } else {
+                            i
+                        }
+                        assert!(buffer[i] == ((from * 73 + 11) % 256).downcast_truncate())
+                    }
+                }
+            }
+        }
+    }
+}
