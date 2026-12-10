@@ -318,6 +318,15 @@ pub enum Command {
         backend: Option<BuildBackend>,
         #[command(flatten)]
         optimize: OptimizeArgs,
+        /// Expected number of runtime executions for EVM size-vs-gas optimization.
+        ///
+        /// Trades deployment code cost (200 gas/byte) against per-execution runtime
+        /// gas subject to EIP-170's 24,576-byte runtime limit. Requires `--backend
+        /// sonatina` and optimization level `1` or `2` (`fe build` keeps its default
+        /// `-O 1` when `-O` is omitted; use `--optimize-runs 0` or `1` instead of
+        /// `-O s`).
+        #[arg(long, value_name = "RUNS")]
+        optimize_runs: Option<u64>,
         /// Output directory for artifacts.
         #[arg(long)]
         out_dir: Option<Utf8PathBuf>,
@@ -852,6 +861,7 @@ pub fn run(opts: &Options) {
             contract,
             backend,
             optimize,
+            optimize_runs,
             out_dir,
             profile,
             emit,
@@ -882,6 +892,7 @@ pub fn run(opts: &Options) {
                     metadata_path,
                     contract.as_deref(),
                     optimize.as_deref(),
+                    *optimize_runs,
                     &emit,
                     out_dir.as_ref(),
                     profile,
@@ -903,6 +914,7 @@ pub fn run(opts: &Options) {
                 contract.as_deref(),
                 backend,
                 opt_level,
+                *optimize_runs,
                 &emit,
                 NativeLink {
                     paths: link,
@@ -1590,11 +1602,30 @@ fn format_single_file(path: &Utf8PathBuf, config: &fe_fmt::Config, check: bool) 
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use common::compilation::Platform;
+
+    use crate::{Command, Options};
 
     /// build.rs sets `native_host` from its own copy of `Platform::SUPPORTED`.
     #[test]
     fn native_host_cfg_matches_platform_host() {
         assert_eq!(cfg!(native_host), Platform::host().is_some());
+    }
+
+    #[test]
+    fn parse_build_optimize_runs_flag() {
+        let opts = Options::try_parse_from(["fe", "build", "-O", "2", "--optimize-runs", "200"])
+            .expect("build with --optimize-runs should parse");
+        let Command::Build {
+            optimize,
+            optimize_runs,
+            ..
+        } = opts.command
+        else {
+            panic!("expected Build subcommand");
+        };
+        assert_eq!(optimize.as_deref(), Some("2"));
+        assert_eq!(optimize_runs, Some(200));
     }
 }
