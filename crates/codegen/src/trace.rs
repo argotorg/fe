@@ -1403,8 +1403,8 @@ fn evm_static_gas(opcode: u8) -> Option<(u64, Option<DynamicGasKind>)> {
             375 * (1 + u64::from(opcode - 0xa0)),
             Some(DynamicGasKind::Unknown),
         ),
-        // Bogota alone cannot distinguish EIP-8298's dynamic cost from
-        // EIP-7851's flat cost at this byte.
+        // Bogota alone cannot distinguish EIP-8298 and EIP-7851 dynamic costs
+        // at this byte.
         0xa7 => (0, Some(DynamicGasKind::Unknown)),
         0xaa => (0, Some(DynamicGasKind::MemoryExpansion)), // APPROVE, as RETURN
         0xb0 | 0xb3 => (2, None),                           // TXPARAM, FRAMEPARAM

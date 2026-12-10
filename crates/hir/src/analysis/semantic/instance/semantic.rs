@@ -1998,6 +1998,7 @@ impl<'db> SemanticInstance<'db> {
                     | RuntimeBuiltinFuncKind::Revert
                     | RuntimeBuiltinFuncKind::RevertEmpty
                     | RuntimeBuiltinFuncKind::SelfDestruct
+                    | RuntimeBuiltinFuncKind::SetSelfDelegate
                     | RuntimeBuiltinFuncKind::Stop
                     | RuntimeBuiltinFuncKind::Panic
                     | RuntimeBuiltinFuncKind::Todo

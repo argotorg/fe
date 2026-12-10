@@ -12,10 +12,7 @@ pub contract LeanMigrator uses (ctx: Ctx, raw: RawOps, delegation: mut Delegatio
             }
             key = raw.calldataload(0)
             let delegate = Address::from_word_truncate(raw.calldataload(32))
-            let updated = unsafe { delegation.set_self_delegate_raw(delegate) }
-            if !updated {
-                revert_empty()
-            }
+            unsafe { delegation.set_self_delegate_raw(delegate) }
         }
     }
 }

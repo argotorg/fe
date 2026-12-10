@@ -22,7 +22,7 @@ fn direct_eventdatacopy() {
     unsafe { ops::eventdatacopy(index: 0, dest: ptr::null<u8>(), offset: 0, len: 0) }
 }
 
-fn direct_setselfdelegate() -> u256 {
+fn direct_setselfdelegate() {
     ops::setselfdelegate(0)
 }
 

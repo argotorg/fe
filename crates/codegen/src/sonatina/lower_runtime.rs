@@ -3463,16 +3463,6 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     Type::I256,
                 )
             }
-            RuntimeBuiltin::SetSelfDelegate { delegate } => {
-                let delegate = self.local_value(*delegate)?;
-                self.fb.insert_inst(
-                    EvmSetSelfDelegate::new(
-                        self.module.required_inst::<EvmSetSelfDelegate>()?,
-                        delegate,
-                    ),
-                    Type::I256,
-                )
-            }
             RuntimeBuiltin::BlobBaseFee => self.fb.insert_inst(
                 EvmBlobBaseFee::new(self.module.required_inst::<EvmBlobBaseFee>()?),
                 Type::I256,
@@ -4113,6 +4103,13 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 self.fb.insert_inst_no_result(EvmSelfDestruct::new(
                     self.module.required_inst::<EvmSelfDestruct>()?,
                     beneficiary,
+                ));
+            }
+            RTerminator::SetSelfDelegate { delegate } => {
+                let delegate = self.local_value(*delegate)?;
+                self.fb.insert_inst_no_result(EvmSetSelfDelegate::new(
+                    self.module.required_inst::<EvmSetSelfDelegate>()?,
+                    delegate,
                 ));
             }
             RTerminator::Trap(kind) => {

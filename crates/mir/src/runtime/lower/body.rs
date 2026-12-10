@@ -4229,15 +4229,6 @@ impl<'db> RmirEmitter<'db> {
                     Some(word.clone()),
                 )
             }
-            RuntimeBuiltinFuncKind::SetSelfDelegate => {
-                let [delegate] = args else { return None };
-                builtin(
-                    crate::runtime::RuntimeBuiltin::SetSelfDelegate {
-                        delegate: *delegate,
-                    },
-                    Some(word.clone()),
-                )
-            }
             RuntimeBuiltinFuncKind::BlobBaseFee => {
                 let [] = args else { return None };
                 builtin(
@@ -4426,6 +4417,12 @@ impl<'db> RmirEmitter<'db> {
                 let [beneficiary] = args else { return None };
                 LoweredBuiltinCall::Terminator(RTerminator::SelfDestruct {
                     beneficiary: *beneficiary,
+                })
+            }
+            RuntimeBuiltinFuncKind::SetSelfDelegate => {
+                let [delegate] = args else { return None };
+                LoweredBuiltinCall::Terminator(RTerminator::SetSelfDelegate {
+                    delegate: *delegate,
                 })
             }
             RuntimeBuiltinFuncKind::Stop => {

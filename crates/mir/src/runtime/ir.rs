@@ -1425,10 +1425,6 @@ pub enum RuntimeBuiltin<'db> {
     SetCodeFrom {
         source: RValueId,
     },
-    /// Schedules code-controlled delegation of the current account (EIP-7851).
-    SetSelfDelegate {
-        delegate: RValueId,
-    },
     Gas,
     CurrentCodeRegionLen,
     CodeRegionOffset {
@@ -1798,6 +1794,12 @@ pub enum RTerminator<'db> {
     SelfDestruct {
         beneficiary: RValueId,
     },
+    /// `SETSELFDELEGATE` (EIP-7851): schedules code-controlled delegation of
+    /// the current account and exits the current call frame cleanly with empty
+    /// return data.
+    SetSelfDelegate {
+        delegate: RValueId,
+    },
     Trap(TrapKind),
     Return(Option<RValueId>),
     /// A projection grants `value` to its caller; the caller's `End` of the
@@ -1832,7 +1834,6 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::TxTrace { .. }
             | Self::HasClaim { .. }
             | Self::SetCodeFrom { .. }
-            | Self::SetSelfDelegate { .. }
             | Self::ExtCodeCopy { .. }
             | Self::BlackBox { .. }
             | Self::Free { .. }
@@ -1948,7 +1949,6 @@ macro_rules! walks {
                     | Self::BlobHash { index: value }
                     | Self::TxParam { param: value }
                     | Self::SetCodeFrom { source: value }
-                    | Self::SetSelfDelegate { delegate: value }
                     | Self::Malloc { size: value }
                     | Self::TryMalloc { size: value }
                     | Self::Free { ptr: value }
@@ -2264,6 +2264,7 @@ macro_rules! walks {
                     | Self::SwitchScalar { discr: value, .. }
                     | Self::MatchEnumTag { tag: value, .. }
                     | Self::SelfDestruct { beneficiary: value }
+                    | Self::SetSelfDelegate { delegate: value }
                     | Self::Panic { code: value }
                     | Self::Return(Some(value))
                     | Self::Yield {
@@ -2307,6 +2308,7 @@ macro_rules! walks {
                     | Self::RevertEmpty
                     | Self::Panic { .. }
                     | Self::SelfDestruct { .. }
+                    | Self::SetSelfDelegate { .. }
                     | Self::Trap(_)
                     | Self::Return(_)
                     | Self::Stop => Vec::new(),
