@@ -4564,10 +4564,6 @@ pub(crate) enum ImplTraitLowerError<'db> {
         primary: ImplTrait<'db>,
         conflict: ImplTrait<'db>,
     },
-    KindMismatch {
-        expected: Kind,
-        actual: TyId<'db>,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4668,17 +4664,6 @@ impl<'db> ImplTrait<'db> {
                     conflict: self,
                 });
             }
-        }
-
-        // Kind check
-        let expected_kind = implementor.trait_def(db).self_param(db).kind(db);
-
-        let self_ty = self.ty(db);
-        if self_ty.kind(db) != expected_kind {
-            return Err(ImplTraitLowerError::KindMismatch {
-                expected: expected_kind.clone(),
-                actual: implementor.self_ty(db),
-            });
         }
 
         Ok(implementor)
@@ -5127,6 +5112,16 @@ impl<'db> ImplTrait<'db> {
                                 );
                             }
                         }
+                        TraitRefLowerError::SelfKindMismatch { expected, actual } => {
+                            diags.push(
+                                TraitConstraintDiag::TraitArgKindMismatch {
+                                    span: self.span().trait_ref(),
+                                    expected,
+                                    actual,
+                                }
+                                .into(),
+                            );
+                        }
                         TraitRefLowerError::Cycle => {
                             diags.push(TraitLowerDiag::CyclicTraitRef(self).into());
                         }
@@ -5153,16 +5148,6 @@ impl<'db> ImplTrait<'db> {
                                 .into(),
                             );
                         }
-                    }
-                    ImplTraitLowerError::KindMismatch { expected, actual } => {
-                        diags.push(
-                            TraitConstraintDiag::TraitArgKindMismatch {
-                                span: self.span().trait_ref(),
-                                expected,
-                                actual,
-                            }
-                            .into(),
-                        );
                     }
                 }
                 (None, diags)

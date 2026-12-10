@@ -123,6 +123,14 @@ fn trait_bound_lowering_diag<'db>(
             let ident = trait_ref.path(db).to_opt()?.ident(db).to_opt()?;
             Some(PathResDiag::ExpectedTrait(span.path().into(), ident, res.kind_name()).into())
         }
+        TraitRefLowerError::SelfKindMismatch { expected, actual } => Some(
+            TraitConstraintDiag::TraitArgKindMismatch {
+                span,
+                expected,
+                actual,
+            }
+            .into(),
+        ),
         TraitRefLowerError::Cycle => Some(cyclic_trait_ref_diag(span.path().into(), context)),
         TraitRefLowerError::UnsafeLocalBoundBlanketImpl | TraitRefLowerError::Ignored => None,
     }
@@ -235,18 +243,6 @@ impl<'db> WherePredicateBoundView<'db> {
                 out.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
             }
             Ok(inst) => {
-                let expected = inst.def(db).self_param(db).kind(db);
-                if !expected.does_match(subject.kind(db)) {
-                    out.push(
-                        TraitConstraintDiag::TraitArgKindMismatch {
-                            span: span.clone(),
-                            expected: expected.clone(),
-                            actual: subject,
-                        }
-                        .into(),
-                    );
-                }
-
                 if inst.self_ty(db).contains_assoc_ty_of_param(db) {
                     return out;
                 }
@@ -928,18 +924,6 @@ impl<'db> Trait<'db> {
                     continue;
                 }
             };
-
-            let expected = inst.def(db).self_param(db).kind(db);
-            if !expected.does_match(self_ty.kind(db)) {
-                diags.push(
-                    TraitConstraintDiag::TraitArgKindMismatch {
-                        span: view.span(),
-                        expected: expected.clone(),
-                        actual: self_ty,
-                    }
-                    .into(),
-                );
-            }
 
             match check_trait_inst_wf(
                 db,
@@ -2406,18 +2390,6 @@ impl<'db> GenericParamOwner<'db> {
                         out.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
                     }
                     Ok(inst) => {
-                        let expected = inst.def(db).self_param(db).kind(db);
-                        if !expected.does_match(subject.kind(db)) {
-                            out.push(
-                                TraitConstraintDiag::TraitArgKindMismatch {
-                                    span: span.clone(),
-                                    expected: expected.clone(),
-                                    actual: subject,
-                                }
-                                .into(),
-                            );
-                        }
-
                         if inst.self_ty(db).contains_assoc_ty_of_param(db) {
                             continue;
                         }
