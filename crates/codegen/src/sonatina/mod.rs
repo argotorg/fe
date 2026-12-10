@@ -158,6 +158,13 @@ pub struct SonatinaContractBytecode {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+pub struct SonatinaBytecodeOptions {
+    pub emit_observability: bool,
+    /// Expected number of runtime executions for EVM size-vs-gas optimization.
+    pub optimize_runs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct SonatinaTestOptions {
     pub emit_observability: bool,
 }
@@ -294,9 +301,15 @@ fn to_sonatina_opt_level(opt_level: OptLevel) -> SonatinaOptLevel {
     }
 }
 
-fn evm_compile(module: Module, opt_level: OptLevel, emit_observability: bool) -> EvmCompile {
+fn evm_compile(
+    module: Module,
+    opt_level: OptLevel,
+    optimize_runs: Option<u64>,
+    emit_observability: bool,
+) -> EvmCompile {
     EvmCompile::new(module)
         .with_opt_level(to_sonatina_opt_level(opt_level))
+        .with_optimize_runs(optimize_runs)
         .with_symbol_table(emit_observability)
         .with_observability(emit_observability)
 }
@@ -324,15 +337,19 @@ fn compile_runtime_objects(
     opt_level: OptLevel,
     emit_observability: bool,
 ) -> Result<Vec<sonatina_codegen::object::ObjectArtifact>, LowerError> {
+    let options = SonatinaBytecodeOptions {
+        emit_observability,
+        ..Default::default()
+    };
     let (artifacts, _) =
-        compile_runtime_objects_with_postopt_trace(module, opt_level, emit_observability, None)?;
+        compile_runtime_objects_with_postopt_trace(module, opt_level, options, None)?;
     Ok(artifacts)
 }
 
 fn compile_runtime_objects_with_postopt_trace(
     module: Module,
     opt_level: OptLevel,
-    emit_observability: bool,
+    options: SonatinaBytecodeOptions,
     postopt_trace_owner: Option<&str>,
 ) -> Result<
     (
@@ -341,33 +358,41 @@ fn compile_runtime_objects_with_postopt_trace(
     ),
     LowerError,
 > {
-    let mut compile = evm_compile(module, opt_level, emit_observability);
+    let mut compile = evm_compile(
+        module,
+        opt_level,
+        options.optimize_runs,
+        options.emit_observability,
+    );
     debug_ensure_module_sonatina_ir_valid(compile.optimize())?;
-    if emit_observability && let Some(owner) = postopt_trace_owner {
-        stamp_postopt_instruction_provenance(owner, &mut compile);
-    }
+    let artifacts = compile
+        .compile_with_post_opt(|compile| {
+            if options.emit_observability
+                && let Some(owner) = postopt_trace_owner
+            {
+                // One pass over every function through the sanctioned bulk door; the door
+                // only visits live optimized instructions, so stamping cannot fail here.
+                compile.stamp_all_post_opt_provenance(|func_ref, inst| {
+                    let key = crate::trace::sonatina_postopt_inst_key(owner, func_ref, inst.raw());
+                    Some(
+                        serde_json::to_string(&key)
+                            .expect("OriginExportKey serialization cannot fail"),
+                    )
+                });
+            }
+        })
+        .map_err(|errors| LowerError::Internal(format_object_compile_errors(&errors)))?;
+    debug_ensure_module_sonatina_ir_valid(compile.module())?;
     let postopt_trace_facts = if let Some(owner) = postopt_trace_owner {
         crate::trace::emit_sonatina_trace_view_facts(
             owner,
-            compile.optimize(),
+            compile.module(),
             trace_facts::CompilerPhase::SonatinaPostOpt,
         )?
     } else {
         Vec::new()
     };
-    let artifacts = compile
-        .compile()
-        .map_err(|errors| LowerError::Internal(format_object_compile_errors(&errors)))?;
     Ok((artifacts, postopt_trace_facts))
-}
-
-fn stamp_postopt_instruction_provenance(owner_key: &str, compile: &mut EvmCompile) {
-    // One pass over every function through the sanctioned bulk door; the door
-    // only visits live optimized instructions, so stamping cannot fail here.
-    compile.stamp_all_post_opt_provenance(|func_ref, inst| {
-        let key = crate::trace::sonatina_postopt_inst_key(owner_key, func_ref, inst.raw());
-        Some(serde_json::to_string(&key).expect("OriginExportKey serialization cannot fail"))
-    });
 }
 
 fn merged_section_observability<'db>(
@@ -1452,10 +1477,19 @@ pub fn emit_runtime_package_sonatina_ir_optimized(
     package: &RuntimePackage<'_>,
     opt_level: OptLevel,
 ) -> Result<String, LowerError> {
+    emit_runtime_package_sonatina_ir_optimized_with_runs(db, package, opt_level, None)
+}
+
+pub fn emit_runtime_package_sonatina_ir_optimized_with_runs(
+    db: &DriverDataBase,
+    package: &RuntimePackage<'_>,
+    opt_level: OptLevel,
+    optimize_runs: Option<u64>,
+) -> Result<String, LowerError> {
     ensure_runtime_package_has_roots(db, package, "Sonatina IR")?;
     let module = compile_runtime_package_sonatina(db, package)?;
     debug_ensure_module_sonatina_ir_valid(&module)?;
-    let mut compile = evm_compile(module, opt_level, false);
+    let mut compile = evm_compile(module, opt_level, optimize_runs, false);
     let optimized = compile.optimize();
     debug_ensure_module_sonatina_ir_valid(optimized)?;
     let mut writer = ModuleWriter::new(optimized);
@@ -1475,14 +1509,14 @@ fn emit_runtime_package_sonatina_bytecode_with_options(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
     opt_level: OptLevel,
-    emit_observability: bool,
+    options: SonatinaBytecodeOptions,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     ensure_runtime_package_has_roots(db, package, "Sonatina bytecode")?;
     let mut compiler = IsolatedObjectCompiler {
         db,
         package,
         opt_level,
-        emit_observability,
+        options,
         compiled: HashMap::new(),
         trace_owner: None,
         trace_facts: BTreeMap::new(),
@@ -1503,7 +1537,7 @@ fn emit_runtime_package_sonatina_bytecode_with_options(
                 object,
                 &objects_by_name,
                 &artifacts_by_name,
-                emit_observability,
+                options.emit_observability,
                 ExternalEmbeds::Data,
             )?,
         );
@@ -1515,7 +1549,7 @@ struct IsolatedObjectCompiler<'db, 'a> {
     db: &'db DriverDataBase,
     package: &'a RuntimePackage<'db>,
     opt_level: OptLevel,
-    emit_observability: bool,
+    options: SonatinaBytecodeOptions,
     compiled: HashMap<String, ObjectArtifact>,
     trace_owner: Option<String>,
     trace_facts: BTreeMap<String, ObjectTrace>,
@@ -1598,12 +1632,12 @@ impl<'db> IsolatedObjectCompiler<'db, '_> {
                     .iter()
                     .map(|&index| (index, self.lower(&order[index].name)))
                     .collect();
-                let (opt_level, emit_observability) = (self.opt_level, self.emit_observability);
+                let (opt_level, options) = (self.opt_level, self.options);
                 let compile = |(index, lowered): (usize, Result<LoweredObject, LowerError>)| {
                     (
                         index,
                         lowered.and_then(|lowered| {
-                            compile_lowered_object(lowered, opt_level, emit_observability)
+                            compile_lowered_object(lowered, opt_level, options)
                         }),
                     )
                 };
@@ -1750,7 +1784,7 @@ impl<'db> IsolatedObjectCompiler<'db, '_> {
 fn compile_lowered_object(
     lowered: LoweredObject,
     opt_level: OptLevel,
-    emit_observability: bool,
+    options: SonatinaBytecodeOptions,
 ) -> Result<(ObjectArtifact, Option<ObjectTrace>), LowerError> {
     let LoweredObject {
         name,
@@ -1759,7 +1793,7 @@ fn compile_lowered_object(
     } = lowered;
     let owner = trace.as_ref().map(|(owner, _)| owner.as_str());
     let (artifacts, postopt) =
-        compile_runtime_objects_with_postopt_trace(module, opt_level, emit_observability, owner)?;
+        compile_runtime_objects_with_postopt_trace(module, opt_level, options, owner)?;
     if let Some((_, facts)) = &mut trace {
         facts.extend(postopt);
     }
@@ -1789,7 +1823,10 @@ pub(crate) fn emit_runtime_package_sonatina_bytecode_with_trace(
         db,
         package,
         opt_level,
-        emit_observability: true,
+        options: SonatinaBytecodeOptions {
+            emit_observability: true,
+            ..Default::default()
+        },
         compiled: HashMap::new(),
         trace_owner: Some(trace_owner.to_string()),
         trace_facts: BTreeMap::new(),
@@ -1841,10 +1878,14 @@ fn emit_runtime_module_sonatina_bytecode_with_options(
     LowerError,
 > {
     ensure_module_sonatina_ir_valid(&module)?;
+    let options = SonatinaBytecodeOptions {
+        emit_observability,
+        ..Default::default()
+    };
     let (artifacts, postopt_trace_facts) = compile_runtime_objects_with_postopt_trace(
         module,
         opt_level,
-        emit_observability,
+        options,
         postopt_trace_owner,
     )?;
     let artifacts_by_name = artifacts
@@ -1982,22 +2023,6 @@ fn root_contract_bytecode<'db>(
     .checked(object_name, emit_observability)
 }
 
-pub fn emit_runtime_package_sonatina_bytecode(
-    db: &DriverDataBase,
-    package: &RuntimePackage<'_>,
-    opt_level: OptLevel,
-) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_runtime_package_sonatina_bytecode_with_options(db, package, opt_level, false)
-}
-
-pub fn emit_runtime_package_sonatina_bytecode_with_observability(
-    db: &DriverDataBase,
-    package: &RuntimePackage<'_>,
-    opt_level: OptLevel,
-) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_runtime_package_sonatina_bytecode_with_options(db, package, opt_level, true)
-}
-
 pub fn emit_module_sonatina_ir(
     db: &DriverDataBase,
     top_mod: TopLevelMod<'_>,
@@ -2012,9 +2037,19 @@ pub fn emit_module_sonatina_ir_optimized(
     opt_level: OptLevel,
     contract: Option<&str>,
 ) -> Result<String, LowerError> {
+    emit_module_sonatina_ir_optimized_with_runs(db, top_mod, opt_level, contract, None)
+}
+
+pub fn emit_module_sonatina_ir_optimized_with_runs(
+    db: &DriverDataBase,
+    top_mod: TopLevelMod<'_>,
+    opt_level: OptLevel,
+    contract: Option<&str>,
+    optimize_runs: Option<u64>,
+) -> Result<String, LowerError> {
     let package = build_runtime_package(db, top_mod)?;
     let package = select_runtime_package_contract(db, package, contract)?;
-    emit_runtime_package_sonatina_ir_optimized(db, &package, opt_level)
+    emit_runtime_package_sonatina_ir_optimized_with_runs(db, &package, opt_level, optimize_runs)
 }
 
 pub fn emit_ingot_sonatina_ir(db: &DriverDataBase, ingot: Ingot<'_>) -> Result<String, LowerError> {
@@ -2041,10 +2076,23 @@ pub fn emit_ingot_sonatina_ir_optimized(
     opt_level: OptLevel,
     contract: Option<&str>,
 ) -> Result<String, LowerError> {
+    emit_ingot_sonatina_ir_optimized_with_runs(db, ingot, opt_level, contract, None)
+}
+
+pub fn emit_ingot_sonatina_ir_optimized_with_runs(
+    db: &DriverDataBase,
+    ingot: Ingot<'_>,
+    opt_level: OptLevel,
+    contract: Option<&str>,
+    optimize_runs: Option<u64>,
+) -> Result<String, LowerError> {
     let mut modules = Vec::new();
     for package in select_ingot_runtime_packages(db, ingot, contract)? {
-        modules.push(emit_runtime_package_sonatina_ir_optimized(
-            db, &package, opt_level,
+        modules.push(emit_runtime_package_sonatina_ir_optimized_with_runs(
+            db,
+            &package,
+            opt_level,
+            optimize_runs,
         )?);
     }
     if modules.is_empty() {
@@ -2072,9 +2120,13 @@ pub fn emit_module_sonatina_bytecode(
     opt_level: OptLevel,
     contract: Option<&str>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    let package = build_runtime_package(db, top_mod)?;
-    let package = select_runtime_package_contract(db, package, contract)?;
-    emit_runtime_package_sonatina_bytecode(db, &package, opt_level)
+    emit_module_sonatina_bytecode_with_options(
+        db,
+        top_mod,
+        opt_level,
+        contract,
+        SonatinaBytecodeOptions::default(),
+    )
 }
 
 pub fn emit_module_sonatina_bytecode_with_observability(
@@ -2083,9 +2135,28 @@ pub fn emit_module_sonatina_bytecode_with_observability(
     opt_level: OptLevel,
     contract: Option<&str>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
+    emit_module_sonatina_bytecode_with_options(
+        db,
+        top_mod,
+        opt_level,
+        contract,
+        SonatinaBytecodeOptions {
+            emit_observability: true,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn emit_module_sonatina_bytecode_with_options(
+    db: &DriverDataBase,
+    top_mod: TopLevelMod<'_>,
+    opt_level: OptLevel,
+    contract: Option<&str>,
+    options: SonatinaBytecodeOptions,
+) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     let package = build_runtime_package(db, top_mod)?;
     let package = select_runtime_package_contract(db, package, contract)?;
-    emit_runtime_package_sonatina_bytecode_with_observability(db, &package, opt_level)
+    emit_runtime_package_sonatina_bytecode_with_options(db, &package, opt_level, options)
 }
 
 pub fn emit_ingot_sonatina_bytecode(
@@ -2094,7 +2165,13 @@ pub fn emit_ingot_sonatina_bytecode(
     opt_level: OptLevel,
     contract: Option<&str>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_ingot_sonatina_bytecode_with_options(db, ingot, opt_level, contract, false)
+    emit_ingot_sonatina_bytecode_with_options(
+        db,
+        ingot,
+        opt_level,
+        contract,
+        SonatinaBytecodeOptions::default(),
+    )
 }
 
 pub fn emit_ingot_sonatina_bytecode_with_observability(
@@ -2103,24 +2180,30 @@ pub fn emit_ingot_sonatina_bytecode_with_observability(
     opt_level: OptLevel,
     contract: Option<&str>,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
-    emit_ingot_sonatina_bytecode_with_options(db, ingot, opt_level, contract, true)
+    emit_ingot_sonatina_bytecode_with_options(
+        db,
+        ingot,
+        opt_level,
+        contract,
+        SonatinaBytecodeOptions {
+            emit_observability: true,
+            ..Default::default()
+        },
+    )
 }
 
-fn emit_ingot_sonatina_bytecode_with_options(
+pub fn emit_ingot_sonatina_bytecode_with_options(
     db: &DriverDataBase,
     ingot: Ingot<'_>,
     opt_level: OptLevel,
     contract: Option<&str>,
-    emit_observability: bool,
+    options: SonatinaBytecodeOptions,
 ) -> Result<BTreeMap<String, SonatinaContractBytecode>, LowerError> {
     let mut outputs = BTreeMap::new();
     for package in select_ingot_runtime_packages(db, ingot, contract)? {
-        for (name, bytecode) in emit_runtime_package_sonatina_bytecode_with_options(
-            db,
-            &package,
-            opt_level,
-            emit_observability,
-        )? {
+        for (name, bytecode) in
+            emit_runtime_package_sonatina_bytecode_with_options(db, &package, opt_level, options)?
+        {
             if outputs.insert(name.clone(), bytecode).is_some() {
                 return Err(LowerError::Internal(format!(
                     "duplicate root object `{name}` across ingot modules"
@@ -2185,7 +2268,10 @@ pub fn emit_test_suite_sonatina(
         db,
         package: &package,
         opt_level,
-        emit_observability: options.emit_observability,
+        options: SonatinaBytecodeOptions {
+            emit_observability: options.emit_observability,
+            ..Default::default()
+        },
         compiled: HashMap::new(),
         trace_owner: None,
         trace_facts: BTreeMap::new(),
