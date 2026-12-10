@@ -108,7 +108,9 @@ impl<'db> DependencyIssues<'db> {
             // included, takes several times the memory and time of the rest of a build. A
             // body nothing reaches is analyzed when its own ingot is checked or built.
             let hir = db.run_on_ingot(ingot);
-            if !hir.is_empty() {
+            // A warning in a dependency does not stop its dependents:
+            // only an error does, as for the package itself.
+            if hir.has_errors(db) {
                 issues.push(DependencyIssue::Diagnostics {
                     url: dependency_url,
                     hir,
@@ -296,10 +298,12 @@ fn split_reached<'db>(
             .map(|span| db.top_mod(span.file).ingot(db))
         {
             Some(ingot) if ingot != root => {
-                reached
-                    .entry(ingot.base(db).clone())
-                    .or_default()
-                    .push(diag);
+                if diag.severity == Severity::Error {
+                    reached
+                        .entry(ingot.base(db).clone())
+                        .or_default()
+                        .push(diag);
+                }
             }
             _ => own.push(diag),
         }
@@ -668,6 +672,60 @@ mod tests {
         assert!(formatted.contains("Dependency: dep"), "{formatted}");
         assert!(formatted.contains("src/moves.fe"), "{formatted}");
         assert_eq!(formatted.matches("move conflict").count(), 1, "{formatted}");
+    }
+
+    #[test]
+    fn a_warning_in_a_source_dependency_does_not_fail_its_dependents() {
+        let (db, root_url) = db_with_source_dependency(
+            "fn root() {}",
+            "dep",
+            "struct Cell { word: u256 }
+impl Cell {
+    fn get_mut(mut self) -> mut u256 {
+        mut self.word
+    }
+}
+fn var_of_mut(_ cell: mut Cell) {
+    var w = cell.get_mut()
+    w += 1
+}
+",
+        );
+        let dependency_url = Url::parse("file:///dependency/src/lib.fe").unwrap();
+        let dependency_file = db.workspace().get(&db, &dependency_url).unwrap();
+        let dependency = db.run_on_top_mod(db.top_mod(dependency_file));
+        assert!(!dependency.is_empty());
+        assert!(!dependency.has_errors(&db));
+        let diagnostics = collect(&db, &root_url);
+        assert!(diagnostics.hir.is_empty());
+        assert!(diagnostics.dependencies.is_empty());
+        assert!(diagnostics.mir.is_empty());
+    }
+
+    #[test]
+    fn an_error_alongside_a_warning_in_a_source_dependency_still_fails_its_dependents() {
+        let (db, root_url) = db_with_source_dependency(
+            "fn root() {}",
+            "dep",
+            "struct Cell { word: u256 }
+impl Cell {
+    fn get_mut(mut self) -> mut u256 {
+        mut self.word
+    }
+}
+fn var_of_mut(_ cell: mut Cell) {
+    var w = cell.get_mut()
+    w += 1
+}
+fn broken() -> u256 { true }
+",
+        );
+        let diagnostics = collect(&db, &root_url);
+        assert!(diagnostics.hir.is_empty());
+        assert!(!diagnostics.dependencies.is_empty());
+        let formatted = diagnostics.dependencies.format(&db);
+        assert!(formatted.contains("Dependency: dep"), "{formatted}");
+        assert!(formatted.contains("type mismatch"), "{formatted}");
     }
 
     #[test]

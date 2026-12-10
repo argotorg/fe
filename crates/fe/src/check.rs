@@ -368,9 +368,10 @@ fn check_workspace(
 
 /// Checks the ingot at `ingot_url` whole, unless `checked` holds it, and type
 /// checks its dependencies that `seen` does not hold. `seen` holds the ingots
-/// whose type errors are reported: an ingot reported as an earlier ingot's
-/// dependency was analyzed only where that ingot reaches it, so it is still
-/// checked whole, but its type errors are not reported again.
+/// already checked as an earlier ingot's dependency: a dependency with HIR
+/// errors had its HIR diagnostics reported there so they are not reported
+/// again, while a warning-only dependency was skipped there and still emits
+/// its own warnings when checked as a workspace member.
 #[allow(clippy::too_many_arguments)]
 fn check_ingot_and_dependencies(
     db: &mut DriverDataBase,
@@ -396,9 +397,10 @@ fn check_ingot_and_dependencies(
     }
 
     let diagnostics = CompilationDiagnostics::for_ingot_with_seen(db, ingot, seen);
-    let mut has_errors = diagnostics.hir.has_errors(db);
+    let hir_has_errors = diagnostics.hir.has_errors(db);
+    let mut has_errors = hir_has_errors;
 
-    if !diagnostics.hir.is_empty() && !reported {
+    if !diagnostics.hir.is_empty() && (!reported || !hir_has_errors) {
         diagnostics.hir.emit(db);
         if let Some(report) = report {
             let formatted = diagnostics.hir.format_diags(db);
