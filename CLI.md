@@ -18,7 +18,7 @@ fe dev trace emit crates/fe/tests/fixtures/trace/fib_demo.fe --out target/fib.tr
 fe dev trace validate --from target/fib.trace.jsonl
 ```
 
-`fe dev debug emit --format ethdebug` derives an ethdebug instruction/source artifact from a validated trace bundle; `fe dev debug validate` re-checks an artifact (and its optional Fe origin/confidence attribution details).
+`fe dev debug emit --format ethdebug` derives an `ethdebug/format/info` document (ethdebug 0.1.0-draft.3) from a validated trace bundle and writes only that document to `--out`. Fe-specific data (origin keys, classification and confidence, hashes) goes to the file given by `--attribution-details`. `fe dev debug validate` re-checks the document and, when given, that file.
 
 ```
 fe dev debug emit --format ethdebug --from target/fib.trace.jsonl --out target/fib.ethdebug.json --attribution-details target/fib.attribution-details.json
@@ -61,10 +61,22 @@ orders. A separate optimized mask canary checks a surviving constant's source
 against genuine contributors and a live neighboring expression. These are
 bounded semantic checks, not general optimizer fusion or multi-parent history.
 
-The debug artifact uses a Fe-specific versioned schema, not an upstream
-ethdebug program document. Its wrapper, absent contract definitions, and absent
-source contents require adaptation before stock-consumer use. The local
-validator checks the Fe schema, not upstream conformance or debugger behavior.
+The debug document is an `ethdebug/format/info` document. It carries the full text
+of every source (the ranges index those bytes), one program per code object, and for
+each instruction its offset, mnemonic, `PUSH` immediate and, where attribution is
+unique and exact, its source range. The `path` of a source is its file path, or its
+URI when the source is not a file (`builtin-core:/src/abi.fe`). The definition of a
+program's contract is the source range of its `contract` item, including the doc
+comments before it. A contract made only of `#[contract_init]` and
+`#[contract_runtime]` functions has no such item. Its definition is the range of its
+`#[contract_runtime]` function, with the attribute, or of its `#[contract_init]`
+function when there is no runtime function. The document describes no types,
+variables or locations: `types` and `pointers` are empty, and the creation program
+lists only the initialization code, not the embedded runtime bytes. The local
+validator checks the document against Fe's model of the schema, not against the
+published JSON schemas, and not debugger behavior. `debug emit` refuses a trace that
+lacks the text of a source or the definition range of a contract; a trace written by
+this compiler has both.
 Code-object export accepts the typed EVM creation and runtime kinds only;
 native, unknown, and mixed EVM/unsupported bundles are rejected rather than
 partially exported. The attribution index uses the same admission rule.
@@ -73,8 +85,8 @@ separately from ordinary build/test execution, so it is not yet a bundle bound
 to the exact artifact executed by a failing test. These developer interfaces
 are not a stable, target-neutral instrumentation format.
 
-Trace bundles currently use schema v2, and attribution details use schema
-`fe-ethdebug-attribution-details-v1`. Version matching is exact. Attribution
+Trace bundles currently use schema v3, and attribution details use schema
+`fe-ethdebug-attribution-details-v2`. Version matching is exact. Attribution
 details are an experimental implementation detail with no compatibility
 guarantees. They may change or disappear, so regenerate older experimental
 outputs rather than relying on compatibility.
