@@ -44,6 +44,42 @@ use std::cmp::Ordering;
 
 use common::file::File;
 
+fn format_kind_mismatch<'db>(
+    db: &dyn HirAnalysisDb,
+    expected: &Kind<'db>,
+    given: Option<&str>,
+    actual: &Kind<'db>,
+) -> String {
+    if *actual == Kind::Const {
+        return match given {
+            Some(given) => format!(
+                "expected `{}` kind, but `{given}` is a const value where a type is expected",
+                expected.pretty_print(db),
+            ),
+            None => format!(
+                "expected `{}` kind, but a const value is given",
+                expected.pretty_print(db),
+            ),
+        };
+    }
+    let base = match given {
+        Some(given) => format!(
+            "expected `{}` kind, but `{given}` has `{}` kind",
+            expected.pretty_print(db),
+            actual.pretty_print(db),
+        ),
+        None => format!(
+            "expected `{}` kind, but the given type has `{}` kind",
+            expected.pretty_print(db),
+            actual.pretty_print(db),
+        ),
+    };
+    match expected.const_slot_mismatch_detail(db, actual, given) {
+        Some(detail) => format!("{base}: {detail}"),
+        None => base,
+    }
+}
+
 fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId<'db>) -> String {
     match ty.data(db) {
         TyData::TyVar(_) | TyData::TyParam(_) => ty.pretty_print(db).to_string(),
@@ -1363,17 +1399,16 @@ impl DiagnosticVoucher for PathResDiag<'_> {
                 ident,
                 expected,
                 given,
-            } => primary_diag(
-                Severity::Error,
-                format!("invalid type argument kind for `{}`", ident.data(db)),
-                format!(
-                    "expected `{expected}` kind, but `{}` has `{}` kind",
-                    given.pretty_print(db),
-                    given.kind(db)
-                ),
-                span.resolve(db),
-                error_code,
-            ),
+            } => {
+                let given_display = given.pretty_print(db);
+                primary_diag(
+                    Severity::Error,
+                    format!("invalid type argument kind for `{}`", ident.data(db)),
+                    format_kind_mismatch(db, expected, Some(given_display), given.kind(db)),
+                    span.resolve(db),
+                    error_code,
+                )
+            }
 
             Self::ArgTypeMismatch {
                 span,
@@ -2092,12 +2127,8 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     let arg_kind = given.kind(db);
                     debug_assert!(!expected.does_match(arg_kind));
 
-                    format!(
-                        "expected `{}` kind, but `{}` has `{}` kind",
-                        expected,
-                        given.pretty_print(db),
-                        arg_kind
-                    )
+                    let given_display = given.pretty_print(db);
+                    format_kind_mismatch(db, expected, Some(given_display), arg_kind)
                 } else {
                     "too many generic arguments".to_string()
                 };
@@ -2227,12 +2258,19 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
             },
 
             Self::InconsistentKindBound { span, ty, bound } => {
-                let msg = format!(
-                    "`{}` is already declared with `{}` kind, but found `{}` kind here",
-                    ty.pretty_print(db),
-                    ty.kind(db),
-                    bound
+                let ty_display = ty.pretty_print(db);
+                let actual_kind = ty.kind(db);
+                let mut msg = format!(
+                    "`{ty_display}` is already declared with `{}` kind, but found `{}` kind here",
+                    actual_kind.pretty_print(db),
+                    bound.pretty_print(db)
                 );
+                if let Some(detail) =
+                    bound.const_slot_mismatch_detail(db, actual_kind, Some(ty_display))
+                {
+                    msg.push_str(": ");
+                    msg.push_str(&detail);
+                }
 
                 CompleteDiagnostic {
                     severity: Severity::Error,
@@ -3325,7 +3363,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let effect = owner.effects(db).data(db).get(idx);
                 let is_labeled = effect.and_then(|e| e.name).is_some();
                 let is_contract_scoped_uses = match owner {
-                    EffectParamOwner::Contract(_) => false,
+                    EffectParamOwner::Contract(_) | EffectParamOwner::ImplTraitRow { .. } => false,
                     EffectParamOwner::ContractInit { .. } => true,
                     EffectParamOwner::ContractRecvArm { .. } => true,
                     EffectParamOwner::Func(func) => matches!(
@@ -6380,9 +6418,7 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 primary_diag(
                     severity,
                     "given trait argument kind mismatch",
-                    format!(
-                        "expected `{expected}` kind, but `{ty_display}` has `{actual_kind}` kind",
-                    ),
+                    format_kind_mismatch(db, expected, Some(ty_display), actual_kind),
                     span.resolve(db),
                     error_code,
                 )
@@ -6573,12 +6609,47 @@ impl DiagnosticVoucher for ImplDiag<'_> {
                 trait_m,
                 impl_m,
                 param_idx,
+                expected_const_ty,
+                given_const_ty,
             } => {
-                let message = format!(
-                    "expected `{}` kind, but the given type has `{}` kind",
-                    trait_m.explicit_params(db)[*param_idx].kind(db),
-                    impl_m.explicit_params(db)[*param_idx].kind(db),
-                );
+                let trait_param = trait_m.explicit_params(db)[*param_idx];
+                let impl_param = impl_m.explicit_params(db)[*param_idx];
+                let message = match (*expected_const_ty, *given_const_ty) {
+                    (None, None) => {
+                        format_kind_mismatch(db, trait_param.kind(db), None, impl_param.kind(db))
+                    }
+                    (None, Some(impl_const_ty)) => {
+                        let trait_kind = trait_param.kind(db).pretty_print(db);
+                        if impl_const_ty.has_invalid(db) {
+                            format!(
+                                "expected a type parameter of `{trait_kind}` kind, but a const parameter is given"
+                            )
+                        } else {
+                            format!(
+                                "expected a type parameter of `{trait_kind}` kind, but a const parameter of type `{}` is given",
+                                impl_const_ty.pretty_print(db),
+                            )
+                        }
+                    }
+                    (Some(trait_const_ty), None) => {
+                        let impl_kind = impl_param.kind(db).pretty_print(db);
+                        if trait_const_ty.has_invalid(db) {
+                            format!(
+                                "expected a const parameter, but a type parameter of `{impl_kind}` kind is given"
+                            )
+                        } else {
+                            format!(
+                                "expected a const parameter of type `{}`, but a type parameter of `{impl_kind}` kind is given",
+                                trait_const_ty.pretty_print(db),
+                            )
+                        }
+                    }
+                    (Some(trait_const_ty), Some(impl_const_ty)) => format!(
+                        "expected a const parameter of type `{}`, but a const parameter of type `{}` is given",
+                        trait_const_ty.pretty_print(db),
+                        impl_const_ty.pretty_print(db),
+                    ),
+                };
 
                 // Prefer to highlight the specific generic type parameter that
                 // mismatches, falling back to the whole parameter list if we

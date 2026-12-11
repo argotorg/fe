@@ -663,8 +663,13 @@ pub fn lower_param_product<'db>(
             // that shape, at the function's mode.
             if is_associated_shape(db, ty) || *ty.kind(db) == Kind::Shape {
                 Shape::Opaque(shape_at_item_mode(db, ty, mode))
-            } else {
+            } else if ty.is_star_kind(db) || ty.has_invalid(db) {
                 Shape::Access(BorrowKind::Ref, ty)
+            } else {
+                Shape::Access(
+                    BorrowKind::Ref,
+                    TyId::invalid(db, InvalidCause::NotFullyApplied),
+                )
             }
         }),
     };
@@ -900,17 +905,46 @@ pub fn param_product_diags<'db>(
                 .map(|inner| {
                     let span = span.into_mode_type().inner();
                     let diags = collect_hir_ty_diags(db, scope, inner, span.clone(), assumptions);
-                    if diags.is_empty()
-                        && !lower_hir_ty(db, inner, scope, assumptions).is_star_kind(db)
-                    {
-                        vec![TyLowerDiag::ExpectedStarKind(span.into()).into()]
-                    } else {
-                        diags
+                    if diags.is_empty() {
+                        let ty = lower_hir_ty(db, inner, scope, assumptions);
+                        if !ty.has_invalid(db) && !ty.is_star_kind(db) {
+                            return vec![if ty.is_const_ty(db) {
+                                TyLowerDiag::NormalTypeExpected {
+                                    span: span.into(),
+                                    given: ty,
+                                }
+                                .into()
+                            } else {
+                                TyLowerDiag::ExpectedStarKind(span.into()).into()
+                            }];
+                        }
                     }
+                    diags
                 })
                 .unwrap_or_default(),
             _ if mentions_mode(db, elem) => param_product_diags(db, elem, scope, span, assumptions),
-            _ => collect_hir_ty_diags(db, scope, elem, span, assumptions),
+            _ => {
+                let diags = collect_hir_ty_diags(db, scope, elem, span.clone(), assumptions);
+                if diags.is_empty() {
+                    let ty = lower_hir_ty(db, elem, scope, assumptions);
+                    if !ty.has_invalid(db)
+                        && !ty.is_star_kind(db)
+                        && !is_associated_shape(db, ty)
+                        && *ty.kind(db) != Kind::Shape
+                    {
+                        return vec![if ty.is_const_ty(db) {
+                            TyLowerDiag::NormalTypeExpected {
+                                span: span.into(),
+                                given: ty,
+                            }
+                            .into()
+                        } else {
+                            TyLowerDiag::ExpectedStarKind(span.into()).into()
+                        }];
+                    }
+                }
+                diags
+            }
         })
         .collect()
 }

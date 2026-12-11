@@ -1,0 +1,58 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/assoc_types.fe
+---
+error[2-0002]: `Out` is not found
+   ┌─ assoc_types.fe:17:46
+   │
+17 │ fn f_bound<T: Fft<Out = String>>(_ x: own T::Out<u8>) {}
+   │                                              ^^^ `Out` is not found
+
+error[2-0002]: `Out` is not found
+   ┌─ assoc_types.fe:20:11
+   │
+20 │     f: T::Out<u8>,
+   │           ^^^ `Out` is not found
+
+error[2-0002]: `Out` is not found
+   ┌─ assoc_types.fe:30:53
+   │
+30 │ fn f_const_app<T: FftDef<Out = String>>(_ x: own T::Out<16>) {}
+   │                                                     ^^^ `Out` is not found
+
+error[3-0001]: invalid type argument kind
+  ┌─ assoc_types.fe:9:16
+  │
+9 │     type Out = String
+  │                ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ assoc_types.fe:14:16
+   │
+14 │     type Out = Vec2<4>
+   │                ^^^^^^^ expected `(* -> *)` kind, but `Vec2<4>` has `const usize -> *` kind: `Vec2<4>` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ assoc_types.fe:17:25
+   │
+17 │ fn f_bound<T: Fft<Out = String>>(_ x: own T::Out<u8>) {}
+   │                         ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ assoc_types.fe:19:29
+   │
+19 │ struct HolderB<T: Fft<Out = String>> {
+   │                             ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ assoc_types.fe:24:24
+   │
+24 │     type Out: * -> * = String
+   │                        ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ assoc_types.fe:30:32
+   │
+30 │ fn f_const_app<T: FftDef<Out = String>>(_ x: own T::Out<16>) {}
+   │                                ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected

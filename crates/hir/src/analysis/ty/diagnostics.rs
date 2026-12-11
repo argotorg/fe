@@ -189,7 +189,7 @@ pub enum TyLowerDiag<'db> {
     },
     InvalidTypeArgKind {
         span: DynLazySpan<'db>,
-        expected: Option<Kind>,
+        expected: Option<Kind<'db>>,
         given: TyId<'db>,
     },
     TooManyGenericArgs {
@@ -220,7 +220,7 @@ pub enum TyLowerDiag<'db> {
     InconsistentKindBound {
         span: DynLazySpan<'db>,
         ty: TyId<'db>,
-        bound: Kind,
+        bound: Kind<'db>,
     },
 
     KindBoundNotAllowed(DynLazySpan<'db>),
@@ -1798,7 +1798,7 @@ pub enum TraitConstraintDiag<'db> {
 
     TraitArgKindMismatch {
         span: LazyTraitRefSpan<'db>,
-        expected: Kind,
+        expected: Kind<'db>,
         actual: TyId<'db>,
     },
 
@@ -1857,6 +1857,8 @@ pub enum ImplDiag<'db> {
         trait_m: CallableDef<'db>,
         impl_m: CallableDef<'db>,
         param_idx: usize,
+        expected_const_ty: Option<TyId<'db>>,
+        given_const_ty: Option<TyId<'db>>,
     },
 
     MethodArgNumMismatch {

@@ -350,7 +350,7 @@ mod tests {
             &db,
             TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))),
             TyVarSort::General,
-            table.new_key(&Kind::Star, TyVarSort::General),
+            table.new_key(&Kind::Const, TyVarSort::General),
         );
         let array = TyId::app_structural(&db, TyId::array(&db, elem), len);
         let closed = TyId::array_with_len(&db, TyId::u256(&db), 8);

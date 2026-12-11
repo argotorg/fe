@@ -4,10 +4,7 @@ use common::indexmap::IndexSet;
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        NameResKind,
-        items_in_scope::item_scope,
-        path_resolver::{resolve_type_path_definition, shadowed_trait},
-        resolve_imports,
+        items_in_scope::item_scope, path_resolver::resolve_trait_path_definition, resolve_imports,
     },
 };
 
@@ -53,15 +50,7 @@ pub(crate) fn traits_available_for_selection<'db>(
             .flat_map(|pred| pred.bounds(db).map(|bound| bound.trait_ref(db)));
         pending.extend(super_refs.chain(self_bounds).filter_map(|trait_ref| {
             let path = trait_ref.path(db).to_opt()?;
-            let scope = trait_def.scope();
-            let definition = resolve_type_path_definition(db, path, scope)?;
-            match shadowed_trait(db, path, scope, definition).map_or(definition, |outer| outer.kind)
-            {
-                NameResKind::Scope(ScopeId::Item(ItemKind::Trait(super_trait))) => {
-                    Some(super_trait)
-                }
-                NameResKind::Scope(_) | NameResKind::Prim(_) => None,
-            }
+            resolve_trait_path_definition(db, path, trait_def.scope())
         }));
     }
     available

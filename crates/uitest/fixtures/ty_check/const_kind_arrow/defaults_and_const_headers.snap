@@ -1,0 +1,88 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/defaults_and_const_headers.fe
+---
+error[2-0002]: `Missing` is not found
+   ┌─ defaults_and_const_headers.fe:44:25
+   │
+44 │ struct WrapBad<const N: Missing> {}
+   │                         ^^^^^^^ `Missing` is not found
+
+error[2-0002]: `Missing` is not found
+   ┌─ defaults_and_const_headers.fe:45:15
+   │
+45 │ impl<const N: Missing> WrapBad<N> {
+   │               ^^^^^^^ `Missing` is not found
+
+error[2-0002]: `Missing` is not found
+   ┌─ defaults_and_const_headers.fe:51:27
+   │
+51 │ trait TrBadConst<const N: Missing> {
+   │                           ^^^^^^^ `Missing` is not found
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ defaults_and_const_headers.fe:34:14
+   │
+34 │ const C_OPT: Opt = 1
+   │              ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ defaults_and_const_headers.fe:35:14
+   │
+35 │ const C_STR: String = "hi"
+   │              ^^^^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ defaults_and_const_headers.fe:38:18
+   │
+38 │     const D_OPT: Opt
+   │                  ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ defaults_and_const_headers.fe:39:18
+   │
+39 │     const D_STR: String
+   │                  ^^^^^^ expected `*` kind here
+
+error[3-0001]: invalid type argument kind
+   ┌─ defaults_and_const_headers.fe:20:30
+   │
+20 │ struct DefStruct<P: * -> * = String> {}
+   │                              ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ defaults_and_const_headers.fe:21:23
+   │
+21 │ fn def_fn<P: * -> * = String>() {}
+   │                       ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ defaults_and_const_headers.fe:22:28
+   │
+22 │ trait DefTrait<P: * -> * = String> {}
+   │                            ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ defaults_and_const_headers.fe:23:27
+   │
+23 │ type DefAlias<P: * -> * = String> = P<u8>
+   │                           ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ defaults_and_const_headers.fe:25:27
+   │
+25 │ struct DefBuf<P: * -> * = Buf<u8>> {}
+   │                           ^^^^^^^ expected `(* -> *)` kind, but `Buf<u8>` has `const usize -> *` kind: `Buf<u8>` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ defaults_and_const_headers.fe:31:20
+   │
+31 │ type BadDefConst = Hk2<DefConst>
+   │                    ^^^^^^^^^^^^^ expected `(* -> (* -> *))` kind, but `DefConst` has `* -> const usize -> *` kind: `DefConst` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ defaults_and_const_headers.fe:32:23
+   │
+32 │ type BadAllDefConst = Hk1<AllDefConst>
+   │                       ^^^^^^^^^^^^^^^^ expected `(* -> *)` kind, but `AllDefConst<4>` has `*` kind

@@ -15,9 +15,9 @@ use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
         ExpectedPathKind, NameResKind, PathRes, PathResErrorKind, diagnostics::PathResDiag,
-        resolve_path, resolve_path_with_minter, resolve_path_with_observer_and_minter,
-        resolve_trait_path_with_observer_and_minter, resolve_type_path_definition,
-        trait_arg_path_diag,
+        resolve_path_with_minter, resolve_path_with_observer_and_minter,
+        resolve_trait_path_definition, resolve_trait_path_with_observer_and_minter,
+        resolve_type_path_definition, trait_arg_path_diag,
     },
     ty::visitor::{TyVisitor, walk_ty},
 };
@@ -105,8 +105,7 @@ fn trait_path_visibility_diag<'db>(
 /// arguments, each at its own span: a path in one that names no type as
 /// resolving the trait path reports it, and otherwise what lowering the
 /// argument finds, where a path may name a constant as in a type's generic
-/// arguments. An associated-type binding, which lowering never checks,
-/// reports any error.
+/// arguments. An associated-type binding reports any error at its own span.
 pub(crate) fn path_arg_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
@@ -160,10 +159,7 @@ pub(crate) fn path_arg_diags<'db>(
                     };
                     let span = span.into_assoc_type_arg();
                     let decl = binding.name.to_opt().and_then(|name| {
-                        match resolve_path(db, path, scope, assumptions, false) {
-                            Ok(PathRes::Trait(inst)) => inst.def(db).assoc_ty(db, name),
-                            _ => None,
-                        }
+                        resolve_trait_path_definition(db, path, scope)?.assoc_ty(db, name)
                     });
                     // An associated shape is bound to a shape at a mode, and
                     // nothing else is bound at one.

@@ -1,0 +1,118 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/bare_const_values.fe
+---
+error[2-0012]: invalid type argument kind for `Tag`
+   ┌─ bare_const_values.fe:32:11
+   │
+32 │     <N as Tag>::v()
+   │           ^^^ expected `*` kind, but `const N: usize` is a const value where a type is expected
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ bare_const_values.fe:63:22
+   │
+63 │ fn fn_prod_str<F: Fn(String, own u8) -> u8>(_ f: F) {}
+   │                      ^^^^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ bare_const_values.fe:64:22
+   │
+64 │ fn fn_prod_opt<F: Fn(Opt, own u8) -> u8>(_ f: F) {}
+   │                      ^^^ expected `*` kind here
+
+error[3-0001]: invalid type argument kind
+   ┌─ bare_const_values.fe:10:16
+   │
+10 │     type Out = N
+   │                ^ expected `*` kind, but `const N: usize` is a const value where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ bare_const_values.fe:13:47
+   │
+13 │ fn bound_const<const N: usize, T: Plain<Out = N>>() {}
+   │                                               ^ expected `*` kind, but `const N: usize` is a const value where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ bare_const_values.fe:16:16
+   │
+16 │     type Out = N
+   │                ^ expected `*` kind, but `const N: usize` is a const value where a type is expected
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:36:13
+   │
+36 │     let _a: N = 1
+   │             ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:37:19
+   │
+37 │     let _b = x as N
+   │                   ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:38:13
+   │
+38 │     let _c: (N, u8) = (1, x)
+   │             ^^^^^^^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:42:16
+   │
+42 │     const C_N: N = 1
+   │                ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:46:16
+   │
+46 │     const D_N: N
+   │                ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:54:47
+   │
+54 │ fn prod_const_bare<const N: usize>(_ (a, b): (N, own u8)) -> u8 {
+   │                                               ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:57:52
+   │
+57 │ fn prod_const_moded<const N: usize>(_ (a, b): (own N, u8)) -> u8 {
+   │                                                    ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:61:40
+   │
+61 │ fn fn_prod_const<const N: usize, F: Fn(N, own u8) -> u8>(_ f: F) {}
+   │                                        ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:62:50
+   │
+62 │ fn fn_prod_const_moded<const N: usize, F: Fn(own N, u8) -> u8>(_ f: F) {}
+   │                                                  ^ expected a normal type here, but `const N: usize` is given
+
+error[6-0002]: given trait argument kind mismatch
+   ┌─ bare_const_values.fe:23:22
+   │
+23 │ impl<const N: usize> Tag for N {
+   │                      ^^^ expected `*` kind, but `const N: usize` is a const value where a type is expected
+
+error[8-0031]: type annotation is needed
+   ┌─ bare_const_values.fe:38:9
+   │
+38 │     let _c: (N, u8) = (1, x)
+   │         ^^
+   │         │
+   │         type annotation is needed
+   │         consider giving `: ({integer}, u8)` here
+
+error[8-0051]: unresolved effect
+   ┌─ bare_const_values.fe:29:41
+   │
+29 │ fn eff_const<const N: usize>() uses (e: N) {}
+   │                                         ^ cannot resolve `N` as a type or trait
+   │
+   = consider defining a type or trait named `N`
+   = or bind the effect value with `uses (name: Type)`

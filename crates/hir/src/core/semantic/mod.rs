@@ -60,7 +60,7 @@ pub use symbol::{
     item_kind_to_url_suffix, qualify_path_with_ingot_name, scope_to_doc_path,
 };
 
-pub fn lower_hir_kind_local(k: &HirKindBound) -> Kind {
+pub fn lower_hir_kind_local<'db>(k: &HirKindBound) -> Kind<'db> {
     use crate::hir_def::Partial;
     match k {
         HirKindBound::Mono => Kind::Star,
@@ -92,8 +92,8 @@ use crate::analysis::ty::trait_def::{
     ImplementorId, ImplementorOrigin, TraitInstId, does_impl_trait_conflict, impls_for_trait_def,
 };
 use crate::analysis::ty::trait_lower::{
-    TraitRefLowerError, collect_implementor_methods, collect_trait_impls, lower_impl_trait,
-    lower_trait_ref, lower_trait_ref_deferred,
+    TraitRefLowerError, assoc_ty_mismatch_expected_kind, collect_implementor_methods,
+    collect_trait_impls, lower_impl_trait, lower_trait_ref, lower_trait_ref_deferred,
 };
 use crate::analysis::ty::trait_resolution::constraint::{
     collect_candidate_constraints, collect_constraints, collect_func_decl_constraints,
@@ -1592,12 +1592,6 @@ impl<'db> FuncParamView<'db> {
             out.push(TyLowerDiag::ShapeWithoutMode(ty_span).into());
             return out;
         }
-        if !ty.is_star_kind(db) {
-            out.push(TyDiagCollection::from(TyLowerDiag::ExpectedStarKind(
-                ty_span.clone(),
-            )));
-            return out;
-        }
         if ty.is_const_ty(db) {
             out.push(
                 TyLowerDiag::NormalTypeExpected {
@@ -1606,6 +1600,12 @@ impl<'db> FuncParamView<'db> {
                 }
                 .into(),
             );
+            return out;
+        }
+        if !ty.is_star_kind(db) {
+            out.push(TyDiagCollection::from(TyLowerDiag::ExpectedStarKind(
+                ty_span.clone(),
+            )));
             return out;
         }
 
@@ -3519,7 +3519,7 @@ impl<'db> WherePredicateView<'db> {
     }
 
     /// Lowered kind bound sourced from the where-clause, if present.
-    pub fn kind(self, db: &'db dyn HirAnalysisDb) -> Option<Kind> {
+    pub fn kind(self, db: &'db dyn HirAnalysisDb) -> Option<Kind<'db>> {
         use crate::hir_def::Partial;
         for b in &self.hir_pred(db).bounds {
             if let TypeBound::Kind(Partial::Present(kb)) = b {
@@ -4953,6 +4953,17 @@ impl<'db> ImplTrait<'db> {
         trait_inst: TraitInstId<'db>,
         defer_const_bodies: bool,
     ) -> IndexMap<IdentId<'db>, TyId<'db>> {
+        let trait_def = trait_inst.def(db);
+        let sanitize = |name, ty| match assoc_ty_mismatch_expected_kind(db, trait_def, name, ty) {
+            Some(expected) => TyId::invalid(
+                db,
+                InvalidCause::KindMismatch {
+                    expected: Some(expected),
+                    given: ty,
+                },
+            ),
+            None => ty,
+        };
         // Semantic associated type implementations in this impl-trait block.
         let mut types: IndexMap<_, _> = self
             .assoc_types(db)
@@ -4962,7 +4973,8 @@ impl<'db> ImplTrait<'db> {
                 } else {
                     view.ty(db)
                 };
-                view.name(db).zip(ty)
+                let (name, ty) = view.name(db).zip(ty)?;
+                Some((name, sanitize(name, ty)))
             })
             .collect();
 
@@ -4970,7 +4982,6 @@ impl<'db> ImplTrait<'db> {
         // the trait's own scope and then instantiated with this impl's concrete args
         // (including Self). This ensures defaults like `type Output = Self` resolve
         // to the implementor's concrete self type rather than remaining as `Self`.
-        let trait_def = trait_inst.def(db);
         for view in trait_def.assoc_types(db) {
             let default = if defer_const_bodies {
                 view.candidate_default_ty(db)
@@ -4982,8 +4993,9 @@ impl<'db> ImplTrait<'db> {
             };
 
             types.entry(name).or_insert_with(|| {
-                Binder::bind(trait_inst.def(db).into(), default)
-                    .instantiate(db, trait_inst.args(db))
+                let instantiated = Binder::bind(trait_inst.def(db).into(), default)
+                    .instantiate(db, trait_inst.args(db));
+                sanitize(name, instantiated)
             });
         }
 
@@ -5084,13 +5096,17 @@ impl<'db> ImplTrait<'db> {
                     ImplTraitLowerError::ParseError => {}
                     ImplTraitLowerError::TraitRef(lower_err) => match lower_err {
                         // The header's argument diagnostics report a path
-                        // written in an argument that names no type.
+                        // written in an argument that names no type, or an
+                        // ill-kinded associated type binding.
                         TraitRefLowerError::PathResError(err) => {
-                            if !matches!(err.kind, PathResErrorKind::TraitGenericArgType { .. })
-                                && let Some(path) = self
-                                    .trait_ref(db)
-                                    .to_opt()
-                                    .and_then(|tr| tr.path(db).to_opt())
+                            if !matches!(
+                                err.kind,
+                                PathResErrorKind::TraitGenericArgType { .. }
+                                    | PathResErrorKind::AssocArgKindMismatch { .. }
+                            ) && let Some(path) = self
+                                .trait_ref(db)
+                                .to_opt()
+                                .and_then(|tr| tr.path(db).to_opt())
                             {
                                 diags.extend(err.into_diag(
                                     db,
@@ -5668,7 +5684,7 @@ impl<'db> TraitAssocTypeView<'db> {
     pub(crate) fn kind_bounds(
         self,
         db: &'db dyn HirDb,
-    ) -> impl Iterator<Item = (usize, Kind)> + 'db {
+    ) -> impl Iterator<Item = (usize, Kind<'db>)> + 'db {
         self.bounds_raw(db)
             .iter()
             .enumerate()
@@ -6172,10 +6188,6 @@ impl<'db> FieldView<'db> {
         let ty = self.ty(db);
         let span = self.ty_span();
 
-        if !ty.is_star_kind(db) {
-            out.push(TyLowerDiag::ExpectedStarKind(span.clone()).into());
-            return out;
-        }
         if ty.is_const_ty(db) {
             out.push(
                 TyLowerDiag::NormalTypeExpected {
@@ -6184,6 +6196,10 @@ impl<'db> FieldView<'db> {
                 }
                 .into(),
             );
+            return out;
+        }
+        if !ty.is_star_kind(db) {
+            out.push(TyLowerDiag::ExpectedStarKind(span.clone()).into());
             return out;
         }
         if ty.is_view(db) {

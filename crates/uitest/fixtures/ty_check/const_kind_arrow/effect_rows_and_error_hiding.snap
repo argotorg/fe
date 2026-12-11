@@ -1,0 +1,222 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/effect_rows_and_error_hiding.fe
+---
+error[2-0012]: invalid type argument kind for `Tr`
+   ┌─ effect_rows_and_error_hiding.fe:81:18
+   │
+81 │     uses E = (e: Tr<String>)
+   │                  ^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `Tr`
+    ┌─ effect_rows_and_error_hiding.fe:117:27
+    │
+117 │     fn m() -> u8 uses (e: Tr<String>)
+    │                           ^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `TrWithParam`
+    ┌─ effect_rows_and_error_hiding.fe:149:34
+    │
+149 │ fn uses_arg_and_assoc() uses (e: TrWithParam<String, Out = String>) {}
+    │                                  ^^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ effect_rows_and_error_hiding.fe:42:28
+   │
+42 │     uses E = (e: Fft<Out = String>)
+   │                            ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ effect_rows_and_error_hiding.fe:55:28
+   │
+55 │     uses E = (e: Fft<Out = u8>)
+   │                            ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+   ┌─ effect_rows_and_error_hiding.fe:91:28
+   │
+91 │     uses E = (e: Fft<Out = String>)
+   │                            ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ effect_rows_and_error_hiding.fe:96:37
+   │
+96 │     fn m() -> u8 uses (e: Fft<Out = String>)
+   │                                     ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:103:37
+    │
+103 │     fn m() -> u8 uses (e: Fft<Out = u8>)
+    │                                     ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:124:47
+    │
+124 │     fn ext_bad_str() -> u8 uses (e: Fft<Out = String>)
+    │                                               ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:125:46
+    │
+125 │     fn ext_bad_u8() -> u8 uses (e: Fft<Out = u8>)
+    │                                              ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:134:35
+    │
+134 │     type ShadowU8: ShadowU8<Out = u8>
+    │                                   ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:143:37
+    │
+143 │     type ShadowStr: ShadowStr<Out = String>
+    │                                     ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:147:41
+    │
+147 │ fn uses_two_bad() uses (e: TwoAssoc<A = String, B = u8>) {}
+    │                                         ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:147:53
+    │
+147 │ fn uses_two_bad() uses (e: TwoAssoc<A = String, B = u8>) {}
+    │                                                     ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:148:45
+    │
+148 │ fn uses_bad_and_dup() uses (e: TwoAssoc<A = String, A = Opt>) {}
+    │                                             ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:149:60
+    │
+149 │ fn uses_arg_and_assoc() uses (e: TrWithParam<String, Out = String>) {}
+    │                                                            ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:151:49
+    │
+151 │ contract BadMultiContract uses (e: TwoAssoc<A = String, B = u8>) {
+    │                                                 ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:151:61
+    │
+151 │ contract BadMultiContract uses (e: TwoAssoc<A = String, B = u8>) {
+    │                                                             ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:152:34
+    │
+152 │     init() uses (e: TwoAssoc<A = String, B = u8>) {}
+    │                                  ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:152:46
+    │
+152 │     init() uses (e: TwoAssoc<A = String, B = u8>) {}
+    │                                              ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:162:31
+    │
+162 │     uses E = (e: TwoAssoc<A = String, B = u8>)
+    │                               ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:162:43
+    │
+162 │     uses E = (e: TwoAssoc<A = String, B = u8>)
+    │                                           ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:166:35
+    │
+166 │ fn non_const_both<T: HktFft<Out = u8>>() {}
+    │                                   ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:167:31
+    │
+167 │ fn const_both<T: HktFft<Out = String>>() {}
+    │                               ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:168:19
+    │
+168 │ impl HktFft<Out = u8> for u8 {}
+    │                   ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
+    ┌─ effect_rows_and_error_hiding.fe:169:19
+    │
+169 │ impl HktFft<Out = String> for u8 {}
+    │                   ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0086]: `A` is bound more than once
+    ┌─ effect_rows_and_error_hiding.fe:148:53
+    │
+148 │ fn uses_bad_and_dup() uses (e: TwoAssoc<A = String, A = Opt>) {}
+    │                                         -           ^ `A` is bound again here
+    │                                         │
+    │                                         `A` is first bound here
+
+error[5-0006]: associated type bindings are not allowed in an impl header
+    ┌─ effect_rows_and_error_hiding.fe:168:13
+    │
+168 │ impl HktFft<Out = u8> for u8 {}
+    │             ^^^^^^^^ define `Out` in the impl body with `type Out = ...`
+
+error[5-0006]: associated type bindings are not allowed in an impl header
+    ┌─ effect_rows_and_error_hiding.fe:169:13
+    │
+169 │ impl HktFft<Out = String> for u8 {}
+    │             ^^^^^^^^^^^^ define `Out` in the impl body with `type Out = ...`
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ effect_rows_and_error_hiding.fe:166:22
+    │
+166 │ fn non_const_both<T: HktFft<Out = u8>>() {}
+    │                      ^^^^^^^^^^^^^^^^ expected `(* -> *)` kind, but `T` has `*` kind
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ effect_rows_and_error_hiding.fe:167:18
+    │
+167 │ fn const_both<T: HktFft<Out = String>>() {}
+    │                  ^^^^^^^^^^^^^^^^^^^^ expected `(* -> *)` kind, but `T` has `*` kind
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ effect_rows_and_error_hiding.fe:168:6
+    │
+168 │ impl HktFft<Out = u8> for u8 {}
+    │      ^^^^^^^^^^^^^^^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ effect_rows_and_error_hiding.fe:169:6
+    │
+169 │ impl HktFft<Out = String> for u8 {}
+    │      ^^^^^^^^^^^^^^^^^^^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[8-0051]: unresolved effect
+   ┌─ effect_rows_and_error_hiding.fe:68:18
+   │
+68 │     uses E = (e: N)
+   │                  ^ cannot resolve `N` as a type or trait
+   │
+   = consider defining a type or trait named `N`
+   = or bind the effect value with `uses (name: Type)`
+
+error[8-0051]: unresolved effect
+    ┌─ effect_rows_and_error_hiding.fe:110:43
+    │
+110 │     fn m<const N: usize>() -> u8 uses (e: N)
+    │                                           ^ cannot resolve `N` as a type or trait
+    │
+    = consider defining a type or trait named `N`
+    = or bind the effect value with `uses (name: Type)`

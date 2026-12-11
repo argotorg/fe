@@ -341,7 +341,7 @@ pub(crate) struct GenericArgError<'db> {
 fn check_argument<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: TyId<'db>,
-    kind: &Kind,
+    kind: &Kind<'db>,
     expected: Option<TyId<'db>>,
     evaluate: bool,
 ) -> Result<TyId<'db>, InvalidCause<'db>> {
@@ -798,6 +798,39 @@ fn valid<T = u256>() {}
             .unwrap_err();
         assert!(!error.from_default);
         assert_eq!(error.cause, InvalidCause::ParseError);
+    }
+
+    #[test]
+    fn const_slot_defaults_reject_mismatched_arrows_and_keep_valid_partials() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("const_slot_defaults.fe"),
+            r#"
+struct Buf<T, const N: usize> { data: [T; N] }
+struct Fixed<const N: usize, T> { x: T }
+fn bad_str<P: * -> * = String>() {}
+fn bad_buf<P: * -> * = Buf<u8>>() {}
+fn ok_fixed<P: * -> * = Fixed<4>>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        for name in ["bad_str", "bad_buf"] {
+            let func = find_func(&db, top_mod, name);
+            let error = collect_generic_params(&db, func.into())
+                .complete_args(&db, &[], &[], DefaultApplication::Identity)
+                .unwrap_err();
+            assert!(error.from_default, "{name} should fail from default");
+            assert!(
+                matches!(error.cause, InvalidCause::KindMismatch { .. }),
+                "{name} should fail with KindMismatch, got {:?}",
+                error.cause
+            );
+        }
+        let ok_fixed = find_func(&db, top_mod, "ok_fixed");
+        let completed = collect_generic_params(&db, ok_fixed.into())
+            .complete_args(&db, &[], &[], DefaultApplication::Identity)
+            .expect("Fixed<4> has kind * -> *");
+        assert_eq!(completed.len(), 1);
     }
 
     #[test]

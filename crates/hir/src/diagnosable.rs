@@ -109,9 +109,13 @@ fn trait_bound_lowering_diag<'db>(
 
     match error {
         // The reference's argument diagnostics report a path written in an
-        // argument that names no type.
+        // argument that names no type, or an ill-kinded associated type binding.
         TraitRefLowerError::PathResError(err)
-            if matches!(err.kind, PathResErrorKind::TraitGenericArgType { .. }) =>
+            if matches!(
+                err.kind,
+                PathResErrorKind::TraitGenericArgType { .. }
+                    | PathResErrorKind::AssocArgKindMismatch { .. }
+            ) =>
         {
             None
         }
@@ -352,10 +356,10 @@ impl<'db> Func<'db> {
             ) {
                 return vec![diag];
             }
-            if !ret.is_star_kind(db) {
-                diags.push(TyLowerDiag::ExpectedStarKind(span).into());
-            } else if ret.is_const_ty(db) {
+            if ret.is_const_ty(db) {
                 diags.push(TyLowerDiag::NormalTypeExpected { span, given: ret }.into());
+            } else if !ret.is_star_kind(db) {
+                diags.push(TyLowerDiag::ExpectedStarKind(span).into());
             } else if let ty::trait_resolution::WellFormedness::IllFormed { goal, subgoal } =
                 ty::trait_resolution::check_ty_wf(db, solve_cx, ret)
             {
@@ -2089,10 +2093,6 @@ impl<'db> VariantView<'db> {
             if ty.has_invalid(db) {
                 continue;
             }
-            if !ty.is_star_kind(db) {
-                out.push(TyLowerDiag::ExpectedStarKind(span.clone().into()).into());
-                continue;
-            }
             if ty.is_const_ty(db) {
                 out.push(
                     TyLowerDiag::NormalTypeExpected {
@@ -2101,6 +2101,10 @@ impl<'db> VariantView<'db> {
                     }
                     .into(),
                 );
+                continue;
+            }
+            if !ty.is_star_kind(db) {
+                out.push(TyLowerDiag::ExpectedStarKind(span.clone().into()).into());
                 continue;
             }
             if ty.is_view(db) {
