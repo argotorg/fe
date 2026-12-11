@@ -125,3 +125,12 @@ sonatina-codegen = { opt-level = 3 }
 sonatina-cranelift = { opt-level = 3 }
 sonatina-wasm = { opt-level = 3 }
 sonatina-verifier = { opt-level = 3 }
+
+[patch."https://github.com/fe-lang/sonatina"]
+sonatina-ir = { git = "https://github.com/micahscopes/sonatina", rev = "b907f8138a3e46bb06bf6ca8efef3aa722b15ad6" }
+sonatina-triple = { git = "https://github.com/micahscopes/sonatina", rev = "b907f8138a3e46bb06bf6ca8efef3aa722b15ad6" }
+sonatina-codegen = { git = "https://github.com/micahscopes/sonatina", rev = "b907f8138a3e46bb06bf6ca8efef3aa722b15ad6" }
+sonatina-cranelift = { git = "https://github.com/micahscopes/sonatina", rev = "b907f8138a3e46bb06bf6ca8efef3aa722b15ad6" }
+sonatina-wasm = { git = "https://github.com/micahscopes/sonatina", rev = "b907f8138a3e46bb06bf6ca8efef3aa722b15ad6" }
+sonatina-verifier = { git = "https://github.com/micahscopes/sonatina", rev = "b907f8138a3e46bb06bf6ca8efef3aa722b15ad6" }
+sonatina-sp1 = { git = "https://github.com/micahscopes/sonatina", rev = "b907f8138a3e46bb06bf6ca8efef3aa722b15ad6" }

@@ -9,7 +9,11 @@
 use common::InputDb;
 use dir_test::{Fixture, dir_test};
 use driver::DriverDataBase;
-use fe_codegen::{OptLevel, emit_module_sonatina_ir, emit_module_sonatina_ir_optimized};
+use fe_codegen::{
+    OptLevel, SonatinaBytecodeOptions, emit_module_sonatina_bytecode,
+    emit_module_sonatina_bytecode_with_options, emit_module_sonatina_ir,
+    emit_module_sonatina_ir_optimized, emit_module_sonatina_ir_optimized_with_runs,
+};
 use std::{collections::HashSet, path::Path};
 use test_utils::{
     _macro_support::_insta::{self, Settings},
@@ -603,4 +607,95 @@ fn maybe_mut_bodies_share_callees(fixture: Fixture<&str>) {
         notes, 1,
         "both bodies of `slot` should call one instance of `note`:\n{ir}"
     );
+}
+
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "optimize_runs_loops.fe")]
+fn optimize_runs_scales_loop_unrolling(fixture: Fixture<&str>) {
+    with_top_mod_for_source(&fixture, |db, top_mod| {
+        let diags = db.run_on_top_mod(top_mod);
+        assert!(
+            diags.is_empty(),
+            "fixture should have no frontend diagnostics:\n{}",
+            diags.format_diags(db)
+        );
+
+        let default_ir = emit_module_sonatina_ir_optimized(db, top_mod, OptLevel::O2, None)
+            .expect("default O2 IR should emit");
+        let none_ir =
+            emit_module_sonatina_ir_optimized_with_runs(db, top_mod, OptLevel::O2, None, None)
+                .expect("None runs IR should emit");
+        assert_eq!(default_ir, none_ir, "None runs must match default IR");
+
+        let default_bc = emit_module_sonatina_bytecode(db, top_mod, OptLevel::O2, None)
+            .expect("default bytecode should compile");
+        let none_bc = emit_module_sonatina_bytecode_with_options(
+            db,
+            top_mod,
+            OptLevel::O2,
+            None,
+            SonatinaBytecodeOptions::default(),
+        )
+        .expect("None runs bytecode should compile");
+        for (name, contract) in &default_bc {
+            assert_eq!(
+                contract.runtime, none_bc[name].runtime,
+                "{name}: None runs must match default runtime bytecode"
+            );
+        }
+
+        let low_ir =
+            emit_module_sonatina_ir_optimized_with_runs(db, top_mod, OptLevel::O2, None, Some(1))
+                .expect("runs=1 IR should emit");
+        let low_auto = sonatina_function_body(&low_ir, "%contract_runtime_root_AutoLoop(")
+            .expect("missing AutoLoop at runs=1");
+        assert!(
+            low_auto.contains("phi "),
+            "AutoLoop should stay rolled at runs=1:\n{low_auto}"
+        );
+
+        let high_ir = emit_module_sonatina_ir_optimized_with_runs(
+            db,
+            top_mod,
+            OptLevel::O2,
+            None,
+            Some(1_000_000_000),
+        )
+        .expect("high runs IR should emit");
+        let high_auto = sonatina_function_body(&high_ir, "%contract_runtime_root_AutoLoop(")
+            .expect("missing AutoLoop at high runs");
+        assert!(
+            !high_auto.contains("phi "),
+            "AutoLoop should unroll at high runs:\n{high_auto}"
+        );
+        assert_eq!(high_auto.matches("black_box ").count(), 12);
+
+        let low_bc = emit_module_sonatina_bytecode_with_options(
+            db,
+            top_mod,
+            OptLevel::O2,
+            Some("AutoLoop"),
+            SonatinaBytecodeOptions {
+                optimize_runs: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("runs=1 bytecode should compile");
+        let high_bc = emit_module_sonatina_bytecode_with_options(
+            db,
+            top_mod,
+            OptLevel::O2,
+            Some("AutoLoop"),
+            SonatinaBytecodeOptions {
+                optimize_runs: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .expect("runs=10_000 bytecode should compile");
+        assert!(
+            high_bc["AutoLoop"].runtime.len() > low_bc["AutoLoop"].runtime.len(),
+            "AutoLoop runtime should grow when unrolled at high runs ({} vs {})",
+            high_bc["AutoLoop"].runtime.len(),
+            low_bc["AutoLoop"].runtime.len()
+        );
+    });
 }
