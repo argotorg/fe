@@ -221,14 +221,17 @@ pub fn check_const_body<'db>(
     (diags, body)
 }
 
-/// A const is an owned value, copied at each use, so its type is neither a
-/// `#[view]` type, whose values are made only in its own module, nor a
-/// state-only one.
+/// A const is an owned value, copied at each use, so its type must have kind
+/// `*` and be neither a `#[view]` type, whose values are made only in its own
+/// module, nor a state-only one.
 pub(crate) fn const_type_diag<'db>(
     db: &'db dyn HirAnalysisDb,
     span: DynLazySpan<'db>,
     ty: TyId<'db>,
 ) -> Option<TyDiagCollection<'db>> {
+    if !ty.is_star_kind(db) {
+        return Some(TyLowerDiag::ExpectedStarKind(span).into());
+    }
     if let Some(view) = ty.is_view(db).then_some(ty).or_else(|| ty.view_part(db)) {
         return Some(
             TyLowerDiag::ViewTypeMode {
@@ -1216,7 +1219,7 @@ fn const_body_ctfe_diags_with_context<'db>(
     policy: ConstUsePolicy,
     context: Option<ConstDiagContext>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    if expected.has_invalid(db) {
+    if expected.has_invalid(db) || !expected.is_star_kind(db) {
         return Vec::new();
     }
     let owner = BodyOwner::AnonConstBody { body, expected };

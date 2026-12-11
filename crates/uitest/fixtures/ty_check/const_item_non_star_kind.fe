@@ -1,0 +1,56 @@
+struct Box<T> {}
+struct S {}
+
+type BoxAlias = Box
+
+#[view]
+struct ViewBox {
+    x: u8,
+}
+
+// Module const with non-* type and alias to non-* type.
+const MOD_NON_STAR: Box = 1
+const MOD_ALIAS_NON_STAR: BoxAlias = 1
+
+// Inherent impl associated const with non-* type.
+impl S {
+    const INHERENT_NON_STAR: Box = 1
+}
+
+// Trait associated consts: non-*, default value, HKT param, shape, and #[view].
+trait TraitNonStar {
+    const DECL: Box
+    const WITH_DEFAULT: Box = 1
+}
+
+impl TraitNonStar for S {
+    const DECL: Box = 1
+}
+
+trait TraitHktParam<P: * -> *> {
+    const PARAM_NON_STAR: P
+}
+
+trait TraitShapeConst {
+    shape Step
+    const SHAPE_CONST: Self::Step
+}
+
+trait TraitViewConst {
+    const VIEW_CONST: ViewBox
+}
+
+// Valid controls.
+const MOD_VALID: u8 = 1
+
+impl S {
+    const INHERENT_VALID: u8 = 2
+}
+
+trait TraitValid {
+    const VALID: u8 = 3
+}
+
+impl TraitValid for S {
+    const VALID: u8 = 4
+}
