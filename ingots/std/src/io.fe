@@ -261,8 +261,8 @@ pub fn eprint_buffer(_ text: MemBuffer) uses (err: mut Stderr) {
 pub trait Read {
     /// Reads at most `buf.len()` bytes into the start of `buf`: the number
     /// read, which is zero only at the end of the input or for an empty
-    /// `buf`. What `buf` holds before the read is unspecified, so a read
-    /// only writes it.
+    /// `buf`. An empty `buf` returns zero without reading the source. What
+    /// `buf` holds before the read is unspecified, so a read only writes it.
     fn read(mut self, _ buf: mut MemSpan) -> Result<Error, usize>
 
     /// Fills `buf`: an `UnexpectedEof` error if the input ends first.
@@ -539,6 +539,9 @@ impl ReadBuffer {
     // Reads into `buf` the bytes in the buffer, refilling it first if it
     // holds none.
     fn read<S: Source>(mut self, _ source: mut S, _ buf: mut MemSpan) -> Result<Error, usize> uses S::E {
+        if buf.is_empty() {
+            return Result::Ok(0)
+        }
         if self.start == self.bytes.len() && !self.refill(mut source)? {
             return Result::Ok(0)
         }
