@@ -574,6 +574,8 @@ pub enum MutabilityFix {
     Effect,
     /// A calldata pointer: calldata is read-only input.
     Calldata,
+    /// A code pointer: code is read-only.
+    Code,
 }
 
 /// Where an access marker stands in place of the names it belongs on.

@@ -491,8 +491,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
             let tail_len = self.push_binary_word(decode_bb, ArithBinOp::Sub, code_size, self_len);
             // The arguments are decoded from the code where they lie.
             let input = self.push_code_args_value(decode_bb, plan.contract.scope(), self_len);
-            if let Some(decoded) =
-                self.push_call(decode_bb, decode_fn, vec![input, zero, tail_len])
+            if let Some(decoded) = self.push_call(decode_bb, decode_fn, vec![input, zero, tail_len])
             {
                 call_args.extend(self.extract_selected_tuple_fields(
                     decode_bb,
@@ -1416,6 +1415,11 @@ impl<'db> SyntheticBodyBuilder<'db> {
         let crate::runtime::Layout::Struct(layout) = layout.data(self.db) else {
             panic!("CodeArgs should lower as a struct layout");
         };
+        assert_eq!(
+            layout.fields.len(),
+            1,
+            "CodeArgs should have a single base field"
+        );
         let base =
             self.coerce_runtime_value(bb, base, &layout.fields[0], ty.field_types(self.db)[0]);
         self.push_stmt(

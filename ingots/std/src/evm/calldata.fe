@@ -111,8 +111,9 @@ impl ByteSource for CodeArgs {
 
     #[arithmetic(unchecked)]
     fn word_at(self, _ byte_offset: u256) -> u256 {
-        // Every word offset is in the code space, which reads as zeros past
-        // the code's end.
+        // Callers (such as `Decode::decode_from_bounded`) guarantee
+        // `self.base + byte_offset` does not overflow `u256`; reads past the
+        // end of code are zero-padded by EVM `CODECOPY`.
         unsafe { *((self.base + byte_offset) as CodePtr<u256>) }
     }
 
