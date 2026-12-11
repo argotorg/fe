@@ -6585,16 +6585,15 @@ impl DiagnosticVoucher for ImplDiag<'_> {
                 // cannot resolve it (e.g., for variant constructors).
                 let span = match impl_m {
                     CallableDef::Func(func) => {
-                        // Map from "explicit param index" back to the original
-                        // index in the owner's generic parameter list.
-                        let offset = impl_m.offset_to_explicit_params_position(db);
-                        let original_idx = offset + *param_idx;
                         let owner = GenericParamOwner::Func(*func);
 
-                        owner.params(db).nth(original_idx).map_or_else(
-                            || impl_m.param_list_span().resolve(db),
-                            |p| p.name_span().resolve(db),
-                        )
+                        owner
+                            .params(db)
+                            .nth(*param_idx)
+                            .and_then(|p| {
+                                p.name_span().resolve(db).or_else(|| p.span().resolve(db))
+                            })
+                            .or_else(|| impl_m.param_list_span().resolve(db))
                     }
                     _ => impl_m.param_list_span().resolve(db),
                 };
