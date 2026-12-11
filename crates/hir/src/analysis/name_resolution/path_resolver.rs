@@ -1263,9 +1263,10 @@ pub(crate) fn trait_arg_path_diag<'db>(
     arg_idx: usize,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
 ) -> Option<TyDiagCollection<'db>> {
     let arg = path.generic_args(db).data(db).get(arg_idx)?;
-    let (nth, result) = trait_arg_path_error(db, arg, scope, assumptions, &LoweringContext::new())?;
+    let (nth, result) = trait_arg_path_error(db, arg, scope, assumptions, lowering_cx)?;
     PathResError::new(
         PathResErrorKind::TraitGenericArgType {
             arg_idx,

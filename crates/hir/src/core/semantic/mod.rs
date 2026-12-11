@@ -1574,7 +1574,14 @@ impl<'db> FuncParamView<'db> {
             return Vec::new();
         };
         let errs = if self.product(db, None).is_some() {
-            param_product_diags(db, inner_ty, func.scope(), inner_span, assumptions)
+            param_product_diags(
+                db,
+                inner_ty,
+                func.scope(),
+                inner_span,
+                assumptions,
+                &LoweringContext::new(),
+            )
         } else {
             collect_hir_ty_diags(db, func.scope(), inner_ty, inner_span, assumptions)
         };
@@ -5296,7 +5303,14 @@ pub(crate) fn assoc_ty_value_diags<'db>(
     let scope = owner.scope();
     let assumptions = constraints_for(db, owner);
     let errs = if is_shape {
-        shape_value_diags(db, hir, scope, span.clone(), assumptions)
+        shape_value_diags(
+            db,
+            hir,
+            scope,
+            span.clone(),
+            assumptions,
+            &LoweringContext::new(),
+        )
     } else {
         collect_ty_lower_errors(db, scope, hir, span.clone(), assumptions)
     };

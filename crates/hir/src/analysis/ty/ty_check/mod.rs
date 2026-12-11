@@ -786,7 +786,16 @@ pub(crate) fn invalid_effect_key_diags<'db>(
     let written = match key.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
             let path_span = span.clone().into_path_type().path();
-            let arg_diags = || path_arg_diags(db, *path, path_span.clone(), scope, assumptions);
+            let arg_diags = || {
+                path_arg_diags(
+                    db,
+                    *path,
+                    path_span.clone(),
+                    scope,
+                    assumptions,
+                    &LoweringContext::new(),
+                )
+            };
             match resolve_path(db, *path, scope, assumptions, false) {
                 Ok(PathRes::Ty(_) | PathRes::TyAlias(..)) => {
                     collect_hir_ty_diags(db, scope, key, span, assumptions)
