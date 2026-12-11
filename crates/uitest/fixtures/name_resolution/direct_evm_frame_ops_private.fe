@@ -1,0 +1,35 @@
+use core::ptr
+use std::evm::{FrameTx, ops}
+use std::evm::frame::{APPROVE_PAYMENT, Grant, TXPARAM_SIG_HASH, TXTRACE_EVENTS_COUNT}
+
+fn direct_approve() {
+    unsafe { ops::approve(offset: ptr::null<u8>(), len: 0, scope: APPROVE_PAYMENT) }
+}
+
+fn direct_txparam() -> u256 {
+    ops::txparam(TXPARAM_SIG_HASH)
+}
+
+fn direct_setcodefrom() -> u256 {
+    ops::setcodefrom(0)
+}
+
+fn direct_txtrace() -> u256 {
+    ops::txtrace(param: TXTRACE_EVENTS_COUNT, index: 0)
+}
+
+fn direct_eventdatacopy() {
+    unsafe { ops::eventdatacopy(index: 0, dest: ptr::null<u8>(), offset: 0, len: 0) }
+}
+
+fn direct_setselfdelegate() {
+    ops::setselfdelegate(0)
+}
+
+fn approve_through_trait() uses (frame: mut FrameTx) {
+    frame.approve(Grant::payment())
+}
+
+fn sig_hash_through_trait() -> u256 uses (frame: FrameTx) {
+    frame.sig_hash()
+}

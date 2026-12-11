@@ -1,0 +1,136 @@
+//! Parameters and modes for frame transactions and transaction traces.
+
+use ingot::evm::ops
+
+/// The protocol-defined caller of DEFAULT, VERIFY, PROOF, and ASSERT frames.
+pub const ENTRY_POINT: u256 = 0xaa
+
+pub const SECP256K1_VERIFIER: u256 = 0x81a1
+pub const P256_VERIFIER: u256 = 0x81a2
+pub const LEANSPHINCS_VERIFIER: u256 = 0x81a3
+
+// `TXPARAM` parameters.
+pub const TXPARAM_TYPE: u256 = 0x00
+pub const TXPARAM_NONCE: u256 = 0x01
+pub const TXPARAM_SENDER: u256 = 0x02
+pub const TXPARAM_MAX_PRIORITY_FEE_PER_GAS: u256 = 0x03
+pub const TXPARAM_MAX_FEE: u256 = 0x04
+pub const TXPARAM_BLOB_COUNT: u256 = 0x07
+pub const TXPARAM_SIG_HASH: u256 = 0x08
+pub const TXPARAM_FRAME_COUNT: u256 = 0x09
+pub const TXPARAM_CURRENT_FRAME_INDEX: u256 = 0x0a
+pub const TXPARAM_STATE_GAS_LEFT: u256 = 0x0b
+
+// `FRAMEPARAM` parameters.
+pub const FRAMEPARAM_RESOLVED_TARGET: u256 = 0x00
+pub const FRAMEPARAM_EXECUTION_GAS_LIMIT: u256 = 0x01
+pub const FRAMEPARAM_MODE: u256 = 0x02
+pub const FRAMEPARAM_FLAGS: u256 = 0x03
+pub const FRAMEPARAM_DATA_LENGTH: u256 = 0x04
+pub const FRAMEPARAM_STATUS: u256 = 0x05
+pub const FRAMEPARAM_ALLOWED_SCOPE: u256 = 0x06
+pub const FRAMEPARAM_ATOMIC_BATCH: u256 = 0x07
+pub const FRAMEPARAM_VALUE: u256 = 0x08
+pub const FRAMEPARAM_STATE_GAS_LIMIT: u256 = 0x09
+pub const FRAMEPARAM_EXECUTION_GAS_USED: u256 = 0x0a
+pub const FRAMEPARAM_STATE_GAS_USED: u256 = 0x0b
+
+// `TXTRACE` parameters (EIP-7906, draft), which read the net change of the
+// transaction so far, in an assertion frame. The table lists the accounts whose
+// balance, code hash or nonce changed, the storage slots whose value changed
+// and the events, each by index. The count parameters and the payer parameters
+// take index 0. The words of a `before` and an `after` parameter compare the
+// value at the start of the transaction with the value now.
+pub const TXTRACE_BALANCES_CHANGED: u256 = 0x00
+pub const TXTRACE_SLOTS_CHANGED: u256 = 0x01
+pub const TXTRACE_CODES_CHANGED: u256 = 0x02
+pub const TXTRACE_NONCES_CHANGED: u256 = 0x03
+pub const TXTRACE_BALANCE_ADDRESS: u256 = 0x04
+pub const TXTRACE_BALANCE_BEFORE: u256 = 0x05
+pub const TXTRACE_BALANCE_AFTER: u256 = 0x06
+pub const TXTRACE_SLOT_ADDRESS: u256 = 0x07
+pub const TXTRACE_SLOT_BEFORE: u256 = 0x08
+pub const TXTRACE_SLOT_AFTER: u256 = 0x09
+pub const TXTRACE_SLOT_KEY: u256 = 0x0a
+pub const TXTRACE_CODE_ADDRESS: u256 = 0x0b
+pub const TXTRACE_CODE_BEFORE: u256 = 0x0c
+pub const TXTRACE_CODE_AFTER: u256 = 0x0d
+pub const TXTRACE_NONCE_ADDRESS: u256 = 0x0e
+pub const TXTRACE_NONCE_BEFORE: u256 = 0x0f
+pub const TXTRACE_NONCE_AFTER: u256 = 0x10
+pub const TXTRACE_EVENTS_COUNT: u256 = 0x11
+pub const TXTRACE_EVENT_ADDRESS: u256 = 0x12
+pub const TXTRACE_EVENT_TOPIC_COUNT: u256 = 0x13
+/// The first topic of an event. Halts when the event has no such topic.
+pub const TXTRACE_EVENT_TOPIC0: u256 = 0x14
+/// The second topic of an event. Halts when the event has no such topic.
+pub const TXTRACE_EVENT_TOPIC1: u256 = 0x15
+/// The third topic of an event. Halts when the event has no such topic.
+pub const TXTRACE_EVENT_TOPIC2: u256 = 0x16
+/// The fourth topic of an event. Halts when the event has no such topic.
+pub const TXTRACE_EVENT_TOPIC3: u256 = 0x17
+pub const TXTRACE_EVENT_DATA_LEN: u256 = 0x18
+pub const TXTRACE_GAS_PRE_CHARGE: u256 = 0x19
+/// The address charged the gas pre-charge.
+pub const TXTRACE_GAS_PAYER: u256 = 0x1a
+
+pub const FRAME_MODE_DEFAULT: u256 = 0
+pub const FRAME_MODE_VERIFY: u256 = 1
+pub const FRAME_MODE_SENDER: u256 = 2
+pub const FRAME_MODE_PROOF: u256 = 3
+pub const FRAME_MODE_ASSERT: u256 = 4
+
+pub const APPROVE_NONE: u256 = 0
+pub const APPROVE_PAYMENT: u256 = 1
+pub const APPROVE_EXECUTION: u256 = 2
+pub const APPROVE_BOTH: u256 = APPROVE_PAYMENT | APPROVE_EXECUTION
+
+/// The mode of a frame of a frame transaction (EIP-8141, draft), which sets
+/// the context the frame executes in.
+pub enum FrameMode {
+    /// Executes as the entry point, `std::evm::frame::ENTRY_POINT`.
+    Default,
+    /// Identifies as the transaction's validation. Its code may approve.
+    Verify,
+    /// Executes as the transaction's sender.
+    Sender,
+    /// Proves a claim with the verifier at the frame's target.
+    Proof,
+    /// Checks the outcome of the transaction, read-only, in the trailing frames
+    /// (EIP-7906, draft).
+    Assert,
+}
+
+impl Copy for FrameMode {}
+
+impl FrameMode {
+    /// The mode `word` encodes. Other values revert without data, like
+    /// `PostOpMode::from_u8`.
+    pub const fn from_word(_ word: u256) -> Self {
+        match word {
+            FRAME_MODE_DEFAULT => FrameMode::Default,
+            FRAME_MODE_VERIFY => FrameMode::Verify,
+            FRAME_MODE_SENDER => FrameMode::Sender,
+            FRAME_MODE_PROOF => FrameMode::Proof,
+            FRAME_MODE_ASSERT => FrameMode::Assert,
+            _ => ops::revert_empty(),
+        }
+    }
+
+    /// The mode as the `FRAMEPARAM` instruction returns it: 0 to 4.
+    pub const fn to_word(self) -> u256 {
+        match self {
+            FrameMode::Default => FRAME_MODE_DEFAULT,
+            FrameMode::Verify => FRAME_MODE_VERIFY,
+            FrameMode::Sender => FRAME_MODE_SENDER,
+            FrameMode::Proof => FRAME_MODE_PROOF,
+            FrameMode::Assert => FRAME_MODE_ASSERT,
+        }
+    }
+}
+
+impl core::ops::Eq for FrameMode {
+    const fn eq(self, _ other: FrameMode) -> bool {
+        self.to_word() == other.to_word()
+    }
+}

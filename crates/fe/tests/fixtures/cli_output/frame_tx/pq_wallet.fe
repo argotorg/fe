@@ -1,0 +1,104 @@
+// A wallet with one post-quantum key. Validation approves exactly the scope the
+// frame requested when the owner's leanSPHINCS key signed the transaction's
+// signature hash; `rotate` replaces the key and runs only when the account
+// calls itself. Validation is the entry `validate()` and also the empty call
+// data of a VERIFY frame, which is the form a VERIFY frame to an account
+// conventionally has. Empty call data anywhere else (an ordinary call, a frame
+// of another mode) is a plain transfer of ether: it is accepted with any value,
+// changes nothing and returns nothing. Any other call that names no entry, such
+// as call data of one to three bytes or an unknown selector, reverts without
+// data. Build with `fe build --evm-version bogota`.
+use core::abi::ByteSource
+use std::abi::Bytes32
+use std::evm::{CallData, Ctx, Evm, Wei, is_error, revert_empty, wei}
+use std::evm::frame
+use std::evm::frame::{
+    FrameEntry,
+    Grant,
+    LeanSphincs,
+    Msg,
+    NotInFrame,
+    NotSelfCall,
+    SelfOrSponsored,
+    SelfCall,
+    SphincsKey,
+    TxView,
+    VerifyFrame,
+    proves,
+}
+
+#[test(balance = 100)]
+fn ordinary_calls_cannot_validate_or_rotate() uses (evm: mut Evm) {
+    let addr = evm.create2<PqWallet>(value: Wei::zero(), args: (42,), salt: 0)
+    let validation = evm.try_call(addr, gas: 100000, value: Wei::zero(), message: WalletMsg::Validate {})
+    assert!(!validation.success())
+    assert!(is_error<NotInFrame>(validation.returndata()))
+
+    let rotation = evm.try_call(
+        addr, gas: 100000, value: Wei::zero(), message: WalletMsg::Rotate { key: Bytes32 { val: 7 } },
+    )
+    assert!(!rotation.success())
+    assert!(is_error<NotSelfCall>(rotation.returndata()))
+
+    let transfer = evm.try_call_raw(addr, gas: 100000, value: wei(5), args: core::ptr::MemSpan::empty())
+    assert!(transfer.success())
+    assert!(transfer.returndata_len() == 0)
+    assert!(evm.balance(addr).as_wei() == 5)
+}
+
+msg WalletMsg {
+    #[selector = sol("validate()")]
+    Validate,
+    #[selector = sol("rotate(bytes32)")]
+    Rotate { key: Bytes32 },
+}
+
+/// The owner's leanSPHINCS key signed this transaction's signature hash.
+pub fn owner_signed(_ pk: SphincsKey) -> bool uses (tx: TxView) {
+    proves<LeanSphincs>(key: pk, message: Msg::SigHash)
+}
+
+fn rotate_key(_ authorization: own SelfCall, _ key: Bytes32, _ stored_key: mut u256) {
+    stored_key = key.val
+}
+
+fn approve_owner(_ v: own VerifyFrame<SelfOrSponsored>, _ key: u256) -> ! {
+    let grant = with (TxView = v) {
+        Grant::all_if(owner_signed(SphincsKey { word: key }))
+    }
+    v.deliver(grant)
+}
+
+pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
+    mut pk: u256,
+
+    init(key: u256) uses (mut pk) { pk = key }
+
+    recv WalletMsg {
+        Validate {} uses (pk, entry) {
+            let v = frame::enter_verify<SelfOrSponsored>()
+            approve_owner(v, pk)
+        }
+
+        Rotate { key } uses (mut pk, ctx) {
+            rotate_key(frame::enter_self(), key, mut pk)
+        }
+    }
+
+    recv {
+        /// Empty call data validates in a VERIFY frame and is a plain transfer
+        /// of ether anywhere else, with any value. The fallback arm also
+        /// receives call data shorter than a selector and unknown selectors;
+        /// those revert without data.
+        #[payable]
+        _ uses (pk, entry) {
+            if CallData::new().size() != 0 {
+                revert_empty()
+            }
+            if frame::in_verify_frame() {
+                let v = frame::enter_verify<SelfOrSponsored>()
+                approve_owner(v, pk)
+            }
+        }
+    }
+}

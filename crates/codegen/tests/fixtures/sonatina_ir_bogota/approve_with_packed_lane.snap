@@ -1,0 +1,163 @@
+---
+source: crates/codegen/tests/sonatina_ir.rs
+assertion_line: 678
+expression: output
+input_file: crates/codegen/tests/fixtures/sonatina_ir_bogota/approve_with_packed_lane.fe
+---
+target = "evm-ethereum-bogota"
+evm_fixed_memory_limit = 0x40
+
+type @layout_0 = {i256, i256, i256};
+
+func private %__PackedAccount_recv_0_0(v0.i256) {
+    block0:
+        v1.objref<i8> = obj.alloc i8;
+        v2.objref<@layout_0> = obj.alloc @layout_0;
+        jump block1;
+
+    block1:
+        v4.i256 = evm_sload v0;
+        v5.i8 = trunc v4 i8;
+        obj.store v1 v5;
+        v7.objref<i256> = obj.proj v2 0.i256;
+        obj.store v7 0.i256;
+        call %enable v1 v2;
+        v9.i8 = obj.load v1;
+        v10.i256 = zext v9 i256;
+        v12.i256 = and v10 255.i256;
+        v13.i256 = evm_sload v0;
+        v15.i256 = and v13 -256.i256;
+        v16.i256 = or v15 v12;
+        evm_sstore v0 v16;
+        v18.objref<i256> = obj.proj v2 1.i256;
+        v19.i256 = obj.load v18;
+        v21.objref<i256> = obj.proj v2 2.i256;
+        v22.i256 = obj.load v21;
+        v23.i256 = mload v19 i256;
+        v25.i256 = add v19 32.i256;
+        evm_approve v25 v22 v23;
+}
+
+func private %approve_raw(v0.i256, nocapture v1.objref<@layout_0>) {
+    block0:
+        jump block1;
+
+    block1:
+        v2.i256 = call %null;
+        (v5.i256, v6.i1) = uaddo 0.i256 32.i256;
+        br v6 block2 block3;
+
+    block2:
+        mstore 0.i256 35408467139433450592217433187231851964531694900788300625387963629091585785856.i256 i256;
+        mstore 4.i256 17.i256 i256;
+        evm_revert 0.i256 36.i256;
+
+    block3:
+        v11.*i8 = evm_malloc v5;
+        v12.i256 = ptr_to_int v11 i256;
+        mstore v12 v0 i256;
+        v16.i256 = add v12 32.i256;
+        evm_mcopy v16 v2 0.i256;
+        v21.objref<i256> = obj.proj v1 1.i256;
+        obj.store v21 v12;
+        v23.objref<i256> = obj.proj v1 2.i256;
+        obj.store v23 0.i256;
+        v24.objref<i256> = obj.proj v1 0.i256;
+        obj.store v24 4.i256;
+        return;
+}
+
+func inline(always) private %contract_init_abi_PackedAccount() {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = evm_call_value;
+        v2.i1 = eq v1 0.i256;
+        v3.i1 = is_zero v2;
+        br v3 block2 block3;
+
+    block2:
+        evm_revert 0.i256 0.i256;
+
+    block3:
+        return;
+}
+
+func private %contract_init_root_PackedAccount() {
+    block0:
+        jump block1;
+
+    block1:
+        call %contract_init_abi_PackedAccount;
+        v2.i256 = sym_addr &PackedAccount_runtime;
+        v3.i256 = sym_size &PackedAccount_runtime;
+        evm_return_code v2 v3;
+}
+
+func private %contract_recv_abi_PackedAccount_fallback() {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = evm_call_value;
+        v2.i1 = eq v1 0.i256;
+        v3.i1 = is_zero v2;
+        br v3 block2 block3;
+
+    block2:
+        evm_revert 0.i256 0.i256;
+
+    block3:
+        call %__PackedAccount_recv_0_0 0.i256;
+        evm_return 0.i256 0.i256;
+}
+
+func private %contract_runtime_root_PackedAccount() {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = evm_calldata_size;
+        v2.i1 = lt v1 4.i256;
+        br v2 block3 block2;
+
+    block2:
+        v4.i256 = evm_calldata_load 0.i256;
+        v6.i256 = shr 224.i256 v4;
+        v7.i32 = trunc v6 i32;
+        br_table v7 block3;
+
+    block3:
+        call %contract_recv_abi_PackedAccount_fallback;
+        unreachable;
+}
+
+func private %enable(noalias nocapture v0.objref<i8>, nocapture v1.objref<@layout_0>) {
+    block0:
+        jump block1;
+
+    block1:
+        obj.store v0 1.i8;
+        call %approve_raw 1.i256 v1;
+        return;
+}
+
+func private %null() -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        return 0.i256;
+}
+
+
+object @PackedAccount {
+    section init {
+        entry %contract_init_root_PackedAccount;
+        embed .runtime as &PackedAccount_runtime;
+    }
+    section runtime {
+        entry %contract_runtime_root_PackedAccount;
+    }
+}

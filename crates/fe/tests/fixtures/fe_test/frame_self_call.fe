@@ -1,0 +1,48 @@
+use core::abi::Encode
+use core::message::MsgVariant
+use std::abi::Sol
+use std::evm::{CallOutcome, Ctx, Evm, Wei, is_error}
+use std::evm::frame::{NotSelfCall, Verdict, VerdictFailed, enter_self}
+
+msg ProbeMsg {
+    #[selector = sol("poke()")]
+    Poke,
+    #[selector = sol("judge(bool)")]
+    Judge { ok: bool },
+}
+
+pub contract SelfProbe uses (ctx: Ctx) {
+    recv ProbeMsg {
+        Poke {} uses (ctx) {
+            let _authorization = enter_self()
+        }
+
+        Judge { ok } {
+            Verdict::holds(ok).deliver()
+        }
+    }
+}
+
+fn call_probe<M: MsgVariant<Sol> + Encode<Sol>>(_ message: own M) -> CallOutcome uses (evm: mut Evm) {
+    let addr = evm.create2<SelfProbe>(value: Wei::zero(), args: (), salt: 0)
+    evm.try_call(addr, gas: 5000000, value: Wei::zero(), message)
+}
+
+#[test]
+fn poke_from_outside_is_refused() uses (evm: mut Evm) {
+    let result = call_probe(ProbeMsg::Poke {})
+    assert!(!result.success())
+    assert!(is_error<NotSelfCall>(result.returndata()))
+}
+
+#[test]
+fn judge_true_stops() uses (evm: mut Evm) {
+    assert!(call_probe(ProbeMsg::Judge { ok: true }).success())
+}
+
+#[test]
+fn judge_false_reverts() uses (evm: mut Evm) {
+    let result = call_probe(ProbeMsg::Judge { ok: false })
+    assert!(!result.success())
+    assert!(is_error<VerdictFailed>(result.returndata()))
+}

@@ -8,74 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::tempdir;
-use test_utils::{
-    normalize::{normalize_newlines, normalize_path_separators, replace_path_token},
-    snap_test,
-};
+use test_utils::snap_test;
 
-// Helper function to normalize paths in output for portability
-fn normalize_output(output: &str) -> String {
-    let output = normalize_newlines(output);
-    let output = normalize_path_separators(output.as_ref());
-
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let project_root = std::path::Path::new(manifest_dir)
-        .parent()
-        .expect("parent")
-        .parent()
-        .expect("parent");
-
-    let normalized = replace_path_token(&output, project_root, "<project>");
-    normalize_timing_output(&normalized)
-}
-
-fn normalize_timing_output(output: &str) -> String {
-    let has_trailing_newline = output.ends_with('\n');
-    let mut normalized = output
-        .lines()
-        .map(normalize_timing_line)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if has_trailing_newline {
-        normalized.push('\n');
-    }
-    normalized
-}
-
-fn normalize_timing_line(line: &str) -> String {
-    let Some(status_idx) = ["PASS  [", "FAIL  [", "READY [", "ERROR ["]
-        .into_iter()
-        .filter_map(|marker| line.find(marker))
-        .min()
-    else {
-        return line.to_string();
-    };
-    let Some(open_rel) = line[status_idx..].find('[') else {
-        return line.to_string();
-    };
-    let open = status_idx + open_rel;
-    let Some(close_rel) = line[open..].find(']') else {
-        return line.to_string();
-    };
-    let close = open + close_rel;
-    let bracket = &line[open + 1..close];
-    let Some(seconds) = bracket.strip_suffix('s') else {
-        return line.to_string();
-    };
-    if seconds.is_empty()
-        || !seconds
-            .chars()
-            .all(|ch| ch.is_ascii_digit() || ch == '.' || ch == ' ')
-    {
-        return line.to_string();
-    }
-
-    let mut normalized = String::new();
-    normalized.push_str(&line[..open]);
-    normalized.push_str("[<time>]");
-    normalized.push_str(&line[close + 1..]);
-    normalized
-}
+mod cli_support;
+use cli_support::{FeOutput, fe_binary, normalize_output, run_fe_main, run_fe_main_impl};
 
 // Helper function to run fe check
 fn run_fe_check(path: &str) -> (String, i32) {
@@ -98,12 +34,6 @@ fn run_fe_command_with_args(subcommand: &str, path: &str, extra: &[&str]) -> (St
     args.extend_from_slice(extra);
     args.push(path);
     run_fe_main(&args)
-}
-
-// Helper function to run fe binary with specified args
-fn run_fe_main(args: &[&str]) -> (String, i32) {
-    let out = run_fe_main_impl(args, None, &[]);
-    (out.combined(), out.exit_code)
 }
 
 fn run_fe_main_in_dir(args: &[&str], cwd: &Path) -> (String, i32) {
@@ -658,59 +588,6 @@ fn test_wide_enum_size() {{
         exit_code, 0,
         "expected wide enum size test to pass:\n{output}"
     );
-}
-
-struct FeOutput {
-    stdout: String,
-    stderr: String,
-    exit_code: i32,
-}
-
-impl FeOutput {
-    /// Combined display format used by snapshot tests.
-    fn combined(&self) -> String {
-        let mut out = String::new();
-        if !self.stdout.is_empty() {
-            out.push_str("=== STDOUT ===\n");
-            out.push_str(&self.stdout);
-        }
-        if !self.stderr.is_empty() {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str("=== STDERR ===\n");
-            out.push_str(&self.stderr);
-        }
-        out.push_str(&format!("\n=== EXIT CODE: {} ===", self.exit_code));
-        normalize_output(&out)
-    }
-}
-
-fn fe_binary() -> &'static str {
-    env!("CARGO_BIN_EXE_fe")
-}
-
-fn run_fe_main_impl(args: &[&str], cwd: Option<&Path>, extra_env: &[(&str, &str)]) -> FeOutput {
-    let mut cmd = Command::new(fe_binary());
-    cmd.args(args)
-        .env("NO_COLOR", "1")
-        .env_remove("FE_BORROWCK_PROFILE")
-        .env_remove("FE_BORROWCK_SUBGRAPHS");
-    for (key, value) in extra_env {
-        cmd.env(key, value);
-    }
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    let output = cmd
-        .output()
-        .unwrap_or_else(|_| panic!("Failed to run fe {args:?}"));
-
-    FeOutput {
-        stdout: normalize_output(&String::from_utf8_lossy(&output.stdout)),
-        stderr: normalize_output(&String::from_utf8_lossy(&output.stderr)),
-        exit_code: output.status.code().unwrap_or(-1),
-    }
 }
 
 fn fe_test_runner_fixture_dir(name: &str) -> std::path::PathBuf {
@@ -3975,6 +3852,14 @@ fn test_fe_test(fixture: Fixture<&str>) {
         "fe test failed for {path}:\n{output}\n\nTo reproduce:\n  cargo run --bin fe -- test --jobs 1 {path}",
         path = fixture.path(),
     );
+    if matches!(
+        Path::new(fixture.path())
+            .file_stem()
+            .and_then(|stem| stem.to_str()),
+        Some("frame_laws" | "frame_policy_unit" | "frame_self_call")
+    ) {
+        snap_test!(output, fixture.path());
+    }
 }
 
 #[cfg(any(feature = "wasm", all(feature = "cranelift", native_host)))]
@@ -4054,6 +3939,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "for_mut_index_base",
     "forward_delegatecall",
     "forwarded_projection_spaces",
+    "frame_self_call",
     "gcd",
     "generated_type_param_names",
     "immutable_aggregate_forwarding",

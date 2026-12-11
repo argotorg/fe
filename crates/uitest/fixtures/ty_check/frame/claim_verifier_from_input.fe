@@ -1,0 +1,9 @@
+// The verifier of a claim is taken from input. `Claim` has private
+// fields, so only `claim_of` makes one, from a verifier type.
+use std::evm::frame::{Claim, Msg, TxView}
+
+fn verifier_from_input(_ from_input: u256, _ key: u256) -> bool
+uses (tx: TxView)
+{
+    tx.has_claim(Claim { verifier: from_input, key, message: Msg::SigHash })
+}

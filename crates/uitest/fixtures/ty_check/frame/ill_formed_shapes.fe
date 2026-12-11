@@ -1,0 +1,45 @@
+use std::evm::frame::{
+    Body, Either, Exec, ExecPay, FrameEntry, Pay, Payer, Proofs, SelfPaid, Then, This, Whole,
+    enter_verify,
+}
+
+type ActionsFirst = Whole<Then<Body, This<ExecPay>>>
+type ExecOnly = Whole<Then<Proofs, Then<This<Exec>, Body>>>
+type PayFirst = Whole<Then<Proofs, Then<Payer, Then<This<Exec>, Body>>>>
+type Twice = Whole<Then<Proofs, Then<This<ExecPay>, Then<Payer, Body>>>>
+type TwoHandlers = Whole<Then<This<Exec>, Then<This<Pay>, Body>>>
+
+fn actions_first() uses (entry: FrameEntry) {
+    let _v = enter_verify<ActionsFirst>()
+}
+
+fn execution_only() uses (entry: FrameEntry) {
+    let _v = enter_verify<ExecOnly>()
+}
+
+fn payment_first() uses (entry: FrameEntry) {
+    let _v = enter_verify<PayFirst>()
+}
+
+fn approval_twice() uses (entry: FrameEntry) {
+    let _v = enter_verify<Twice>()
+}
+
+fn two_handlers() uses (entry: FrameEntry) {
+    let _v = enter_verify<TwoHandlers>()
+}
+
+fn either_requires_both_sides() uses (entry: FrameEntry) {
+    let _v = enter_verify<Either<SelfPaid, ActionsFirst>>()
+}
+
+const fn no_message<const OK: bool>() -> bool {
+    assert!(OK)
+    true
+}
+
+fn needs_constraint<const OK: bool>() where no_message<OK>() {}
+
+fn check_constraint() {
+    needs_constraint<false>()
+}

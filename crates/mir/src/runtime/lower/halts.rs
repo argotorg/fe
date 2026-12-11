@@ -2,10 +2,11 @@
 //!
 //! A `mut` access of a lane works on a memory copy, which the end of the
 //! access stores back (`hold_lane`). A successful halt (RETURN, STOP,
-//! SELFDESTRUCT) ends the execution with storage as it stands, so every copy
-//! held anywhere on the call stack must be stored back first. Lowering marks
-//! where each copy is held (`RStmt::HoldLane`, `RStmt::ReleaseLane`); once
-//! projections are inlined, `unwind_halts` resolves the marks:
+//! SELFDESTRUCT, APPROVE, SETSELFDELEGATE) ends the execution with storage as it stands, so
+//! every copy held anywhere on the call stack must be stored back first.
+//! Lowering marks where each copy is held (`RStmt::HoldLane`,
+//! `RStmt::ReleaseLane`); once projections are inlined, `unwind_halts` resolves
+//! the marks:
 //!
 //! - a halt first stores back the copies its body holds there;
 //! - a call that may halt, made while the body holds copies, goes to the
@@ -19,13 +20,16 @@
 
 use std::collections::BTreeSet;
 
+use common::diagnostics::{
+    CompleteDiagnostic, DiagnosticPass, GlobalErrorCode, LabelStyle, Severity, SubDiagnostic,
+};
 use cranelift_entity::EntityRef;
 use hir::{
     analysis::{
-        semantic::{FieldIndex, SemOrigin},
+        semantic::{FieldIndex, SemOrigin, diagnostics::span_for_origin_from_body},
         ty::{AddressSpace, ty_def::TyId},
     },
-    hir_def::{BinOp, CompBinOp},
+    hir_def::{ArithBinOp, BinOp, CompBinOp},
 };
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
@@ -37,8 +41,8 @@ use crate::{
         runtime::{get_or_build_runtime_instance, runtime_body_with_lane_holds},
     },
     runtime::{
-        ConstScalar, LayoutId, LayoutKey, PlaceElem, PlaceRoot, RBlock, RBlockId, RExpr, RLocal,
-        RLocalId, RStmt, RTerminator, RefKind, RefView, RuntimeBody, RuntimeBuiltin,
+        ConstScalar, LayoutId, LayoutKey, LowerError, PlaceElem, PlaceRoot, RBlock, RBlockId,
+        RExpr, RLocal, RLocalId, RStmt, RTerminator, RefKind, RefView, RuntimeBody, RuntimeBuiltin,
         RuntimeCarrier, RuntimeClass, RuntimeLocalRoot, RuntimeParam, RuntimePlace, ScalarClass,
         ScalarRepr, ScalarRole, StructLayout, TrapKind, synthetic::uint_scalar,
     },
@@ -52,16 +56,31 @@ enum HaltKind {
     Return = 1,
     Stop = 2,
     SelfDestruct = 3,
+    Approve = 4,
+    ApproveVerify = 5,
+    SetSelfDelegate = 6,
 }
 
 impl HaltKind {
-    const ALL: [Self; 3] = [Self::Return, Self::Stop, Self::SelfDestruct];
+    const ALL: [Self; 6] = [
+        Self::Return,
+        Self::Stop,
+        Self::SelfDestruct,
+        Self::Approve,
+        Self::ApproveVerify,
+        Self::SetSelfDelegate,
+    ];
 
     fn of(terminator: &RTerminator<'_>) -> Option<Self> {
         match terminator {
             RTerminator::ReturnData { .. } => Some(Self::Return),
             RTerminator::Stop => Some(Self::Stop),
             RTerminator::SelfDestruct { .. } => Some(Self::SelfDestruct),
+            RTerminator::Approve {
+                verify_only: true, ..
+            } => Some(Self::ApproveVerify),
+            RTerminator::Approve { .. } => Some(Self::Approve),
+            RTerminator::SetSelfDelegate { .. } => Some(Self::SetSelfDelegate),
             _ => None,
         }
     }
@@ -135,7 +154,13 @@ fn halt_kinds_cycle_initial<'db>(
 }
 
 /// The halt record an unwinding variant takes last: the halt's kind, its
-/// return data's address and its length or beneficiary, in that order.
+/// return data's address and its length, beneficiary, or delegate, in that
+/// order.
+///
+/// An approval has one more value, its scope. Its record's address is that of
+/// an allocation of its own that holds the scope word and then the return
+/// data, so the record has no field for the scope alone and the layout, and
+/// the frames of the variants that cannot approve, stay as they are.
 fn halt_record_layout<'db>(db: &'db dyn MirDb) -> LayoutId<'db> {
     LayoutId::new(
         db,
@@ -162,6 +187,10 @@ pub(crate) fn halt_record_class<'db>(db: &'db dyn MirDb) -> RuntimeClass<'db> {
         view: RefView::Whole,
     }
 }
+
+/// The bytes of the scope word that precede the return data of an approval's
+/// record.
+const APPROVE_HEADER_BYTES: u64 = 32;
 
 const KIND: u16 = 0;
 const DATA: u16 = 1;
@@ -247,7 +276,10 @@ fn held_at_entry(body: &RuntimeBody<'_>) -> Vec<Option<Held>> {
 }
 
 /// Resolves the lane holds `body` marks (see the module docs).
-pub(crate) fn unwind_halts<'db>(db: &'db dyn MirDb, body: &mut RuntimeBody<'db>) {
+pub(crate) fn unwind_halts<'db>(
+    db: &'db dyn MirDb,
+    body: &mut RuntimeBody<'db>,
+) -> Result<(), LowerError> {
     let unwinds = body.key.unwinds(db);
     let flushes: FxHashMap<RLocalId, Box<[RStmt<'db>]>> = body
         .blocks
@@ -259,7 +291,7 @@ pub(crate) fn unwind_halts<'db>(db: &'db dyn MirDb, body: &mut RuntimeBody<'db>)
         })
         .collect();
     if flushes.is_empty() && !unwinds {
-        return;
+        return Ok(());
     }
     let entry = held_at_entry(body);
     let mut unwinder = Unwinder {
@@ -284,11 +316,12 @@ pub(crate) fn unwind_halts<'db>(db: &'db dyn MirDb, body: &mut RuntimeBody<'db>)
         unwinder.record = Some(PlaceRoot::Ref(param));
     }
     for (block, held) in entry.into_iter().enumerate() {
-        unwinder.rewrite_block(RBlockId::new(block), held);
+        unwinder.rewrite_block(RBlockId::new(block), held)?;
     }
     if !flag_inits.is_empty() {
         unwinder.prepend_entry(flag_inits);
     }
+    Ok(())
 }
 
 struct Unwinder<'a, 'db> {
@@ -627,9 +660,39 @@ impl<'db> Unwinder<'_, 'db> {
                 let len = self.load_record(block, WORD, word_class(), origin);
                 RTerminator::ReturnData { offset, len }
             }
+            HaltKind::Approve | HaltKind::ApproveVerify => {
+                let pointer = RuntimeClass::Scalar(pointer_class(self.db, AddressSpace::Memory));
+                let base = self.load_record(block, DATA, pointer.clone(), origin);
+                let len = self.load_record(block, WORD, word_class(), origin);
+                let scope = self.assign(
+                    block,
+                    word_class(),
+                    RExpr::Builtin(RuntimeBuiltin::Mload { addr: base }),
+                    origin,
+                );
+                let header = self.word_const(block, APPROVE_HEADER_BYTES, origin);
+                let offset = self.assign(
+                    block,
+                    pointer,
+                    RExpr::Builtin(RuntimeBuiltin::PtrOffsetBytes {
+                        ptr: base,
+                        offset: header,
+                    }),
+                    origin,
+                );
+                RTerminator::Approve {
+                    offset,
+                    len,
+                    scope,
+                    verify_only: kind == HaltKind::ApproveVerify,
+                }
+            }
             HaltKind::Stop => RTerminator::Stop,
             HaltKind::SelfDestruct => RTerminator::SelfDestruct {
                 beneficiary: self.load_record(block, WORD, word_class(), origin),
+            },
+            HaltKind::SetSelfDelegate => RTerminator::SetSelfDelegate {
+                delegate: self.load_record(block, WORD, word_class(), origin),
             },
         };
         self.terminate(block, terminator, origin);
@@ -669,8 +732,68 @@ impl<'db> Unwinder<'_, 'db> {
                 self.store_record(block, DATA, data, origin);
                 self.store_record(block, WORD, len, origin);
             }
+            RTerminator::Approve {
+                offset, len, scope, ..
+            } => {
+                let header = self.word_const(block, APPROVE_HEADER_BYTES, origin);
+                let size = self.assign(
+                    block,
+                    word_class(),
+                    RExpr::Binary {
+                        op: BinOp::Arith(ArithBinOp::Add),
+                        lhs: len,
+                        rhs: header,
+                    },
+                    origin,
+                );
+                let data = self.assign(
+                    block,
+                    RuntimeClass::Scalar(pointer_class(self.db, AddressSpace::Memory)),
+                    RExpr::Builtin(RuntimeBuiltin::Malloc { size }),
+                    origin,
+                );
+                let sink = self.local(RuntimeCarrier::Erased, RuntimeLocalRoot::None);
+                self.push(
+                    block,
+                    RStmt::Assign {
+                        dst: sink,
+                        expr: RExpr::Builtin(RuntimeBuiltin::Mstore {
+                            addr: data,
+                            value: scope,
+                        }),
+                    },
+                    origin,
+                );
+                let payload = self.assign(
+                    block,
+                    RuntimeClass::Scalar(pointer_class(self.db, AddressSpace::Memory)),
+                    RExpr::Builtin(RuntimeBuiltin::PtrOffsetBytes {
+                        ptr: data,
+                        offset: header,
+                    }),
+                    origin,
+                );
+                let sink = self.local(RuntimeCarrier::Erased, RuntimeLocalRoot::None);
+                self.push(
+                    block,
+                    RStmt::Assign {
+                        dst: sink,
+                        expr: RExpr::Builtin(RuntimeBuiltin::Mcopy {
+                            dst: payload,
+                            src: offset,
+                            len,
+                        }),
+                    },
+                    origin,
+                );
+                self.store_record(block, DATA, data, origin);
+                self.store_record(block, WORD, len, origin);
+            }
             RTerminator::SelfDestruct { beneficiary } => {
                 self.store_record(block, WORD, beneficiary, origin);
+            }
+            RTerminator::SetSelfDelegate { delegate } => {
+                self.store_record(block, WORD, delegate, origin);
             }
             _ => {}
         }
@@ -689,7 +812,44 @@ impl<'db> Unwinder<'_, 'db> {
         self.terminate(block, RTerminator::Return(value), origin);
     }
 
-    fn rewrite_block(&mut self, block: RBlockId, held: Option<Held>) {
+    /// Packed copies must be written back when they may have changed. A
+    /// VERIFY frame cannot store back, so a potentially live copy is an error.
+    fn check_verify_halt(
+        &self,
+        held: &Held,
+        kinds: HaltKinds,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), LowerError> {
+        if held.may.is_empty() || !kinds.iter().any(|kind| kind == HaltKind::ApproveVerify) {
+            return Ok(());
+        }
+        let message = "cannot hold mutable access to a packed storage field across VERIFY approval";
+        let span = self.body.key.semantic(self.db).and_then(|instance| {
+            let owner = instance.key(self.db).owner(self.db);
+            let body = owner.body(self.db);
+            span_for_origin_from_body(self.db, body, origin)
+                .or_else(|| span_for_origin_from_body(self.db, body, SemOrigin::Body(owner)))
+        });
+        let Some(span) = span else {
+            return Err(LowerError::Unsupported(message.into()));
+        };
+        Err(LowerError::Analysis(CompleteDiagnostic::new(
+            Severity::Error,
+            message.into(),
+            vec![SubDiagnostic::new(
+                LabelStyle::Primary,
+                "this call can approve while the access is still active".into(),
+                Some(span),
+            )],
+            vec![
+                "VERIFY frames are read-only. End the mutable access before calling deliver."
+                    .into(),
+            ],
+            GlobalErrorCode::new(DiagnosticPass::Mir, 1),
+        )))
+    }
+
+    fn rewrite_block(&mut self, block: RBlockId, held: Option<Held>) -> Result<(), LowerError> {
         let stmts = std::mem::take(&mut self.body.blocks[block.index()].stmts);
         let origins = std::mem::take(&mut self.body.stmt_origins[block.index()]);
         let terminator = std::mem::replace(
@@ -705,7 +865,7 @@ impl<'db> Unwinder<'_, 'db> {
                 }
             }
             self.terminate(block, terminator, terminator_origin);
-            return;
+            return Ok(());
         };
         let mut current = block;
         for (stmt, origin) in stmts.into_iter().zip(origins) {
@@ -728,6 +888,7 @@ impl<'db> Unwinder<'_, 'db> {
                     dst,
                     expr: RExpr::Call { callee, args },
                 } if let Some(kinds) = self.unwound(callee, &held) => {
+                    self.check_verify_halt(&held, kinds, origin)?;
                     let (callee, args) = self.unwinding_call(current, callee, &args, origin);
                     self.push(
                         current,
@@ -771,6 +932,7 @@ impl<'db> Unwinder<'_, 'db> {
             RTerminator::TerminalCall { callee, args }
                 if let Some(kinds) = self.unwound(callee, &held) =>
             {
+                self.check_verify_halt(&held, kinds, origin)?;
                 let (callee, args) = self.unwinding_call(current, callee, &args, origin);
                 let dst = match runtime_declaration_signature(self.db, callee.key(self.db)).ret {
                     Some(class) => self.value(class),
@@ -788,6 +950,11 @@ impl<'db> Unwinder<'_, 'db> {
                 self.finish_halt(current, kinds, origin);
             }
             terminator if self.handles_halt(&terminator, &held) => {
+                self.check_verify_halt(
+                    &held,
+                    HaltKinds::default().with(HaltKind::of(&terminator).expect("successful halt")),
+                    origin,
+                )?;
                 let current = self.flush(current, &held, origin);
                 if self.unwinds {
                     self.record_halt(current, terminator, origin);
@@ -797,5 +964,6 @@ impl<'db> Unwinder<'_, 'db> {
             }
             terminator => self.terminate(current, terminator, origin),
         }
+        Ok(())
     }
 }

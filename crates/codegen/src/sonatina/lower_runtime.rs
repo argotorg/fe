@@ -20,7 +20,10 @@ use common::InputDb;
 use common::diagnostics::SpanKind;
 use common::ingot::IngotKind;
 use common::origin::OriginExportKey;
-use common::{compilation::Target, layout::StorageLane};
+use common::{
+    compilation::{EvmVersion, Target},
+    layout::StorageLane,
+};
 use driver::DriverDataBase;
 use hir::{
     analysis::{
@@ -68,17 +71,18 @@ use sonatina_ir::{
         },
         downcast,
         evm::{
-            EvmAddMod, EvmAddress, EvmBalance, EvmBaseFee, EvmBlobBaseFee, EvmBlobHash,
+            EvmAddMod, EvmAddress, EvmApprove, EvmBalance, EvmBaseFee, EvmBlobBaseFee, EvmBlobHash,
             EvmBlockHash, EvmByte, EvmCall, EvmCallValue, EvmCalldataCopy, EvmCalldataLoad,
             EvmCalldataSize, EvmCaller, EvmChainId, EvmCodeCopy, EvmCodeLoad, EvmCodeSize,
-            EvmCoinBase, EvmCreate, EvmCreate2, EvmDelegateCall, EvmExp, EvmExtCodeCopy,
-            EvmExtCodeHash, EvmExtCodeSize, EvmGas, EvmGasLimit, EvmGasPrice, EvmInvalid,
-            EvmKeccak256, EvmKeccak256Words, EvmLog0, EvmLog1, EvmLog2, EvmLog3, EvmLog4,
-            EvmMalloc, EvmMcopy, EvmMloadBytes, EvmMsize, EvmMstore8, EvmMulMod, EvmNumber,
-            EvmOrigin, EvmPrevRandao, EvmReturn, EvmReturnCode, EvmReturnDataCopy,
-            EvmReturnDataSize, EvmRevert, EvmSdiv, EvmSelfBalance, EvmSelfDestruct, EvmSignExtend,
+            EvmCoinBase, EvmCreate, EvmCreate2, EvmDelegateCall, EvmEventDataCopy, EvmExp,
+            EvmExtCodeCopy, EvmExtCodeHash, EvmExtCodeSize, EvmFrameDataCopy, EvmFrameDataLoad,
+            EvmFrameParam, EvmGas, EvmGasLimit, EvmGasPrice, EvmHasClaim, EvmInvalid, EvmKeccak256,
+            EvmKeccak256Words, EvmLog0, EvmLog1, EvmLog2, EvmLog3, EvmLog4, EvmMalloc, EvmMcopy,
+            EvmMloadBytes, EvmMsize, EvmMstore8, EvmMulMod, EvmNumber, EvmOrigin, EvmPrevRandao,
+            EvmReturn, EvmReturnCode, EvmReturnDataCopy, EvmReturnDataSize, EvmRevert, EvmSdiv,
+            EvmSelfBalance, EvmSelfDestruct, EvmSetCodeFrom, EvmSetSelfDelegate, EvmSignExtend,
             EvmSload, EvmSmod, EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload,
-            EvmTstore, EvmUdiv, EvmUmod,
+            EvmTstore, EvmTxParam, EvmTxTrace, EvmUdiv, EvmUmod,
         },
         logic::{And, Bswap, Clz, Ctz, Not, Or, Xor},
     },
@@ -205,7 +209,7 @@ pub(super) fn compile_runtime_package_sonatina(
     db: &DriverDataBase,
     package: &RuntimePackage<'_>,
 ) -> Result<Module, LowerError> {
-    let isa = super::create_evm_isa();
+    let isa = super::create_evm_isa(db.compilation_settings().evm_target(db).version());
     compile_runtime_package_sonatina_for_isa(db, package, &isa, true, &[], NativePanics::Trap)
         .map(|(module, _)| module)
 }
@@ -228,7 +232,7 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
     external_code: &[((String, mir::RuntimeSectionName), Vec<u8>)],
     origins: bool,
 ) -> Result<Module, LowerError> {
-    let isa = super::create_evm_isa();
+    let isa = super::create_evm_isa(db.compilation_settings().evm_target(db).version());
     let builder = ModuleBuilder::new(fe_module_ctx(&isa));
     let mut lowerer = ModuleLowerer::new(
         db,
@@ -245,7 +249,31 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
     lowerer.declare_external_code(external_code);
     lowerer.lower_bodies()?;
     lowerer.declare_objects()?;
-    Ok(lowerer.finish().0)
+    let (module, _) = lowerer.finish();
+    check_evm_proposals(db, &module)?;
+    Ok(module)
+}
+
+fn check_evm_proposals(db: &DriverDataBase, module: &Module) -> Result<(), LowerError> {
+    let target = db.compilation_settings().evm_target(db);
+    // Sonatina already reports the minimum-fork error on earlier bytecode targets.
+    if module.ctx.triple.architecture != Architecture::Evm || target.version() < EvmVersion::Bogota
+    {
+        return Ok(());
+    }
+
+    for func in module.funcs() {
+        let error = module.func_store.view(func, |function| {
+            function
+                .layout
+                .iter_all_insts()
+                .find_map(|inst| target.instruction_error(function.dfg.inst(inst).as_text()))
+        });
+        if let Some(error) = error {
+            return Err(LowerError::Unsupported(error));
+        }
+    }
+    Ok(())
 }
 
 fn is_native_architecture(architecture: Architecture) -> bool {
@@ -359,7 +387,9 @@ where
     if declare_objects {
         lowerer.declare_objects()?;
     }
-    Ok(lowerer.finish())
+    let compiled = lowerer.finish();
+    check_evm_proposals(db, &compiled.0)?;
+    Ok(compiled)
 }
 
 struct ModuleLowerer<'db, 'a, I: 'static> {
@@ -1711,6 +1741,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             self.block_ends_with_payload = matches!(
                 block.terminator,
                 RTerminator::ReturnData { .. }
+                    | RTerminator::Approve { .. }
                     | RTerminator::Revert { .. }
                     | RTerminator::Panic { .. }
             );
@@ -3317,6 +3348,107 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     Type::I256,
                 )
             }
+            RuntimeBuiltin::TxParam { param } => {
+                let param = self.local_value(*param)?;
+                self.fb.insert_inst(
+                    EvmTxParam::new(self.module.required_inst::<EvmTxParam>()?, param),
+                    Type::I256,
+                )
+            }
+            RuntimeBuiltin::FrameDataLoad {
+                offset,
+                frame_index,
+            } => {
+                let offset = self.local_value(*offset)?;
+                let frame_index = self.local_value(*frame_index)?;
+                self.fb.insert_inst(
+                    EvmFrameDataLoad::new(
+                        self.module.required_inst::<EvmFrameDataLoad>()?,
+                        offset,
+                        frame_index,
+                    ),
+                    Type::I256,
+                )
+            }
+            RuntimeBuiltin::FrameDataCopy {
+                dst,
+                offset,
+                len,
+                frame_index,
+            } => {
+                let dst = self.local_value(*dst)?;
+                let offset = self.local_value(*offset)?;
+                let len = self.local_value(*len)?;
+                let frame_index = self.local_value(*frame_index)?;
+                self.fb.insert_inst_no_result(EvmFrameDataCopy::new(
+                    self.module.required_inst::<EvmFrameDataCopy>()?,
+                    dst,
+                    offset,
+                    len,
+                    frame_index,
+                ));
+                zero_for_type(&mut self.fb, Type::Unit)
+            }
+            RuntimeBuiltin::FrameParam { frame_index, param } => {
+                let frame_index = self.local_value(*frame_index)?;
+                let param = self.local_value(*param)?;
+                self.fb.insert_inst(
+                    EvmFrameParam::new(
+                        self.module.required_inst::<EvmFrameParam>()?,
+                        frame_index,
+                        param,
+                    ),
+                    Type::I256,
+                )
+            }
+            RuntimeBuiltin::TxTrace { param, index } => {
+                let param = self.local_value(*param)?;
+                let index = self.local_value(*index)?;
+                self.fb.insert_inst(
+                    EvmTxTrace::new(self.module.required_inst::<EvmTxTrace>()?, param, index),
+                    Type::I256,
+                )
+            }
+            RuntimeBuiltin::EventDataCopy {
+                index,
+                dst,
+                offset,
+                len,
+            } => {
+                let index = self.local_value(*index)?;
+                let dst = self.local_value(*dst)?;
+                let offset = self.local_value(*offset)?;
+                let len = self.local_value(*len)?;
+                self.fb.insert_inst_no_result(EvmEventDataCopy::new(
+                    self.module.required_inst::<EvmEventDataCopy>()?,
+                    index,
+                    dst,
+                    offset,
+                    len,
+                ));
+                zero_for_type(&mut self.fb, Type::Unit)
+            }
+            RuntimeBuiltin::HasClaim { verifier, key, msg } => {
+                let verifier = self.local_value(*verifier)?;
+                let key = self.local_value(*key)?;
+                let msg = self.local_value(*msg)?;
+                self.fb.insert_inst(
+                    EvmHasClaim::new(
+                        self.module.required_inst::<EvmHasClaim>()?,
+                        verifier,
+                        key,
+                        msg,
+                    ),
+                    Type::I256,
+                )
+            }
+            RuntimeBuiltin::SetCodeFrom { source } => {
+                let source = self.local_value(*source)?;
+                self.fb.insert_inst(
+                    EvmSetCodeFrom::new(self.module.required_inst::<EvmSetCodeFrom>()?, source),
+                    Type::I256,
+                )
+            }
             RuntimeBuiltin::BlobBaseFee => self.fb.insert_inst(
                 EvmBlobBaseFee::new(self.module.required_inst::<EvmBlobBaseFee>()?),
                 Type::I256,
@@ -3885,6 +4017,19 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     len,
                 ));
             }
+            RTerminator::Approve {
+                offset, len, scope, ..
+            } => {
+                let offset = self.local_value(*offset)?;
+                let len = self.local_value(*len)?;
+                let scope = self.local_value(*scope)?;
+                self.fb.insert_inst_no_result(EvmApprove::new(
+                    self.module.required_inst::<EvmApprove>()?,
+                    offset,
+                    len,
+                    scope,
+                ));
+            }
             RTerminator::ReturnCode { offset, len } => {
                 let offset = self.local_value(*offset)?;
                 let len = self.local_value(*len)?;
@@ -3944,6 +4089,13 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 self.fb.insert_inst_no_result(EvmSelfDestruct::new(
                     self.module.required_inst::<EvmSelfDestruct>()?,
                     beneficiary,
+                ));
+            }
+            RTerminator::SetSelfDelegate { delegate } => {
+                let delegate = self.local_value(*delegate)?;
+                self.fb.insert_inst_no_result(EvmSetSelfDelegate::new(
+                    self.module.required_inst::<EvmSetSelfDelegate>()?,
+                    delegate,
                 ));
             }
             RTerminator::Trap(kind) => {

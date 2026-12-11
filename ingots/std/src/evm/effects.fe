@@ -27,6 +27,19 @@ use ingot::abi::Sol
 use ingot::abi::sol::{decode_input_at, decode_output}
 use super::calldata::CallData
 use super::contract_field_slot
+use super::frame::{
+    FrameMode,
+    Grant,
+    SelfCall,
+    read_sig_hash,
+    read_sender,
+    read_frame_count,
+    read_frame_mode,
+    read_frame_target,
+    read_frame_word,
+    FRAMEPARAM_DATA_LENGTH,
+    TXPARAM_CURRENT_FRAME_INDEX,
+}
 use super::panic::{PANIC_OVERFLOW, Panic}
 use super::units::{Timestamp, Wei}
 use ingot::evm::ops
@@ -1510,5 +1523,224 @@ impl ContractHost for Evm {
             let out = encode_return_alloc<A, T>(value)
             self.return_bytes(data: out.span())
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Frame transactions
+// -----------------------------------------------------------------------------
+
+/// Bogota frame transactions (EIP-8141) and transaction traces (EIP-7906).
+///
+/// Contracts declare this effect where they need raw frame instructions.
+/// The frame inspection and approval methods require EIP-8141 and halt
+/// outside a frame transaction. The trace methods require EIP-7906.
+///
+/// An account validates a transaction in a `Verify` frame: it checks the
+/// transaction, usually through `sig_hash` and `has_claim`, and ends the
+/// frame with `approve`. Frame indices count from 0. A frame index past the
+/// last frame, the data of a `Proof` frame, and the status of the current or a
+/// later frame halt.
+///
+/// `tx_trace` and `event_data_copy` (EIP-7906) read the net change of the
+/// transaction so far. They work only in an assertion frame (`FrameMode::Assert`)
+/// and halt in any other frame, and when the request names nothing.
+pub trait FrameTx: EvmCapabilitySeal {
+    /// The transaction value `TXPARAM` returns for `param`, one of the
+    /// `std::evm::frame::TXPARAM_*` constants.
+    fn tx_param(self, _ param: u256) -> u256
+    /// The hash of the transaction a signature or proof covers.
+    fn sig_hash(self) -> u256
+    fn tx_sender(self) -> Address
+    fn frame_count(self) -> u256
+    /// The index of the frame that is executing, also in nested calls.
+    fn current_frame_index(self) -> u256
+    /// The value `FRAMEPARAM` returns for `param` of frame `frame`, one of the
+    /// `std::evm::frame::FRAMEPARAM_*` constants.
+    fn frame_param(self, frame: u256, _ param: u256) -> u256
+    /// The account a frame executes in, once resolved. A frame whose target
+    /// is null executes in the transaction's sender.
+    fn frame_target(self, frame: u256) -> Address
+    fn frame_mode(self, frame: u256) -> FrameMode
+    fn frame_data_len(self, frame: u256) -> u256
+    /// The word at byte `offset` of the data of frame `frame`, zero-padded
+    /// like `calldataload`.
+    fn frame_data_load(self, frame: u256, offset: u256) -> u256
+    /// As `RawOps::calldatacopy`, from the data of frame `frame`.
+    fn frame_data_copy(
+        mut self,
+        frame: u256,
+        dest: mut MemBuffer,
+        dest_offset: u256,
+        src_offset: u256,
+        len: u256,
+    )
+    /// Whether a proof frame of the transaction proves the claim `(verifier,
+    /// key, message)`: that `verifier` accepted a proof for `key` and `message`. A
+    /// claim is as sound as its verifier, so pass one the account trusts.
+    fn has_claim(self, verifier: Address, key: u256, message: u256) -> bool
+    /// Ends the frame successfully with empty return data, and approves the
+    /// transaction as `scope` says. Reverts when the frame may not give that
+    /// scope.
+    fn approve(mut self, _ scope: Grant) -> !
+    /// Passes the scope word directly to `APPROVE` with empty return data.
+    /// The instruction rejects zero or any scope beyond what the frame allows.
+    fn approve_raw(mut self, _ scope: u256) -> !
+    /// The value `TXTRACE` returns for `param` at the entry `index`, one of the
+    /// `std::evm::frame::TXTRACE_*` constants. The count parameters and the
+    /// payer parameters take index 0. Halts outside an assertion frame, and
+    /// when the entry does not exist.
+    fn tx_trace(self, _ param: u256, index: u256) -> u256
+    /// As `frame_data_copy`, from the data of event `event` of the transaction
+    /// (EIP-7906). Halts outside an assertion frame, and when the range passes
+    /// the end of the data of the event.
+    fn event_data_copy(
+        mut self,
+        event: u256,
+        dest: mut MemBuffer,
+        dest_offset: u256,
+        src_offset: u256,
+        len: u256,
+    )
+}
+
+impl FrameTx for Evm {
+    fn tx_param(self, _ param: u256) -> u256 {
+        ops::txparam(param)
+    }
+    fn sig_hash(self) -> u256 {
+        read_sig_hash()
+    }
+    fn tx_sender(self) -> Address {
+        read_sender()
+    }
+    fn frame_count(self) -> u256 {
+        read_frame_count()
+    }
+    fn current_frame_index(self) -> u256 {
+        ops::txparam(TXPARAM_CURRENT_FRAME_INDEX)
+    }
+    fn frame_param(self, frame: u256, _ param: u256) -> u256 {
+        ops::frameparam(frame_index: frame, param: param)
+    }
+    fn frame_target(self, frame: u256) -> Address {
+        read_frame_target(frame)
+    }
+    fn frame_mode(self, frame: u256) -> FrameMode {
+        read_frame_mode(frame)
+    }
+    fn frame_data_len(self, frame: u256) -> u256 {
+        ops::frameparam(frame_index: frame, param: FRAMEPARAM_DATA_LENGTH)
+    }
+    fn frame_data_load(self, frame: u256, offset: u256) -> u256 {
+        read_frame_word(frame, offset)
+    }
+    fn frame_data_copy(
+        mut self,
+        frame: u256,
+        dest: mut MemBuffer,
+        dest_offset: u256,
+        src_offset: u256,
+        len: u256,
+    ) {
+        let dest_ptr = prepare_copy_destination(
+            dest: mut dest,
+            dest_offset,
+            len,
+        )
+        // Unlike `calldatacopy`, a zero-length copy still halts for a frame
+        // whose data is unreadable, so the instruction always runs.
+        unsafe {
+            ops::framedatacopy(
+                dest: dest_ptr,
+                offset: src_offset,
+                len,
+                frame_index: frame,
+            )
+        }
+        finish_copy_destination(dest: mut dest, dest_offset, len)
+    }
+    fn has_claim(self, verifier: Address, key: u256, message: u256) -> bool {
+        ops::hasclaim(verifier: verifier.inner, key, message) != 0
+    }
+    fn approve(mut self, _ scope: Grant) -> ! {
+        self.approve_raw(scope.scope())
+    }
+    fn approve_raw(mut self, _ scope: u256) -> ! {
+        unsafe { ops::approve(offset: ptr::null<u8>(), len: 0, scope: scope) }
+    }
+    fn tx_trace(self, _ param: u256, index: u256) -> u256 {
+        ops::txtrace(param: param, index: index)
+    }
+    fn event_data_copy(
+        mut self,
+        event: u256,
+        dest: mut MemBuffer,
+        dest_offset: u256,
+        src_offset: u256,
+        len: u256,
+    ) {
+        let dest_ptr = prepare_copy_destination(
+            dest: mut dest,
+            dest_offset,
+            len,
+        )
+        // A zero-length copy still halts outside an assertion frame, and for a
+        // range past the end of the data, so the instruction always runs.
+        unsafe {
+            ops::eventdatacopy(
+                index: event,
+                dest: dest_ptr,
+                offset: src_offset,
+                len,
+            )
+        }
+        finish_copy_destination(dest: mut dest, dest_offset, len)
+    }
+}
+
+fn finish_copy_destination(dest: mut MemBuffer, dest_offset: u256, len: u256) {
+    if len != 0 {
+        let end: usize = (dest_offset + len).downcast_unchecked()
+        if end > dest.len() {
+            unsafe { dest.set_len(end) }
+        }
+    }
+}
+
+/// Authority to update the current account's delegation under EIP-7851.
+pub trait Delegation: EvmCapabilitySeal {
+    /// Schedules delegation with ECDSA disabled and exits the current call
+    /// frame cleanly with empty return data. Requires a call from the account
+    /// itself. Halts in a static context, for the zero address, or without an
+    /// existing delegation indicator.
+    fn set_self_delegate(mut self, _ delegate: Address, authorization: own SelfCall) -> !
+    /// Schedules the same update after a manual self-call check and exits the
+    /// current call frame cleanly with empty return data.
+    ///
+    /// The caller must establish that the current caller is this account.
+    unsafe fn set_self_delegate_raw(mut self, _ delegate: Address) -> !
+}
+
+impl Delegation for Evm {
+    fn set_self_delegate(mut self, _ delegate: Address, authorization: own SelfCall) -> ! {
+        unsafe { self.set_self_delegate_raw(delegate) }
+    }
+    unsafe fn set_self_delegate_raw(mut self, _ delegate: Address) -> ! {
+        ops::setselfdelegate(delegate.inner)
+    }
+}
+
+/// Authority to adopt code under EIP-8298. Requires `bogota-7851+8298`.
+pub trait CodeAdoption: EvmCapabilitySeal {
+    /// Records the current account's replacement code for the end of the
+    /// transaction. Returns false and leaves the record unchanged if
+    /// `source` is invalid.
+    fn set_code_from(mut self, _ source: Address) -> bool
+}
+
+impl CodeAdoption for Evm {
+    fn set_code_from(mut self, _ source: Address) -> bool {
+        ops::setcodefrom(source.inner) != 0
     }
 }

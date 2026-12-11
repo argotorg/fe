@@ -29,7 +29,7 @@ use check::check;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, value_parser};
 use colored::Colorize;
 use common::InputDb;
-use common::compilation::{Platform, Target};
+use common::compilation::{EvmTarget, Platform, Target};
 use driver::DriverDataBase;
 use driver::project_target::{TargetConflict, project_target};
 use fmt as fe_fmt;
@@ -56,6 +56,8 @@ pub enum ColorChoice {
 pub enum BuildEmit {
     Bytecode,
     RuntimeBytecode,
+    /// Geas source for the contract's deployment bytecode (`<Contract>.geas`).
+    Geas,
     Ir,
     Abi,
     Metadata,
@@ -269,6 +271,25 @@ pub struct OptimizeArgs {
     optimize: Option<String>,
 }
 
+#[derive(Debug, Clone, Args)]
+pub struct EvmTargetArgs {
+    /// EVM fork with optional +EIP and -EIP suffixes, such as bogota+7906.
+    #[arg(long, value_name = "FORK")]
+    evm_version: Option<EvmTarget>,
+}
+
+impl EvmTargetArgs {
+    fn resolve(&self, target: Target) -> EvmTarget {
+        if self.evm_version.is_some() && target != Target::Evm {
+            eprintln!(
+                "Error: `--evm-version` applies to EVM code and requires `--backend sonatina`"
+            );
+            std::process::exit(1);
+        }
+        self.evm_version.unwrap_or_default()
+    }
+}
+
 impl OptimizeArgs {
     fn as_deref(&self) -> Option<&str> {
         self.optimize.as_deref()
@@ -305,7 +326,8 @@ pub enum Command {
                 "report",
                 "link",
                 "link_lib",
-                "wasm_stack_size"
+                "wasm_stack_size",
+                "evm_version"
             ]
         )]
         from_metadata: Option<Utf8PathBuf>,
@@ -318,6 +340,8 @@ pub enum Command {
         backend: Option<BuildBackend>,
         #[command(flatten)]
         optimize: OptimizeArgs,
+        #[command(flatten)]
+        evm: EvmTargetArgs,
         /// Output directory for artifacts.
         #[arg(long)]
         out_dir: Option<Utf8PathBuf>,
@@ -376,6 +400,8 @@ pub enum Command {
         /// `sonatina`.
         #[arg(long, value_enum)]
         backend: Option<BuildBackend>,
+        #[command(flatten)]
+        evm: EvmTargetArgs,
         /// Compilation profile to use when resolving profile-aware config.
         #[arg(long, default_value = "dev", value_name = "PROFILE")]
         profile: String,
@@ -443,6 +469,8 @@ pub enum Command {
     },
     /// Run Fe tests in a file or directory.
     Test {
+        #[command(flatten)]
+        evm: EvmTargetArgs,
         /// Execution backend for tests. Defaults to the one for the `target` in
         /// `fe.toml`, or `sonatina`.
         #[arg(long, value_enum)]
@@ -852,6 +880,7 @@ pub fn run(opts: &Options) {
             contract,
             backend,
             optimize,
+            evm,
             out_dir,
             profile,
             emit,
@@ -889,6 +918,7 @@ pub fn run(opts: &Options) {
                 );
                 return;
             }
+            let evm_target = evm.resolve(backend.target());
             let opt_level = match effective_opt_level(optimize.as_deref()) {
                 Ok(level) => level,
                 Err(err) => {
@@ -903,6 +933,7 @@ pub fn run(opts: &Options) {
                 contract.as_deref(),
                 backend,
                 opt_level,
+                evm_target,
                 &emit,
                 NativeLink {
                     paths: link,
@@ -921,6 +952,7 @@ pub fn run(opts: &Options) {
             ingot,
             standalone,
             backend,
+            evm,
             profile,
             dump_mir,
             report,
@@ -928,11 +960,13 @@ pub fn run(opts: &Options) {
             report_failed_only,
             recovery_mode,
         } => {
+            let backend = resolve_backend(*backend, path, ingot.as_deref(), *standalone);
             match check(
                 path,
                 ingot.as_deref(),
                 *standalone,
-                resolve_backend(*backend, path, ingot.as_deref(), *standalone),
+                backend,
+                evm.resolve(backend.target()),
                 profile,
                 *dump_mir,
                 (*report).then_some(report_out),
@@ -993,6 +1027,7 @@ pub fn run(opts: &Options) {
             run_fmt(path.as_ref(), *check);
         }
         Command::Test {
+            evm,
             backend,
             native_timeout_secs,
             native_output_limit_kib,
@@ -1035,6 +1070,7 @@ pub fn run(opts: &Options) {
                 paths.clone()
             };
             let backend = resolve_test_backend(*backend, &paths, ingot.as_deref());
+            let evm_target = evm.resolve(backend.target());
             match test::run_tests(
                 &paths,
                 ingot.as_deref(),
@@ -1045,6 +1081,7 @@ pub fn run(opts: &Options) {
                 profile,
                 opt_level,
                 backend,
+                evm_target,
                 *native_timeout_secs,
                 *native_output_limit_kib,
                 emit,

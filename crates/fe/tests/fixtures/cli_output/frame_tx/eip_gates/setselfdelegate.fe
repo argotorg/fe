@@ -1,0 +1,15 @@
+use std::evm::{Address, Ctx, Delegation}
+use std::evm::frame::enter_self
+
+msg ProbeMsg {
+    #[selector = sol("run()")]
+    Run,
+}
+
+pub contract Probe uses (ctx: Ctx, delegation: mut Delegation) {
+    recv ProbeMsg {
+        Run {} uses (ctx, mut delegation) {
+            delegation.set_self_delegate(Address::new(0x1234), authorization: enter_self())
+        }
+    }
+}

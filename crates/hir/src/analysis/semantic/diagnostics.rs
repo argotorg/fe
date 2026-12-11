@@ -193,6 +193,7 @@ impl DiagnosticVoucher for SemanticDiagnostic<'_> {
             SemanticDiagnosticKind::InstanceLimit => 16,
             SemanticDiagnosticKind::ConstDestructor => 17,
             SemanticDiagnosticKind::UnencodablePanic => 18,
+            SemanticDiagnosticKind::EvmInstructionUnavailable => 19,
         };
         let severity = match self.kind {
             SemanticDiagnosticKind::DiscardedWrites => Severity::Warning,
@@ -249,6 +250,7 @@ impl SemanticDiagnosticKind {
             Self::InstanceLimit => format!("instantiation limit exceeded in `{item}`"),
             Self::ConstDestructor => format!("compile-time destructor in `{item}`"),
             Self::UnencodablePanic => format!("panic value without revert data in `{item}`"),
+            Self::EvmInstructionUnavailable => format!("instruction unavailable in `{item}`"),
         }
     }
 }
@@ -293,7 +295,7 @@ pub(crate) fn resolve_local_source_span<'db>(
         .or_else(|| hir_body.and_then(|body| body.span().resolve(db)))
 }
 
-pub(crate) fn span_for_origin_from_body<'db>(
+pub fn span_for_origin_from_body<'db>(
     db: &'db dyn SpannedHirAnalysisDb,
     body: Option<Body<'db>>,
     origin: SemOrigin<'db>,
@@ -437,4 +439,6 @@ pub enum SemanticDiagnosticKind {
     /// A call reaching `panic_with_value` with a type that has no Sol encoding,
     /// on a target where that encoding is the panic's revert data.
     UnencodablePanic,
+    /// A call to a standard library function that needs another EVM target.
+    EvmInstructionUnavailable,
 }

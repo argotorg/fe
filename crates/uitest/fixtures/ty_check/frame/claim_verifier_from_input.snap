@@ -1,0 +1,38 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 93
+expression: diags
+input_file: fixtures/ty_check/frame/claim_verifier_from_input.fe
+---
+error[2-0003]: `verifier` is not visible
+   ┌─ claim_verifier_from_input.fe:8:26
+   │
+ 8 │     tx.has_claim(Claim { verifier: from_input, key, message: Msg::SigHash })
+   │                          ^^^^^^^^^^^^^^^^^^^^ `verifier` is not visible
+   │
+   ┌─ src/evm/frame/claim.fe:19:20
+   │
+19 │ pub struct Claim { verifier: u256, key: u256, message: Msg }
+   │                    -------- `verifier` is defined here
+
+error[2-0003]: `key` is not visible
+   ┌─ claim_verifier_from_input.fe:8:48
+   │
+ 8 │     tx.has_claim(Claim { verifier: from_input, key, message: Msg::SigHash })
+   │                                                ^^^ `key` is not visible
+   │
+   ┌─ src/evm/frame/claim.fe:19:36
+   │
+19 │ pub struct Claim { verifier: u256, key: u256, message: Msg }
+   │                                    --- `key` is defined here
+
+error[2-0003]: `message` is not visible
+   ┌─ claim_verifier_from_input.fe:8:53
+   │
+ 8 │     tx.has_claim(Claim { verifier: from_input, key, message: Msg::SigHash })
+   │                                                     ^^^^^^^^^^^^^^^^^^^^^ `message` is not visible
+   │
+   ┌─ src/evm/frame/claim.fe:19:47
+   │
+19 │ pub struct Claim { verifier: u256, key: u256, message: Msg }
+   │                                               ------- `message` is defined here

@@ -1381,6 +1381,49 @@ pub enum RuntimeBuiltin<'db> {
         index: RValueId,
     },
     BlobBaseFee,
+    /// `TXPARAM` (EIP-8141): the transaction value `param` selects.
+    TxParam {
+        param: RValueId,
+    },
+    /// Reads a word of frame data.
+    FrameDataLoad {
+        offset: RValueId,
+        frame_index: RValueId,
+    },
+    /// Copies a frame data slice to memory.
+    FrameDataCopy {
+        dst: RValueId,
+        offset: RValueId,
+        len: RValueId,
+        frame_index: RValueId,
+    },
+    /// `FRAMEPARAM` (EIP-8141): the value `param` of frame `frame_index`.
+    FrameParam {
+        frame_index: RValueId,
+        param: RValueId,
+    },
+    /// Reads a transaction trace entry.
+    TxTrace {
+        param: RValueId,
+        index: RValueId,
+    },
+    /// Copies event data to memory.
+    EventDataCopy {
+        index: RValueId,
+        dst: RValueId,
+        offset: RValueId,
+        len: RValueId,
+    },
+    /// `HASCLAIM` (EIP-8141): whether a proof frame proves `(verifier, key, msg)`.
+    HasClaim {
+        verifier: RValueId,
+        key: RValueId,
+        msg: RValueId,
+    },
+    /// Records replacement code from an eligible account.
+    SetCodeFrom {
+        source: RValueId,
+    },
     Gas,
     CurrentCodeRegionLen,
     CodeRegionOffset {
@@ -1725,6 +1768,15 @@ pub enum RTerminator<'db> {
         offset: RValueId,
         len: RValueId,
     },
+    /// `APPROVE` (EIP-8141): ends the call successfully like `ReturnData`, and
+    /// approves the transaction as the `scope` bitmask says.
+    Approve {
+        offset: RValueId,
+        len: RValueId,
+        scope: RValueId,
+        /// The typed entry point checked that this is a read-only VERIFY frame.
+        verify_only: bool,
+    },
     ReturnCode {
         offset: RValueId,
         len: RValueId,
@@ -1740,6 +1792,12 @@ pub enum RTerminator<'db> {
     },
     SelfDestruct {
         beneficiary: RValueId,
+    },
+    /// `SETSELFDELEGATE` (EIP-7851): schedules code-controlled delegation of
+    /// the current account and exits the current call frame cleanly with empty
+    /// return data.
+    SetSelfDelegate {
+        delegate: RValueId,
     },
     Trap(TrapKind),
     Return(Option<RValueId>),
@@ -1767,6 +1825,14 @@ impl<'db> RuntimeBuiltin<'db> {
             | Self::ReturnDataCopy { .. }
             | Self::CallDataCopy { .. }
             | Self::CodeCopy { .. }
+            | Self::FrameDataCopy { .. }
+            | Self::EventDataCopy { .. }
+            | Self::TxParam { .. }
+            | Self::FrameDataLoad { .. }
+            | Self::FrameParam { .. }
+            | Self::TxTrace { .. }
+            | Self::HasClaim { .. }
+            | Self::SetCodeFrom { .. }
             | Self::ExtCodeCopy { .. }
             | Self::BlackBox { .. }
             | Self::Free { .. }
@@ -1880,6 +1946,8 @@ macro_rules! walks {
                     | Self::BlackBox { value }
                     | Self::BlockHash { block: value }
                     | Self::BlobHash { index: value }
+                    | Self::TxParam { param: value }
+                    | Self::SetCodeFrom { source: value }
                     | Self::Malloc { size: value }
                     | Self::TryMalloc { size: value }
                     | Self::Free { ptr: value }
@@ -1896,6 +1964,18 @@ macro_rules! walks {
                     | Self::Saturating { lhs: a, rhs: b, .. }
                     | Self::Overflowing { lhs: a, rhs: b, .. }
                     | Self::PtrOffsetBytes { ptr: a, offset: b }
+                    | Self::FrameDataLoad {
+                        offset: a,
+                        frame_index: b,
+                    }
+                    | Self::FrameParam {
+                        frame_index: a,
+                        param: b,
+                    }
+                    | Self::TxTrace {
+                        param: a,
+                        index: b,
+                    }
                     | Self::Log0 { offset: a, len: b } => vec![a, b],
                     Self::Mcopy {
                         dst: a,
@@ -1942,12 +2022,29 @@ macro_rules! walks {
                         offset: b,
                         len: c,
                     }
+                    | Self::HasClaim {
+                        verifier: a,
+                        key: b,
+                        msg: c,
+                    }
                     | Self::Log1 {
                         offset: a,
                         len: b,
                         topic0: c,
                     } => vec![a, b, c],
-                    Self::ExtCodeCopy {
+                    Self::FrameDataCopy {
+                        dst: a,
+                        offset: b,
+                        len: c,
+                        frame_index: d,
+                    }
+                    | Self::EventDataCopy {
+                        index: a,
+                        dst: b,
+                        offset: c,
+                        len: d,
+                    }
+                    | Self::ExtCodeCopy {
                         addr: a,
                         dst: b,
                         offset: c,
@@ -2166,6 +2263,7 @@ macro_rules! walks {
                     | Self::SwitchScalar { discr: value, .. }
                     | Self::MatchEnumTag { tag: value, .. }
                     | Self::SelfDestruct { beneficiary: value }
+                    | Self::SetSelfDelegate { delegate: value }
                     | Self::Panic { code: value }
                     | Self::Return(Some(value))
                     | Self::Yield {
@@ -2175,6 +2273,7 @@ macro_rules! walks {
                     Self::ReturnData { offset, len }
                     | Self::ReturnCode { offset, len }
                     | Self::Revert { offset, len } => vec![offset, len],
+                    Self::Approve { offset, len, scope, .. } => vec![offset, len, scope],
                     Self::Goto(_)
                     | Self::RevertEmpty
                     | Self::Trap(_)
@@ -2202,11 +2301,13 @@ macro_rules! walks {
                         .collect(),
                     Self::TerminalCall { .. }
                     | Self::ReturnData { .. }
+                    | Self::Approve { .. }
                     | Self::ReturnCode { .. }
                     | Self::Revert { .. }
                     | Self::RevertEmpty
                     | Self::Panic { .. }
                     | Self::SelfDestruct { .. }
+                    | Self::SetSelfDelegate { .. }
                     | Self::Trap(_)
                     | Self::Return(_)
                     | Self::Stop => Vec::new(),

@@ -1,0 +1,18 @@
+use std::evm::{Address, Delegation}
+
+struct Packed { enabled: u8, reserved: u8 }
+
+fn migrate(_ enabled: mut u8, _ delegate: Address) -> ! uses (delegation: mut Delegation) {
+    enabled = 1
+    unsafe { delegation.set_self_delegate_raw(delegate) }
+}
+
+pub contract PackedMigrator uses (delegation: mut Delegation) {
+    mut packed: Packed
+
+    recv {
+        _ uses (mut packed, mut delegation) {
+            migrate(mut packed.enabled, Address::new(0x1234))
+        }
+    }
+}

@@ -22,7 +22,14 @@ fn with_top_mod_for_source<T>(
     fixture: &Fixture<&str>,
     f: impl for<'db> FnOnce(&'db DriverDataBase, hir::hir_def::TopLevelMod<'db>) -> T,
 ) -> T {
-    let mut db = DriverDataBase::default();
+    with_fixture_database(DriverDataBase::default(), fixture, f)
+}
+
+fn with_fixture_database<T>(
+    mut db: DriverDataBase,
+    fixture: &Fixture<&str>,
+    f: impl for<'db> FnOnce(&'db DriverDataBase, hir::hir_def::TopLevelMod<'db>) -> T,
+) -> T {
     let file_url = Url::from_file_path(fixture.path()).expect("fixture path should be absolute");
     db.workspace().touch(
         &mut db,
@@ -35,6 +42,20 @@ fn with_top_mod_for_source<T>(
         .expect("file should be loaded");
     let top_mod = db.top_mod(file);
     f(&db, top_mod)
+}
+
+fn with_frame_target<T>(
+    fixture: &Fixture<&str>,
+    target: &str,
+    f: impl for<'db> FnOnce(&'db DriverDataBase, hir::hir_def::TopLevelMod<'db>) -> T,
+) -> T {
+    use salsa::Setter;
+
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_evm_target(&mut db)
+        .to(target.parse().expect("valid EVM target"));
+    with_fixture_database(db, fixture, f)
 }
 
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "black_box_keeps_measured_work_between_gas_reads.fe")]
@@ -603,4 +624,129 @@ fn maybe_mut_bodies_share_callees(fixture: Fixture<&str>) {
         notes, 1,
         "both bodies of `slot` should call one instance of `note`:\n{ir}"
     );
+}
+
+/// Frame transaction instructions (EIP-8141, draft) need the `bogota` fork, so
+/// the fixtures of `sonatina_ir_bogota` compile for it and no other fixture
+/// does. Compiling them to bytecode for the default fork fails.
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_bogota", glob: "*.fe")]
+fn sonatina_ir_bogota_snapshot(fixture: Fixture<&str>) {
+    let fixture_path = Path::new(fixture.path());
+    let fixture_stem = fixture_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("fixture file name");
+    let evm_target = match fixture_stem {
+        "tx_trace_check" => "bogota+7906",
+        _ => "bogota",
+    };
+    let output = with_frame_target(&fixture, evm_target, |db, top_mod| {
+        emit_module_sonatina_ir(db, top_mod).expect("Sonatina IR should emit")
+    });
+
+    // The instructions each fixture exercises.
+    let instructions: &[&str] = match fixture_stem {
+        "frame_account" => &["evm_tx_param", "evm_has_claim", "evm_approve"],
+        "tx_trace_check" => &["evm_tx_trace", "evm_event_data_copy"],
+        "approve_with_packed_lane" => &["evm_sstore", "evm_mcopy", "evm_approve"],
+        "set_self_delegate_with_packed_lane" => &["evm_sstore", "evm_set_self_delegate"],
+        _ => &[],
+    };
+    for instruction in instructions {
+        assert!(
+            output.contains(instruction),
+            "missing {instruction}:\n{output}"
+        );
+    }
+    // `approve` and `set_self_delegate` end their blocks: nothing follows
+    // either instruction before the block ends.
+    let lines: Vec<&str> = output.lines().collect();
+    for terminator in ["evm_approve ", "evm_set_self_delegate "] {
+        let positions: Vec<usize> = (0..lines.len())
+            .filter(|&line| lines[line].trim_start().starts_with(terminator))
+            .collect();
+        for line in positions {
+            let next = lines.get(line + 1).map_or("", |next| next.trim());
+            assert!(
+                next.is_empty() || next.starts_with("block") || next == "}",
+                "`{}` should end its block, but `{next}` follows it:\n{output}",
+                terminator.trim_end(),
+            );
+        }
+    }
+
+    let mut settings = Settings::new();
+    settings.set_snapshot_path(fixture_path.parent().unwrap());
+    settings.set_input_file(fixture.path());
+    settings.set_prepend_module_to_snapshot(false);
+    settings.bind(|| {
+        _insta::assert_snapshot!(fixture_stem, output);
+    });
+}
+
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "verify_approval_with_packed_lane.fe")]
+fn verify_approval_rejects_held_packed_lane(fixture: Fixture<&str>) {
+    with_frame_target(&fixture, "bogota", |db, top_mod| {
+        let error = emit_module_sonatina_ir(db, top_mod).unwrap_err();
+        let diagnostic = error.diagnostic().expect("a Fe diagnostic");
+        assert_eq!(
+            diagnostic.message,
+            "cannot hold mutable access to a packed storage field across VERIFY approval"
+        );
+        let span = diagnostic.primary_span().unwrap();
+        assert_eq!(db.top_mod(span.file), top_mod);
+    });
+}
+
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_bogota", glob: "*.fe")]
+fn sonatina_ir_frame_instructions_need_bogota(fixture: Fixture<&str>) {
+    let message = with_top_mod_for_source(&fixture, |db, top_mod| {
+        let error = fe_codegen::emit_module_sonatina_bytecode(db, top_mod, OptLevel::O1, None)
+            .expect_err("the default fork has no frame transaction instructions");
+        error.diagnostic().map_or_else(
+            || error.to_string(),
+            |diagnostic| db.format_complete_diagnostics(std::slice::from_ref(diagnostic)),
+        )
+    });
+    assert!(
+        message.contains("bogota"),
+        "unexpected error message:\n{message}"
+    );
+}
+
+#[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "frame_operand_order.fe")]
+fn frame_instruction_operand_order(fixture: Fixture<&str>) {
+    let ir = with_frame_target(&fixture, "bogota+7906", |db, top_mod| {
+        emit_module_sonatina_ir_optimized(db, top_mod, OptLevel::O2, None).expect("optimized IR")
+    });
+    for (instruction, expected) in [
+        ("evm_frame_param", &["7.i256", "2.i256"][..]),
+        (
+            "evm_frame_data_copy",
+            &["<destination>", "5.i256", "32.i256", "7.i256"],
+        ),
+        (
+            "evm_event_data_copy",
+            &["9.i256", "<destination>", "13.i256", "33.i256"],
+        ),
+    ] {
+        let line = ir
+            .lines()
+            .find_map(|line| line.trim_end_matches(';').split_once(instruction))
+            .unwrap_or_else(|| panic!("missing {instruction}:\n{ir}"))
+            .1;
+        let operands: Vec<_> = line.split_whitespace().collect();
+        assert_eq!(
+            operands.len(),
+            expected.len(),
+            "{instruction}: {operands:?}"
+        );
+        for (operand, expected) in operands.into_iter().zip(expected) {
+            if *expected == "<destination>" {
+                assert!(operand.starts_with('v'), "{instruction}: {line}");
+            } else {
+                assert_eq!(operand, *expected, "{instruction}: {line}");
+            }
+        }
+    }
 }

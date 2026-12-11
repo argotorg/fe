@@ -1,0 +1,19 @@
+---
+source: crates/fe/tests/cli_output.rs
+expression: output
+input_file: tests/fixtures/fe_test/frame_grant_laws.fe
+---
+=== STDOUT ===
+PASS  [<time>] grant_meet_is_intersection
+PASS  [<time>] grant_join_is_union
+PASS  [<time>] grant_lattice_laws
+PASS  [<time>] grant_scope_words_round_trip
+PASS  [<time>] delivery_table
+PASS  [<time>] delivery_respects_meet
+PASS  [<time>] join_is_per_scope
+PASS  [<time>] verdicts_conjoin
+PASS  [<time>] claim_of_fields
+
+test result: ok. 9 passed; 0 failed
+
+=== EXIT CODE: 0 ===

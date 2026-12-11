@@ -1,0 +1,104 @@
+//! Claims and the standard frame-transaction verifiers.
+
+use super::{Address, LEANSPHINCS_VERIFIER, P256_VERIFIER, SECP256K1_VERIFIER}
+use ingot::evm::crypto::keccak_words
+
+/// The message a claim is about.
+pub enum Msg {
+    /// The signature hash of the transaction.
+    SigHash,
+    /// An explicit word.
+    Explicit(u256),
+}
+
+impl Copy for Msg {}
+
+/// A claim: that `verifier` accepted a proof for `key` and `message`. Only
+/// `claim_of` makes one, from a verifier type, so the verifier of a claim is
+/// never taken from input.
+pub struct Claim { verifier: u256, key: u256, message: Msg }
+
+impl Claim {
+    pub fn verifier(self) -> Address {
+        Address { inner: self.verifier }
+    }
+
+    pub fn key(self) -> u256 {
+        self.key
+    }
+
+    pub fn message(self) -> Msg {
+        self.message
+    }
+}
+
+/// A proof scheme with a fixed verifier address.
+pub trait Verifier {
+    /// The scheme's public key.
+    type Key
+    /// The address of the verifier, as a word.
+    const ADDRESS: u256
+    /// The length of a proof in bytes.
+    const PROOF_LEN: u256
+    /// The key as a word of a claim.
+    fn key_word(_ key: Self::Key) -> u256
+}
+
+/// The claim that `V` accepted a proof for `key` and `message`.
+pub fn claim_of<V: Verifier>(key: V::Key, message: Msg) -> Claim {
+    Claim { verifier: V::ADDRESS, key: V::key_word(key), message }
+}
+
+/// secp256k1 signatures: the key is the signer's address.
+pub struct Secp256k1 {}
+
+impl Verifier for Secp256k1 {
+    type Key = Address
+    const ADDRESS: u256 = SECP256K1_VERIFIER
+    const PROOF_LEN: u256 = 65
+    fn key_word(_ key: Address) -> u256 {
+        key.word()
+    }
+}
+
+/// P-256 signatures: the key is the address `P256Key::from_point` derives.
+pub struct P256 {}
+
+/// A P-256 public key by its address.
+pub struct P256Key { pub addr: Address }
+
+impl Copy for P256Key {}
+
+impl P256Key {
+    /// The key at the point `(qx, qy)`: the low 20 bytes of the hash of the
+    /// two coordinates.
+    pub fn from_point(qx: u256, qy: u256) -> P256Key {
+        P256Key { addr: Address::from_word_truncate(keccak_words([qx, qy])) }
+    }
+}
+
+impl Verifier for P256 {
+    type Key = P256Key
+    const ADDRESS: u256 = P256_VERIFIER
+    const PROOF_LEN: u256 = 128
+    fn key_word(_ key: P256Key) -> u256 {
+        key.addr.word()
+    }
+}
+
+/// leanSPHINCS signatures: the key is the 32-byte public key as a word.
+pub struct LeanSphincs {}
+
+/// A leanSPHINCS public key as a word.
+pub struct SphincsKey { pub word: u256 }
+
+impl Copy for SphincsKey {}
+
+impl Verifier for LeanSphincs {
+    type Key = SphincsKey
+    const ADDRESS: u256 = LEANSPHINCS_VERIFIER
+    const PROOF_LEN: u256 = 7740
+    fn key_word(_ key: SphincsKey) -> u256 {
+        key.word
+    }
+}

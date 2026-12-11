@@ -69,7 +69,7 @@ use crate::{
         storage_slot_span,
     },
 };
-use common::{compilation::Target, indexmap::IndexMap};
+use common::{compilation::Target, indexmap::IndexMap, ingot::IngotKind};
 use indexmap::IndexSet;
 use salsa::SalsaValue;
 use std::{cell::LazyCell, collections::BTreeMap};
@@ -182,6 +182,7 @@ pub(crate) enum SemanticBodyAdmissionError<'db> {
     CallSiteFinalization(crate::analysis::semantic::SemanticDiagnosticId<'db>),
     InvalidConcreteType(crate::analysis::semantic::SemanticDiagnosticId<'db>),
     InstanceLimit(crate::analysis::semantic::SemanticDiagnosticId<'db>),
+    EvmInstructionUnavailable(SemanticDiagnosticId<'db>),
 }
 
 /// A call's effect argument, at the callee effect it is passed as.
@@ -1855,6 +1856,34 @@ impl<'db> SemanticInstance<'db> {
         if let Some(diag) = instance_limit_violation(db, self) {
             return Err(SemanticBodyAdmissionError::InstanceLimit(diag));
         }
+        let owner = self.key(db).owner(db);
+        if db.compilation_settings().target(db) == Target::Evm
+            && owner.scope().ingot(db).kind(db) != IngotKind::Std
+            && let Some((origin, callee, instruction)) = instance_calls(db, self)
+                .into_iter()
+                .find_map(|(origin, callee)| {
+                    let callee = SemanticInstance::new(db, callee.key);
+                    Some((origin, callee, unavailable_evm_instruction(db, callee)?))
+                })
+        {
+            let name = checker_name(db, callee);
+            let message = db
+                .compilation_settings()
+                .evm_target(db)
+                .instruction_error(instruction)
+                .expect("the instruction is unavailable");
+            return Err(SemanticBodyAdmissionError::EvmInstructionUnavailable(
+                SemanticDiagnosticId::new(
+                    db,
+                    SemanticDiagnostic::new(
+                        self,
+                        SemanticDiagnosticKind::EvmInstructionUnavailable,
+                        format!("{message} (used by `{name}`)"),
+                        SemanticDiagnosticSpan::Origin { owner, origin },
+                    ),
+                ),
+            ));
+        }
         // A native panic needs no revert data. This follows calls out of
         // `self`, stopping at instances past the instance limits.
         if db.compilation_settings().target(db) == Target::Evm
@@ -1955,10 +1984,13 @@ impl<'db> SemanticInstance<'db> {
         kind.is_panic_with_value()
             || matches!(
                 kind,
-                RuntimeBuiltinFuncKind::ReturnData
+                RuntimeBuiltinFuncKind::Approve
+                    | RuntimeBuiltinFuncKind::ApproveVerify
+                    | RuntimeBuiltinFuncKind::ReturnData
                     | RuntimeBuiltinFuncKind::Revert
                     | RuntimeBuiltinFuncKind::RevertEmpty
                     | RuntimeBuiltinFuncKind::SelfDestruct
+                    | RuntimeBuiltinFuncKind::SetSelfDelegate
                     | RuntimeBuiltinFuncKind::Stop
                     | RuntimeBuiltinFuncKind::Panic
                     | RuntimeBuiltinFuncKind::Todo
@@ -1988,6 +2020,64 @@ fn instance_calls<'db>(
             })
         });
     calls.chain(loops).collect()
+}
+
+/// Follows standard library calls to the intrinsic. Report at the call into
+/// the library, so the diagnostic names the Fe API the program used.
+#[salsa::tracked(returns(copy), cycle_initial = unavailable_evm_instruction_cycle_initial)]
+fn unavailable_evm_instruction<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Option<&'static str> {
+    let owner = instance.key(db).owner(db);
+    if owner.scope().ingot(db).kind(db) != IngotKind::Std {
+        return None;
+    }
+    if let BodyOwner::Func(func, _) = owner
+        && let Some(kind) = runtime_builtin_func_kind(db, func)
+    {
+        use RuntimeBuiltinFuncKind::*;
+        let instruction = match kind {
+            TxParam => "evm_tx_param",
+            FrameDataLoad => "evm_frame_data_load",
+            FrameDataCopy => "evm_frame_data_copy",
+            FrameParam => "evm_frame_param",
+            HasClaim => "evm_has_claim",
+            Approve | ApproveVerify => "evm_approve",
+            SetSelfDelegate => "evm_set_self_delegate",
+            SetCodeFrom => "evm_set_code_from",
+            TxTrace => "evm_tx_trace",
+            EventDataCopy => "evm_event_data_copy",
+            _ => return None,
+        };
+        return db
+            .compilation_settings()
+            .evm_target(db)
+            .instruction_error(instruction)
+            .map(|_| instruction);
+    }
+    if !instance
+        .key(db)
+        .typed_body(db)
+        .smir_lowering_issues(db)
+        .is_empty()
+        || instance_limit_violation(db, instance).is_some()
+    {
+        return None;
+    }
+    instance_calls(db, instance)
+        .into_iter()
+        .find_map(|(_, callee)| {
+            unavailable_evm_instruction(db, SemanticInstance::new(db, callee.key))
+        })
+}
+
+fn unavailable_evm_instruction_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: SemanticInstance<'db>,
+) -> Option<&'static str> {
+    None
 }
 
 /// Whether `panic_with_value` can revert with a `ty`, as Sol-encoded data.

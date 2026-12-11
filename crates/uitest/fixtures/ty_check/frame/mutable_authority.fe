@@ -1,0 +1,40 @@
+use core::ptr::MemBuffer
+use std::evm::{Address, CodeAdoption, Delegation, FrameTx}
+use std::evm::frame::{Grant, SelfCall, TXTRACE_EVENTS_COUNT}
+
+fn approve_without_mut() uses (frame: FrameTx) {
+    frame.approve(Grant::payment())
+}
+
+fn adopt_without_mut() -> bool uses (adoption: CodeAdoption) {
+    adoption.set_code_from(Address::zero())
+}
+
+fn delegate_without_mut(_ authorization: own SelfCall) uses (delegation: Delegation) {
+    delegation.set_self_delegate(Address::zero(), authorization)
+}
+
+fn copy_without_mut(_ buf: mut MemBuffer) uses (frame: FrameTx) {
+    frame.event_data_copy(event: 0, dest: mut buf, dest_offset: 0, src_offset: 0, len: 32)
+}
+
+fn approve_with_mut() uses (frame: mut FrameTx) {
+    frame.approve(Grant::both())
+}
+
+fn adopt_with_mut() -> bool uses (adoption: mut CodeAdoption) {
+    adoption.set_code_from(Address::zero())
+}
+
+fn delegate_with_mut(_ authorization: own SelfCall) uses (delegation: mut Delegation) {
+    delegation.set_self_delegate(Address::zero(), authorization)
+}
+
+fn copy_with_mut(_ buf: mut MemBuffer) uses (frame: mut FrameTx) {
+    frame.event_data_copy(event: 0, dest: mut buf, dest_offset: 0, src_offset: 0, len: 32)
+}
+
+fn reads_without_mut() -> u256 uses (frame: FrameTx) {
+    frame.sig_hash() + frame.frame_count() + frame.frame_data_len(frame: 0)
+        + frame.tx_trace(TXTRACE_EVENTS_COUNT, index: 0)
+}

@@ -1,0 +1,242 @@
+// Laws for grants, verdicts, and claims.
+use std::evm::Address
+use std::evm::frame::{
+    Grant, LeanSphincs, Msg, P256, P256Key, Secp256k1, SphincsKey, Verdict, Verifier,
+    approved_scope, claim_of,
+}
+
+fn grant(_ w: u256) -> Grant {
+    Grant::from_scope(w)
+}
+
+// meet is intersection.
+#[test]
+fn grant_meet_is_intersection() {
+    var a: u256 = 0
+    while a < 4 {
+        var b: u256 = 0
+        while b < 4 {
+            assert((grant(a) & grant(b)).scope() == (a & b))
+            b += 1
+        }
+        a += 1
+    }
+}
+
+// join is union.
+#[test]
+fn grant_join_is_union() {
+    var a: u256 = 0
+    while a < 4 {
+        var b: u256 = 0
+        while b < 4 {
+            assert((grant(a) | grant(b)).scope() == (a | b))
+            b += 1
+        }
+        a += 1
+    }
+}
+
+// lattice laws, for all 64 triples.
+#[test]
+fn grant_lattice_laws() {
+    var a: u256 = 0
+    while a < 4 {
+        var b: u256 = 0
+        while b < 4 {
+            var c: u256 = 0
+            while c < 4 {
+                let g = grant(a)
+                let h = grant(b)
+                let k = grant(c)
+                assert((g & h) == (h & g))
+                assert((g | h) == (h | g))
+                assert(((g & h) & k) == (g & (h & k)))
+                assert(((g | h) | k) == (g | (h | k)))
+                assert((g & g) == g)
+                assert((g | g) == g)
+                assert((g & (g | h)) == g)
+                assert((g | (g & h)) == g)
+                assert((g & (h | k)) == ((g & h) | (g & k)))
+                assert((g | Grant::none()) == g)
+                assert((g & Grant::both()) == g)
+                c += 1
+            }
+            b += 1
+        }
+        a += 1
+    }
+}
+
+// scope words round-trip, and the named grants have their words.
+#[test]
+fn grant_scope_words_round_trip() {
+    var w: u256 = 0
+    while w < 4 {
+        assert(grant(w).scope() == w)
+        assert(Grant::from_scope(grant(w).scope()) == grant(w))
+        w += 1
+    }
+    assert(Grant::none().scope() == 0)
+    assert(Grant::payment().scope() == 1)
+    assert(Grant::execution().scope() == 2)
+    assert(Grant::both().scope() == 3)
+    assert(Grant::all_if(true) == Grant::both())
+    assert(Grant::all_if(false) == Grant::none())
+    assert(Grant::execution_if(true) == Grant::execution())
+    assert(Grant::execution_if(false) == Grant::none())
+    assert(Grant::payment_if(true) == Grant::payment())
+    assert(Grant::payment_if(false) == Grant::none())
+    assert(
+        Grant::both().grants_execution() && Grant::both().grants_payment(),
+    )
+    assert(
+        Grant::execution().grants_execution() && !Grant::execution().grants_payment(),
+    )
+    assert(
+        !Grant::payment().grants_execution() && Grant::payment().grants_payment(),
+    )
+    assert(Grant::both().covers(Grant::execution()))
+    assert(!Grant::execution().covers(Grant::both()))
+    assert(Grant::none().covers(Grant::none()))
+}
+
+fn row(_ requested: u256, _ e0: u256, _ e1: u256, _ e2: u256, _ e3: u256) {
+    assert(
+        approved_scope(requested: grant(requested), granted: grant(0)) == e0,
+    )
+    assert(
+        approved_scope(requested: grant(requested), granted: grant(1)) == e1,
+    )
+    assert(
+        approved_scope(requested: grant(requested), granted: grant(2)) == e2,
+    )
+    assert(
+        approved_scope(requested: grant(requested), granted: grant(3)) == e3,
+    )
+}
+
+// the delivery decision. The table is the specification's, with the
+// requested scope down and the granted scope across; 0 means rejected.
+#[test]
+fn delivery_table() {
+    row(0, 0, 0, 0, 0)
+    row(1, 0, 1, 0, 1)
+    row(2, 0, 0, 2, 2)
+    row(3, 0, 0, 0, 3)
+    // The rule behind the table, for all 16 pairs.
+    var r: u256 = 0
+    while r < 4 {
+        var g: u256 = 0
+        while g < 4 {
+            let expected: u256 = if r != 0 && (r & (3 - g)) == 0 { r } else { 0 }
+            assert(
+                approved_scope(requested: grant(r), granted: grant(g)) == expected,
+            )
+            g += 1
+        }
+        r += 1
+    }
+}
+
+// delivery respects meet, for every requested scope but none.
+#[test]
+fn delivery_respects_meet() {
+    var r: u256 = 1
+    while r < 4 {
+        var g: u256 = 0
+        while g < 4 {
+            var h: u256 = 0
+            while h < 4 {
+                let both_ok = approved_scope(requested: grant(r), granted: grant(g) & grant(h)) != 0
+                let each_ok = approved_scope(requested: grant(r), granted: grant(g)) != 0
+                    && approved_scope(requested: grant(r), granted: grant(h)) != 0
+                assert(both_ok == each_ok)
+                h += 1
+            }
+            g += 1
+        }
+        r += 1
+    }
+}
+
+// join is per scope. A frame that asks for both is approved by the join of
+// an execution grant and a payment grant, and by neither alone.
+#[test]
+fn join_is_per_scope() {
+    let both = Grant::both()
+    assert(
+        approved_scope(
+                requested: both,
+                granted: Grant::execution() | Grant::payment(),
+            ) == 3,
+    )
+    assert(
+        approved_scope(requested: both, granted: Grant::execution()) == 0,
+    )
+    assert(
+        approved_scope(requested: both, granted: Grant::payment()) == 0,
+    )
+}
+
+// verdicts conjoin, and holding is the identity.
+#[test]
+fn verdicts_conjoin() {
+    assert(Verdict::holds(true).held())
+    assert(!Verdict::holds(false).held())
+    assert((Verdict::holds(true) & Verdict::holds(true)).held())
+    assert(!(Verdict::holds(true) & Verdict::holds(false)).held())
+    assert(!(Verdict::holds(false) & Verdict::holds(true)).held())
+    assert(!(Verdict::holds(false) & Verdict::holds(false)).held())
+    assert(
+        (Verdict::holds(false) & Verdict::holds(true)) == Verdict::holds(false),
+    )
+    assert(
+        (Verdict::holds(true) & Verdict::holds(true)) == Verdict::holds(true),
+    )
+}
+
+fn is_sig_hash(_ m: Msg) -> bool {
+    match m {
+        Msg::SigHash => true,
+        Msg::Explicit(_) => false,
+    }
+}
+
+fn explicit_word(_ m: Msg) -> u256 {
+    match m {
+        Msg::SigHash => 0,
+        Msg::Explicit(w) => w,
+    }
+}
+
+// a claim carries its verifier's address, the key as the verifier's word,
+// and the message, whatever the key type.
+#[test]
+fn claim_of_fields() {
+    let key: u256 = 0x11111111111111111111111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    let sphincs = claim_of<LeanSphincs>(key: SphincsKey { word: key }, message: Msg::SigHash)
+    assert(sphincs.verifier() == Address::from_word_truncate(0x81a3))
+    assert(sphincs.verifier().word() == LeanSphincs::ADDRESS)
+    assert(sphincs.key() == key)
+    assert(is_sig_hash(sphincs.message()))
+    assert(LeanSphincs::PROOF_LEN == 7740)
+
+    let owner = Address::from_word_truncate(0x7e5f4552091a69125d5dfcb7b8c2659029395bdf)
+    let secp = claim_of<Secp256k1>(key: owner, message: Msg::Explicit(7))
+    assert(secp.verifier().word() == 0x81a1)
+    assert(secp.key() == owner.word())
+    assert(!is_sig_hash(secp.message()))
+    assert(explicit_word(secp.message()) == 7)
+    assert(Secp256k1::PROOF_LEN == 65)
+
+    let p256 = claim_of<P256>(
+        key: P256Key::from_point(qx: 1, qy: 2),
+        message: Msg::SigHash,
+    )
+    assert(p256.verifier().word() == 0x81a2)
+    assert(
+        p256.key() == P256Key::from_point(qx: 1, qy: 2).addr.word(),
+    )
+    assert(P256::PROOF_LEN == 128)
+}

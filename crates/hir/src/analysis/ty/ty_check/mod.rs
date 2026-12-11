@@ -2,7 +2,7 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub(crate) use const_requirements::check_declared_type_requirements;
-pub use const_requirements::{EvaluationStop, RequirementFailure};
+pub use const_requirements::{EvaluationStop, FailedAssertion, RequirementFailure};
 mod contract;
 mod effect_env;
 pub(crate) mod env;

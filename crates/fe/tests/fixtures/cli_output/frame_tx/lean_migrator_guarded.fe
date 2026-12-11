@@ -1,0 +1,23 @@
+// Initializes a key and changes an account to code-controlled delegation.
+use core::size_of
+use std::evm::{Address, Ctx, Delegation, RawOps, revert_empty}
+use std::evm::frame::enter_self
+
+const WORD_BYTES: usize = size_of<u256>()
+
+pub contract LeanMigratorGuarded uses (ctx: Ctx, raw: RawOps, delegation: mut Delegation) {
+    mut key: u256
+
+    recv {
+        #[payable]
+        _ uses (ctx, raw, mut delegation, mut key) {
+            let authorization = enter_self()
+            if raw.calldatasize() < (2 * WORD_BYTES) as u256 {
+                revert_empty()
+            }
+            key = raw.calldataload(0)
+            let delegate = Address::from_word_truncate(raw.calldataload(WORD_BYTES as u256))
+            delegation.set_self_delegate(delegate, authorization)
+        }
+    }
+}

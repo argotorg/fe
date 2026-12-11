@@ -415,15 +415,23 @@ fn verify_terminator<'db>(
             verify_word_value(body, *len)?;
             Ok(())
         }
+        RTerminator::Approve {
+            offset, len, scope, ..
+        } => {
+            verify_address_operand(db, body, *offset, AddressSpace::Memory)?;
+            verify_word_value(body, *len)?;
+            verify_word_value(body, *scope)?;
+            Ok(())
+        }
         RTerminator::ReturnCode { offset, len } => {
             verify_word_value(body, *offset)?;
             verify_word_value(body, *len)?;
             Ok(())
         }
         RTerminator::RevertEmpty => Ok(()),
-        RTerminator::Panic { code: value } | RTerminator::SelfDestruct { beneficiary: value } => {
-            verify_word_value(body, *value)
-        }
+        RTerminator::Panic { code: value }
+        | RTerminator::SelfDestruct { beneficiary: value }
+        | RTerminator::SetSelfDelegate { delegate: value } => verify_word_value(body, *value),
         RTerminator::Trap(_) => Ok(()),
         // A projection's slide returns nothing to its (inlined) caller.
         RTerminator::Return(None)

@@ -1,0 +1,13 @@
+---
+source: crates/fe/tests/cli_output.rs
+expression: output
+input_file: tests/fixtures/fe_test/frame_self_call.fe
+---
+=== STDOUT ===
+PASS  [<time>] poke_from_outside_is_refused
+PASS  [<time>] judge_true_stops
+PASS  [<time>] judge_false_reverts
+
+test result: ok. 3 passed; 0 failed
+
+=== EXIT CODE: 0 ===

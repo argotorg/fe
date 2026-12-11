@@ -76,6 +76,16 @@ extern {
     pub(ingot) fn gas() -> u256
 
     // -------------------------------------------------------------------------
+    // Frame transactions (EIP-8141) and `SETCODEFROM` (EIP-8298)
+    // -------------------------------------------------------------------------
+    // Frame transaction reads. They halt outside a frame transaction.
+    pub(ingot) fn txparam(_ param: u256) -> u256
+    pub(ingot) fn framedataload(offset: u256, frame_index: u256) -> u256
+    pub(ingot) unsafe fn framedatacopy(dest: *u8, offset: u256, len: u256, frame_index: u256)
+    pub(ingot) fn frameparam(frame_index: u256, param: u256) -> u256
+    pub(ingot) fn hasclaim(verifier: u256, key: u256, message: u256) -> u256
+
+    // -------------------------------------------------------------------------
     // Calls / create
     // -------------------------------------------------------------------------
     pub(ingot) unsafe fn call(
@@ -132,6 +142,32 @@ extern {
     pub(ingot) unsafe fn revert(offset: *u8, len: u256) -> !
     pub(ingot) const fn revert_empty() -> !
     pub(ingot) unsafe fn return_data(offset: *u8, len: u256) -> !
+    /// Ends the call successfully like `return_data`, and approves the
+    /// transaction as the `scope` bitmask says: 1 payment, 2 execution, 3 both.
+    pub(ingot) unsafe fn approve(offset: *u8, len: u256, scope: u256) -> !
+    /// APPROVE after entry has established that the frame is VERIFY.
+    pub(ingot) unsafe fn approve_verify(offset: *u8, len: u256, scope: u256) -> !
     pub(ingot) fn selfdestruct(_: u256) -> !
     pub(ingot) fn stop() -> !
+
+    // -------------------------------------------------------------------------
+    // Transaction trace (EIP-7906)
+    // -------------------------------------------------------------------------
+    // Both instructions halt outside an ASSERT frame.
+    pub(ingot) fn txtrace(param: u256, index: u256) -> u256
+    /// Copies `len` bytes from `offset` of the data of event `index` to `dest`.
+    /// Unlike `calldatacopy`, a range past the end of the data halts. Note that
+    /// the event index comes first here, where `framedatacopy` takes its frame
+    /// index last.
+    pub(ingot) unsafe fn eventdatacopy(index: u256, dest: *u8, offset: u256, len: u256)
+
+    // -------------------------------------------------------------------------
+    // Delegation and code adoption
+    // -------------------------------------------------------------------------
+    /// Records replacement code for the current account (EIP-8298).
+    pub(ingot) fn setcodefrom(_ source: u256) -> u256
+
+    /// Schedules a delegation update with ECDSA disabled and exits the
+    /// current call frame cleanly with empty return data (EIP-7851).
+    pub(ingot) fn setselfdelegate(_ delegate: u256) -> !
 }

@@ -1,0 +1,22 @@
+// A requirement whose condition stops at a failed `assert!` shows the message
+// of the assertion.
+trait Shape {
+    const VALID: bool
+}
+
+struct Width<const N: u256> {}
+
+impl<const N: u256> Shape for Width<N> {
+    const VALID: bool = check(N)
+}
+
+const fn check(_ width: u256) -> bool {
+    assert!(width > 0, "width must be positive")
+    true
+}
+
+fn enter<S: Shape>() where S::VALID {}
+
+fn use_empty() {
+    enter<Width<0>>()
+}

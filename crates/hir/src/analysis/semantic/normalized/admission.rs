@@ -445,6 +445,7 @@ fn admission_failure<'db>(
             SemanticBodyAdmission::InternalFailure(diag)
         }
         SemanticBodyAdmissionError::InvalidConcreteType(diag)
+        | SemanticBodyAdmissionError::EvmInstructionUnavailable(diag)
         | SemanticBodyAdmissionError::InstanceLimit(diag) => SemanticBodyAdmission::Rejected(diag),
     }
 }

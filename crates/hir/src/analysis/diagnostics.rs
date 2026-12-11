@@ -185,6 +185,9 @@ impl RequirementFailure<'_> {
             Self::Evaluation(EvaluationStop::BodyCheck(_)) => {
                 "constant evaluation runs a body that fails its analysis"
             }
+            Self::Evaluation(EvaluationStop::AssertionFailed(_)) => {
+                "constant evaluation stops at a failed assertion"
+            }
             Self::NotEstablished => {
                 "condition could not be established; the predicate must be a well-formed, \
                  evaluable bool"
@@ -3973,6 +3976,32 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                             "required by this predicate".to_string(),
                             predicate.resolve(db),
                         ));
+                        diag
+                    }
+                    // The use keeps its own message, and the failed assertion is
+                    // revealed beside it, as a direct evaluation of it reports.
+                    RequirementFailure::Evaluation(EvaluationStop::AssertionFailed(failed)) => {
+                        let mut diag = const_requirement_diag(
+                            severity,
+                            primary,
+                            predicate,
+                            reason.message(),
+                            error_code,
+                            db,
+                        );
+                        let fault = TyDiagCollection::from(TyLowerDiag::ConstEvalAssertionFailed {
+                            span: failed.expr(db).span(failed.body(db)).into(),
+                            message: failed.message(db).clone(),
+                        })
+                        .to_complete(db);
+                        diag.sub_diagnostics.splice(
+                            1..1,
+                            fault.sub_diagnostics.into_iter().map(|mut sub| {
+                                sub.style = LabelStyle::Secondary;
+                                sub
+                            }),
+                        );
+                        diag.notes.extend(fault.notes);
                         diag
                     }
                     _ => const_requirement_diag(

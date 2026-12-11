@@ -195,7 +195,7 @@ Builds use the Sonatina codegen pipeline and generate EVM bytecode directly.
 ### Synopsis
 
 ```
-fe build [--standalone] [--contract <name>] [--optimize <level>] [--out-dir <dir>] [--report [--report-out <out>] [--report-failed-only]] [path]
+fe build [--standalone] [--contract <name>] [--optimize <level>] [--evm-version <fork>] [--out-dir <dir>] [--report [--report-out <out>] [--report-failed-only]] [path]
 fe build --from-metadata <PATH|-> [--contract <name>] [--optimize <level>] [--out-dir <dir>] [--emit <artifacts>]
 ```
 
@@ -277,6 +277,34 @@ Defaults:
   - `1`: balanced (default)
   - `2`: aggressive
 
+### EVM version and proposals
+
+`--evm-version <fork>` selects `osaka` (the default), `amsterdam`, or `bogota` for
+`fe build`, `fe check`, and `fe test` with the Sonatina EVM backend. Bogota enables the
+execution-layer proposals of `hegota-devnet-0` by default. Add or remove proposals
+with `+NUMBER` or `-NUMBER` suffixes on `bogota`.
+
+```sh
+fe build --evm-version bogota account.fe
+fe build --evm-version bogota+7906 trace.fe
+fe build --evm-version bogota-7851+8298 migrator.fe
+```
+
+| Proposal | Enabled by Bogota | Instructions and scope |
+| --- | --- | --- |
+| EIP-8141 | Yes | `TXPARAM`, `FRAMEDATALOAD`, `FRAMEDATACOPY`, `FRAMEPARAM`, `HASCLAIM`, `APPROVE` |
+| EIP-7851 | Yes | `SETSELFDELEGATE` |
+| EIP-8151 | Yes | ECRECOVER rules |
+| EIP-8483 | Yes | Post-quantum registration system contracts |
+| EIP-7906 | No | `TXTRACE`, `EVENTDATACOPY`, ASSERT frames |
+| EIP-8298 | No | `SETCODEFROM` |
+| EIP-8250 | No | Keyed nonces |
+
+`SETSELFDELEGATE` and `SETCODEFROM` share opcode `0xa7`. For an instruction whose
+proposal is off, Fe points to the call and reports the target value that enables
+it. Test compilation
+uses that target, and the test interpreter runs on Osaka rules. Building from
+metadata restores the combined value recorded in `settings.evmVersion`.
 
 ### Artifacts and filenames
 
@@ -284,6 +312,7 @@ For each built contract, `fe build` writes (depending on `--emit`):
 
 - `<out>/<contract>.bin` (deploy bytecode, hex + trailing newline)
 - `<out>/<contract>.runtime.bin` (runtime bytecode, hex + trailing newline)
+- `<out>/<contract>.geas` (reassemblable deploy listing for the Sonatina backend, only when `--emit geas`)
 - `<out>/<contract>.abi.json` (Solidity-compatible ABI; only when `--emit abi`)
 - `<out>/<contract>.metadata.json` (Solidity-standard contract metadata for verifiers like Sourcify; only when `--emit metadata`)
 - `<out>/<contract>.sizes.txt` (code bytes of each function in the runtime and init sections, largest first; only when `--emit sizes`)
@@ -524,7 +553,7 @@ The `metadata.json` artifact follows the Solidity Contract Metadata schema (`ver
     "optimizer": { "level": "0|1|2|s" },
     "arithmetic": "checked|unchecked",
     "dependencyArithmetic": "defer|checked|unchecked",
-    "evmVersion": "osaka",
+    "evmVersion": "osaka|amsterdam|bogota",
     "ingots": [
       {
         "name": "<ingot>", "version": "<semver>|null", "namespace": "<prefix>",
@@ -578,6 +607,7 @@ Behavior:
   `--contract <name>` overrides it.
 - **Optimizer level**: defaults to `settings.optimizer.level`; an explicit `-O`/`--optimize` wins,
   with a warning on stderr that the rebuilt bytecode will not match the verified artifact.
+- **EVM version**: `settings.evmVersion` stores the fork and optional proposal suffixes.
 - **Arithmetic**: the per-ingot effective `arithmetic` values from the metadata are applied via
   the regenerated `fe.toml` files (`dependency-arithmetic` is deliberately not re-applied; the
   metadata records post-forcing values).
@@ -760,7 +790,7 @@ Runs Fe tests via the test harness (revm-based execution).
 ### Synopsis
 
 ```
-fe test [--backend <sonatina|native|wasm>] [--filter <pattern>] [--jobs <n>] [--grouped] [--show-logs] [--optimize <level>] [--trace-evm] [--trace-evm-keep <n>] [--trace-evm-stack-n <n>] [--debug-dir <dir>] [--report [--report-out <out>]] [--report-dir <dir> [--report-failed-only]] [--call-trace] [path]...
+fe test [--backend <sonatina|native|wasm>] [--evm-version <fork>] [--filter <pattern>] [--jobs <n>] [--grouped] [--show-logs] [--optimize <level>] [--trace-evm] [--trace-evm-keep <n>] [--trace-evm-stack-n <n>] [--debug-dir <dir>] [--report [--report-out <out>]] [--report-dir <dir> [--report-failed-only]] [--call-trace] [path]...
 ```
 
 ### Inputs

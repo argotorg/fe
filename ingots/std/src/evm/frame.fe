@@ -1,0 +1,256 @@
+//! Typed entry and approval for EIP-8141 frame transactions. The parameter
+//! constants follow EIP-8141 at d44d2fd4 and EIP-7906 at 7188434f.
+//!
+//! A validation arm declares `FrameEntry`, calls `enter_verify<S>()`, and
+//! provides the returned context with `with (TxView = context)` while checking
+//! its policy. It calls `context.deliver(grant)` to finish validation.
+//!
+//! Entry checks the top-level caller, VERIFY mode, and the chosen shape.
+//! Delivery either approves exactly the requested nonzero scope or reverts.
+//! `enter_self` checks the current caller before producing a `SelfCall` for
+//! operations that require the account to call itself.
+//!
+//! Library shapes describe proof frames, self-validation, separate payers, and
+//! actions. They exclude ASSERT mode. The match does not inspect the target of
+//! a proof or payer frame or the flags of an action frame. `Shape`, `Slot`, and `Verifier` are open
+//! extension points. Shape checks depend on the slot declarations, and a
+//! claim uses the address declared by its verifier type.
+//!
+//! Policies can construct grants directly and can provide their own `TxView`.
+//! The type of a grant does not establish that a policy checked evidence.
+//! `std::evm::FrameTx` exposes raw operations independently of typed entry.
+//! Storage writes halt VERIFY frames.
+use core::ptr
+use ingot::evm::ops
+use super::effects::{Address, Ctx, Evm, revert_error}
+
+pub use claim::*
+pub use grant::*
+pub use params::*
+pub use shape::*
+
+struct Private {}
+
+/// The request is not in a frame transaction: the caller is not the entry point.
+/// Selector `0x4c826f1c`.
+#[error]
+pub struct NotInFrame {}
+
+/// The frame is not in the mode the context needs. Selector `0x7b44194a`.
+#[error]
+pub struct WrongMode { pub expected: u256, pub actual: u256 }
+
+/// The frames of the transaction do not match the handler's shape. Selector
+/// `0x76481519`.
+#[error]
+pub struct ShapeMismatch {}
+
+/// The grant does not cover the scope the frame asked to approve, or the frame
+/// asked for none. `requested` and `granted` are scope words. Selector
+/// `0x5303d327`.
+#[error]
+pub struct Rejected { pub requested: u256, pub granted: u256 }
+
+/// A handler that only the account itself may call was called by another
+/// address. Selector `0xec7cdc0a`.
+#[error]
+pub struct NotSelfCall {}
+
+/// An assertion did not hold. Selector `0xc641ef0f`.
+#[error]
+pub struct VerdictFailed {}
+
+// What validation may read -----------------------------------------------------
+
+/// What validation may read of a frame transaction. A handler's context
+/// implements it; a test provides its own with `with (TxView = ..)`.
+pub trait TxView {
+    fn sig_hash(self) -> u256
+    fn sender(self) -> Address
+    fn max_fee(self) -> u256
+    fn frame_count(self) -> u256
+    /// The index of the frame that is executing.
+    fn current(self) -> u256
+    /// The mode of frame `i`, as the `FRAMEPARAM` instruction returns it.
+    fn frame_mode(self, _ i: u256) -> FrameMode
+    fn frame_target(self, _ i: u256) -> Address
+    /// The scope frame `i` was asked to approve: 0 to 3.
+    fn frame_scope(self, _ i: u256) -> u256
+    fn frame_value(self, _ i: u256) -> u256
+    /// The word at byte `offset` of the data of frame `i`.
+    fn frame_word(self, _ i: u256, offset: u256) -> u256
+    /// The address of the account that executes.
+    fn this_address(self) -> Address
+    /// Whether the transaction proves `c`.
+    fn has_claim(self, _ c: Claim) -> bool
+}
+
+/// Whether the transaction proves that `key` authorized `message` under `V`.
+pub fn proves<V: Verifier>(key: V::Key, message: Msg) -> bool uses (tx: TxView) {
+    tx.has_claim(claim_of<V>(key, message))
+}
+
+// Entry ------------------------------------------------------------------------
+
+/// The capability to make frame contexts. Only the contract's root `Evm`
+/// provides it, so an arm reaches typed entry by declaring it.
+pub trait FrameEntry: Ctx {}
+
+impl FrameEntry for Evm {}
+
+/// The context of a handler that runs in a VERIFY frame of a transaction that
+/// matches the shape `S`. `enter_verify` makes it, only where that holds.
+pub struct VerifyFrame<S> { unsafe seal: Private, index: u256, requested: Grant }
+
+pub(ingot) fn read_sig_hash() -> u256 {
+    ops::txparam(TXPARAM_SIG_HASH)
+}
+
+pub(ingot) fn read_sender() -> Address {
+    Address { inner: ops::txparam(TXPARAM_SENDER) }
+}
+
+pub(ingot) fn read_frame_count() -> u256 {
+    ops::txparam(TXPARAM_FRAME_COUNT)
+}
+
+pub(ingot) fn read_frame_mode(_ frame: u256) -> FrameMode {
+    FrameMode::from_word(ops::frameparam(frame_index: frame, param: FRAMEPARAM_MODE))
+}
+
+pub(ingot) fn read_frame_target(_ frame: u256) -> Address {
+    Address { inner: ops::frameparam(frame_index: frame, param: FRAMEPARAM_RESOLVED_TARGET) }
+}
+
+pub(ingot) fn read_frame_word(_ frame: u256, offset: u256) -> u256 {
+    ops::framedataload(offset: offset, frame_index: frame)
+}
+
+impl<S> TxView for VerifyFrame<S> {
+    fn sig_hash(self) -> u256 {
+        read_sig_hash()
+    }
+    fn sender(self) -> Address {
+        read_sender()
+    }
+    fn max_fee(self) -> u256 {
+        ops::txparam(TXPARAM_MAX_FEE)
+    }
+    fn frame_count(self) -> u256 {
+        read_frame_count()
+    }
+    fn current(self) -> u256 {
+        self.index
+    }
+    fn frame_mode(self, _ i: u256) -> FrameMode {
+        read_frame_mode(i)
+    }
+    fn frame_target(self, _ i: u256) -> Address {
+        read_frame_target(i)
+    }
+    fn frame_scope(self, _ i: u256) -> u256 {
+        ops::frameparam(frame_index: i, param: FRAMEPARAM_ALLOWED_SCOPE)
+    }
+    fn frame_value(self, _ i: u256) -> u256 {
+        ops::frameparam(frame_index: i, param: FRAMEPARAM_VALUE)
+    }
+    fn frame_word(self, _ i: u256, offset: u256) -> u256 {
+        read_frame_word(i, offset)
+    }
+    fn this_address(self) -> Address {
+        Address { inner: ops::address() }
+    }
+    fn has_claim(self, _ c: Claim) -> bool {
+        let message = match c.message() {
+            Msg::SigHash => ops::txparam(TXPARAM_SIG_HASH),
+            Msg::Explicit(word) => word,
+        }
+        ops::hasclaim(verifier: c.verifier().word(), key: c.key(), message) != 0
+    }
+}
+
+impl<S> VerifyFrame<S> {
+    /// The scopes the frame was asked to approve.
+    pub fn requested(self) -> Grant {
+        self.requested
+    }
+
+    /// The index of this frame.
+    pub fn index(self) -> u256 {
+        self.index
+    }
+
+    /// Ends the frame with an approval of exactly the scope it was asked for,
+    /// when `granted` covers it. Otherwise reverts with `Rejected`: also when
+    /// the frame asked for no scope.
+    pub fn deliver(own self, _ granted: Grant) -> ! {
+        let scope = approved_scope(requested: self.requested, granted)
+        if scope != APPROVE_NONE {
+            unsafe {
+                ops::approve_verify(offset: ptr::null<u8>(), len: 0, scope)
+            }
+        } else {
+            revert_error(
+                Rejected { requested: self.requested.scope(), granted: granted.scope() },
+            )
+        }
+    }
+}
+
+/// The context of a handler that only the account itself may call.
+pub struct SelfCall { unsafe seal: Private }
+
+/// Enters a handler that runs in a VERIFY frame of a transaction that matches
+/// the shape `S`. Reverts, in this order: `NotInFrame` when the caller is not
+/// the entry point, `WrongMode(1, mode)` when the current frame is not a VERIFY
+/// frame, `ShapeMismatch` when the frames do not match `S`.
+pub fn enter_verify<S: Shape>() -> VerifyFrame<S>
+uses (entry: FrameEntry) where S::WELL_FORMED
+{
+    if entry.caller().word() != ENTRY_POINT {
+        revert_error(NotInFrame {})
+    }
+    let index = ops::txparam(TXPARAM_CURRENT_FRAME_INDEX)
+    let mode = ops::frameparam(frame_index: index, param: FRAMEPARAM_MODE)
+    if mode != FRAME_MODE_VERIFY {
+        revert_error(WrongMode { expected: FRAME_MODE_VERIFY, actual: mode })
+    }
+    let requested = Grant::from_scope(
+        ops::frameparam(frame_index: index, param: FRAMEPARAM_ALLOWED_SCOPE),
+    )
+    let candidate: VerifyFrame<S> = unsafe {
+        VerifyFrame { seal: Private {}, index, requested }
+    }
+    let matched = with (TxView = candidate) {
+        S::matches()
+    }
+    if !matched {
+        revert_error(ShapeMismatch {})
+    }
+    candidate
+}
+
+/// Enters a handler that only the account itself may call. Reverts with
+/// `NotSelfCall` when the caller is another address.
+pub fn enter_self() -> SelfCall uses (ctx: Ctx) {
+    if ctx.caller() != ctx.address() {
+        revert_error(NotSelfCall {})
+    }
+    unsafe {
+        SelfCall { seal: Private {} }
+    }
+}
+
+/// Whether this call is the top-level call of a VERIFY frame: the caller is the
+/// entry point, which no ordinary call has, and the executing frame is in VERIFY
+/// mode. Never halts, in a frame transaction or outside one: the frame
+/// instructions are reached only after the caller check, which fails in every
+/// ordinary call. An account that treats empty call data as its validation entry
+/// in a VERIFY frame and as a plain transfer anywhere else asks this first.
+pub fn in_verify_frame() -> bool uses (entry: FrameEntry) {
+    if entry.caller().word() != ENTRY_POINT {
+        return false
+    }
+    let index = ops::txparam(TXPARAM_CURRENT_FRAME_INDEX)
+    ops::frameparam(frame_index: index, param: FRAMEPARAM_MODE) == FRAME_MODE_VERIFY
+}

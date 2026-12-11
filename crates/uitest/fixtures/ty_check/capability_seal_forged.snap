@@ -1,5 +1,6 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 93
 expression: diags
 input_file: fixtures/ty_check/capability_seal_forged.fe
 ---
@@ -9,9 +10,9 @@ error[2-0003]: `EvmCapabilitySeal` is not visible
   7 │ impl std::evm::effects::EvmCapabilitySeal for Forged {}
     │                         ^^^^^^^^^^^^^^^^^ `EvmCapabilitySeal` is not visible
     │
-    ┌─ src/evm/effects.fe:201:7
+    ┌─ src/evm/effects.fe:214:7
     │
-201 │ trait EvmCapabilitySeal {}
+214 │ trait EvmCapabilitySeal {}
     │       ----------------- `EvmCapabilitySeal` is defined here
 
 error[2-0003]: `HostCapabilitySeal` is not visible

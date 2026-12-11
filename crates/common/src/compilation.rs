@@ -5,6 +5,9 @@ use smol_str::SmolStr;
 
 use crate::{InputDb, layout::MemoryLayout};
 
+mod evm;
+pub use evm::{EVM_PROPOSALS, EvmProposal, EvmTarget, EvmVersion, evm_instruction_mnemonic};
+
 /// The machine a compilation is for. Integer widths, layouts and destruction
 /// depend on it, so a database compiles for one target at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -223,12 +226,15 @@ pub struct CompilationSettings {
     /// system, such as an SP1 guest.
     #[returns(copy)]
     pub platform: Option<Platform>,
+    /// The fork and proposals EVM code is compiled for. Other targets ignore them.
+    #[returns(copy)]
+    pub evm_target: EvmTarget,
 }
 
 #[salsa::tracked]
 impl CompilationSettings {
     pub fn default(db: &dyn InputDb) -> Self {
-        Self::builder(SmolStr::new("dev"), Target::Evm, None)
+        Self::builder(SmolStr::new("dev"), Target::Evm, None, EvmTarget::default())
             .durability(Durability::MEDIUM)
             .new(db)
     }
