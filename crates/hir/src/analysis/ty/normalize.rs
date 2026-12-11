@@ -56,6 +56,21 @@ where
     ty.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, true))
 }
 
+/// Normalizes `ty`, keeping `ty` if normalization introduces `Invalid` into a valid type.
+pub(crate) fn normalize_ty_preserving_validity<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> TyId<'db> {
+    let normalized = normalize_ty(db, ty, scope, assumptions);
+    if !ty.has_invalid(db) && normalized.has_invalid(db) {
+        ty
+    } else {
+        normalized
+    }
+}
+
 /// Apply declared associated equalities without implementation selection.
 /// Structural slot planning uses declaration coordinates before the slots it
 /// is discovering exist, so implementation lookup would create a query cycle.
@@ -754,7 +769,14 @@ impl<'db> TypeNormalizer<'db> {
         let mut candidates: IndexSet<ImplementorId<'db>> = [Some(primary), secondary]
             .into_iter()
             .flatten()
-            .flat_map(|ingot| impls_for_trait_inst(self.db, ingot, canonical_inst))
+            .flat_map(|ingot| {
+                impls_for_trait_inst(
+                    self.db,
+                    ingot,
+                    canonical_inst,
+                    Some((self.scope, self.assumptions)),
+                )
+            })
             .collect();
         // Whether an assumption answers the trait reference, found once asked.
         let mut assumed = None;
@@ -792,7 +814,54 @@ impl<'db> TypeNormalizer<'db> {
                     target_inst.self_ty(self.db),
                     name,
                     |cx, inst, assoc_ty| {
-                        cx.unify::<TraitInstId<'db>>(inst, target_inst).ok()?;
+                        let snapshot = cx.snapshot();
+                        if cx.unify::<TraitInstId<'db>>(inst, target_inst).is_err() {
+                            cx.rollback_to(snapshot);
+                            if inst.def(self.db) != target_inst.def(self.db) {
+                                return None;
+                            }
+                            let inst_args = inst.args(self.db);
+                            let target_args = target_inst.args(self.db);
+                            if inst_args.len() != target_args.len()
+                                || !inst_args.get(1..).is_some_and(|args| {
+                                    args.iter().any(|arg| arg.has_projection(self.db))
+                                })
+                            {
+                                return None;
+                            }
+                            if let (Some(&inst_self), Some(&target_self)) =
+                                (inst_args.first(), target_args.first())
+                            {
+                                cx.unify::<TyId<'db>>(inst_self, target_self).ok()?;
+                            }
+                            for (&inst_arg, &target_arg) in
+                                inst_args[1..].iter().zip(&target_args[1..])
+                            {
+                                if !inst_arg.has_projection(self.db) {
+                                    cx.unify::<TyId<'db>>(inst_arg, target_arg).ok()?;
+                                }
+                            }
+                            for (&inst_arg, &target_arg) in
+                                inst_args[1..].iter().zip(&target_args[1..])
+                            {
+                                if inst_arg.has_projection(self.db) {
+                                    let resolved = cx.resolve::<TyId<'db>>(inst_arg);
+                                    if cx.unify::<TyId<'db>>(resolved, target_arg).is_ok() {
+                                        continue;
+                                    }
+                                    let normalized = cx.normalize_ty_preserving_validity(
+                                        resolved,
+                                        self.scope,
+                                        self.assumptions,
+                                    );
+                                    if normalized == resolved
+                                        || cx.unify::<TyId<'db>>(normalized, target_arg).is_err()
+                                    {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
                         if cx.try_extract::<TraitInstId<'db>>(target_inst) != original_target {
                             binds = true;
                             return None;
@@ -1284,9 +1353,8 @@ fn probe<A, B, C>() where
                 _ => None,
             })
             .expect("missing probe");
-        let c_ty =
-            crate::analysis::ty::ty_lower::collect_generic_params(&db, probe.into())
-                .explicit_params(&db)[2];
+        let c_ty = crate::analysis::ty::ty_lower::collect_generic_params(&db, probe.into())
+            .explicit_params(&db)[2];
         let c_inst = TraitInstId::new(&db, tr, vec![c_ty], IndexMap::new(), ModeMarker::None);
         let c_out = TyId::assoc_ty(&db, c_inst.trait_ref(&db), IdentId::new(&db, "Out"));
         let normalized = normalize_ty(&db, c_out, probe.scope(), probe.assumptions(&db));
@@ -1390,5 +1458,168 @@ fn probe<{}>() {{}}
             super::first_invalid_ty_cause(&db, normalized),
             Some(super::InvalidCause::TypeNormalizationLimit)
         );
+    }
+
+    #[test]
+    fn concrete_projection_in_impl_trait_arg_normalizes() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("concrete_projection_in_impl_trait_arg_normalizes.fe"),
+            r#"
+trait Assoc {
+    type A
+}
+
+trait Tr<X> {
+    type Out
+}
+
+struct S {}
+struct W {}
+
+impl Assoc for S {
+    type A = u8
+}
+
+impl Tr<<S as Assoc>::A> for W {
+    type Out = bool
+}
+
+fn f(_ x: <W as Tr<u8>>::Out) -> bool {
+    x
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn generic_projection_in_impl_trait_arg_normalizes() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("generic_projection_in_impl_trait_arg_normalizes.fe"),
+            r#"
+trait Assoc {
+    type A
+}
+
+trait Tr<X> {
+    type Out
+}
+
+trait Conv<X, Y> {
+    type Out
+}
+
+struct S {}
+struct MyStruct {}
+struct Wrap<T> {
+    inner: T,
+}
+
+impl Assoc for S {
+    type A = u8
+}
+
+impl Assoc for MyStruct {
+    type A = u8
+}
+
+impl<T: Assoc> Tr<T::A> for Wrap<T> {
+    type Out = bool
+}
+
+impl<T: Assoc> Conv<T::A, T> for S {
+    type Out = bool
+}
+
+fn g(_ x: <Wrap<S> as Tr<u8>>::Out) -> bool {
+    x
+}
+
+fn h(_ x: <S as Conv<u8, MyStruct>>::Out) -> bool {
+    x
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn projection_in_impl_trait_arg_detects_overlap() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("projection_in_impl_trait_arg_detects_overlap.fe"),
+            r#"
+trait Assoc {
+    type A
+}
+
+trait Tr<X> {
+    type Out
+}
+
+struct S {}
+struct W {}
+
+impl Assoc for S {
+    type A = u8
+}
+
+impl Tr<<S as Assoc>::A> for W {
+    type Out = bool
+}
+
+impl Tr<u8> for W {
+    type Out = u8
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let mut tr_impls = Vec::new();
+        for item in top_mod.children_non_nested(&db) {
+            if let ItemKind::ImplTrait(impl_) = item
+                && impl_
+                    .trait_def(&db)
+                    .is_some_and(|t| t.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Tr"))
+            {
+                tr_impls.push(impl_);
+            }
+        }
+        assert_eq!(tr_impls.len(), 2);
+        assert!(
+            tr_impls.iter().any(|impl_| matches!(
+                impl_.lowered_implementor(&db),
+                Err(crate::core::semantic::ImplTraitLowerError::Conflict { .. })
+            )),
+            "expected impl conflict between Tr<<S as Assoc>::A> and Tr<u8>"
+        );
+    }
+
+    #[test]
+    fn self_referential_projection_in_impl_trait_arg_does_not_cycle() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("self_referential_projection_in_impl_trait_arg_does_not_cycle.fe"),
+            r#"
+trait Tr<X> {
+    type Out
+}
+
+struct W {}
+
+impl Tr<<W as Tr<u8>>::Out> for W {
+    type Out = u8
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        for item in top_mod.children_non_nested(&db) {
+            if let ItemKind::ImplTrait(impl_) = item {
+                let _ = impl_.lowered_implementor(&db);
+            }
+        }
     }
 }

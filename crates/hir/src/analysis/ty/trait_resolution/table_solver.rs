@@ -316,6 +316,87 @@ where
     })
 }
 
+fn unify_trait_inst_head_with_normalized_args<'db>(
+    db: &'db dyn HirAnalysisDb,
+    table: &mut PersistentUnificationTable<'db>,
+    candidate: TraitInstId<'db>,
+    goal: TraitInstId<'db>,
+    scope: ScopeId<'db>,
+    solve_cx: TraitSolveCx<'db>,
+) -> Result<(), Mismatch> {
+    let err = match unify_or_undecided(
+        db,
+        table,
+        trait_inst_head(db, candidate),
+        trait_inst_head(db, goal),
+        solve_cx,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    let cand_args = candidate.args(db);
+    let goal_args = goal.args(db);
+    if candidate.def(db) != goal.def(db)
+        || cand_args.len() != goal_args.len()
+        || !cand_args
+            .get(1..)
+            .is_some_and(|args| args.iter().any(|arg| arg.has_projection(db)))
+    {
+        return Err(err);
+    }
+
+    let snapshot = table.snapshot();
+    let mut undecided = false;
+    let mut check_pair =
+        |table: &mut PersistentUnificationTable<'db>, lhs, rhs| match unify_or_undecided(
+            db, table, lhs, rhs, solve_cx,
+        ) {
+            Ok(()) => Ok(()),
+            Err(Mismatch::Undecided) => {
+                undecided = true;
+                Ok(())
+            }
+            Err(Mismatch::Rejected) => Err(Mismatch::Rejected),
+        };
+
+    if let (Some(&cand_self), Some(&goal_self)) = (cand_args.first(), goal_args.first())
+        && check_pair(table, cand_self, goal_self).is_err()
+    {
+        table.rollback_to(snapshot);
+        return Err(Mismatch::Rejected);
+    }
+    for (&cand_arg, &goal_arg) in cand_args[1..].iter().zip(&goal_args[1..]) {
+        if !cand_arg.has_projection(db) && check_pair(table, cand_arg, goal_arg).is_err() {
+            table.rollback_to(snapshot);
+            return Err(Mismatch::Rejected);
+        }
+    }
+    for (&cand_arg, &goal_arg) in cand_args[1..].iter().zip(&goal_args[1..]) {
+        if cand_arg.has_projection(db) {
+            let folded = cand_arg.fold_with(db, table);
+            if table.unify(folded, goal_arg).is_ok() {
+                continue;
+            }
+            let normalized = normalize_assoc_binding(db, table, folded, scope, solve_cx);
+            let normalized = if !folded.has_invalid(db) && normalized.has_invalid(db) {
+                folded
+            } else {
+                normalized
+            };
+            if check_pair(table, normalized, goal_arg).is_err() {
+                table.rollback_to(snapshot);
+                return Err(Mismatch::Rejected);
+            }
+        }
+    }
+    if undecided {
+        table.rollback_to(snapshot);
+        return Err(Mismatch::Undecided);
+    }
+    Ok(())
+}
+
 fn unify_trait_inst_with_normalized_assoc_bindings<'db>(
     db: &'db dyn HirAnalysisDb,
     table: &mut PersistentUnificationTable<'db>,
@@ -324,13 +405,7 @@ fn unify_trait_inst_with_normalized_assoc_bindings<'db>(
     scope: ScopeId<'db>,
     solve_cx: TraitSolveCx<'db>,
 ) -> Result<(), Mismatch> {
-    unify_or_undecided(
-        db,
-        table,
-        trait_inst_head(db, candidate),
-        trait_inst_head(db, goal),
-        solve_cx,
-    )?;
+    unify_trait_inst_head_with_normalized_args(db, table, candidate, goal, scope, solve_cx)?;
 
     // Each of the goal's equalities holds by the candidate's, which may bind
     // an associated shape at every mode where the goal names one.
@@ -1697,7 +1772,9 @@ fn probe<T: Fields, P: Preset, U>() {}
     fn non_normalizing_search_keeps_projection_independent_blanket_impl() {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(
-            Utf8PathBuf::from("non_normalizing_search_keeps_projection_independent_blanket_impl.fe"),
+            Utf8PathBuf::from(
+                "non_normalizing_search_keeps_projection_independent_blanket_impl.fe",
+            ),
             r#"
 trait Mark {}
 trait Seq {

@@ -33,6 +33,7 @@ use crate::analysis::ty::effects::rows::RowKey;
 use crate::analysis::ty::fold::TyFoldable;
 use crate::analysis::ty::normalize::{
     impl_assoc_ty_diverges, normalize_from_assumptions, normalize_ty,
+    normalize_ty_preserving_validity,
 };
 use crate::analysis::ty::shape::{
     Shape, assoc_tys, check_param_product, check_return_shape, check_shape_value, is_param_product,
@@ -4698,6 +4699,27 @@ impl<'db> ImplTrait<'db> {
             lower_trait_ref_deferred(db, ty, trait_ref, self.scope(), assumptions, None)?
         } else {
             lower_trait_ref(db, ty, trait_ref, self.scope(), assumptions, None)?
+        };
+        let trait_inst = if trait_inst
+            .args(db)
+            .get(1..)
+            .is_some_and(|args| args.iter().any(|arg| arg.has_projection(db)))
+        {
+            let mut args = trait_inst.args(db).clone();
+            for arg in &mut args[1..] {
+                if arg.has_projection(db) {
+                    *arg = normalize_ty_preserving_validity(db, *arg, self.scope(), assumptions);
+                }
+            }
+            TraitInstId::new(
+                db,
+                trait_inst.def(db),
+                args,
+                trait_inst.assoc_type_bindings(db).clone(),
+                trait_inst.mode(db),
+            )
+        } else {
+            trait_inst
         };
 
         match self.trait_impl_admissibility(db, ty, trait_inst, assumptions) {

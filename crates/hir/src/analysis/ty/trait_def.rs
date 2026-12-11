@@ -4,6 +4,7 @@ use crate::{
     analysis::ty::{
         method_cmp::{compare_impl_method, method_param_correspondence},
         normalize::normalize_ty,
+        normalize::normalize_ty_preserving_validity,
         trait_lower::{
             ImplSelfKey, collect_trait_impls, complete_impl_trait, complete_selected_impl,
             lower_impl_trait_header,
@@ -13,6 +14,7 @@ use crate::{
     },
     hir_def::{
         Body, Contract, Func, GenericParamOwner, HirIngot, IdentId, ImplTrait, ModeMarker, Trait,
+        scope_graph::ScopeId,
     },
 };
 use common::{
@@ -123,6 +125,7 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
         &mut table,
         ty,
         ImplHeader::Trait(trait_def),
+        None,
         |_, _| true,
     )
     .into_iter()
@@ -666,6 +669,7 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
         &mut table,
         ty,
         ImplHeader::SelfTy,
+        None,
         |table, inst| {
             inst.constraints(db).list(db).iter().all(|&constraint| {
                 matches!(
@@ -689,6 +693,7 @@ pub(crate) fn impls_for_trait_inst<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
     inst: Canonical<TraitInstId<'db>>,
+    norm_cx: Option<(ScopeId<'db>, PredicateListId<'db>)>,
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let inst = inst.extract_identity(&mut table);
@@ -698,6 +703,7 @@ pub(crate) fn impls_for_trait_inst<'db>(
         &mut table,
         inst.self_ty(db),
         ImplHeader::TraitInst(inst),
+        norm_cx,
         |_, _| true,
     )
 }
@@ -712,10 +718,19 @@ pub(crate) fn impl_header_matches<'db>(
     secondary: Option<Ingot<'db>>,
     inst: Canonical<TraitInstId<'db>>,
 ) -> bool {
+    let assumptions = PredicateListId::empty_list(db);
     [Some(primary), secondary]
         .into_iter()
         .flatten()
-        .any(|ingot| !impls_for_trait_inst(db, ingot, inst).is_empty())
+        .any(|ingot| {
+            !impls_for_trait_inst(
+                db,
+                ingot,
+                inst,
+                Some((ingot.root_mod(db).scope(), assumptions)),
+            )
+            .is_empty()
+        })
 }
 
 fn impl_header_matches_cycle_initial<'db>(
@@ -751,6 +766,7 @@ pub(crate) fn impl_where_clauses<'db>(
     implementor: ImplementorId<'db>,
     inst: Canonical<TraitInstId<'db>>,
 ) -> ImplWhereClauses {
+    let norm_cx = (solve_cx.origin_scope(db), solve_cx.assumptions());
     let solve_cx = solve_cx.without_impl_normalization();
     let mut table = UnificationTable::new(db);
     let inst = inst.extract_identity(&mut table);
@@ -761,6 +777,7 @@ pub(crate) fn impl_where_clauses<'db>(
         instantiated,
         inst.self_ty(db),
         ImplHeader::TraitInst(inst),
+        Some(norm_cx),
     ) {
         return ImplWhereClauses::Refuted;
     }
@@ -799,6 +816,7 @@ fn impls_matching<'db>(
     table: &mut UnificationTable<'db>,
     ty: TyId<'db>,
     header: ImplHeader<'db>,
+    norm_cx: Option<(ScopeId<'db>, PredicateListId<'db>)>,
     mut applies: impl FnMut(&mut UnificationTable<'db>, ImplementorId<'db>) -> bool,
 ) -> Vec<ImplementorId<'db>> {
     if ty.has_invalid(db) || ty.base_ty(db).is_never(db) {
@@ -829,7 +847,8 @@ fn impls_matching<'db>(
             }
             let snapshot = table.snapshot();
             let inst = table.instantiate_with_fresh_vars(*impl_);
-            let matches = header_unifies(db, table, inst, ty, header) && applies(table, inst);
+            let matches =
+                header_unifies(db, table, inst, ty, header, norm_cx) && applies(table, inst);
             table.rollback_to(snapshot);
             matches
         })
@@ -846,22 +865,53 @@ fn header_unifies<'db>(
     inst: ImplementorId<'db>,
     ty: TyId<'db>,
     header: ImplHeader<'db>,
+    norm_cx: Option<(ScopeId<'db>, PredicateListId<'db>)>,
 ) -> bool {
     let impl_ty = table.instantiate_to_term(inst.self_ty(db));
     let ty = table.instantiate_to_term(ty);
-    table.unify(impl_ty, ty).is_ok()
-        && match header {
-            ImplHeader::SelfTy | ImplHeader::Trait(_) => true,
-            ImplHeader::TraitInst(target) => inst
-                .trait_(db)
-                .args(db)
-                .iter()
-                .zip(target.args(db))
-                .all(|(&impl_arg, &arg)| {
-                    let arg = table.instantiate_to_term(arg);
-                    table.unify(impl_arg, arg).is_ok()
-                }),
+    if table.unify(impl_ty, ty).is_err() {
+        return false;
+    }
+    let ImplHeader::TraitInst(target) = header else {
+        return true;
+    };
+    let impl_args = inst.trait_(db).args(db);
+    let target_args = target.args(db);
+    if impl_args.len() != target_args.len() {
+        return false;
+    }
+    if impl_args.len() <= 1 {
+        return true;
+    }
+    let non_self_pairs = || impl_args[1..].iter().zip(&target_args[1..]);
+
+    for (&impl_arg, &arg) in non_self_pairs() {
+        if !impl_arg.has_projection(db) {
+            let arg = table.instantiate_to_term(arg);
+            if table.unify(impl_arg, arg).is_err() {
+                return false;
+            }
         }
+    }
+
+    for (&impl_arg, &arg) in non_self_pairs() {
+        if impl_arg.has_projection(db) {
+            let arg = table.instantiate_to_term(arg);
+            let folded = impl_arg.fold_with(db, table);
+            if table.unify(folded, arg).is_ok() {
+                continue;
+            }
+            let Some((scope, assumptions)) = norm_cx else {
+                return false;
+            };
+            let normalized = normalize_ty_preserving_validity(db, folded, scope, assumptions);
+            if normalized == folded || table.unify(normalized, arg).is_err() {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Returns all implementors for the given `ty`.
@@ -873,10 +923,18 @@ pub(crate) fn impls_for_ty<'db>(
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
-    impls_matching(db, ingot, &mut table, ty, ImplHeader::SelfTy, |_, _| true)
-        .into_iter()
-        .map(|implementor| complete_impl_trait(db, implementor))
-        .collect()
+    impls_matching(
+        db,
+        ingot,
+        &mut table,
+        ty,
+        ImplHeader::SelfTy,
+        None,
+        |_, _| true,
+    )
+    .into_iter()
+    .map(|implementor| complete_impl_trait(db, implementor))
+    .collect()
 }
 
 /// Returns the selected body, its declared template type, and the checked

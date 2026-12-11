@@ -43,6 +43,10 @@ impl<'q, 'db> ScratchTy<'q, 'db> {
         self.raw.is_star_kind(db)
     }
 
+    pub(crate) fn has_projection(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.raw.has_projection(db)
+    }
+
     const fn new(raw: TyId<'db>) -> Self {
         Self {
             raw,
@@ -64,6 +68,15 @@ impl<'q, 'db> ScratchTraitInst<'q, 'db> {
 
     pub(crate) fn self_ty(self, db: &'db dyn HirAnalysisDb) -> ScratchTy<'q, 'db> {
         ScratchTy::new(self.raw.self_ty(db))
+    }
+
+    pub(crate) fn args(self, db: &'db dyn HirAnalysisDb) -> Vec<ScratchTy<'q, 'db>> {
+        self.raw
+            .args(db)
+            .iter()
+            .copied()
+            .map(ScratchTy::new)
+            .collect()
     }
 
     pub(crate) fn project_assoc_ty(
@@ -136,6 +149,20 @@ where
         U: TyFoldable<'db> + ScratchRepr<'db> + private::ScratchOps<'db>,
     {
         U::brand(U::unbrand(value).fold_with(self.db, &mut self.table))
+    }
+
+    pub(crate) fn normalize_ty_preserving_validity(
+        &self,
+        ty: ScratchTy<'q, 'db>,
+        scope: ScopeId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> ScratchTy<'q, 'db> {
+        ScratchTy::new(super::normalize::normalize_ty_preserving_validity(
+            self.db,
+            ty.raw,
+            scope,
+            assumptions,
+        ))
     }
 
     pub(crate) fn instantiate_with_fresh_vars<U>(&mut self, value: U) -> U::Branded<'q>
