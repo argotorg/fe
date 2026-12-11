@@ -391,6 +391,7 @@ fn runtime_expr_display(expr: &RExpr<'_>) -> String {
         RExpr::AggregateMake { layout, fields } => {
             format!("aggregate_make {layout:?}, {fields:?}")
         }
+        RExpr::ZeroAggregate { layout } => format!("zero_aggregate {layout:?}"),
         RExpr::Call { callee, args } => format!("call {callee:?}({args:?})"),
         RExpr::EnumMake {
             layout,

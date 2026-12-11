@@ -42,7 +42,7 @@ pub enum ExecutableBlock {
     /// statement naming its raw statement and the trapping one names another.
     /// Runtime normalization normalizes the same raw statements with constants
     /// folded into their expressions, which leaves each its statement, so
-    /// runtime lowering finds the anchor there.
+    /// the runtime body's cut finds the anchor there.
     ///
     /// The helpers after the anchor that belong to its raw statement do not
     /// run either: a rooted local's assignment repacks the value and stores it

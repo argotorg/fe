@@ -971,6 +971,7 @@ pub(crate) fn first_invalid_ty_cause<'db>(
                     | InvalidCause::PathResolutionFailed { .. }
                     | InvalidCause::ParseError
                     | InvalidCause::Other
+                    | InvalidCause::CycleRecovery
             ) {
                 self.reportable.get_or_insert_with(|| cause.clone());
             }
@@ -1228,6 +1229,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         // These errors should be caught and reported elsewhere
         InvalidCause::PathResolutionFailed { .. }
         | InvalidCause::ParseError
+        | InvalidCause::CycleRecovery
         | InvalidCause::Other => return None,
     })
 }

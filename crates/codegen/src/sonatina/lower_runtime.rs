@@ -187,15 +187,22 @@ define_lowering_inst_set!(
 /// small, and smaller when the words are mostly zeros.
 const MIN_CODE_COPY_BYTES: usize = 96;
 
-fn runtime_module_builder(isa: &impl Isa) -> ModuleBuilder {
+/// Fe's EVM fixed memory region is `[0x00, 0x40)`: the `[0x00, 0x20)`
+/// `init_abi -> init_root` immutable-pointer handoff and `[0x00, 0x24)` panic
+/// revert payloads, strictly below Sonatina's backend-owned `0x40..0x60` and
+/// `0x80..0xa0` slots.
+const FE_EVM_FIXED_MEMORY_LIMIT: u32 = 0x40;
+
+/// The module context Fe lowers into. An EVM module declares Fe's fixed memory
+/// region, which the verifier checks constant addresses against and the
+/// backend keeps its static arena above (Sonatina `docs/memory.md`, E2).
+pub(super) fn fe_module_ctx(isa: &impl Isa) -> ModuleCtx {
     let ctx = ModuleCtx::new(isa);
-    let ctx = match ctx.triple.architecture {
-        // The init ABI hands off the immutable pointer at 0x00, and a panic
-        // payload uses bytes through 0x23. Sonatina owns slots at 0x40 and 0x80.
-        Architecture::Evm => ctx.with_evm_fixed_memory_limit(0x40),
-        _ => ctx,
-    };
-    ModuleBuilder::new(ctx)
+    if ctx.triple.architecture == Architecture::Evm {
+        ctx.with_evm_fixed_memory_limit(FE_EVM_FIXED_MEMORY_LIMIT)
+    } else {
+        ctx
+    }
 }
 
 pub(super) fn compile_runtime_package_sonatina(
@@ -226,7 +233,7 @@ pub(super) fn compile_runtime_package_sonatina_with_external_code(
     origins: bool,
 ) -> Result<Module, LowerError> {
     let isa = super::create_evm_isa(db.compilation_settings().evm_target(db).version());
-    let builder = runtime_module_builder(&isa);
+    let builder = ModuleBuilder::new(fe_module_ctx(&isa));
     let mut lowerer = ModuleLowerer::new(
         db,
         builder,
@@ -362,7 +369,7 @@ where
     I: Isa,
     I::InstSet: LoweringInstSet,
 {
-    let builder = runtime_module_builder(isa);
+    let builder = ModuleBuilder::new(fe_module_ctx(isa));
     let mut lowerer = ModuleLowerer::new(
         db,
         builder,
@@ -2442,19 +2449,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                         // Const views have no mutable object identity. Realize their
                         // immutable value in native storage when a stored reference
                         // first needs a numeric address; scalar projections work too.
-                        let ty = self.module.ty_for_class(&pointee)?;
-                        let object_ty = self.fb.module_builder.objref_type(ty);
-                        let object = self
-                            .fb
-                            .insert_inst(ObjAlloc::new(self.module.inst_set(), ty), object_ty);
-                        self.copy_source_into_object(
-                            CopySource::Const {
-                                value,
-                                class: (*pointee).clone(),
-                            },
-                            &pointee,
-                            object,
-                        )?;
+                        let (object, _) = self.materialize_const_object(value, &pointee)?;
                         self.export_object_reference(object)?
                     }
                     RuntimeClass::Ref {
@@ -2528,6 +2523,10 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             }
             RExpr::AggregateMake { layout, fields } => {
                 self.make_aggregate_value(*layout, fields)?
+            }
+            RExpr::ZeroAggregate { layout } => {
+                let ty = self.module.ty_for_layout(*layout)?;
+                zero_for_type(&mut self.fb, ty)
             }
             RExpr::Call { callee, args } => {
                 let callee_ref = self.module.func_ref(*callee)?;
@@ -3538,6 +3537,65 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 let ptr = self.local_value(*ptr)?;
                 let offset = self.local_value(*offset)?;
                 self.offset_address(ptr, offset)?
+            }
+            RuntimeBuiltin::BytesPtr { value, mutable } => {
+                let name = if *mutable {
+                    "bytes_mut_ptr"
+                } else {
+                    "bytes_ptr"
+                };
+                if !self.module.is_native_target() {
+                    return Err(LowerError::Unsupported(format!(
+                        "core::ptr::{name} is only supported on native and wasm targets"
+                    )));
+                }
+                let class = self.body.value_class(*value).cloned().ok_or_else(|| {
+                    LowerError::Internal(format!("{name} requires a source runtime class"))
+                })?;
+                let val = self.local_value(*value)?;
+                let mem_addr_ty = self.module.address_ty(AddressSpace::Memory);
+                match class {
+                    RuntimeClass::Ref {
+                        pointee,
+                        kind:
+                            RefKind::Object
+                            | RefKind::Provider {
+                                space: AddressSpace::Memory,
+                                ..
+                            },
+                        ..
+                    } => {
+                        let pointee_ty = self.module.ty_for_class(&pointee)?;
+                        self.materialize_object_stack_addr(val, pointee_ty, mem_addr_ty)?
+                    }
+                    RuntimeClass::Ref {
+                        kind: RefKind::Native,
+                        ..
+                    } => {
+                        let addr = self.load_memory_reference(val)?.addr;
+                        self.coerce_value_to_ty(addr, mem_addr_ty)?
+                    }
+                    // A constant has no storage of its own to write: a read-only
+                    // address is that of a fresh copy, and a mutable one would
+                    // lose its writes, so the verifier rejects it.
+                    RuntimeClass::Ref {
+                        kind: RefKind::Const,
+                        pointee,
+                        ..
+                    } if !*mutable => {
+                        let (object, pointee_ty) = self.materialize_const_object(val, &pointee)?;
+                        self.materialize_object_stack_addr(object, pointee_ty, mem_addr_ty)?
+                    }
+                    RuntimeClass::RawAddr {
+                        space: AddressSpace::Memory,
+                        ..
+                    } => self.coerce_value_to_ty(val, mem_addr_ty)?,
+                    other => {
+                        return Err(LowerError::Internal(format!(
+                            "{name} expected addressable memory byte-array storage, found {other:?}"
+                        )));
+                    }
+                }
             }
             RuntimeBuiltin::Call {
                 gas,
@@ -4835,6 +4893,41 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         }
 
         self.copy_aggregate_source_into_object(source, class, object)
+    }
+
+    fn materialize_const_object(
+        &mut self,
+        value: ValueId,
+        pointee: &RuntimeClass<'db>,
+    ) -> Result<(ValueId, Type), LowerError> {
+        let pointee_ty = self.module.ty_for_class(pointee)?;
+        let object_ty = self.fb.module_builder.objref_type(pointee_ty);
+        let object = self
+            .fb
+            .insert_inst(ObjAlloc::new(self.module.inst_set(), pointee_ty), object_ty);
+        self.copy_source_into_object(
+            CopySource::Const {
+                value,
+                class: pointee.clone(),
+            },
+            pointee,
+            object,
+        )?;
+        Ok((object, pointee_ty))
+    }
+
+    fn materialize_object_stack_addr(
+        &mut self,
+        object: ValueId,
+        pointee_ty: Type,
+        mem_addr_ty: Type,
+    ) -> Result<ValueId, LowerError> {
+        let ptr_ty = self.fb.ptr_type(pointee_ty);
+        let ptr = self.fb.insert_inst(
+            ObjMaterializeStack::new(self.module.inst_set(), object),
+            ptr_ty,
+        );
+        self.coerce_value_to_ty(ptr, mem_addr_ty)
     }
 
     fn load_copy_source_leaf(

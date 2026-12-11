@@ -57,16 +57,16 @@ tracing-tree = "0.4.0"
 wasm-bindgen-test = "0.3"
 semver = "1.0.26"
 petgraph = "0.8"
-sonatina-ir = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
-sonatina-triple = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
-sonatina-codegen = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
-sonatina-cranelift = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
-sonatina-wasm = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
-sonatina-verifier = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
-sonatina-sp1 = { git = "https://github.com/sbillig/sonatina", rev = "f3f57c2fd5ed8cd8fde1eecf466f9c044151b35d" }
+sonatina-ir = { git = "https://github.com/fe-lang/sonatina", rev = "b4be46df70f7ffb33b840b318373b078c1043a68" }
+sonatina-triple = { git = "https://github.com/fe-lang/sonatina", rev = "b4be46df70f7ffb33b840b318373b078c1043a68" }
+sonatina-codegen = { git = "https://github.com/fe-lang/sonatina", rev = "b4be46df70f7ffb33b840b318373b078c1043a68" }
+sonatina-cranelift = { git = "https://github.com/fe-lang/sonatina", rev = "b4be46df70f7ffb33b840b318373b078c1043a68" }
+sonatina-wasm = { git = "https://github.com/fe-lang/sonatina", rev = "b4be46df70f7ffb33b840b318373b078c1043a68" }
+sonatina-verifier = { git = "https://github.com/fe-lang/sonatina", rev = "b4be46df70f7ffb33b840b318373b078c1043a68" }
+sonatina-sp1 = { git = "https://github.com/fe-lang/sonatina", rev = "b4be46df70f7ffb33b840b318373b078c1043a68" }
 
 # Pin the Sonatina revision that implements the Bogota instructions.
-[patch."https://github.com/sbillig/sonatina"]
+[patch."https://github.com/fe-lang/sonatina"]
 sonatina-ir = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
 sonatina-triple = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }
 sonatina-codegen = { git = "https://github.com/micahscopes/sonatina", rev = "45378e8121bcb26bd2bcdd205cb6496d62a4be81" }

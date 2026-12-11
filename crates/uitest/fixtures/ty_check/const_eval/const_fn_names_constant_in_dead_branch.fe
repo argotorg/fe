@@ -1,0 +1,38 @@
+// A const fn may name the constant whose value calls it in a branch the call
+// does not take. Admitting the const fn evaluates the constant, which runs the
+// const fn: the constant is 1, which the out-of-bounds index pins.
+const fn untaken(_ b: bool) -> usize {
+    if b { UNTAKEN } else { 1 }
+}
+
+const UNTAKEN: usize = untaken(false)
+
+trait Size {
+    const fn size(ref self) -> usize
+}
+
+struct One {}
+
+impl Size for One {
+    const fn size(ref self) -> usize {
+        1
+    }
+}
+
+const fn untaken_with_effect(_ b: bool) -> usize uses (s: Size) {
+    if b { UNTAKEN_WITH_EFFECT } else { s.size() }
+}
+
+const UNTAKEN_WITH_EFFECT: usize = with (Size = One {}) {
+    untaken_with_effect(false)
+}
+
+fn in_range() -> u8 {
+    let values: [u8; 2] = [5, 7]
+    values[UNTAKEN] + values[UNTAKEN_WITH_EFFECT]
+}
+
+fn out_of_range() -> u8 {
+    let values: [u8; 1] = [5]
+    values[UNTAKEN] + values[UNTAKEN_WITH_EFFECT]
+}

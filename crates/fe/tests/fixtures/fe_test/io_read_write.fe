@@ -103,6 +103,24 @@ struct Trickle {
     reads: usize,
 }
 
+// Any call would fail, so an empty read must return before polling this source.
+struct ZeroReadProbe { calls: usize }
+
+impl Read for ZeroReadProbe {
+    fn read(mut self, _ buf: mut MemSpan) -> Result<Error, usize> {
+        self.calls += 1
+        Result::Err(Error::new(ErrorKind::WouldBlock))
+    }
+}
+
+#[test]
+fn empty_buffered_read_does_not_poll_source() {
+    var reader = BufReader::new(ZeroReadProbe { calls: 0 })
+    var empty = MemBuffer::empty()
+    assert!(ok(reader.read(empty.span())) == 0)
+    assert!(reader.inner().calls == 0)
+}
+
 impl Trickle {
     fn new(_ bytes: own MemBuffer, chunk: usize, stall: usize) -> Self {
         Trickle { bytes, position: 0, chunk, stall, reads: 0 }

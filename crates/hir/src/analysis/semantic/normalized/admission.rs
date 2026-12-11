@@ -3,13 +3,15 @@
 #![allow(clippy::result_large_err)]
 
 use cranelift_entity::EntityRef;
+use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 
 use crate::analysis::{
     HirAnalysisDb,
     semantic::{
-        BlockedSemanticBody, SStmtKind, SemOrigin, SemanticBody, SemanticDiagnostic,
-        SemanticDiagnosticId, SemanticInstance, SemanticLocalRole, SemanticNormalizationFailure,
+        BlockedSemanticBody, ExecutableBlock, ExecutableControlFlow, SStmtKind, SemOrigin,
+        SemanticBody, SemanticDiagnostic, SemanticDiagnosticId, SemanticInstance,
+        SemanticLocalRole, SemanticNormalizationFailure,
         ctfe::{canonicalize_semantic_const_refs, canonicalize_semantic_consts_for_runtime},
         diagnostics::{
             SemanticDiagnosticKind, SemanticDiagnosticSpan, normalized_body_error_to_diag,
@@ -17,14 +19,15 @@ use crate::analysis::{
             smir_lowering_admission_diag,
         },
         instance::{LayoutDemandBody, SemanticBodyAdmissionError},
-        semantic_instance_base_assumptions_for_key,
+        semantic_executable_control_flow, semantic_instance_base_assumptions_for_key,
     },
     ty::trait_resolution::PredicateListId,
 };
 
 use super::{
-    NLayoutPlan, NormalizedArtifacts, NormalizedBody, normalize_raw_body, verify_normalized_body,
-    verify_normalized_layout_plan,
+    NBlock, NBlockId, NLayoutLocals, NLayoutPlan, NStatementId, NSuccessor, NTerminator,
+    NTerminatorKind, NValueDefinition, NValueId, NormalizedArtifacts, NormalizedBody,
+    normalize_raw_body, verify_normalized_body, verify_normalized_layout_plan,
 };
 
 #[salsa::interned]
@@ -40,6 +43,57 @@ pub enum SemanticBodyAdmission<'db> {
     Blocked(BlockedSemanticBody<'db>),
     Rejected(SemanticDiagnosticId<'db>),
     InternalFailure(SemanticDiagnosticId<'db>),
+}
+
+impl<'db> SemanticBodyAdmission<'db> {
+    /// The admitted body, or why there is none.
+    fn ready(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Result<AdmittedSemanticBodyId<'db>, SemanticNormalizationFailure<'db>> {
+        match self {
+            Self::Ready(admitted) => Ok(admitted),
+            Self::Blocked(blocked) => Err(SemanticNormalizationFailure::Blocked(blocked)),
+            Self::Rejected(diag) => Err(SemanticNormalizationFailure::Rejected(
+                diag.diag(db).clone(),
+            )),
+            Self::InternalFailure(diag) => Err(SemanticNormalizationFailure::InternalFailure(
+                diag.diag(db).clone(),
+            )),
+        }
+    }
+}
+
+/// The body runtime lowering consumes: the checked body's raw statements
+/// normalized with constant-evaluable operations folded, then cut to the
+/// control flow the borrow check proved executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeNormalizedArtifacts<'db> {
+    pub body: NormalizedBody<'db>,
+    /// The folded body's plan, without the backings of the values whose
+    /// statements the cut removes.
+    pub layout_plan: NLayoutPlan<'db>,
+    /// The homes of the folded body's values, assigned before the cut: the
+    /// values of the statements it removes keep theirs.
+    pub layout_locals: NLayoutLocals<'db>,
+    /// What the cut keeps, by the checked body's blocks and raw statements.
+    pub executable: &'db ExecutableControlFlow,
+    pub correspondence: RuntimeBodyCorrespondence,
+}
+
+/// How a runtime body's blocks and statements correspond to the checked
+/// body's. Both normalize the same raw body, which keeps its blocks; the
+/// cut keeps each block at its index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeBodyCorrespondence {
+    /// The block the cut appends after the checked body's blocks, which the
+    /// edges it removes enter. Every other block is the checked body's block
+    /// of the same index.
+    pub trap: Option<NBlockId>,
+    /// Each runtime statement that names a raw statement, in body order,
+    /// with the checked statement that names the same one. A statement
+    /// normalization introduced names none and corresponds to none.
+    pub statements: Vec<(NStatementId, NStatementId)>,
 }
 
 /// The verified operation-preserving body. Const references are resolved, but
@@ -59,8 +113,9 @@ pub fn normalize_semantic_body<'db>(
     artifacts_from_admission(db, semantic_body_admission(db, instance))
 }
 
-/// The admission of the body runtime lowering uses: the checked one's, with
-/// constant-evaluable operations folded.
+/// The admission of the folded body: the checked one's, with
+/// constant-evaluable operations folded. The runtime body is this body cut
+/// by [`normalize_runtime_semantic_body`], which keeps each statement's id.
 pub fn runtime_semantic_body_admission<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -68,14 +123,132 @@ pub fn runtime_semantic_body_admission<'db>(
     runtime_admitted_semantic_body_query(db, instance)
 }
 
-/// The verified body with constant-evaluable operations folded, which runtime
-/// lowering uses; ownership is checked on
-/// [`normalize_semantic_body`] instead.
+/// The body runtime lowering consumes, with what relates it to the checked
+/// body; ownership is checked on [`normalize_semantic_body`] instead.
 pub fn normalize_runtime_semantic_body<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Result<NormalizedArtifacts<'db>, SemanticNormalizationFailure<'db>> {
-    artifacts_from_admission(db, runtime_admitted_semantic_body_query(db, instance))
+) -> Result<RuntimeNormalizedArtifacts<'db>, SemanticNormalizationFailure<'db>> {
+    let NormalizedArtifacts {
+        mut body,
+        mut layout_plan,
+    } = artifacts_from_admission(db, runtime_admitted_semantic_body_query(db, instance))?;
+    let checked = semantic_body_admission(db, instance).ready(db)?;
+    let layout_locals = NLayoutLocals::new(db, &body, &layout_plan, instance.body(db));
+
+    // Runtime code is the control flow the borrow check proved executable,
+    // so representation choices and the summary's return contract agree on
+    // which paths run. Code after a diverging call, unreachable blocks, and
+    // infeasible edges become unreachable.
+    let executable = semantic_executable_control_flow(db, instance)
+        .expect("an admitted body has executable control flow");
+    assert_eq!(
+        executable.0.len(),
+        body.blocks.len(),
+        "executable control flow must cover the runtime body"
+    );
+    let trap = NBlockId::new(body.blocks.len());
+    let mut trapped = false;
+    for (block, executable_block) in body.blocks.iter_mut().zip(&executable.0) {
+        match executable_block {
+            ExecutableBlock::Unreachable => {
+                block.params = Box::default();
+                block.statements.clear();
+                block.terminator.kind = NTerminatorKind::Unreachable;
+            }
+            ExecutableBlock::Diverges(call) => {
+                let end = block
+                    .statements
+                    .iter()
+                    .position(|statement| statement.source == Some(*call))
+                    .expect("a diverging call survives runtime normalization");
+                block.statements.truncate(end + 1);
+                block.terminator.kind = NTerminatorKind::Unreachable;
+            }
+            ExecutableBlock::TrapsAfter(anchor) => {
+                let keep = anchor.map_or(0, |anchor| {
+                    block
+                        .statements
+                        .iter()
+                        .position(|statement| statement.source == Some(anchor))
+                        .expect("a trap's anchor survives runtime normalization")
+                        + 1
+                });
+                block.statements.truncate(keep);
+                block.terminator.kind = NTerminatorKind::Unreachable;
+            }
+            ExecutableBlock::Continues(feasible) => {
+                for (successor, feasible) in block
+                    .terminator
+                    .kind
+                    .successors_mut()
+                    .into_iter()
+                    .zip(feasible)
+                {
+                    if !feasible
+                        || matches!(
+                            executable.0[successor.block.index()],
+                            ExecutableBlock::Unreachable
+                        )
+                    {
+                        *successor = NSuccessor {
+                            block: trap,
+                            args: Box::default(),
+                        };
+                        trapped = true;
+                    }
+                }
+            }
+        }
+    }
+    if trapped {
+        body.blocks.push(NBlock {
+            params: Box::default(),
+            statements: Vec::new(),
+            terminator: NTerminator {
+                origin: SemOrigin::Synthetic,
+                kind: NTerminatorKind::Unreachable,
+            },
+        });
+    }
+    let defined = |value: NValueId| match body.values[value.index()].definition {
+        NValueDefinition::EntryParam { .. } => true,
+        NValueDefinition::BlockParam { block, index } => {
+            (index as usize) < body.blocks[block.index()].params.len()
+        }
+        NValueDefinition::Statement { block, statement } => {
+            (statement as usize) < body.blocks[block.index()].statements.len()
+        }
+    };
+    layout_plan
+        .use_backings
+        .retain(|backing| defined(backing.value));
+
+    // Admission verifies that each raw statement has exactly one statement
+    // naming it in each normalization.
+    let checked_statements: FxHashMap<_, _> = checked
+        .body(db)
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .filter_map(|statement| Some((statement.source?, statement.id)))
+        .collect();
+    let statements = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .filter_map(|statement| Some((statement.id, checked_statements[&statement.source?])))
+        .collect();
+    Ok(RuntimeNormalizedArtifacts {
+        body,
+        layout_plan,
+        layout_locals,
+        executable,
+        correspondence: RuntimeBodyCorrespondence {
+            trap: trapped.then_some(trap),
+            statements,
+        },
+    })
 }
 
 pub(crate) fn normalize_semantic_body_provisional<'db>(
@@ -89,24 +262,14 @@ fn artifacts_from_admission<'db>(
     db: &'db dyn HirAnalysisDb,
     admission: SemanticBodyAdmission<'db>,
 ) -> Result<NormalizedArtifacts<'db>, SemanticNormalizationFailure<'db>> {
-    match admission {
-        SemanticBodyAdmission::Ready(admitted) => Ok(NormalizedArtifacts {
-            body: admitted.body(db).clone(),
-            layout_plan: admitted.layout_plan(db).clone(),
-        }),
-        SemanticBodyAdmission::Blocked(blocked) => {
-            Err(SemanticNormalizationFailure::Blocked(blocked))
-        }
-        SemanticBodyAdmission::Rejected(diag) => Err(SemanticNormalizationFailure::Rejected(
-            diag.diag(db).clone(),
-        )),
-        SemanticBodyAdmission::InternalFailure(diag) => Err(
-            SemanticNormalizationFailure::InternalFailure(diag.diag(db).clone()),
-        ),
-    }
+    let admitted = admission.ready(db)?;
+    Ok(NormalizedArtifacts {
+        body: admitted.body(db).clone(),
+        layout_plan: admitted.layout_plan(db).clone(),
+    })
 }
 
-#[salsa::tracked(returns(clone))]
+#[salsa::tracked(returns(clone), cycle_initial=admission_cycle_initial)]
 fn admitted_semantic_body_query<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -120,6 +283,22 @@ fn admitted_semantic_body_query<'db>(
     }
     let raw = canonicalize_semantic_const_refs(db, instance, raw);
     normalize_and_verify(db, instance, &raw, instance.assumptions(db))
+}
+
+// Canonicalization evaluates the constants a body names, and evaluating one
+// can run the body being admitted, as a constant whose value calls a const fn
+// that names the constant does. Evaluation fails on this blocked body until the
+// fixpoint replaces it. A computed blocked admission always has causes, so no
+// fixpoint converges to this value.
+fn admission_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    instance: SemanticInstance<'db>,
+) -> SemanticBodyAdmission<'db> {
+    SemanticBodyAdmission::Blocked(BlockedSemanticBody {
+        instance,
+        causes: Box::new([]),
+    })
 }
 
 #[salsa::tracked(returns(clone))]

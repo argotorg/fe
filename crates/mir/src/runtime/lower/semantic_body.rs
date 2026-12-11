@@ -2,15 +2,13 @@ use cranelift_entity::EntityRef;
 use hir::analysis::{
     diagnostics::DiagnosticVoucher,
     semantic::{
-        ExecutableBlock, PlaceProvenance, SLocal, SLocalId, SemOrigin, SemanticBody,
-        SemanticInstance, SemanticLocalRole, SemanticNormalizationFailure,
+        PlaceProvenance, SLocal, SLocalId, SemanticBody, SemanticInstance, SemanticLocalRole,
+        SemanticNormalizationFailure,
         normalized::{
-            NBlock, NBlockId, NDataProjection, NExpr, NIndex, NLayoutBackingSource, NLayoutLocals,
-            NLayoutPlan, NOperand, NPlace, NPlaceBase, NRootId, NRootKind, NStatementKind,
-            NSuccessor, NTerminator, NTerminatorKind, NValueDefinition, NValueId, NormalizedBody,
+            NDataProjection, NExpr, NIndex, NLayoutBackingSource, NLayoutPlan, NOperand, NPlace,
+            NPlaceBase, NRootId, NRootKind, NStatementKind, NValueId, NormalizedBody,
             normalize_runtime_semantic_body,
         },
-        semantic_executable_control_flow,
     },
     ty::ty_check::LocalBinding,
 };
@@ -26,8 +24,9 @@ use super::{
 
 /// The admitted semantic and representation artifacts consumed by runtime lowering.
 ///
-/// `NormalizedBody` is the semantic authority, restricted to the control flow
-/// the borrow check proved executable. `NLayoutPlan` records source and
+/// `NormalizedBody` is the semantic authority: the runtime body, folded and
+/// cut to the control flow the borrow check proved executable by
+/// [`normalize_runtime_semantic_body`]. `NLayoutPlan` records source and
 /// backing metadata; `value_locals` assigns runtime storage independently of that
 /// source identity. Synthetic values never overwrite their containing source local.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +91,7 @@ impl<'db> RuntimeSemanticBody<'db> {
         db: &'db dyn MirDb,
         instance: SemanticInstance<'db>,
     ) -> Result<Self, LowerError> {
-        let mut artifacts =
+        let artifacts =
             normalize_runtime_semantic_body(db, instance).map_err(|error| match error {
                 SemanticNormalizationFailure::Rejected(diag)
                 | SemanticNormalizationFailure::InternalFailure(diag) => {
@@ -103,106 +102,12 @@ impl<'db> RuntimeSemanticBody<'db> {
                     instance.key(db)
                 )),
             })?;
-        let source = instance.body(db).clone();
-        let representations =
-            NLayoutLocals::new(db, &artifacts.body, &artifacts.layout_plan, &source);
-
-        // Runtime code is the control flow the borrow check proved executable,
-        // so representation choices and the summary's return contract agree on
-        // which paths run. Code after a diverging call, unreachable blocks, and
-        // infeasible edges become unreachable.
-        let executable = semantic_executable_control_flow(db, instance)
-            .expect("runtime lowering requires a solved borrow check");
-        let body = &mut artifacts.body;
-        assert_eq!(
-            executable.0.len(),
-            body.blocks.len(),
-            "executable control flow must cover the runtime body"
-        );
-        let trap = NBlockId::new(body.blocks.len());
-        let mut trapped = false;
-        for (block, executable_block) in body.blocks.iter_mut().zip(&executable.0) {
-            match executable_block {
-                ExecutableBlock::Unreachable => {
-                    block.params = Box::default();
-                    block.statements.clear();
-                    block.terminator.kind = NTerminatorKind::Unreachable;
-                }
-                ExecutableBlock::Diverges(call) => {
-                    let end = block
-                        .statements
-                        .iter()
-                        .position(|statement| statement.source == Some(*call))
-                        .expect("a diverging call survives runtime normalization");
-                    block.statements.truncate(end + 1);
-                    block.terminator.kind = NTerminatorKind::Unreachable;
-                }
-                ExecutableBlock::TrapsAfter(anchor) => {
-                    let keep = anchor.map_or(0, |anchor| {
-                        block
-                            .statements
-                            .iter()
-                            .position(|statement| statement.source == Some(anchor))
-                            .expect("a trap's anchor survives runtime normalization")
-                            + 1
-                    });
-                    block.statements.truncate(keep);
-                    block.terminator.kind = NTerminatorKind::Unreachable;
-                }
-                ExecutableBlock::Continues(feasible) => {
-                    for (successor, feasible) in block
-                        .terminator
-                        .kind
-                        .successors_mut()
-                        .into_iter()
-                        .zip(feasible)
-                    {
-                        if !feasible
-                            || matches!(
-                                executable.0[successor.block.index()],
-                                ExecutableBlock::Unreachable
-                            )
-                        {
-                            *successor = NSuccessor {
-                                block: trap,
-                                args: Box::default(),
-                            };
-                            trapped = true;
-                        }
-                    }
-                }
-            }
-        }
-        if trapped {
-            body.blocks.push(NBlock {
-                params: Box::default(),
-                statements: Vec::new(),
-                terminator: NTerminator {
-                    origin: SemOrigin::Synthetic,
-                    kind: NTerminatorKind::Unreachable,
-                },
-            });
-        }
-        let defined = |value: NValueId| match body.values[value.index()].definition {
-            NValueDefinition::EntryParam { .. } => true,
-            NValueDefinition::BlockParam { block, index } => {
-                (index as usize) < body.blocks[block.index()].params.len()
-            }
-            NValueDefinition::Statement { block, statement } => {
-                (statement as usize) < body.blocks[block.index()].statements.len()
-            }
-        };
-        artifacts
-            .layout_plan
-            .use_backings
-            .retain(|backing| defined(backing.value));
-
         Ok(Self {
             normalized: artifacts.body,
             layout_plan: artifacts.layout_plan,
-            source,
-            locals: representations.locals,
-            value_locals: representations.value_locals,
+            source: instance.body(db).clone(),
+            locals: artifacts.layout_locals.locals,
+            value_locals: artifacts.layout_locals.value_locals,
         })
     }
 

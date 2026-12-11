@@ -1,6 +1,6 @@
 ---
 source: crates/codegen/tests/sonatina_ir.rs
-assertion_line: 431
+assertion_line: 588
 expression: output
 input_file: crates/codegen/tests/fixtures/cast_u8_usize_cmp.fe
 ---

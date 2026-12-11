@@ -457,6 +457,14 @@ pub(crate) fn lower_trait_ref_with_minter<'db>(
         lowering_cx,
     ) {
         Ok(PathRes::Trait(t)) => {
+            let expected = t.def(db).self_param(db).kind(db);
+            if !expected.does_match(self_ty.kind(db)) {
+                return Err(TraitRefLowerError::SelfKindMismatch {
+                    expected: expected.clone(),
+                    actual: self_ty,
+                });
+            }
+
             // Instantiates the use site's trait `Self` as `owner_self`.
             struct OwnerSelf<'db>(TyId<'db>);
             impl<'db> TyFolder<'db> for OwnerSelf<'db> {
@@ -810,6 +818,10 @@ fn takes_mut_body<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>, trait_m: Fun
 pub(crate) enum TraitRefLowerError<'db> {
     PathResError(PathResError<'db>),
     InvalidDomain(PathRes<'db>),
+    SelfKindMismatch {
+        expected: Kind,
+        actual: TyId<'db>,
+    },
     Cycle,
     UnsafeLocalBoundBlanketImpl,
     /// Error is expected to be reported elsewhere.

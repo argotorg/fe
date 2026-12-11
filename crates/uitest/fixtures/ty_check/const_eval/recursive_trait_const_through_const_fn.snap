@@ -1,0 +1,20 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/recursive_trait_const_through_const_fn.fe
+---
+error[3-0073]: recursive constant definition
+   ┌─ recursive_trait_const_through_const_fn.fe:9:22
+   │
+ 9 │     const C: usize = count()
+   │                      ^^^^^^^ while evaluating this
+   ·
+13 │     S::C + 1
+   │     ---- this constant requires its own value
+
+error[6-0017]: associated const `C` has a recursive definition
+  ┌─ recursive_trait_const_through_const_fn.fe:9:11
+  │
+9 │     const C: usize = count()
+  │           ^ `C` cannot be evaluated to a concrete value
