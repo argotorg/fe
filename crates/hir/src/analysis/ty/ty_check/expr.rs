@@ -1062,7 +1062,7 @@ impl<'db> TyChecker<'db> {
     ) -> Shape<'db> {
         let db = self.db;
         let annotation = param.ty.to_opt();
-        let (mode, payload) = match annotation.map(|ty| ty.data(db)) {
+        let (mode, payload, payload_span) = match annotation.map(|ty| ty.data(db)) {
             Some(TypeKind::Mode(mode, payload)) => (
                 Some(match mode {
                     TypeMode::Own => FuncParamMode::Own,
@@ -1083,8 +1083,9 @@ impl<'db> TyChecker<'db> {
                     }
                 }),
                 payload.to_opt(),
+                span.clone().into_mode_type().inner(),
             ),
-            _ => (None, annotation),
+            _ => (None, annotation, span.clone()),
         };
         let param_mode = mode
             .or_else(|| expected.and_then(Shape::param_mode))
@@ -1125,7 +1126,7 @@ impl<'db> TyChecker<'db> {
                 opaque.map_tys(self.db, &mut |ty| self.normalize_ty(ty))
             }
             Some(ty) => {
-                let lowered = self.lower_ty(ty, span.clone());
+                let lowered = self.lower_ty(ty, payload_span);
                 match expected {
                     // A mode-free annotation constrains a product's type and
                     // keeps its parts' modes.
