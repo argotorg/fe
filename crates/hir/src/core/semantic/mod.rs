@@ -5515,13 +5515,9 @@ impl<'db> GenericParamView<'db> {
 
     /// Lazy span atom for the parameter's name token.
     ///
-    /// Returns the span for the ident of a type or const generic param,
-    /// depending on the underlying parameter kind.
+    /// Returns the span for the ident of a type, const, or shape generic param.
     pub fn name_span(&self) -> crate::span::LazySpanAtom<'db> {
-        match self.param {
-            GenericParam::Type(_) => self.span().into_type_param().name(),
-            GenericParam::Const(_) => self.span().into_const_param().name(),
-        }
+        self.span().name()
     }
 }
 

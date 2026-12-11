@@ -432,10 +432,40 @@ fn assumption_answers<'db>(
     scope: ScopeId<'db>,
     solve_cx: TraitSolveCx<'db>,
 ) -> Result<(), Mismatch> {
-    if goal.is_mut(db) && !assumption.is_mut(db) {
+    if assumption.def(db) != goal.def(db) || (goal.is_mut(db) && !assumption.is_mut(db)) {
         return Err(Mismatch::Rejected);
     }
-    unify_trait_inst_with_normalized_assoc_bindings(db, table, assumption, goal, scope, solve_cx)
+    let snapshot = table.snapshot();
+    let first_err = match unify_trait_inst_with_normalized_assoc_bindings(
+        db, table, assumption, goal, scope, solve_cx,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    table.rollback_to(snapshot);
+    let normalized_assumption = normalize_trait_inst_preserving_validity(
+        db,
+        assumption,
+        scope,
+        solve_cx.assumptions,
+        solve_cx.resolve_impls,
+    );
+    if normalized_assumption == assumption {
+        return Err(first_err);
+    }
+    let snapshot = table.snapshot();
+    let res = unify_trait_inst_with_normalized_assoc_bindings(
+        db,
+        table,
+        normalized_assumption,
+        goal,
+        scope,
+        solve_cx,
+    );
+    if res.is_err() {
+        table.rollback_to(snapshot);
+    }
+    res
 }
 
 /// Whether the solver tries the assumptions for the normalized `goal`.

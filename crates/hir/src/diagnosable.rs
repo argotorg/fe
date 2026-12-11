@@ -2575,14 +2575,23 @@ impl<'db> Diagnosable<'db> for Trait<'db> {
         let assumptions = constraints_for(db, self.into());
         for assoc in self.assoc_consts(db) {
             if let Some(hir_ty) = assoc.hir_ty(db) {
-                out.extend(check_written_ty(
+                let ty_diags = check_written_ty(
                     db,
                     self.scope(),
                     hir_ty,
                     assoc.span().ty(),
                     assumptions,
                     ConstBodyLowering::Eager,
-                ));
+                );
+                if !ty_diags.is_empty() {
+                    out.extend(ty_diags);
+                } else if let Some(ty) = assoc.ty(db) {
+                    out.extend(ty::ty_check::const_type_diag(
+                        db,
+                        assoc.span().ty().into(),
+                        ty,
+                    ));
+                }
             }
         }
         out.extend(self.diags_assoc_defaults(db));

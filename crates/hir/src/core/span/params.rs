@@ -214,6 +214,29 @@ impl<'db> LazyUsesParamSpan<'db> {
 
 define_lazy_span_node!(LazyGenericParamSpan, ast::GenericParam);
 impl<'db> LazyGenericParamSpan<'db> {
+    pub fn name(mut self) -> LazySpanAtom<'db> {
+        use crate::span::transition::{LazyArg, LazyTransitionFn, ResolvedOrigin};
+        use parser::ast::prelude::*;
+
+        fn f(origin: ResolvedOrigin, _arg: LazyArg) -> ResolvedOrigin {
+            origin.map(|node| {
+                let param = ast::GenericParam::cast(node)?;
+                match param.kind() {
+                    ast::GenericParamKind::Type(p) => p.name(),
+                    ast::GenericParamKind::Const(p) => p.name(),
+                    ast::GenericParamKind::Shape(p) => p.name(),
+                }
+                .map(Into::into)
+            })
+        }
+
+        self.0.push(LazyTransitionFn {
+            f,
+            arg: LazyArg::None,
+        });
+        LazySpanAtom(self.0)
+    }
+
     pub fn into_type_param(self) -> LazyTypeGenericParamSpan<'db> {
         LazyTypeGenericParamSpan(self.0)
     }

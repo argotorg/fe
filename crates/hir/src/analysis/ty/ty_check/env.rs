@@ -1648,6 +1648,12 @@ impl<'db> TyCheckEnv<'db> {
         self.deferred.push(DeferredTask::Negation(pending))
     }
 
+    pub(super) fn take_pending_negation(&mut self, expr: ExprId) {
+        self.deferred.retain(
+            |task| !matches!(task, DeferredTask::Negation(pending) if pending.expr == expr),
+        );
+    }
+
     pub(super) fn register_type_equality(&mut self, equality: TypeEquality<'db>) {
         self.deferred.push(DeferredTask::TypeEquality(equality))
     }

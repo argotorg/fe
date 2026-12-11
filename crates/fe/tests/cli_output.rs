@@ -531,6 +531,50 @@ fn test_cli_check_workspace_checks_each_member_whole() {
 }
 
 #[test]
+fn test_cli_check_workspace_emits_warning_only_member_diagnostics_in_either_order() {
+    let warning_dep = "pub struct Cell { pub word: u256 }\nimpl Cell {\n    pub fn get_mut(mut self) -> mut u256 {\n        mut self.word\n    }\n}\npub fn var_of_mut(_ cell: mut Cell) {\n    var w = cell.get_mut()\n    w += 1\n}\n";
+    for dep_dir in ["dep", "adep"] {
+        let temp = tempdir().expect("tempdir");
+        let write = |path: &str, text: &str| {
+            let path = temp.path().join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("create dirs");
+            fs::write(path, text).expect("write fixture");
+        };
+        write(
+            "fe.toml",
+            &format!(
+                "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [{{ path = \"app\", name = \"app\" }}, {{ path = \"{dep_dir}\", name = \"dep\" }}]\n"
+            ),
+        );
+        write(
+            "app/fe.toml",
+            &format!(
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ndep = {{ path = \"../{dep_dir}\" }}\n"
+            ),
+        );
+        write(
+            "app/src/lib.fe",
+            "pub fn root(_ c: mut dep::Cell) { dep::var_of_mut(mut c) }\n",
+        );
+        write(
+            &format!("{dep_dir}/fe.toml"),
+            "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        );
+        write(&format!("{dep_dir}/src/lib.fe"), warning_dep);
+        let (output, exit_code) = run_fe_check(temp.path().to_str().expect("utf8 path"));
+        assert_eq!(
+            exit_code, 0,
+            "expected warning-only workspace to pass ({dep_dir}):\n{output}"
+        );
+        assert_eq!(
+            output.matches("warning[8-0121]").count(),
+            1,
+            "expected dep's warning once ({dep_dir}):\n{output}"
+        );
+    }
+}
+
+#[test]
 fn test_cli_check_unresolved_record_init_path_reports_error_instead_of_panicking() {
     let temp = tempdir().expect("tempdir");
     let file = temp.path().join("unresolved_record_init_path.fe");
@@ -5087,7 +5131,7 @@ fn test_sol_storage_collections_execute_at_o0() {
     let (output, exit_code) = run_fe_main(&["test", "--jobs", "1", "-O0", fixture]);
     assert_eq!(exit_code, 0, "fe test -O0 failed:\n{output}");
     assert!(
-        output.contains("19 passed; 0 failed"),
+        output.contains("21 passed; 0 failed"),
         "expected every storage collection test to run at -O0:\n{output}"
     );
 }

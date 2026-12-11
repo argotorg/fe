@@ -224,14 +224,17 @@ pub fn check_const_body<'db>(
     (diags, body)
 }
 
-/// A const is an owned value, copied at each use, so its type is neither a
-/// `#[view]` type, whose values are made only in its own module, nor a
-/// state-only one.
+/// A const is an owned value, copied at each use, so its type must have kind
+/// `*` and be neither a `#[view]` type, whose values are made only in its own
+/// module, nor a state-only one.
 pub(crate) fn const_type_diag<'db>(
     db: &'db dyn HirAnalysisDb,
     span: DynLazySpan<'db>,
     ty: TyId<'db>,
 ) -> Option<TyDiagCollection<'db>> {
+    if !ty.is_star_kind(db) {
+        return Some(TyLowerDiag::ExpectedStarKind(span).into());
+    }
     if let Some(view) = ty.is_view(db).then_some(ty).or_else(|| ty.view_part(db)) {
         return Some(
             TyLowerDiag::ViewTypeMode {
@@ -1217,7 +1220,7 @@ fn const_body_ctfe_diags_with_context<'db>(
     policy: ConstUsePolicy,
     context: Option<ConstDiagContext>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    if expected.has_invalid(db) {
+    if expected.has_invalid(db) || !expected.is_star_kind(db) {
         return Vec::new();
     }
     let owner = BodyOwner::AnonConstBody { body, expected };
@@ -7401,6 +7404,12 @@ impl<'db> TypedBody<'db> {
             .collect()
     }
 
+    pub(crate) fn empty_lowering_cycle(db: &'db dyn HirAnalysisDb) -> Self {
+        let mut typed = Self::empty(db);
+        typed.tables_mut().result_ty = TyId::invalid(db, InvalidCause::TypeLoweringCycle);
+        typed
+    }
+
     fn empty(db: &'db dyn HirAnalysisDb) -> Self {
         TypedBodyTables {
             body: None,
@@ -7982,9 +7991,13 @@ impl<'db> TyCheckerFinalizer<'db> {
                 .exprs(checker.db)
                 .iter()
                 .filter_map(|(_expr, expr_data)| match expr_data {
-                    Partial::Present(Expr::Cast(operand, _) | Expr::Un(operand, UnOp::Minus)) => {
-                        Some(*operand)
+                    Partial::Present(Expr::Cast(operand, _)) => {
+                        match operand.data(checker.db, body_id) {
+                            Partial::Present(Expr::Un(inner, UnOp::Plus)) => Some(*inner),
+                            _ => Some(*operand),
+                        }
                     }
+                    Partial::Present(Expr::Un(operand, UnOp::Minus)) => Some(*operand),
                     _ => None,
                 })
                 .collect()

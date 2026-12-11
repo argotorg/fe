@@ -1,0 +1,60 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/negated_int_literal_cast.fe
+---
+error[8-0055]: cast is not provably lossless
+   ┌─ negated_int_literal_cast.fe:22:5
+   │
+22 │     (-1) as u8
+   │     ^^^^^^^^^^ cannot cast `{integer}` to `u8` with `as`
+   │
+   = integer literal `-1` is not representable in `u8`
+
+error[8-0055]: cast is not provably lossless
+   ┌─ negated_int_literal_cast.fe:26:5
+   │
+26 │     (-0) as u8
+   │     ^^^^^^^^^^ cannot cast `{integer}` to `u8` with `as`
+   │
+   = integer literal `-0` is not representable in `u8`
+
+error[8-0055]: cast is not provably lossless
+   ┌─ negated_int_literal_cast.fe:30:5
+   │
+30 │     (-129) as i8
+   │     ^^^^^^^^^^^^ cannot cast `{integer}` to `i8` with `as`
+   │
+   = integer literal `-129` is not representable in `i8`
+
+error[8-0055]: cast is not provably lossless
+   ┌─ negated_int_literal_cast.fe:34:5
+   │
+34 │     (-129) as Wrap
+   │     ^^^^^^^^^^^^^^ cannot cast `{integer}` to `Wrap` with `as`
+   │
+   = integer literal `-129` is not representable in `i8`
+
+error[8-0055]: cast is not provably lossless
+   ┌─ negated_int_literal_cast.fe:38:5
+   │
+38 │     (+300) as u8
+   │     ^^^^^^^^^^^^ cannot cast `{integer}` to `u8` with `as`
+   │
+   = integer literal `300` is not representable in `u8`
+
+error[8-0055]: invalid cast
+   ┌─ negated_int_literal_cast.fe:42:5
+   │
+42 │     (-1) as bool
+   │     ^^^^^^^^^^^^ cannot cast `{integer}` to `bool` with `as`
+   │
+   = `as` does not convert to `bool`
+
+error[8-0055]: invalid cast
+   ┌─ negated_int_literal_cast.fe:46:5
+   │
+46 │     (-1) as String<4>
+   │     ^^^^^^^^^^^^^^^^^ cannot cast `{integer}` to `String<4>` with `as`
+   │
+   = a `String` converts only to and from `u256`

@@ -1,0 +1,160 @@
+trait Tr<A> {
+    fn tag() -> A
+    fn method(self) -> A
+}
+
+trait Tr2<A, B> {
+    fn pair() -> (A, B)
+}
+
+trait HasA {
+    type A
+    fn get_a() -> Self::A
+}
+
+struct Wrap<T> {
+    pub v: T,
+}
+
+struct Pair<T, U> {
+    pub a: T,
+    pub b: U,
+}
+
+enum MyOpt<T> {
+    None,
+    Some(T),
+}
+
+pub fn assoc_fn_unconstrained<T>()
+where
+    Wrap<T>: Tr<T>,
+{
+    let _ = Wrap<T>::tag()
+}
+
+pub fn assoc_fn_arg_not_in_receiver<T, U>()
+where
+    Wrap<T>: Tr<U>,
+{
+    let _ = Wrap<T>::tag()
+}
+
+pub fn assoc_fn_arg_not_in_receiver_wrong_ret<T, U>() -> u8
+where
+    Wrap<T>: Tr<U>,
+{
+    Wrap<T>::tag()
+}
+
+pub fn method_arg_not_in_receiver<T, U>(_ w: Wrap<T>)
+where
+    Wrap<T>: Tr<U>,
+{
+    let _ = w.method()
+}
+
+pub fn method_arg_not_in_receiver_wrong_ret<T, U>(_ w: Wrap<T>) -> u8
+where
+    Wrap<T>: Tr<U>,
+{
+    w.method()
+}
+
+pub fn assoc_type_binding_not_in_receiver<T, U>()
+where
+    Wrap<T>: HasA<A = U>,
+{
+    let _ = Wrap<T>::get_a()
+}
+
+pub fn assoc_type_binding_not_in_receiver_wrong_ret<T, U>() -> u8
+where
+    Wrap<T>: HasA<A = U>,
+{
+    Wrap<T>::get_a()
+}
+
+pub fn inferred_opt_none_binds_to_assumption<T>()
+where
+    MyOpt<T>: Tr<T>,
+{
+    let x = MyOpt::None
+    let _ = x.method()
+}
+
+pub fn inferred_opt_none_wrong_ret<T>()
+where
+    MyOpt<T>: Tr<T>,
+{
+    let x = MyOpt::None
+    let _r: u16 = x.method()
+}
+
+pub fn tuple_receiver_arg_not_in_self<T, U>(_ p: (T, u8))
+where
+    (T, u8): Tr<U>,
+{
+    let _ = p.method()
+}
+
+pub fn assoc_fn_multi_param<T, U>()
+where
+    Pair<T, U>: Tr2<T, U>,
+{
+    let _ = Pair<T, U>::pair()
+}
+
+pub fn assoc_fn_nested_receiver<T>()
+where
+    Wrap<Wrap<T>>: Tr<T>,
+{
+    let _ = Wrap<Wrap<T>>::tag()
+}
+
+pub fn method_control<T>(_ w: Wrap<T>)
+where
+    Wrap<T>: Tr<T>,
+{
+    let _ = w.method()
+}
+
+pub fn ty_param_receiver_control<D, A>()
+where
+    D: Tr<A>,
+{
+    let _ = D::tag()
+}
+
+pub fn assoc_fn_normalized_trait_arg_concrete<T>() -> u16
+where
+    T: HasA<A = u16>,
+    Wrap<T>: Tr<T::A>,
+{
+    Wrap<T>::tag()
+}
+
+pub fn assoc_fn_normalized_trait_arg_param<T, U>() -> U
+where
+    T: HasA<A = U>,
+    Wrap<T>: Tr<T::A>,
+{
+    Wrap<T>::tag()
+}
+
+pub fn assoc_fn_normalized_trait_arg_unconstrained<T>()
+where
+    T: HasA<A = u16>,
+    Wrap<T>: Tr<T::A>,
+{
+    let _ = Wrap<T>::tag()
+}
+
+pub fn assoc_fn_normalized_trait_arg_twins<T>(_ w: Wrap<T>) -> (u16, u16)
+where
+    T: HasA<A = u16>,
+    T: Tr<T::A>,
+    Wrap<T>: Tr<T::A>,
+{
+    (T::tag(), w.method())
+}

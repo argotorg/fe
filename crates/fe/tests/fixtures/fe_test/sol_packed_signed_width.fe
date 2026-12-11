@@ -1,0 +1,35 @@
+use std::abi::sol::Int24
+use std::evm::{SolPacked, SolWord}
+
+#[test]
+fn signed_native_values_use_only_their_field_width() {
+    assert(i8::min().to_packed() == 0x80)
+    assert((-1 as i8).to_packed() == 0xff)
+    assert(i16::min().to_packed() == 0x8000)
+    assert((-1 as i16).to_packed() == 0xffff)
+    assert(i32::min().to_packed() == 0x80000000)
+    assert((-1 as i32).to_packed() == 0xffffffff)
+    assert(i64::min().to_packed() == 0x8000000000000000)
+    assert((-1 as i64).to_packed() == 0xffffffffffffffff)
+    assert(
+        i128::min().to_packed() == 0x80000000000000000000000000000000,
+    )
+    assert(
+        (-1 as i128).to_packed() == 0xffffffffffffffffffffffffffffffff,
+    )
+}
+
+#[test]
+fn signed_custom_width_uses_only_three_bytes() {
+    assert(Int24 { val: -1 }.to_packed() == 0xffffff)
+    assert(Int24 { val: -8388608 }.to_packed() == 0x800000)
+}
+
+#[test]
+fn signed_slot_write_preserves_neighbors() {
+    var slot = SolWord { word: 0x123456 }
+    let value: i8 = -128
+    slot.set(offset: 1, value)
+    assert(slot.word == 0x128056)
+    assert(slot.get<i8>(offset: 1) == value)
+}

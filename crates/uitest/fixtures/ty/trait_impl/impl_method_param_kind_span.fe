@@ -1,0 +1,37 @@
+struct Wrap<T> {
+    t: T,
+}
+
+trait Eff {}
+
+trait GenericImplTr {
+    fn m<F: * -> *, U>() -> u8
+    fn n<F: * -> *>() -> u8
+    fn s<F: * -> *, shape B>() -> u8
+}
+
+impl<T> GenericImplTr for Wrap<T> {
+    fn m<F, U>() -> u8 { 1 }
+    fn n<F>() -> u8 { 2 }
+    fn s<F, shape B>() -> u8 { 3 }
+}
+
+trait EffectTr {
+    fn m<F: * -> *, U>() -> u8 uses (e: Eff)
+    fn n<F: * -> *>() -> u8 uses (e: Eff)
+}
+
+impl EffectTr for u8 {
+    fn m<F, U>() -> u8 uses (e: Eff) { 1 }
+    fn n<F>() -> u8 uses (e: Eff) { 2 }
+}
+
+trait ShapeMismatchTr {
+    fn a<const N: usize>() -> u8
+    fn b<const N: usize>() -> u8
+}
+
+impl ShapeMismatchTr for u8 {
+    fn a<shape B>() -> u8 { 1 }
+    fn b<shape C>() -> u8 { 2 }
+}

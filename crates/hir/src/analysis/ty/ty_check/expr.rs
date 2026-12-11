@@ -1453,28 +1453,56 @@ impl<'db> TyChecker<'db> {
 
         let from_leaf = self.peel_transparent_newtypes(from);
         let to_leaf = self.peel_transparent_newtypes(to);
-        let literal = if let Partial::Present(Expr::Lit(LitKind::Int(int_id))) =
-            inner_expr.data(self.db, self.body())
-        {
+        let literal = match inner_expr.data(self.db, self.body()) {
+            Partial::Present(Expr::Lit(LitKind::Int(integer))) => Some((*integer, false)),
+            Partial::Present(Expr::Un(inner, UnOp::Minus)) => {
+                match inner.data(self.db, self.body()) {
+                    Partial::Present(Expr::Lit(LitKind::Int(integer))) => Some((*integer, true)),
+                    _ => None,
+                }
+            }
+            Partial::Present(Expr::Un(inner, UnOp::Plus)) => {
+                match inner.data(self.db, self.body()) {
+                    Partial::Present(Expr::Lit(LitKind::Int(integer))) => Some((*integer, false)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let literal = if let Some((int_id, negative)) = literal {
+            if negative {
+                self.env.take_pending_negation(inner_expr);
+            }
             let value = int_id.data(self.db);
-            if to.is_string(self.db) && self.int_literal_fits_in_ty(value, TyId::u256(self.db)) {
+            if !negative
+                && to.is_string(self.db)
+                && self.int_literal_fits_in_ty(value, TyId::u256(self.db))
+            {
                 let _ = self.table.unify(from, TyId::u256(self.db));
                 return ExprProp::new(to, true);
             }
 
             // Unify the literal's type variable with the target leaf type, or
-            // with `u256` for a target no literal converts to, so it doesn't
+            // with a word for a target no literal converts to, so it doesn't
             // remain unresolved and report a spurious "type annotation needed".
+            // A negated literal takes the signed word, which holds it.
             let leaf_or_word = if to_leaf.is_integral(self.db) {
                 to_leaf
+            } else if negative {
+                TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::I256)))
             } else {
                 TyId::u256(self.db)
             };
             let _ = self.table.unify(from, leaf_or_word);
-            if self.int_literal_fits_in_ty(value, to) {
+            let fits = if negative {
+                self.negated_int_literal_fits_in_ty(value, to)
+            } else {
+                self.int_literal_fits_in_ty(value, to)
+            };
+            if fits {
                 return ExprProp::new(to, true);
             }
-            Some(value)
+            Some((value, negative))
         } else {
             None
         };
@@ -1497,11 +1525,12 @@ impl<'db> TyChecker<'db> {
         // other failing cast is one `as` has no rule for.
         let db = self.db;
         let lossy = from_leaf.is_integral(db) && to_leaf.is_integral(db);
-        let note = if let Some(value) = literal
+        let note = if let Some((value, negative)) = literal
             && to_leaf.is_integral(db)
         {
             format!(
-                "integer literal `{value}` is not representable in `{}`",
+                "integer literal `{}{value}` is not representable in `{}`",
+                if negative { "-" } else { "" },
                 to_leaf.pretty_print(db),
             )
         } else if has_invisible_newtype_field(db, self.env.scope(), from)

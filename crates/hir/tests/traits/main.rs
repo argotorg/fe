@@ -10,3 +10,4 @@ mod param_env;
 mod trait_resolution_conformance;
 mod trait_resolution_cross_ingot;
 mod trait_sig_const_generic;
+mod wf_cycle_recovery;

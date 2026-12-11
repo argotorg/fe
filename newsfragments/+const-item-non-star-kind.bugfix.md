@@ -1,0 +1,1 @@
+`const` declarations (module constants, inherent `impl` constants, trait constants, and `impl Trait` constants) now reject non-`*` types with `3-0000`, and trait associated constants now run the same `#[view]` and state-only type checks as other `const` declarations.
