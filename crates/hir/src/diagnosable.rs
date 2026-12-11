@@ -866,6 +866,34 @@ impl<'db> Trait<'db> {
             .collect()
     }
 
+    /// Diagnostics for duplicate member names declared within this trait.
+    pub fn diags_duplicate_members(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        let mut diags = Vec::new();
+        diags_duplicate_names(
+            self.assoc_types(db)
+                .filter_map(|t| t.name(db).map(|n| (n, t.span().name().into()))),
+            &mut diags,
+        );
+        diags_duplicate_names(
+            self.assoc_consts(db)
+                .filter_map(|c| c.name(db).map(|n| (n, c.span().name().into())))
+                .chain(
+                    self.methods(db)
+                        .filter_map(|m| m.name(db).to_opt().map(|n| (n, m.span().name().into()))),
+                ),
+            &mut diags,
+        );
+        diags_duplicate_names(
+            self.rows(db).iter().enumerate().filter_map(|(idx, r)| {
+                r.name
+                    .to_opt()
+                    .map(|n| (n, self.span().item_list().assoc_row(idx).name().into()))
+            }),
+            &mut diags,
+        );
+        diags
+    }
+
     /// Diagnostics for generic parameter issues (duplicates, defined in parent).
     pub fn diags_generic_params(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         let owner = GenericParamOwner::Trait(self);
@@ -1382,6 +1410,35 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
     ) -> (Option<ImplementorId<'db>>, Vec<TyDiagCollection<'db>>) {
         self.implementor_with_errors(db)
+    }
+
+    /// Diagnostics for duplicate associated types, shapes, consts, and effect
+    /// rows within this `impl Trait` block (duplicate methods are reported by
+    /// `diags_method_conformance`, which accounts for `mut?` dual bodies).
+    pub fn diags_duplicate_members(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        let mut diags = Vec::new();
+        diags_duplicate_names(
+            self.types(db).iter().enumerate().filter_map(|(idx, t)| {
+                t.name
+                    .to_opt()
+                    .map(|n| (n, self.span().associated_type(idx).name().into()))
+            }),
+            &mut diags,
+        );
+        diags_duplicate_names(
+            self.assoc_consts(db)
+                .filter_map(|c| c.name(db).map(|n| (n, c.span().name().into()))),
+            &mut diags,
+        );
+        diags_duplicate_names(
+            self.rows(db).iter().enumerate().filter_map(|(idx, r)| {
+                r.name
+                    .to_opt()
+                    .map(|n| (n, self.span().item_list().assoc_row(idx).name().into()))
+            }),
+            &mut diags,
+        );
+        diags
     }
 
     /// Diagnostics for missing associated types and types not declared in the trait.
@@ -2559,6 +2616,7 @@ impl<'db> Diagnosable<'db> for Trait<'db> {
                 }
             }
         }
+        out.extend(self.diags_duplicate_members(db));
         out.extend(self.diags_assoc_defaults(db));
         out.extend(self.diags_access_defaults(db));
         out.extend(self.diags_assoc_type_bounds(db));
@@ -2630,7 +2688,29 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
         for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
             out.extend(pred.diags(db));
         }
+        out.extend(self.diags_duplicate_members(db));
         out.extend(GenericParamOwner::ImplTrait(self).diags(db));
         out
+    }
+}
+
+fn diags_duplicate_names<'db>(
+    items: impl IntoIterator<Item = (IdentId<'db>, DynLazySpan<'db>)>,
+    out: &mut Vec<TyDiagCollection<'db>>,
+) {
+    let mut seen: FxHashMap<IdentId<'db>, DynLazySpan<'db>> = FxHashMap::default();
+    for (name, span) in items {
+        if let Some(first) = seen.get(&name) {
+            out.push(
+                TraitLowerDiag::DuplicateMember {
+                    primary: span,
+                    conflict_with: first.clone(),
+                    name,
+                }
+                .into(),
+            );
+        } else {
+            seen.insert(name, span);
+        }
     }
 }

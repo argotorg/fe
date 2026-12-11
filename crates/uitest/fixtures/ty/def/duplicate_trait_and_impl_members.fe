@@ -1,0 +1,98 @@
+struct A {}
+struct B {}
+
+trait DupType {
+    type Out
+    type Out
+}
+
+trait DupTypeAndShape {
+    type Out
+    shape Out
+}
+
+trait DupShape {
+    shape Out
+    shape Out
+}
+
+trait DupConst {
+    const N: u8
+    const N: u8
+}
+
+trait DupFn {
+    fn f(self)
+    fn f(self)
+}
+
+trait DupConstAndFn {
+    const X: u8
+    fn X(self)
+}
+
+trait DupUses {
+    uses E
+    uses E
+}
+
+trait TripleType {
+    type Out
+    type Out
+    type Out
+}
+
+trait SingleType {
+    type Out
+}
+
+trait SingleShape {
+    shape Out
+}
+
+trait SingleConst {
+    const N: u8
+}
+
+trait SingleUses {
+    uses E
+}
+
+struct S {}
+
+impl SingleType for S {
+    type Out = u8
+    type Out = u16
+}
+
+impl SingleShape for S {
+    shape Out = (u8,)
+    shape Out = (u16,)
+}
+
+impl SingleConst for S {
+    const N: u8 = 1
+    const N: u8 = 2
+}
+
+impl SingleUses for S {
+    uses E = (A)
+    uses E = (B)
+}
+
+// Valid control: distinct namespaces in one trait (`type`, `const`, `uses`).
+trait DistinctNamespaces {
+    type X
+    const X: u8
+    uses X
+}
+
+// Valid control: dual-body implementation for a `mut?` trait method.
+trait MaybeMutTrait {
+    fn poke(mut? self)
+}
+
+impl MaybeMutTrait for S {
+    fn poke(self) {}
+    fn poke(mut self) {}
+}
