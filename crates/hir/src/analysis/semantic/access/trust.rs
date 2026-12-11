@@ -1,8 +1,9 @@
 //! Use-based trust for the unsafe code of dependencies.
 //!
 //! An ingot's unsafe code is trusted when the ingot is the user's own code
-//! (a trust root), `core` or `std`, or a dependency that a trusted ingot
-//! declares with `allow_unsafe = true`. Only use counts: the semantic access
+//! (a trust root), the embedded `core` or `std`, or a dependency that a
+//! trusted ingot declares with `allow_unsafe = true`. A package is not `core`
+//! or `std` because its manifest says so. Only use counts: the semantic access
 //! walk starts from the bodies of a trust root's modules, follows calls into
 //! every ingot, including indexing's generated `locate` calls and the bodies
 //! of the contracts a body creates, and reports an untrusted ingot's unsafe
@@ -49,16 +50,18 @@ impl UnsafeTrust {
         }
         let graph = db.dependency_graph();
         graph.is_trust_root(db, base).then(|| Self {
-            trusted: graph.trusted_ingots(db),
+            trusted: graph.trusted_ingots_for(db, base),
         })
     }
 
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
+        // A package is not `core` or `std` because its manifest says so: the
+        // embedded libraries and the checked root's trusted dependencies are
+        // determined by URL scheme and the dependency graph.
         let url = ingot.base(db);
-        matches!(
-            ingot.kind(db),
-            IngotKind::Core | IngotKind::Std | IngotKind::StandAlone
-        ) || self.trusted.contains(url)
+        ingot.kind(db) == IngotKind::StandAlone
+            || is_embedded_builtin(url)
+            || self.trusted.contains(url)
             || !db.dependency_graph().contains_url(db, url)
     }
 
@@ -111,7 +114,7 @@ pub(super) struct UntrustedUnsafeUse<'db> {
 impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let ingot = self.user.scope().ingot(db);
-        let name = ingot_name(db, ingot.base(db));
+        let name = self.dependency_name(db, ingot.base(db));
         let site = SemanticDiagnosticSpan::Origin {
             owner: self.user,
             origin: self.site,
@@ -138,6 +141,35 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
 }
 
 impl UntrustedUnsafeUse<'_> {
+    /// How the depending package names `target`: the root's `[dependencies]`
+    /// entry when the root depends on it directly, otherwise the alias used by
+    /// a dependent reachable from the root, and only then the name in
+    /// `target`'s own manifest.
+    fn dependency_name(&self, db: &dyn SpannedHirAnalysisDb, target: &Url) -> String {
+        let graph = db.dependency_graph();
+        let root = self.root.base(db);
+        if let Some((alias, _)) = graph
+            .direct_dependencies(db, root)
+            .into_iter()
+            .find(|(_, dependency)| dependency == target)
+        {
+            return alias.to_string();
+        }
+        let reachable: HashSet<Url> = graph.dependency_urls(db, root).into_iter().collect();
+        let mut aliases: Vec<String> = graph
+            .dependent_aliases(db, target)
+            .into_iter()
+            .filter(|(dependent, _)| reachable.contains(dependent))
+            .map(|(_, alias)| alias.to_string())
+            .collect();
+        aliases.sort();
+        aliases.dedup();
+        if let Some(alias) = aliases.into_iter().next() {
+            return alias;
+        }
+        ingot_name(db, target)
+    }
+
     /// How to trust `ingot`: allow it where the root depends on it, or trust
     /// a dependent that already allows it.
     fn fix(&self, db: &dyn SpannedHirAnalysisDb, ingot: Ingot<'_>, name: &str) -> String {
@@ -149,12 +181,17 @@ impl UntrustedUnsafeUse<'_> {
                 "to trust `{name}`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml"
             );
         }
-        let trusted = graph.trusted_ingots(db);
-        let vouchers: Vec<_> = dependents
+        let reachable: HashSet<Url> = graph.dependency_urls(db, root).into_iter().collect();
+        let trusted = graph.trusted_ingots_for(db, root);
+        let mut vouchers: Vec<_> = dependents
             .iter()
-            .filter(|(dependent, allows)| *allows && !trusted.contains(dependent))
-            .map(|(dependent, _)| format!("`{}`", ingot_name(db, dependent)))
+            .filter(|(dependent, allows)| {
+                *allows && reachable.contains(dependent) && !trusted.contains(dependent)
+            })
+            .map(|(dependent, _)| format!("`{}`", self.dependency_name(db, dependent)))
             .collect();
+        vouchers.sort();
+        vouchers.dedup();
         if vouchers.is_empty() {
             format!(
                 "`{name}` is trusted once an ingot you trust depends on it with `allow_unsafe = true`, \

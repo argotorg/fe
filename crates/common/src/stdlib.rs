@@ -49,7 +49,7 @@ impl BuiltinLibrary {
 /// source.
 ///
 /// Embedded libraries carry authority in their URL scheme, and do not read the
-/// dependency graph. A source workspace may explicitly replace one by
+/// dependency graph. A checked source workspace may explicitly replace one by
 /// registering a unique member under the reserved `core` or `std` name; config
 /// metadata alone is not authoritative.
 pub fn is_authorized_builtin_library(
@@ -65,6 +65,9 @@ pub fn is_authorized_builtin_library(
     let Some(workspace_root) = graph.workspace_root_for_member(db, base) else {
         return false;
     };
+    if !graph.is_checked_workspace(db, &workspace_root) {
+        return false;
+    }
     let members = graph.workspace_members_by_name(db, &workspace_root, &library.name().into());
     matches!(members.as_slice(), [member] if member.url == *base)
 }
@@ -297,6 +300,19 @@ mod tests {
                 url: std_base,
             },
         );
+        let std = workspace_root.join("std/").unwrap().ingot(&db).unwrap();
+        assert!(is_authorized_builtin_library(&db, std, BuiltinLibrary::Std));
+
+        let external_app = Url::parse("file:///other_app/").unwrap();
+        graph.register_root_ingot(&mut db, &external_app);
+        let std = workspace_root.join("std/").unwrap().ingot(&db).unwrap();
+        assert!(!is_authorized_builtin_library(
+            &db,
+            std,
+            BuiltinLibrary::Std
+        ));
+
+        graph.register_root_ingot(&mut db, &workspace_root.join("std/").unwrap());
         let std = workspace_root.join("std/").unwrap().ingot(&db).unwrap();
         assert!(is_authorized_builtin_library(&db, std, BuiltinLibrary::Std));
     }

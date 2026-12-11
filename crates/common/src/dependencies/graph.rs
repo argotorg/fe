@@ -242,23 +242,84 @@ impl DependencyGraph {
             .collect()
     }
 
-    /// The ingots whose unsafe code trusted code may use: the trust roots,
-    /// `core` and `std`, and every dependency that a trusted ingot declares
-    /// with `allow_unsafe = true`. An untrusted ingot's `allow_unsafe` grants
-    /// nothing.
-    pub fn trusted_ingots(&self, db: &dyn InputDb) -> HashSet<Url> {
+    /// The ingots that depend on `url`, each with the alias it uses for `url`.
+    pub fn dependent_aliases(&self, db: &dyn InputDb, url: &Url) -> Vec<(Url, DependencyAlias)> {
+        let Some(&idx) = self.node_map(db).get(url) else {
+            return Vec::new();
+        };
         let graph = self.graph(db);
-        let mut pending: Vec<_> = graph
-            .node_indices()
-            .filter(|&idx| is_embedded_builtin(&graph[idx]) || self.is_trust_root(db, &graph[idx]))
-            .collect();
+        graph
+            .edges_directed(idx, Incoming)
+            .map(|edge| (graph[edge.source()].clone(), edge.weight().0.clone()))
+            .collect()
+    }
+
+    /// Whether `workspace_root` is a workspace a build was asked for, either
+    /// directly or through one of its members. When no roots were recorded
+    /// (such as synthetic unit-test databases), every workspace counts as
+    /// checked.
+    pub fn is_checked_workspace(&self, db: &dyn InputDb, workspace_root: &Url) -> bool {
+        let roots = self.root_ingots(db);
+        if roots.is_empty() {
+            return true;
+        }
+        let members = self.workspace_root_by_member(db);
+        roots
+            .iter()
+            .any(|root| root == workspace_root || members.get(root) == Some(workspace_root))
+    }
+
+    /// The ingots whose unsafe code `root` may use: `root` itself, embedded
+    /// `core` and `std`, any unique workspace `core` or `std` member of
+    /// `root`'s workspace, and every dependency reached from a trusted ingot
+    /// either with `allow_unsafe = true` or as a member of `root`'s own
+    /// workspace. An unrelated sibling's `allow_unsafe = true` grants nothing
+    /// to `root`, and an untrusted ingot's `allow_unsafe` grants nothing.
+    pub fn trusted_ingots_for(&self, db: &dyn InputDb, root: &Url) -> HashSet<Url> {
+        let graph = self.graph(db);
+        let node_map = self.node_map(db);
+        let members = self.workspace_root_by_member(db);
+        let root_workspace = members.get(root);
+        let mut pending = Vec::new();
         let mut trusted = HashSet::new();
+
+        if let Some(&idx) = node_map.get(root) {
+            pending.push(idx);
+        } else {
+            trusted.insert(root.clone());
+        }
+
+        for idx in graph.node_indices() {
+            if is_embedded_builtin(&graph[idx]) {
+                pending.push(idx);
+            }
+        }
+
+        if let Some(workspace_root) = root_workspace {
+            for name in ["core", "std"] {
+                let registered =
+                    self.workspace_members_by_name(db, workspace_root, &SmolStr::new(name));
+                if let [member] = registered.as_slice() {
+                    if let Some(&idx) = node_map.get(&member.url) {
+                        pending.push(idx);
+                    } else {
+                        trusted.insert(member.url.clone());
+                    }
+                }
+            }
+        }
+
         while let Some(idx) = pending.pop() {
             if trusted.insert(graph[idx].clone()) {
                 pending.extend(
                     graph
                         .edges(idx)
-                        .filter(|edge| edge.weight().1.allow_unsafe)
+                        .filter(|edge| {
+                            edge.weight().1.allow_unsafe
+                                || root_workspace.is_some_and(|ws| {
+                                    members.get(&graph[edge.target()]) == Some(ws)
+                                })
+                        })
                         .map(|edge| edge.target()),
                 );
             }
@@ -475,7 +536,7 @@ mod tests {
         depend(&mut db, "root", "c", false);
         depend(&mut db, "c", "d", true);
 
-        let trusted = graph.trusted_ingots(&db);
+        let trusted = graph.trusted_ingots_for(&db, &url("root"));
         for name in ["root", "a", "b"] {
             assert!(trusted.contains(&url(name)), "{name} should be trusted");
         }
@@ -488,5 +549,55 @@ mod tests {
         assert!(graph.is_trust_root(&db, &url("root")));
         assert!(!graph.is_trust_root(&db, &url("a")));
         assert_eq!(graph.dependents(&db, &url("d")), vec![(url("c"), true)]);
+    }
+
+    #[test]
+    fn sibling_allow_unsafe_does_not_leak_to_other_workspace_members() {
+        let mut db = TestDatabase::default();
+        let graph = DependencyGraph::default(&db);
+        let ws = Url::parse("file:///ws/").unwrap();
+        let app = ws.join("app/").unwrap();
+        let sib = ws.join("sib/").unwrap();
+        let local_lib = ws.join("local_lib/").unwrap();
+        let ext = Url::parse("file:///ext/u/").unwrap();
+
+        for member in [&app, &sib, &local_lib] {
+            graph.register_workspace_member_root(&mut db, &ws, member);
+        }
+        graph.register_root_ingot(&mut db, &ws);
+
+        graph.add_dependency(
+            &mut db,
+            &app,
+            &ext,
+            "u".into(),
+            DependencyArguments::default(),
+        );
+        graph.add_dependency(
+            &mut db,
+            &app,
+            &local_lib,
+            "local_lib".into(),
+            DependencyArguments::default(),
+        );
+        graph.add_dependency(
+            &mut db,
+            &sib,
+            &ext,
+            "u".into(),
+            DependencyArguments {
+                allow_unsafe: true,
+                ..Default::default()
+            },
+        );
+
+        let app_trusted = graph.trusted_ingots_for(&db, &app);
+        assert!(app_trusted.contains(&app));
+        assert!(app_trusted.contains(&local_lib));
+        assert!(!app_trusted.contains(&ext));
+
+        let sib_trusted = graph.trusted_ingots_for(&db, &sib);
+        assert!(sib_trusted.contains(&sib));
+        assert!(sib_trusted.contains(&ext));
     }
 }

@@ -674,7 +674,15 @@ impl<'a> IngotHandler<'a> {
                     &resource.ingot_url,
                     name,
                 );
-                if existing.iter().any(|other| other.url != member.url) {
+                if existing.iter().any(|other| other.url != member.url)
+                    || (matches!(selection, WorkspaceMemberSelection::DefaultOnly)
+                        && matches!(name.as_str(), "core" | "std")
+                        && self.has_duplicate_workspace_member_name(
+                            &workspace,
+                            &resource.ingot_url,
+                            name,
+                        ))
+                {
                     self.report_error(IngotInitDiagnostics::WorkspaceMemberDuplicate {
                         workspace_url: resource.ingot_url.clone(),
                         name: name.clone(),
@@ -808,6 +816,99 @@ impl<'a> IngotHandler<'a> {
             }
             Config::Workspace(_) => None,
         }
+    }
+
+    fn workspace_member_effective_name(
+        &mut self,
+        member: &crate::ExpandedWorkspaceMember,
+    ) -> Option<SmolStr> {
+        if let Some(name) = &member.name {
+            return Some(name.clone());
+        }
+        if let Ok(Config::Ingot(cfg)) = self.config_at_url(&member.url) {
+            return cfg.metadata.name;
+        }
+        let path = member.url.to_file_path().ok()?;
+        let text = std::fs::read_to_string(path.join("fe.toml")).ok()?;
+        let Config::Ingot(cfg) = Config::parse(&text).ok()? else {
+            return None;
+        };
+        cfg.metadata.name
+    }
+
+    fn has_duplicate_workspace_member_name(
+        &mut self,
+        workspace: &common::config::WorkspaceSettings,
+        workspace_root: &Url,
+        name: &SmolStr,
+    ) -> bool {
+        let Ok(all_members) = crate::expand_workspace_members(
+            workspace,
+            workspace_root,
+            WorkspaceMemberSelection::All,
+        ) else {
+            return false;
+        };
+        let mut count = 0usize;
+        for member in &all_members {
+            if self.workspace_member_effective_name(member).as_ref() == Some(name) {
+                count += 1;
+                if count > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns the workspace member record for `ingot_url` when `workspace_root`
+    /// has a valid workspace manifest whose full member list uniquely registers
+    /// the reserved `core` or `std` name to `ingot_url`.
+    fn unique_workspace_builtin_member(
+        &mut self,
+        workspace_root: &Url,
+        ingot_url: &Url,
+        name: &SmolStr,
+    ) -> Option<WorkspaceMemberRecord> {
+        if !matches!(name.as_str(), "core" | "std") {
+            return None;
+        }
+        let Config::Workspace(workspace_config) = self.config_at_url(workspace_root).ok()? else {
+            return None;
+        };
+        if !workspace_config.diagnostics.is_empty() {
+            return None;
+        }
+        let workspace = &workspace_config.workspace;
+        if workspace
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.alias == *name)
+        {
+            return None;
+        }
+        let all_members = crate::expand_workspace_members(
+            workspace,
+            workspace_root,
+            WorkspaceMemberSelection::All,
+        )
+        .ok()?;
+        let mut matched: Option<WorkspaceMemberRecord> = None;
+        for member in all_members {
+            if self.workspace_member_effective_name(&member).as_ref() != Some(name) {
+                continue;
+            }
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(WorkspaceMemberRecord {
+                name: name.clone(),
+                version: member.version,
+                path: member.path,
+                url: member.url,
+            });
+        }
+        matched.filter(|record| record.url == *ingot_url)
     }
 }
 
@@ -1173,6 +1274,23 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                 version.clone(),
             );
             aliases.push(IngotDescriptor::ByNameVersion { name, version });
+        }
+
+        if let Some(workspace_root) = workspace_root.as_ref()
+            && let Some(name) = config.metadata.name.as_ref()
+            && self
+                .db
+                .dependency_graph()
+                .is_checked_workspace(self.db, workspace_root)
+            && let Some(mut record) =
+                self.unique_workspace_builtin_member(workspace_root, &ingot_url, name)
+        {
+            if record.version.is_none() {
+                record.version = config.metadata.version.clone();
+            }
+            self.db
+                .dependency_graph()
+                .register_workspace_member(self.db, workspace_root, record);
         }
 
         let workspace_member_alias = workspace_root.as_ref().and_then(|workspace_root| {

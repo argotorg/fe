@@ -428,7 +428,14 @@ implementations keep without checking it, and each implementation is an
 entries inside the collection's region. The methods of an `unsafe impl` are
 ordinary safe code, and calling them is safe. A dependency's `unsafe impl`
 counts as unsafe code where it is used, as its `unsafe` blocks do, so it needs
-`allow_unsafe = true`.
+`allow_unsafe = true`. Only the embedded `core` and `std` are trusted without `allow_unsafe = true`,
+and a checked workspace member trusts same-workspace dependencies and
+dependencies reachable through `allow_unsafe = true` from itself, not an
+unrelated sibling's `allow_unsafe = true`. Only the embedded `core` and `std`
+and a checked workspace's unique registered `core` or `std` member may call
+non-`const` foreign functions without `unsafe` (`extern { const fn }`
+declarations are not currently treated as unsafe to call); a package that names
+itself `core` or `std` in its manifest is judged like any other dependency.
 
 ```fe
 unsafe impl<K: StorageKey + Copy, V> StateIndex for StorageMap<K, V> {
