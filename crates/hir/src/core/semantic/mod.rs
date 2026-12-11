@@ -156,6 +156,7 @@ pub(crate) fn type_alias_pointer_space<'db>(
         "storage" => Some(AddressSpace::Storage),
         "transient" => Some(AddressSpace::Transient),
         "calldata" => Some(AddressSpace::Calldata),
+        "code" => Some(AddressSpace::Code),
         _ => None,
     }
 }

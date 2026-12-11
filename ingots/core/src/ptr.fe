@@ -150,9 +150,15 @@ pub type TStorPtr<T> = *T
 #[pointer(calldata)]
 pub type CalldataPtr<T> = *T
 
+/// A pointer to an offset in the running code. Past the code's end, the
+/// bytes it reads are zero.
+#[pointer(code)]
+pub type CodePtr<T> = *T
+
 impl<T> Copy for StorPtr<T> {}
 impl<T> Copy for TStorPtr<T> {}
 impl<T> Copy for CalldataPtr<T> {}
+impl<T> Copy for CodePtr<T> {}
 
 impl<T> Eq for *T {
     fn eq(self, _ other: *T) -> bool {
