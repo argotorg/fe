@@ -1,3 +1,4 @@
+pub use spec
 pub use option::Option
 pub use result::Result
 pub use default::Default

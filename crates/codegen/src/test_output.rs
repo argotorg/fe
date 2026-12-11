@@ -51,7 +51,6 @@ pub(crate) struct TestRootMetadata {
 impl TestRootMetadata {
     /// The first `#[test]` argument the test uses that only has meaning on
     /// the EVM.
-    #[cfg(any(feature = "cranelift", feature = "wasm"))]
     pub(crate) fn evm_only_arg(&self) -> Option<&'static str> {
         [
             ("balance", &self.initial_balance),

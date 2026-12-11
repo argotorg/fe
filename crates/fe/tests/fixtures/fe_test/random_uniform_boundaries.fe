@@ -1,0 +1,137 @@
+use std::evm::random::{ReplayRng, Rng}
+
+#[test]
+fn boundary_00() {
+    var rng = ReplayRng::new(
+        [115792089237316195423570985008687907853269984665640564039457584007913129639935 as u256],
+    )
+    assert!(rng.uniform(1) == 0)
+}
+
+#[test]
+fn boundary_01() {
+    var rng = ReplayRng::new(
+        [115792089237316195423570985008687907853269984665640564039457584007913129639935 as u256],
+    )
+    assert!(rng.uniform(2) == 1)
+}
+
+#[test]
+fn boundary_02() {
+    var rng = ReplayRng::new([0 as u256, 3 as u256])
+    assert!(rng.uniform(3) == 0)
+    assert!(rng.next() == 0)
+}
+
+#[test]
+fn boundary_03() {
+    var rng = ReplayRng::new([5 as u256, 11 as u256])
+    assert!(rng.uniform(10) == 1)
+    assert!(rng.next() == 5)
+}
+
+#[test]
+fn boundary_04() {
+    var rng = ReplayRng::new([0 as u256, 6 as u256])
+    assert!(rng.uniform(255) == 6)
+    assert!(rng.next() == 0)
+}
+
+#[test]
+fn boundary_05() {
+    var rng = ReplayRng::new(
+        [115792089237316195423570985008687907853269984665640564039457584007913129639935 as u256],
+    )
+    assert!(rng.uniform(256) == 255)
+}
+
+#[test]
+fn boundary_06() {
+    var rng = ReplayRng::new([0 as u256, 6 as u256])
+    assert!(rng.uniform(257) == 6)
+    assert!(rng.next() == 0)
+}
+
+#[test]
+fn boundary_07() {
+    var rng = ReplayRng::new([0 as u256, 6 as u256])
+    assert!(rng.uniform(18446744073709551615) == 6)
+    assert!(rng.next() == 0)
+}
+
+#[test]
+fn boundary_08() {
+    var rng = ReplayRng::new([0 as u256, 6 as u256])
+    assert!(rng.uniform(18446744073709551617) == 6)
+    assert!(rng.next() == 0)
+}
+
+#[test]
+fn boundary_09() {
+    var rng = ReplayRng::new([0 as u256, 6 as u256])
+    assert!(rng.uniform(340282366920938463463374607431768211455) == 6)
+    assert!(rng.next() == 0)
+}
+
+#[test]
+fn boundary_10() {
+    var rng = ReplayRng::new([0 as u256, 6 as u256])
+    assert!(rng.uniform(340282366920938463463374607431768211457) == 6)
+    assert!(rng.next() == 0)
+}
+
+#[test]
+fn boundary_11() {
+    var rng = ReplayRng::new(
+        [115792089237316195423570985008687907853269984665640564039457584007913129639935 as u256],
+    )
+    assert!(
+        rng.uniform(
+                57896044618658097711785492504343953926634992332820282019728792003956564819968,
+            )
+            == 57896044618658097711785492504343953926634992332820282019728792003956564819967,
+    )
+}
+
+#[test]
+fn boundary_12() {
+    var rng = ReplayRng::new(
+        [
+            57896044618658097711785492504343953926634992332820282019728792003956564819966 as u256,
+            57896044618658097711785492504343953926634992332820282019728792003956564819972 as u256,
+        ],
+    )
+    assert!(
+        rng.uniform(
+                57896044618658097711785492504343953926634992332820282019728792003956564819969,
+            )
+            == 3,
+    )
+    assert!(
+        rng.next() == 57896044618658097711785492504343953926634992332820282019728792003956564819966,
+    )
+}
+
+#[test]
+fn boundary_13() {
+    var rng = ReplayRng::new([1 as u256, 7 as u256])
+    assert!(
+        rng.uniform(
+                115792089237316195423570985008687907853269984665640564039457584007913129639934,
+            )
+            == 7,
+    )
+    assert!(rng.next() == 1)
+}
+
+#[test]
+fn boundary_14() {
+    var rng = ReplayRng::new([0 as u256, 6 as u256])
+    assert!(
+        rng.uniform(
+                115792089237316195423570985008687907853269984665640564039457584007913129639935,
+            )
+            == 6,
+    )
+    assert!(rng.next() == 0)
+}

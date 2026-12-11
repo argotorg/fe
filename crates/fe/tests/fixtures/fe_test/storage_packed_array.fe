@@ -403,3 +403,43 @@ fn test_untrusted_index_stays_in_the_array() uses (evm: mut Evm) {
     )
     assert(slot_zero == 7 && owner == 7)
 }
+
+// Cover the supported lane widths between the existing 1-, 8-, 32- and
+// 128-bit cases. Each group writes either side of a storage-word boundary.
+#[test]
+fn test_remaining_lane_widths_at_slot_boundaries() uses (evm: mut Evm) {
+    with (RawStorage = evm) {
+        let two = unsafe { mut StoragePackedArray<2>::at(20) }
+        two.set(i: 127, value: 3)
+        two.set(i: 128, value: 2)
+        two.set(i: 129, value: 5)
+        assert(two.get(126) == 0 && two.get(127) == 3)
+        assert(two.get(128) == 2 && two.get(129) == 1 && two.get(130) == 0)
+        assert(two.search(needle: 1, start: 127, end: 130).unwrap() == 129)
+
+        let four = unsafe { mut StoragePackedArray<4>::at(21) }
+        four.set(i: 63, value: 15)
+        four.set(i: 64, value: 7)
+        four.set(i: 65, value: 21)
+        assert(four.get(62) == 0 && four.get(63) == 15)
+        assert(four.get(64) == 7 && four.get(65) == 5 && four.get(66) == 0)
+        assert(four.search(needle: 5, start: 63, end: 66).unwrap() == 65)
+
+        let sixteen = unsafe { mut StoragePackedArray<16>::at(22) }
+        sixteen.set(i: 15, value: 0xabcd)
+        sixteen.set(i: 16, value: 0x1234)
+        sixteen.set(i: 17, value: 0x1ffff)
+        assert(sixteen.get(14) == 0 && sixteen.get(15) == 0xabcd)
+        assert(sixteen.get(16) == 0x1234 && sixteen.get(17) == 0xffff && sixteen.get(18) == 0)
+        assert(sixteen.search(needle: 0x1234, start: 15, end: 18).unwrap() == 16)
+
+        let sixty_four = unsafe { mut StoragePackedArray<64>::at(23) }
+        sixty_four.set(i: 3, value: 0xfedcba9876543210)
+        sixty_four.set(i: 4, value: 0x0123456789abcdef)
+        sixty_four.set(i: 5, value: u256::max())
+        assert(sixty_four.get(2) == 0 && sixty_four.get(3) == 0xfedcba9876543210)
+        assert(sixty_four.get(4) == 0x0123456789abcdef)
+        assert(sixty_four.get(5) == 0xffffffffffffffff && sixty_four.get(6) == 0)
+        assert(sixty_four.search(needle: 0xffffffffffffffff, start: 3, end: 6).unwrap() == 5)
+    }
+}

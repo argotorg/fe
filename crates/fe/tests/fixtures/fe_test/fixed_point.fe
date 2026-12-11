@@ -3,6 +3,7 @@
 // arbitrary-precision integers.
 
 use core::fixed::{Fixed, Ray, SWad, UFixed, Wad}
+use core::hint::black_box
 
 const MAX: u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
@@ -151,6 +152,51 @@ fn sqrt_matches_solady() {
     assert!(
         Ray::from_raw(MAX).sqrt()
             == Ray::from_raw(10760673270633032068781057572644926252267065532020114),
+    )
+}
+
+// Independent integer square-root oracle for products that exceed one word.
+// The first input at each scale lies just above MAX / SCALE, forcing the
+// 512-bit Newton path.
+#[test]
+fn sqrt_high_scale_boundaries() {
+    let first_1 = black_box(
+        11579208923731619542357098500868790785326998466564056403945758400791312963994 as u256,
+    )
+    assert!(
+        UFixed<1>::from_raw(first_1).sqrt().raw()
+            == 340282366920938463463374607431768211456,
+    )
+    assert!(
+        UFixed<1>::from_raw(black_box(MAX)).sqrt().raw()
+            == 1076067327063303206878105757264492625226,
+    )
+
+    let first_38 = black_box(1157920892373161954235709850086879078533 as u256)
+    assert!(
+        UFixed<38>::from_raw(first_38).sqrt().raw()
+            == 340282366920938463463374607431768211456,
+    )
+    assert!(
+        UFixed<38>::from_raw(black_box(MAX)).sqrt().raw()
+            == 3402823669209384634633746074317682114559999999999999999999,
+    )
+
+    assert!(
+        UFixed<76>::from_raw(black_box(12 as u256)).sqrt().raw()
+            == 346410161513775458705489268301174473388,
+    )
+    assert!(
+        UFixed<76>::from_raw(black_box(MAX)).sqrt().raw()
+            == 34028236692093846346337460743176821145599999999999999999999999999999999999999,
+    )
+    assert!(
+        UFixed<77>::from_raw(black_box(2 as u256)).sqrt().raw()
+            == 447213595499957939281834733746255247088,
+    )
+    assert!(
+        UFixed<77>::from_raw(black_box(MAX)).sqrt().raw()
+            == 107606732706330320687810575726449262522670655320201149191457459616424112393775,
     )
 }
 

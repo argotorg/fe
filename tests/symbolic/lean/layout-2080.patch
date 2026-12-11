@@ -1,0 +1,165 @@
+diff --git a/crates/hir/src/analysis/semantic/consts.rs b/crates/hir/src/analysis/semantic/consts.rs
+index e180bc4..9228d7f 100644
+--- a/crates/hir/src/analysis/semantic/consts.rs
++++ b/crates/hir/src/analysis/semantic/consts.rs
+@@ -1014,10 +1014,6 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
+             ));
+         } else if ty.has_var(db) {
+             None
+-        } else if let TyData::TyParam(param) = ty.data(db)
+-            && (param.is_effect_provider() || param.is_trait_self())
+-        {
+-            Some(EMPTY)
+         } else if ty.has_param(db) {
+             None
+         } else if ty.is_tuple(db) || ty.as_closure(db).is_some() {
+diff --git a/crates/hir/src/analysis/semantic/ctfe/machine.rs b/crates/hir/src/analysis/semantic/ctfe/machine.rs
+index 49b29a4..76def5f 100644
+--- a/crates/hir/src/analysis/semantic/ctfe/machine.rs
++++ b/crates/hir/src/analysis/semantic/ctfe/machine.rs
+@@ -1827,7 +1827,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
+                 return self.eval_intrinsic_size_of(instance, result_ty, args, origin);
+             }
+             Some(CtfeExternIntrinsic::StorageSlots) => {
+-                self.eval_intrinsic_storage_slots(instance, result_ty, args, origin)
++                return self.eval_intrinsic_storage_slots(instance, result_ty, args, origin);
+             }
+             Some(CtfeExternIntrinsic::Keccak256) => {
+                 self.eval_intrinsic_keccak(instance, result_ty, args, origin)
+@@ -2237,9 +2237,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
+         result_ty: TyId<'db>,
+         args: &[CtfeConstValue<'db>],
+         origin: SemOrigin<'db>,
+-    ) -> Result<CtfeConstValue<'db>, CtfeError<'db>> {
++    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+         if !args.is_empty() {
+-            return Err(CtfeError::NotConstEvaluable { origin });
++            return Err(CtfeError::NotConstEvaluable { origin }.into());
+         }
+         let key = instance.key(self.db);
+         let ty = *key
+@@ -2253,10 +2253,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
+             key.owner(self.db).scope(),
+             key.instantiate_typed_body(self.db).assumptions(),
+         );
+-        let slots = storage_slot_span(self.db, ty).map_err(|_| CtfeError::InvalidOperation {
+-            origin,
+-            message: format!("`{}` has no storage layout", ty.pretty_print(self.db)),
+-        })?;
++        let slots = storage_slot_span(self.db, ty)
++            .map_err(|_| CtfeError::InvalidOperation {
++                origin,
++                message: format!("`{}` has no storage layout", ty.pretty_print(self.db)),
++            })?
++            // Only a type that still names a parameter has no slots yet.
++            .ok_or_else(|| {
++                EvalStop::Blocked(BlockedInfo::new(
++                    ConstDemandKind::Layout,
++                    ConstDependency::Type(ty),
++                    origin,
++                ))
++            })?;
+         Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(slots)))
+     }
+ 
+diff --git a/crates/hir/src/analysis/semantic/lower/body.rs b/crates/hir/src/analysis/semantic/lower/body.rs
+index 6fb730e..d6b435b 100644
+--- a/crates/hir/src/analysis/semantic/lower/body.rs
++++ b/crates/hir/src/analysis/semantic/lower/body.rs
+@@ -2571,12 +2571,10 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
+                 Ok(Some(size)) => Some(BigInt::from(size)),
+                 Ok(None) | Err(_) => None,
+             },
+-            ConstIntrinsicKind::StorageSlots if ty.has_param(self.db) || ty.has_var(self.db) => {
+-                None
+-            }
+-            ConstIntrinsicKind::StorageSlots => {
+-                storage_slot_span(self.db, ty).ok().map(BigInt::from)
+-            }
++            ConstIntrinsicKind::StorageSlots => storage_slot_span(self.db, ty)
++                .ok()
++                .flatten()
++                .map(BigInt::from),
+         };
+         let Some(size) = size else {
+             let caller = self.instance.key(self.db);
+diff --git a/crates/hir/src/analysis/ty/sol_codec.rs b/crates/hir/src/analysis/ty/sol_codec.rs
+index 4c52c8e..3d04518 100644
+--- a/crates/hir/src/analysis/ty/sol_codec.rs
++++ b/crates/hir/src/analysis/ty/sol_codec.rs
+@@ -67,10 +67,7 @@ pub(crate) fn sol_codec_bits<'db>(
+         return None;
+     }
+     let (_, elem) = sol_codec_elem(db, resolved.trait_inst())?;
+-    if elem.has_param(db) || elem.has_var(db) {
+-        return None;
+-    }
+-    let slots = storage_slot_span(db, elem).ok()?;
++    let slots = storage_slot_span(db, elem).ok().flatten()?;
+     let u256 = TyId::u256(db);
+     Some(const_ty_from_sem_const(
+         db,
+diff --git a/crates/hir/src/analysis/ty/ty_check/expr.rs b/crates/hir/src/analysis/ty/ty_check/expr.rs
+index 93c48b8..9b494e1 100644
+--- a/crates/hir/src/analysis/ty/ty_check/expr.rs
++++ b/crates/hir/src/analysis/ty/ty_check/expr.rs
+@@ -374,10 +374,7 @@ impl<'db> TyChecker<'db> {
+                     self.push_diag(BodyDiag::TypeSizeOverflow { primary, ty });
+                     return false;
+                 }
+-                // A type with parameters is laid out at each instance.
+-                ConstIntrinsicKind::StorageSlots
+-                    if !ty.has_param(self.db) && !ty.has_var(self.db) =>
+-                {
++                ConstIntrinsicKind::StorageSlots => {
+                     if let Err(error) = storage_slot_span(self.db, ty) {
+                         self.push_diag(BodyDiag::NoStorageLayout {
+                             primary,
+diff --git a/crates/hir/src/core/semantic/storage_layout.rs b/crates/hir/src/core/semantic/storage_layout.rs
+index db2868e..df52952 100644
+--- a/crates/hir/src/core/semantic/storage_layout.rs
++++ b/crates/hir/src/core/semantic/storage_layout.rs
+@@ -1202,12 +1202,17 @@ pub fn contract_field_lane<'db>(
+ }
+ 
+ /// The slots a value of `ty` takes in storage, as the layout places a
+-/// contract field of its type, or why `ty` has no storage layout.
++/// contract field of its type, or why `ty` has no storage layout. A type
++/// that still names a parameter has no slots yet: it is laid out at each
++/// instance.
+ #[salsa::tracked(returns(clone))]
+ pub fn storage_slot_span<'db>(
+     db: &'db dyn HirAnalysisDb,
+     ty: TyId<'db>,
+-) -> Result<usize, ContractLayoutError<'db>> {
++) -> Result<Option<usize>, ContractLayoutError<'db>> {
++    if ty.has_param(db) || ty.has_var(db) {
++        return Ok(None);
++    }
+     let mut walker = FieldWalker {
+         db,
+         errors: Vec::new(),
+@@ -1216,7 +1221,7 @@ pub fn storage_slot_span<'db>(
+     let output = walker.walk_ty(ConcreteTypeView::identity(ty), &[], &[]);
+     match walker.errors.into_iter().next() {
+         Some(error) => Err(error),
+-        None => Ok(output.span),
++        None => Ok(Some(output.span)),
+     }
+ }
+ 
+diff --git a/crates/lean-export/src/lib.rs b/crates/lean-export/src/lib.rs
+index 27adca4..4c0b142 100644
+--- a/crates/lean-export/src/lib.rs
++++ b/crates/lean-export/src/lib.rs
+@@ -2655,7 +2655,9 @@ impl<'db> Module<'db> {
+     /// The slots a value of `ty` takes in contract state.
+     fn span(&self, ty: TyId<'db>) -> Result<usize, Unsupported> {
+         storage_slot_span(self.db, ty)
+-            .map_err(|_| Unsupported(format!("layout of {}", ty.pretty_print(self.db))))
++            .ok()
++            .flatten()
++            .ok_or_else(|| Unsupported(format!("layout of {}", ty.pretty_print(self.db))))
+     }
+ 
+     /// The bytes a value of `ty` packs into and its one field, if `ty` is a

@@ -232,3 +232,164 @@ fn decode_rejects() {
     let span = nested.span()
     assert!(rlp::decode(span).unwrap().items(span).unwrap()[0].items(span).is_none())
 }
+
+// A one-byte input can encode a literal byte, the empty string, or the
+// empty list. All other prefixes require payload bytes that are absent.
+#[test]
+fn every_single_byte_prefix() {
+    var input = MemBuffer::new(1)
+    for value in 0 .. 256 {
+        input.write_be<u8>(offset: 0, value: (value as u256).downcast_truncate())
+        let item = rlp::decode(input.span())
+        assert!(item.is_some() == (value <= 0x80 || value == 0xc0))
+        if value == 0xc0 {
+            assert!(item.unwrap().items(input.span()).unwrap().len() == 0)
+        }
+    }
+}
+
+#[test]
+fn string_length_crosses_two_byte_boundary() {
+    var payload = MemBuffer::new(256)
+    for i in 0 .. 256 {
+        payload.write_be<u8>(offset: i, value: (i as u256).downcast_truncate())
+    }
+
+    let encoded_255 = rlp::encode_bytes(payload.span().head(255))
+    assert!(encoded_255.len() == 257)
+    assert!(encoded_255.byte_at(0) == 0xb8 && encoded_255.byte_at(1) == 0xff)
+    let decoded_255 = rlp::decode(encoded_255.span()).unwrap().as_bytes(encoded_255.span()).unwrap()
+    assert!(decoded_255.len() == 255)
+
+    let encoded_256 = rlp::encode_bytes(payload.span())
+    assert!(encoded_256.len() == 259)
+    assert!(encoded_256.byte_at(0) == 0xb9 && encoded_256.byte_at(1) == 1 && encoded_256.byte_at(2) == 0)
+    let decoded_256 = rlp::decode(encoded_256.span()).unwrap().as_bytes(encoded_256.span()).unwrap()
+    assert!(decoded_256.len() == 256)
+    for i in 0 .. 255 {
+        assert!(decoded_255.byte_at(i) == (i as u256).downcast_truncate())
+        assert!(decoded_256.byte_at(i) == (i as u256).downcast_truncate())
+    }
+    assert!(decoded_256.byte_at(255) == 255)
+}
+
+// A short string may not wrap one literal byte. A one-byte list payload
+// contains an item only when its byte is a complete canonical RLP encoding.
+#[test]
+fn every_two_byte_payload_for_short_string_and_list() {
+    var input = MemBuffer::new(2)
+    for value in 0 .. 256 {
+        input.write_be<u8>(offset: 1, value: (value as u256).downcast_truncate())
+
+        input.write_be<u8>(offset: 0, value: 0x81)
+        assert!(rlp::decode(input.span()).is_some() == (value >= 0x80))
+
+        input.write_be<u8>(offset: 0, value: 0xc1)
+        let list = rlp::decode(input.span()).unwrap()
+        assert!(
+            list.items(input.span()).is_some()
+                == (value <= 0x80 || value == 0xc0),
+        )
+    }
+}
+
+// Independent RLP encodings for every integer payload width, 1 through 32 bytes.
+#[test]
+fn integer_width_oracle() {
+    let encoded_1 = rlp::encode_uint(core::hint::black_box(145 as u256))
+    assert!(to_hex(encoded_1) == "8191")
+    assert!(rlp::decode(encoded_1.span()).unwrap().as_uint(encoded_1.span()).unwrap() == 145)
+    let encoded_2 = rlp::encode_uint(core::hint::black_box(32802 as u256))
+    assert!(to_hex(encoded_2) == "828022")
+    assert!(rlp::decode(encoded_2.span()).unwrap().as_uint(encoded_2.span()).unwrap() == 32802)
+    let encoded_3 = rlp::encode_uint(core::hint::black_box(8388659 as u256))
+    assert!(to_hex(encoded_3) == "83800033")
+    assert!(rlp::decode(encoded_3.span()).unwrap().as_uint(encoded_3.span()).unwrap() == 8388659)
+    let encoded_4 = rlp::encode_uint(core::hint::black_box(2147483716 as u256))
+    assert!(to_hex(encoded_4) == "8480000044")
+    assert!(rlp::decode(encoded_4.span()).unwrap().as_uint(encoded_4.span()).unwrap() == 2147483716)
+    let encoded_5 = rlp::encode_uint(core::hint::black_box(549755813973 as u256))
+    assert!(to_hex(encoded_5) == "858000000055")
+    assert!(rlp::decode(encoded_5.span()).unwrap().as_uint(encoded_5.span()).unwrap() == 549755813973)
+    let encoded_6 = rlp::encode_uint(core::hint::black_box(140737488355430 as u256))
+    assert!(to_hex(encoded_6) == "86800000000066")
+    assert!(rlp::decode(encoded_6.span()).unwrap().as_uint(encoded_6.span()).unwrap() == 140737488355430)
+    let encoded_7 = rlp::encode_uint(core::hint::black_box(36028797018964087 as u256))
+    assert!(to_hex(encoded_7) == "8780000000000077")
+    assert!(rlp::decode(encoded_7.span()).unwrap().as_uint(encoded_7.span()).unwrap() == 36028797018964087)
+    let encoded_8 = rlp::encode_uint(core::hint::black_box(9223372036854775944 as u256))
+    assert!(to_hex(encoded_8) == "888000000000000088")
+    assert!(rlp::decode(encoded_8.span()).unwrap().as_uint(encoded_8.span()).unwrap() == 9223372036854775944)
+    let encoded_9 = rlp::encode_uint(core::hint::black_box(2361183241434822607001 as u256))
+    assert!(to_hex(encoded_9) == "89800000000000000099")
+    assert!(rlp::decode(encoded_9.span()).unwrap().as_uint(encoded_9.span()).unwrap() == 2361183241434822607001)
+    let encoded_10 = rlp::encode_uint(core::hint::black_box(604462909807314587353258 as u256))
+    assert!(to_hex(encoded_10) == "8a800000000000000000aa")
+    assert!(rlp::decode(encoded_10.span()).unwrap().as_uint(encoded_10.span()).unwrap() == 604462909807314587353258)
+    let encoded_11 = rlp::encode_uint(core::hint::black_box(154742504910672534362390715 as u256))
+    assert!(to_hex(encoded_11) == "8b80000000000000000000bb")
+    assert!(rlp::decode(encoded_11.span()).unwrap().as_uint(encoded_11.span()).unwrap() == 154742504910672534362390715)
+    let encoded_12 = rlp::encode_uint(core::hint::black_box(39614081257132168796771975372 as u256))
+    assert!(to_hex(encoded_12) == "8c8000000000000000000000cc")
+    assert!(rlp::decode(encoded_12.span()).unwrap().as_uint(encoded_12.span()).unwrap() == 39614081257132168796771975372)
+    let encoded_13 = rlp::encode_uint(core::hint::black_box(10141204801825835211973625643229 as u256))
+    assert!(to_hex(encoded_13) == "8d800000000000000000000000dd")
+    assert!(rlp::decode(encoded_13.span()).unwrap().as_uint(encoded_13.span()).unwrap() == 10141204801825835211973625643229)
+    let encoded_14 = rlp::encode_uint(core::hint::black_box(2596148429267413814265248164610286 as u256))
+    assert!(to_hex(encoded_14) == "8e80000000000000000000000000ee")
+    assert!(rlp::decode(encoded_14.span()).unwrap().as_uint(encoded_14.span()).unwrap() == 2596148429267413814265248164610286)
+    let encoded_15 = rlp::encode_uint(core::hint::black_box(664613997892457936451903530140172543 as u256))
+    assert!(to_hex(encoded_15) == "8f8000000000000000000000000000ff")
+    assert!(rlp::decode(encoded_15.span()).unwrap().as_uint(encoded_15.span()).unwrap() == 664613997892457936451903530140172543)
+    let encoded_16 = rlp::encode_uint(core::hint::black_box(170141183460469231731687303715884106000 as u256))
+    assert!(to_hex(encoded_16) == "9080000000000000000000000000000110")
+    assert!(rlp::decode(encoded_16.span()).unwrap().as_uint(encoded_16.span()).unwrap() == 170141183460469231731687303715884106000)
+    let encoded_17 = rlp::encode_uint(core::hint::black_box(43556142965880123323311949751266331066657 as u256))
+    assert!(to_hex(encoded_17) == "918000000000000000000000000000000121")
+    assert!(rlp::decode(encoded_17.span()).unwrap().as_uint(encoded_17.span()).unwrap() == 43556142965880123323311949751266331066657)
+    let encoded_18 = rlp::encode_uint(core::hint::black_box(11150372599265311570767859136324180752990514 as u256))
+    assert!(to_hex(encoded_18) == "92800000000000000000000000000000000132")
+    assert!(rlp::decode(encoded_18.span()).unwrap().as_uint(encoded_18.span()).unwrap() == 11150372599265311570767859136324180752990514)
+    let encoded_19 = rlp::encode_uint(core::hint::black_box(2854495385411919762116571938898990272765493571 as u256))
+    assert!(to_hex(encoded_19) == "9380000000000000000000000000000000000143")
+    assert!(rlp::decode(encoded_19.span()).unwrap().as_uint(encoded_19.span()).unwrap() == 2854495385411919762116571938898990272765493571)
+    let encoded_20 = rlp::encode_uint(core::hint::black_box(730750818665451459101842416358141509827966271828 as u256))
+    assert!(to_hex(encoded_20) == "948000000000000000000000000000000000000154")
+    assert!(rlp::decode(encoded_20.span()).unwrap().as_uint(encoded_20.span()).unwrap() == 730750818665451459101842416358141509827966271828)
+    let encoded_21 = rlp::encode_uint(core::hint::black_box(187072209578355573530071658587684226515959365501285 as u256))
+    assert!(to_hex(encoded_21) == "95800000000000000000000000000000000000000165")
+    assert!(rlp::decode(encoded_21.span()).unwrap().as_uint(encoded_21.span()).unwrap() == 187072209578355573530071658587684226515959365501285)
+    let encoded_22 = rlp::encode_uint(core::hint::black_box(47890485652059026823698344598447161988085597568237942 as u256))
+    assert!(to_hex(encoded_22) == "9680000000000000000000000000000000000000000176")
+    assert!(rlp::decode(encoded_22.span()).unwrap().as_uint(encoded_22.span()).unwrap() == 47890485652059026823698344598447161988085597568237942)
+    let encoded_23 = rlp::encode_uint(core::hint::black_box(12259964326927110866866776217202473468949912977468817799 as u256))
+    assert!(to_hex(encoded_23) == "978000000000000000000000000000000000000000000187")
+    assert!(rlp::decode(encoded_23.span()).unwrap().as_uint(encoded_23.span()).unwrap() == 12259964326927110866866776217202473468949912977468817799)
+    let encoded_24 = rlp::encode_uint(core::hint::black_box(3138550867693340381917894711603833208051177722232017256856 as u256))
+    assert!(to_hex(encoded_24) == "98800000000000000000000000000000000000000000000198")
+    assert!(rlp::decode(encoded_24.span()).unwrap().as_uint(encoded_24.span()).unwrap() == 3138550867693340381917894711603833208051177722232017256856)
+    let encoded_25 = rlp::encode_uint(core::hint::black_box(803469022129495137770981046170581301261101496891396417651113 as u256))
+    assert!(to_hex(encoded_25) == "99800000000000000000000000000000000000000000000001a9")
+    assert!(rlp::decode(encoded_25.span()).unwrap().as_uint(encoded_25.span()).unwrap() == 803469022129495137770981046170581301261101496891396417651113)
+    let encoded_26 = rlp::encode_uint(core::hint::black_box(205688069665150755269371147819668813122841983204197482918576570 as u256))
+    assert!(to_hex(encoded_26) == "9a80000000000000000000000000000000000000000000000001ba")
+    assert!(rlp::decode(encoded_26.span()).unwrap().as_uint(encoded_26.span()).unwrap() == 205688069665150755269371147819668813122841983204197482918576570)
+    let encoded_27 = rlp::encode_uint(core::hint::black_box(52656145834278593348959013841835216159447547700274555627155489227 as u256))
+    assert!(to_hex(encoded_27) == "9b8000000000000000000000000000000000000000000000000001cb")
+    assert!(rlp::decode(encoded_27.span()).unwrap().as_uint(encoded_27.span()).unwrap() == 52656145834278593348959013841835216159447547700274555627155489227)
+    let encoded_28 = rlp::encode_uint(core::hint::black_box(13479973333575319897333507543509815336818572211270286240551805125084 as u256))
+    assert!(to_hex(encoded_28) == "9c800000000000000000000000000000000000000000000000000001dc")
+    assert!(rlp::decode(encoded_28.span()).unwrap().as_uint(encoded_28.span()).unwrap() == 13479973333575319897333507543509815336818572211270286240551805125084)
+    let encoded_29 = rlp::encode_uint(core::hint::black_box(3450873173395281893717377931138512726225554486085193277581262111900141 as u256))
+    assert!(to_hex(encoded_29) == "9d80000000000000000000000000000000000000000000000000000001ed")
+    assert!(rlp::decode(encoded_29.span()).unwrap().as_uint(encoded_29.span()).unwrap() == 3450873173395281893717377931138512726225554486085193277581262111900141)
+    let encoded_30 = rlp::encode_uint(core::hint::black_box(883423532389192164791648750371459257913741948437809479060803100646310398 as u256))
+    assert!(to_hex(encoded_30) == "9e8000000000000000000000000000000000000000000000000000000001fe")
+    assert!(rlp::decode(encoded_30.span()).unwrap().as_uint(encoded_30.span()).unwrap() == 883423532389192164791648750371459257913741948437809479060803100646310398)
+    let encoded_31 = rlp::encode_uint(core::hint::black_box(226156424291633194186662080095093570025917938800079226639565593765455331855 as u256))
+    assert!(to_hex(encoded_31) == "9f8000000000000000000000000000000000000000000000000000000000020f")
+    assert!(rlp::decode(encoded_31.span()).unwrap().as_uint(encoded_31.span()).unwrap() == 226156424291633194186662080095093570025917938800079226639565593765455331855)
+    let encoded_32 = rlp::encode_uint(core::hint::black_box(57896044618658097711785492504343953926634992332820282019728792003956564820512 as u256))
+    assert!(to_hex(encoded_32) == "a08000000000000000000000000000000000000000000000000000000000000220")
+    assert!(rlp::decode(encoded_32.span()).unwrap().as_uint(encoded_32.span()).unwrap() == 57896044618658097711785492504343953926634992332820282019728792003956564820512)
+}

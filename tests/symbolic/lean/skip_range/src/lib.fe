@@ -1,0 +1,53 @@
+use core::iter::Collection
+use core::spec::{any, assert}
+
+// Skip crosses a two-item range's end for every offset at least two. The
+// expected count and sum come from the range's values, independently of Skip.
+fn check_skip(_ offset: usize) {
+    var count: usize = 0
+    var sum: usize = 0
+    for value in (4 .. 6).skip(offset) {
+        count += 1
+        sum += value
+    }
+    if offset == 0 {
+        assert(count == 2)
+        assert(sum == 9)
+    } else if offset == 1 {
+        assert(count == 1)
+        assert(sum == 5)
+    } else {
+        assert(count == 0)
+        assert(sum == 0)
+    }
+}
+
+#[test]
+fn skip_two_items_by_symbolic_offset() {
+    check_skip(any<usize>())
+}
+
+// Take ends the traversal after its limit even when the range has more items.
+fn check_take(_ limit: usize) {
+    var count: usize = 0
+    var sum: usize = 0
+    for value in (4 .. 6).take(limit) {
+        count += 1
+        sum += value
+    }
+    if limit == 0 {
+        assert(count == 0)
+        assert(sum == 0)
+    } else if limit == 1 {
+        assert(count == 1)
+        assert(sum == 4)
+    } else {
+        assert(count == 2)
+        assert(sum == 9)
+    }
+}
+
+#[test]
+fn take_two_items_by_symbolic_limit() {
+    check_take(any<usize>())
+}

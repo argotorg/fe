@@ -32,6 +32,7 @@ blake3.workspace = true
 cranelift-entity.workspace = true
 rustc-hash.workspace = true
 semantic-indexing.workspace = true
+fe-symbolic = { path = "../symbolic" }
 codegen = { path = "../codegen", package = "fe-codegen" }
 sonatina-sp1 = { workspace = true, optional = true }
 contract-harness = { path = "../contract-harness", package = "fe-contract-harness" }

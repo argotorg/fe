@@ -1,0 +1,22 @@
+use core::spec::{any, assert}
+use core::text::Text
+
+// A virtual byte sequence needs no allocation, even at the largest length.
+struct Repeated { byte: u8 }
+
+impl Text for Repeated {
+    fn text_len(self) -> usize {
+        usize::max()
+    }
+    fn text_byte(self, _ index: usize) -> u8 {
+        self.byte
+    }
+}
+
+#[test]
+fn final_virtual_text_byte_is_zero_padded() {
+    let byte = any<u8>()
+    let offset = usize::max() - 1
+    let word = Repeated { byte }.text_word_at(offset)
+    assert(word == (byte as u256) << 248)
+}
