@@ -126,7 +126,11 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
     assumptions: PredicateListId<'db>,
     position: TypePosition,
     const_bodies: ConstBodyLowering,
-) -> (TyId<'db>, Vec<(PathId<'db>, PathRes<'db>)>) {
+) -> (
+    TyId<'db>,
+    Vec<(PathId<'db>, PathRes<'db>)>,
+    Vec<TraitInstId<'db>>,
+) {
     let lowering_cx = LoweringContext::for_const_bodies(const_bodies).recording_resolutions();
     let lowered = match position {
         TypePosition::Type => lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx),
@@ -134,7 +138,8 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
             lower_type_arg(db, Partial::Present(ty), scope, assumptions, &lowering_cx)
         }
     };
-    (lowered, lowering_cx.into_resolutions())
+    let (resolutions, projections) = lowering_cx.into_recorded();
+    (lowered, resolutions, projections)
 }
 
 /// Lowers `ty` with the caller's lowering context, which sets how const

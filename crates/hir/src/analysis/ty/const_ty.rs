@@ -131,6 +131,9 @@ pub(crate) struct LoweringContext<'db> {
     /// Every path segment this lowering resolved, in resolution order, when
     /// the caller asked for them (`recording_resolutions`).
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
+    /// Trait instances selected to project associated types while resolving
+    /// paths in this lowering, when `recording_resolutions` is enabled.
+    projections: Option<std::cell::RefCell<Vec<TraitInstId<'db>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
     recording_paused: std::cell::Cell<bool>,
@@ -153,6 +156,7 @@ impl<'db> LoweringContext<'db> {
             const_bodies,
             impl_assoc_type: None,
             resolutions: None,
+            projections: None,
             recording_paused: std::cell::Cell::new(false),
         }
     }
@@ -168,9 +172,10 @@ impl<'db> LoweringContext<'db> {
     }
 
     /// Makes this lowering keep every path segment it resolves, with the
-    /// resolution, for `into_resolutions`.
+    /// resolution, for `into_resolutions` and `into_recorded`.
     pub(crate) fn recording_resolutions(mut self) -> Self {
         self.resolutions = Some(Default::default());
+        self.projections = Some(Default::default());
         self
     }
 
@@ -180,6 +185,16 @@ impl<'db> LoweringContext<'db> {
             && !self.recording_paused.get()
         {
             resolutions.borrow_mut().push((path, res.clone()));
+        }
+    }
+
+    /// Called by path resolution when a segment projects an associated type
+    /// through `inst` (either `<T as Tr>::Out` or `T::Out`).
+    pub(crate) fn record_projection(&self, inst: TraitInstId<'db>) {
+        if let Some(projections) = &self.projections
+            && !self.recording_paused.get()
+        {
+            projections.borrow_mut().push(inst);
         }
     }
 
@@ -197,6 +212,17 @@ impl<'db> LoweringContext<'db> {
         self.resolutions
             .map(std::cell::RefCell::into_inner)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn into_recorded(self) -> (Vec<(PathId<'db>, PathRes<'db>)>, Vec<TraitInstId<'db>>) {
+        (
+            self.resolutions
+                .map(std::cell::RefCell::into_inner)
+                .unwrap_or_default(),
+            self.projections
+                .map(std::cell::RefCell::into_inner)
+                .unwrap_or_default(),
+        )
     }
 
     pub(crate) fn const_bodies(&self) -> ConstBodyLowering {

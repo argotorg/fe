@@ -1,0 +1,10 @@
+// The default method `go` of `Runner` runs with the row `E` of the
+// implementation, here `(p: PodE)`, which `u`'s unsafe impl provides.
+// Expected: refused at the call.
+use t::Runner
+#[test]
+fn default_method_row() {
+    with (t::PodE = u::EvilE {}) {
+        assert!(t::R {}.go() == 7)
+    }
+}

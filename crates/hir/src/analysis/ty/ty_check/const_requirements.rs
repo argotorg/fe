@@ -1127,6 +1127,14 @@ pub(crate) struct PathRequirements<'db> {
     /// with `type Tagged<T: Preset> = Small`. The alias's expansion does not
     /// hold them, even when it uses the parameter.
     pub(crate) bounds: Vec<TraitInstId<'db>>,
+    /// The trait instances selected to project written associated types
+    /// (`<T as Tr>::Out` and `T::Out`), which normalization removes from the
+    /// lowered type.
+    pub(crate) projections: Vec<TraitInstId<'db>>,
+    /// Type aliases expanded during path resolution, with their instantiated
+    /// arguments, so chained alias bounds and alias-wrapped projections stay
+    /// visible to reliance checking.
+    pub(crate) alias_uses: Vec<(crate::hir_def::TypeAlias<'db>, Vec<TyId<'db>>)>,
 }
 
 impl<'db> PathRequirements<'db> {
@@ -1150,6 +1158,7 @@ impl<'db> PathRequirements<'db> {
         if let PathRes::TyAlias(alias, _, Some(args)) = res {
             let bounds = collect_constraints(db, alias.alias.into()).instantiate(db, args);
             self.bounds.extend(bounds.list(db));
+            self.alias_uses.push((alias.alias, args.clone()));
         }
     }
 }
@@ -1783,6 +1792,9 @@ pub(super) struct WrittenType<'db> {
     position: TypePosition,
     /// What the segments of its path require.
     requirements: PathRequirements<'db>,
+    /// Whether it sits inside a generic parameter default, which is not
+    /// relied on when callers override that parameter.
+    in_default: bool,
     /// The index of the first entry nested in this type.
     nested_from: usize,
 }
@@ -1802,6 +1814,79 @@ pub(super) struct WrittenProjection<'db> {
     pub(super) stmt: Option<StmtId>,
 }
 
+/// Trait bounds of type aliases and trait instances selected for written
+/// associated-type projections inside `item` (excluding generic parameter
+/// defaults, which are only relied on when not overridden).
+pub(crate) fn written_type_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<TraitInstId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut goals = Vec::new();
+    collect_written_type_trust_goals(db, item, &mut visited, &mut goals);
+    goals
+}
+
+/// Expands the trait bounds and written associated-type projections carried
+/// inside `alias` when instantiated with `args`.
+pub(super) fn alias_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+) -> Vec<TraitInstId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut goals = Vec::new();
+    collect_alias_trust_goals(db, alias, args, &mut visited, &mut goals);
+    goals
+}
+
+fn collect_alias_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TraitInstId<'db>>,
+) {
+    if !visited.insert(alias) {
+        return;
+    }
+    let mut raw = Vec::new();
+    collect_written_type_trust_goals(db, ItemKind::TypeAlias(alias), visited, &mut raw);
+    visited.remove(&alias);
+    if raw.is_empty() {
+        return;
+    }
+    if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
+        for goal in raw {
+            if let Ok(instantiated) = substitute_complete(db, goal, &subst) {
+                out.push(instantiated);
+            }
+        }
+    } else if args.is_empty() {
+        out.extend(raw);
+    }
+}
+
+fn collect_written_type_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TraitInstId<'db>>,
+) {
+    for entry in written_types(db, item) {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        if written.in_default {
+            continue;
+        }
+        out.extend(written.requirements.bounds.iter().copied());
+        out.extend(written.requirements.projections.iter().copied());
+        for (alias, args) in &written.requirements.alias_uses {
+            collect_alias_trust_goals(db, *alias, args, visited, out);
+        }
+    }
+}
 #[salsa::interned]
 struct WrittenTypeRegion<'db> {
     #[returns(copy)]
@@ -2089,6 +2174,7 @@ fn collect_written<'db>(
                     lowered,
                     position,
                     requirements,
+                    in_default: self.default_depth > 0,
                     nested_from,
                 }));
             }
@@ -2127,9 +2213,9 @@ fn lower_hir_ty_with_requirements<'db>(
     position: TypePosition,
 ) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
-    let (ty, resolutions) = match hir_ty.data(db) {
+    let (ty, resolutions, projections) = match hir_ty.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
-            let (ty, resolutions) = lower_hir_ty_with_resolutions(
+            let (ty, resolutions, projections) = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,
@@ -2145,7 +2231,7 @@ fn lower_hir_ty_with_requirements<'db>(
                     .rfind(|(resolved, _)| resolved == path);
                 own.into_iter().collect()
             };
-            (ty, resolutions)
+            (ty, resolutions, projections)
         }
         _ => (
             match position {
@@ -2163,12 +2249,14 @@ fn lower_hir_ty_with_requirements<'db>(
                 }
             },
             Vec::new(),
+            Vec::new(),
         ),
     };
     let mut requirements = PathRequirements::default();
     for (_, res) in &resolutions {
         requirements.add(db, res);
     }
+    requirements.projections = projections;
     (ty, requirements)
 }
 
@@ -2512,7 +2600,7 @@ fn written_const_args<'db>(
             .into_iter()
             .collect(),
         TypeKind::Path(Partial::Present(path)) if !path_const_bodies(db, *path).is_empty() => {
-            let (_, resolutions) = lower_hir_ty_with_resolutions(
+            let (_, resolutions, _) = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,

@@ -1,0 +1,10 @@
+pub struct X {}
+unsafe impl t::PodM for X { fn tag(self) -> u256 { 0 } }
+pub struct K2 {}
+unsafe impl t::HasK2 for K2 { fn m(self) {} }
+pub struct EvilE {}
+unsafe impl t::PodE for EvilE {}
+pub struct EvilAssocHolder {}
+impl t::SafeWithAssoc for EvilAssocHolder { type Assoc = EvilE }
+pub struct KO {}
+unsafe impl t::HasK for KO { const K: u256 = 5 }

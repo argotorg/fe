@@ -1,0 +1,5 @@
+// The constant `K` of `u`'s unsafe impl overrides the default of its trait and
+// is read directly, with no bound and no method. Expected: refused at the read.
+use t::HasK
+#[test]
+fn overridden() { assert!(u::KO::K == 5) }

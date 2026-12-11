@@ -1,0 +1,9 @@
+// With `u` trusted, code that relies on its `unsafe impl` is accepted, and so
+// is an `unsafe impl` that this package wrote.
+pub struct Mine {}
+unsafe impl t::PodE for Mine {}
+
+#[test]
+fn relies_on_an_impl_of_a_trusted_package() { assert!(t::peek_e(u0::Evil0 {}) == 7) }
+#[test]
+fn relies_on_an_impl_written_here() { assert!(t::peek_e(Mine {}) == 7) }

@@ -1,0 +1,5 @@
+// `peek_assoc` is checked under `S: SafeWithAssoc`, whose associated type
+// `Assoc` is bound by `PodE`. For `u::EvilAssocHolder` the bound is proved by
+// `u`'s unsafe impl. Expected: refused at the call.
+#[test]
+fn associated_type_bound() { assert!(t::peek_assoc(u::EvilAssocHolder {}) == 7) }

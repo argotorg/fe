@@ -482,6 +482,7 @@ fn resolve_recv_path<'db>(
             invisible = Some((segment, reso.name_span(db)));
         }
     };
+    let lowering_cx = LoweringContext::new().recording_resolutions();
     let res = resolve_path_with_observer_and_minter(
         db,
         path,
@@ -489,8 +490,11 @@ fn resolve_recv_path<'db>(
         PredicateListId::empty_list(db),
         false,
         &mut observe_segment,
-        &LoweringContext::new(),
+        &lowering_cx,
     );
+    requirements
+        .projections
+        .extend(lowering_cx.into_recorded().1);
     let invisible = invisible.and_then(|(segment, defined_at)| {
         let ident = segment.ident(db).to_opt()?;
         let span = path_span

@@ -1,0 +1,9 @@
+// The effect row of `run_row` stands for the effects of the type that fills
+// `H`, here `(p: PodE)`, and `u`'s unsafe impl provides it. Nothing names the
+// impl in a bound. Expected: refused at the call.
+#[test]
+fn abstract_row() {
+    with (t::PodE = u::EvilE {}) {
+        assert!(t::run_row<t::ConcreteRowHolder>() == 7)
+    }
+}
