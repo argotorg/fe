@@ -327,6 +327,7 @@ fn test_cli_eip_validation_and_help() {
     }
 }
 
+#[cfg(feature = "cranelift")]
 #[test]
 fn test_cli_evm_version_requires_evm_backend() {
     for subcommand in ["build", "check", "test"] {
