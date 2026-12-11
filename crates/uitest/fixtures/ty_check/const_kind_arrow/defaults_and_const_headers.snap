@@ -16,9 +16,9 @@ error[2-0002]: `Missing` is not found
    │               ^^^^^^^ `Missing` is not found
 
 error[2-0002]: `Missing` is not found
-   ┌─ defaults_and_const_headers.fe:48:27
+   ┌─ defaults_and_const_headers.fe:51:27
    │
-48 │ trait TrBadConst<const N: Missing> {
+51 │ trait TrBadConst<const N: Missing> {
    │                           ^^^^^^^ `Missing` is not found
 
 error[3-0000]: expected `*` kind in this context

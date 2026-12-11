@@ -44,6 +44,9 @@ trait ConstHeaders {
 struct WrapBad<const N: Missing> {}
 impl<const N: Missing> WrapBad<N> {
     const INH_BAD_CONST: N = 1
+    fn body_bad_const() {
+        let _x: N = 1
+    }
 }
 trait TrBadConst<const N: Missing> {
     const TR_BAD_CONST: N

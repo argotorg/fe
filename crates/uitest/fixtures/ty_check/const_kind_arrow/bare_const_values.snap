@@ -10,15 +10,15 @@ error[2-0012]: invalid type argument kind for `Tag`
    │           ^^^ expected `*` kind, but `const N: usize` is a const value where a type is expected
 
 error[3-0000]: expected `*` kind in this context
-   ┌─ bare_const_values.fe:59:22
+   ┌─ bare_const_values.fe:63:22
    │
-59 │ fn fn_prod_str<F: Fn(String, own u8) -> u8>(_ f: F) {}
+63 │ fn fn_prod_str<F: Fn(String, own u8) -> u8>(_ f: F) {}
    │                      ^^^^^^ expected `*` kind here
 
 error[3-0000]: expected `*` kind in this context
-   ┌─ bare_const_values.fe:60:22
+   ┌─ bare_const_values.fe:64:22
    │
-60 │ fn fn_prod_opt<F: Fn(Opt, own u8) -> u8>(_ f: F) {}
+64 │ fn fn_prod_opt<F: Fn(Opt, own u8) -> u8>(_ f: F) {}
    │                      ^^^ expected `*` kind here
 
 error[3-0001]: invalid type argument kind
@@ -76,10 +76,22 @@ error[3-0013]: expected a normal type
    │                                               ^ expected a normal type here, but `const N: usize` is given
 
 error[3-0013]: expected a normal type
-   ┌─ bare_const_values.fe:58:40
+   ┌─ bare_const_values.fe:57:52
    │
-58 │ fn fn_prod_const<const N: usize, F: Fn(N, own u8) -> u8>(_ f: F) {}
+57 │ fn prod_const_moded<const N: usize>(_ (a, b): (own N, u8)) -> u8 {
+   │                                                    ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:61:40
+   │
+61 │ fn fn_prod_const<const N: usize, F: Fn(N, own u8) -> u8>(_ f: F) {}
    │                                        ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ bare_const_values.fe:62:50
+   │
+62 │ fn fn_prod_const_moded<const N: usize, F: Fn(own N, u8) -> u8>(_ f: F) {}
+   │                                                  ^ expected a normal type here, but `const N: usize` is given
 
 error[6-0002]: given trait argument kind mismatch
    ┌─ bare_const_values.fe:23:22

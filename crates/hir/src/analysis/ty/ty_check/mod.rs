@@ -3653,6 +3653,9 @@ impl<'db> TyChecker<'db> {
         if star_kind_required && ty.is_star_kind(self.db) {
             ty
         } else if ty.is_const_ty(self.db) {
+            if ty.has_invalid(self.db) {
+                return TyId::invalid(self.db, InvalidCause::Other);
+            }
             let diag: TyDiagCollection = TyLowerDiag::NormalTypeExpected {
                 span: span.into(),
                 given: ty,

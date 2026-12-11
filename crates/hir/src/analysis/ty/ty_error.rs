@@ -105,8 +105,7 @@ fn trait_path_visibility_diag<'db>(
 /// arguments, each at its own span: a path in one that names no type as
 /// resolving the trait path reports it, and otherwise what lowering the
 /// argument finds, where a path may name a constant as in a type's generic
-/// arguments. An associated-type binding, which lowering never checks,
-/// reports any error.
+/// arguments. An associated-type binding reports any error at its own span.
 pub(crate) fn path_arg_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,

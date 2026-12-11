@@ -241,12 +241,12 @@ fn param_slot_kind<'db>(
     param: TyId<'db>,
     const_ty: Option<TyId<'db>>,
 ) -> Kind<'db> {
-    // A parameter that is already invalid has been reported; it matches any slot.
-    if param.has_invalid(db) {
-        return Kind::Any;
-    }
     if let Some(const_ty) = const_ty {
         Kind::const_abs((!const_ty.has_invalid(db)).then_some(const_ty), Kind::Star)
+    } else if param.has_invalid(db) {
+        // A parameter that is already invalid (e.g. a parse-errored const param
+        // missing its type annotation) has been reported; it matches any slot.
+        Kind::Any
     } else {
         Kind::abs(param.kind(db).clone(), Kind::Star)
     }
@@ -1452,6 +1452,61 @@ impl TrGen<One> for S {
         assert!(
             rendered.contains("expected a const parameter of type `GenColor<One>`, but a const parameter of type `u8` is given"),
             "unexpected diagnostics:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn compare_invalid_const_param_type_still_rejects_type_slot() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("method_cmp_invalid_const_slot.fe"),
+            r#"
+struct S {}
+trait TrType {
+    fn m<T>() -> u8
+}
+impl TrType for S {
+    fn m<const N: Missing>() -> u8 {
+        1
+    }
+}
+trait TrConst {
+    fn m<const N: Missing>() -> u8
+}
+impl TrConst for S {
+    fn m<T>() -> u8 {
+        1
+    }
+}
+trait TrConstSame {
+    fn m<const N: Missing>() -> u8
+}
+impl TrConstSame for S {
+    fn m<const N: usize>() -> u8 {
+        1
+    }
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(top_mod);
+        let rendered = format_diagnostics(&db, &diags);
+        assert!(
+            rendered
+                .contains("expected a type parameter of `*` kind, but a const parameter is given"),
+            "missing type-vs-invalid-const mismatch:\n{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("expected a const parameter, but a type parameter of `*` kind is given"),
+            "missing invalid-const-vs-type mismatch:\n{rendered}"
+        );
+        assert_eq!(
+            rendered
+                .matches("method type parameter kind mismatch")
+                .count(),
+            2,
+            "invalid const vs valid const should not produce a third kind mismatch:\n{rendered}"
         );
     }
 }

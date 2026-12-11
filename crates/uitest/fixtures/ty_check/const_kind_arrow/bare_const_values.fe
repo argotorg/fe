@@ -54,7 +54,11 @@ enum Opt<T> {
 fn prod_const_bare<const N: usize>(_ (a, b): (N, own u8)) -> u8 {
     b
 }
+fn prod_const_moded<const N: usize>(_ (a, b): (own N, u8)) -> u8 {
+    b
+}
 
 fn fn_prod_const<const N: usize, F: Fn(N, own u8) -> u8>(_ f: F) {}
+fn fn_prod_const_moded<const N: usize, F: Fn(own N, u8) -> u8>(_ f: F) {}
 fn fn_prod_str<F: Fn(String, own u8) -> u8>(_ f: F) {}
 fn fn_prod_opt<F: Fn(Opt, own u8) -> u8>(_ f: F) {}

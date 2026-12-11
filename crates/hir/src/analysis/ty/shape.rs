@@ -905,13 +905,21 @@ pub fn param_product_diags<'db>(
                 .map(|inner| {
                     let span = span.into_mode_type().inner();
                     let diags = collect_hir_ty_diags(db, scope, inner, span.clone(), assumptions);
-                    if diags.is_empty()
-                        && !lower_hir_ty(db, inner, scope, assumptions).is_star_kind(db)
-                    {
-                        vec![TyLowerDiag::ExpectedStarKind(span.into()).into()]
-                    } else {
-                        diags
+                    if diags.is_empty() {
+                        let ty = lower_hir_ty(db, inner, scope, assumptions);
+                        if !ty.has_invalid(db) && !ty.is_star_kind(db) {
+                            return vec![if ty.is_const_ty(db) {
+                                TyLowerDiag::NormalTypeExpected {
+                                    span: span.into(),
+                                    given: ty,
+                                }
+                                .into()
+                            } else {
+                                TyLowerDiag::ExpectedStarKind(span.into()).into()
+                            }];
+                        }
                     }
+                    diags
                 })
                 .unwrap_or_default(),
             _ if mentions_mode(db, elem) => param_product_diags(db, elem, scope, span, assumptions),
