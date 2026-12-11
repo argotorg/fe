@@ -4,7 +4,7 @@ use super::{
     const_expr::ConstExpr,
     const_ty::ConstTyData,
     fold::TyFoldable,
-    normalize::normalize_from_assumptions,
+    normalize::{normalize_from_assumptions, normalize_ty},
     trait_def::{ImplementorId, TraitInstId},
     ty_def::{BorrowKind, TyData, TyFlags, TyId},
     visitor::{TyVisitable, TyVisitor, walk_ty},
@@ -459,6 +459,16 @@ pub(crate) fn check_ty_wf<'db>(
         | TyData::TyBase(_)
         | TyData::Never
         | TyData::Invalid(_) => {}
+    }
+
+    if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_)) {
+        let normalized = normalize_ty(
+            db,
+            ty,
+            solve_cx.origin_scope(db),
+            solve_cx.assumptions().extend_all_bounds(db),
+        );
+        return check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db));
     }
 
     check_goals_wf(db, solve_cx, ty_constraints(db, ty).list(db))
