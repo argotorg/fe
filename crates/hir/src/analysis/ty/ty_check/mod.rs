@@ -7937,9 +7937,13 @@ impl<'db> TyCheckerFinalizer<'db> {
                 .exprs(checker.db)
                 .iter()
                 .filter_map(|(_expr, expr_data)| match expr_data {
-                    Partial::Present(Expr::Cast(operand, _) | Expr::Un(operand, UnOp::Minus)) => {
-                        Some(*operand)
+                    Partial::Present(Expr::Cast(operand, _)) => {
+                        match operand.data(checker.db, body_id) {
+                            Partial::Present(Expr::Un(inner, UnOp::Plus)) => Some(*inner),
+                            _ => Some(*operand),
+                        }
                     }
+                    Partial::Present(Expr::Un(operand, UnOp::Minus)) => Some(*operand),
                     _ => None,
                 })
                 .collect()
