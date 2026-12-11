@@ -58,7 +58,7 @@ pub(crate) fn ingot_trait_env<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>
 /// Lowering `type Space = Inner<P>::Space` proves the bounds of `Inner`'s
 /// impl, `P: Pinned`, which looks up this trait's impls again. Consumers lower
 /// the associated types they read, one binding at a time.
-#[salsa::tracked]
+#[salsa::tracked(cycle_initial = impls_for_trait_def_cycle_initial)]
 pub(crate) fn impls_for_trait_def<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
@@ -72,6 +72,15 @@ pub(crate) fn impls_for_trait_def<'db>(
     }
 
     out
+}
+
+fn impls_for_trait_def_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _ingot: Ingot<'db>,
+    _trait_def: Trait<'db>,
+) -> Vec<ImplementorId<'db>> {
+    Vec::new()
 }
 
 /// Different nominal heads cannot unify after freshening or saturation.
@@ -128,7 +137,7 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
 /// the caller's current module ingot and can miss impls that live in either:
 /// - the trait's ingot, or
 /// - the implementor type's ingot.
-#[salsa::tracked]
+#[salsa::tracked(cycle_initial = impls_for_trait_in_ingots_cycle_initial)]
 pub(crate) fn impls_for_trait_in_ingots<'db>(
     db: &'db dyn HirAnalysisDb,
     primary: Ingot<'db>,
@@ -147,6 +156,16 @@ pub(crate) fn impls_for_trait_in_ingots<'db>(
         );
     }
     dedup.into_iter().collect()
+}
+
+fn impls_for_trait_in_ingots_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _primary: Ingot<'db>,
+    _secondary: Option<Ingot<'db>>,
+    _trait_: Canonical<TraitInstId<'db>>,
+) -> Vec<ImplementorId<'db>> {
+    Vec::new()
 }
 
 fn is_std_evm_contract_trait_def<'db>(db: &'db dyn HirAnalysisDb, trait_def: Trait<'db>) -> bool {

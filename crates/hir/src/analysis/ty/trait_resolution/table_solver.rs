@@ -193,6 +193,63 @@ fn names_resolvable_projection<'db>(
     visitor.found
 }
 
+fn is_projection_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    match ty.data(db) {
+        TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
+        TyData::ConstTy(const_ty) => matches!(
+            const_ty.data(db),
+            ConstTyData::Abstract(expr, _)
+                if matches!(expr.data(db), ConstExpr::TraitConst(_))
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `implementor`'s header covers every resolvable projection in `goal`
+/// with a bare parameter rather than a concrete type or another projection, so
+/// selecting `implementor` without normalizing projections does not inspect or
+/// depend on the unresolved projection itself.
+fn impl_header_covers_projections<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin_ingot: crate::Ingot<'db>,
+    implementor: ImplementorId<'db>,
+    goal: TraitInstId<'db>,
+) -> bool {
+    fn arg_covers<'db>(
+        db: &'db dyn HirAnalysisDb,
+        origin_ingot: crate::Ingot<'db>,
+        header_arg: TyId<'db>,
+        goal_arg: TyId<'db>,
+    ) -> bool {
+        let is_bare_param = matches!(header_arg.data(db), TyData::TyParam(_))
+            || matches!(
+                header_arg.data(db),
+                TyData::ConstTy(c) if matches!(c.data(db), ConstTyData::TyParam(..))
+            );
+        if is_bare_param {
+            return true;
+        }
+        if is_projection_ty(db, goal_arg) && names_resolvable_projection(db, origin_ingot, goal_arg)
+        {
+            return false;
+        }
+        if let (TyData::TyApp(h_abs, h_arg), TyData::TyApp(g_abs, g_arg)) =
+            (header_arg.data(db), goal_arg.data(db))
+        {
+            return arg_covers(db, origin_ingot, *h_abs, *g_abs)
+                && arg_covers(db, origin_ingot, *h_arg, *g_arg);
+        }
+        !names_resolvable_projection(db, origin_ingot, goal_arg)
+    }
+
+    let header = implementor.trait_(db);
+    header
+        .args(db)
+        .iter()
+        .zip(goal.args(db))
+        .all(|(&header_arg, &goal_arg)| arg_covers(db, origin_ingot, header_arg, goal_arg))
+}
+
 /// Unifies `a` with `b`. In a search that doesn't resolve projections
 /// through impls, a mismatch that only projections an impl could resolve are
 /// in the way of is undecided: with each a fresh variable, the two unify.
@@ -215,16 +272,7 @@ where
     }
     impl<'db> TyFolder<'db> for OpenProjections<'_, 'db> {
         fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-            let is_projection = match ty.data(db) {
-                TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
-                TyData::ConstTy(const_ty) => matches!(
-                    const_ty.data(db),
-                    ConstTyData::Abstract(expr, _)
-                        if matches!(expr.data(db), ConstExpr::TraitConst(_))
-                ),
-                _ => false,
-            };
-            if is_projection
+            if is_projection_ty(db, ty)
                 && self
                     .resolvable_from
                     .is_none_or(|ingot| names_resolvable_projection(db, ingot, ty))
@@ -659,16 +707,51 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
             0
         };
         let assumption_clauses = (0..assumptions).map(Clause::Assumption);
-        // Without impl normalization, only an assumption answers a goal that
-        // names a projection an impl could resolve, as the goal is. Past
-        // that it is undecided: which impls apply depends on the projection.
-        // So is whether a struct or an enum is clearable.
-        if !self.resolve_impls
-            && (names_resolvable_projection(self.db, self.origin_ingot, goal)
-                || clearable_needs_impls(self.db, goal))
-        {
+        // Without impl normalization, whether a struct or an enum is clearable
+        // is undecided (only an assumption can answer it). When a goal names
+        // a projection an impl could resolve, keep projection-independent impls
+        // whose headers cover every resolvable projection with a bare parameter
+        // alongside assumptions, while keeping the search undecided.
+        if !self.resolve_impls && clearable_needs_impls(self.db, goal) {
             self.undecided = true;
             return Ok(CallbackOutcome::Continue(assumption_clauses.collect()));
+        }
+        if !self.resolve_impls && names_resolvable_projection(self.db, self.origin_ingot, goal) {
+            self.undecided = true;
+            let mut clauses = Vec::new();
+            if goal
+                .assoc_type_bindings(self.db)
+                .values()
+                .all(|&ty| !names_resolvable_projection(self.db, self.origin_ingot, ty))
+            {
+                let (primary, secondary) = TraitSolveCx::search_ingots_for_trait_inst_with_origin(
+                    self.db,
+                    self.origin_ingot,
+                    goal,
+                );
+                let implementors = impls_for_trait_in_ingots(
+                    self.db,
+                    primary,
+                    secondary,
+                    Canonical::new(self.db, goal),
+                );
+                clauses.extend(
+                    implementors
+                        .iter()
+                        .copied()
+                        .filter(|&implementor| {
+                            impl_header_covers_projections(
+                                self.db,
+                                self.origin_ingot,
+                                implementor,
+                                goal,
+                            )
+                        })
+                        .map(Clause::Implementor),
+                );
+            }
+            clauses.extend(assumption_clauses);
+            return Ok(CallbackOutcome::Continue(clauses));
         }
         // An impl lives in its normalized self type's ingot or its trait's
         // (`trait_impl_admissibility`): `<Option<P> as Unwrap>::Out: Copy` is
@@ -1608,5 +1691,67 @@ fn probe<T: Fields, P: Preset, U>() {}
             top_mod.ingot(&db),
             non_callable_out
         ));
+    }
+
+    #[test]
+    fn non_normalizing_search_keeps_projection_independent_blanket_impl() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("non_normalizing_search_keeps_projection_independent_blanket_impl.fe"),
+            r#"
+trait Mark {}
+trait Seq {
+    type Tail
+}
+trait Tr {
+    type Out
+}
+
+struct Wrap<X> {}
+struct W<X> {}
+
+impl<X> Mark for X {}
+impl<X> Seq for Wrap<X> {
+    type Tail = X
+}
+impl<X> Tr for W<X> where <Wrap<X> as Seq>::Tail: Mark {
+    type Out = u8
+}
+
+fn f<X>(_ x: own <W<X> as Tr>::Out) -> u8 where W<X>: Tr {
+    x
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn non_normalizing_search_rejects_impl_matching_projection_header_without_cycle() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("non_normalizing_search_rejects_impl_matching_projection_header.fe"),
+            r#"
+trait Mark {}
+trait Tr {
+    type Out
+}
+
+struct S {}
+
+impl Tr for S where <S as Tr>::Out: Mark {
+    type Out = u8
+}
+
+impl Mark for <S as Tr>::Out {}
+
+fn f() where S: Tr {
+    let _x: <S as Tr>::Out = 1
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let _diags = db.run_on_top_mod(top_mod);
     }
 }
