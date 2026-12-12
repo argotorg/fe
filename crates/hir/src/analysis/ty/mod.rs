@@ -68,6 +68,7 @@ pub mod ty_check;
 pub mod ty_def;
 pub mod ty_error;
 pub mod ty_lower;
+pub(crate) mod type_fn;
 pub mod unify;
 pub(crate) mod unsafe_check;
 pub mod visitor;

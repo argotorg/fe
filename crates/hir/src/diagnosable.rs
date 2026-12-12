@@ -138,7 +138,9 @@ fn trait_bound_lowering_diag<'db>(
             .into(),
         ),
         TraitRefLowerError::Cycle => Some(cyclic_trait_ref_diag(span.path().into(), context)),
-        TraitRefLowerError::UnsafeLocalBoundBlanketImpl | TraitRefLowerError::Ignored => None,
+        TraitRefLowerError::UnsafeLocalBoundBlanketImpl
+        | TraitRefLowerError::ComputedTypeInHeader
+        | TraitRefLowerError::Ignored => None,
     }
 }
 
@@ -935,12 +937,22 @@ impl<'db> Impl<'db> {
     pub fn diags_preconditions(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::diagnostics::ImplDiag;
 
-        let errors = self.check_ty(db);
+        let mut errors = self.check_ty(db);
+        let admissibility = self.inherent_impl_admissibility(db);
+        // A computed application is the type it unfolds to, so methods belong
+        // on that type; see `type_fn::header_names_computed_type`. Errors
+        // written in the type are reported with it.
+        if matches!(
+            admissibility,
+            InherentImplAdmissibility::ComputedTypeInHeader
+        ) {
+            errors.push(TyLowerDiag::ComputedTypeImplHeader(self.span().target_ty().into()).into());
+        }
         if !errors.is_empty() {
             return errors;
         }
         let mut out = Vec::new();
-        match self.inherent_impl_admissibility(db) {
+        match admissibility {
             InherentImplAdmissibility::NotAllowed { ty, is_nominal }
                 if !self.ty_is_ill_formed(db) =>
             {
@@ -970,7 +982,8 @@ impl<'db> Impl<'db> {
             }
             InherentImplAdmissibility::Admissible { .. }
             | InherentImplAdmissibility::NotAllowed { .. }
-            | InherentImplAdmissibility::IllFormed { .. } => {}
+            | InherentImplAdmissibility::IllFormed { .. }
+            | InherentImplAdmissibility::ComputedTypeInHeader => {}
         }
 
         out
@@ -2471,6 +2484,21 @@ impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
     }
 }
 
+impl<'db> GenericParamOwner<'db> {
+    /// The checks of `diags` that solve no trait goal: everything but the
+    /// trait bounds and the well-formedness of type defaults.
+    pub(crate) fn structural_diags(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        let mut out = Vec::new();
+        out.extend(self.diags_check_duplicate_names(db));
+        out.extend(self.diags_const_param_types(db));
+        out.extend(self.diags_params_defined_in_parent(db));
+        out.extend(self.diags_kind_bounds(db));
+        out.extend(self.diags_non_trailing_defaults(db));
+        out.extend(self.diags_default_forward_refs(db));
+        out
+    }
+}
+
 /// Whether C can pass a `ty`. An invalid type reports elsewhere, and a generic
 /// one is checked when codegen lowers its instance.
 fn has_c_form<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
@@ -2608,7 +2636,12 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
     fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<Self::Diagnostic> {
-        let mut out = self.diags_header_trait_ref_args(db);
+        // A refused header is no candidate, so only the header's own errors
+        // join it below; checks of the body need a lowered implementor.
+        let mut out: Vec<_> = ty::type_fn::impl_header_diagnostic(db, self)
+            .into_iter()
+            .collect();
+        out.extend(self.diags_header_trait_ref_args(db));
 
         // Early path/domain/WF checks; bail out on impl-body follow-ups on error,
         // while still checking where-clauses and generic parameters.

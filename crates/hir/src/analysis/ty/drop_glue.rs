@@ -69,6 +69,10 @@ pub fn ty_has_drop_glue<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool 
         TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_))) => any(ty.generic_args(db)),
         TyData::TyBase(TyBase::Closure(closure)) => any(closure.captures(db)),
         TyData::TyBase(TyBase::Prim(_) | TyBase::Contract(_) | TyBase::Func(_)) => false,
+        // An application of a recursive type fn is the type its arm gives,
+        // which only normalization finds, and a field type is not normalized
+        // here. Until then it may hold anything, as a projection may.
+        TyData::TyBase(TyBase::TypeFn(_)) => true,
         // A value of a shape not yet known may hold anything, as a type
         // parameter may; the other shape constructors are not value types.
         TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier)) => true,

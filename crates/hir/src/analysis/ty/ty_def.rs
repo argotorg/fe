@@ -3,7 +3,7 @@
 use crate::{
     hir_def::{
         Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, PathId, Struct,
-        TypeAlias as HirTypeAlias, VariantKind,
+        TypeAlias as HirTypeAlias, TypeFnDef, VariantKind,
         prim_ty::{IntTy as HirIntTy, PrimTy as HirPrimTy, UintTy as HirUintTy},
         scope_graph::ScopeId,
     },
@@ -197,6 +197,9 @@ impl<'db> TyId<'db> {
                         return contract.top_mod(db).ingot(db).into();
                     }
                     TyData::TyBase(TyBase::Func(def)) => return def.ingot(db).into(),
+                    TyData::TyBase(TyBase::TypeFn(def)) => {
+                        return def.top_mod(db).ingot(db).into();
+                    }
                     TyData::TyBase(TyBase::Closure(_)) => return None,
                     TyData::TyApp(lhs, _) => {
                         ty = *lhs;
@@ -210,6 +213,7 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => adt.ingot(db).into(),
             TyData::TyBase(TyBase::Contract(contract)) => contract.top_mod(db).ingot(db).into(),
             TyData::TyBase(TyBase::Func(def)) => def.ingot(db).into(),
+            TyData::TyBase(TyBase::TypeFn(def)) => def.top_mod(db).ingot(db).into(),
             TyData::TyBase(TyBase::Closure(_)) => None,
             TyData::TyApp(lhs, _) => lhs.ingot(db),
             // Projection types don't have a single defining ingot, but we still want an ingot
@@ -625,6 +629,12 @@ impl<'db> TyId<'db> {
         Self::new(db, TyData::TyBase(TyBase::Contract(contract)))
     }
 
+    /// The unapplied recursive type fn `def`; only its full applications are
+    /// types.
+    pub(crate) fn type_fn(db: &'db dyn HirAnalysisDb, def: TypeFnDef<'db>) -> Self {
+        Self::new(db, TyData::TyBase(TyBase::TypeFn(def)))
+    }
+
     // TODO: Add semantic view and restrict visibility
     pub fn func(db: &'db dyn HirAnalysisDb, func: CallableDef<'db>) -> Self {
         Self::new(db, TyData::TyBase(TyBase::Func(func)))
@@ -925,6 +935,7 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.scope(db)),
             TyData::TyBase(TyBase::Contract(c)) => Some(c.scope()),
             TyData::TyBase(TyBase::Func(func)) => Some(func.scope()),
+            TyData::TyBase(TyBase::TypeFn(def)) => Some(def.scope()),
             TyData::TyBase(TyBase::Closure(_) | TyBase::Prim(..) | TyBase::Shape(_)) => None,
             TyData::ConstTy(const_ty) => match const_ty.data(db) {
                 ConstTyData::TyVar(..) => None,
@@ -952,6 +963,7 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.name_span(db)),
             TyData::TyBase(TyBase::Contract(c)) => c.scope().name_span(db),
             TyData::TyBase(TyBase::Func(func)) => Some(func.name_span()),
+            TyData::TyBase(TyBase::TypeFn(def)) => Some(def.span().name().into()),
             TyData::TyBase(TyBase::Closure(_) | TyBase::Prim(_) | TyBase::Shape(_)) => None,
 
             TyData::ConstTy(ty) => match ty.data(db) {
@@ -2604,6 +2616,9 @@ pub enum TyBase<'db> {
     Contract(crate::hir_def::Contract<'db>),
     Func(CallableDef<'db>),
     Closure(ClosureTy<'db>),
+    /// A recursive type fn. Its full applications unfold during
+    /// normalization; a partial application is not a type.
+    TypeFn(TypeFnDef<'db>),
     Shape(ShapeCon),
 }
 
@@ -2713,6 +2728,10 @@ impl<'db> TyBase<'db> {
             Self::Shape(ShapeCon::Value) => "value".to_string(),
             Self::Shape(ShapeCon::Carrier) => "carrier".to_string(),
             Self::Shape(ShapeCon::Params(_)) => "()".to_string(),
+            Self::TypeFn(def) => def
+                .name(db)
+                .to_opt()
+                .map_or_else(|| "<unknown>".to_string(), |name| name.data(db).to_string()),
         }
     }
 
@@ -2934,6 +2953,7 @@ impl<'db> HasKind<'db> for TyBase<'db> {
             TyBase::Func(func) => func.kind(db),
             TyBase::Closure(_) => Kind::Star,
             TyBase::Shape(con) => con.kind(),
+            TyBase::TypeFn(def) => def.kind(db),
         }
     }
 }
@@ -2957,8 +2977,11 @@ impl<'db> HasKind<'db> for PrimTy {
     }
 }
 
-fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
-    let mut kind = Kind::Star;
+fn kind_from_params_with_ret<'db>(
+    db: &'db dyn HirAnalysisDb,
+    params: &[TyId<'db>],
+    mut kind: Kind<'db>,
+) -> Kind<'db> {
     for param in params.iter().rev() {
         kind = if let Some(const_ty) = param.const_ty_ty(db) {
             let const_ty = (!const_ty.has_invalid(db)).then_some(const_ty);
@@ -2971,9 +2994,27 @@ fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Ki
     kind
 }
 
+fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
+    kind_from_params_with_ret(db, params, Kind::Star)
+}
+
 impl<'db> HasKind<'db> for AdtDef<'db> {
     fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         kind_from_params(db, self.params(db))
+    }
+}
+
+impl<'db> HasKind<'db> for TypeFnDef<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
+        let ret_kind = self
+            .ret_kind(db)
+            .to_opt()
+            .map_or(Kind::Star, |kind| super::ty_lower::lower_kind(&kind));
+        kind_from_params_with_ret(
+            db,
+            collect_generic_params(db, (*self).into()).params(db),
+            ret_kind,
+        )
     }
 }
 

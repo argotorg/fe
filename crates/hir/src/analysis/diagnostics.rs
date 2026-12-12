@@ -106,6 +106,10 @@ fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId
                 .scope()
                 .pretty_path(db)
                 .unwrap_or_else(|| ty.pretty_print(db).to_string()),
+            TyBase::TypeFn(def) => def
+                .scope()
+                .pretty_path(db)
+                .unwrap_or_else(|| ty.pretty_print(db).to_string()),
             TyBase::Prim(_) | TyBase::Func(_) | TyBase::Closure(_) | TyBase::Shape(_) => {
                 ty.pretty_print(db).to_string()
             }
@@ -2974,6 +2978,22 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 Severity::Error,
                 "type normalization limit exceeded",
                 "the associated types here cannot be resolved within the limit",
+                span.resolve(db),
+                error_code,
+            ),
+
+            Self::ComputedTypeDeclaration { span, error } => primary_diag(
+                Severity::Error,
+                "invalid recursive type function declaration",
+                error.message(),
+                span.resolve(db),
+                error_code,
+            ),
+
+            Self::ComputedTypeImplHeader(span) => primary_diag(
+                Severity::Error,
+                "computed types are not allowed in implementation headers",
+                "implement the trait for the type it computes instead",
                 span.resolve(db),
                 error_code,
             ),
