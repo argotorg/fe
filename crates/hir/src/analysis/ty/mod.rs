@@ -1082,8 +1082,17 @@ impl ModuleAnalysisPass for ImplTraitAnalysisPass {
             .all_impl_traits(db)
             .iter()
             .filter(|&&impl_trait| reports_impl_trait(db, top_mod, &reported_at_source, impl_trait))
-            .flat_map(|impl_trait| impl_trait.diags(db))
-            .map(|diag| diag.to_voucher())
+            .flat_map(|impl_trait| {
+                impl_trait
+                    .diags(db)
+                    .into_iter()
+                    .map(|diag| diag.to_voucher())
+                    .chain(
+                        ty_check::check_impl_trait_row_effect_keys(db, *impl_trait)
+                            .into_iter()
+                            .map(|diag| diag.to_voucher()),
+                    )
+            })
             .collect()
     }
 }

@@ -2361,7 +2361,7 @@ pub(super) fn written_bound_failures<'db>(
             // A partial application's bounds are those of the type it is applied
             // in. A shape, such as `D::Step<ref>`, is checked like a type.
             let checked = !ty.has_invalid(db)
-                && !matches!(ty.kind(db), Kind::Abs(_))
+                && !matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_))
                 && !(ty.has_projection(db)
                     && normalize_ty(db, ty, written.scope, assumptions).has_invalid(db));
             match checked.then(|| check_ty_wf(db, solve_cx, ty)) {

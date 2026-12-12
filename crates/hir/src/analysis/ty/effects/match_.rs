@@ -538,10 +538,11 @@ fn fresh_slot_value<'db>(
     slot: PatternSlot<'db>,
 ) -> TyId<'db> {
     let is_const_slot = matches!(slot.placeholder.data(db), TyData::ConstTy(..));
-    let key = table.new_key(slot.fallback_ty.kind(db), TyVarSort::General);
     if is_const_slot {
+        let key = table.new_key(&Kind::Const, TyVarSort::General);
         TyId::const_ty_var(db, slot.fallback_ty, TyVarSort::General, key)
     } else {
+        let key = table.new_key(slot.fallback_ty.kind(db), TyVarSort::General);
         TyId::ty_var(db, TyVarSort::General, Kind::Star, key)
     }
 }
@@ -605,9 +606,7 @@ impl<'a, 'db> EffectKeyIdentityInstantiator<'a, 'db> {
                     ConstTyData::TyParam(param, fallback_ty) if param.is_implicit() => *fallback_ty,
                     _ => unreachable!("unexpected non-placeholder in effect-key identity matcher"),
                 };
-                let key = self
-                    .table
-                    .new_key(fallback_ty.kind(self.db), TyVarSort::General);
+                let key = self.table.new_key(&Kind::Const, TyVarSort::General);
                 TyId::const_ty_var(self.db, fallback_ty, TyVarSort::General, key)
             }
             _ => unreachable!("unexpected non-inference type in effect-key identity matcher"),
@@ -618,9 +617,7 @@ impl<'a, 'db> EffectKeyIdentityInstantiator<'a, 'db> {
 impl<'a, 'db> TyFolder<'db> for EffectKeyIdentityInstantiator<'a, 'db> {
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         if let Some(expected) = effect_key_identity_const_expected_ty(self.db, ty) {
-            let key = self
-                .table
-                .new_key(expected.kind(self.db), TyVarSort::General);
+            let key = self.table.new_key(&Kind::Const, TyVarSort::General);
             return TyId::const_ty_var(self.db, expected, TyVarSort::General, key);
         }
 

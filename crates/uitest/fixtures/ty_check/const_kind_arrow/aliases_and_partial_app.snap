@@ -1,0 +1,58 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_kind_arrow/aliases_and_partial_app.fe
+---
+error[3-0001]: invalid type argument kind
+   ┌─ aliases_and_partial_app.fe:31:16
+   │
+31 │ type BadStr1 = Hk1<Str>
+   │                ^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ aliases_and_partial_app.fe:32:16
+   │
+32 │ type BadStr2 = Apply<Str>
+   │                ^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ aliases_and_partial_app.fe:37:20
+   │
+37 │ type Bypass = Need<AlId<String>>
+   │                    ^^^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ aliases_and_partial_app.fe:39:25
+   │
+39 │ fn use_al(_ x: own Wrap<AlId<String>>) {
+   │                         ^^^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ aliases_and_partial_app.fe:45:16
+   │
+45 │ type BadBuf1 = Hk1<Buf<u8>>
+   │                ^^^^^^^^^^^^ expected `(* -> *)` kind, but `Buf<u8>` has `const usize -> *` kind: `Buf<u8>` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ aliases_and_partial_app.fe:46:16
+   │
+46 │ type BadBuf2 = Apply<Buf<u8>>
+   │                ^^^^^^^^^^^^^^ expected `(* -> *)` kind, but `Buf<u8>` has `const usize -> *` kind: `Buf<u8>` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ aliases_and_partial_app.fe:48:16
+   │
+48 │     type Out = Buf<u8>
+   │                ^^^^^^^ expected `(* -> *)` kind, but `Buf<u8>` has `const usize -> *` kind: `Buf<u8>` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ aliases_and_partial_app.fe:59:16
+   │
+59 │ type BadFull = Hk2<Fixed>
+   │                ^^^^^^^^^^ expected `(* -> (* -> *))` kind, but `Fixed` has `const usize -> * -> *` kind: `Fixed` takes a const of type `usize` where a type is expected
+
+error[6-0002]: given trait argument kind mismatch
+   ┌─ aliases_and_partial_app.fe:33:6
+   │
+33 │ impl EmptyHkt for Str {}
+   │      ^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected

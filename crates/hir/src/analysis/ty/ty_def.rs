@@ -1,7 +1,5 @@
 //! This module contains the type definitions for the Fe type system.
 
-use std::fmt;
-
 use crate::{
     hir_def::{
         Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, PathId, Struct,
@@ -61,7 +59,7 @@ pub struct TyId<'db> {
 impl<'db> TyId<'db> {
     /// Returns the kind of the type.
     #[salsa::tracked]
-    pub fn kind(self, db: &'db dyn HirAnalysisDb) -> Kind {
+    pub fn kind(self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         self.data(db).kind(db)
     }
 
@@ -978,7 +976,7 @@ impl<'db> TyId<'db> {
     pub(super) fn ty_var(
         db: &'db dyn HirAnalysisDb,
         sort: TyVarSort,
-        kind: Kind,
+        kind: Kind<'db>,
         key: InferenceKey<'db>,
     ) -> Self {
         Self::new(db, TyData::TyVar(TyVar { sort, kind, key }))
@@ -992,7 +990,7 @@ impl<'db> TyId<'db> {
     ) -> Self {
         let ty_var = TyVar {
             sort,
-            kind: ty.kind(db).clone(),
+            kind: Kind::Const,
             key,
         };
 
@@ -1219,62 +1217,25 @@ impl<'db> TyId<'db> {
 
     /// Returns the property of the type that can be applied to the `self`.
     pub fn applicable_ty(self, db: &'db dyn HirAnalysisDb) -> Option<ApplicableTyProp<'db>> {
-        let (base, args) = self.decompose_ty_app(db);
-        if let TyData::TyBase(TyBase::Adt(adt_def)) = base.data(db) {
-            let params = adt_def.params(db);
-            if let Some(expected) = params.get(args.len()).copied() {
-                return Some(ApplicableTyProp {
-                    kind: expected.kind(db).clone(),
-                    const_ty: expected.const_ty_ty(db),
-                });
-            }
-
-            return None;
-        }
-
-        let applicable_kind = match self.kind(db) {
-            Kind::Star | Kind::Shape => return None,
-            Kind::Abs(inner) => inner.0.clone(),
-            Kind::Any => Kind::Any,
-        };
-
-        let TyData::TyBase(base) = base.data(db) else {
-            return Some(ApplicableTyProp {
-                kind: applicable_kind,
+        match self.kind(db) {
+            Kind::Star | Kind::Shape | Kind::Const => None,
+            Kind::Abs(inner) => Some(ApplicableTyProp {
+                kind: inner.0.clone(),
                 const_ty: None,
-            });
-        };
-
-        let const_ty = match base {
-            TyBase::Func(func_def) => {
-                let params = func_def.params(db);
-                let param = params.get(args.len()).copied();
-                param.and_then(|ty| ty.const_ty_ty(db))
-            }
-
-            TyBase::Prim(PrimTy::Array) => {
-                if args.len() == 1 {
-                    Some(TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))))
-                } else {
-                    None
-                }
-            }
-
-            TyBase::Prim(PrimTy::String) => {
-                if args.is_empty() {
-                    Some(TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))))
-                } else {
-                    None
-                }
-            }
-
-            _ => None,
-        };
-
-        Some(ApplicableTyProp {
-            kind: applicable_kind,
-            const_ty,
-        })
+            }),
+            Kind::ConstAbs(inner) => Some(ApplicableTyProp {
+                kind: Kind::Const,
+                const_ty: Some(
+                    inner
+                        .0
+                        .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other)),
+                ),
+            }),
+            Kind::Any => Some(ApplicableTyProp {
+                kind: Kind::Any,
+                const_ty: None,
+            }),
+        }
     }
 
     /// Returns the number of fields for tuple types and structs
@@ -1532,7 +1493,7 @@ impl<'db> UninhabitedCx<'db> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ApplicableTyProp<'db> {
     /// A kind of the applicable type.
-    pub kind: Kind,
+    pub kind: Kind<'db>,
     /// An expected type of const type if the applicable type is a const type.
     pub const_ty: Option<TyId<'db>>,
 }
@@ -1697,7 +1658,7 @@ pub enum InvalidCause<'db> {
 
     /// Kind mismatch between two types.
     KindMismatch {
-        expected: Option<Kind>,
+        expected: Option<Kind<'db>>,
         given: TyId<'db>,
     },
 
@@ -2007,7 +1968,7 @@ impl InvalidCause<'_> {
         match self {
             InvalidCause::KindMismatch { expected, given } => format!(
                 "KindMismatch {{ expected: {:?}, given: {} }}",
-                expected.clone().map(|k| format!("{k}")),
+                expected.as_ref().map(|k| k.pretty_print(db)),
                 given.pretty_print(db)
             ),
             InvalidCause::ConstTyMismatch { expected, given } => format!(
@@ -2101,15 +2062,21 @@ fn string_capacity_from_const_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> Option
     const_ty.integer_value(db)?.to_usize()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Kind {
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum Kind<'db> {
     /// Represents star kind, i.e., `*` kind.
     Star,
 
-    /// Represents higher kinded types.
+    /// Represents higher kinded types taking a type argument.
     /// e.g.,
     /// `* -> *`, `(* -> *) -> *` or `* -> (* -> *) -> *`
-    Abs(Box<(Kind, Kind)>),
+    Abs(Box<(Kind<'db>, Kind<'db>)>),
+
+    /// Represents a constructor taking a compile-time constant argument of the
+    /// given normalized type (`None` when the const parameter's own type is
+    /// invalid).
+    /// e.g., `const usize -> *` or `* -> const usize -> *`.
+    ConstAbs(Box<(Option<TyId<'db>>, Kind<'db>)>),
 
     /// `Any` kind is set to the type iff the type is `Invalid`.
     Any,
@@ -2118,39 +2085,134 @@ pub enum Kind {
     /// a list of parameter shapes, each `own T`, `ref T`, `mut T` or a
     /// product of them. Never the kind of a value.
     Shape,
+
+    /// Internal kind of a compile-time constant value or const parameter
+    /// (e.g. `4` or `const N: usize`). Never matches `*`, `shape`, or any
+    /// arrow kind, so type-only positions reject const values automatically.
+    Const,
 }
 
-impl Kind {
-    fn abs(lhs: Kind, rhs: Kind) -> Self {
+fn find_const_where_type_expected<'db>(
+    expected: &Kind<'db>,
+    actual: &Kind<'db>,
+) -> Option<Option<TyId<'db>>> {
+    match (expected, actual) {
+        (Kind::Abs(_), Kind::ConstAbs(act)) => Some(act.0),
+        (Kind::Abs(exp), Kind::Abs(act)) if exp.0.does_match(&act.0) => {
+            find_const_where_type_expected(&exp.1, &act.1)
+        }
+        _ => None,
+    }
+}
+
+impl<'db> Kind<'db> {
+    pub(crate) fn abs(lhs: Kind<'db>, rhs: Kind<'db>) -> Self {
         Kind::Abs(Box::new((lhs, rhs)))
+    }
+
+    pub(crate) fn const_abs(const_ty: Option<TyId<'db>>, rhs: Kind<'db>) -> Self {
+        Kind::ConstAbs(Box::new((const_ty, rhs)))
     }
 
     pub fn does_match(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Star, Self::Star) | (Self::Shape, Self::Shape) => true,
+            (Self::Star, Self::Star) | (Self::Shape, Self::Shape) | (Self::Const, Self::Const) => {
+                true
+            }
             (Self::Abs(a), Self::Abs(b)) => a.0.does_match(&b.0) && a.1.does_match(&b.1),
+            (Self::ConstAbs(a), Self::ConstAbs(b)) => {
+                (a.0.is_none() || b.0.is_none() || a.0 == b.0) && a.1.does_match(&b.1)
+            }
             (Self::Any, _) => true,
             (_, Self::Any) => true,
             _ => false,
         }
     }
-}
 
-impl fmt::Display for Kind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn contains_const_abs(&self) -> bool {
         match self {
-            Self::Star => write!(f, "*"),
-            Self::Abs(inner) => write!(f, "({} -> {})", inner.0, inner.1),
-            Self::Any => write!(f, "Any"),
-            Self::Shape => write!(f, "shape"),
+            Self::Star | Self::Any | Self::Shape | Self::Const => false,
+            Self::Abs(inner) => inner.0.contains_const_abs() || inner.1.contains_const_abs(),
+            Self::ConstAbs(_) => true,
         }
+    }
+
+    fn pretty_print_const_arrow(&self, db: &dyn HirAnalysisDb, wrap_arrow: bool) -> String {
+        match self {
+            Self::Star => "*".to_string(),
+            Self::Shape => "shape".to_string(),
+            Self::Const => "const".to_string(),
+            Self::Any => "_".to_string(),
+            Self::Abs(inner) => {
+                let lhs = inner.0.pretty_print_const_arrow(db, true);
+                let rhs = inner.1.pretty_print_const_arrow(db, false);
+                if wrap_arrow {
+                    format!("({lhs} -> {rhs})")
+                } else {
+                    format!("{lhs} -> {rhs}")
+                }
+            }
+            Self::ConstAbs(inner) => {
+                let ty = match inner.0 {
+                    Some(ty) => ty.pretty_print(db).to_string(),
+                    None => "_".to_string(),
+                };
+                let rhs = inner.1.pretty_print_const_arrow(db, false);
+                if wrap_arrow {
+                    format!("(const {ty} -> {rhs})")
+                } else {
+                    format!("const {ty} -> {rhs}")
+                }
+            }
+        }
+    }
+
+    pub fn pretty_print(&self, db: &dyn HirAnalysisDb) -> String {
+        if self.contains_const_abs() {
+            return self.pretty_print_const_arrow(db, false);
+        }
+        match self {
+            Self::Star => "*".to_string(),
+            Self::Abs(inner) => format!(
+                "({} -> {})",
+                inner.0.pretty_print(db),
+                inner.1.pretty_print(db)
+            ),
+            Self::ConstAbs(_) => unreachable!("handled above"),
+            Self::Any => "Any".to_string(),
+            Self::Shape => "shape".to_string(),
+            Self::Const => "const".to_string(),
+        }
+    }
+
+    /// Plain-language explanation when `actual` takes a const argument where
+    /// `self` expects a type.
+    pub fn const_slot_mismatch_detail(
+        &self,
+        db: &dyn HirAnalysisDb,
+        actual: &Kind<'db>,
+        subject: Option<&str>,
+    ) -> Option<String> {
+        let const_ty = find_const_where_type_expected(self, actual)?;
+        let prefix = match subject {
+            Some(name) => format!("`{name}` "),
+            None => String::new(),
+        };
+        let detail = match const_ty {
+            Some(ty) => format!(
+                "{prefix}takes a const of type `{}` where a type is expected",
+                ty.pretty_print(db)
+            ),
+            None => format!("{prefix}takes a const where a type is expected"),
+        };
+        Some(detail)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct TyVar<'db> {
     pub sort: TyVarSort,
-    pub kind: Kind,
+    pub kind: Kind<'db>,
     pub(super) key: InferenceKey<'db>,
 }
 
@@ -2337,7 +2399,7 @@ pub struct TyParam<'db> {
     pub idx: usize,
     /// Source declaration index, independent of the source/full lowering basis.
     pub(super) declared_index: Option<usize>,
-    pub kind: Kind,
+    pub kind: Kind<'db>,
     variant: Variant,
     pub owner: ScopeId<'db>,
 }
@@ -2399,7 +2461,7 @@ impl<'db> TyParam<'db> {
     pub(super) fn normal_param(
         name: IdentId<'db>,
         idx: usize,
-        kind: Kind,
+        kind: Kind<'db>,
         scope: ScopeId<'db>,
         declared_index: Option<usize>,
     ) -> Self {
@@ -2413,7 +2475,7 @@ impl<'db> TyParam<'db> {
         }
     }
 
-    pub fn trait_self(db: &'db dyn HirAnalysisDb, kind: Kind, scope: ScopeId<'db>) -> Self {
+    pub fn trait_self(db: &'db dyn HirAnalysisDb, kind: Kind<'db>, scope: ScopeId<'db>) -> Self {
         Self {
             name: IdentId::make_self_ty(db),
             idx: 0,
@@ -2465,7 +2527,12 @@ impl<'db> TyParam<'db> {
         }
     }
 
-    pub fn implicit_param(name: IdentId<'db>, idx: usize, kind: Kind, scope: ScopeId<'db>) -> Self {
+    pub fn implicit_param(
+        name: IdentId<'db>,
+        idx: usize,
+        kind: Kind<'db>,
+        scope: ScopeId<'db>,
+    ) -> Self {
         Self {
             name,
             idx,
@@ -2554,7 +2621,7 @@ pub enum ShapeCon {
 }
 
 impl ShapeCon {
-    fn kind(self) -> Kind {
+    fn kind<'db>(self) -> Kind<'db> {
         match self {
             Self::Owned | Self::Access(_) | Self::MaybeMut => Kind::abs(Kind::Star, Kind::Shape),
             Self::Value | Self::Carrier => Kind::abs(Kind::Shape, Kind::Star),
@@ -2807,12 +2874,12 @@ pub fn int_literal_fits_prim(target: Target, prim: PrimTy, value: &BigUint, nega
     })
 }
 
-pub(super) trait HasKind {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind;
+pub(super) trait HasKind<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db>;
 }
 
-impl HasKind for TyData<'_> {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind {
+impl<'db> HasKind<'db> for TyData<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         match self {
             TyData::TyVar(ty_var) => ty_var.kind(db),
             TyData::TyParam(ty_param) => ty_param.kind.clone(),
@@ -2828,10 +2895,14 @@ impl HasKind for TyData<'_> {
                 // `TyId::app` method handles the kind mismatch, so we don't need to verify it again
                 // here.
                 Kind::Abs(inner) => inner.1.clone(),
+                Kind::ConstAbs(inner) => inner.1.clone(),
                 _ => Kind::Any,
             },
 
-            TyData::ConstTy(const_ty) => const_ty.ty(db).kind(db).clone(),
+            TyData::ConstTy(const_ty) => match const_ty.data(db) {
+                ConstTyData::Invalid(_) => Kind::Any,
+                _ => Kind::Const,
+            },
 
             TyData::Never => Kind::Star,
 
@@ -2840,14 +2911,14 @@ impl HasKind for TyData<'_> {
     }
 }
 
-impl HasKind for TyVar<'_> {
-    fn kind(&self, _db: &dyn HirAnalysisDb) -> Kind {
+impl<'db> HasKind<'db> for TyVar<'db> {
+    fn kind(&self, _db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         self.kind.clone()
     }
 }
 
-impl HasKind for TyBase<'_> {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind {
+impl<'db> HasKind<'db> for TyBase<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         match self {
             TyBase::Prim(prim) => prim.kind(db),
             TyBase::Adt(adt) => adt.kind(db),
@@ -2859,38 +2930,48 @@ impl HasKind for TyBase<'_> {
     }
 }
 
-impl HasKind for PrimTy {
-    fn kind(&self, _: &dyn HirAnalysisDb) -> Kind {
+impl<'db> HasKind<'db> for PrimTy {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         match self {
-            Self::Array => (0..2).fold(Kind::Star, |acc, _| Kind::abs(Kind::Star, acc)),
+            Self::Array => {
+                let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+                Kind::abs(Kind::Star, Kind::const_abs(Some(usize_ty), Kind::Star))
+            }
             Self::Tuple(n) => (0..*n).fold(Kind::Star, |acc, _| Kind::abs(Kind::Star, acc)),
             Self::Ptr(_) => Kind::abs(Kind::Star, Kind::Star),
-            Self::String => Kind::abs(Kind::Star, Kind::Star),
+            Self::String => {
+                let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+                Kind::const_abs(Some(usize_ty), Kind::Star)
+            }
             Self::View | Self::BorrowMut | Self::BorrowRef => Kind::abs(Kind::Star, Kind::Star),
             _ => Kind::Star,
         }
     }
 }
 
-impl HasKind for AdtDef<'_> {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind {
-        let mut kind = Kind::Star;
-        for param in self.params(db).iter().rev() {
-            kind = Kind::abs(param.kind(db).clone(), kind);
-        }
+fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
+    let mut kind = Kind::Star;
+    for param in params.iter().rev() {
+        kind = if let Some(const_ty) = param.const_ty_ty(db) {
+            let const_ty = (!const_ty.has_invalid(db)).then_some(const_ty);
+            Kind::const_abs(const_ty, kind)
+        } else {
+            Kind::abs(param.kind(db).clone(), kind)
+        };
+    }
 
-        kind
+    kind
+}
+
+impl<'db> HasKind<'db> for AdtDef<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
+        kind_from_params(db, self.params(db))
     }
 }
 
-impl HasKind for CallableDef<'_> {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind {
-        let mut kind = Kind::Star;
-        for param in self.params(db).iter().rev() {
-            kind = Kind::abs(param.kind(db).clone(), kind);
-        }
-
-        kind
+impl<'db> HasKind<'db> for CallableDef<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
+        kind_from_params(db, self.params(db))
     }
 }
 
@@ -3202,5 +3283,111 @@ mod tests {
             Some(Vec::new())
         );
         assert_eq!(u256.as_params_shape(&db), None);
+    }
+
+    #[test]
+    fn const_abs_matching_and_printing() {
+        let db = HirAnalysisTestDb::default();
+        let usize_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+        let bool_ty = TyId::bool(&db);
+
+        let ty_arrow = Kind::abs(Kind::Star, Kind::Star);
+        let const_usize = Kind::const_abs(Some(usize_ty), Kind::Star);
+        let const_bool = Kind::const_abs(Some(bool_ty), Kind::Star);
+        let const_unknown = Kind::const_abs(None, Kind::Star);
+        let fixed_kind = Kind::const_abs(Some(usize_ty), Kind::abs(Kind::Star, Kind::Star));
+        let array_kind = Kind::abs(Kind::Star, Kind::const_abs(Some(usize_ty), Kind::Star));
+        let higher_const = Kind::abs(const_usize.clone(), Kind::Star);
+
+        assert!(!ty_arrow.does_match(&const_usize));
+        assert!(!const_usize.does_match(&ty_arrow));
+        assert!(!ty_arrow.does_match(&const_unknown));
+        assert!(const_usize.does_match(&const_usize));
+        assert!(!const_usize.does_match(&const_bool));
+        assert!(const_usize.does_match(&const_unknown));
+        assert!(const_unknown.does_match(&const_bool));
+        assert!(Kind::Any.does_match(&const_usize));
+        assert!(const_usize.does_match(&Kind::Any));
+
+        assert_eq!(ty_arrow.pretty_print(&db), "(* -> *)");
+        assert_eq!(const_usize.pretty_print(&db), "const usize -> *");
+        assert_eq!(const_bool.pretty_print(&db), "const bool -> *");
+        assert_eq!(const_unknown.pretty_print(&db), "const _ -> *");
+        assert_eq!(fixed_kind.pretty_print(&db), "const usize -> * -> *");
+        assert_eq!(array_kind.pretty_print(&db), "* -> const usize -> *");
+        assert_eq!(higher_const.pretty_print(&db), "(const usize -> *) -> *");
+
+        assert!(!Kind::Star.does_match(&Kind::Const));
+        assert!(!Kind::Const.does_match(&Kind::Star));
+        assert!(Kind::Const.does_match(&Kind::Const));
+        assert!(Kind::Any.does_match(&Kind::Const));
+        assert!(Kind::Const.does_match(&Kind::Any));
+
+        assert_eq!(
+            ty_arrow.const_slot_mismatch_detail(&db, &const_usize, Some("String")),
+            Some("`String` takes a const of type `usize` where a type is expected".to_string())
+        );
+        assert_eq!(
+            Kind::abs(Kind::Star, Kind::abs(Kind::Star, Kind::Star)).const_slot_mismatch_detail(
+                &db,
+                &array_kind,
+                Some("Buf")
+            ),
+            Some("`Buf` takes a const of type `usize` where a type is expected".to_string())
+        );
+        // Contravariant higher-order mismatches do not misstate the polarity.
+        assert_eq!(
+            Kind::abs(ty_arrow.clone(), Kind::Star).const_slot_mismatch_detail(
+                &db,
+                &higher_const,
+                Some("Higher")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn builtin_constructor_kinds_and_applicable_ty() {
+        let db = HirAnalysisTestDb::default();
+        let usize_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+        let u8_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U8)));
+
+        let string = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::String)));
+        assert_eq!(string.kind(&db).pretty_print(&db), "const usize -> *");
+        assert_eq!(
+            string.applicable_ty(&db),
+            Some(ApplicableTyProp {
+                kind: Kind::Const,
+                const_ty: Some(usize_ty),
+            })
+        );
+
+        let array_ctor = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Array)));
+        assert_eq!(
+            array_ctor.kind(&db).pretty_print(&db),
+            "* -> const usize -> *"
+        );
+        assert_eq!(
+            array_ctor.applicable_ty(&db),
+            Some(ApplicableTyProp {
+                kind: Kind::Star,
+                const_ty: None,
+            })
+        );
+
+        let array_u8 = TyId::array(&db, u8_ty);
+        assert_eq!(array_u8.kind(&db).pretty_print(&db), "const usize -> *");
+        assert_eq!(
+            array_u8.applicable_ty(&db),
+            Some(ApplicableTyProp {
+                kind: Kind::Const,
+                const_ty: Some(usize_ty),
+            })
+        );
+
+        let four = TyId::const_ty(&db, ConstTyId::integer(&db, usize_ty, 4usize.into()));
+        assert_eq!(four.kind(&db), &Kind::Const);
+        assert!(!four.is_star_kind(&db));
+        assert_eq!(four.applicable_ty(&db), None);
     }
 }

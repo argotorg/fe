@@ -37,10 +37,10 @@ error[6-0004]: method type parameter kind mismatch
    ┌─ impl_method_param_kind_span.fe:35:16
    │
 35 │     fn a<shape B>() -> u8 { 1 }
-   │                ^ expected `*` kind, but the given type has `shape` kind
+   │                ^ expected a const parameter of type `usize`, but a type parameter of `shape` kind is given
 
 error[6-0004]: method type parameter kind mismatch
    ┌─ impl_method_param_kind_span.fe:36:16
    │
 36 │     fn b<shape C>() -> u8 { 2 }
-   │                ^ expected `*` kind, but the given type has `shape` kind
+   │                ^ expected a const parameter of type `usize`, but a type parameter of `shape` kind is given

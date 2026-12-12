@@ -1,0 +1,102 @@
+enum Opt<T> {
+    None,
+    Some(T),
+}
+
+trait Fft {
+    type Out: * -> *
+    fn tag() -> u8 {
+        1
+    }
+}
+
+struct S {}
+impl Fft for S {
+    type Out = Opt
+}
+
+fn use_fft_opt() uses (e: Fft<Out = Opt>) {}
+
+fn eff_uses_bad_str() uses (e: Fft<Out = String>) {}
+fn eff_uses_bad_u8() uses (e: Fft<Out = u8>) {}
+
+fn with_bad_str(s: S) {
+    with (Fft<Out = String> = s) {
+        use_fft_opt()
+    }
+}
+
+fn with_bad_u8(s: S) {
+    with (Fft<Out = u8> = s) {
+        use_fft_opt()
+    }
+}
+
+trait RunnerStr {
+    uses E
+    fn run_str(self) -> u8 uses E
+}
+
+impl RunnerStr for S {
+    uses E = (e: Fft<Out = String>)
+    fn run_str(self) -> u8 uses E {
+        1
+    }
+}
+
+trait RunnerU8 {
+    uses E
+    fn run_u8(self) -> u8 uses E
+}
+
+impl RunnerU8 for S {
+    uses E = (e: Fft<Out = u8>)
+    fn run_u8(self) -> u8 uses E {
+        2
+    }
+}
+
+contract BadContract uses (e: Fft<Out = String>) {
+    init() uses (e: Fft<Out = String>) {}
+}
+
+fn qual_bad_str() -> u8 {
+    <S as Fft<Out = String>>::tag()
+}
+
+fn qual_bad_u8() -> u8 {
+    <S as Fft<Out = u8>>::tag()
+}
+
+type QualProjStr = <S as Fft<Out = String>>::Out<u8>
+type QualProjU8 = <S as Fft<Out = u8>>::Out<u8>
+
+trait Tag1 {
+    fn id() -> u8
+}
+impl<T> Tag1 for T where T: Fft<Out = String> {
+    fn id() -> u8 {
+        1
+    }
+}
+
+trait Tag2 {
+    fn id() -> u8
+}
+impl<T> Tag2 for T where T: Fft<Out = u8> {
+    fn id() -> u8 {
+        2
+    }
+}
+
+trait Tag3 {}
+impl<T: Fft<Out = String>> Tag3 for T {}
+
+struct Holder<T> {
+    v: T,
+}
+impl<T> Holder<T> where T: Fft<Out = String> {
+    fn id(self) -> u8 {
+        3
+    }
+}

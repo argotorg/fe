@@ -780,6 +780,23 @@ impl WellFormedness<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+enum TraitInstWfMode {
+    All,
+    Requirements,
+    RequirementsWithoutSelf,
+}
+
+impl TraitInstWfMode {
+    fn with_self(self) -> bool {
+        matches!(self, Self::All | Self::Requirements)
+    }
+
+    fn with_args(self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
 /// Checks if the given trait instance are well-formed, i.e., the arguments of
 /// the trait satisfies all constraints under the given assumptions.
 pub(crate) fn check_trait_inst_wf<'db>(
@@ -787,7 +804,7 @@ pub(crate) fn check_trait_inst_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
 ) -> WellFormedness<'db> {
-    trait_inst_wf(db, solve_cx, trait_inst, true, true)
+    trait_inst_wf(db, solve_cx, trait_inst, TraitInstWfMode::All)
 }
 
 /// What a written bound's trait requires of its arguments. A type argument's
@@ -799,7 +816,7 @@ pub(crate) fn check_trait_requirements<'db>(
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
 ) -> WellFormedness<'db> {
-    trait_inst_wf(db, solve_cx, trait_inst, true, false)
+    trait_inst_wf(db, solve_cx, trait_inst, TraitInstWfMode::Requirements)
 }
 
 /// [`check_trait_requirements`] for a bound whose `Self` stands for a type not
@@ -811,7 +828,12 @@ pub(crate) fn check_trait_requirements_without_self<'db>(
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
 ) -> WellFormedness<'db> {
-    trait_inst_wf(db, solve_cx, trait_inst, false, false)
+    trait_inst_wf(
+        db,
+        solve_cx,
+        trait_inst,
+        TraitInstWfMode::RequirementsWithoutSelf,
+    )
 }
 
 /// A trait-instance well-formedness check that re-enters itself is
@@ -822,8 +844,7 @@ fn trait_inst_wf_cycle_initial<'db>(
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _trait_inst: TraitInstId<'db>,
-    _with_self: bool,
-    _with_args: bool,
+    _mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
     WellFormedness::WellFormed
 }
@@ -835,8 +856,7 @@ fn trait_inst_wf_cycle_fn<'db>(
     value: WellFormedness<'db>,
     _solve_cx: TraitSolveCx<'db>,
     _trait_inst: TraitInstId<'db>,
-    _with_self: bool,
-    _with_args: bool,
+    _mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
     wf_cycle_fn(cycle, last, value)
 }
@@ -850,14 +870,13 @@ fn trait_inst_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
-    with_self: bool,
-    with_args: bool,
+    mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
-    let args = &trait_inst.args(db)[usize::from(!with_self)..];
+    let args = &trait_inst.args(db)[usize::from(!mode.with_self())..];
     for &ty in args
         .iter()
         .chain(trait_inst.assoc_type_bindings(db).values())
-        .filter(|ty| with_args || ty.is_const_ty(db))
+        .filter(|ty| mode.with_args() || ty.is_const_ty(db))
     {
         let wf = check_ty_wf(db, solve_cx, ty);
         if !wf.is_wf() {
@@ -876,7 +895,7 @@ fn trait_inst_wf<'db>(
         let normalized_list: Vec<_> = constraints
             .list(db)
             .iter()
-            .filter(|&&goal| with_self || !mentions_ty(db, goal, self_ty))
+            .filter(|&&goal| mode.with_self() || !mentions_ty(db, goal, self_ty))
             .map(|&goal| goal.normalize(db, scope, assumptions))
             .collect();
         PredicateListId::new(db, normalized_list)

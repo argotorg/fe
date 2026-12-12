@@ -81,7 +81,7 @@ pub enum PathResDiag<'db> {
     ArgKindMismatch {
         span: DynLazySpan<'db>,
         ident: IdentId<'db>,
-        expected: Kind,
+        expected: Kind<'db>,
         given: TyId<'db>,
     },
     ArgTypeMismatch {

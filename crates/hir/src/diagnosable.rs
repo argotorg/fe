@@ -111,9 +111,13 @@ fn trait_bound_lowering_diag<'db>(
 
     match error {
         // The reference's argument diagnostics report a path written in an
-        // argument that names no type.
+        // argument that names no type, or an ill-kinded associated type binding.
         TraitRefLowerError::PathResError(err)
-            if matches!(err.kind, PathResErrorKind::TraitGenericArgType { .. }) =>
+            if matches!(
+                err.kind,
+                PathResErrorKind::TraitGenericArgType { .. }
+                    | PathResErrorKind::AssocArgKindMismatch { .. }
+            ) =>
         {
             None
         }
@@ -346,10 +350,10 @@ impl<'db> Func<'db> {
             // Then run kind/const checks on the lowered semantic type.
             let ret = self.return_ty(db);
             let span: DynLazySpan<'db> = self.span().ret_ty().into();
-            if !ret.is_star_kind(db) {
-                diags.push(TyLowerDiag::ExpectedStarKind(span).into());
-            } else if ret.is_const_ty(db) {
+            if ret.is_const_ty(db) {
                 diags.push(TyLowerDiag::NormalTypeExpected { span, given: ret }.into());
+            } else if !ret.is_star_kind(db) {
+                diags.push(TyLowerDiag::ExpectedStarKind(span).into());
             }
         }
         // Only a use of its result calls a `mut?` function at `mut`. A result
@@ -2078,10 +2082,6 @@ impl<'db> VariantView<'db> {
             if ty.has_invalid(db) {
                 continue;
             }
-            if !ty.is_star_kind(db) {
-                out.push(TyLowerDiag::ExpectedStarKind(span.clone().into()).into());
-                continue;
-            }
             if ty.is_const_ty(db) {
                 out.push(
                     TyLowerDiag::NormalTypeExpected {
@@ -2090,6 +2090,10 @@ impl<'db> VariantView<'db> {
                     }
                     .into(),
                 );
+                continue;
+            }
+            if !ty.is_star_kind(db) {
+                out.push(TyLowerDiag::ExpectedStarKind(span.clone().into()).into());
                 continue;
             }
             if ty.is_view(db) {

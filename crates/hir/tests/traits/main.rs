@@ -1,6 +1,7 @@
 mod const_param_assumptions;
 mod constraints;
 mod default_trait_methods;
+mod deferred_shape_lists;
 mod effect_binding_resolution;
 mod effect_key_normalization;
 mod evidence;
