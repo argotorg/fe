@@ -5380,6 +5380,7 @@ pub(crate) fn mut_grant<'db>(
         Shape::Sum { payload, .. } => mut_grant(db, payload),
         Shape::Opaque(term) => match term.data(db) {
             TyData::AssocTy(_) => shape.has_access_of(db, BorrowKind::Mut).then_some(None),
+            _ if term.has_invalid(db) => None,
             _ => Some(Some(*term)),
         },
     }
