@@ -22,7 +22,10 @@ use crate::analysis::{
 };
 use crate::{
     Ingot,
-    hir_def::{HirIngot, ModeMarker, scope_graph::ScopeId},
+    hir_def::{
+        GenericArg, HirIngot, ModeMarker, PathId, TraitRefId, TypeId, TypeKind,
+        scope_graph::ScopeId,
+    },
 };
 use common::indexmap::IndexSet;
 use constraint::collect_constraints;
@@ -787,17 +790,56 @@ impl<'db> WellFormedness<'db> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 enum TraitInstWfMode {
     All,
-    Requirements,
-    RequirementsWithoutSelf,
+    Requirements { explicit_args: usize },
+    RequirementsWithoutSelf { explicit_args: usize },
 }
 
 impl TraitInstWfMode {
     fn with_self(self) -> bool {
-        matches!(self, Self::All | Self::Requirements)
+        matches!(self, Self::All | Self::Requirements { .. })
     }
 
     fn with_args(self) -> bool {
         matches!(self, Self::All)
+    }
+}
+
+pub(crate) fn explicit_trait_path_arg_count<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+) -> usize {
+    path.generic_args(db)
+        .data(db)
+        .iter()
+        .filter(|arg| matches!(arg, GenericArg::Type(_) | GenericArg::Const(_)))
+        .count()
+}
+
+pub(crate) fn explicit_trait_ref_arg_count<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_ref: TraitRefId<'db>,
+) -> usize {
+    trait_ref
+        .path(db)
+        .to_opt()
+        .map_or(0, |path| explicit_trait_path_arg_count(db, path))
+}
+
+pub(crate) fn explicit_trait_ty_arg_count<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mut ty: TypeId<'db>,
+) -> usize {
+    while let TypeKind::Mode(_, inner) = ty.data(db) {
+        let Some(inner) = inner.to_opt() else {
+            return 0;
+        };
+        ty = inner;
+    }
+    match ty.data(db) {
+        TypeKind::Path(path) => path
+            .to_opt()
+            .map_or(0, |path| explicit_trait_path_arg_count(db, path)),
+        _ => 0,
     }
 }
 
@@ -811,32 +853,41 @@ pub(crate) fn check_trait_inst_wf<'db>(
     trait_inst_wf(db, solve_cx, trait_inst, TraitInstWfMode::All)
 }
 
-/// What a written bound's trait requires of its arguments. A type argument's
-/// own bounds are checked where it is written (`written_type_bounds`), as any
-/// written type's are; a const argument is a body, whose uses are checked
-/// here.
+/// What a written bound's trait requires of its arguments. An explicitly
+/// written type argument's own bounds are checked where it is written
+/// (`written_type_bounds`), as any written type's are; defaulted type
+/// arguments (which are completed only at this use site) and const arguments
+/// are checked here.
 pub(crate) fn check_trait_requirements<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
-) -> WellFormedness<'db> {
-    trait_inst_wf(db, solve_cx, trait_inst, TraitInstWfMode::Requirements)
-}
-
-/// [`check_trait_requirements`] for a bound whose `Self` stands for a type not
-/// known where it is written, as an associated type's bound, an effect key's
-/// trait or a trait's own `where Self:` bound: the trait's requirements that
-/// mention that `Self`, once instantiated, fall to what provides it.
-pub(crate) fn check_trait_requirements_without_self<'db>(
-    db: &'db dyn HirAnalysisDb,
-    solve_cx: TraitSolveCx<'db>,
-    trait_inst: TraitInstId<'db>,
+    explicit_args: usize,
 ) -> WellFormedness<'db> {
     trait_inst_wf(
         db,
         solve_cx,
         trait_inst,
-        TraitInstWfMode::RequirementsWithoutSelf,
+        TraitInstWfMode::Requirements { explicit_args },
+    )
+}
+
+/// [`check_trait_requirements`] for a bound whose `Self` stands for a type not
+/// known where it is written, as an associated type's bound, an effect key's
+/// trait or a trait's own `where Self:` bound: the trait's requirements and
+/// defaulted arguments that mention that `Self`, once instantiated, fall to
+/// what provides it.
+pub(crate) fn check_trait_requirements_without_self<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    trait_inst: TraitInstId<'db>,
+    explicit_args: usize,
+) -> WellFormedness<'db> {
+    trait_inst_wf(
+        db,
+        solve_cx,
+        trait_inst,
+        TraitInstWfMode::RequirementsWithoutSelf { explicit_args },
     )
 }
 
@@ -876,10 +927,28 @@ fn trait_inst_wf<'db>(
     trait_inst: TraitInstId<'db>,
     mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
-    let args = &trait_inst.args(db)[usize::from(!mode.with_self())..];
-    for &ty in args
-        .iter()
-        .chain(trait_inst.assoc_type_bindings(db).values())
+    let self_ty = trait_inst.self_ty(db);
+    let check_arg = |idx: usize, ty: TyId<'db>| match mode {
+        TraitInstWfMode::All => true,
+        TraitInstWfMode::Requirements { explicit_args } => {
+            idx > explicit_args || ty.is_const_ty(db)
+        }
+        TraitInstWfMode::RequirementsWithoutSelf { explicit_args } => {
+            idx > 0
+                && ((idx > explicit_args && !mentions_ty(db, ty, self_ty)) || ty.is_const_ty(db))
+        }
+    };
+    for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
+        if check_arg(idx, ty) {
+            let wf = check_ty_wf(db, solve_cx, ty);
+            if !wf.is_wf() {
+                return wf;
+            }
+        }
+    }
+    for &ty in trait_inst
+        .assoc_type_bindings(db)
+        .values()
         .filter(|ty| mode.with_args() || ty.is_const_ty(db))
     {
         let wf = check_ty_wf(db, solve_cx, ty);
@@ -890,7 +959,6 @@ fn trait_inst_wf<'db>(
 
     let constraints =
         collect_constraints(db, trait_inst.def(db).into()).instantiate(db, trait_inst.args(db));
-    let self_ty = trait_inst.self_ty(db);
     let assumptions = solve_cx.assumptions();
 
     // Normalize constraints after instantiation to resolve associated types

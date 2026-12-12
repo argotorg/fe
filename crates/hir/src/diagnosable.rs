@@ -225,6 +225,7 @@ impl<'db> WherePredicateBoundView<'db> {
         use ty::trait_lower;
         use ty::trait_resolution::{
             check_trait_requirements, check_trait_requirements_without_self,
+            explicit_trait_ref_arg_count,
         };
 
         let mut out = Vec::new();
@@ -269,10 +270,11 @@ impl<'db> WherePredicateBoundView<'db> {
                 // rest must hold here.
                 let solve_cx = ty::trait_resolution::TraitSolveCx::new(db, scope)
                     .with_assumptions(param_env(db, owner_item));
+                let explicit_args = explicit_trait_ref_arg_count(db, tr);
                 let wf = if is_trait_self_subject {
-                    check_trait_requirements_without_self(db, solve_cx, inst)
+                    check_trait_requirements_without_self(db, solve_cx, inst, explicit_args)
                 } else {
-                    check_trait_requirements(db, solve_cx, inst)
+                    check_trait_requirements(db, solve_cx, inst, explicit_args)
                 };
                 out.extend(wf.diag(span.into(), false));
             }
@@ -762,7 +764,9 @@ impl<'db> Trait<'db> {
     /// bounds that are `mut?`, references that fail to lower, and the types
     /// their arguments and bindings write.
     pub fn diags_assoc_type_bounds(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        use ty::trait_resolution::{TraitSolveCx, check_trait_requirements_without_self};
+        use ty::trait_resolution::{
+            TraitSolveCx, check_trait_requirements_without_self, explicit_trait_ref_arg_count,
+        };
 
         let scope = self.scope();
         let assumptions = constraints_for(db, self.into());
@@ -823,8 +827,13 @@ impl<'db> Trait<'db> {
                     // the associated type fall to the impls that define it.
                     Ok(inst) => {
                         diags.extend(
-                            check_trait_requirements_without_self(db, solve_cx, inst)
-                                .diag(span.into(), true),
+                            check_trait_requirements_without_self(
+                                db,
+                                solve_cx,
+                                inst,
+                                explicit_trait_ref_arg_count(db, tr),
+                            )
+                            .diag(span.into(), true),
                         );
                     }
                     Err(error) => diags.extend(trait_bound_lowering_diag(
@@ -869,7 +878,7 @@ impl<'db> Trait<'db> {
     /// trait, one whose implementor kind `Self` does not match, and one that
     /// is not well-formed.
     pub fn diags_super_traits(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        use ty::trait_resolution::check_trait_requirements;
+        use ty::trait_resolution::{check_trait_requirements, explicit_trait_ref_arg_count};
 
         let mut diags = Vec::new();
         let scope = self.scope();
@@ -911,6 +920,7 @@ impl<'db> Trait<'db> {
                     ty::trait_resolution::TraitSolveCx::new(db, scope)
                         .with_assumptions(param_env(db, self.into())),
                     inst,
+                    explicit_trait_ref_arg_count(db, trait_ref),
                 )
                 .diag(view.span().into(), true),
             );
@@ -1889,7 +1899,9 @@ impl<'db> ImplTrait<'db> {
     /// Diagnostics for trait-ref WF and satisfiability for this impl-trait.
     pub fn diags_trait_ref_and_wf(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_lower::lower_impl_trait;
-        use ty::trait_resolution::{self, GoalSatisfiability, check_trait_requirements};
+        use ty::trait_resolution::{
+            self, GoalSatisfiability, check_trait_requirements, explicit_trait_ref_arg_count,
+        };
 
         let mut diags = Vec::new();
         let Some(implementor) = lower_impl_trait(db, self) else {
@@ -1901,7 +1913,11 @@ impl<'db> ImplTrait<'db> {
         let solve_cx = trait_resolution::TraitSolveCx::new(db, self.scope())
             .with_assumptions(param_env(db, self.into()));
 
-        if let Some(diag) = check_trait_requirements(db, solve_cx, trait_inst)
+        let explicit_args = self
+            .hir_trait_ref(db)
+            .to_opt()
+            .map_or(0, |tr| explicit_trait_ref_arg_count(db, tr));
+        if let Some(diag) = check_trait_requirements(db, solve_cx, trait_inst, explicit_args)
             .diag(self.span().trait_ref().into(), true)
         {
             diags.push(diag);
@@ -2313,7 +2329,7 @@ impl<'db> GenericParamOwner<'db> {
 
     pub fn diags_trait_bounds(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use ty::trait_lower;
-        use ty::trait_resolution::check_trait_requirements;
+        use ty::trait_resolution::{check_trait_requirements, explicit_trait_ref_arg_count};
 
         let mut out = Vec::new();
         let param_set = ty::ty_lower::collect_generic_params(db, self);
@@ -2367,6 +2383,7 @@ impl<'db> GenericParamOwner<'db> {
                                 ty::trait_resolution::TraitSolveCx::new(db, scope)
                                     .with_assumptions(param_env(db, self.into())),
                                 inst,
+                                explicit_trait_ref_arg_count(db, *tr),
                             )
                             .diag(span.into(), false),
                         );

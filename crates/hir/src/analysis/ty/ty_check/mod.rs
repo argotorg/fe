@@ -102,7 +102,8 @@ use super::{
     trait_resolution::{
         CanonicalGoalQuery, GoalSatisfiability, PredicateListId, TraitSolveCx, WellFormedness,
         check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
-        goal_query_has_no_distinct_solution, is_goal_query_satisfiable, is_goal_satisfiable,
+        explicit_trait_ty_arg_count, goal_query_has_no_distinct_solution,
+        is_goal_query_satisfiable, is_goal_satisfiable,
     },
     ty_def::{
         BorrowKind, InvalidCause, Kind, MAX_INLINE_STRING_BYTES, StringFallback, TyId, TyVarSort,
@@ -871,6 +872,7 @@ pub(crate) fn effect_key_wf_diag<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: EffectParamOwner<'db>,
     idx: usize,
+    key_ty: HirTyId<'db>,
     key: &ResolvedEffectKey<'db>,
     solve_cx: TraitSolveCx<'db>,
 ) -> Option<FuncBodyDiag<'db>> {
@@ -885,6 +887,7 @@ pub(crate) fn effect_key_wf_diag<'db>(
             schema.clone().into_trait_inst(db),
             schema.def.self_param(db),
         ),
+        explicit_trait_ty_arg_count(db, key_ty),
     );
     wf.diag(owner.effect_param_ty_span(db, idx).into(), true)
         .map(FuncBodyDiag::Ty)
@@ -904,7 +907,7 @@ fn check_effect_key_at<'db>(
         invalid_effect_key_diags(db, owner, idx, key_ty, scope, assumptions)
     } else if owner.key_is_ill_formed(db, key_ty) {
         Vec::new()
-    } else if let Some(diag) = effect_key_wf_diag(db, owner, idx, &key, solve_cx) {
+    } else if let Some(diag) = effect_key_wf_diag(db, owner, idx, key_ty, &key, solve_cx) {
         vec![diag]
     } else {
         Vec::new()
@@ -1985,6 +1988,7 @@ impl<'db> TyChecker<'db> {
                     self.db,
                     EffectParamOwner::Func(func),
                     idx,
+                    key_ty,
                     &key,
                     TraitSolveCx::new(self.db, func.scope())
                         .with_assumptions(self.env.assumptions()),
@@ -2099,6 +2103,7 @@ impl<'db> TyChecker<'db> {
                     self.db,
                     owner,
                     idx,
+                    key_ty,
                     &key,
                     TraitSolveCx::new(self.db, contract.scope()).with_assumptions(assumptions),
                 ) {

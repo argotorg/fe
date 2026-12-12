@@ -1,0 +1,45 @@
+trait Gate {}
+impl Gate for u8 {}
+
+struct Box<T: Gate> {
+    t: T,
+}
+
+struct Open<T> {
+    t: T,
+}
+
+trait Tr<F: * -> *, X = F<bool>> {}
+trait TrSelf<X = Box<Self>>: Gate {}
+
+struct S {}
+
+// Defaulted `X = F<bool>` completes to `Box<bool>`, violating `bool: Gate`.
+impl Tr<Box> for S {}
+
+fn bad_param<T: Tr<Box>>() {}
+
+fn bad_where<T>()
+where
+    T: Tr<Box>,
+{
+}
+
+trait BadSuper: Tr<Box> {}
+
+trait BadAssoc {
+    type A: Tr<Box>
+}
+
+fn bad_effect() uses (e: Tr<Box>) {}
+
+// Valid controls: satisfied default, explicit satisfied arg, and `Self`-dependent default
+// where `Self` is provided by the implementor / effect provider.
+impl Tr<Open> for S {}
+impl Tr<Box, Box<u8>> for S {}
+
+trait OkAssoc {
+    type A: TrSelf
+}
+
+fn ok_effect() uses (e: TrSelf) {}

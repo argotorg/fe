@@ -774,6 +774,7 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
                     db,
                     EffectParamOwner::Contract(contract),
                     idx,
+                    key_ty,
                     &key,
                     TraitSolveCx::new(db, contract.scope()).with_assumptions(assumptions),
                 ) {
