@@ -9,13 +9,13 @@
 use salsa::SalsaValue;
 
 use super::{
-    const_ty::LoweringContext,
+    const_ty::{ConstBodyLowering, LoweringContext},
     corelib::resolve_lib_type_path,
     diagnostics::{TyDiagCollection, TyLowerDiag},
     fold::{TyFoldable, TyFolder},
     trait_resolution::PredicateListId,
     ty_def::{AssocTy, BorrowKind, InvalidCause, Kind, ShapeCon, ShapeMode, TyData, TyId},
-    ty_error::{collect_hir_ty_diags, collect_hir_ty_diags_with_cx},
+    ty_error::{check_written_ty, check_written_ty_with_cx},
     ty_lower::{lower_hir_ty, lower_hir_ty_in_mode, lower_hir_ty_with_minter},
     visitor::{TyVisitable, TyVisitor, walk_assoc_ty},
 };
@@ -855,9 +855,9 @@ pub(crate) fn lower_shape_value<'db>(
     }
 }
 
-/// Diagnostics for a written associated shape value: each part's type is
-/// checked as a type, under its mode if it has one.
-pub(crate) fn shape_value_diags<'db>(
+/// The errors in a written associated shape value (see [`check_written_ty`]):
+/// each part's type is checked as a type, under its mode if it has one.
+pub(crate) fn check_shape_value<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
@@ -867,7 +867,7 @@ pub(crate) fn shape_value_diags<'db>(
 ) -> Vec<TyDiagCollection<'db>> {
     match ty.data(db) {
         TypeKind::Mode(_, inner) => inner.to_opt().map_or_else(Vec::new, |inner| {
-            collect_hir_ty_diags_with_cx(
+            check_written_ty_with_cx(
                 db,
                 scope,
                 inner,
@@ -876,7 +876,7 @@ pub(crate) fn shape_value_diags<'db>(
                 lowering_cx,
             )
         }),
-        _ => param_product_diags(db, ty, scope, span, assumptions, lowering_cx),
+        _ => check_param_product(db, ty, scope, span, assumptions, lowering_cx),
     }
 }
 
@@ -886,9 +886,10 @@ pub fn is_param_product<'db>(db: &'db dyn HirAnalysisDb, ty: HirTyId<'db>) -> bo
     matches!(ty.data(db), TypeKind::Tuple(_)) && mentions_mode(db, ty)
 }
 
-/// Diagnostics for a written product parameter type: each part's type is
-/// checked as a type, under its mode if it has one.
-pub(crate) fn param_product_diags<'db>(
+/// The errors in a written product parameter type (see
+/// [`check_written_ty`]): each part's type is checked as a type, under its
+/// mode if it has one.
+pub(crate) fn check_param_product<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
@@ -896,8 +897,11 @@ pub(crate) fn param_product_diags<'db>(
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Vec<TyDiagCollection<'db>> {
+    let check = |ty: HirTyId<'db>, span: LazyTySpan<'db>| {
+        check_written_ty_with_cx(db, scope, ty, span, assumptions, lowering_cx)
+    };
     let TypeKind::Tuple(elems) = ty.data(db) else {
-        return collect_hir_ty_diags_with_cx(db, scope, ty, span, assumptions, lowering_cx);
+        return check(ty, span);
     };
     elems
         .data(db)
@@ -926,14 +930,7 @@ pub(crate) fn param_product_diags<'db>(
                 .to_opt()
                 .map(|inner| {
                     let span = span.into_mode_type().inner();
-                    let diags = collect_hir_ty_diags_with_cx(
-                        db,
-                        scope,
-                        inner,
-                        span.clone(),
-                        assumptions,
-                        lowering_cx,
-                    );
+                    let diags = check(inner, span.clone());
                     if diags.is_empty() {
                         let ty = lower_hir_ty_in_mode(
                             db,
@@ -958,17 +955,10 @@ pub(crate) fn param_product_diags<'db>(
                 })
                 .unwrap_or_default(),
             _ if mentions_mode(db, elem) => {
-                param_product_diags(db, elem, scope, span, assumptions, lowering_cx)
+                check_param_product(db, elem, scope, span, assumptions, lowering_cx)
             }
             _ => {
-                let diags = collect_hir_ty_diags_with_cx(
-                    db,
-                    scope,
-                    elem,
-                    span.clone(),
-                    assumptions,
-                    lowering_cx,
-                );
+                let diags = check(elem, span.clone());
                 if diags.is_empty() {
                     let ty = lower_hir_ty_in_mode(
                         db,
@@ -1105,37 +1095,65 @@ fn sum_shape<'db>(
     })
 }
 
-/// Diagnostics for a written return type. Modes are accepted exactly where
-/// the shape grammar allows them; every other position is checked as a type.
-pub fn return_shape_diags<'db>(
+/// The errors in a written return type (see [`check_written_ty`]). Modes are
+/// accepted exactly where the shape grammar allows them; every other position
+/// is checked as a type.
+pub(crate) fn check_return_shape<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     span: LazyTySpan<'db>,
     assumptions: PredicateListId<'db>,
 ) -> Vec<TyDiagCollection<'db>> {
-    let opt_diags = |ty: Partial<HirTyId<'db>>, span: LazyTySpan<'db>| {
-        ty.to_opt()
-            .map(|ty| return_shape_diags(db, ty, scope, span, assumptions))
-            .unwrap_or_default()
+    let check = |ty: HirTyId<'db>, span: LazyTySpan<'db>| {
+        check_written_ty(db, scope, ty, span, assumptions, ConstBodyLowering::Eager)
+    };
+    let shape = |ty: HirTyId<'db>, span: LazyTySpan<'db>| {
+        check_return_shape(db, ty, scope, span, assumptions)
     };
     // A tuple is checked part by part: a part may name a shape.
     if !mentions_mode(db, ty) && !matches!(ty.data(db), TypeKind::Tuple(_)) {
-        return collect_hir_ty_diags(db, scope, ty, span, assumptions);
+        return check(ty, span);
     }
     match ty.data(db) {
         TypeKind::Mode(TypeMode::Mut | TypeMode::MaybeMut | TypeMode::Ref, inner) => inner
             .to_opt()
             .map(|inner| {
-                collect_hir_ty_diags(db, scope, inner, span.into_mode_type().inner(), assumptions)
+                let span = span.into_mode_type().inner();
+                let errors = check(inner, span.clone());
+                if errors.is_empty()
+                    && !lower_hir_ty(db, inner, scope, assumptions).is_star_kind(db)
+                {
+                    vec![TyLowerDiag::ExpectedStarKind(span.into()).into()]
+                } else {
+                    errors
+                }
             })
             .unwrap_or_default(),
-        TypeKind::Tuple(elems) => elems
-            .data(db)
-            .iter()
-            .enumerate()
-            .flat_map(|(idx, elem)| opt_diags(*elem, span.clone().into_tuple_type().elem_ty(idx)))
-            .collect(),
+        TypeKind::Tuple(elems) => {
+            let mut diags: Vec<_> = elems
+                .data(db)
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, elem)| {
+                    Some(shape(
+                        elem.to_opt()?,
+                        span.clone().into_tuple_type().elem_ty(idx),
+                    ))
+                })
+                .flatten()
+                .collect();
+            if diags.is_empty()
+                && !mentions_mode(db, ty)
+                && !matches!(
+                    lower_return_shape(db, ty, scope, assumptions, None),
+                    Shape::Tuple(_)
+                )
+            {
+                diags.extend(check(ty, span));
+            }
+            diags
+        }
         TypeKind::Path(Partial::Present(path))
             if let Some((_, _, arg)) = sum_shape_slot(db, *path, scope, assumptions)
                 && let Some(args) = sum_type_args(db, *path)
@@ -1155,13 +1173,13 @@ pub fn return_shape_diags<'db>(
                         .into_type_arg()
                         .ty();
                     if idx == arg {
-                        return_shape_diags(db, ty_arg, scope, span, assumptions)
+                        shape(ty_arg, span)
                     } else {
-                        collect_hir_ty_diags(db, scope, ty_arg, span, assumptions)
+                        check(ty_arg, span)
                     }
                 })
                 .collect()
         }
-        _ => collect_hir_ty_diags(db, scope, ty, span, assumptions),
+        _ => check(ty, span),
     }
 }

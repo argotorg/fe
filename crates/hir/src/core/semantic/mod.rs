@@ -33,12 +33,12 @@ use crate::analysis::ty::effects::rows::RowKey;
 use crate::analysis::ty::fold::TyFoldable;
 use crate::analysis::ty::normalize::{normalize_from_assumptions, normalize_ty};
 use crate::analysis::ty::shape::{
-    Shape, assoc_tys, is_param_product, lower_opaque_param, lower_param_product,
-    lower_return_shape, lower_shape_value, may_name_shape, mentions_mode, names_assoc_ty,
-    names_shape_without_mode, param_product_diags, return_shape_diags, shape_value_diags,
+    Shape, assoc_tys, check_param_product, check_return_shape, check_shape_value, is_param_product,
+    lower_opaque_param, lower_param_product, lower_return_shape, lower_shape_value, may_name_shape,
+    names_assoc_ty, names_shape_without_mode,
 };
 use crate::analysis::ty::ty_def::{AssocTy, BorrowKind, Kind, ShapeMode};
-use crate::analysis::ty::ty_error::{collect_hir_ty_diags, qualified_path_wf_diags};
+use crate::analysis::ty::{ty_check::written_type_bounds, ty_error::check_written_ty};
 use crate::hir_def::params::{FuncParamMode, KindBound as HirKindBound};
 use crate::hir_def::scope_graph::ScopeId;
 use crate::span::types::LazyTySpan;
@@ -84,7 +84,7 @@ use crate::hir_def::*;
 // rather than exposing raw syntax.
 use crate::analysis::semantic::capability::array::ArrayLength;
 use crate::analysis::ty::adt_def::{AdtCycleMember, AdtDef, AdtField, AdtRef};
-use crate::analysis::ty::const_ty::{ConstTyData, LoweringContext};
+use crate::analysis::ty::const_ty::{ConstBodyLowering, ConstTyData, LoweringContext};
 use crate::analysis::ty::effects::{
     EffectKeyKind, ResolvedEffectKey, place_effect_provider_param_index_map, resolve_effect_key,
 };
@@ -111,7 +111,7 @@ use crate::analysis::ty::{
     trait_resolution::{PredicateListId, TraitSolveCx, WellFormedness, check_ty_wf},
     ty_check::{EffectParamSite, RecvArmResolution, recv_arm_resolution},
     ty_def::{InvalidCause, PrimTy, TyId},
-    ty_error::{collect_ty_lower_errors, demanded_ground_const_cause, diag_from_invalid_cause},
+    ty_error::{demanded_ground_const_cause, diag_from_invalid_cause},
     ty_lower::{
         TyAlias, lower_hir_ty, lower_hir_ty_deferred, lower_hir_ty_with_minter,
         lower_kind_in_bounds, lower_opt_hir_ty, lower_type_alias, lower_type_alias_from_hir,
@@ -812,42 +812,19 @@ impl<'db> Func<'db> {
         }
     }
 
-    /// Ill-formed types written inside qualified paths in the return type.
-    pub(crate) fn ret_ty_qualified_path_wf_diags(
-        self,
-        db: &'db dyn HirAnalysisDb,
-        solve_cx: TraitSolveCx<'db>,
-    ) -> Vec<TyDiagCollection<'db>> {
+    /// The errors in the explicit return type where it is written (see
+    /// [`check_written_ty`]).
+    pub(crate) fn check_ret_ty(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         let Some(hir_ty) = self.ret_type_ref(db) else {
             return Vec::new();
         };
-        qualified_path_wf_diags(
-            db,
-            self.scope(),
-            hir_ty,
-            self.span().sig().ret_ty(),
-            self.assumptions(db),
-            solve_cx,
-        )
-    }
-
-    /// Return type lowering errors for functions with explicit return types.
-    pub fn ret_ty_errors(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        let Some(hir_ty) = self.ret_type_ref(db) else {
-            return Vec::new();
-        };
-        let assumptions = self.assumptions(db);
         let span = self.span().sig().ret_ty();
-        let shape = self.return_shape(db, self.modes(db)[0]);
-        let diags = if mentions_mode(db, hir_ty) || shape.is_some() {
-            return_shape_diags(db, hir_ty, self.scope(), span.clone(), assumptions)
-        } else {
-            collect_ty_lower_errors(db, self.scope(), hir_ty, span.clone(), assumptions)
-        };
-        if diags.is_empty() && self.return_lacks_mode(db) {
-            return vec![TyLowerDiag::ShapeWithoutMode(span.into()).into()];
+        let mut errors =
+            check_return_shape(db, hir_ty, self.scope(), span.clone(), self.assumptions(db));
+        if errors.is_empty() && self.return_lacks_mode(db) {
+            errors.push(TyLowerDiag::ShapeWithoutMode(span.into()).into());
         }
-        diags
+        errors
     }
 
     /// Whether the return names an associated shape without a mode, where
@@ -1510,10 +1487,16 @@ impl<'db> FuncParamView<'db> {
             if func.is_misplaced_spread(db, self.idx) {
                 return vec![TyLowerDiag::MisplacedSpread(self.span().into()).into()];
             }
-            let errs =
-                collect_hir_ty_diags(db, func.scope(), hir_ty, self.lazy_ty_span(db), assumptions);
-            if !errs.is_empty() {
-                return errs;
+            let errors = check_written_ty(
+                db,
+                func.scope(),
+                hir_ty,
+                self.lazy_ty_span(db),
+                assumptions,
+                ConstBodyLowering::Eager,
+            );
+            if !errors.is_empty() {
+                return errors;
             }
             let ty = self.ty(db);
             return if *ty.kind(db) == Kind::Shape {
@@ -1574,8 +1557,8 @@ impl<'db> FuncParamView<'db> {
         let Some(inner_ty) = inner_ty.to_opt() else {
             return Vec::new();
         };
-        let errs = if self.product(db, None).is_some() {
-            param_product_diags(
+        let errors = if self.product(db, None).is_some() {
+            check_param_product(
                 db,
                 inner_ty,
                 func.scope(),
@@ -1584,10 +1567,17 @@ impl<'db> FuncParamView<'db> {
                 &LoweringContext::new(),
             )
         } else {
-            collect_hir_ty_diags(db, func.scope(), inner_ty, inner_span, assumptions)
+            check_written_ty(
+                db,
+                func.scope(),
+                inner_ty,
+                inner_span,
+                assumptions,
+                ConstBodyLowering::Eager,
+            )
         };
-        if !errs.is_empty() {
-            return errs;
+        if !errors.is_empty() {
+            return errors;
         }
 
         let ty = self.ty(db);
@@ -1615,28 +1605,6 @@ impl<'db> FuncParamView<'db> {
                 ty_span.clone(),
             )));
             return out;
-        }
-
-        // Well-formedness / trait-bound satisfaction for parameter type
-        let solve_cx =
-            TraitSolveCx::new(db, func.scope()).with_assumptions(param_env(db, func.into()));
-        let wf = check_ty_wf(db, solve_cx, ty);
-        if !wf.is_wf() {
-            // Point at the written type inside a qualified path when that is
-            // what is ill-formed.
-            let precise = qualified_path_wf_diags(
-                db,
-                func.scope(),
-                hir_ty,
-                self.lazy_ty_span(db),
-                assumptions,
-                solve_cx,
-            );
-            if precise.is_empty() {
-                out.extend(wf.diag(ty_span.clone(), true));
-            } else {
-                out.extend(precise);
-            }
         }
 
         // Self-parameter type shape check
@@ -3677,33 +3645,22 @@ impl<'db> TypeAlias<'db> {
             return Vec::new();
         };
         let assumptions = constraints_for(db, self.into());
-        let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-        if ty.has_invalid(db) {
-            collect_ty_lower_errors(db, self.scope(), hir_ty, self.span().ty(), assumptions)
-        } else if let Some(cause) = demanded_ground_const_cause(db, ty) {
-            diag_from_invalid_cause(self.span().ty().into(), &cause)
-                .into_iter()
-                .collect()
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Well-formedness errors for the alias target type.
-    pub fn ty_wf_errors(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        let Some(hir_ty) = self.type_ref(db).to_opt() else {
-            return Vec::new();
-        };
-        let assumptions = constraints_for(db, self.into());
-        let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-        check_ty_wf(
+        let diags = check_written_ty(
             db,
-            TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
-            ty,
-        )
-        .diag(self.span().ty().into(), true)
-        .into_iter()
-        .collect()
+            self.scope(),
+            hir_ty,
+            self.span().ty(),
+            assumptions,
+            ConstBodyLowering::Eager,
+        );
+        if !diags.is_empty() {
+            return diags;
+        }
+        let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
+        demanded_ground_const_cause(db, ty)
+            .and_then(|cause| diag_from_invalid_cause(self.span().ty().into(), &cause))
+            .into_iter()
+            .collect()
     }
 }
 
@@ -4415,19 +4372,29 @@ impl<'db> Impl<'db> {
         )
     }
 
-    /// Type lowering errors for the implementor type.
-    pub fn ty_errors(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+    /// The errors in the implementor type where it is written (see
+    /// [`check_written_ty`]): the impl is for its normalized type, which no
+    /// longer shows a projection written in it.
+    pub(crate) fn check_ty(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         let Some(hir_ty) = self.type_ref(db).to_opt() else {
             return Vec::new();
         };
-        let assumptions = constraints_for(db, self.into());
-        collect_ty_lower_errors(
+        check_written_ty(
             db,
             self.scope(),
             hir_ty,
             self.span().target_ty(),
-            assumptions,
+            constraints_for(db, self.into()),
+            ConstBodyLowering::Eager,
         )
+    }
+
+    /// Whether the implementor type has a part whose bounds don't hold, as
+    /// the impl's written types report (see [`written_type_bounds`]).
+    pub(crate) fn ty_is_ill_formed(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.type_ref(db)
+            .to_opt()
+            .is_some_and(|hir_ty| written_type_bounds(db, self.into()).is_ill_formed(hir_ty))
     }
 
     /// Iterate associated const definitions in this inherent impl block as views.
@@ -4599,13 +4566,21 @@ impl<'db> ImplTrait<'db> {
         }
     }
 
-    /// Type lowering errors for the implementor type.
-    pub fn ty_errors(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+    /// The errors in the implementor type where it is written (see
+    /// [`check_written_ty`]): the impl is for its normalized type, which no
+    /// longer shows a projection written in it.
+    pub(crate) fn check_ty(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         let Some(hir_ty) = self.type_ref(db).to_opt() else {
             return Vec::new();
         };
-        let assumptions = constraints_for(db, self.into());
-        collect_ty_lower_errors(db, self.scope(), hir_ty, self.span().ty(), assumptions)
+        check_written_ty(
+            db,
+            self.scope(),
+            hir_ty,
+            self.span().ty(),
+            constraints_for(db, self.into()),
+            ConstBodyLowering::Eager,
+        )
     }
 
     /// Lowers this impl-trait to a semantic implementor view, performing
@@ -5046,26 +5021,25 @@ impl<'db> ImplTrait<'db> {
         use crate::analysis::ty::diagnostics::TraitLowerDiag;
 
         // First check implementor type
+        let errors = self.check_ty(db);
+        if !errors.is_empty() {
+            return (None, errors);
+        }
         let ty = self.ty(db);
         if ty.has_invalid(db) {
-            let diags = self.ty_errors(db);
-            if !diags.is_empty() {
-                return (None, diags);
-            }
-            if let Some(diag) = ty.emit_diag(db, self.span().ty().into()) {
-                return (None, vec![diag]);
-            }
-            return (None, Vec::new());
+            return (
+                None,
+                ty.emit_diag(db, self.span().ty().into())
+                    .into_iter()
+                    .collect(),
+            );
         }
-
-        if let Some(diag) = check_ty_wf(
-            db,
-            TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
-            ty,
-        )
-        .diag(self.span().ty().into(), true)
+        // An implementor type whose bounds don't hold is reported with the
+        // impl's written types, and nothing about the impl follows from it.
+        if let Some(hir_ty) = self.type_ref(db).to_opt()
+            && written_type_bounds(db, self.into()).is_ill_formed(hir_ty)
         {
-            return (None, vec![diag]);
+            return (None, Vec::new());
         }
 
         match self.lowered_implementor(db) {
@@ -5132,10 +5106,20 @@ impl<'db> ImplTrait<'db> {
                         let local_impls = self.top_mod(db).ingot(db).all_impl_traits(db);
                         let primary_idx = local_impls.iter().position(|&item| item == primary);
                         let conflict_idx = local_impls.iter().position(|&item| item == conflict);
-                        if !matches!(
-                            (primary_idx, conflict_idx),
-                            (Some(primary_idx), Some(conflict_idx)) if primary_idx > conflict_idx
-                        ) {
+                        // An implementor type whose bounds don't hold may
+                        // resolve through an impl that doesn't apply, so it
+                        // conflicts with nothing.
+                        let ill_formed = [primary, conflict].into_iter().any(|impl_| {
+                            impl_.type_ref(db).to_opt().is_some_and(|hir_ty| {
+                                written_type_bounds(db, impl_.into()).is_ill_formed(hir_ty)
+                            })
+                        });
+                        if !ill_formed
+                            && !matches!(
+                                (primary_idx, conflict_idx),
+                                (Some(primary_idx), Some(conflict_idx)) if primary_idx > conflict_idx
+                            )
+                        {
                             diags.push(
                                 TraitLowerDiag::ConflictTraitImpl {
                                     primary,
@@ -5241,6 +5225,11 @@ impl<'db> ImplAssocTypeView<'db> {
         if !diags.is_empty() {
             return diags;
         }
+        // A definition whose bounds don't hold is reported with the impl's
+        // written types, and what it must satisfy isn't checked.
+        if written_type_bounds(db, self.owner.into()).is_ill_formed(hir) {
+            return Vec::new();
+        }
 
         if def.is_shape
             && let Some(name) = def.name.to_opt()
@@ -5262,8 +5251,8 @@ impl<'db> ImplAssocTypeView<'db> {
 
 /// Diagnostics for an associated type's value, `ty` written as `hir` in
 /// `owner`: an impl's, or a trait's default. What lowering the written type
-/// reports, and else a type that is invalid, not of the kind `decl` declares
-/// (`*`, unless a bound gives another) or not well-formed in `owner`.
+/// reports (see [`check_written_ty`]), and else a type that is invalid or
+/// not of the kind `decl` declares (`*`, unless a bound gives another).
 pub(crate) fn assoc_ty_value_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: ItemKind<'db>,
@@ -5275,8 +5264,8 @@ pub(crate) fn assoc_ty_value_diags<'db>(
 ) -> Vec<TyDiagCollection<'db>> {
     let scope = owner.scope();
     let assumptions = constraints_for(db, owner);
-    let errs = if is_shape {
-        shape_value_diags(
+    let errors = if is_shape {
+        check_shape_value(
             db,
             hir,
             scope,
@@ -5285,10 +5274,17 @@ pub(crate) fn assoc_ty_value_diags<'db>(
             &LoweringContext::new(),
         )
     } else {
-        collect_ty_lower_errors(db, scope, hir, span.clone(), assumptions)
+        check_written_ty(
+            db,
+            scope,
+            hir,
+            span.clone(),
+            assumptions,
+            ConstBodyLowering::Eager,
+        )
     };
-    if !errs.is_empty() {
-        return errs;
+    if !errors.is_empty() {
+        return errors;
     }
 
     if let Some(diag) = ty.emit_diag(db, span.clone().into()) {
@@ -5310,14 +5306,7 @@ pub(crate) fn assoc_ty_value_diags<'db>(
             ];
         }
     }
-    check_ty_wf(
-        db,
-        TraitSolveCx::new(db, scope).with_assumptions(param_env(db, owner)),
-        ty,
-    )
-    .diag(span.into(), true)
-    .into_iter()
-    .collect()
+    Vec::new()
 }
 
 /// The contract an associated shape's value `ty`, given for the shape `name`
@@ -5566,7 +5555,7 @@ impl<'db> TraitAssocTypeView<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Option<crate::analysis::ty::ty_def::TyId<'db>> {
-        let hir = self.decl(db).default?;
+        let hir = self.default_hir(db)?;
         let trait_ = self.owner;
         let assumptions = constraints_for(db, trait_.into());
         Some(if self.is_shape(db) {
@@ -5586,7 +5575,7 @@ impl<'db> TraitAssocTypeView<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Option<crate::analysis::ty::ty_def::TyId<'db>> {
-        let hir = self.decl(db).default?;
+        let hir = self.default_hir(db)?;
         let trait_ = self.owner;
         let assumptions = collect_candidate_constraints(db, trait_.into()).instantiate_identity();
         Some(if self.is_shape(db) {
@@ -6143,25 +6132,38 @@ impl<'db> FieldView<'db> {
         }
     }
 
+    /// Whether the field's type has a part whose bounds don't hold, as the
+    /// owner's written types report (see [`written_type_bounds`]).
+    pub(crate) fn ty_is_ill_formed(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.parent.fields_list(db).data(db)[self.idx]
+            .type_ref
+            .to_opt()
+            .is_some_and(|hir_ty| written_type_bounds(db, self.owner_item()).is_ill_formed(hir_ty))
+    }
+
     /// All type-related diagnostics for this field.
     pub fn ty_diags(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         use crate::analysis::name_resolution::{PathRes, resolve_path};
         use crate::analysis::ty::ty_def::TyData;
-        use crate::analysis::ty::ty_error::{
-            collect_hir_ty_diags, diag_from_invalid_cause, qualified_path_wf_diags,
-        };
+        use crate::analysis::ty::ty_error::diag_from_invalid_cause;
 
         let mut out = Vec::new();
 
         // First, surface name-resolution errors for the field's HIR type path.
+        let owner_item = self.owner_item();
         let hir_ty = self.parent.fields_list(db).data(db)[self.idx].type_ref;
-        if let Some(hir_ty) = hir_ty.to_opt() {
-            let assumptions = constraints_for(db, self.owner_item());
-            let errs =
-                collect_hir_ty_diags(db, self.scope(), hir_ty, self.lazy_ty_span(), assumptions);
-            if !errs.is_empty() {
-                return errs;
-            }
+        let errors = hir_ty.to_opt().map_or_else(Vec::new, |hir_ty| {
+            check_written_ty(
+                db,
+                self.scope(),
+                hir_ty,
+                self.lazy_ty_span(),
+                constraints_for(db, owner_item),
+                ConstBodyLowering::Eager,
+            )
+        });
+        if !errors.is_empty() {
+            return errors;
         }
 
         let ty = self.ty(db);
@@ -6210,29 +6212,9 @@ impl<'db> FieldView<'db> {
             return out;
         }
 
-        // Trait-bound well-formedness for field type.
-        let owner_item = self.owner_item();
-        let solve_cx =
-            TraitSolveCx::new(db, owner_item.scope()).with_assumptions(param_env(db, owner_item));
-        let wf = check_ty_wf(db, solve_cx, ty);
-        if !wf.is_wf() {
-            // Point at the written type inside a qualified path when that is
-            // what is ill-formed.
-            let precise = hir_ty.to_opt().map_or_else(Vec::new, |hir_ty| {
-                qualified_path_wf_diags(
-                    db,
-                    self.scope(),
-                    hir_ty,
-                    self.lazy_ty_span(),
-                    constraints_for(db, owner_item),
-                    solve_cx,
-                )
-            });
-            if precise.is_empty() {
-                out.extend(wf.diag(span.clone(), true));
-            } else {
-                out.extend(precise);
-            }
+        // A field type whose bounds don't hold is reported with the owner's
+        // written types, and has no layout.
+        if self.ty_is_ill_formed(db) {
             return out;
         }
 
