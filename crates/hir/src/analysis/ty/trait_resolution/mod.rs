@@ -493,11 +493,16 @@ pub(crate) fn normalize_projection_step<'db>(
     } else {
         solve_cx.assumptions()
     };
+    let query_scope = if super::type_fn::in_definition(db, scope) {
+        scope
+    } else {
+        scope.ingot(db).root_mod(db).scope()
+    };
     let query = NormalizeQuery {
         trait_ref: assoc.trait_,
         name: assoc.name,
         mode: assoc.mode,
-        scope: scope.ingot(db).root_mod(db).scope(),
+        scope: query_scope,
         assumptions,
         resolve_impls,
     };

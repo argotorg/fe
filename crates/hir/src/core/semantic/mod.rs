@@ -120,7 +120,10 @@ use crate::analysis::ty::{
         lower_kind_in_bounds, lower_opt_hir_ty, lower_type_alias, lower_type_alias_from_hir,
         lower_type_alias_from_hir_deferred,
     },
-    type_fn::{header_names_computed_type, written_header_parts_name_computed_type},
+    type_fn::{
+        contains_computed_application, header_names_computed_type,
+        written_header_parts_name_computed_type,
+    },
 };
 use crate::core::adt_lower::{lower_adt, lower_contract_fields};
 use common::indexmap::IndexMap;
@@ -1619,6 +1622,9 @@ impl<'db> FuncParamView<'db> {
             && !expected.has_invalid(db)
         {
             let ty_norm = normalize_ty(db, ty, func.scope(), assumptions);
+            // Compare like with like: a computed target reads as what it
+            // computes, as `self: Self` does.
+            let expected = normalize_ty(db, expected, func.scope(), assumptions);
 
             let matches_expected = |candidate: TyId<'db>| {
                 let (exp_base, exp_args) = expected.decompose_ty_app(db);
@@ -3872,7 +3878,16 @@ impl<'db> AdtDef<'db> {
             for (field_idx, field) in adt.fields(db).iter().enumerate() {
                 for (ty_idx, ty) in field.iter_types(db).enumerate() {
                     let mut adts = FxHashSet::default();
-                    visit_in_place(db, ty.instantiate_identity(), every_argument, &mut |ty| {
+                    let ty = ty.instantiate_identity();
+                    // A recursive type fn application with a known subject is
+                    // the type its arm gives, so a record that names itself
+                    // only inside an arm still contains itself.
+                    let ty = if ty.has_projection(db) && contains_computed_application(db, ty) {
+                        normalize_ty(db, ty, adt.scope(db), PredicateListId::empty_list(db))
+                    } else {
+                        ty
+                    };
+                    visit_in_place(db, ty, every_argument, &mut |ty| {
                         if let Some(adt) = ty.adt_def(db) {
                             adts.insert(adt.adt_ref(db));
                         }

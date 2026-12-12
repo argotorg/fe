@@ -18,20 +18,44 @@
 //!   over these. So unfolding a ground application descends on a natural
 //!   number and stops.
 
+//! - Unfolding runs in the normalizer, which charges each unfolding to the
+//!   same nesting and work limits as projections and refuses an application
+//!   that is already being unfolded (a projection in an arm can lead back to
+//!   it).
+//! - Payloads run on the ordinary compile-time evaluator with its fuel. A
+//!   payload call passes only values, so the computed types its evaluation
+//!   can need are fixed by the program text rather than by the subject.
+//! - If evaluation needs the application being unfolded, directly or through
+//!   other applications, the step query below is re-entered. The query's
+//!   cycle handler runs no queries: the cycle starts from the named cycle
+//!   error and iterates. Evaluation cannot recover from an invalid type, so
+//!   every application on the cycle fails in the first iteration and keeps
+//!   failing, and the error a payload reports for an invalid input depends
+//!   only on the kind of that input's error; the values therefore stop
+//!   changing after a few iterations. A size taken of a type on the cycle, or
+//!   a body still being typed, is refused as a cycle through typing, which
+//!   unfolding reports as the cycle, so through `size_of` every application
+//!   on the cycle reports the same named error whichever is demanded first.
+
 use num_bigint::BigUint;
 use rustc_hash::FxHashMap;
 
 use super::{
-    const_ty::{ConstBodyLowering, ConstTyData, ConstTyId, validate_unevaluated_const_ty},
-    diagnostics::{ComputedTypeError, TyDiagCollection, TyLowerDiag},
+    binder::Binder,
+    const_ty::{
+        ConstBodyLowering, ConstTyData, ConstTyId, evaluate_type_level_const_ty,
+        validate_unevaluated_const_ty,
+    },
+    diagnostics::{ComputedTypeError, RevealedBy, TyDiagCollection, TyLowerDiag},
+    fold::{TyFoldable, TyFolder},
     normalize::normalize_ty,
     trait_lower::TraitRefLowerError,
     trait_resolution::PredicateListId,
     ty_check::written_type_bounds,
-    ty_def::{PrimTy, TyBase, TyData, TyId},
-    ty_error::check_written_ty,
+    ty_def::{InvalidCause, PrimTy, ShapeCon, TyBase, TyData, TyFlags, TyId},
+    ty_error::{check_written_ty, diag_from_invalid_cause},
     ty_lower::{collect_generic_params, lower_hir_ty, lower_hir_ty_deferred, lower_kind},
-    visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty},
+    visitor::{TyVisitable, TyVisitor, collect_flags, walk_const_ty, walk_ty},
 };
 use crate::{
     analysis::{
@@ -79,8 +103,129 @@ impl ModuleAnalysisPass for TypeFnAnalysisPass {
     }
 }
 
+/// Whether `scope` is inside a recursive type fn, where types are templates
+/// of its arms and are not unfolded.
+pub(crate) fn in_definition<'db>(db: &'db dyn HirAnalysisDb, mut scope: ScopeId<'db>) -> bool {
+    loop {
+        if matches!(scope.item(), ItemKind::TypeFn(_)) {
+            return true;
+        }
+        let Some(parent) = scope.parent(db) else {
+            return false;
+        };
+        scope = parent;
+    }
+}
+
 fn param_count<'db>(db: &'db dyn HirAnalysisDb, def: TypeFnDef<'db>) -> usize {
     collect_generic_params(db, def.into()).params(db).len()
+}
+
+/// The definition and the arguments of `ty` if it applies a recursive type
+/// fn to at least all of its parameters.
+pub(crate) fn as_computed_application<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<(TypeFnDef<'db>, &'db [TyId<'db>])> {
+    let (base, args) = ty.decompose_ty_app(db);
+    match base.data(db) {
+        TyData::TyBase(TyBase::TypeFn(def)) if args.len() >= param_count(db, *def) => {
+            Some((*def, args))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `ty` is headed by a full recursive type fn application (optionally
+/// wrapped in `ShapeCon::Value` or `ShapeCon::Carrier`) that stayed folded
+/// because an unsolved inference variable blocks deciding it.
+///
+/// Rigid generic parameter applications such as `RPow<Pair, N>` are NOT
+/// var-blocked: they stay opaque rigid types that satisfy bounds only via
+/// assumptions.
+pub(crate) fn head_var_blocked_computed_application<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> bool {
+    if !ty.has_projection(db) || !ty.has_var(db) {
+        return false;
+    }
+    let (base, args) = ty.decompose_ty_app(db);
+    if let TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier)) = base.data(db) {
+        let [inner] = args else {
+            return false;
+        };
+        return head_var_blocked_computed_application(db, *inner);
+    }
+    let Some((def, args)) = as_computed_application(db, ty) else {
+        return false;
+    };
+    let params = param_count(db, def);
+    let subject = args[params - 1];
+    subject.has_var(db) && !subject.has_param(db)
+}
+
+/// Whether `ty` is headed by a full recursive type fn application (optionally
+/// wrapped as above) that normalization can still change, as it can an
+/// associated type projection: one blocked on an inference variable, or a
+/// ground one not yet unfolded. Unification makes a blocked application
+/// ground when it binds the variable through an earlier argument, as `?N` in
+/// `Pick<?X, ?N, PickTy<?N>>` against `Pick<u16, 1, u16>`. Rigid parameter
+/// applications are neither.
+pub(crate) fn head_pending_computed_application<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> bool {
+    if !ty.has_projection(db) {
+        return false;
+    }
+    if ty.has_var(db) {
+        return head_var_blocked_computed_application(db, ty);
+    }
+    if ty.has_param(db) {
+        return false;
+    }
+    let (base, args) = ty.decompose_ty_app(db);
+    if let TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier)) = base.data(db) {
+        return matches!(args, [inner] if head_pending_computed_application(db, *inner));
+    }
+    as_computed_application(db, ty).is_some()
+}
+
+/// Whether `value` contains any full recursive type fn application blocked on
+/// an unsolved inference variable.
+pub(crate) fn has_var_blocked_computed_application<'db, V>(
+    db: &'db dyn HirAnalysisDb,
+    value: V,
+) -> bool
+where
+    V: TyVisitable<'db> + Copy,
+{
+    if !collect_flags(db, value).contains(TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR) {
+        return false;
+    }
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        found: bool,
+    }
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.found || !ty.has_projection(self.db) || !ty.has_var(self.db) {
+                return;
+            }
+            if head_var_blocked_computed_application(self.db, ty) {
+                self.found = true;
+                return;
+            }
+            walk_ty(self, ty);
+        }
+    }
+    let mut finder = Finder { db, found: false };
+    value.visit_with(&mut finder);
+    finder.found
 }
 
 /// Whether `value` mentions a recursive type fn.
@@ -103,6 +248,32 @@ where
     let mut finder = Finder { db, found: false };
     value.visit_with(&mut finder);
     finder.found
+}
+
+/// The error reported where a type is written when unfolding a computed type
+/// in it failed with `cause`.
+pub(crate) fn computed_type_failure_diag<'db>(
+    span: DynLazySpan<'db>,
+    cause: &InvalidCause<'db>,
+) -> Option<TyDiagCollection<'db>> {
+    match cause {
+        InvalidCause::ComputedTypeDefinitionInvalid => None,
+        InvalidCause::ComputedTypeCycle => Some(TyLowerDiag::ComputedTypeCycle(span).into()),
+        InvalidCause::TypeNormalizationLimit => {
+            Some(TyLowerDiag::TypeNormalizationLimit(span).into())
+        }
+        cause => {
+            let fault = diag_from_invalid_cause(span.clone(), cause)?;
+            Some(
+                TyLowerDiag::RevealedConstFault {
+                    site: span,
+                    revealed_by: RevealedBy::ComputedType,
+                    fault: Box::new(fault),
+                }
+                .into(),
+            )
+        }
+    }
 }
 
 /// An implementation is identified by its header, and a computed application
@@ -838,6 +1009,112 @@ fn body_root<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> Option<Expr<'d
     Some(root)
 }
 
+/// One unfolding of a full application with ground arguments: `None` if its
+/// subject is not yet a value; otherwise the selected arm with the arguments
+/// substituted and its payloads evaluated, or an invalid type naming why it
+/// cannot be computed. Nested applications in the result are not unfolded.
+#[salsa::tracked(returns(copy), cycle_initial = unfold_application_cycle_initial)]
+pub(crate) fn unfold_application<'db>(
+    db: &'db dyn HirAnalysisDb,
+    application: TyId<'db>,
+) -> Option<TyId<'db>> {
+    let (def, args) = as_computed_application(db, application)?;
+    let params = param_count(db, def);
+    if args.len() != params {
+        return None;
+    }
+    let TyData::ConstTy(subject) = args[params - 1].data(db) else {
+        return None;
+    };
+    let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+    let subject = evaluate_type_level_const_ty(db, *subject, Some(usize_ty));
+    if let ConstTyData::Invalid(fault) = subject.data(db) {
+        return Some(TyId::invalid(
+            db,
+            fault.invalid_cause(db).unwrap_or(InvalidCause::Other),
+        ));
+    }
+    let value = subject.integer_value(db)?.to_biguint()?;
+
+    // Unfolding needs only the arms. The declaration's bounds are checked by
+    // `check_definition`, which can unfold the declaration's own applications.
+    let Some(arms) = &definition_arms(db, def).arms else {
+        return Some(TyId::invalid(
+            db,
+            InvalidCause::ComputedTypeDefinitionInvalid,
+        ));
+    };
+
+    let mut args = args.to_vec();
+    args[params - 1] = TyId::const_ty(db, subject);
+    let selected = def
+        .arms(db)
+        .iter()
+        .position(|arm| match arm.pat.to_opt() {
+            Some(TypeFnPat::Lit(pattern)) => pattern.data(db) == &value,
+            Some(TypeFnPat::Wild) => true,
+            None => false,
+        })
+        .expect("a checked match ends in a wildcard");
+
+    let result = Binder::bind(def.into(), arms[selected]).instantiate(db, &args);
+    let mut payloads = PayloadEvaluator { fault: None };
+    let result = result.fold_with(db, &mut payloads);
+    Some(match payloads.fault {
+        // A payload that needed its own value, directly or through another
+        // computed type, is the same cycle as reaching this application again.
+        // A typing cycle that a payload meets is read as this application's
+        // own even if the payload's const fn is on another cycle that does not
+        // reach this application; the program is refused for that cycle too, so
+        // only the wording of this report is imprecise.
+        Some(InvalidCause::ConstEvalRecursiveConst { .. } | InvalidCause::TypeLoweringCycle) => {
+            TyId::invalid(db, InvalidCause::ComputedTypeCycle)
+        }
+        Some(cause) => TyId::invalid(db, cause),
+        None => result,
+    })
+}
+
+fn unfold_application_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _application: TyId<'db>,
+) -> Option<TyId<'db>> {
+    Some(TyId::invalid(db, InvalidCause::ComputedTypeCycle))
+}
+
+/// Evaluates the ground const arguments of an unfolded arm, recording the
+/// first that faults.
+struct PayloadEvaluator<'db> {
+    fault: Option<InvalidCause<'db>>,
+}
+
+impl<'db> TyFolder<'db> for PayloadEvaluator<'db> {
+    fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+        if self.fault.is_some() {
+            return ty;
+        }
+        if let TyData::ConstTy(value) = ty.data(db)
+            && !ty.has_param(db)
+            && !ty.has_var(db)
+            && matches!(
+                value.data(db),
+                ConstTyData::UnEvaluated { .. }
+                    | ConstTyData::Abstract(..)
+                    | ConstTyData::Computation { .. }
+            )
+        {
+            let evaluated = evaluate_type_level_const_ty(db, *value, None);
+            if let ConstTyData::Invalid(fault) = evaluated.data(db) {
+                self.fault = Some(fault.invalid_cause(db).unwrap_or(InvalidCause::Other));
+                return ty;
+            }
+            return TyId::const_ty(db, evaluated);
+        }
+        ty.super_fold_with(db, self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
@@ -1119,6 +1396,39 @@ recursive type fn Tree<T, const O: usize, const N: usize>() -> (*) {
                     assert!(actual.contains(reason), "{source}\n{actual}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unfolding_matches_handwritten_types_and_follows_payload_edits() {
+        let template = r#"
+struct Pair<A, B> {}
+struct Term<const I: usize> {}
+const fn payload(_ i: usize, _ o: usize) -> usize { i * 3 + o }
+recursive type fn Tree<T, const O: usize, const N: usize>() -> (*) {
+    match N {
+        0 => T
+        _ => Pair<Term<{payload(N - 1, O)}>, Tree<T, O, {N - 1}>>
+    }
+}
+type Expected<T> = Pair<Term<FIRST>, Pair<Term<10>, Pair<Term<7>, T>>>
+fn forward(x: own Tree<bool, 7, 3>) -> Expected<bool> { x }
+fn backward(x: own Expected<bool>) -> Tree<bool, 7, 3> { x }
+fn generic<T>(x: own Tree<T, 7, 3>) -> Expected<T> { x }
+fn symbolic<const N: usize>(x: own Tree<bool, 7, N>) -> Tree<bool, 7, N> { x }
+"#;
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(Utf8PathBuf::from("normalized.fe"), "");
+        for (first, accepted) in [("13", true), ("14", false), ("13", true)] {
+            let source = template.replace("FIRST", first);
+            file.set_text(&mut db).to(source.clone());
+            let (top, _) = db.top_mod(file);
+            let actual = format_diagnostics(&db, &db.run_on_top_mod(top));
+            assert_eq!(actual.is_empty(), accepted, "{actual}");
+            if !accepted {
+                assert_eq!(actual.matches("type mismatch").count(), 3, "{actual}");
+            }
+            assert_eq!(actual, checked("normalized.fe", &source));
         }
     }
 }

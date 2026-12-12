@@ -2504,6 +2504,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 match revealed_by {
                     RevealedBy::AppliedDefault => "in a default this reference applies",
                     RevealedBy::Evaluation => "while evaluating this",
+                    RevealedBy::ComputedType => "while computing this type",
                 },
                 site,
                 error_code,
@@ -2977,7 +2978,15 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
             Self::TypeNormalizationLimit(span) => primary_diag(
                 Severity::Error,
                 "type normalization limit exceeded",
-                "the associated types here cannot be resolved within the limit",
+                "the types here cannot be resolved within the limit",
+                span.resolve(db),
+                error_code,
+            ),
+
+            Self::ComputedTypeCycle(span) => primary_diag(
+                Severity::Error,
+                "computed type depends on itself",
+                "computing this type requires its own result",
                 span.resolve(db),
                 error_code,
             ),

@@ -268,7 +268,9 @@ impl<'db> TyId<'db> {
         self.flags(db).contains(TyFlags::HAS_VAR)
     }
 
-    /// Returns whether this type contains an unresolved trait projection.
+    /// Returns whether this type contains an unresolved trait projection or a
+    /// full application of a recursive type fn, which normalization may
+    /// rewrite.
     pub fn has_projection(self, db: &dyn HirAnalysisDb) -> bool {
         self.flags(db).contains(TyFlags::HAS_PROJECTION)
     }
@@ -1178,6 +1180,10 @@ impl<'db> TyId<'db> {
         base
     }
 
+    /// Kept out of line: an invalid type is the error path of lowering, path
+    /// resolution and folding, which recurse once per nesting level of a type,
+    /// and interning it inline puts its temporaries in each of their frames.
+    #[inline(never)]
     pub fn invalid(db: &'db dyn HirAnalysisDb, cause: InvalidCause<'db>) -> Self {
         Self::new(db, TyData::Invalid(cause))
     }
@@ -1853,6 +1859,14 @@ pub enum InvalidCause<'db> {
     /// normalized within the limits; reported at the impl.
     DivergentAssocTy,
 
+    /// An application of a recursive type fn whose definition is invalid. The
+    /// definition reports its own error, so uses report nothing more.
+    ComputedTypeDefinitionInvalid,
+
+    /// Computing this application of a recursive type fn needed its own result,
+    /// through a const payload or an associated type.
+    ComputedTypeCycle,
+
     // TraitConstraintNotSat(PredicateId),
     ParseError,
 
@@ -1873,8 +1887,16 @@ impl<'db> InvalidCause<'db> {
     /// in a type, whose resolution needs itself. Evaluation refuses a body
     /// whose types carry one as `CtfeError::TypingCycle`, so the refusal is
     /// the same in every fixpoint iteration whichever query heads the cycle.
+    ///
+    /// Evaluation does not say which of the two it met, so a use that is not
+    /// an application of a type function reports either as the lowering
+    /// cycle (3-0038); applications of type functions report the computed
+    /// type cycle (3-0079).
     pub(crate) fn is_typing_cycle(&self) -> bool {
-        matches!(self, InvalidCause::TypeLoweringCycle)
+        matches!(
+            self,
+            InvalidCause::TypeLoweringCycle | InvalidCause::ComputedTypeCycle
+        )
     }
 
     /// An evaluation fault with the expression it occurred at and its label.
@@ -2071,6 +2093,8 @@ impl InvalidCause<'_> {
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
+            InvalidCause::ComputedTypeDefinitionInvalid => "ComputedTypeDefinitionInvalid".into(),
+            InvalidCause::ComputedTypeCycle => "ComputedTypeCycle".into(),
         }
     }
 }
@@ -3303,9 +3327,20 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
         }
     }
 
+    // A full application of a recursive type fn reduces during normalization,
+    // as a projection does.
+    let is_computed_application = || {
+        matches!(ty.data(db), TyData::TyApp(..)) && {
+            let (base, args) = ty.decompose_ty_app(db);
+            matches!(base.data(db), TyData::TyBase(TyBase::TypeFn(def))
+                if args.len() >= collect_generic_params(db, (*def).into()).params(db).len())
+        }
+    };
     let mut collector = Collector {
         db,
-        flags: if matches!(ty.data(db), TyData::AssocTy(_) | TyData::QualifiedTy(_)) {
+        flags: if matches!(ty.data(db), TyData::AssocTy(_) | TyData::QualifiedTy(_))
+            || is_computed_application()
+        {
             TyFlags::HAS_PROJECTION
         } else {
             TyFlags::empty()

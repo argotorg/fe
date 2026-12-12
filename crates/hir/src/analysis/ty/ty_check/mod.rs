@@ -1284,10 +1284,15 @@ pub(crate) fn inference_met_typing_cycle<'db>(
     db: &'db dyn HirAnalysisDb,
     (diags, typed_body): &(Vec<FuncBodyDiag<'db>>, TypedBody<'db>),
 ) -> bool {
+    // Both cycles that `InvalidCause::is_typing_cycle` names: a type written in
+    // the body, such as a `size_of` argument, can be a computed application
+    // whose unfolding needs this body's evaluation.
     diags.iter().any(|diag| {
         matches!(
             diag,
-            FuncBodyDiag::Ty(TyDiagCollection::Ty(TyLowerDiag::TypeLoweringCycle(_)))
+            FuncBodyDiag::Ty(TyDiagCollection::Ty(
+                TyLowerDiag::TypeLoweringCycle(_) | TyLowerDiag::ComputedTypeCycle(_)
+            ))
         )
     }) || typed_body.is_cycle_placeholder(db)
         || names_typing_cycle(db, typed_body.result_ty())
@@ -1765,7 +1770,9 @@ struct CandidateFit<'db> {
     ret_ty: Option<TyId<'db>>,
 }
 
-/// Whether a projection or const computation in `ty` still waits on inference.
+/// Whether a projection, a computed application or a const computation in `ty`
+/// still waits on inference. A computed application that an inference
+/// variable blocks is not known yet, as a projection on one is not.
 fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     struct Computation<'db> {
         db: &'db dyn HirAnalysisDb,
@@ -1788,7 +1795,7 @@ fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
                         | ConstTyData::UnEvaluated { .. }
                 ),
                 TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
-                _ => false,
+                _ => super::type_fn::head_var_blocked_computed_application(self.db, ty),
             };
             if !self.found {
                 walk_ty(self, ty);
@@ -2824,8 +2831,8 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    /// Retains a mismatched equality while a projection or const computation
-    /// in it still waits on inference, to decide it once other constraints
+    /// Retains a mismatched equality while a projection, computed application
+    /// or const computation in it still waits on inference, to decide it once other constraints
     /// and literal fallback settle, and otherwise reports the mismatch.
     /// Returns whether the equality was retained.
     fn retain_or_report_mismatch(&mut self, equality: env::TypeEquality<'db>) -> bool {

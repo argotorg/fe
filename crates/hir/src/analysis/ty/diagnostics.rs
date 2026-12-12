@@ -320,6 +320,9 @@ pub enum TyLowerDiag<'db> {
     ConstEvalBodyCheck(SemanticDiagnosticId<'db>),
     TypeLoweringCycle(DynLazySpan<'db>),
     TypeNormalizationLimit(DynLazySpan<'db>),
+    /// Computing the recursive type fn application written here needed its
+    /// own result.
+    ComputedTypeCycle(DynLazySpan<'db>),
     /// A recursive type fn declaration breaks one of its rules.
     ComputedTypeDeclaration {
         span: DynLazySpan<'db>,
@@ -405,6 +408,8 @@ pub enum TyLowerDiag<'db> {
 pub enum RevealedBy {
     AppliedDefault,
     Evaluation,
+    /// Unfolding a recursive type fn application evaluated a const payload.
+    ComputedType,
 }
 
 /// The rule of a recursive type fn declaration that a definition breaks.
@@ -586,6 +591,7 @@ impl TyLowerDiag<'_> {
             Self::TypeNormalizationLimit(_) => 58,
             Self::ComputedTypeDeclaration { .. } => 97,
             Self::ComputedTypeImplHeader(_) => 98,
+            Self::ComputedTypeCycle(_) => 79,
             Self::MixedRefSelfPrefixWithExplicitType { .. } => 28,
             Self::MixedOwnSelfPrefixWithExplicitType { .. } => 29,
             Self::InvalidVarSelfWithExplicitType { .. } => 30,

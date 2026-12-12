@@ -35,7 +35,7 @@ use crate::analysis::{
             const_ty_or_abstract_from_assoc_const_use,
         },
         fold::{TyFoldable, TyFolder},
-        normalize::PROJECTION_WORK_LIMIT,
+        normalize::{PROJECTION_WORK_LIMIT, unfold_computed_structural},
         shape::Shape,
         sol_codec::{sol_codec_elem, sol_codec_implementor},
         trait_def::{
@@ -47,6 +47,7 @@ use crate::analysis::{
             AssocTy, BorrowKind, ClosureTy, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId,
             TyParam, collect_variables,
         },
+        type_fn,
         unify::{PersistentUnificationTable, UnificationError, UnificationResult},
         visitor::{
             TyVisitable, TyVisitor, collect_flags, walk_assoc_ty, walk_closure_ty, walk_const_ty,
@@ -124,6 +125,11 @@ fn impl_header_may_match<'db>(
     goal: TraitInstId<'db>,
 ) -> bool {
     fn may_unify<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'db>) -> bool {
+        if (header.has_projection(db) && type_fn::as_computed_application(db, header).is_some())
+            || (goal.has_projection(db) && type_fn::head_var_blocked_computed_application(db, goal))
+        {
+            return true;
+        }
         match (header.data(db), goal.data(db)) {
             (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
                 may_unify(db, *header_abs, *goal_abs) && may_unify(db, *header_arg, *goal_arg)
@@ -161,8 +167,9 @@ fn impl_header_may_match<'db>(
 /// Lightweight structural pre-normalization for use inside `tablesolve`.
 ///
 /// Reduces `TyParam::is_trait_self`, `ShapeCon::Value`/`Carrier` when the
-/// underlying shape is already concrete, and `ConstExpr::TraitConst`, without
-/// ever calling external `AssocTy` normalization.
+/// underlying shape is already concrete, `ConstExpr::TraitConst`, and ground
+/// recursive type function applications (via [`unfold_computed_structural`]),
+/// without ever calling external `AssocTy` normalization.
 struct StructuralNormalizer<'db> {
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
@@ -240,6 +247,7 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
                 | TyBase::Adt(_)
                 | TyBase::Contract(_)
                 | TyBase::Func(_)
+                | TyBase::TypeFn(_)
                 | TyBase::Shape(_),
             )
             | TyData::TyVar(_)
@@ -283,7 +291,28 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
             {
                 self.normalize_trait_consts(ty)
             }
-            _ => ty.super_fold_with(db, self),
+            _ => {
+                let folded = ty.super_fold_with(db, self);
+                if self.resolve_impls
+                    && folded.has_projection(db)
+                    && !folded.has_invalid(db)
+                    && !type_fn::in_definition(db, self.scope)
+                    && type_fn::as_computed_application(db, folded).is_some()
+                {
+                    let unfolded = unfold_computed_structural(
+                        db,
+                        folded,
+                        self.scope,
+                        self.assumptions,
+                        self.resolve_impls,
+                    );
+                    if unfolded != folded && !unfolded.has_invalid(db) {
+                        return self.fold_ty(db, unfolded);
+                    }
+                    return unfolded;
+                }
+                folded
+            }
         }
     }
 }
@@ -743,21 +772,27 @@ fn unify_non_projection_parts<'db>(
     if !lhs.has_projection(db) && !rhs.has_projection(db) {
         return table.unify(lhs, rhs);
     }
+    // A computed application that can still unfold is set aside like a
+    // projection, including one an earlier argument has just made ground.
     if is_shape_eval_with_normalizable_assoc(db, lhs)
         || is_shape_eval_with_normalizable_assoc(db, rhs)
+        || type_fn::head_pending_computed_application(db, lhs)
+        || type_fn::head_pending_computed_application(db, rhs)
     {
         return Ok(());
     }
+    let lhs_deferred = has_normalizable_assoc_ty(db, lhs)
+        || type_fn::has_var_blocked_computed_application(db, lhs);
+    let rhs_deferred = has_normalizable_assoc_ty(db, rhs)
+        || type_fn::has_var_blocked_computed_application(db, rhs);
     match (lhs.data(db), rhs.data(db)) {
         (TyData::TyApp(l_abs, l_arg), TyData::TyApp(r_abs, r_arg)) => {
             unify_non_projection_parts(db, table, *l_abs, *r_abs)?;
             unify_non_projection_parts(db, table, *l_arg, *r_arg)
         }
-        (TyData::TyVar(_), _) if has_normalizable_assoc_ty(db, rhs) => Ok(()),
-        (_, TyData::TyVar(_)) if has_normalizable_assoc_ty(db, lhs) => Ok(()),
-        _ if !has_normalizable_assoc_ty(db, lhs) && !has_normalizable_assoc_ty(db, rhs) => {
-            table.unify(lhs, rhs)
-        }
+        (TyData::TyVar(_), _) if rhs_deferred => Ok(()),
+        (_, TyData::TyVar(_)) if lhs_deferred => Ok(()),
+        _ if !lhs_deferred && !rhs_deferred => table.unify(lhs, rhs),
         _ => Ok(()),
     }
 }
@@ -766,6 +801,7 @@ fn unify_non_projection_parts<'db>(
 enum MismatchingProjection<'db> {
     Single(AssocTy<'db>),
     Pair(AssocTy<'db>, AssocTy<'db>),
+    VarBlockedComputed,
 }
 
 fn find_mismatching_projection_in_ty<'db>(
@@ -794,11 +830,23 @@ fn find_mismatching_projection_in_ty<'db>(
     ) {
         (Some(l), Some(r)) if l != r => Ok(Some(MismatchingProjection::Pair(l, r))),
         (Some(p), _) | (_, Some(p)) => Ok(Some(MismatchingProjection::Single(p))),
+        (None, None)
+            if type_fn::has_var_blocked_computed_application(db, lhs)
+                || type_fn::has_var_blocked_computed_application(db, rhs) =>
+        {
+            Ok(Some(MismatchingProjection::VarBlockedComputed))
+        }
         (None, None) => Err(UnificationError::TypeMismatch),
     };
 
     if is_shape_eval_with_normalizable_assoc(db, lhs)
         || is_shape_eval_with_normalizable_assoc(db, rhs)
+    {
+        return mismatch_from_pair(lhs, rhs);
+    }
+
+    if type_fn::head_var_blocked_computed_application(db, lhs)
+        || type_fn::head_var_blocked_computed_application(db, rhs)
     {
         return mismatch_from_pair(lhs, rhs);
     }
@@ -815,15 +863,15 @@ fn find_mismatching_projection_in_ty<'db>(
 }
 
 /// After direct unification of `candidate` and `goal` fails, unifies any
-/// non-projection parts in `table` and finds the first mismatching normalizable
-/// projection(s). Returns `Err(TypeMismatch)` if a non-projection mismatch
-/// already rules out `candidate`.
-fn first_mismatching_projection<'db>(
+/// non-projection parts in `table` and returns the associated type binding
+/// pairs to inspect next. Returns `Err(TypeMismatch)` if a non-projection
+/// mismatch already rules out `candidate`.
+fn unify_non_projection_inst_parts<'db>(
     db: &'db dyn HirAnalysisDb,
     table: &mut PersistentUnificationTable<'db>,
     candidate: TraitInstId<'db>,
     goal: TraitInstId<'db>,
-) -> Result<Option<MismatchingProjection<'db>>, UnificationError> {
+) -> Result<Vec<(TyId<'db>, TyId<'db>)>, UnificationError> {
     if candidate.def(db) != goal.def(db) || candidate.args(db).len() != goal.args(db).len() {
         return Err(UnificationError::TypeMismatch);
     }
@@ -841,12 +889,24 @@ fn first_mismatching_projection<'db>(
         binding_pairs.push((c_assoc_ty, g_assoc_ty));
     }
 
+    Ok(binding_pairs)
+}
+
+/// Finds the first mismatching normalizable projection(s) after
+/// `unify_non_projection_inst_parts` has succeeded.
+fn find_mismatching_projection_in_inst<'db>(
+    db: &'db dyn HirAnalysisDb,
+    table: &mut PersistentUnificationTable<'db>,
+    candidate: TraitInstId<'db>,
+    goal: TraitInstId<'db>,
+    binding_pairs: &[(TyId<'db>, TyId<'db>)],
+) -> Result<Option<MismatchingProjection<'db>>, UnificationError> {
     for (&c_arg, &g_arg) in candidate.args(db).iter().zip(goal.args(db)) {
         if let Some(found) = find_mismatching_projection_in_ty(db, table, c_arg, g_arg)? {
             return Ok(Some(found));
         }
     }
-    for (c_assoc_ty, g_assoc_ty) in binding_pairs {
+    for &(c_assoc_ty, g_assoc_ty) in binding_pairs {
         if let Some(found) = find_mismatching_projection_in_ty(db, table, c_assoc_ty, g_assoc_ty)? {
             return Ok(Some(found));
         }
@@ -969,6 +1029,10 @@ enum Clause<'db> {
     NormalizeCallable,
     NormalizeImpl(ImplementorId<'db>, bool),
     NormalizeEitherSide(EitherSide),
+    /// A goal or projection headed by a recursive type fn application blocked
+    /// on an unsolved inference variable, which stays undecided until
+    /// unification settles that variable.
+    UndecidedComputedType,
 }
 
 #[derive(Clone)]
@@ -1561,7 +1625,10 @@ impl<'db> RootNormalizeStop<'db> {
     ) {
         if matches!(
             clause,
-            Clause::NormalizeInner(_) | Clause::NormalizeAssumption(_) | Clause::NormalizeCallable
+            Clause::NormalizeInner(_)
+                | Clause::NormalizeAssumption(_)
+                | Clause::NormalizeCallable
+                | Clause::UndecidedComputedType
         ) {
             self.unstarted_non_impl_clauses = self.unstarted_non_impl_clauses.saturating_sub(1);
             if matches!(transition, Transition::Suspend { .. }) {
@@ -2212,6 +2279,43 @@ impl<'db> TraitResolutionContext<'db> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn defer_candidate_header(
+        &self,
+        parent: &Key<'db>,
+        table: &mut PersistentUnificationTable<'db>,
+        kind: &CandidateKind<'db>,
+        candidate_inst: TraitInstId<'db>,
+        target_inst: TraitInstId<'db>,
+        scope: ScopeId<'db>,
+        resolve_impls: bool,
+        visited: Vec<(TraitInstId<'db>, TraitInstId<'db>)>,
+    ) -> Option<DeferredHeader<'db>> {
+        match kind {
+            CandidateKind::TraitImpl { .. } | CandidateKind::NormalizeImpl { .. } => {
+                let unbound_query_vars = match kind {
+                    CandidateKind::TraitImpl { .. } => {
+                        unbound_query_var_tys(self.db, table, parent)
+                    }
+                    CandidateKind::NormalizeImpl { .. } => Vec::new(),
+                    _ => unreachable!(),
+                };
+                Some(DeferredHeader {
+                    candidate_inst,
+                    target_inst,
+                    scope,
+                    resolve_impls,
+                    visited,
+                    unbound_query_vars,
+                })
+            }
+            CandidateKind::TraitImplRecheck { .. }
+            | CandidateKind::TraitAssumption { .. }
+            | CandidateKind::NormalizeAssumption { .. }
+            | CandidateKind::NormalizeImplRecheck { .. } => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn unify_or_normalize_candidate(
         &mut self,
         parent: &Key<'db>,
@@ -2222,7 +2326,7 @@ impl<'db> TraitResolutionContext<'db> {
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
         resolve_impls: bool,
-        visited: Vec<(TraitInstId<'db>, TraitInstId<'db>)>,
+        mut visited: Vec<(TraitInstId<'db>, TraitInstId<'db>)>,
     ) -> ContextTransition<Self> {
         let candidate_flags = collect_flags(self.db, candidate_inst);
         let target_flags = collect_flags(self.db, target_inst);
@@ -2289,8 +2393,105 @@ impl<'db> TraitResolutionContext<'db> {
             table.rollback_to(snapshot);
         }
 
+        let had_var_blocked = (candidate_flags
+            .contains(TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR)
+            && type_fn::has_var_blocked_computed_application(self.db, candidate_inst))
+            || (target_flags.contains(TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR)
+                && type_fn::has_var_blocked_computed_application(self.db, target_inst));
         let mismatch_snapshot = table.snapshot();
-        match first_mismatching_projection(self.db, &mut table, candidate_inst, target_inst) {
+        let Ok(binding_pairs) =
+            unify_non_projection_inst_parts(self.db, &mut table, candidate_inst, target_inst)
+        else {
+            table.rollback_to(mismatch_snapshot);
+            return Transition::Reject;
+        };
+        if had_var_blocked {
+            let folded_candidate = candidate_inst.fold_with(self.db, &mut table);
+            let folded_target = target_inst.fold_with(self.db, &mut table);
+            if folded_candidate != candidate_inst || folded_target != target_inst {
+                let updated_candidate = structural_normalize_trait_inst_preserving_validity(
+                    self.db,
+                    folded_candidate,
+                    scope,
+                    assumptions,
+                    resolve_impls,
+                );
+                let updated_target = structural_normalize_trait_inst_preserving_validity(
+                    self.db,
+                    folded_target,
+                    scope,
+                    assumptions,
+                    resolve_impls,
+                );
+                if updated_candidate != folded_candidate || updated_target != folded_target {
+                    table.commit(mismatch_snapshot);
+                    if self.type_depth_budget.exceeded(self.db, updated_candidate)
+                        || self.type_depth_budget.exceeded(self.db, updated_target)
+                    {
+                        return Transition::Stop(StopReason::MaximumTypeDepth);
+                    }
+                    if visited.contains(&(updated_candidate, updated_target)) {
+                        return Transition::Reject;
+                    }
+                    visited.push((updated_candidate, updated_target));
+                    return self.unify_or_normalize_candidate(
+                        parent,
+                        table,
+                        kind,
+                        updated_candidate,
+                        updated_target,
+                        scope,
+                        assumptions,
+                        resolve_impls,
+                        visited,
+                    );
+                }
+            }
+        }
+        match find_mismatching_projection_in_inst(
+            self.db,
+            &mut table,
+            candidate_inst,
+            target_inst,
+            &binding_pairs,
+        ) {
+            Ok(Some(MismatchingProjection::VarBlockedComputed)) => {
+                table.commit(mismatch_snapshot);
+                let candidate_inst = candidate_inst.fold_with(self.db, &mut table);
+                let target_inst = target_inst.fold_with(self.db, &mut table);
+                if visited.len() > 1
+                    && !self.record_candidate_state(
+                        parent,
+                        &mut table,
+                        &kind,
+                        candidate_inst,
+                        target_inst,
+                        assumptions,
+                        true,
+                    )
+                {
+                    return Transition::Reject;
+                }
+                let deferred = self.defer_candidate_header(
+                    parent,
+                    &mut table,
+                    &kind,
+                    candidate_inst,
+                    target_inst,
+                    scope,
+                    resolve_impls,
+                    visited,
+                );
+                let saw_undecided = deferred.is_none();
+                self.finish_candidate_unification(
+                    parent,
+                    table,
+                    kind,
+                    assumptions,
+                    saw_undecided,
+                    deferred,
+                )
+            }
             Ok(Some(projection)) => {
                 table.commit(mismatch_snapshot);
                 let candidate_inst = candidate_inst.fold_with(self.db, &mut table);
@@ -2325,6 +2526,7 @@ impl<'db> TraitResolutionContext<'db> {
                             make_norm_query(right_proj),
                         )
                     }
+                    MismatchingProjection::VarBlockedComputed => unreachable!(),
                 };
                 if self.type_depth_budget.exceeded_goal(self.db, goal) {
                     return Transition::Stop(StopReason::MaximumTypeDepth);
@@ -2671,6 +2873,17 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 {
                     clauses.push(Clause::NormalizeGoalProjection(assoc));
                 }
+                if type_fn::head_var_blocked_computed_application(
+                    self.db,
+                    structural_goal.self_ty(self.db),
+                ) || ((CallableTrait::of(self.db, structural_goal.def(self.db)).is_some()
+                    || sol_codec_elem(self.db, structural_goal).is_some())
+                    && structural_goal.args(self.db).get(1).is_some_and(|&arg1| {
+                        type_fn::head_var_blocked_computed_application(self.db, arg1)
+                    }))
+                {
+                    clauses.push(Clause::UndecidedComputedType);
+                }
 
                 let (primary, secondary) = TraitSolveCx::search_ingots_for_trait_inst_with_origin(
                     self.db,
@@ -2790,6 +3003,31 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         }
                     }
 
+                    let has_var_blocked_head =
+                        type_fn::head_var_blocked_computed_application(
+                            self.db,
+                            structural_trait_ref.self_ty(self.db),
+                        ) || (CallableTrait::of(self.db, structural_trait_ref.def(self.db))
+                            .is_some()
+                            && structural_trait_ref
+                                .args(self.db)
+                                .get(1)
+                                .is_some_and(|&arg1| {
+                                    type_fn::head_var_blocked_computed_application(self.db, arg1)
+                                        || (CallableValue::of(
+                                            self.db,
+                                            structural_trait_ref.self_ty(self.db),
+                                        )
+                                        .is_some()
+                                            && query.name == out_ident(self.db)
+                                            && type_fn::has_var_blocked_computed_application(
+                                                self.db, arg1,
+                                            ))
+                                }));
+                    if has_var_blocked_head {
+                        clauses.push(Clause::UndecidedComputedType);
+                    }
+
                     let has_non_impl_clauses = !clauses.is_empty();
                     let trait_inst = structural_trait_ref.as_predicate(self.db);
                     let (primary, secondary) =
@@ -2828,6 +3066,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                                 Clause::NormalizeInner(_)
                                     | Clause::NormalizeAssumption(_)
                                     | Clause::NormalizeCallable
+                                    | Clause::UndecidedComputedType
                             )
                         })
                         .count();
@@ -3017,6 +3256,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             vec![(candidate_inst, structural_goal)],
                         ))
                     }
+                    Clause::UndecidedComputedType => {
+                        Ok(self.answer_trait_undecided(key, &mut table, query.goal))
+                    }
                     Clause::NormalizeInner(_)
                     | Clause::NormalizeAssumption(_)
                     | Clause::NormalizeCallable
@@ -3163,6 +3405,11 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         } else {
                             Transition::Reject
                         }
+                    }
+                    Clause::UndecidedComputedType => {
+                        Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            value: NormalizeAnswer::BindsQueryVar,
+                        }))
                     }
                     Clause::NormalizeGoalProjection(_)
                     | Clause::Implementor(_)
@@ -3420,30 +3667,16 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 };
                 match norm_answer {
                     NormalizeAnswer::BindsQueryVar => {
-                        let deferred = match &kind {
-                            CandidateKind::TraitImpl { .. }
-                            | CandidateKind::NormalizeImpl { .. } => {
-                                let unbound_query_vars = match &kind {
-                                    CandidateKind::TraitImpl { .. } => {
-                                        unbound_query_var_tys(self.db, &mut table, parent)
-                                    }
-                                    CandidateKind::NormalizeImpl { .. } => Vec::new(),
-                                    _ => unreachable!(),
-                                };
-                                Some(DeferredHeader {
-                                    candidate_inst,
-                                    target_inst,
-                                    scope,
-                                    resolve_impls,
-                                    visited,
-                                    unbound_query_vars,
-                                })
-                            }
-                            CandidateKind::TraitImplRecheck { .. }
-                            | CandidateKind::TraitAssumption { .. }
-                            | CandidateKind::NormalizeAssumption { .. }
-                            | CandidateKind::NormalizeImplRecheck { .. } => None,
-                        };
+                        let deferred = self.defer_candidate_header(
+                            parent,
+                            &mut table,
+                            &kind,
+                            candidate_inst,
+                            target_inst,
+                            scope,
+                            resolve_impls,
+                            visited,
+                        );
                         let saw_undecided = deferred.is_none();
                         self.finish_candidate_unification(
                             parent,
