@@ -19,7 +19,7 @@ use thin_vec::ThinVec;
 use super::{
     EarlyNameQueryId, ExpectedPathKind, NameDomain,
     diagnostics::PathResDiag,
-    is_scope_visible_from,
+    is_scope_nameable_by_plain_path, is_scope_visible_from,
     method_selection::{MethodCandidate, MethodSelectionError, select_method_candidate},
     name_resolver::{NameRes, NameResBucket, NameResKind, NameResolutionError},
     resolve_query,
@@ -885,20 +885,48 @@ pub(crate) fn resolve_path_with_minter<'db>(
     resolve_tail_as_value: bool,
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
-    resolve_path_with_observer_and_minter(
+    resolve_path_impl(
         db,
         path,
         scope,
         assumptions,
         resolve_tail_as_value,
-        &mut |_, _| {},
+        true,
+        false,
+        &mut |path, res: &mut PathRes<'db>, _| {
+            lowering_cx.record_resolution(path, res);
+        },
         lowering_cx,
     )
+}
+
+/// Returns `(path, defined_at)` if the resolved path segment `reso` is not
+/// visible from `from_scope`.
+///
+/// - `Self` names the enclosing header target, whose visibility is checked at
+///   the header declaration.
+/// - For a concrete associated-type segment, the denoted-type visibility check
+///   is skipped when the declaring trait can be named by a plain path from
+///   `from_scope` (`assoc_trait_nameable == true`).
+pub(crate) fn segment_visibility_error<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    reso: &PathRes<'db>,
+    assoc_trait_nameable: bool,
+    from_scope: ScopeId<'db>,
+) -> Option<(PathId<'db>, Option<DynLazySpan<'db>>)> {
+    if path.is_self_ty(db) || assoc_trait_nameable {
+        return None;
+    }
+    (!reso.is_visible_from(db, from_scope)).then(|| (path, reso.name_span(db)))
 }
 
 /// Like [`resolve_path_with_minter`], and `observer` sees each segment's
 /// resolution, in order, before the next segment is resolved from it. It may
 /// replace the resolution, which the lowering context records as resolved.
+/// `assoc_trait_nameable` is `true` when the segment resolved to a concrete
+/// associated type through a declaring trait that can be named by a plain path
+/// from `scope`.
 pub(crate) fn resolve_path_with_observer_and_minter<'db, F>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
@@ -909,7 +937,7 @@ pub(crate) fn resolve_path_with_observer_and_minter<'db, F>(
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>>
 where
-    F: FnMut(PathId<'db>, &mut PathRes<'db>),
+    F: FnMut(PathId<'db>, &mut PathRes<'db>, bool),
 {
     resolve_path_impl(
         db,
@@ -918,8 +946,9 @@ where
         assumptions,
         resolve_tail_as_value,
         true,
-        &mut |path, res: &mut PathRes<'db>| {
-            observer(path, res);
+        true,
+        &mut |path, res: &mut PathRes<'db>, assoc_trait_nameable| {
+            observer(path, res, assoc_trait_nameable);
             lowering_cx.record_resolution(path, res);
         },
         lowering_cx,
@@ -1016,7 +1045,7 @@ where
         scope,
         assumptions,
         false,
-        &mut |path, res: &mut PathRes<'db>| observer(path, res),
+        &mut |path, res: &mut PathRes<'db>, _| observer(path, res),
         lowering_cx,
     )
 }
@@ -1044,8 +1073,9 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
     position: TypePosition,
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
-    let mut observer =
-        |path: PathId<'db>, res: &mut PathRes<'db>| lowering_cx.record_resolution(path, res);
+    let mut observer = |path: PathId<'db>, res: &mut PathRes<'db>, _| {
+        lowering_cx.record_resolution(path, res);
+    };
     let parent_res = path
         .parent(db)
         .map(|parent| {
@@ -1054,6 +1084,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
                 parent,
                 scope,
                 assumptions,
+                false,
                 false,
                 false,
                 &mut observer,
@@ -1072,6 +1103,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
             true,
             lowering_cx,
             decided_by_value,
+            None,
         )
         .inspect(|res| lowering_cx.record_resolution(path, res))
     };
@@ -1286,11 +1318,12 @@ fn resolve_path_impl<'db, F>(
     assumptions: PredicateListId<'db>,
     resolve_tail_as_value: bool,
     is_tail: bool,
+    track_assoc_trait: bool,
     observer: &mut F,
     lowering_cx: &LoweringContext<'db>,
 ) -> PathResolutionResult<'db, PathRes<'db>>
 where
-    F: FnMut(PathId<'db>, &mut PathRes<'db>),
+    F: FnMut(PathId<'db>, &mut PathRes<'db>, bool),
 {
     let parent_res = path
         .parent(db)
@@ -1302,11 +1335,13 @@ where
                 assumptions,
                 resolve_tail_as_value,
                 false,
+                track_assoc_trait,
                 observer,
                 lowering_cx,
             )
         })
         .transpose()?;
+    let mut assoc_trait_nameable = false;
     let mut res = resolve_segment(
         db,
         path,
@@ -1317,8 +1352,9 @@ where
         is_tail,
         lowering_cx,
         &mut false,
+        track_assoc_trait.then_some(&mut assoc_trait_nameable),
     )?;
-    observer(path, &mut res);
+    observer(path, &mut res, assoc_trait_nameable);
     Ok(res)
 }
 
@@ -1336,6 +1372,7 @@ fn resolve_segment<'db>(
     is_tail: bool,
     lowering_cx: &LoweringContext<'db>,
     decided_by_value: &mut bool,
+    assoc_trait_nameable: Option<&mut bool>,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
     if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
         if path.parent(db).is_some() {
@@ -1649,7 +1686,7 @@ fn resolve_segment<'db>(
             let seg_args =
                 lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
             let evidence = assoc_ty_candidate_evidence(db, ty, assumptions);
-            let mut dedup: IndexMap<TyId<'db>, (TraitInstId<'db>, TyId<'db>, TyId<'db>)> =
+            let mut dedup: IndexMap<TyId<'db>, (TraitInstId<'db>, TyId<'db>, TyId<'db>, bool)> =
                 IndexMap::new();
             for (inst, ty_candidate) in assoc_tys.iter().copied() {
                 // A concrete type's associated shape is its projection, as
@@ -1697,20 +1734,40 @@ fn resolve_segment<'db>(
                     None => applied,
                 };
                 let norm = normalize_ty(db, candidate_ty, scope, evidence);
-                dedup.entry(norm).or_insert((inst, applied, norm));
+                if assoc_trait_nameable.is_some() {
+                    let needs_check = dedup.get(&norm).is_none_or(|existing| !existing.3);
+                    if needs_check {
+                        let nameable =
+                            is_scope_nameable_by_plain_path(db, inst.def(db).scope(), scope);
+                        match dedup.get_mut(&norm) {
+                            Some(existing) if nameable => {
+                                existing.3 = true;
+                            }
+                            Some(_) => {}
+                            None => {
+                                dedup.insert(norm, (inst, applied, norm, nameable));
+                            }
+                        }
+                    }
+                } else {
+                    dedup.entry(norm).or_insert((inst, applied, norm, false));
+                }
             }
 
             match dedup.len() {
                 0 => unreachable!(),
                 1 => {
-                    let (_, (_, original_ty, _)) = dedup.first().unwrap();
+                    let (_, (_, original_ty, _, nameable)) = dedup.first().unwrap();
+                    if let Some(assoc_trait_nameable) = assoc_trait_nameable {
+                        *assoc_trait_nameable = *nameable;
+                    }
                     return Ok(PathRes::Ty(*original_ty));
                 }
                 _ => {
                     // Build candidate list from deduped set for diagnostics
                     let candidates = dedup
                         .into_iter()
-                        .map(|(_norm, (inst, _, candidate_ty))| (inst, candidate_ty))
+                        .map(|(_norm, (inst, _, candidate_ty, _))| (inst, candidate_ty))
                         .collect();
                     return Err(PathResError::new(
                         PathResErrorKind::AmbiguousAssociatedType {

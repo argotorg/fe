@@ -17,7 +17,7 @@ use crate::analysis::{
         ExpectedPathKind, NameResKind, PathRes, PathResErrorKind, diagnostics::PathResDiag,
         resolve_path_with_minter, resolve_path_with_observer_and_minter,
         resolve_trait_path_definition, resolve_trait_path_with_observer_and_minter,
-        resolve_type_path_definition, trait_arg_path_diag,
+        resolve_type_path_definition, segment_visibility_error, trait_arg_path_diag,
     },
     ty::visitor::{TyVisitor, walk_ty},
 };
@@ -555,14 +555,19 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
                     // position.
                     let scope = ctxt.scope();
                     let mut invisible = None;
-                    let mut check_visibility = |path: PathId<'db>, reso: &mut PathRes<'db>| {
-                        if invisible.is_some() {
-                            return;
-                        }
-                        if !reso.is_visible_from(self.db, scope) {
-                            invisible = Some((path, reso.name_span(self.db)));
-                        }
-                    };
+                    let mut check_visibility =
+                        |path: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
+                            if invisible.is_some() {
+                                return;
+                            }
+                            invisible = segment_visibility_error(
+                                self.db,
+                                path,
+                                reso,
+                                assoc_trait_nameable,
+                                scope,
+                            );
+                        };
 
                     let resolved = resolve_path_with_observer_and_minter(
                         self.db,
@@ -693,13 +698,13 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
         let path_span = ctxt.span().unwrap();
 
         let mut invisible = None;
-        let mut check_visibility = |path: PathId<'db>, reso: &mut PathRes<'db>| {
+        let mut check_visibility = |path: PathId<'db>,
+                                    reso: &mut PathRes<'db>,
+                                    assoc_trait_nameable| {
             if invisible.is_some() {
                 return;
             }
-            if !reso.is_visible_from(self.db, scope) {
-                invisible = Some((path, reso.name_span(self.db)));
-            }
+            invisible = segment_visibility_error(self.db, path, reso, assoc_trait_nameable, scope);
         };
 
         let resolved = resolve_path_with_observer_and_minter(

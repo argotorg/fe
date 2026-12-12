@@ -15,7 +15,7 @@ use crate::{
         HirAnalysisDb,
         name_resolution::{
             ExpectedPathKind, PathRes, PathResError, diagnostics::PathResDiag, resolve_path,
-            resolve_path_with_observer_and_minter,
+            resolve_path_with_observer_and_minter, segment_visibility_error,
         },
         semantic::{
             ConstUsePolicy, EvalOutcome, GenericSubst, SemConstScalar, SemConstValue,
@@ -473,13 +473,12 @@ fn resolve_recv_path<'db>(
     let scope = contract.scope();
     let mut invisible = None;
     let mut requirements = PathRequirements::default();
-    let mut observe_segment = |segment: PathId<'db>, reso: &mut PathRes<'db>| {
+    let mut observe_segment = |segment: PathId<'db>,
+                               reso: &mut PathRes<'db>,
+                               assoc_trait_nameable| {
         requirements.add(db, reso);
-        if invisible.is_none()
-            && segment.segment_index(db) >= offset
-            && !reso.is_visible_from(db, scope)
-        {
-            invisible = Some((segment, reso.name_span(db)));
+        if invisible.is_none() && segment.segment_index(db) >= offset {
+            invisible = segment_visibility_error(db, segment, reso, assoc_trait_nameable, scope);
         }
     };
     let res = resolve_path_with_observer_and_minter(
