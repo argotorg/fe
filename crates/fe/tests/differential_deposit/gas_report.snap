@@ -5,13 +5,13 @@ expression: report
 bytecode size
 path         fe-O2        sol     sol-IR   fe vs sol-IR
 -----------------------------------------------------------
-init          2320       4819       3082  -762 (-24.7%)
-runtime       2242       4445       2844  -602 (-21.2%)
+init          2293       4819       3082  -789 (-25.6%)
+runtime       2215       4445       2844  -629 (-22.1%)
 
 deployment gas
 path        fe-O2        sol     sol-IR      fe vs sol-IR
 -------------------------------------------------------------
-deploy    1238057    1738847    1379411  -141354 (-10.2%)
+deploy    1232229    1738847    1379411  -147182 (-10.7%)
 
 call gas
 path                            fe-O2        sol     sol-IR    fe vs sol-IR
@@ -20,14 +20,14 @@ supportsInterface(erc165)       21600      21603      21600      +0 (+0.0%)
 supportsInterface(deposit)      21600      21641      21600      +0 (+0.0%)
 supportsInterface(unknown)      21600      21641      21600      +0 (+0.0%)
 get_deposit_root(empty)        102304     117558     109178   -6874 (-6.3%)
-get_deposit_count(empty)        23505      24510      24099    -594 (-2.5%)
-deposit#0                       79356      84626      81089   -1733 (-2.1%)
+get_deposit_count(empty)        23487      24510      24099    -612 (-2.5%)
+deposit#0                       79337      84626      81089   -1752 (-2.2%)
 get_deposit_root(after#0)      102305     117570     109174   -6869 (-6.3%)
-get_deposit_count(after#0)      23505      24510      24099    -594 (-2.5%)
-deposit#1                       64700      70411      66629   -1929 (-2.9%)
+get_deposit_count(after#0)      23487      24510      24099    -612 (-2.5%)
+deposit#1                       64681      70411      66629   -1948 (-2.9%)
 get_deposit_root(after#1)      102305     117570     109174   -6869 (-6.3%)
-get_deposit_count(after#1)      23505      24510      24099    -594 (-2.5%)
-deposit#2                       45144      50414      46877   -1733 (-3.7%)
+get_deposit_count(after#1)      23487      24510      24099    -612 (-2.5%)
+deposit#2                       45125      50414      46877   -1752 (-3.7%)
 get_deposit_root(after#2)      102306     117582     109170   -6864 (-6.3%)
-get_deposit_count(after#2)      23505      24510      24099    -594 (-2.5%)
-TOTAL                          757240     838656     792487  -35247 (-4.4%)
+get_deposit_count(after#2)      23487      24510      24099    -612 (-2.5%)
+TOTAL                          757111     838656     792487  -35376 (-4.5%)
