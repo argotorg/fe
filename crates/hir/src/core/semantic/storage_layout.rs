@@ -1441,7 +1441,10 @@ fn call_pointer_in_state<'db>(
         }
         if matches!(
             ty.as_ptr(db),
-            Some((_, AddressSpace::Memory | AddressSpace::Calldata))
+            Some((
+                _,
+                AddressSpace::Memory | AddressSpace::Calldata | AddressSpace::Code
+            ))
         ) {
             return Some(ty);
         }

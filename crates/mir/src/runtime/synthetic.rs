@@ -1,11 +1,10 @@
 use common::compilation::Target;
 use cranelift_entity::EntityRef;
-use hir::analysis::semantic::{SemOrigin, SemanticInstance, trait_method_callee_key};
+use hir::analysis::semantic::SemOrigin;
 use hir::analysis::ty::AddressSpace;
 use hir::{
     analysis::ty::{
-        corelib::{resolve_core_trait, resolve_lib_type_path},
-        trait_def::TraitInstId,
+        corelib::resolve_lib_type_path,
         trait_resolution::PredicateListId,
         ty_check::LocalBinding,
         ty_def::{InvalidCause, TyId},
@@ -48,7 +47,6 @@ use crate::{
                 top_level_class_for_ty_in_env,
             },
         },
-        package::runtime_instance_for_semantic,
     },
 };
 
@@ -491,21 +489,10 @@ impl<'db> SyntheticBodyBuilder<'db> {
             self.blocks[revert_bb.index()].terminator = RTerminator::RevertEmpty;
             cont_bb = decode_bb;
             let tail_len = self.push_binary_word(decode_bb, ArithBinOp::Sub, code_size, self_len);
-            let tail_ptr = self.push_malloc_bytes(decode_bb, tail_len);
-            self.push_side_effect_builtin(
-                decode_bb,
-                RuntimeBuiltin::CodeCopy {
-                    dst: tail_ptr,
-                    offset: self_len,
-                    len: tail_len,
-                },
-            );
-            let input =
-                self.push_memory_span_value(decode_bb, plan.contract.scope(), tail_ptr, tail_len);
-            let decoder_new =
-                resolve_sol_decoder_new(self.db, plan.contract.scope()).expect("decoder_new");
-            let decoder = self.push_call_result(decode_bb, decoder_new, vec![]);
-            if let Some(decoded) = self.push_call(decode_bb, decode_fn, vec![decoder, input]) {
+            // The arguments are decoded from the code where they lie.
+            let input = self.push_code_args_value(decode_bb, plan.contract.scope(), self_len);
+            if let Some(decoded) = self.push_call(decode_bb, decode_fn, vec![input, zero, tail_len])
+            {
                 call_args.extend(self.extract_selected_tuple_fields(
                     decode_bb,
                     decoded,
@@ -1079,16 +1066,6 @@ impl<'db> SyntheticBodyBuilder<'db> {
         (callee, signature, args)
     }
 
-    fn push_call_result(
-        &mut self,
-        bb: RBlockId,
-        callee: RuntimeInstance<'db>,
-        args: Vec<RLocalId>,
-    ) -> RLocalId {
-        self.push_call(bb, callee, args)
-            .expect("synthetic helper call should produce a value")
-    }
-
     fn select_call_args(
         &mut self,
         callee: RuntimeInstance<'db>,
@@ -1408,21 +1385,21 @@ impl<'db> SyntheticBodyBuilder<'db> {
         dst
     }
 
-    fn push_memory_span_value(
+    /// A `std::evm::CodeArgs` of the running code's bytes from `base` on.
+    fn push_code_args_value(
         &mut self,
         bb: RBlockId,
         scope: hir::hir_def::scope_graph::ScopeId<'db>,
-        ptr: RLocalId,
-        len: RLocalId,
+        base: RLocalId,
     ) -> RLocalId {
-        let ty = memory_span_ty(self.db, scope).expect("MemSpan");
+        let ty = code_args_ty(self.db, scope).expect("CodeArgs");
         let class = top_level_class_for_ty_in_env(
             self.db,
             self.runtime_type_env(scope),
             ty,
             AddressSpace::Memory,
         )
-        .expect("memory bytes runtime class");
+        .expect("code args runtime class");
         let root = match &class {
             RuntimeClass::Ref { .. } => RuntimeLocalRoot::Ref(class.clone()),
             _ => RuntimeLocalRoot::Slot(class.clone()),
@@ -1434,33 +1411,26 @@ impl<'db> SyntheticBodyBuilder<'db> {
             | RuntimeClass::RawAddr { .. }
             | RuntimeClass::AggregateValue { .. } => PlaceRoot::Slot(local),
         };
-        let layout = class.aggregate_layout().expect("MemSpan aggregate layout");
+        let layout = class.aggregate_layout().expect("CodeArgs aggregate layout");
         let crate::runtime::Layout::Struct(layout) = layout.data(self.db) else {
-            panic!("MemSpan should lower as a struct layout");
+            panic!("CodeArgs should lower as a struct layout");
         };
-        let field_tys = ty.field_types(self.db);
-        let ptr = self.coerce_runtime_value(bb, ptr, &layout.fields[0], field_tys[0]);
-        let len = self.coerce_runtime_value(bb, len, &layout.fields[1], field_tys[1]);
+        assert_eq!(
+            layout.fields.len(),
+            1,
+            "CodeArgs should have a single base field"
+        );
+        let base =
+            self.coerce_runtime_value(bb, base, &layout.fields[0], ty.field_types(self.db)[0]);
         self.push_stmt(
             bb,
             RStmt::Store {
                 dst: RuntimePlace {
-                    root: root.clone(),
+                    root,
                     path: vec![PlaceElem::Field(hir::analysis::semantic::FieldIndex(0))]
                         .into_boxed_slice(),
                 },
-                src: ptr,
-            },
-        );
-        self.push_stmt(
-            bb,
-            RStmt::Store {
-                dst: RuntimePlace {
-                    root: root.clone(),
-                    path: vec![PlaceElem::Field(hir::analysis::semantic::FieldIndex(1))]
-                        .into_boxed_slice(),
-                },
-                src: len,
+                src: base,
             },
         );
         local
@@ -1659,32 +1629,11 @@ pub(crate) fn uint_scalar(bits: u16, value: u64) -> ConstScalar {
     }
 }
 
-fn resolve_sol_decoder_new<'db>(
-    db: &'db dyn MirDb,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-) -> Option<RuntimeInstance<'db>> {
-    let abi_ty = sol_abi_ty(db, scope)?;
-    let abi_trait = resolve_core_trait(db, scope, &["abi", "Abi"])?;
-    let inst = TraitInstId::new_simple(db, abi_trait, vec![abi_ty]);
-    let key = trait_method_callee_key(db, scope, inst, "decoder_new", &[]).ok()?;
-    Some(runtime_instance_for_semantic(
-        db,
-        SemanticInstance::new(db, key),
-    ))
-}
-
-fn sol_abi_ty<'db>(
+fn code_args_ty<'db>(
     db: &'db dyn MirDb,
     scope: hir::hir_def::scope_graph::ScopeId<'db>,
 ) -> Option<TyId<'db>> {
-    resolve_lib_type_path(db, scope, "std::abi::Sol")
-}
-
-fn memory_span_ty<'db>(
-    db: &'db dyn MirDb,
-    scope: hir::hir_def::scope_graph::ScopeId<'db>,
-) -> Option<TyId<'db>> {
-    resolve_lib_type_path(db, scope, "core::ptr::MemSpan")
+    resolve_lib_type_path(db, scope, "std::evm::CodeArgs")
 }
 
 #[cfg(test)]
@@ -1930,6 +1879,61 @@ pub contract NarrowImmutable {
         assert!(
             zeroed_immut,
             "contract init ABI must zero-initialize the immutable buffer right after malloc: {body:#?}"
+        );
+    }
+
+    #[test]
+    fn contract_init_abi_reads_arguments_from_code() {
+        let mut db = DriverDataBase::default();
+        let file_url =
+            Url::parse("file:///contract_init_abi_reads_arguments_from_code.fe").unwrap();
+        let file = db.workspace().touch(
+            &mut db,
+            file_url,
+            Some(
+                r#"
+pub contract Store {
+    mut stored: u256
+
+    init(initial: u256) uses (mut stored) {
+        stored = initial
+    }
+}
+"#
+                .to_string(),
+            ),
+        );
+        let top_mod = db.top_mod(file);
+        let package = build_runtime_package(&db, top_mod).expect("runtime package should build");
+        let init_abi = package
+            .functions(&db)
+            .iter()
+            .find(|function| {
+                matches!(
+                    function.owner(&db),
+                    RuntimeFunctionOwner::Synthetic(RuntimeSyntheticSpec::ContractInitAbi { .. })
+                )
+            })
+            .expect("missing contract init abi wrapper");
+        let body = init_abi.instance(&db).body(&db);
+        let copies = body
+            .blocks
+            .iter()
+            .flat_map(|block| &block.stmts)
+            .any(|stmt| {
+                matches!(
+                    stmt,
+                    RStmt::Assign {
+                        expr: RExpr::Builtin(
+                            RuntimeBuiltin::Malloc { .. } | RuntimeBuiltin::CodeCopy { .. }
+                        ),
+                        ..
+                    }
+                )
+            });
+        assert!(
+            !copies,
+            "the constructor arguments should be decoded from the code, not a copy: {body:#?}"
         );
     }
 }

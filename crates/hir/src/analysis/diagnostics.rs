@@ -2506,9 +2506,19 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
             ),
 
             Self::ContractFieldCallPointer { span, ty, pointer } => {
-                let space = match pointer.as_ptr(db) {
-                    Some((_, AddressSpace::Calldata)) => "calldata",
-                    _ => "memory",
+                let (space, note) = match pointer.as_ptr(db) {
+                    Some((_, AddressSpace::Calldata)) => (
+                        "calldata",
+                        "calldata lasts for one call, so a later one could not follow the pointer",
+                    ),
+                    Some((_, AddressSpace::Code)) => (
+                        "code",
+                        "code pointers depend on the executing bytecode, so a pointer created in init cannot be followed at runtime",
+                    ),
+                    _ => (
+                        "memory",
+                        "memory lasts for one call, so a later one could not follow the pointer",
+                    ),
                 };
                 let label = if ty == pointer {
                     format!("`{}` is a {space} pointer", ty.pretty_print(db))
@@ -2527,9 +2537,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                         message: label,
                         span: span.resolve(db),
                     }],
-                    notes: vec![format!(
-                        "{space} lasts for one call, so a later one could not follow the pointer"
-                    )],
+                    notes: vec![note.to_string()],
                     error_code,
                 }
             }
@@ -4993,6 +5001,9 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         }
                         MutabilityFix::Calldata => {
                             format!("`{name}` points into calldata, which is read-only")
+                        }
+                        MutabilityFix::Code => {
+                            format!("`{name}` points into code, which is read-only")
                         }
                     };
                     sub_diagnostics.push(SubDiagnostic {

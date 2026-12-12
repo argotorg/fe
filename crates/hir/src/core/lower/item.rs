@@ -110,14 +110,14 @@ const UNROLL_FORM: AttrForm = AttrForm::SingleArg {
 const BARE_FORM: AttrForm = AttrForm::Bare;
 const POINTER_FORM: AttrForm = AttrForm::SingleArg {
     allow_bare: false,
-    allowed_args: &["storage", "transient", "calldata"],
+    allowed_args: &["storage", "transient", "calldata", "code"],
 };
 
 const ARITHMETIC_EXPECTED: &str = "`#[arithmetic(checked)]` or `#[arithmetic(unchecked)]`";
 const INLINE_EXPECTED: &str = "`#[inline]`, `#[inline(always)]`, or `#[inline(never)]`";
 const MUST_USE_EXPECTED: &str = "`#[must_use]`";
-const POINTER_EXPECTED: &str =
-    "`#[pointer(storage)]`, `#[pointer(transient)]`, or `#[pointer(calldata)]`";
+const POINTER_EXPECTED: &str = "`#[pointer(storage)]`, `#[pointer(transient)]`, \
+     `#[pointer(calldata)]`, or `#[pointer(code)]`";
 
 const ARITHMETIC_TARGETS: &str = "functions and modules";
 const EVENT_TARGETS: &str = "structs";

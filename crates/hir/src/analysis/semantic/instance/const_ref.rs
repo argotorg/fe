@@ -561,9 +561,9 @@ fn lib_ty<'db>(
     resolve_lib_type_path(db, scope, path).ok_or(GeneratedCallError::MissingItem(path))
 }
 
-/// The `Decode::decode_payload` a contract's init decodes its arguments
-/// with, from the init code's tail in memory; `None` for an init without
-/// arguments.
+/// The `Decode::decode_from_bounded` a contract's init decodes its arguments
+/// with, from the init code's tail via `std::evm::CodeArgs`; `None` for an
+/// init without arguments.
 pub fn contract_init_decode_key<'db>(
     db: &'db dyn HirAnalysisDb,
     contract: Contract<'db>,
@@ -576,9 +576,8 @@ pub fn contract_init_decode_key<'db>(
     let decode = resolve_core_trait(db, scope, &["abi", "Decode"])
         .ok_or(GeneratedCallError::MissingItem("core::abi::Decode"))?;
     let inst = TraitInstId::new_simple(db, decode, vec![args, lib_ty(db, scope, "std::abi::Sol")?]);
-    let decoder = lib_ty(db, scope, "std::abi::sol::SolDecoder")?;
-    let input = lib_ty(db, scope, "core::ptr::MemSpan")?;
-    trait_method_callee_key(db, scope, inst, "decode_payload", &[decoder, input]).map(Some)
+    let input = lib_ty(db, scope, "std::evm::CodeArgs")?;
+    trait_method_callee_key(db, scope, inst, "decode_from_bounded", &[input]).map(Some)
 }
 
 /// The type a contract's recv `arm` reaches its host through: its first

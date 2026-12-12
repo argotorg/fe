@@ -1165,9 +1165,12 @@ impl<'db> TyChecker<'db> {
         }
 
         if *op == UnOp::Deref {
-            // Calldata is immutable input.
+            // Calldata and code are read-only spaces.
             if let Some((pointee, space)) = prop.ty.as_ptr(self.db) {
-                return ExprProp::new(pointee, space != AddressSpace::Calldata);
+                return ExprProp::new(
+                    pointee,
+                    !matches!(space, AddressSpace::Calldata | AddressSpace::Code),
+                );
             }
 
             let expected = TyId::ptr_to(self.db, self.fresh_ty());
@@ -5944,12 +5947,16 @@ impl<'db> TyChecker<'db> {
             return AssignLhsStatus::NonAssignable;
         }
 
-        if let Some(pointer) = self.calldata_pointer_of_place(lhs) {
+        if let Some((pointer, space)) = self.readonly_pointer_of_place(lhs) {
+            let fix = match space {
+                AddressSpace::Code => MutabilityFix::Code,
+                _ => MutabilityFix::Calldata,
+            };
             let binding = self.find_base_binding(pointer).map(|binding| {
                 (
                     binding.binding_name(&self.env),
                     binding.def_span(&self.env),
-                    MutabilityFix::Calldata,
+                    fix,
                 )
             });
             self.push_diag(BodyDiag::ImmutableAssignment {
@@ -6153,26 +6160,25 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    /// The calldata pointer whose pointee holds the place `expr` names.
-    fn calldata_pointer_of_place(&mut self, expr: ExprId) -> Option<ExprId> {
+    /// The read-only pointer (calldata or code) whose pointee holds the place `expr` names.
+    fn readonly_pointer_of_place(&mut self, expr: ExprId) -> Option<(ExprId, AddressSpace)> {
         let (base, deref) = match self.env.expr_data(expr) {
             Partial::Present(Expr::Un(inner, UnOp::Deref)) => (*inner, true),
             Partial::Present(Expr::Field(base, ..)) => (*base, false),
             Partial::Present(Expr::Bin(base, _, BinOp::Index)) => {
-                return self.calldata_pointer_of_place(*base);
+                return self.readonly_pointer_of_place(*base);
             }
             _ => return None,
         };
         let base_ty = self.env.typed_expr(base)?.ty;
-        if matches!(
-            self.normalize_ty(base_ty).as_ptr(self.db),
-            Some((_, AddressSpace::Calldata))
-        ) {
-            Some(base)
+        if let Some((_, space @ (AddressSpace::Calldata | AddressSpace::Code))) =
+            self.normalize_ty(base_ty).as_ptr(self.db)
+        {
+            Some((base, space))
         } else if deref {
             None
         } else {
-            self.calldata_pointer_of_place(base)
+            self.readonly_pointer_of_place(base)
         }
     }
 }

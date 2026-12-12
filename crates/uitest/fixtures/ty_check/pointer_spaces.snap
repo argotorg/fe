@@ -17,13 +17,30 @@ error[3-0065]: contract state cannot hold a memory pointer
    │
    = memory lasts for one call, so a later one could not follow the pointer
 
-error[8-0018]: left-hand side of assignment is immutable
-   ┌─ pointer_spaces.fe:28:9
+error[3-0065]: contract state cannot hold a code pointer
+   ┌─ pointer_spaces.fe:22:15
    │
-26 │ fn calldata(c: core::ptr::CalldataPtr<u256>) -> u256 {
+22 │     mut code: core::ptr::CodePtr<u256>,
+   │               ^^^^^^^^^^^^^^^^^^^^^^^^ `CodePtr<u256>` is a code pointer
+   │
+   = code pointers depend on the executing bytecode, so a pointer created in init cannot be followed at runtime
+
+error[8-0018]: left-hand side of assignment is immutable
+   ┌─ pointer_spaces.fe:29:9
+   │
+27 │ fn calldata(c: core::ptr::CalldataPtr<u256>) -> u256 {
    │             - `c` points into calldata, which is read-only
-27 │     unsafe {
-28 │         *c = 1
+28 │     unsafe {
+29 │         *c = 1
+   │         ^^ immutable assignment
+
+error[8-0018]: left-hand side of assignment is immutable
+   ┌─ pointer_spaces.fe:37:9
+   │
+35 │ fn code(c: core::ptr::CodePtr<u256>) -> u256 {
+   │         - `c` points into code, which is read-only
+36 │     unsafe {
+37 │         *c = 1
    │         ^^ immutable assignment
 
 error[8-0055]: invalid cast
@@ -59,10 +76,19 @@ error[8-0055]: invalid cast
    = a memory pointer converts only to and from its `usize` address, and a state pointer to and from its `u256` slot or offset
 
 error[8-0066]: mutable borrow requires a mutable place
-   ┌─ pointer_spaces.fe:39:15
+   ┌─ pointer_spaces.fe:48:15
    │
-37 │ fn provide_calldata(c: core::ptr::CalldataPtr<u256>) {
+46 │ fn provide_calldata(c: core::ptr::CalldataPtr<u256>) {
    │                     - `c` does not provide mutable access
-38 │     unsafe {
-39 │         with (mut *c) {
+47 │     unsafe {
+48 │         with (mut *c) {
+   │               ^^^^^^ cannot borrow as `mut`
+
+error[8-0066]: mutable borrow requires a mutable place
+   ┌─ pointer_spaces.fe:56:15
+   │
+54 │ fn provide_code(c: core::ptr::CodePtr<u256>) {
+   │                 - `c` does not provide mutable access
+55 │     unsafe {
+56 │         with (mut *c) {
    │               ^^^^^^ cannot borrow as `mut`

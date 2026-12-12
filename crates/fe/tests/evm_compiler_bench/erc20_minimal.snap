@@ -2,5 +2,5 @@
 source: crates/fe/tests/erc20_deployment.rs
 expression: report
 ---
-initcode bytes: 1013
+initcode bytes: 1003
 runtime bytes: 896

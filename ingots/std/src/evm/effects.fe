@@ -25,7 +25,7 @@ use ingot::evm::intrinsic::{
 }
 use ingot::abi::Sol
 use ingot::abi::sol::{decode_input_at, decode_output}
-use super::calldata::CallData
+use super::calldata::{CallData, CodeArgs}
 use super::contract_field_slot
 use super::panic::{PANIC_OVERFLOW, Panic}
 use super::units::{Timestamp, Wei}
@@ -1434,29 +1434,18 @@ impl Super for Evm {}
 
 impl ContractHost for Evm {
     type Input = CallData
-    type InitInput = MemSpan
+    type InitInput = CodeArgs
 
     fn input(self) -> Self::Input {
         CallData::new()
     }
 
     fn init_input<F>(mut self, _ runtime: F) -> ref Self::InitInput {
-        let offset = self.code_region_offset(runtime)
-        let len = self.code_region_len(runtime)
-        let args_offset = offset + len
-        let code_size = self.codesize()
-        if code_size < args_offset {
+        let args_offset = self.code_region_offset(runtime) + self.code_region_len(runtime)
+        if self.codesize() < args_offset {
             self.abort()
         }
-        let args_len = code_size - args_offset
-        var args = MemBuffer::new(args_len.downcast_unchecked())
-        self.codecopy(
-            dest: mut args,
-            dest_offset: 0,
-            src_offset: args_offset,
-            len: args_len,
-        )
-        args.span()
+        CodeArgs { base: args_offset }
     }
 
     fn create_contract<F>(mut self, _ runtime: F) -> ! {
