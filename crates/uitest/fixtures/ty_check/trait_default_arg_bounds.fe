@@ -1,0 +1,79 @@
+trait Gate {}
+impl Gate for u8 {}
+
+struct Box<T: Gate> {
+    t: T,
+}
+
+struct Open<T> {
+    t: T,
+}
+
+trait Tr<F: * -> *, X = F<bool>> {}
+trait TrSelf<X = Box<Self>>: Gate {}
+trait TrTupleSelf<F: * -> *, X = (F<bool>, Self)> {}
+trait TrDefaultSelf<F: * -> *, X = F<Self>> {}
+struct Pair<A: Gate, B: Gate> {
+    a: A,
+    b: B,
+}
+struct OpenPair<A, B> {
+    a: A,
+    b: B,
+}
+trait TrPairSelf<F: * -> * -> *, X = F<bool, Self>>: Gate {}
+
+struct S {}
+
+// Defaulted `X = F<bool>` completes to `Box<bool>`, violating `bool: Gate`.
+impl Tr<Box> for S {}
+
+fn bad_param<T: Tr<Box>>() {}
+
+fn bad_where<T>()
+where
+    T: Tr<Box>,
+{
+}
+
+trait BadSuper: Tr<Box> {}
+
+trait BadAssoc {
+    type A: Tr<Box>
+}
+
+fn bad_effect() uses (e: Tr<Box>) {}
+
+// Independent bounds inside Self-dependent defaults must still be checked.
+trait BadAssocTupleSelf {
+    type A: TrTupleSelf<Box>
+}
+
+fn bad_effect_tuple_self() uses (e: TrTupleSelf<Box>) {}
+
+trait BadWhereSelf
+where
+    Self: TrTupleSelf<Box>,
+{
+}
+
+trait BadAssocPairSelf {
+    type A: TrPairSelf<Pair>
+}
+
+trait BadAssocDefaultSelf {
+    type A: TrDefaultSelf<Box>
+}
+
+// Valid controls: satisfied default, explicit satisfied arg, and `Self`-dependent default
+// where `Self` is provided by the implementor / effect provider.
+impl Tr<Open> for S {}
+impl Tr<Box, Box<u8>> for S {}
+
+trait OkAssoc {
+    type A: TrSelf
+    type B: TrTupleSelf<Open>
+    type C: TrPairSelf<OpenPair>
+}
+
+fn ok_effect() uses (f: TrTupleSelf<Open>, g: TrPairSelf<OpenPair>) {}

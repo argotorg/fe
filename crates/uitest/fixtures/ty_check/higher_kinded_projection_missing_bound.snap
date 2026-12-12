@@ -1,0 +1,22 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/higher_kinded_projection_missing_bound.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ higher_kinded_projection_missing_bound.fe:14:14
+   │
+14 │ fn f<T: Uses<<Missing as Family>::F>>() {}
+   │              ^^^^^^^^^^^^^^^^^^^^^^ `Missing` doesn't implement `Family`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ higher_kinded_projection_missing_bound.fe:16:15
+   │
+16 │ fn h(_: Boxed<<Missing as Family>::F>) {}
+   │               ^^^^^^^^^^^^^^^^^^^^^^ `Missing` doesn't implement `Family`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ higher_kinded_projection_missing_bound.fe:19:18
+   │
+19 │     let _: Boxed<<Missing as Family>::F> = unsafe { todo() }
+   │                  ^^^^^^^^^^^^^^^^^^^^^^ `Missing` doesn't implement `Family`

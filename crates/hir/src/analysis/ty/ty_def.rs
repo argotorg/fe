@@ -43,12 +43,7 @@ use crate::analysis::{
     HirAnalysisDb,
     name_resolution::PathRes,
     semantic::{SemanticDiagnosticId, int_const},
-    ty::{
-        adt_def::AdtRef,
-        provider::AddressSpace,
-        trait_resolution::{TraitSolveCx, check_ty_wf},
-        ty_error::emit_invalid_ty_error,
-    },
+    ty::{adt_def::AdtRef, provider::AddressSpace, ty_error::emit_invalid_ty_error},
 };
 use crate::hir_def::CallableDef;
 
@@ -976,16 +971,6 @@ impl<'db> TyId<'db> {
         span: DynLazySpan<'db>,
     ) -> Option<TyDiagCollection<'db>> {
         emit_invalid_ty_error(db, self, span)
-    }
-
-    pub(super) fn emit_wf_diag(
-        self,
-        db: &'db dyn HirAnalysisDb,
-        solve_cx: TraitSolveCx<'db>,
-        assumptions: PredicateListId<'db>,
-        span: DynLazySpan<'db>,
-    ) -> Option<TyDiagCollection<'db>> {
-        check_ty_wf(db, solve_cx.with_assumptions(assumptions), self).diag(span, true)
     }
 
     pub(super) fn ty_var(

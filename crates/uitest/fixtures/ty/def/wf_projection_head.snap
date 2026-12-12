@@ -11,10 +11,10 @@ error[6-0003]: trait bound is not satisfied
    │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ wf_projection_head.fe:28:12
+   ┌─ wf_projection_head.fe:28:16
    │
 28 │ fn f1(_ x: own Apply<<X as Fft>::Out, Bad>) {}
-   │            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
+   │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
    ┌─ wf_projection_head.fe:29:16
@@ -23,10 +23,10 @@ error[6-0003]: trait bound is not satisfied
    │                ^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ wf_projection_head.fe:30:12
+   ┌─ wf_projection_head.fe:30:16
    │
 30 │ fn f2(_ x: own AlNeed<X>) {}
-   │            ^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
+   │                ^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
    ┌─ wf_projection_head.fe:31:17
@@ -35,10 +35,10 @@ error[6-0003]: trait bound is not satisfied
    │                 ^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ wf_projection_head.fe:32:13
+   ┌─ wf_projection_head.fe:32:17
    │
 32 │ fn f2u(_ x: own AlNeedUnqual<X>) {}
-   │             ^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
+   │                 ^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
    ┌─ wf_projection_head.fe:33:16
@@ -47,16 +47,22 @@ error[6-0003]: trait bound is not satisfied
    │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ wf_projection_head.fe:34:12
+   ┌─ wf_projection_head.fe:34:16
    │
 34 │ fn f3(_ x: own Apply<<Y as Fft>::Out, Bad>) {}
-   │            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
+   │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ wf_projection_head.fe:36:12
+   ┌─ wf_projection_head.fe:35:15
+   │
+35 │ struct S4<T = Apply<<X as Fft>::Out, Bad>> { t: T }
+   │               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ wf_projection_head.fe:36:16
    │
 36 │ fn f4(_ x: own S4) {}
-   │            ^^^^^^ `Bad` doesn't implement `Marker`
+   │                ^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
    ┌─ wf_projection_head.fe:37:13
@@ -77,10 +83,10 @@ error[6-0003]: trait bound is not satisfied
    │               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ wf_projection_head.fe:42:20
+   ┌─ wf_projection_head.fe:42:21
    │
 42 │ struct S_wrap { f: (Apply<<X as Fft>::Out, Bad>, u8) }
-   │                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
+   │                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
    ┌─ wf_projection_head.fe:49:21
@@ -89,10 +95,10 @@ error[6-0003]: trait bound is not satisfied
    │                     ^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ wf_projection_head.fe:50:19
+   ┌─ wf_projection_head.fe:50:23
    │
 50 │ fn two_hop_f(_ x: own <Wrap<X> as WrapTr>::Out) {}
-   │                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
+   │                       ^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
    ┌─ wf_projection_head.fe:68:18
@@ -101,10 +107,10 @@ error[6-0003]: trait bound is not satisfied
    │                  ^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ wf_projection_head.fe:69:15
+   ┌─ wf_projection_head.fe:69:19
    │
 69 │ fn def_f(_ x: own <DefW as DefTr<X>>::Out) {}
-   │               ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
+   │                   ^^^^^^^^^^^^^^^^^^^^^^^ `Bad` doesn't implement `Marker`
 
 error[6-0003]: trait bound is not satisfied
    ┌─ wf_projection_head.fe:85:48
@@ -119,7 +125,7 @@ error[6-0003]: trait bound is not satisfied
    │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Pair<Bad2>` doesn't implement `M2`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ wf_projection_head.fe:87:20
+   ┌─ wf_projection_head.fe:87:24
    │
 87 │ fn diff_use_f(_ x: own <Wrap2<Good1, Bad2> as DiffTr>::Out) {}
-   │                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Pair<Bad2>` doesn't implement `M2`
+   │                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Pair<Bad2>` doesn't implement `M2`
