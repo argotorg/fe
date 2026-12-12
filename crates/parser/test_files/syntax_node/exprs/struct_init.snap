@@ -3,7 +3,7 @@ source: crates/parser/tests/syntax_node.rs
 expression: node
 input_file: crates/parser/test_files/syntax_node/exprs/struct_init.fe
 ---
-Root@0..40
+Root@0..85
   RecordInitExpr@0..13
     Path@0..6
       PathSegment@0..6
@@ -56,3 +56,52 @@ Root@0..40
     RecordFieldList@38..40
       LBrace@38..39 "{"
       RBrace@39..40 "}"
+  Newline@40..41 "\n"
+  RecordInitExpr@41..54
+    Path@41..46
+      PathSegment@41..46
+        Ident@41..46 "Point"
+    WhiteSpace@46..47 " "
+    RecordFieldList@47..54
+      LBrace@47..48 "{"
+      RecordField@48..53
+        Ident@48..49 "x"
+        WhiteSpace@49..50 " "
+        Colon@50..51 ":"
+        WhiteSpace@51..52 " "
+        PathExpr@52..53
+          Path@52..53
+            PathSegment@52..53
+              Ident@52..53 "n"
+      RBrace@53..54 "}"
+  Newline@54..55 "\n"
+  RecordInitExpr@55..85
+    Path@55..60
+      PathSegment@55..60
+        Ident@55..60 "Point"
+    WhiteSpace@60..61 " "
+    RecordFieldList@61..85
+      LBrace@61..62 "{"
+      Newline@62..63 "\n"
+      WhiteSpace@63..67 "    "
+      RecordField@67..72
+        Ident@67..68 "x"
+        WhiteSpace@68..69 " "
+        Colon@69..70 ":"
+        WhiteSpace@70..71 " "
+        LitExpr@71..72
+          Lit@71..72
+            Int@71..72 "1"
+      Comma@72..73 ","
+      Newline@73..74 "\n"
+      WhiteSpace@74..78 "    "
+      RecordField@78..82
+        Ident@78..79 "y"
+        Colon@79..80 ":"
+        WhiteSpace@80..81 " "
+        LitExpr@81..82
+          Lit@81..82
+            Int@81..82 "2"
+      Comma@82..83 ","
+      Newline@83..84 "\n"
+      RBrace@84..85 "}"
