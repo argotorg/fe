@@ -2495,6 +2495,7 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
             symtab: Default::default(),
             observability: Some(test_embed_observability(0, &[])),
             lowering: None,
+            geas: None,
         };
         let symbol_id = SymbolId::Embed(EmbedSymbol::from("embedded".to_string()));
         let err = required_embed_symbol(&section_artifact, &symbol_id, &embed_key, "embedded")
@@ -2542,6 +2543,7 @@ pub fn replace(_ ptr: *u8, _ value: u32) -> u32 {
             symtab,
             observability: Some(test_embed_observability(4, &[])),
             lowering: None,
+            geas: None,
         };
         let err = required_embed_symbol_at(
             &artifact,

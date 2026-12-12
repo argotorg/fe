@@ -604,3 +604,112 @@ fn maybe_mut_bodies_share_callees(fixture: Fixture<&str>) {
         "both bodies of `slot` should call one instance of `note`:\n{ir}"
     );
 }
+
+#[test]
+fn unroll_hints_control_sonatina_loop_unrolling() {
+    let source = r#"
+msg LoopMsg {
+    #[selector = 0x01]
+    Unrolled { x: u256 } -> u256,
+    #[selector = 0x02]
+    KeptRolled { x: u256 } -> u256,
+    #[selector = 0x03]
+    AutoUnrolled { x: u256 } -> u256,
+}
+
+pub contract LoopProbe {
+    recv LoopMsg {
+        Unrolled { x } -> u256 {
+            unrolled(x)
+        }
+        KeptRolled { x } -> u256 {
+            kept_rolled(x)
+        }
+        AutoUnrolled { x } -> u256 {
+            auto_unrolled(x)
+        }
+    }
+}
+
+#[inline(never)]
+fn unrolled(_ x: u256) -> u256 {
+    let mut acc: u256 = x
+    #[unroll]
+    for i in 0..5 {
+        if (acc & 1) == 0 {
+            acc = acc ^ (i as u256)
+        } else {
+            acc = acc + 3
+        }
+    }
+    acc
+}
+
+#[inline(never)]
+fn kept_rolled(_ x: u256) -> u256 {
+    let mut acc: u256 = x
+    #[unroll(never)]
+    for i in 0..3 {
+        acc = acc ^ (i as u256)
+    }
+    acc
+}
+
+#[inline(never)]
+fn auto_unrolled(_ x: u256) -> u256 {
+    let mut acc: u256 = x
+    for i in 0..3 {
+        acc = acc ^ (i as u256)
+    }
+    acc
+}
+"#;
+    let mut db = DriverDataBase::default();
+    let file_url = Url::parse("file:///unroll_hints_test.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, file_url, Some(source.to_string()));
+    let top_mod = db.top_mod(file);
+    let ir = emit_module_sonatina_ir_optimized(&db, top_mod, OptLevel::O2, None)
+        .expect("optimized Sonatina IR should emit");
+
+    let mut sections = ir.split("\nfunc ");
+    let _ = sections.next();
+    let mut unrolled_body = None;
+    let mut kept_rolled_body = None;
+    let mut auto_unrolled_body = None;
+    for sec in sections {
+        let header = sec.lines().next().unwrap_or("");
+        if header.contains("%unrolled(") {
+            unrolled_body = Some(sec);
+        } else if header.contains("%kept_rolled(") {
+            kept_rolled_body = Some(sec);
+        } else if header.contains("%auto_unrolled(") {
+            auto_unrolled_body = Some(sec);
+        }
+    }
+    let unrolled_body = unrolled_body.unwrap_or_else(|| panic!("missing unrolled fn:\n{ir}"));
+    let kept_rolled_body =
+        kept_rolled_body.unwrap_or_else(|| panic!("missing kept_rolled fn:\n{ir}"));
+    let auto_unrolled_body =
+        auto_unrolled_body.unwrap_or_else(|| panic!("missing auto_unrolled fn:\n{ir}"));
+
+    // `unrolled` has internal branches (`if`) so only the hinted generalized
+    // unroller handles it; its loop induction variable (`= lt ... 5.i256`)
+    // should be completely gone.
+    assert!(
+        !unrolled_body.contains(" = lt ") && !unrolled_body.contains(" 5.i256"),
+        "expected #[unroll] loop to be fully unrolled:\n{unrolled_body}"
+    );
+    // The unannotated control loop (`auto_unrolled`) proves the tiny 3-trip
+    // loop normally auto-unrolls, while `#[unroll(never)]` (`kept_rolled`)
+    // keeps its loop backedge intact.
+    assert!(
+        !auto_unrolled_body.contains("phi "),
+        "expected unannotated 3-trip loop to auto-unroll:\n{auto_unrolled_body}"
+    );
+    assert!(
+        kept_rolled_body.contains("phi "),
+        "expected #[unroll(never)] loop to stay rolled:\n{kept_rolled_body}"
+    );
+}

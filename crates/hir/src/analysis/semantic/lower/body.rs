@@ -145,6 +145,7 @@ pub(crate) fn lower_to_smir_with_call_sites<'a, 'db>(
                     origin: SemOrigin::Body(template_owner),
                     kind: STerminatorKind::Return(None),
                 },
+                unroll_hint: None,
             }],
             unsafe_splits: Vec::new(),
         };
@@ -284,6 +285,7 @@ pub(super) struct SmirLowerCtxt<'a, 'db> {
 pub(super) struct BlockState<'db> {
     pub(super) stmts: Vec<SStmt<'db>>,
     pub(super) terminator: Option<STerminator<'db>>,
+    pub(super) unroll_hint: Option<bool>,
     reach: BlockReach,
 }
 
@@ -422,6 +424,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     origin: SemOrigin::Body(self.template_owner),
                     kind: STerminatorKind::Return(None),
                 }),
+                unroll_hint: block.unroll_hint,
             })
             .collect();
 
@@ -608,6 +611,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         self.blocks.push(BlockState {
             stmts: Vec::new(),
             terminator: None,
+            unroll_hint: None,
             reach: if self.blocks.is_empty() {
                 BlockReach::Reached
             } else {
@@ -2941,7 +2945,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             }
             Stmt::While(cond, body_expr) => self.lower_loop(Some(*cond), *body_expr),
             Stmt::Loop(body_expr) => self.lower_loop(None, *body_expr),
-            Stmt::For(pat, _, body_expr, _) => self.lower_for(stmt, *pat, *body_expr),
+            Stmt::For(pat, _, body_expr, unroll) => self.lower_for(stmt, *pat, *body_expr, *unroll),
             Stmt::Continue => {
                 let is_reachable = !self.is_terminated(self.current);
                 let scope = self.loop_stack.last_mut().expect("continue outside loop");
@@ -3094,7 +3098,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// test the state again: a body over copied items may change the base,
     /// and `produce` the producer, so `next` accepts a state that may name no
     /// element by now, and the header tests what it returns.
-    fn lower_for(&mut self, stmt: StmtId, pat: PatId, body_expr: ExprId) {
+    fn lower_for(
+        &mut self,
+        stmt: StmtId,
+        pat: PatId,
+        body_expr: ExprId,
+        unroll_hint: Option<bool>,
+    ) {
         let sites = self
             .for_loop_call_sites
             .get(stmt.index())
@@ -3167,6 +3177,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         let shape = &plan.shape;
         let state = self.alloc_temp(plan.state_ty);
         let header_bb = self.new_block();
+        self.blocks[header_bb.index()].unroll_hint = unroll_hint;
         let body_bb = self.new_block();
         let latch_bb = self.new_block();
         let exit_bb = self.new_block();

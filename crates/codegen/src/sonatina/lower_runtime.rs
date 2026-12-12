@@ -1642,7 +1642,21 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         let reachable_blocks = compute_reachable_blocks(&body);
         let block_map = reachable_blocks
             .iter()
-            .map(|reachable| reachable.then(|| fb.append_block()))
+            .enumerate()
+            .map(|(idx, &reachable)| {
+                reachable.then(|| {
+                    let block = fb.append_block();
+                    if let Some(unroll) = body.blocks[idx].unroll_hint {
+                        let hint = if unroll {
+                            sonatina_ir::LoopUnrollHint::Always
+                        } else {
+                            sonatina_ir::LoopUnrollHint::Never
+                        };
+                        fb.func.set_loop_unroll_hint(block, hint);
+                    }
+                    block
+                })
+            })
             .collect::<Vec<_>>();
         let vars = body
             .locals

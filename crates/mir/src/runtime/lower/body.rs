@@ -650,9 +650,11 @@ impl<'db> RmirEmitter<'db> {
 
     fn finish(mut self) -> RuntimeBody<'db> {
         while self.blocks.len() < self.semantic_body.normalized.blocks.len() {
+            let idx = self.blocks.len();
             self.blocks.push(RBlock {
                 stmts: Vec::new(),
                 terminator: RTerminator::Return(None),
+                unroll_hint: self.semantic_body.normalized.blocks[idx].unroll_hint,
             });
             self.stmt_origins.push(Vec::new());
             self.terminator_origins.push(SemOrigin::Synthetic);
@@ -693,10 +695,15 @@ impl<'db> RmirEmitter<'db> {
     }
 
     fn lower_blocks(&mut self) {
-        self.blocks = (0..self.semantic_body.normalized.blocks.len())
-            .map(|_| RBlock {
+        self.blocks = self
+            .semantic_body
+            .normalized
+            .blocks
+            .iter()
+            .map(|block| RBlock {
                 stmts: Vec::new(),
                 terminator: RTerminator::Return(None),
+                unroll_hint: block.unroll_hint,
             })
             .collect();
         self.stmt_origins = vec![Vec::new(); self.semantic_body.normalized.blocks.len()];

@@ -345,6 +345,7 @@ impl<'db> Unwinder<'_, 'db> {
         self.body.blocks.push(RBlock {
             stmts: Vec::new(),
             terminator: RTerminator::Trap(TrapKind::Unreachable),
+            unroll_hint: None,
         });
         self.body.stmt_origins.push(Vec::new());
         self.body.terminator_origins.push(origin);

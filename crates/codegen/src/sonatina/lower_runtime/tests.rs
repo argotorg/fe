@@ -191,6 +191,7 @@ pub fn main() -> i32 {
     body.blocks = vec![RBlock {
         stmts,
         terminator: RTerminator::Return(Some(local(3))),
+        unroll_hint: None,
     }];
     let program: &dyn MirDb = &db;
     verify_runtime_body(&db, &program, &body).expect("valid raw address slot");
@@ -604,6 +605,7 @@ pub contract SlotContract {
         body.blocks = vec![RBlock {
             stmts,
             terminator: RTerminator::Return(Some(local(6))),
+            unroll_hint: None,
         }];
         let mut runtime = deploy_with_body(&db, package, target, body, opt, "SlotContract");
         let result = runtime
@@ -637,7 +639,13 @@ fn a_trapping_revert_drops_only_stores_into_its_own_allocations() {
             value: local(value),
         }),
     };
-    let start = |stmts, terminator| super::revert_payload_start(&RBlock { stmts, terminator });
+    let start = |stmts, terminator| {
+        super::revert_payload_start(&RBlock {
+            stmts,
+            terminator,
+            unroll_hint: None,
+        })
+    };
 
     // A payload written into a fresh allocation is not lowered.
     let payload = vec![constant(1), malloc(2, 1), mstore(3, 2, 1)];
@@ -785,6 +793,7 @@ pub contract C {
                 body.blocks = vec![RBlock {
                     stmts,
                     terminator: RTerminator::Return(Some(if write { value } else { read })),
+                    unroll_hint: None,
                 }];
                 let mut runtime = deploy_with_body(&db, package, target, body, opt, "C");
 

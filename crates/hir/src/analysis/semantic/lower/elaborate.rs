@@ -180,6 +180,7 @@ pub(super) fn elaborate_ends<'db>(
                 origin: SemOrigin::Synthetic,
                 kind: STerminatorKind::Goto(successor),
             },
+            unroll_hint: None,
         });
         *body.blocks[block].terminator.kind.successors_mut()[position] = edge;
     }
