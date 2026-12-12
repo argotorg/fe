@@ -1867,6 +1867,14 @@ pub enum InvalidCause<'db> {
     /// through a const payload or an associated type.
     ComputedTypeCycle,
 
+    /// Unfolding a recursive type fn reached an application that does not meet
+    /// one of its `where` conditions.
+    ComputedTypeRequirement {
+        application: TyId<'db>,
+        predicate: Body<'db>,
+        failure: crate::analysis::ty::ty_check::RequirementFailure<'db>,
+    },
+
     // TraitConstraintNotSat(PredicateId),
     ParseError,
 
@@ -2095,6 +2103,7 @@ impl InvalidCause<'_> {
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
             InvalidCause::ComputedTypeDefinitionInvalid => "ComputedTypeDefinitionInvalid".into(),
             InvalidCause::ComputedTypeCycle => "ComputedTypeCycle".into(),
+            InvalidCause::ComputedTypeRequirement { .. } => "ComputedTypeRequirement".into(),
         }
     }
 }

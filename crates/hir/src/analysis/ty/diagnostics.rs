@@ -964,6 +964,10 @@ pub enum BodyDiag<'db> {
         /// The failing type, when only inference gives it at `primary`, so
         /// that nothing written there shows it.
         inferred: Option<TyId<'db>>,
+        /// The application that computing the type at `primary` reaches and
+        /// that does not meet the condition, when it is not the type written
+        /// there.
+        unfolded: Option<TyId<'db>>,
     },
     StaticAssertFailed {
         primary: DynLazySpan<'db>,

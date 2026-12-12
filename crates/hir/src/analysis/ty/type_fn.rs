@@ -51,7 +51,10 @@ use super::{
     normalize::normalize_ty,
     trait_lower::TraitRefLowerError,
     trait_resolution::PredicateListId,
-    ty_check::written_type_bounds,
+    ty_check::{
+        EvaluationStop, RequirementFailure, StepCheck, type_fn_step, type_fn_step_var_blocked,
+        written_type_bounds,
+    },
     ty_def::{InvalidCause, PrimTy, ShapeCon, TyBase, TyData, TyFlags, TyId},
     ty_error::{check_written_ty, diag_from_invalid_cause},
     ty_lower::{collect_generic_params, lower_hir_ty, lower_hir_ty_deferred, lower_kind},
@@ -69,9 +72,9 @@ use crate::{
         visitor::{Visitor, VisitorCtxt, walk_generic_arg, walk_path, walk_type},
     },
     hir_def::{
-        ArithBinOp, BinOp, Body, Expr, GenericArg, GenericParam, GenericParamOwner, ImplTrait,
-        ItemKind, LitKind, Partial, PathId, Stmt, TopLevelMod, TraitRefId, TypeFnDef, TypeFnPat,
-        TypeId, TypeKind, WhereClauseOwner, scope_graph::ScopeId,
+        ArithBinOp, BinOp, Body, CompBinOp, Expr, GenericArg, GenericParam, GenericParamOwner,
+        ImplTrait, ItemKind, LitKind, Partial, PathId, Stmt, TopLevelMod, TraitRefId, TypeFnDef,
+        TypeFnPat, TypeId, TypeKind, WhereClauseOwner, scope_graph::ScopeId,
     },
     semantic::diagnostics::Diagnosable,
     span::{
@@ -162,7 +165,13 @@ pub(crate) fn head_var_blocked_computed_application<'db>(
     };
     let params = param_count(db, def);
     let subject = args[params - 1];
-    subject.has_var(db) && !subject.has_param(db)
+    if subject.has_param(db) {
+        return false;
+    }
+    if subject.has_var(db) {
+        return true;
+    }
+    type_fn_step_var_blocked(db, def, &args[..params])
 }
 
 /// Whether `ty` is headed by a full recursive type fn application (optionally
@@ -258,6 +267,8 @@ pub(crate) fn computed_type_failure_diag<'db>(
 ) -> Option<TyDiagCollection<'db>> {
     match cause {
         InvalidCause::ComputedTypeDefinitionInvalid => None,
+        // The requirement checks report an unmet condition.
+        InvalidCause::ComputedTypeRequirement { .. } => None,
         InvalidCause::ComputedTypeCycle => Some(TyLowerDiag::ComputedTypeCycle(span).into()),
         InvalidCause::TypeNormalizationLimit => {
             Some(TyLowerDiag::TypeNormalizationLimit(span).into())
@@ -619,6 +630,60 @@ pub(crate) struct DeclarationShape<'db> {
     pub(crate) diags: Vec<TyDiagCollection<'db>>,
 }
 
+/// The smallest subject value that `def`'s syntactic `where` conditions admit:
+/// the maximum lower bound from conditions of the form `N > k`, `N >= k`,
+/// `k < N`, or `k <= N` (allowing one level of braces). Every unfolding checks
+/// the conditions before it selects an arm, so no arm sees a subject below
+/// this floor. Other conditions give no floor, since definition checking
+/// evaluates nothing.
+fn subject_floor<'db>(db: &'db dyn HirAnalysisDb, def: TypeFnDef<'db>) -> BigUint {
+    let subject = def
+        .generic_params(db)
+        .data(db)
+        .last()
+        .and_then(|param| param.name().to_opt());
+    let names_subject = |body: Body<'db>, expr: crate::hir_def::ExprId| {
+        matches!(
+            expr.data(db, body).borrowed().to_opt(),
+            Some(Expr::Path(Partial::Present(path)))
+                if subject.is_some() && path.as_ident(db) == subject
+        )
+    };
+    let literal = |body: Body<'db>, expr: crate::hir_def::ExprId| match expr
+        .data(db, body)
+        .borrowed()
+        .to_opt()
+    {
+        Some(Expr::Lit(LitKind::Int(value))) => Some(value.data(db).clone()),
+        _ => None,
+    };
+    let mut floor = BigUint::from(0u32);
+    for &body in def.where_clause(db).const_predicates(db) {
+        let Some(Expr::Bin(lhs, rhs, BinOp::Comp(op))) = body_root(db, body) else {
+            continue;
+        };
+        let bound = if names_subject(body, lhs) {
+            literal(body, rhs).and_then(|k| match op {
+                CompBinOp::Gt => Some(k + 1u32),
+                CompBinOp::GtEq => Some(k),
+                _ => None,
+            })
+        } else if names_subject(body, rhs) {
+            literal(body, lhs).and_then(|k| match op {
+                CompBinOp::Lt => Some(k + 1u32),
+                CompBinOp::LtEq => Some(k),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        if let Some(bound) = bound {
+            floor = floor.max(bound);
+        }
+    }
+    floor
+}
+
 #[salsa::tracked(returns(ref))]
 pub(crate) fn declaration_shape<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -661,6 +726,8 @@ pub(crate) fn declaration_shape<'db>(
         ),
     }
 
+    // Const conditions are checked by `check_where_const_predicates` (ground) and
+    // at each unfolding step (`unfold_application`).
     let clause = def.where_clause(db);
     for (_, predicate) in clause.type_predicates(db) {
         let on_parameter = predicate.ty.to_opt().is_some_and(|ty| {
@@ -716,7 +783,7 @@ pub(crate) fn declaration_shape<'db>(
     }
 
     let lower_bounds = (diags.is_empty() && complete && ends_in_wildcard).then(|| {
-        let mut first_unmatched = BigUint::from(0u32);
+        let mut first_unmatched = subject_floor(db, def);
         while literals.contains(&first_unmatched) {
             first_unmatched += 1u32;
         }
@@ -1045,8 +1112,34 @@ pub(crate) fn unfold_application<'db>(
         ));
     };
 
+    // The conditions hold at this application's own arguments before any arm
+    // is selected, so an arm never runs for a subject the conditions refuse.
     let mut args = args.to_vec();
     args[params - 1] = TyId::const_ty(db, subject);
+    match type_fn_step(db, def, &args) {
+        StepCheck::Holds => {}
+        // The memoised step must not depend on the use site, so a step that
+        // reads a parameter is not taken.
+        StepCheck::Undecided => return None,
+        // A condition that needs the application being unfolded is the same
+        // cycle as a payload that needs its own value.
+        StepCheck::Fails(
+            _,
+            RequirementFailure::Recursive
+            | RequirementFailure::Evaluation(EvaluationStop::RecursiveConst),
+        ) => return Some(TyId::invalid(db, InvalidCause::ComputedTypeCycle)),
+        StepCheck::Fails(predicate, failure) => {
+            let application = TyId::foldl(db, TyId::type_fn(db, def), &args);
+            return Some(TyId::invalid(
+                db,
+                InvalidCause::ComputedTypeRequirement {
+                    application,
+                    predicate,
+                    failure,
+                },
+            ));
+        }
+    }
     let selected = def
         .arms(db)
         .iter()
@@ -1429,6 +1522,65 @@ fn symbolic<const N: usize>(x: own Tree<bool, 7, N>) -> Tree<bool, 7, N> { x }
                 assert_eq!(actual.matches("type mismatch").count(), 3, "{actual}");
             }
             assert_eq!(actual, checked("normalized.fe", &source));
+        }
+    }
+
+    #[test]
+    fn condition_floor_raises_wildcard_bounds() {
+        for (clause, patterns, expected) in [
+            ("N > 0", "1 => T, _ => T", vec![1u32, 2]),
+            ("N >= 3", "0 => T, _ => T", vec![0, 3]),
+            ("2 < N", "_ => T", vec![3]),
+            ("{ N > 0 }", "_ => T", vec![1]),
+            ("N > 0, N > 4", "_ => T", vec![5]),
+            ("N != 0", "_ => T", vec![0]),
+            ("O > 4", "_ => T", vec![0]),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            let source = format!(
+                "recursive type fn Tree<T, const O: usize, const N: usize>() -> (*) where {clause} {{ match N {{ {patterns} }} }}"
+            );
+            let file = db.new_stand_alone(Utf8PathBuf::from("floor.fe"), &source);
+            let shape = declaration_shape(&db, definition(&db, file));
+            assert!(shape.diags.is_empty(), "{source}\n{:?}", shape.diags);
+            assert_eq!(
+                shape.lower_bounds,
+                Some(expected.into_iter().map(BigUint::from).collect()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn conditions_bound_recursive_steps() {
+        let template = r#"
+recursive type fn Tree<T, const O: usize, const N: usize>() -> (*) where COND {
+    match N {
+        BASE
+        _ => STEP
+    }
+}
+"#;
+        const UNDERFLOW: &str = "the recursive subtraction may underflow in this arm";
+        for (condition, base, step, expected) in [
+            ("N > 0", "1 => T", "Tree<T, O, {N - 1}>", None),
+            ("N > 0", "", "Tree<T, O, {N / 2}>", None),
+            ("N > 1", "0 => T", "Tree<T, O, {N - 2}>", None),
+            ("N != 0", "1 => T", "Tree<T, O, {N - 1}>", Some(UNDERFLOW)),
+            ("O > 0", "1 => T", "Tree<T, O, {N - 1}>", Some(UNDERFLOW)),
+        ] {
+            let source = template
+                .replace("COND", condition)
+                .replace("BASE", base)
+                .replace("STEP", step);
+            let actual = checked("conditions.fe", &source);
+            match expected {
+                None => assert!(actual.is_empty(), "{source}\n{actual}"),
+                Some(reason) => {
+                    assert_eq!(actual.matches("error[").count(), 1, "{source}\n{actual}");
+                    assert!(actual.contains(reason), "{source}\n{actual}");
+                }
+            }
         }
     }
 }

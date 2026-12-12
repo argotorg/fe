@@ -1186,6 +1186,27 @@ fn invalid_size_diagnostic<'db>(
                 .extend(fault.secondaries.iter().cloned());
             message
         }
+        // An application whose unfolding reached a step that does not meet its
+        // condition.
+        RuntimeSizeError::InvalidType(InvalidCause::ComputedTypeRequirement {
+            application,
+            predicate,
+            failure,
+        }) => {
+            diagnostic.push_secondary(
+                "required by this predicate".to_string(),
+                SemanticDiagnosticSpan::HirExpr {
+                    body: predicate,
+                    expr: predicate.expr(db),
+                },
+            );
+            diagnostic.primary.message = format!(
+                "`{}` does not meet its condition: {}",
+                application.pretty_print(db),
+                failure.message()
+            );
+            return SemanticDiagnosticId::new(db, diagnostic);
+        }
         RuntimeSizeError::InvalidType(cause) => match cause.const_eval_fault() {
             Some((body, expr, message)) => {
                 diagnostic.push_secondary(
@@ -1782,7 +1803,12 @@ impl<'db> SemanticInstance<'db> {
                 .insert(ty)
                 .then(|| concrete_layout_fault(db, ty, &|ty| self.normalized_ty(db, ty)))??;
             // A blocked body's other invalid types were reported upstream.
-            if body.is_none() && cause.const_eval_fault().is_none() {
+            // A condition a field forwarded is not checked where the field is
+            // written, so it is reported here, as a const payload fault is.
+            if body.is_none()
+                && cause.const_eval_fault().is_none()
+                && !matches!(cause, InvalidCause::ComputedTypeRequirement { .. })
+            {
                 return None;
             }
 
@@ -1877,6 +1903,84 @@ impl<'db> SemanticInstance<'db> {
                 ),
                 ConstIntrinsicKind::StorageSlots => names_typing_cycle(db, arg),
             })
+    }
+
+    /// Whether this body's layout intrinsics or typed expressions contain an
+    /// invalid computed type matching `predicate`.
+    fn has_computed_type_invalid(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        predicate: impl Fn(&InvalidCause<'db>) -> bool + Copy,
+    ) -> bool {
+        fn ty_has_cause<'db>(
+            db: &'db dyn HirAnalysisDb,
+            ty: TyId<'db>,
+            predicate: impl Fn(&InvalidCause<'db>) -> bool,
+        ) -> bool {
+            struct CauseVisitor<'db, F> {
+                db: &'db dyn HirAnalysisDb,
+                predicate: F,
+                found: bool,
+            }
+            impl<'db, F: Fn(&InvalidCause<'db>) -> bool> TyVisitor<'db> for CauseVisitor<'db, F> {
+                fn db(&self) -> &'db dyn HirAnalysisDb {
+                    self.db
+                }
+                fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+                    self.found |= (self.predicate)(cause);
+                }
+            }
+            if !ty.has_invalid(db) {
+                return false;
+            }
+            let mut visitor = CauseVisitor {
+                db,
+                predicate,
+                found: false,
+            };
+            visitor.visit_ty(ty);
+            visitor.found
+        }
+
+        if self
+            .intrinsic_layout_args(db)
+            .into_iter()
+            .any(|(_, kind, arg)| match kind {
+                ConstIntrinsicKind::SizeOf => matches!(
+                    runtime_size_bytes(db, arg),
+                    Err(RuntimeSizeError::InvalidType(ref cause)) if predicate(cause)
+                ),
+                ConstIntrinsicKind::StorageSlots => ty_has_cause(db, arg, predicate),
+            })
+        {
+            return true;
+        }
+        let typed_body = self.key(db).typed_body(db);
+        typed_body.body().is_some_and(|body| {
+            body.exprs(db)
+                .iter()
+                .any(|(expr, _)| ty_has_cause(db, typed_body.expr_ty(db, expr), predicate))
+                || body
+                    .pats(db)
+                    .iter()
+                    .any(|(pat, _)| ty_has_cause(db, typed_body.pat_ty(db, pat), predicate))
+        })
+    }
+
+    /// Whether this body hits a `ComputedTypeDefinitionInvalid` (already
+    /// reported at the recursive type function's declaration).
+    pub(crate) fn has_computed_type_def_invalid(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.has_computed_type_invalid(db, |cause| {
+            matches!(cause, InvalidCause::ComputedTypeDefinitionInvalid)
+        })
+    }
+
+    /// Whether this body hits a `ComputedTypeRequirement` (reported at the
+    /// written type when written in the body).
+    pub(crate) fn has_computed_type_requirement(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.has_computed_type_invalid(db, |cause| {
+            matches!(cause, InvalidCause::ComputedTypeRequirement { .. })
+        })
     }
 
     fn ensure_body_admitted(

@@ -4031,6 +4031,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 predicate,
                 reason,
                 inferred,
+                unfolded,
             } => {
                 let mut diag = match reason {
                     // The body evaluation ran reports its own error, which
@@ -4065,6 +4066,12 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ty.pretty_print(db)
                     ));
                 }
+                if let Some(ty) = unfolded {
+                    diag.notes.push(format!(
+                        "computing this type reaches `{}`, which does not meet the condition",
+                        ty.pretty_print(db)
+                    ));
+                }
                 diag
             }
             Self::RecursiveConstRequirement(span) => primary_diag(
@@ -4084,10 +4091,10 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     error_code,
                 );
                 diag.notes.push(
-                    "const where predicates are supported on functions, structs, enums, and \
-                     inherent methods, including methods of generic `impl` blocks; inside an \
-                     `impl`, the conditions of the types in its header hold without restating \
-                     them"
+                    "const where predicates are supported on functions, structs, enums, \
+                     recursive type functions, and inherent methods, including methods of \
+                     generic `impl` blocks; inside an `impl`, the conditions of the types in \
+                     its header hold without restating them"
                         .to_string(),
                 );
                 diag

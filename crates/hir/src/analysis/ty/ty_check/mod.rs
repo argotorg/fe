@@ -2,7 +2,10 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
-pub(crate) use const_requirements::{check_declared_type_requirements, written_type_bounds};
+pub(crate) use const_requirements::{
+    StepCheck, check_declared_type_requirements, type_fn_step, type_fn_step_var_blocked,
+    written_type_bounds,
+};
 mod contract;
 mod effect_env;
 pub(crate) mod env;
@@ -617,6 +620,7 @@ pub(crate) fn check_where_const_predicates<'db>(
         }
         WhereClauseOwner::Struct(record) => Some(GenericParamOwner::Struct(record)),
         WhereClauseOwner::Enum(enum_) => Some(GenericParamOwner::Enum(enum_)),
+        WhereClauseOwner::TypeFn(def) => Some(GenericParamOwner::TypeFn(def)),
         _ => None,
     };
     // Inherent method parameter lists include their impl's generic parameters.
@@ -768,10 +772,45 @@ fn const_predicate_outcome_diag<'db>(
         }
         ConditionOutcome::NotBool => unknown(),
         ConditionOutcome::Blocked(info) => blocked_condition_diag(db, predicate, &info),
+        ConditionOutcome::Failed(
+            InvalidCause::ComputedTypeRequirement { .. }
+            | InvalidCause::ComputedTypeDefinitionInvalid,
+        ) => return None,
         ConditionOutcome::Failed(cause) => {
-            failed_condition_diag(db, predicate, cause).unwrap_or_else(unknown)
+            if let Some(diag) = failed_condition_diag(db, predicate, cause.clone()) {
+                diag
+            } else if cause == InvalidCause::Other
+                && predicate_has_reported_computed_type_failure(db, predicate)
+            {
+                return None;
+            } else {
+                unknown()
+            }
         }
     })
+}
+
+/// Whether `predicate` failed evaluation because of a computed-type error
+/// already reported elsewhere (an invalid recursive type function declaration,
+/// or a written computed type whose unmet condition `written_type_check`
+/// already reported on `predicate`).
+fn predicate_has_reported_computed_type_failure<'db>(
+    db: &'db dyn HirAnalysisDb,
+    predicate: Body<'db>,
+) -> bool {
+    let owner = BodyOwner::const_predicate(db, predicate);
+    let key = SemanticInstanceKey::of(
+        db,
+        owner,
+        GenericSubst::none(db),
+        EffectProviderSubst::empty(db),
+        ImplEnv::empty(db, owner.scope()),
+        EvidenceList::none(db),
+    );
+    let instance = SemanticInstance::new(db, key);
+    instance.has_computed_type_def_invalid(db)
+        || (instance.has_computed_type_requirement(db)
+            && !const_requirements::written_type_check(db, ItemKind::Body(predicate)).is_empty())
 }
 
 /// Whether a const predicate is a lone path that names a type, as in `where T`.

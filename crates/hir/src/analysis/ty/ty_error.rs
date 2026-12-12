@@ -1167,6 +1167,9 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         // The definition reports its own error.
         InvalidCause::ComputedTypeDefinitionInvalid => return None,
 
+        // The requirement checks report an unmet condition.
+        InvalidCause::ComputedTypeRequirement { .. } => return None,
+
         InvalidCause::NotAType(_) => return None,
 
         // Reported where the impl defines it.

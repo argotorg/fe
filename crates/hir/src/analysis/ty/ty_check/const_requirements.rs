@@ -16,7 +16,10 @@ use crate::analysis::ty::{
     const_ty::ConstBodyLowering,
     subst::substitute_complete,
     ty_error::check_written_ty,
-    ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
+    ty_lower::{
+        CompleteSubst, SubstError, lower_hir_ty_in_mode, lower_hir_ty_with_resolutions,
+        lower_type_alias,
+    },
 };
 use crate::hir_def::{GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId};
 use crate::semantic::{constraints_for, param_env};
@@ -328,8 +331,27 @@ impl<'db> RequirementCheck<'db> {
         failure: RequirementFailure<'db>,
     ) {
         self.recursive |= failure == RequirementFailure::Recursive;
-        self.diags
-            .push(unmet_requirement_diag(primary, predicate, failure, None));
+        self.diags.push(unmet_requirement_diag(
+            primary, predicate, failure, None, None,
+        ));
+    }
+
+    /// Reports the unmet requirement of a type application written or
+    /// carried at `primary`, naming the application that unfolding reached
+    /// when it is not the type there.
+    fn unmet_application(
+        &mut self,
+        primary: DynLazySpan<'db>,
+        unmet: &TypeRequirementFailure<'db>,
+    ) {
+        self.recursive |= unmet.failure == RequirementFailure::Recursive;
+        self.diags.push(unmet_requirement_diag(
+            primary,
+            unmet.predicate,
+            unmet.failure,
+            None,
+            unmet.unfolded.then_some(unmet.ty),
+        ));
     }
 
     /// Reports the unmet requirement of a type that only inference gives
@@ -340,7 +362,8 @@ impl<'db> RequirementCheck<'db> {
             primary,
             unmet.predicate,
             unmet.failure,
-            Some(unmet.ty),
+            (!unmet.unfolded).then_some(unmet.ty),
+            unmet.unfolded.then_some(unmet.ty),
         ));
     }
 
@@ -353,7 +376,7 @@ impl<'db> RequirementCheck<'db> {
         entered: &mut FxHashSet<TyId<'db>>,
     ) {
         entered.insert(unmet.ty);
-        self.unmet(primary, unmet.predicate, unmet.failure);
+        self.unmet_application(primary, &unmet);
     }
 
     fn extend(&mut self, other: Self) {
@@ -367,12 +390,14 @@ fn unmet_requirement_diag<'db>(
     predicate: Body<'db>,
     failure: RequirementFailure<'db>,
     inferred: Option<TyId<'db>>,
+    unfolded: Option<TyId<'db>>,
 ) -> FuncBodyDiag<'db> {
     BodyDiag::ConstRequirementNotSatisfied {
         primary,
         predicate: predicate.span().into(),
         reason: failure,
         inferred,
+        unfolded,
     }
     .into()
 }
@@ -455,7 +480,10 @@ fn premise_owner_in_scope<'db>(
             {
                 return None;
             }
-            item @ (ItemKind::Func(_) | ItemKind::Struct(_) | ItemKind::Enum(_)) => {
+            item @ (ItemKind::Func(_)
+            | ItemKind::Struct(_)
+            | ItemKind::Enum(_)
+            | ItemKind::TypeFn(_)) => {
                 let candidate = WhereClauseOwner::from_item_opt(item)?;
                 if candidate
                     .where_clause(db)
@@ -503,7 +531,9 @@ fn caller_premises<'db>(
     let mut premises = Vec::new();
     let own = match caller {
         GenericParamOwner::Func(func) => func.is_free_or_inherent(db),
-        GenericParamOwner::Struct(_) | GenericParamOwner::Enum(_) => true,
+        GenericParamOwner::Struct(_)
+        | GenericParamOwner::Enum(_)
+        | GenericParamOwner::TypeFn(_) => true,
         _ => false,
     };
     if own && let Some(owner) = WhereClauseOwner::from_item_opt(item) {
@@ -533,24 +563,58 @@ fn caller_premises<'db>(
     Ok(premises)
 }
 
-/// The record or enum declaration of `ty`'s base, which states the
-/// conditions of its applications.
-fn adt_declaration<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ty: TyId<'db>,
-) -> Option<WhereClauseOwner<'db>> {
-    use crate::analysis::ty::adt_def::AdtRef;
-    let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(db).data(db) else {
-        return None;
-    };
-    Some(match adt.adt_ref(db) {
-        AdtRef::Struct(record) => WhereClauseOwner::Struct(record),
-        AdtRef::Enum(enum_) => WhereClauseOwner::Enum(enum_),
-    })
+/// Whether an application supplies all of its declaration's parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppliedArity {
+    Full,
+    Partial,
 }
 
-/// The conditions of each fully applied record or enum in `ty`, instantiated
-/// with its arguments.
+/// The declaration whose `where` conditions an application `ty` must meet,
+/// and the arguments they are stated over: a record or enum applied to its
+/// arguments, or a recursive type fn applied to at least all of its
+/// parameters. Extra arguments of a type fn apply its result and are not part
+/// of the application. A partial type fn application is not an application
+/// (lowering reports its arity), so it is never `Partial`.
+fn requirement_declaration<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<(WhereClauseOwner<'db>, &'db [TyId<'db>], AppliedArity)> {
+    use crate::analysis::ty::adt_def::AdtRef;
+    let (base, args) = ty.decompose_ty_app(db);
+    match base.data(db) {
+        TyData::TyBase(TyBase::Adt(adt)) => {
+            let declaration = match adt.adt_ref(db) {
+                AdtRef::Struct(record) => WhereClauseOwner::Struct(record),
+                AdtRef::Enum(enum_) => WhereClauseOwner::Enum(enum_),
+            };
+            let arity = if args.len()
+                == collect_generic_params(db, declaration.into())
+                    .params(db)
+                    .len()
+            {
+                AppliedArity::Full
+            } else {
+                AppliedArity::Partial
+            };
+            Some((declaration, args, arity))
+        }
+        TyData::TyBase(TyBase::TypeFn(def)) => {
+            let params = collect_generic_params(db, (*def).into()).params(db).len();
+            (args.len() >= params).then(|| {
+                (
+                    WhereClauseOwner::TypeFn(*def),
+                    &args[..params],
+                    AppliedArity::Full,
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The conditions of each fully applied record, enum or recursive type fn in
+/// `ty`, instantiated with its arguments.
 fn type_conditions<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
@@ -560,14 +624,14 @@ fn type_conditions<'db>(
     for &arg in args {
         type_conditions(db, arg, conditions)?;
     }
-    let Some(declaration) = adt_declaration(db, ty) else {
+    let Some((declaration, applied, _)) = requirement_declaration(db, ty) else {
         return Ok(());
     };
     let predicates = declaration.where_clause(db).const_predicates(db);
     if predicates.is_empty() {
         return Ok(());
     }
-    let subst = requirement_subst(db, declaration, args)?;
+    let subst = requirement_subst(db, declaration, applied)?;
     conditions.extend(
         predicates
             .iter()
@@ -576,14 +640,15 @@ fn type_conditions<'db>(
     Ok(())
 }
 
-/// A condition of a record or enum in `ty`, if any.
+/// A condition of a record, enum or recursive type fn in `ty`, if any.
 fn first_condition<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<Body<'db>> {
     ty.decompose_ty_app(db)
         .1
         .iter()
         .find_map(|&arg| first_condition(db, arg))
         .or_else(|| {
-            adt_declaration(db, ty)?
+            requirement_declaration(db, ty)?
+                .0
                 .where_clause(db)
                 .const_predicates(db)
                 .first()
@@ -718,7 +783,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 continue;
             }
             if let Some(unmet) =
-                check_path_application(self.db, *application, self.scope, &self.written)
+                check_path_application(self.db, *application, self.scope, &self.written, None)
             {
                 self.check
                     .unmet_type(site.clone(), unmet, &mut self.entered);
@@ -735,7 +800,8 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
         let ty = self.typed.expr_ty(self.db, expr);
         let mut failed = false;
         if !is_function_ty(self.db, ty)
-            && let Some(unmet) = check_type_requirements(self.db, ty, self.scope, &self.written)
+            && let Some(unmet) =
+                check_type_requirements(self.db, ty, self.scope, &self.written, None)
         {
             failed = true;
             self.unmet_type_at(expr, unmet);
@@ -815,6 +881,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 definition.ret_ty(self.db).instantiate(self.db, args),
                 self.scope,
                 &self.written,
+                None,
             )
         {
             self.unmet_type_at(expr, unmet);
@@ -942,12 +1009,12 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 .into_iter()
                 .chain(callable_args.iter().map(|&ty| (ty, true)));
             for (ty, inferred) in types {
-                while let Some(unmet) = check_type_requirements(db, ty, scope, &reported) {
+                while let Some(unmet) = check_type_requirements(db, ty, scope, &reported, None) {
                     reported.insert(unmet.ty);
                     if inferred {
                         check.unmet_inferred(expr.span(body).into(), &unmet);
                     } else {
-                        check.unmet(expr.span(body).into(), unmet.predicate, unmet.failure);
+                        check.unmet_application(expr.span(body).into(), &unmet);
                     }
                 }
             }
@@ -1138,7 +1205,7 @@ impl<'db> PathRequirements<'db> {
             for &arg in ty.decompose_ty_app(db).1 {
                 collect(db, arg, found);
             }
-            if adt_declaration(db, ty).is_some_and(|declaration| {
+            if requirement_declaration(db, ty).is_some_and(|(declaration, _, _)| {
                 !declaration.where_clause(db).const_predicates(db).is_empty()
             }) && !found.contains(&ty)
             {
@@ -1165,15 +1232,13 @@ fn check_path_application<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
+    unfolding_checked: Option<crate::hir_def::TypeFnDef<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
-    let declaration = adt_declaration(db, ty)?;
-    let arity = collect_generic_params(db, declaration.into())
-        .params(db)
-        .len();
-    if ty.decompose_ty_app(db).1.len() != arity {
+    let (_, _, arity) = requirement_declaration(db, ty)?;
+    if arity == AppliedArity::Partial {
         return None;
     }
-    check_type_requirements(db, ty, scope, reported)
+    check_type_requirements(db, ty, scope, reported, unfolding_checked)
 }
 
 /// The anonymous constants a body writes in expression and pattern
@@ -1464,7 +1529,7 @@ fn check_entered_header<'db>(
     headers
         .into_iter()
         .filter(|&header| !carried.iter().any(|&ty| ty_mentions(db, ty, header)))
-        .find_map(|header| check_type_requirements(db, header, scope, written))
+        .find_map(|header| check_type_requirements(db, header, scope, written, None))
 }
 
 /// Whether `needle` occurs in `ty`.
@@ -1483,6 +1548,9 @@ pub(super) struct TypeRequirementFailure<'db> {
     ty: TyId<'db>,
     predicate: Body<'db>,
     failure: RequirementFailure<'db>,
+    /// Whether `ty` is an application that unfolding reached, not one written
+    /// or inferred at the position.
+    unfolded: bool,
 }
 
 /// Returns the first unmet requirement in `ty`. Failures of the
@@ -1493,41 +1561,93 @@ fn check_type_requirements<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
+    unfolding_checked: Option<crate::hir_def::TypeFnDef<'db>>,
 ) -> Option<TypeRequirementFailure<'db>> {
+    // A failure that unfolding recorded in a normalized type.
+    if let TyData::Invalid(InvalidCause::ComputedTypeRequirement {
+        application,
+        predicate,
+        failure,
+    }) = ty.data(db)
+    {
+        return (!reported.contains(application)).then_some(TypeRequirementFailure {
+            ty: *application,
+            predicate: *predicate,
+            failure: *failure,
+            unfolded: true,
+        });
+    }
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements(db, arg, scope, reported) {
+        if let Some(failure) = check_type_requirements(db, arg, scope, reported, unfolding_checked)
+        {
             return Some(failure);
         }
     }
-    if reported.contains(&ty) {
+    let (declaration, applied, arity) = requirement_declaration(db, ty)?;
+    // The application: `ty` for a record or enum, its prefix for a type fn.
+    let application = TyId::foldl(db, base, applied);
+    if reported.contains(&application) {
         return None;
     }
-    let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
-        return None;
-    };
-    use crate::analysis::ty::adt_def::AdtRef;
-    let (declaration, generic_owner, partially_applied) = match adt.adt_ref(db) {
-        AdtRef::Struct(record) => (
-            WhereClauseOwner::Struct(record),
-            GenericParamOwner::Struct(record),
-            RequirementFailure::PartiallyAppliedRecord,
-        ),
-        AdtRef::Enum(enum_) => (
-            WhereClauseOwner::Enum(enum_),
-            GenericParamOwner::Enum(enum_),
-            RequirementFailure::PartiallyAppliedEnum,
-        ),
-    };
     let predicates = declaration.where_clause(db).const_predicates(db);
     if predicates.is_empty() {
         return None;
     }
-    if args.len() != collect_generic_params(db, generic_owner).params(db).len() {
+    if let WhereClauseOwner::TypeFn(def) = declaration {
+        // A self-application written in an arm of its own declaration is
+        // checked at each unfolding step, not by forwarding: `N - 1 > 0` is
+        // not `N > 0`. One in the declaration's bounds or conditions is
+        // checked like any other.
+        if unfolding_checked == Some(def) {
+            return None;
+        }
+        // A declaration with an error reports it there, and nothing at uses.
+        crate::analysis::ty::type_fn::check_definition(db, def)
+            .arms
+            .as_ref()?;
+        if applied.iter().any(|arg| arg.has_var(db)) {
+            return None;
+        }
+        let caller = premise_owner_in_scope(db, scope);
+        let ground = !applied.iter().any(|arg| arg.has_param(db));
+        let own = predicates
+            .iter()
+            .filter(|&&predicate| checked_at_uses(db, predicate))
+            .find_map(|&predicate| {
+                match discharge_requirement(db, declaration, predicate, applied.to_vec(), caller) {
+                    Discharge::Holds => None,
+                    // A condition that needs the application it is stated on
+                    // is the cycle that unfolding reports.
+                    Discharge::Fails(
+                        RequirementFailure::Recursive
+                        | RequirementFailure::Evaluation(EvaluationStop::RecursiveConst),
+                    ) if ground => None,
+                    Discharge::Fails(failure) => Some(TypeRequirementFailure {
+                        ty: application,
+                        predicate,
+                        failure,
+                        unfolded: false,
+                    }),
+                }
+            });
+        // Its own conditions hold. A step that unfolding takes from here may
+        // not meet them.
+        return own.or_else(|| {
+            unfolded_requirement_failure(db, application, scope)
+                .filter(|failure| !reported.contains(&failure.ty))
+        });
+    }
+    let partially_applied = match declaration {
+        WhereClauseOwner::Enum(_) => RequirementFailure::PartiallyAppliedEnum,
+        _ => RequirementFailure::PartiallyAppliedRecord,
+    };
+    if arity == AppliedArity::Partial {
         return Some(TypeRequirementFailure {
             ty,
             predicate: predicates[0],
             failure: partially_applied,
+            unfolded: false,
         });
     }
     if args.iter().any(|arg| arg.has_var(db)) {
@@ -1544,9 +1664,144 @@ fn check_type_requirements<'db>(
                     ty,
                     predicate,
                     failure,
+                    unfolded: false,
                 }),
             }
         })
+}
+
+/// Whether the conditions of a recursive type fn hold at one unfolding step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepCheck<'db> {
+    Holds,
+    /// A condition reads an argument that still names a parameter or an
+    /// inference variable, so the step cannot be decided yet.
+    Undecided,
+    Fails(Body<'db>, RequirementFailure<'db>),
+}
+
+/// Checks the conditions of `def` at the arguments `args` of one unfolding
+/// step, evaluated with no caller premises: the verdict is memoised with the
+/// unfolding and must not depend on where the application is used. A ground
+/// condition is the declaration's to check (`checked_at_uses`).
+pub(crate) fn type_fn_step<'db>(
+    db: &'db dyn HirAnalysisDb,
+    def: crate::hir_def::TypeFnDef<'db>,
+    args: &[TyId<'db>],
+) -> StepCheck<'db> {
+    let declaration = WhereClauseOwner::TypeFn(def);
+    let predicates: Vec<Body<'db>> = declaration
+        .where_clause(db)
+        .const_predicates(db)
+        .iter()
+        .copied()
+        .filter(|&predicate| checked_at_uses(db, predicate))
+        .collect();
+    if predicates.is_empty() {
+        return StepCheck::Holds;
+    }
+    let Ok(subst) = requirement_subst(db, declaration, args) else {
+        return StepCheck::Fails(predicates[0], RequirementFailure::NotInstantiable);
+    };
+    // Decide whether every condition can be evaluated before evaluating any,
+    // so that the verdict does not depend on the order of the conditions.
+    for &predicate in &predicates {
+        for &param in predicate_params(db, predicate) {
+            let Ok(arg) = substitute_complete(db, param, &subst) else {
+                return StepCheck::Fails(predicate, RequirementFailure::NotInstantiable);
+            };
+            if arg.has_param(db) || arg.has_var(db) {
+                return StepCheck::Undecided;
+            }
+        }
+    }
+    for &predicate in &predicates {
+        if let Discharge::Fails(failure) =
+            discharge_requirement(db, declaration, predicate, args.to_vec(), None)
+        {
+            return StepCheck::Fails(predicate, failure);
+        }
+    }
+    StepCheck::Holds
+}
+
+/// Whether a condition of `def` at `args` reads an argument containing an
+/// unsolved inference variable (and no condition reads a rigid generic
+/// parameter), causing unfolding to stay undecided until unification settles
+/// that variable.
+pub(crate) fn type_fn_step_var_blocked<'db>(
+    db: &'db dyn HirAnalysisDb,
+    def: crate::hir_def::TypeFnDef<'db>,
+    args: &[TyId<'db>],
+) -> bool {
+    let declaration = WhereClauseOwner::TypeFn(def);
+    let predicates: Vec<Body<'db>> = declaration
+        .where_clause(db)
+        .const_predicates(db)
+        .iter()
+        .copied()
+        .filter(|&predicate| checked_at_uses(db, predicate))
+        .collect();
+    if predicates.is_empty() {
+        return false;
+    }
+    let Ok(subst) = requirement_subst(db, declaration, args) else {
+        return false;
+    };
+    let mut saw_var = false;
+    for &predicate in &predicates {
+        for &param in predicate_params(db, predicate) {
+            let Ok(arg) = substitute_complete(db, param, &subst) else {
+                return false;
+            };
+            if arg.has_param(db) {
+                return false;
+            }
+            saw_var |= arg.has_var(db);
+        }
+    }
+    saw_var
+}
+
+/// The first application that unfolding `application` reaches and whose
+/// condition fails, as unfolding recorded it. `None` if the application does
+/// not unfold here (symbolic, undecided, inside its own definition) or every
+/// step holds.
+fn unfolded_requirement_failure<'db>(
+    db: &'db dyn HirAnalysisDb,
+    application: TyId<'db>,
+    scope: ScopeId<'db>,
+) -> Option<TypeRequirementFailure<'db>> {
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        found: Option<TypeRequirementFailure<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            if self.found.is_none()
+                && let InvalidCause::ComputedTypeRequirement {
+                    application,
+                    predicate,
+                    failure,
+                } = cause
+            {
+                self.found = Some(TypeRequirementFailure {
+                    ty: *application,
+                    predicate: *predicate,
+                    failure: *failure,
+                    unfolded: true,
+                });
+            }
+        }
+    }
+    let normalized = normalize_ty(db, application, scope, assumptions_at(db, scope));
+    let mut finder = Finder { db, found: None };
+    normalized.visit_with(&mut finder);
+    finder.found
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=requirement_cycle_initial)]
@@ -1711,6 +1966,26 @@ fn written_applications<'db>(
             }
         }
     }
+    /// The applications that unfolding the computed applications in `ty`
+    /// reaches and that fail, which the written type reports.
+    fn unfolded<'db>(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        scope: ScopeId<'db>,
+        found: &mut FxHashSet<TyId<'db>>,
+    ) {
+        if !crate::analysis::ty::type_fn::contains_computed_application(db, ty) {
+            return;
+        }
+        for &arg in ty.decompose_ty_app(db).1 {
+            unfolded(db, arg, scope, found);
+        }
+        if let Some((WhereClauseOwner::TypeFn(_), applied, _)) = requirement_declaration(db, ty) {
+            let (base, _) = ty.decompose_ty_app(db);
+            let application = TyId::foldl(db, base, applied);
+            found.extend(unfolded_requirement_failure(db, application, scope).map(|f| f.ty));
+        }
+    }
     let signature = match owner {
         BodyOwner::Func(func, _) => Some(ItemKind::Func(func)),
         BodyOwner::Const(const_) => Some(ItemKind::Const(const_)),
@@ -1729,6 +2004,7 @@ fn written_applications<'db>(
                     .chain(&written.requirements.applications)
                 {
                     examined(db, ty, &mut found);
+                    unfolded(db, ty, written.scope, &mut found);
                 }
             }
         }
@@ -1784,6 +2060,9 @@ pub(super) struct WrittenType<'db> {
     position: TypePosition,
     /// What the segments of its path require.
     requirements: PathRequirements<'db>,
+    /// Whether it is written in an arm of the type function whose declaration
+    /// is the region, where each unfolding step checks the conditions.
+    in_arm: bool,
     /// The index of the first entry nested in this type.
     nested_from: usize,
 }
@@ -1862,10 +2141,10 @@ fn collect_written<'db>(
         Visitor, VisitorCtxt,
         prelude::{
             LazyBodySpan, LazyExprSpan, LazyGenericArgSpan, LazyItemSpan, LazyPathSpan,
-            LazyStmtSpan, LazyTraitRefSpan,
+            LazyStmtSpan, LazyTraitRefSpan, LazyWhereClauseSpan,
         },
         walk_body, walk_expr, walk_generic_arg, walk_item, walk_path, walk_stmt, walk_trait_ref,
-        walk_type,
+        walk_type, walk_where_clause,
     };
     struct Collector<'db> {
         db: &'db dyn HirAnalysisDb,
@@ -1882,6 +2161,8 @@ fn collect_written<'db>(
         stmt: Option<StmtId>,
         /// How deep the walk is inside a written type.
         type_depth: usize,
+        /// Whether the walk is inside an arm of the root type function.
+        in_type_fn_arm: bool,
     }
     impl<'db> Visitor<'db> for Collector<'db> {
         // Nested items and bodies are their own regions.
@@ -1893,6 +2174,17 @@ fn collect_written<'db>(
             if item == self.root {
                 walk_item(self, ctxt, item);
             }
+        }
+
+        // `walk_type_fn` visits the where clause last before the arms, so what
+        // is walked after it in a type function is an arm.
+        fn visit_where_clause(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyWhereClauseSpan<'db>>,
+            clause: crate::hir_def::WhereClauseId<'db>,
+        ) {
+            walk_where_clause(self, ctxt, clause);
+            self.in_type_fn_arm = matches!(self.root, ItemKind::TypeFn(_));
         }
 
         fn visit_body(&mut self, ctxt: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
@@ -2070,8 +2362,19 @@ fn collect_written<'db>(
                         self.entries.push(WrittenEntry::ConstBodies(bodies));
                     }
                 }
-                let (ty, requirements) =
-                    lower_hir_ty_with_requirements(db, hir_ty, scope, assumptions, position);
+                let const_bodies = if self.in_type_fn_arm {
+                    ConstBodyLowering::Deferred
+                } else {
+                    ConstBodyLowering::Eager
+                };
+                let (ty, requirements) = lower_hir_ty_with_requirements(
+                    db,
+                    hir_ty,
+                    scope,
+                    assumptions,
+                    position,
+                    const_bodies,
+                );
                 (Some(ty), requirements)
             } else {
                 (None, PathRequirements::default())
@@ -2090,6 +2393,7 @@ fn collect_written<'db>(
                     lowered,
                     position,
                     requirements,
+                    in_arm: self.in_type_fn_arm,
                     nested_from,
                 }));
             }
@@ -2105,6 +2409,7 @@ fn collect_written<'db>(
         default_depth: 0,
         stmt: None,
         type_depth: 0,
+        in_type_fn_arm: false,
     };
     collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
     collector.entries
@@ -2126,6 +2431,7 @@ fn lower_hir_ty_with_requirements<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     position: TypePosition,
+    const_bodies: ConstBodyLowering,
 ) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
     let (ty, resolutions) = match hir_ty.data(db) {
@@ -2136,7 +2442,7 @@ fn lower_hir_ty_with_requirements<'db>(
                 scope,
                 assumptions,
                 position,
-                ConstBodyLowering::Eager,
+                const_bodies,
             );
             let resolutions = if path.len(db) > 1 {
                 resolutions
@@ -2150,7 +2456,9 @@ fn lower_hir_ty_with_requirements<'db>(
         }
         _ => (
             match position {
-                TypePosition::Type => lower_hir_ty(db, hir_ty, scope, assumptions),
+                TypePosition::Type => {
+                    lower_hir_ty_in_mode(db, hir_ty, scope, assumptions, const_bodies)
+                }
                 TypePosition::GenericArg => {
                     lower_hir_ty_with_resolutions(
                         db,
@@ -2158,7 +2466,7 @@ fn lower_hir_ty_with_requirements<'db>(
                         scope,
                         assumptions,
                         TypePosition::GenericArg,
-                        ConstBodyLowering::Eager,
+                        const_bodies,
                     )
                     .0
                 }
@@ -2179,7 +2487,7 @@ fn lower_hir_ty_with_requirements<'db>(
 /// entered there, so the enclosing type does not repeat it; a failure
 /// reachable only through an alias expansion, or through a type its paths
 /// pass through, is reported at the enclosing type.
-fn written_type_check<'db>(
+pub(super) fn written_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db Vec<FuncBodyDiag<'db>> {
@@ -2194,6 +2502,11 @@ fn written_type_check_query<'db>(
     let entries = written_types(db, region.item(db));
     let solve_cx = |scope| {
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enclosing_item(db, scope)))
+    };
+    // The arms of a type function are checked at each unfolding step.
+    let unfolding_checked = |written: &WrittenType<'db>| match region.item(db) {
+        ItemKind::TypeFn(def) => written.in_arm.then_some(def),
+        _ => None,
     };
     let mut diags = Vec::new();
     // The failing application each entry reported, if any.
@@ -2224,14 +2537,28 @@ fn written_type_check_query<'db>(
                         .collect();
                     let unmet = written
                         .valid_lowered(db)
-                        .and_then(|ty| check_type_requirements(db, ty, written.scope, &nested))
+                        .and_then(|ty| {
+                            check_type_requirements(
+                                db,
+                                ty,
+                                written.scope,
+                                &nested,
+                                unfolding_checked(written),
+                            )
+                        })
                         .or_else(|| {
                             written
                                 .requirements
                                 .applications
                                 .iter()
                                 .find_map(|&application| {
-                                    check_path_application(db, application, written.scope, &nested)
+                                    check_path_application(
+                                        db,
+                                        application,
+                                        written.scope,
+                                        &nested,
+                                        unfolding_checked(written),
+                                    )
                                 })
                         });
                     unmet.map(|unmet| {
@@ -2240,6 +2567,7 @@ fn written_type_check_query<'db>(
                             unmet.predicate,
                             unmet.failure,
                             None,
+                            unmet.unfolded.then_some(unmet.ty),
                         ));
                         unmet.ty
                     })
@@ -2351,6 +2679,11 @@ pub(super) fn written_bound_failures<'db>(
             continue;
         }
         let (assumptions, solve_cx) = env(written.scope);
+        let const_bodies = if written.in_arm {
+            ConstBodyLowering::Deferred
+        } else {
+            ConstBodyLowering::Eager
+        };
         let owned;
         let (ty, requirements) = match written.lowered {
             Some(ty) => (ty, &written.requirements),
@@ -2361,6 +2694,7 @@ pub(super) fn written_bound_failures<'db>(
                     written.scope,
                     assumptions,
                     written.position,
+                    const_bodies,
                 );
                 (owned.0, &owned.1)
             }
@@ -2400,7 +2734,7 @@ pub(super) fn written_bound_failures<'db>(
                     written.hir_ty,
                     span,
                     assumptions,
-                    ConstBodyLowering::Eager,
+                    const_bodies,
                 )
                 .is_empty()
             });
