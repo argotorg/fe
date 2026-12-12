@@ -6,8 +6,8 @@ use common::indexmap::{IndexMap, IndexSet};
 use super::{
     trait_def::{ImplementorId, TraitInstId, TraitRefId},
     trait_resolution::{
-        NormalizeAnswer, NormalizeQuery, PredicateListId, ProjectionStep, SolverGoal,
-        TraitGoalSolution, TraitSolverQuery,
+        EitherNormalizeAnswer, NormalizeAnswer, NormalizeQuery, PredicateListId, ProjectionStep,
+        SolverGoal, TraitGoalSolution, TraitSolverQuery,
     },
     ty_check::{
         ClosureCapture, ClosureInfo, EffectArg, EffectArgTarget, ExprProp, LocalBinding,
@@ -549,6 +549,21 @@ impl<'db> TyFoldable<'db> for SolverGoal<'db> {
         match self {
             Self::Trait(query) => Self::Trait(query.fold_with(db, folder)),
             Self::NormalizesTo(query) => Self::NormalizesTo(query.fold_with(db, folder)),
+            Self::NormalizeEither(left, right) => {
+                Self::NormalizeEither(left.fold_with(db, folder), right.fold_with(db, folder))
+            }
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for EitherNormalizeAnswer<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: TyFolder<'db>,
+    {
+        Self {
+            side: self.side,
+            answer: self.answer.fold_with(db, folder),
         }
     }
 }

@@ -2217,3 +2217,70 @@ fn norm_res() -> <NormTag as PickNorm<u8, u8>>::Res {
     let diags = diagnostics_for(&db, top_mod);
     assert!(diags.is_empty(), "{diags:#?}");
 }
+
+#[test]
+fn tablesolve_normalizes_to_doubling_impl_header_terminates() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_doubling_impl_header.fe".into(),
+        r#"
+trait Tr<T> {
+    type Out
+}
+struct W<T> { t: T }
+
+impl<T> Tr<<W<(T, T)> as Tr<u8>>::Out> for W<T> {
+    type Out = u8
+}
+
+fn probe(_ x: <W<u8> as Tr<u8>>::Out) {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let start = std::time::Instant::now();
+    let diags = diagnostics_for(&db, top_mod);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "expected fast termination, took {elapsed:?}"
+    );
+    assert!(
+        diagnostics_contain(&diags, "type normalization limit exceeded"),
+        "{diags:#?}"
+    );
+}
+
+#[test]
+fn tablesolve_opposite_side_projection_normalizes_when_left_is_rigid() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_opposite_side_projection.fe".into(),
+        r#"
+trait Iterator {
+    type Item
+}
+struct Skip<I> {
+    inner: I,
+}
+impl<I: Iterator> Iterator for Skip<I> {
+    type Item = I::Item
+}
+
+trait Rel<X> {}
+trait Need {}
+struct Pair<U, I> {
+    u: U,
+    i: I,
+}
+impl<I: Iterator, U: Rel<<Skip<I> as Iterator>::Item>> Need for Pair<U, I> {}
+
+fn require_need<P: Need>(_ p: P) {}
+fn check<I: Iterator, U: Rel<I::Item>>(_ p: Pair<U, I>) {
+    require_need(p)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}

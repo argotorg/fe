@@ -6,8 +6,8 @@ use super::{
     const_ty::{ConstCaptureEnv, ConstTyData, ConstTyId},
     trait_def::{ImplementorId, TraitInstId, TraitRefId},
     trait_resolution::{
-        NormalizeAnswer, NormalizeQuery, PredicateListId, ProjectionStep, SolverGoal,
-        TraitGoalSolution, TraitSolverQuery,
+        EitherNormalizeAnswer, NormalizeAnswer, NormalizeQuery, PredicateListId, ProjectionStep,
+        SolverGoal, TraitGoalSolution, TraitSolverQuery,
     },
     ty_check::{
         ClosureInfo, EffectArg, EffectArgTarget, ExprProp, LocalBinding, ResolvedEffectArg,
@@ -371,7 +371,20 @@ impl<'db> TyVisitable<'db> for SolverGoal<'db> {
         match self {
             Self::Trait(query) => query.visit_with(visitor),
             Self::NormalizesTo(query) => query.visit_with(visitor),
+            Self::NormalizeEither(left, right) => {
+                left.visit_with(visitor);
+                right.visit_with(visitor);
+            }
         }
+    }
+}
+
+impl<'db> TyVisitable<'db> for EitherNormalizeAnswer<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        self.answer.visit_with(visitor);
     }
 }
 
