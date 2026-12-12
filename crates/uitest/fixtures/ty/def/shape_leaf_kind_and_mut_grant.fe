@@ -50,6 +50,6 @@ trait BadDefault {
 // real shape parameters at `ref` (which legitimately report `6-0039`).
 pub fn ok_ref_leaf<T: HasShape<Step<ref> = ref u8>>() {}
 pub fn ok_mut_leaf<T: HasShape<Step<mut> = u8>>() {}
-pub fn ok_mut_shape_param<S: shape, T: HasShape<Step<mut> = S>>() {}
-pub fn real_ref_shape_param<S: shape, T: HasShape<Step<ref> = S>>() {}
+pub fn ok_mut_shape_param<shape S, T: HasShape<Step<mut> = S>>() {}
+pub fn real_ref_shape_param<shape S, T: HasShape<Step<ref> = S>>() {}
 pub fn ok_ref_assoc_shape<U: HasShape, T: HasShape<Step<ref> = U::Step<ref>>>() {}
