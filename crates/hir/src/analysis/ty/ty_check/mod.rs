@@ -866,18 +866,8 @@ pub(crate) fn effect_key_wf_diag<'db>(
             return None;
         }
     };
-    let WellFormedness::IllFormed { goal, subgoal } = wf else {
-        return None;
-    };
-    Some(FuncBodyDiag::Ty(
-        TraitConstraintDiag::TraitBoundNotSat {
-            span: owner.effect_param_ty_span(db, idx).into(),
-            primary_goal: goal,
-            unsat_subgoal: subgoal,
-            required_by: None,
-        }
-        .into(),
-    ))
+    wf.diag(owner.effect_param_ty_span(db, idx).into(), true)
+        .map(FuncBodyDiag::Ty)
 }
 
 fn check_effect_key_at<'db>(
@@ -8129,16 +8119,8 @@ impl<'db> TyCheckerFinalizer<'db> {
                 .find(|ty| ty.has_var(db))
             {
                 self.check_unknown(unknown, site, false);
-            } else if let WellFormedness::IllFormed { goal, subgoal } =
-                check_goals_wf(db, solve_cx, &[goal])
-            {
-                let diag = TraitConstraintDiag::TraitBoundNotSat {
-                    span: site,
-                    primary_goal: goal,
-                    unsat_subgoal: subgoal,
-                    required_by: None,
-                };
-                self.diags.push(TyDiagCollection::from(diag).into());
+            } else if let Some(diag) = check_goals_wf(db, solve_cx, &[goal]).diag(site, true) {
+                self.diags.push(diag.into());
             }
         }
     }

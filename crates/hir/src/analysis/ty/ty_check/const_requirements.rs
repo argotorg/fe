@@ -2090,17 +2090,8 @@ fn written_type_check_query<'db>(
     let solve_cx = |scope| {
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enclosing_item(db, scope)))
     };
-    let ill_formed_diag = |span: &DynLazySpan<'db>, wf| match wf {
-        WellFormedness::IllFormed { goal, subgoal } => Some(FuncBodyDiag::Ty(
-            TraitConstraintDiag::TraitBoundNotSat {
-                span: span.clone(),
-                primary_goal: goal,
-                unsat_subgoal: subgoal,
-                required_by: None,
-            }
-            .into(),
-        )),
-        WellFormedness::WellFormed => None,
+    let ill_formed_diag = |span: &DynLazySpan<'db>, wf: WellFormedness<'db>| {
+        wf.diag(span.clone(), true).map(FuncBodyDiag::Ty)
     };
     let mut diags = Vec::new();
     // The failing application and alias bound each entry reported, if any.

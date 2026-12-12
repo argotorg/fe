@@ -738,9 +738,30 @@ pub(crate) enum WellFormedness<'db> {
     },
 }
 
-impl WellFormedness<'_> {
+impl<'db> WellFormedness<'db> {
     pub(crate) fn is_wf(self) -> bool {
         matches!(self, WellFormedness::WellFormed)
+    }
+
+    /// The diagnostic that reports an ill-formed use at `span`: an unsatisfied
+    /// bound, with the unsatisfied subgoal if `with_subgoal`.
+    pub(crate) fn diag(
+        self,
+        span: crate::span::DynLazySpan<'db>,
+        with_subgoal: bool,
+    ) -> Option<super::diagnostics::TyDiagCollection<'db>> {
+        match self {
+            WellFormedness::WellFormed => None,
+            WellFormedness::IllFormed { goal, subgoal } => Some(
+                super::diagnostics::TraitConstraintDiag::TraitBoundNotSat {
+                    span,
+                    primary_goal: goal,
+                    unsat_subgoal: subgoal.filter(|_| with_subgoal),
+                    required_by: None,
+                }
+                .into(),
+            ),
+        }
     }
 }
 

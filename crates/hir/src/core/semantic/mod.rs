@@ -1620,7 +1620,8 @@ impl<'db> FuncParamView<'db> {
         // Well-formedness / trait-bound satisfaction for parameter type
         let solve_cx =
             TraitSolveCx::new(db, func.scope()).with_assumptions(param_env(db, func.into()));
-        if let WellFormedness::IllFormed { goal, subgoal } = check_ty_wf(db, solve_cx, ty) {
+        let wf = check_ty_wf(db, solve_cx, ty);
+        if !wf.is_wf() {
             // Point at the written type inside a qualified path when that is
             // what is ill-formed.
             let precise = qualified_path_wf_diags(
@@ -1632,15 +1633,7 @@ impl<'db> FuncParamView<'db> {
                 solve_cx,
             );
             if precise.is_empty() {
-                out.push(
-                    TraitConstraintDiag::TraitBoundNotSat {
-                        span: ty_span.clone(),
-                        primary_goal: goal,
-                        unsat_subgoal: subgoal,
-                        required_by: None,
-                    }
-                    .into(),
-                );
+                out.extend(wf.diag(ty_span.clone(), true));
             } else {
                 out.extend(precise);
             }
@@ -3703,23 +3696,14 @@ impl<'db> TypeAlias<'db> {
         };
         let assumptions = constraints_for(db, self.into());
         let ty = lower_hir_ty(db, hir_ty, self.scope(), assumptions);
-        if let WellFormedness::IllFormed { goal, subgoal } = check_ty_wf(
+        check_ty_wf(
             db,
             TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
             ty,
-        ) {
-            vec![
-                TraitConstraintDiag::TraitBoundNotSat {
-                    span: self.span().ty().into(),
-                    primary_goal: goal,
-                    unsat_subgoal: subgoal,
-                    required_by: None,
-                }
-                .into(),
-            ]
-        } else {
-            Vec::new()
-        }
+        )
+        .diag(self.span().ty().into(), true)
+        .into_iter()
+        .collect()
     }
 }
 
@@ -4417,8 +4401,7 @@ pub(crate) enum InherentImplAdmissibility<'db> {
     },
     IllFormed {
         ty: TyId<'db>,
-        goal: TraitInstId<'db>,
-        subgoal: Option<TraitInstId<'db>>,
+        wf: WellFormedness<'db>,
     },
 }
 
@@ -4503,9 +4486,7 @@ impl<'db> Impl<'db> {
             ty,
         ) {
             WellFormedness::WellFormed => InherentImplAdmissibility::Admissible { ty },
-            WellFormedness::IllFormed { goal, subgoal } => {
-                InherentImplAdmissibility::IllFormed { ty, goal, subgoal }
-            }
+            wf => InherentImplAdmissibility::IllFormed { ty, wf },
         }
     }
 
@@ -5077,23 +5058,14 @@ impl<'db> ImplTrait<'db> {
             return (None, Vec::new());
         }
 
-        if let WellFormedness::IllFormed { goal, subgoal } = check_ty_wf(
+        if let Some(diag) = check_ty_wf(
             db,
             TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
             ty,
-        ) {
-            return (
-                None,
-                vec![
-                    TraitConstraintDiag::TraitBoundNotSat {
-                        span: self.span().ty().into(),
-                        primary_goal: goal,
-                        unsat_subgoal: subgoal,
-                        required_by: None,
-                    }
-                    .into(),
-                ],
-            );
+        )
+        .diag(self.span().ty().into(), true)
+        {
+            return (None, vec![diag]);
         }
 
         match self.lowered_implementor(db) {
@@ -5338,22 +5310,14 @@ pub(crate) fn assoc_ty_value_diags<'db>(
             ];
         }
     }
-    if let WellFormedness::IllFormed { goal, subgoal } = check_ty_wf(
+    check_ty_wf(
         db,
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, owner)),
         ty,
-    ) {
-        return vec![
-            TraitConstraintDiag::TraitBoundNotSat {
-                span: span.into(),
-                primary_goal: goal,
-                unsat_subgoal: subgoal,
-                required_by: None,
-            }
-            .into(),
-        ];
-    }
-    Vec::new()
+    )
+    .diag(span.into(), true)
+    .into_iter()
+    .collect()
 }
 
 /// The contract an associated shape's value `ty`, given for the shape `name`
@@ -6250,7 +6214,8 @@ impl<'db> FieldView<'db> {
         let owner_item = self.owner_item();
         let solve_cx =
             TraitSolveCx::new(db, owner_item.scope()).with_assumptions(param_env(db, owner_item));
-        if let WellFormedness::IllFormed { goal, subgoal } = check_ty_wf(db, solve_cx, ty) {
+        let wf = check_ty_wf(db, solve_cx, ty);
+        if !wf.is_wf() {
             // Point at the written type inside a qualified path when that is
             // what is ill-formed.
             let precise = hir_ty.to_opt().map_or_else(Vec::new, |hir_ty| {
@@ -6264,15 +6229,7 @@ impl<'db> FieldView<'db> {
                 )
             });
             if precise.is_empty() {
-                out.push(
-                    TraitConstraintDiag::TraitBoundNotSat {
-                        span: span.clone(),
-                        primary_goal: goal,
-                        unsat_subgoal: subgoal,
-                        required_by: None,
-                    }
-                    .into(),
-                );
+                out.extend(wf.diag(span.clone(), true));
             } else {
                 out.extend(precise);
             }
