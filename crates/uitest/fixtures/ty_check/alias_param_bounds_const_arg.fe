@@ -88,3 +88,11 @@ fn M() {}
 type M<T: Gate = bool> = u8
 
 fn function_and_alias(_ pair: Pair<M, u8>) {}
+
+enum E<T: Gate> {
+    A,
+}
+
+type EAlias<T: Gate> = E<T>
+
+fn const_like_generic_arg(_ a: Holder<E<bool>::A>, _ b: Holder<EAlias<bool>::A>) {}

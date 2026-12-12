@@ -255,6 +255,18 @@ error[6-0003]: trait bound is not satisfied
 216 │     Both<bool, bool>::new()
     │     ^^^^^^^^^^^^^^^^^^^^^ `bool` doesn't implement `HasItem`
 
+error[6-0003]: trait bound is not satisfied
+    ┌─ alias_param_bounds.fe:261:24
+    │
+261 │ fn alias_need_sig(_ x: AliasNeed<bool>) {}
+    │                        ^^^^^^^^^^^^^^^ `bool` doesn't implement `Preset`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ alias_param_bounds.fe:264:12
+    │
+264 │     let _: AliasNeed<bool> = NeedPreset { p: true }
+    │            ^^^^^^^^^^^^^^^ `bool` doesn't implement `Preset`
+
 error[8-0031]: type annotation is needed
     ┌─ alias_param_bounds.fe:161:5
     │

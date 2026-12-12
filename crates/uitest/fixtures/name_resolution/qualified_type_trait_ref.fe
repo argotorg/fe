@@ -1,0 +1,9 @@
+trait Tr {
+    type A
+}
+
+impl Tr for u8 {
+    type A = u8
+}
+
+fn f(_ x: <u8 as <u8 as Tr>>::A) {}

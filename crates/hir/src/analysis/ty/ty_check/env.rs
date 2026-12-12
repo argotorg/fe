@@ -22,7 +22,7 @@ use super::owner::BodyOwner;
 use super::{
     BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, SemanticExprLowering, SumShapeOp, TyChecker,
     TypedBody, TypedBodyTables, ValuePathRef, callable::EffectProviderSpecialization,
-    const_requirements::PathRequirements, stmt::ForLoopPlan,
+    const_requirements::PathRequirements, stmt::ForLoopPlan, written_type_bounds,
 };
 use crate::analysis::ty::pattern_ir::{
     PatternAnalysisStatus, PatternStore, ValidatedPat, ValidatedPatId,
@@ -899,7 +899,11 @@ impl<'db> TyCheckEnv<'db> {
             }
             BodyOwner::Const(const_) => {
                 let ty = const_.ty(self.db);
-                if ty.is_star_kind(self.db) {
+                if ty.is_star_kind(self.db)
+                    && !const_.hir_ty(self.db).is_some_and(|hir_ty| {
+                        written_type_bounds(self.db, const_.into()).is_ill_formed(hir_ty)
+                    })
+                {
                     ty
                 } else {
                     TyId::invalid(self.db, InvalidCause::Other)

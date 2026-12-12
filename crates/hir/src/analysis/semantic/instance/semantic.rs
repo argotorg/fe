@@ -333,7 +333,7 @@ pub fn instantiated_effect_env<'db>(
     ))
 }
 
-#[salsa::tracked]
+#[salsa::tracked(cycle_initial = instantiated_typed_body_cycle_initial)]
 pub fn instantiated_typed_body<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
@@ -390,6 +390,14 @@ pub fn instantiated_typed_body<'db>(
             providers: key.effect_providers(db).providers(db),
         },
     )
+}
+
+fn instantiated_typed_body_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _key: SemanticInstanceKey<'db>,
+) -> TypedBody<'db> {
+    TypedBody::empty_lowering_cycle(db)
 }
 
 struct RowProviderSubst<'a, 'db> {

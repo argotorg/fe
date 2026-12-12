@@ -1,0 +1,71 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/trait_default_arg_bounds.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:29:6
+   │
+29 │ impl Tr<Box> for S {}
+   │      ^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:31:17
+   │
+31 │ fn bad_param<T: Tr<Box>>() {}
+   │                 ^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:35:8
+   │
+35 │     T: Tr<Box>,
+   │        ^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:39:17
+   │
+39 │ trait BadSuper: Tr<Box> {}
+   │                 ^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:42:13
+   │
+42 │     type A: Tr<Box>
+   │             ^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:45:26
+   │
+45 │ fn bad_effect() uses (e: Tr<Box>) {}
+   │                          ^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:49:13
+   │
+49 │     type A: TrTupleSelf<Box>
+   │             ^^^^^^^^^^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:52:37
+   │
+52 │ fn bad_effect_tuple_self() uses (e: TrTupleSelf<Box>) {}
+   │                                     ^^^^^^^^^^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:56:11
+   │
+56 │     Self: TrTupleSelf<Box>,
+   │           ^^^^^^^^^^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:61:13
+   │
+61 │     type A: TrPairSelf<Pair>
+   │             ^^^^^^^^^^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:65:13
+   │
+65 │     type A: TrDefaultSelf<Box>
+   │             ^^^^^^^^^^^^^^^^^^ `Self::A` doesn't implement `Gate`

@@ -1,0 +1,22 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/return_tuple_not_applied.fe
+---
+error[3-0000]: expected `*` kind in this context
+  ┌─ return_tuple_not_applied.fe:5:14
+  │
+5 │ fn bad() -> (Box, u8) {
+  │              ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+  ┌─ return_tuple_not_applied.fe:9:19
+  │
+9 │ fn bad2() -> (mut Box, u8) {
+  │                   ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ return_tuple_not_applied.fe:13:20
+   │
+13 │ fn g() -> (mut u8, Box) {
+   │                    ^^^ expected `*` kind here

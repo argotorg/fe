@@ -3,6 +3,18 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/alias_param_bounds_const_arg.fe
 ---
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ alias_param_bounds_const_arg.fe:98:32
+   │
+98 │ fn const_like_generic_arg(_ a: Holder<E<bool>::A>, _ b: Holder<EAlias<bool>::A>) {}
+   │                                ^^^^^^^^^^^^^^^^^^ expected `usize` type here, but `E<bool>` is given
+
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ alias_param_bounds_const_arg.fe:98:57
+   │
+98 │ fn const_like_generic_arg(_ a: Holder<E<bool>::A>, _ b: Holder<EAlias<bool>::A>) {}
+   │                                                         ^^^^^^^^^^^^^^^^^^^^^^^ expected `usize` type here, but `E<bool>` is given
+
 error[6-0003]: trait bound is not satisfied
    ┌─ alias_param_bounds_const_arg.fe:81:24
    │
@@ -26,6 +38,18 @@ error[6-0003]: trait bound is not satisfied
    │
 90 │ fn function_and_alias(_ pair: Pair<M, u8>) {}
    │                                    ^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ alias_param_bounds_const_arg.fe:98:39
+   │
+98 │ fn const_like_generic_arg(_ a: Holder<E<bool>::A>, _ b: Holder<EAlias<bool>::A>) {}
+   │                                       ^^^^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ alias_param_bounds_const_arg.fe:98:64
+   │
+98 │ fn const_like_generic_arg(_ a: Holder<E<bool>::A>, _ b: Holder<EAlias<bool>::A>) {}
+   │                                                                ^^^^^^^^^^^^^^^ `bool` doesn't implement `Gate`
 
 error[8-0093]: const requirement is not satisfied
    ┌─ alias_param_bounds_const_arg.fe:20:10
