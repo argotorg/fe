@@ -4,16 +4,12 @@
 //! to concrete types when possible. This happens before type unification to ensure
 //! that types are in their most resolved form.
 
-use std::collections::hash_map::Entry;
-
-use crate::core::hir_def::{ImplTrait, scope_graph::ScopeId};
-use common::indexmap::IndexMap;
+use crate::core::hir_def::{IdentId, ImplTrait, scope_graph::ScopeId};
+use crate::core::semantic::param_env;
 use rustc_hash::FxHashMap;
+use salsa::SalsaValue;
 
 use super::{
-    canonical::Canonical,
-    canonical::Canonicalized,
-    closure::callable_out_ty,
     const_expr::ConstExpr,
     const_ty::{
         ConstTyData, ConstTyId, abstract_const_ty_from_assoc_const_use,
@@ -21,22 +17,13 @@ use super::{
     },
     fold::{TyFoldable, TyFolder},
     shape::Shape,
-    trait_def::{
-        AssocBinding, TraitInstId, TraitRefId, impls_for_trait_inst_with_possible_constraints,
-    },
-    trait_lower::complete_impl_assoc_ty,
-    trait_resolution::{PredicateListId, TraitSolveCx},
-    ty_def::{
-        AssocTy, InvalidCause, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId, TyParam,
-        collect_variables,
-    },
-    unify::UnificationTable,
+    trait_def::TraitInstId,
+    trait_resolution::{PredicateListId, ProjectionStep, TraitSolveCx, normalize_projection_step},
+    ty_def::{InvalidCause, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId, TyParam},
+    ty_error::first_invalid_ty_cause,
     visitor::{TyVisitor, collect_flags, walk_ty},
 };
-use crate::analysis::{
-    HirAnalysisDb,
-    name_resolution::{FindAssociatedTypeError, find_associated_type},
-};
+use crate::analysis::HirAnalysisDb;
 
 /// Normalizes a type by resolving all associated types to concrete types when possible.
 ///
@@ -54,8 +41,22 @@ pub fn normalize_ty<'db, T>(
 where
     T: TyFoldable<'db>,
 {
-    let mut normalizer = TypeNormalizer::new(db, scope, assumptions);
-    ty.fold_with(db, &mut normalizer)
+    ty.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, true))
+}
+
+/// Normalizes `ty`, keeping `ty` if normalization introduces `Invalid` into a valid type.
+pub(crate) fn normalize_ty_preserving_validity<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> TyId<'db> {
+    let normalized = normalize_ty(db, ty, scope, assumptions);
+    if !ty.has_invalid(db) && normalized.has_invalid(db) {
+        ty
+    } else {
+        normalized
+    }
 }
 
 /// Apply declared associated equalities without implementation selection.
@@ -70,9 +71,7 @@ pub fn normalize_from_assumptions<'db, T>(
 where
     T: TyFoldable<'db>,
 {
-    let mut normalizer = TypeNormalizer::new(db, scope, assumptions);
-    normalizer.resolve_impls = false;
-    value.fold_with(db, &mut normalizer)
+    value.fold_with(db, &mut TypeNormalizer::new(db, scope, assumptions, false))
 }
 
 /// Apply the associated equalities carried by a single trait predicate, as
@@ -89,66 +88,229 @@ where
     normalize_from_assumptions(db, value, scope, PredicateListId::new(db, vec![evidence]))
 }
 
-/// How many projections may be in the middle of being resolved at once, and
-/// how deeply the generic arguments of one instance may nest.
+/// How many projections may be resolved inside each other, and how deeply the
+/// generic arguments of one instance may nest.
 pub(crate) const PROJECTION_DEPTH_LIMIT: usize = 64;
 
-/// How many type nodes, counted as a tree, the projections resolved by one
-/// normalization may have in total, as may the generic arguments of one
-/// instance.
+/// How many type nodes, counted as a tree, the projections resolved for one
+/// projection may have in total, each counted once and itself included, as
+/// may the generic arguments of one instance.
 pub(crate) const PROJECTION_WORK_LIMIT: usize = 65536;
 
-pub struct TypeNormalizer<'db> {
+/// Folds a value, normalizing each projection in it with
+/// [`normalize_projection`].
+struct TypeNormalizer<'db> {
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    /// Whether impls, and not only the assumptions, resolve projections.
     resolve_impls: bool,
-    // Projection cache: None = in progress (cycle guard), Some(ty) = normalized result
-    cache: FxHashMap<TyId<'db>, Option<TyId<'db>>>,
-    /// Projections currently being resolved, counted against
-    /// [`PROJECTION_DEPTH_LIMIT`].
-    projection_depth: usize,
-    /// Size of the projections resolved so far, counted against
-    /// [`PROJECTION_WORK_LIMIT`].
-    projection_work: usize,
+    /// Whether a projection resolved through an impl whose definition
+    /// diverges is marked so (see [`impl_assoc_ty_diverges`]).
+    mark_divergent: bool,
+    /// State for normalizing a single top-level projection inside
+    /// [`normalize_projection`]. When `None`, each projection encountered
+    /// calls [`normalize_projection`] as a Salsa query with a fresh budget.
+    state: Option<ProjectionState<'db>>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedProjection<'db> {
+    ty: TyId<'db>,
+    depth_used: usize,
+}
+
+struct ProjectionState<'db> {
+    /// How many projections may still be resolved inside each other.
+    budget: usize,
+    /// Total tree nodes of non-cached projections resolved for this query,
+    /// which may not exceed [`PROJECTION_WORK_LIMIT`].
+    work: usize,
+    /// The projections whose equality assumptions are currently being unfolded,
+    /// which stay as they are so an equality cycle like `A: Tr<Out = B::Out>,
+    /// B: Tr<Out = A::Out>` stays unresolved.
+    fixed: Vec<TyId<'db>>,
+    /// Smallest index in `fixed` hit in the current frame, or `usize::MAX`.
+    min_fixed_hit: usize,
+    /// Maximum nesting depth used inside the current frame.
+    depth_used: usize,
+    /// Memoized sub-projections whose evaluation hit no `fixed` projection.
+    cache: FxHashMap<TyId<'db>, CachedProjection<'db>>,
 }
 
 impl<'db> TypeNormalizer<'db> {
-    pub fn new(
+    fn new(
         db: &'db dyn HirAnalysisDb,
         scope: ScopeId<'db>,
         assumptions: PredicateListId<'db>,
+        resolve_impls: bool,
     ) -> Self {
         Self {
             db,
             scope,
             assumptions,
-            resolve_impls: true,
-            cache: FxHashMap::default(),
-            projection_depth: 0,
-            projection_work: 0,
+            resolve_impls,
+            mark_divergent: true,
+            state: None,
         }
     }
+}
 
-    /// Starts resolving the projection `ty`, or returns an invalid type if
-    /// that would exceed the normalization limits.
-    ///
-    /// The cycle guard stops a projection that comes back to itself, but not
-    /// one whose impl defines it through a larger projection, such as
-    /// `type Out = <W<(T, T)> as Tr>::Out`: that chain never repeats. Its
-    /// types can also double at each step, staying small as interned values
-    /// while growing exponentially as trees, which is how resolution walks
-    /// them. So both the nesting and the total size are limited.
-    fn enter_projection(&mut self, ty: TyId<'db>) -> Result<(), TyId<'db>> {
-        let remaining = PROJECTION_WORK_LIMIT - self.projection_work;
-        match tree_size_within(self.db, ty, remaining) {
-            Some(size) if self.projection_depth < PROJECTION_DEPTH_LIMIT => {
-                self.projection_work += size;
-                self.projection_depth += 1;
-                Ok(())
-            }
-            _ => Err(TyId::invalid(self.db, InvalidCause::TypeNormalizationLimit)),
-        }
+/// What normalizing a projection gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+enum NormalizedProjection<'db> {
+    /// The normalized type.
+    Ty(TyId<'db>),
+    /// A limit was reached, here or in a projection resolved for this one.
+    Limit,
+}
+
+/// A projection to normalize, with what normalizing it depends on.
+#[salsa::interned]
+#[derive(Debug)]
+struct ProjectionQuery<'db> {
+    #[returns(copy)]
+    ty: TyId<'db>,
+    #[returns(copy)]
+    scope: ScopeId<'db>,
+    #[returns(copy)]
+    assumptions: PredicateListId<'db>,
+    #[returns(copy)]
+    resolve_impls: bool,
+    #[returns(copy)]
+    mark_divergent: bool,
+}
+
+/// The normalized form of a projection.
+///
+/// A projection that an impl defines through itself, directly or through
+/// other impls, repeats until it reaches the nesting limit. One whose impl
+/// defines it through a larger one, such as `type Out = <W<(T, T)> as
+/// Tr>::Out`, never repeats, and its types can double at each step, staying
+/// small as interned values while growing exponentially as trees, which is
+/// how resolution walks them; one that resolves into several such projections
+/// multiplies them at each step. So the nesting and the total size of the
+/// projections resolved for a projection are limited, and the first limit
+/// reached stops its resolution. The limits depend only on the query, so a
+/// projection normalizes the same way wherever and in whichever order it is
+/// met.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = normalize_projection_cycle_initial,
+    cycle_fn = normalize_projection_cycle_fn
+)]
+fn normalize_projection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    query: ProjectionQuery<'db>,
+) -> NormalizedProjection<'db> {
+    let mut normalizer = TypeNormalizer {
+        db,
+        scope: query.scope(db),
+        assumptions: query.assumptions(db),
+        resolve_impls: query.resolve_impls(db),
+        mark_divergent: query.mark_divergent(db),
+        state: Some(ProjectionState {
+            budget: PROJECTION_DEPTH_LIMIT,
+            work: 0,
+            fixed: Vec::new(),
+            min_fixed_hit: usize::MAX,
+            depth_used: 0,
+            cache: FxHashMap::default(),
+        }),
+    };
+    normalizer.fold_projection_inner(db, query.ty(db))
+}
+
+/// Resolving a projection can lower an impl's associated type, which can ask
+/// for the projection again through trait solving; within that cycle it is
+/// unresolved.
+fn normalize_projection_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    query: ProjectionQuery<'db>,
+) -> NormalizedProjection<'db> {
+    NormalizedProjection::Ty(query.ty(db))
+}
+
+fn normalize_projection_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &NormalizedProjection<'db>,
+    value: NormalizedProjection<'db>,
+    query: ProjectionQuery<'db>,
+) -> NormalizedProjection<'db> {
+    let unresolved = NormalizedProjection::Ty(query.ty(db));
+    if cycle.iteration() >= 8 && *last == unresolved {
+        unresolved
+    } else {
+        value
+    }
+}
+
+/// Whether the definition of `name` in `impl_` can't be normalized within the
+/// limits in the impl's own context, as `type Out = <S as Tr>::Out` or `type
+/// Out = <W<(T, T)> as Tr>::Out` can't, or resolves through such a
+/// definition. That is an error at the definition; a projection resolved
+/// through it is an invalid type that isn't reported again.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = impl_assoc_ty_diverges_cycle_initial,
+    cycle_fn = impl_assoc_ty_diverges_cycle_fn
+)]
+pub(crate) fn impl_assoc_ty_diverges<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: ImplTrait<'db>,
+    name: IdentId<'db>,
+) -> bool {
+    let Some(ty) = impl_
+        .assoc_types(db)
+        .find(|view| view.name(db) == Some(name))
+        .and_then(|view| view.ty(db))
+    else {
+        return false;
+    };
+    let is_shape = impl_
+        .trait_def(db)
+        .and_then(|trait_| trait_.assoc_ty(db, name))
+        .is_some_and(|decl| decl.is_shape())
+        || impl_
+            .types(db)
+            .iter()
+            .any(|def| def.name.to_opt() == Some(name) && def.is_shape);
+    let ty = if is_shape {
+        ty.at_shape_mode(db, ShapeMode::Ref)
+    } else {
+        ty
+    };
+    // Normalized without marking divergent definitions, so that whether one
+    // diverges doesn't depend on whether another does.
+    let mut normalizer = TypeNormalizer::new(db, impl_.scope(), param_env(db, impl_.into()), true);
+    normalizer.mark_divergent = false;
+    let normalized = ty.fold_with(db, &mut normalizer);
+    first_invalid_ty_cause(db, normalized) == Some(InvalidCause::TypeNormalizationLimit)
+}
+
+fn impl_assoc_ty_diverges_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _impl_: ImplTrait<'db>,
+    _name: IdentId<'db>,
+) -> bool {
+    false
+}
+
+fn impl_assoc_ty_diverges_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &bool,
+    value: bool,
+    _impl_: ImplTrait<'db>,
+    _name: IdentId<'db>,
+) -> bool {
+    if cycle.iteration() >= 8 && !*last {
+        false
+    } else {
+        value
     }
 }
 
@@ -261,42 +423,16 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                 }
                 ty
             }
-            TyData::AssocTy(assoc_ty) => {
-                match self.cache.entry(ty) {
-                    Entry::Occupied(entry) => match entry.get() {
-                        Some(cached) => return *cached,
-                        None => return ty, // cycle: leave unresolved
-                    },
-                    Entry::Vacant(entry) => {
-                        entry.insert(None);
-                    }
-                }
-
-                if let Err(limit) = self.enter_projection(ty) {
-                    self.cache.insert(ty, Some(limit));
-                    return limit;
-                }
-                // An associated shape resolves to its impl's value at the
-                // mode it is named at; until it has one, it stays.
-                let resolved = match assoc_ty.mode {
-                    None if assoc_ty.is_shape(db) => None,
-                    mode => self.try_resolve_assoc_ty(ty, assoc_ty).map(|replacement| {
-                        let replacement =
-                            mode.map_or(replacement, |mode| replacement.at_shape_mode(db, mode));
-                        self.fold_ty(db, replacement)
-                    }),
-                };
-                self.projection_depth -= 1;
-                if let Some(normalized) = resolved {
-                    self.cache.insert(ty, Some(normalized));
-                    return normalized;
-                }
-
-                // Not resolved; still fold internals (e.g., normalize self type)
-                let folded = ty.super_fold_with(db, self);
-                self.cache.insert(ty, Some(folded));
-                folded
+            TyData::AssocTy(_)
+                if let Some(state) = &mut self.state
+                    && let Some(idx) = state.fixed.iter().position(|&f| f == ty) =>
+            {
+                state.min_fixed_hit = state.min_fixed_hit.min(idx);
+                ty
             }
+            TyData::AssocTy(_) => self.fold_projection(db, ty, || {
+                TyId::invalid(db, InvalidCause::TypeNormalizationLimit)
+            }),
             // The value or carrier type of a shape reduces once the shape is
             // known.
             TyData::TyApp(..)
@@ -330,42 +466,12 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                     && let ConstTyData::Abstract(expr, _) = const_ty.data(db)
                     && matches!(expr.data(db), ConstExpr::TraitConst(_)) =>
             {
-                match self.cache.entry(ty) {
-                    Entry::Occupied(entry) => return entry.get().unwrap_or(ty),
-                    Entry::Vacant(entry) => {
-                        entry.insert(None);
-                    }
-                }
-                // A constant that exceeds the limits stays a constant, as the
-                // description it can be part of requires.
-                if self.enter_projection(ty).is_err() {
-                    let limit = TyId::const_ty(
+                self.fold_projection(db, ty, || {
+                    TyId::const_ty(
                         db,
                         ConstTyId::invalid(db, InvalidCause::TypeNormalizationLimit),
-                    );
-                    self.cache.insert(ty, Some(limit));
-                    return limit;
-                }
-                let folded = ty.super_fold_with(db, self);
-                let resolved = if let TyData::ConstTy(const_ty) = folded.data(db)
-                    && let ConstTyData::Abstract(expr, expected_ty) = const_ty.data(db)
-                    && let ConstExpr::TraitConst(use_) = expr.data(db)
-                    && !collect_flags(db, use_.inst()).contains(TyFlags::HAS_VAR)
-                    && !expected_ty.has_var(db)
-                {
-                    let use_ = use_.with_env(self.scope, self.assumptions);
-                    let unresolved = abstract_const_ty_from_assoc_const_use(db, use_, *expected_ty);
-                    const_ty_or_abstract_from_assoc_const_use(db, use_, *expected_ty)
-                        .filter(|&resolved| resolved != unresolved)
-                } else {
-                    None
-                };
-                let normalized = resolved.map_or(folded, |resolved| {
-                    self.fold_ty(db, TyId::const_ty(db, resolved))
-                });
-                self.projection_depth -= 1;
-                self.cache.insert(ty, Some(normalized));
-                normalized
+                    )
+                })
             }
             _ => ty.super_fold_with(db, self),
         }
@@ -373,173 +479,254 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
 }
 
 impl<'db> TypeNormalizer<'db> {
-    fn try_resolve_assoc_ty(&mut self, ty: TyId<'db>, assoc: &AssocTy<'db>) -> Option<TyId<'db>> {
-        // Equality evidence is separate from the projection's identity. Match
-        // its entire trait reference before using an assumption's binding.
-        let target = assoc.trait_.fold_with(self.db, self);
-        let mut matching_bounds: IndexMap<TyId<'db>, ()> = IndexMap::new();
-        for &pred in self.assumptions.list(self.db) {
-            let binding = AssocBinding {
-                name: assoc.name,
-                mode: assoc.mode,
-            };
-            let Some(bound) = pred.bound_assoc_ty(self.db, binding) else {
-                continue;
-            };
-            if self.trait_refs_match(target, pred.trait_ref(self.db)) {
-                matching_bounds.insert(self.fold_ty(self.db, bound), ());
+    /// Normalizes one projection or trait constant via [`normalize_projection`]
+    /// at top level, or via [`Self::fold_projection_inner`] inside an active
+    /// projection query.
+    fn fold_projection(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        limit: impl FnOnce() -> TyId<'db>,
+    ) -> TyId<'db> {
+        let outcome = if self.state.is_some() {
+            self.fold_projection_inner(db, ty)
+        } else {
+            let query = ProjectionQuery::new(
+                db,
+                ty,
+                self.scope,
+                self.assumptions,
+                self.resolve_impls,
+                self.mark_divergent,
+            );
+            normalize_projection(db, query)
+        };
+        match outcome {
+            NormalizedProjection::Ty(ty) => ty,
+            NormalizedProjection::Limit => limit(),
+        }
+    }
+
+    fn fold_projection_inner(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+    ) -> NormalizedProjection<'db> {
+        {
+            let state = self
+                .state
+                .as_mut()
+                .expect("fold_projection_inner requires ProjectionState");
+            if state.work > PROJECTION_WORK_LIMIT || state.budget == 0 {
+                state.work = usize::MAX;
+                return NormalizedProjection::Limit;
+            }
+            if let Some(&CachedProjection {
+                ty: cached_ty,
+                depth_used,
+            }) = state.cache.get(&ty)
+            {
+                if depth_used > state.budget {
+                    state.work = usize::MAX;
+                    return NormalizedProjection::Limit;
+                }
+                state.depth_used = state.depth_used.max(depth_used);
+                return NormalizedProjection::Ty(cached_ty);
             }
         }
-        if matching_bounds.len() > 1 {
-            return None;
-        }
-        if let Some((&bound, _)) = matching_bounds.first() {
-            return (bound != ty).then_some(bound);
-        }
 
-        if !self.resolve_impls {
-            return None;
-        }
-
-        if let Some(&shape) = assoc.trait_.args(self.db).get(1)
-            && let Some(out) = callable_out_ty(
-                self.db,
-                self.fold_ty(self.db, assoc.trait_.self_ty(self.db)),
-                assoc.trait_.def(self.db),
-                self.fold_ty(self.db, shape),
-                assoc.name,
-            )
-        {
-            return Some(out);
-        }
-
-        // 3) Fall back to the general associated type search used by path resolution,
-        //    but restrict results to the same trait as `assoc` and deduplicate by
-        //    the resulting type. If all viable candidates agree on a single type,
-        //    normalize to that type.
-        //
-        // First attempt an impl-based lookup across relevant ingots (Self's + trait's),
-        // mirroring trait-method resolution. This allows normalization to succeed even
-        // when the calling scope is in a different ingot (e.g., core code instantiated
-        // with std types).
-        if let Some(resolved) = self.try_resolve_assoc_ty_from_impls(assoc) {
-            return Some(resolved);
-        }
-
-        //    Search by the trait's self type: `SelfTy::assoc.name`.
-        // Normalize the trait's self type before candidate search.
-        let self_ty = self.fold_ty(self.db, assoc.trait_.self_ty(self.db));
-        let mut raw_cands = match find_associated_type(
-            self.db,
-            self.scope,
-            Canonicalized::new(self.db, self_ty),
-            assoc.name,
-            self.assumptions,
-        ) {
-            Ok(raw_cands) => raw_cands,
-            Err(FindAssociatedTypeError::InfiniteBoundRecursion) => return None,
+        let Some(size) = tree_size_within(db, ty, PROJECTION_WORK_LIMIT) else {
+            self.state.as_mut().unwrap().work = usize::MAX;
+            return NormalizedProjection::Limit;
         };
 
-        raw_cands.retain(|(inst, _)| self.trait_refs_match(target, inst.trait_ref(self.db)));
-
-        // Deduplicate by normalized result type (to handle cases where multiple
-        // impls yield the same associated type, e.g., Output = Self for all impls).
-        let mut dedup: IndexMap<TyId<'db>, ()> = IndexMap::new();
-        for (_, t) in raw_cands.into_iter() {
-            // Continue folding so nested associated types are also normalized
-            let norm_t = self.fold_ty(self.db, t);
-            dedup.entry(norm_t).or_insert(());
-        }
-
-        match dedup.len() {
-            0 => None,
-            1 => {
-                let (unique, _) = dedup.first().unwrap();
-                // Only replace if we're actually making progress
-                if *unique != ty { Some(*unique) } else { None }
+        let (entry_depth, outer_min_fixed, outer_depth_used) = {
+            let state = self.state.as_mut().unwrap();
+            state.work = state.work.saturating_add(size);
+            if state.work > PROJECTION_WORK_LIMIT {
+                state.work = usize::MAX;
+                return NormalizedProjection::Limit;
             }
-            _ => None,
-        }
-    }
+            let entry_depth = state.fixed.len();
+            let outer_min_fixed = std::mem::replace(&mut state.min_fixed_hit, usize::MAX);
+            let outer_depth_used = std::mem::replace(&mut state.depth_used, 0);
+            state.budget -= 1;
+            (entry_depth, outer_min_fixed, outer_depth_used)
+        };
 
-    /// A pure normalization query may observe established equality, but may
-    /// not choose a binding by assigning an unresolved caller inference var.
-    fn trait_refs_match(&mut self, target: TraitRefId<'db>, candidate: TraitRefId<'db>) -> bool {
-        if target.def(self.db) != candidate.def(self.db) {
-            return false;
-        }
-        let candidate = candidate.fold_with(self.db, self);
-        if target == candidate {
-            return true;
-        }
-        if !collect_variables(self.db, &target).is_empty()
-            || !collect_variables(self.db, &candidate).is_empty()
-        {
-            return false;
-        }
-        UnificationTable::new(self.db)
-            .unify::<TraitRefId<'db>>(target, candidate)
-            .is_ok()
-    }
+        let normalized = match ty.data(db) {
+            TyData::AssocTy(assoc) => {
+                // An associated shape resolves to its impl's value at the mode it is
+                // named at; until it has one, it stays.
+                if assoc.mode.is_none() && assoc.is_shape(db) {
+                    Some(ty.super_fold_with(db, self))
+                } else {
+                    let target = assoc.trait_.fold_with(db, self);
+                    if self
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| state.work > PROJECTION_WORK_LIMIT)
+                    {
+                        None
+                    } else {
+                        let folded_assoc = super::ty_def::AssocTy {
+                            trait_: target,
+                            name: assoc.name,
+                            mode: assoc.mode,
+                        };
+                        let folded_ty = {
+                            let base = TyId::assoc_ty(db, target, assoc.name);
+                            assoc
+                                .mode
+                                .map_or(base, |mode| base.with_shape_mode(db, mode))
+                        };
+                        let solve_cx =
+                            TraitSolveCx::new(db, self.scope).with_assumptions(self.assumptions);
+                        match normalize_projection_step(
+                            db,
+                            solve_cx,
+                            &folded_assoc,
+                            self.scope,
+                            self.resolve_impls,
+                        ) {
+                            ProjectionStep::Limit => None,
+                            ProjectionStep::Unresolved => Some(folded_ty),
+                            ProjectionStep::Resolved {
+                                ty: replacement,
+                                origin,
+                            } => {
+                                if let Some(impl_) = origin
+                                    && self.mark_divergent
+                                    && impl_assoc_ty_diverges(db, impl_, assoc.name)
+                                {
+                                    let state = self.state.as_mut().unwrap();
+                                    state.budget += 1;
+                                    state.depth_used = outer_depth_used.max(state.depth_used + 1);
+                                    state.min_fixed_hit = if state.min_fixed_hit < entry_depth {
+                                        outer_min_fixed.min(state.min_fixed_hit)
+                                    } else {
+                                        outer_min_fixed
+                                    };
+                                    return NormalizedProjection::Ty(TyId::invalid(
+                                        db,
+                                        InvalidCause::DivergentAssocTy,
+                                    ));
+                                }
 
-    fn try_resolve_assoc_ty_from_impls(&mut self, assoc: &AssocTy<'db>) -> Option<TyId<'db>> {
-        let trait_inst = assoc.trait_.fold_with(self.db, self).as_predicate(self.db);
-        let canonical_inst = Canonical::new(self.db, trait_inst);
+                                let replacement = assoc.mode.map_or(replacement, |mode| {
+                                    replacement.at_shape_mode(db, mode)
+                                });
+                                if replacement == ty || replacement == folded_ty {
+                                    if origin.is_some() {
+                                        // An impl that defines the projection as itself.
+                                        None
+                                    } else {
+                                        // An assumption equating the projection with itself.
+                                        Some(folded_ty)
+                                    }
+                                } else if origin.is_none() {
+                                    // While folding an assumption's equality, keep this projection
+                                    // in `fixed` so equality cycles (`A: Tr<Out = B::Out>, B: Tr<Out
+                                    // = A::Out>`) stay unresolved, while growing assumptions (`T:
+                                    // Tr<Out = V<T::Out>>`) still unfold and hit the limit.
+                                    self.state.as_mut().unwrap().fixed.push(ty);
+                                    if folded_ty != ty {
+                                        self.state.as_mut().unwrap().fixed.push(folded_ty);
+                                    }
+                                    let folded_bound = self.fold_ty(db, replacement);
+                                    let state = self.state.as_mut().unwrap();
+                                    state.fixed.truncate(entry_depth);
+                                    let bound_min_fixed = state.min_fixed_hit;
 
-        let mut dedup: IndexMap<TyId<'db>, ()> = IndexMap::new();
-
-        let solve_cx = TraitSolveCx::new(self.db, self.scope).with_assumptions(self.assumptions);
-        let (primary, secondary) = solve_cx.search_ingots_for_trait_inst(self.db, trait_inst);
-        let search_ingots = [Some(primary), secondary];
-
-        // Canonicalize the target trait instance so we can unify against it in a
-        // fresh table without mixing inference keys from other tables.
-        let canonical_target = Canonicalized::new(self.db, trait_inst);
-        canonical_target.with_materialized(self.db, |cx| {
-            let target_inst = cx.query();
-            let original_target = cx.try_extract::<TraitInstId<'db>>(target_inst);
-            for ingot in search_ingots.into_iter().flatten() {
-                for implementor in impls_for_trait_inst_with_possible_constraints(
-                    self.db,
-                    ingot,
-                    canonical_inst,
-                    self.assumptions,
-                ) {
-                    let Some(implementor) =
-                        complete_impl_assoc_ty(self.db, implementor, assoc.name)
-                    else {
-                        continue;
-                    };
-                    let candidate = cx.with_impl_assoc_ty(
-                        implementor,
-                        target_inst.self_ty(self.db),
-                        assoc.name,
-                        |cx, inst, assoc_ty| {
-                            cx.unify::<TraitInstId<'db>>(inst, target_inst).ok()?;
-                            if cx.try_extract::<TraitInstId<'db>>(target_inst) != original_target {
-                                return None;
+                                    if folded_bound == ty || folded_bound == folded_ty {
+                                        Some(folded_ty)
+                                    } else if bound_min_fixed == usize::MAX
+                                        || bound_min_fixed < entry_depth
+                                    {
+                                        Some(folded_bound)
+                                    } else {
+                                        // `replacement` mentioned `ty` (or `folded_ty`) in a
+                                        // larger type, e.g. `V<T::Out>`; unfold without `ty` in
+                                        // `fixed`.
+                                        state.min_fixed_hit = usize::MAX;
+                                        Some(self.fold_ty(db, folded_bound))
+                                    }
+                                } else {
+                                    Some(self.fold_ty(db, replacement))
+                                }
                             }
-                            let assoc_ty = cx.resolve::<TyId<'db>>(assoc_ty);
-                            cx.try_extract::<TyId<'db>>(assoc_ty)
-                        },
-                    );
-
-                    // Extract into the caller's inference environment before
-                    // continuing normalization, so scratch-local vars never
-                    // leak into the cache.
-                    if let Some(Some(folded)) = candidate {
-                        let norm = self.fold_ty(self.db, folded);
-                        dedup.entry(norm).or_insert(());
+                        }
                     }
                 }
             }
-        });
+            TyData::ConstTy(_) => {
+                let folded = ty.super_fold_with(db, self);
+                if self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.work > PROJECTION_WORK_LIMIT)
+                {
+                    None
+                } else {
+                    let resolved = if let TyData::ConstTy(const_ty) = folded.data(db)
+                        && let ConstTyData::Abstract(expr, expected_ty) = const_ty.data(db)
+                        && let ConstExpr::TraitConst(use_) = expr.data(db)
+                        && !collect_flags(db, use_.inst()).contains(TyFlags::HAS_VAR)
+                        && !expected_ty.has_var(db)
+                    {
+                        let use_ = use_.with_env(self.scope, self.assumptions);
+                        let unresolved =
+                            abstract_const_ty_from_assoc_const_use(db, use_, *expected_ty);
+                        const_ty_or_abstract_from_assoc_const_use(db, use_, *expected_ty)
+                            .filter(|&resolved| resolved != unresolved)
+                    } else {
+                        None
+                    };
+                    match resolved {
+                        Some(resolved) => {
+                            let resolved_ty = TyId::const_ty(db, resolved);
+                            if resolved_ty == ty {
+                                None
+                            } else {
+                                Some(self.fold_ty(db, resolved_ty))
+                            }
+                        }
+                        None => Some(folded),
+                    }
+                }
+            }
+            _ => unreachable!("only projections and trait constants are normalized one at a time"),
+        };
 
-        match dedup.len() {
-            0 => None,
-            1 => Some(*dedup.first().unwrap().0),
-            _ => None,
+        let state = self.state.as_mut().unwrap();
+        state.budget += 1;
+        let sub_min_fixed = state.min_fixed_hit;
+        let sub_depth_used = state.depth_used + 1;
+        state.depth_used = outer_depth_used.max(sub_depth_used);
+        state.min_fixed_hit = if sub_min_fixed < entry_depth {
+            outer_min_fixed.min(sub_min_fixed)
+        } else {
+            outer_min_fixed
+        };
+
+        let Some(normalized) = normalized.filter(|&normalized| {
+            state.work <= PROJECTION_WORK_LIMIT
+                && tree_size_within(db, normalized, PROJECTION_WORK_LIMIT).is_some()
+        }) else {
+            state.work = usize::MAX;
+            return NormalizedProjection::Limit;
+        };
+
+        if sub_min_fixed == usize::MAX {
+            state.cache.insert(
+                ty,
+                CachedProjection {
+                    ty: normalized,
+                    depth_used: sub_depth_used,
+                },
+            );
         }
+        NormalizedProjection::Ty(normalized)
     }
 }
 

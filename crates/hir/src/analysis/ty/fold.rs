@@ -5,7 +5,10 @@ use common::indexmap::{IndexMap, IndexSet};
 
 use super::{
     trait_def::{ImplementorId, TraitInstId, TraitRefId},
-    trait_resolution::{PredicateListId, TraitGoalSolution, TraitSolverQuery},
+    trait_resolution::{
+        NormalizeAnswer, NormalizeQuery, PredicateListId, ProjectionStep, SolverGoal,
+        TraitGoalSolution, TraitSolverQuery,
+    },
     ty_check::{
         ClosureCapture, ClosureInfo, EffectArg, EffectArgTarget, ExprProp, LocalBinding,
         ResolvedEffectArg,
@@ -518,6 +521,65 @@ impl<'db> TyFoldable<'db> for TraitSolverQuery<'db> {
             goal: self.goal.fold_with(db, folder),
             assumptions: self.assumptions.fold_with(db, folder),
             require_impl: self.require_impl,
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for NormalizeQuery<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: TyFolder<'db>,
+    {
+        Self {
+            trait_ref: self.trait_ref.fold_with(db, folder),
+            name: self.name,
+            mode: self.mode,
+            scope: self.scope,
+            assumptions: self.assumptions.fold_with(db, folder),
+            resolve_impls: self.resolve_impls,
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for SolverGoal<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: TyFolder<'db>,
+    {
+        match self {
+            Self::Trait(query) => Self::Trait(query.fold_with(db, folder)),
+            Self::NormalizesTo(query) => Self::NormalizesTo(query.fold_with(db, folder)),
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for NormalizeAnswer<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: TyFolder<'db>,
+    {
+        match self {
+            Self::Resolved { ty, source } => Self::Resolved {
+                ty: ty.fold_with(db, folder),
+                source,
+            },
+            Self::BindsQueryVar => Self::BindsQueryVar,
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for ProjectionStep<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: TyFolder<'db>,
+    {
+        match self {
+            Self::Resolved { ty, origin } => Self::Resolved {
+                ty: ty.fold_with(db, folder),
+                origin,
+            },
+            Self::Unresolved => Self::Unresolved,
+            Self::Limit => Self::Limit,
         }
     }
 }

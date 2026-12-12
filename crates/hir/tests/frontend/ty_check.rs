@@ -1418,10 +1418,20 @@ fn matched(_ o: own Option<S<X>>) -> u256 {{
         )
     };
 
+    // Under least-fixpoint `tablesolve`, `S<X>: Clearable` requires normalizing
+    // `X::Out`, whose impl requires `S<X>: Clearable`, so neither holds without
+    // panicking on a Salsa cycle.
     let inhabited = db.new_stand_alone("uninhabited_cycle.fe".into(), &source("u256"));
     let (top_mod, _) = db.top_mod(inhabited);
     let diags = diagnostics_for(&db, top_mod);
-    assert!(diags.is_empty(), "{diags:#?}");
+    assert!(
+        diagnostics_contain(&diags, "`S<X>` doesn't implement `Clearable`"),
+        "{diags:#?}"
+    );
+    assert!(
+        diagnostics_contain(&diags, "`X` doesn't implement `Tr`"),
+        "{diags:#?}"
+    );
 
     // `S<X>` is clearable only if `X::Out` is `!`, which makes it not
     // clearable, so the bound fails as it would without the query.
@@ -1431,5 +1441,663 @@ fn matched(_ o: own Option<S<X>>) -> u256 {{
     assert!(
         diagnostics_contain(&diags, "`X` doesn't implement `Tr`"),
         "{diags:#?}"
+    );
+}
+
+#[test]
+fn tablesolve_normalizes_to_recursive_and_blanket_cases() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_normalizes_to_cases.fe".into(),
+        r#"
+use core::marker::Clearable
+
+trait Mark {}
+impl<X> Mark for X {}
+
+trait Seq {
+    type Tail
+}
+trait Tr {
+    type Out
+}
+
+struct Nil {}
+struct Cons<T> { t: T }
+struct Wrap<T> { t: T }
+struct W<T> { t: T }
+struct S { x: u8 }
+
+impl<T> Seq for Cons<T> { type Tail = T }
+impl<T> Seq for Wrap<T> { type Tail = T }
+
+// Codex #8: terminating recursive generic impl is not divergent and resolves concrete instantiations.
+trait RecTr {
+    type Out
+}
+struct RecW<T> { t: T }
+impl RecTr for RecW<Nil> { type Out = u8 }
+impl<T: Seq> RecTr for RecW<T>
+where
+    RecW<T::Tail>: RecTr,
+{
+    type Out = <RecW<T::Tail> as RecTr>::Out
+}
+
+fn codex8(_ x: <RecW<Cons<Nil>> as RecTr>::Out) -> u8 {
+    x
+}
+
+// Codex #9: blanket `impl<X> Mark for X {}` proves `<Wrap<X> as Seq>::Tail: Mark`.
+trait BlanketTr {
+    type Out
+}
+struct BW<T> { t: T }
+impl<T> BlanketTr for BW<T>
+where
+    <Wrap<T> as Seq>::Tail: Mark,
+{
+    type Out = u8
+}
+
+fn codex9<X>(_ x: <BW<X> as BlanketTr>::Out) -> u8
+where
+    BW<X>: BlanketTr,
+{
+    x
+}
+
+// Codex #10: `U: Pick<P, P>` cannot match `U: Pick<u8, u16>`.
+trait Pick<X, Y> {}
+trait Assoc { type A }
+trait PickTr { type Out }
+struct PW<T> { t: T }
+impl<T> PickTr for PW<T> { type Out = u8 }
+impl<T: Pick<u8, u16>> PickTr for PW<T> { type Out = u16 }
+
+fn codex10_param<U: Pick<P, P>, P>(_ x: <PW<U> as PickTr>::Out) -> u8 {
+    x
+}
+
+fn codex10_proj<U: Pick<<V as Assoc>::A, <V as Assoc>::A>, V: Assoc>(
+    _ x: <PW<U> as PickTr>::Out,
+) -> u8 {
+    x
+}
+
+// Codex #12: non-Self impl header projection normalizes.
+trait HeaderAssoc { type A }
+struct HS {}
+impl HeaderAssoc for HS { type A = u8 }
+trait HeaderTr<T> { type Out }
+struct HW {}
+impl HeaderTr<<HS as HeaderAssoc>::A> for HW { type Out = bool }
+
+fn codex12(_ x: <HW as HeaderTr<u8>>::Out) -> bool {
+    x
+}
+
+// Codex #15: `Clearable` where clause in `NormalizesTo`.
+trait ClearTr { type Out }
+struct CW<T> { t: T }
+impl<T> ClearTr for CW<T>
+where
+    [S; 0]: Clearable,
+{
+    type Out = u8
+}
+
+fn codex15<T>(_ x: <CW<T> as ClearTr>::Out) -> u8
+where
+    CW<T>: ClearTr,
+{
+    x
+}
+
+// Former #1872 regression 1: rival impl refuted by projection where-clause.
+trait Foo { type X }
+trait Bar {}
+trait RivalTr { type Out }
+struct RW<T> { t: T }
+impl Foo for u8 { type X = u16 }
+impl RivalTr for RW<u8> { type Out = u8 }
+impl<T: Foo> RivalTr for RW<T>
+where
+    <T as Foo>::X: Bar,
+{
+    type Out = bool
+}
+
+fn rival_refuted(_ x: <RW<u8> as RivalTr>::Out) -> u8 {
+    x
+}
+
+// Former #1872 regression 2: projection where-clause proved by assumed bound.
+trait StrictMark {}
+trait WrapTr { type Out }
+struct WW<T> { t: T }
+impl<T> WrapTr for WW<T>
+where
+    <Wrap<T> as Seq>::Tail: StrictMark,
+{
+    type Out = u8
+}
+
+fn h<T: StrictMark>(_ x: <WW<T> as WrapTr>::Out) -> u8
+where
+    WW<T>: WrapTr,
+{
+    x
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn tablesolve_normalizes_to_equality_diamond_memoizes() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_equality_diamond.fe".into(),
+        r#"
+trait Tr {
+    type Out
+}
+
+fn codex11<
+    T0: Tr<Out = (T1::Out, T1::Out, T1::Out)>,
+    T1: Tr<Out = (T2::Out, T2::Out, T2::Out)>,
+    T2: Tr<Out = (T3::Out, T3::Out, T3::Out)>,
+    T3: Tr<Out = (T4::Out, T4::Out, T4::Out)>,
+    T4: Tr<Out = (T5::Out, T5::Out, T5::Out)>,
+    T5: Tr<Out = (T6::Out, T6::Out, T6::Out)>,
+    T6: Tr<Out = (T7::Out, T7::Out, T7::Out)>,
+    T7: Tr<Out = (T8::Out, T8::Out, T8::Out)>,
+    T8: Tr<Out = (T9::Out, T9::Out, T9::Out)>,
+    T9: Tr<Out = C0::Out>,
+    C0: Tr<Out = C1::Out>,
+    C1: Tr<Out = C2::Out>,
+    C2: Tr<Out = C3::Out>,
+    C3: Tr<Out = C4::Out>,
+    C4: Tr<Out = C5::Out>,
+    C5: Tr<Out = C6::Out>,
+    C6: Tr<Out = C7::Out>,
+    C7: Tr<Out = C8::Out>,
+    C8: Tr<Out = C9::Out>,
+    C9: Tr<Out = u8>,
+>(_ x: own T0::Out) -> T0::Out {
+    x
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn tablesolve_normalizes_to_growing_impl_header_terminates() {
+    let mut db = HirAnalysisTestDb::default();
+    // Codex #13: growing non-Self impl header projection terminates cleanly without stack overflow.
+    let file = db.new_stand_alone(
+        "tablesolve_growing_impl_header.fe".into(),
+        r#"
+trait Tr<T> {
+    type Out
+}
+struct W<T> { t: T }
+
+impl<T> Tr<<W<(T,)> as Tr<u8>>::Out> for W<T> {
+    type Out = u8
+}
+
+fn codex13(_ x: <W<u8> as Tr<u8>>::Out) {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(
+        diagnostics_contain(&diags, "type normalization limit exceeded"),
+        "{diags:#?}"
+    );
+}
+
+#[test]
+fn tablesolve_non_injective_projection_equality() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_non_injective_projection_equality.fe".into(),
+        r#"
+trait Iterator {
+    type Item
+}
+
+struct Skip<I> { inner: I }
+impl<I: Iterator> Iterator for Skip<I> {
+    type Item = I::Item
+}
+
+struct Map<I> { inner: I }
+impl<I: Iterator> Iterator for Map<I> {
+    type Item = I::Item
+}
+
+fn require_item<I: Iterator, J: Iterator<Item = I::Item>>() {}
+
+fn check<I: Iterator>() {
+    require_item<I, Skip<I>>()
+    require_item<I, Map<Skip<I>>>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn tablesolve_undecided_projection_waits_for_inference_and_where_clause_does_not_bind_query_var() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_undecided_projection_waits.fe".into(),
+        r#"
+trait Gate {
+    type Assoc
+}
+impl Gate for u8 {
+    type Assoc = u8
+}
+
+trait Pass {
+    type Out
+}
+struct Boxed<T> {
+    t: T,
+}
+impl<T: Gate> Pass for Boxed<T> {
+    type Out = T::Assoc
+}
+
+fn make_boxed<T>() -> Boxed<T> {
+    todo()
+}
+
+fn pass_out<T>(_ b: Boxed<T>) -> <Boxed<T> as Pass>::Out
+where
+    Boxed<T>: Pass,
+{
+    todo()
+}
+
+fn take_bool_boxed(_ b: Boxed<bool>) {}
+
+// `Boxed<?0>::Out` must not resolve to `u8` via `?0: Gate` when `?0` later unifies with `bool`.
+fn gate_rejects_bool() {
+    let b = make_boxed()
+    let _x = pass_out(b)
+    take_bool_boxed(b)
+}
+
+trait Mark {}
+trait Tr {
+    type Out
+}
+struct Nil {}
+struct W<T> {
+    t: T,
+}
+impl Tr for W<Nil> {
+    type Out = u8
+}
+impl<T: Mark> Tr for W<T> {
+    type Out = bool
+}
+
+trait Consume {}
+impl Consume for u8 {}
+
+fn make_w<T>() -> W<T> {
+    todo()
+}
+
+fn use_out<T>(_ w: W<T>)
+where
+    W<T>: Tr,
+    <W<T> as Tr>::Out: Consume,
+{
+}
+
+fn take_nil(_ w: W<Nil>) {}
+
+// `W<?0>::Out: Consume` hits an undecided projection (`BindsQueryVar`) before `take_nil(w)`,
+// so it waits instead of prematurely failing.
+fn trait_goal_waits_on_undecided_projection() {
+    let w = make_w()
+    use_out(w)
+    take_nil(w)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(
+        diagnostics_contain(&diags, "bool: Gate"),
+        "expected Gate diagnostic for Boxed<bool>, got: {diags:#?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.message.contains("type mismatch")),
+        "unexpected type mismatch diagnostic: {diags:#?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.message.contains("Consume")),
+        "trait_goal_waits_on_undecided_projection should have passed: {diags:#?}"
+    );
+}
+
+#[test]
+fn tablesolve_competing_fixed_header_answer_impls_do_not_commit_early() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_competing_fixed_header_answer_impls.fe".into(),
+        r#"
+trait A {}
+trait B {}
+struct X {}
+struct Y {}
+impl A for X {}
+impl B for Y {}
+
+trait Foo {
+    type Out
+}
+impl<T: A> Foo for T {
+    type Out = u8
+}
+impl<T: B> Foo for T {
+    type Out = bool
+}
+
+fn make<T>() -> T {
+    todo()
+}
+
+fn out_of<T: Foo>(_ x: T) -> <T as Foo>::Out {
+    todo()
+}
+
+fn take_y(_ y: Y) {}
+fn take_bool(_ b: bool) {}
+
+fn test() {
+    let v = make()
+    let o = out_of(v)
+    take_y(v)
+    take_bool(o)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn tablesolve_undecided_nested_normalizes_to_does_not_discharge_early() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_undecided_nested_normalizes_to.fe".into(),
+        r#"
+trait A {}
+trait B {}
+struct X {}
+struct Y {}
+impl A for X {}
+impl B for Y {}
+
+trait Tr {
+    type Out
+}
+struct W<T> {
+    t: T,
+}
+impl<T: A> Tr for W<T> {
+    type Out = u8
+}
+impl<T: B> Tr for W<T> {
+    type Out = bool
+}
+
+trait Conv<T> {}
+struct S {}
+impl Conv<u8> for S {}
+
+fn make<T>() -> W<T> {
+    todo()
+}
+fn go<T, U>(_ w: W<T>, _ u: U)
+where
+    W<T>: Tr,
+    U: Conv<<W<T> as Tr>::Out>,
+{
+}
+fn take_y(_ w: W<Y>) {}
+
+fn test() {
+    let w = make()
+    go(w, S {})
+    take_y(w)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(
+        diagnostics_contain(&diags, "Conv<bool>"),
+        "expected Conv<bool> diagnostic, got: {diags:#?}"
+    );
+}
+
+#[test]
+fn tablesolve_cyclic_equality_assumptions_in_candidate_terminate() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_cyclic_equality_assumptions.fe".into(),
+        r#"
+trait Tr {
+    type Out
+}
+trait Foo<U> {}
+
+fn need<T: Foo<u8>>(_ t: T) {}
+
+fn f<
+    A: Tr<Out = <B as Tr>::Out>,
+    B: Tr<Out = <A as Tr>::Out>,
+    T: Foo<<A as Tr>::Out> + Foo<u8>,
+>(_ t: T) {
+    need(t)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn tablesolve_many_projections_in_one_goal_linear() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_many_projections_linear.fe".into(),
+        r#"
+trait Tr {
+    type Out
+}
+trait Mark {}
+trait Foo {}
+
+struct S {}
+impl Tr for S {
+    type Out = u8
+}
+
+impl Mark for (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8) {}
+
+struct P<A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14> {
+    a1: A1,
+}
+
+impl<
+    A1: Tr, A2: Tr, A3: Tr, A4: Tr, A5: Tr, A6: Tr, A7: Tr,
+    A8: Tr, A9: Tr, A10: Tr, A11: Tr, A12: Tr, A13: Tr, A14: Tr,
+> Foo for P<A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14>
+where
+    (
+        A1::Out, A2::Out, A3::Out, A4::Out, A5::Out, A6::Out, A7::Out,
+        A8::Out, A9::Out, A10::Out, A11::Out, A12::Out, A13::Out, A14::Out,
+    ): Mark,
+{}
+
+fn need<T: Foo>() {}
+
+fn test() {
+    need<P<S, S, S, S, S, S, S, S, S, S, S, S, S, S>>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn tablesolve_undecided_projection_on_dead_branch_does_not_leak_ambiguity() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_undecided_projection_no_leak.fe".into(),
+        r#"
+trait Q {
+    type A
+}
+trait Tr<T> {}
+struct W<X> {
+    x: X,
+}
+impl<X: Q> Tr<X::A> for W<X> {}
+impl Tr<u8> for bool {}
+
+trait It {
+    type Item
+}
+struct S {}
+impl It for S {
+    type Item = bool
+}
+
+trait Foo {}
+struct F<I> {
+    i: I,
+}
+impl<I: It<Item = U>, U: Tr<u8>> Foo for F<I> {}
+
+fn need<T: Foo>(_ x: T) {}
+
+fn test(_ x: F<S>) {
+    need(x)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn tablesolve_normalize_assumption_binding_query_var_prevents_early_impl_commit() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_normalize_assumption_binds_query_var.fe".into(),
+        r#"
+trait A {}
+struct X {}
+impl A for X {}
+
+trait Tr {
+    type Out
+}
+struct W<T> {
+    t: T,
+}
+impl<T: A> Tr for W<T> {
+    type Out = u8
+}
+
+fn make<T>() -> W<T> {
+    todo()
+}
+fn out<T: Tr>(_ w: W<T>) -> <W<T> as Tr>::Out {
+    todo()
+}
+fn same<T>(_ a: W<T>, _ b: W<T>) {}
+
+fn bad<T>(_ p: W<T>) -> u8
+where
+    W<T>: Tr<Out = bool>,
+{
+    let w = make()
+    let o = out(w)
+    same(w, p)
+    o
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(
+        diagnostics_contain(&diags, "expected `u8`, but `bool` is given"),
+        "expected type mismatch returning bool as u8, got: {diags:#?}"
+    );
+}
+
+#[test]
+fn tablesolve_recursive_normalize_impl_where_clause_respects_depth_budget() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_recursive_normalize_impl_where_clause.fe".into(),
+        r#"
+trait Mark {}
+trait Tr {
+    type Out
+}
+trait Tr2 {
+    type Out
+}
+struct W<T> {
+    t: T,
+}
+impl<T> Tr for W<T>
+where
+    <W<(T,)> as Tr>::Out: Mark,
+{
+    type Out = u8
+}
+impl<T> Tr2 for W<T>
+where
+    <W<T> as Tr2>::Out: Mark,
+{
+    type Out = u8
+}
+
+fn probe_growing(_ x: <W<u8> as Tr>::Out) {}
+fn probe_cyclic(_ x: <W<u8> as Tr2>::Out) {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(
+        diagnostics_contain(&diags, "type normalization limit exceeded"),
+        "expected depth limit diagnostic, got: {diags:#?}"
     );
 }
