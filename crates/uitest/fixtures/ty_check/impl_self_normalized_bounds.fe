@@ -11,3 +11,9 @@ trait Family {
 trait Mark<T> {}
 
 impl<T: Family<F = Box>> Mark<T> for T::F<bool> {}
+
+fn bad_param<T: Family<F = Box>>(_ x: T::F<bool>) {}
+
+struct BadField<T: Family<F = Box>> {
+    x: T::F<bool>,
+}

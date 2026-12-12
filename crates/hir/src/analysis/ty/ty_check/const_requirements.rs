@@ -2368,12 +2368,22 @@ pub(super) fn written_bound_failures<'db>(
             check_goals_wf(db, solve_cx, &[bound]).diag(written.span.clone(), true)
         });
         let failure = alias_failure.or_else(|| {
-            let checked = !ty.has_invalid(db)
-                && !(ty.has_projection(db)
-                    && normalize_ty(db, ty, written.scope, assumptions).has_invalid(db));
-            checked
-                .then(|| check_ty_wf(db, solve_cx, ty).diag(written.span.clone(), true))
-                .flatten()
+            if ty.has_invalid(db) {
+                return None;
+            }
+            let normalized = ty
+                .has_projection(db)
+                .then(|| normalize_ty(db, ty, written.scope, assumptions));
+            if normalized.is_some_and(|n| n.has_invalid(db)) {
+                return None;
+            }
+            check_ty_wf(db, solve_cx, ty)
+                .diag(written.span.clone(), true)
+                .or_else(|| {
+                    normalized
+                        .filter(|&n| n != ty)
+                        .and_then(|n| check_ty_wf(db, solve_cx, n).diag(written.span.clone(), true))
+                })
         });
         // Not every error makes a type invalid, as a function named as a type
         // doesn't. Const-like generic arguments cannot be checked via
