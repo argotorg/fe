@@ -938,6 +938,213 @@ struct DeferredHeader<'db> {
     unbound_query_vars: Vec<TyId<'db>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+struct CandidateStateKey<'db> {
+    parent: Key<'db>,
+    finished: bool,
+    state: Solution<CandidateStatePayload<'db>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+struct CandidateStatePayload<'db> {
+    kind: CandidateStateKind<'db>,
+    candidate_inst: TraitInstId<'db>,
+    target_inst: TraitInstId<'db>,
+    assumptions: PredicateListId<'db>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+enum CandidateStateKind<'db> {
+    TraitImpl {
+        root_goal: TraitInstId<'db>,
+        selected_impl: ImplementorId<'db>,
+        constraints: PredicateListId<'db>,
+        goal_mode: Option<BorrowKind>,
+    },
+    TraitImplRecheck {
+        root_goal: TraitInstId<'db>,
+        selected_impl: ImplementorId<'db>,
+        saw_undecided: bool,
+    },
+    TraitAssumption {
+        root_goal: TraitInstId<'db>,
+    },
+    NormalizeAssumption {
+        orig_trait_ref: TraitRefId<'db>,
+        orig_assoc_ty: TyId<'db>,
+        bound: TyId<'db>,
+        bound_query_var: bool,
+    },
+    NormalizeImpl {
+        orig_trait_ref: TraitRefId<'db>,
+        mode: Option<ShapeMode>,
+        selected_impl: ImplementorId<'db>,
+        assoc_ty: TyId<'db>,
+        constraints: PredicateListId<'db>,
+        sole_impl_candidate: bool,
+        bound_query_var: bool,
+    },
+    NormalizeImplRecheck {
+        orig_trait_ref: TraitRefId<'db>,
+        mode: Option<ShapeMode>,
+        origin: Option<ImplTrait<'db>>,
+        assoc_ty: TyId<'db>,
+        force_binds_query_var: bool,
+        bound_query_var: bool,
+    },
+}
+
+impl<'db> TyVisitable<'db> for CandidateStateKind<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        match self {
+            Self::TraitImpl {
+                root_goal,
+                constraints,
+                ..
+            } => {
+                root_goal.visit_with(visitor);
+                constraints.visit_with(visitor);
+            }
+            Self::TraitImplRecheck { root_goal, .. } | Self::TraitAssumption { root_goal } => {
+                root_goal.visit_with(visitor);
+            }
+            Self::NormalizeAssumption {
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+                ..
+            } => {
+                orig_trait_ref.visit_with(visitor);
+                orig_assoc_ty.visit_with(visitor);
+                bound.visit_with(visitor);
+            }
+            Self::NormalizeImpl {
+                orig_trait_ref,
+                assoc_ty,
+                constraints,
+                ..
+            } => {
+                orig_trait_ref.visit_with(visitor);
+                assoc_ty.visit_with(visitor);
+                constraints.visit_with(visitor);
+            }
+            Self::NormalizeImplRecheck {
+                orig_trait_ref,
+                assoc_ty,
+                ..
+            } => {
+                orig_trait_ref.visit_with(visitor);
+                assoc_ty.visit_with(visitor);
+            }
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for CandidateStateKind<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: TyFolder<'db>,
+    {
+        match self {
+            Self::TraitImpl {
+                root_goal,
+                selected_impl,
+                constraints,
+                goal_mode,
+            } => Self::TraitImpl {
+                root_goal: root_goal.fold_with(db, folder),
+                selected_impl,
+                constraints: constraints.fold_with(db, folder),
+                goal_mode,
+            },
+            Self::TraitImplRecheck {
+                root_goal,
+                selected_impl,
+                saw_undecided,
+            } => Self::TraitImplRecheck {
+                root_goal: root_goal.fold_with(db, folder),
+                selected_impl,
+                saw_undecided,
+            },
+            Self::TraitAssumption { root_goal } => Self::TraitAssumption {
+                root_goal: root_goal.fold_with(db, folder),
+            },
+            Self::NormalizeAssumption {
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+                bound_query_var,
+            } => Self::NormalizeAssumption {
+                orig_trait_ref: orig_trait_ref.fold_with(db, folder),
+                orig_assoc_ty: orig_assoc_ty.fold_with(db, folder),
+                bound: bound.fold_with(db, folder),
+                bound_query_var,
+            },
+            Self::NormalizeImpl {
+                orig_trait_ref,
+                mode,
+                selected_impl,
+                assoc_ty,
+                constraints,
+                sole_impl_candidate,
+                bound_query_var,
+            } => Self::NormalizeImpl {
+                orig_trait_ref: orig_trait_ref.fold_with(db, folder),
+                mode,
+                selected_impl,
+                assoc_ty: assoc_ty.fold_with(db, folder),
+                constraints: constraints.fold_with(db, folder),
+                sole_impl_candidate,
+                bound_query_var,
+            },
+            Self::NormalizeImplRecheck {
+                orig_trait_ref,
+                mode,
+                origin,
+                assoc_ty,
+                force_binds_query_var,
+                bound_query_var,
+            } => Self::NormalizeImplRecheck {
+                orig_trait_ref: orig_trait_ref.fold_with(db, folder),
+                mode,
+                origin,
+                assoc_ty: assoc_ty.fold_with(db, folder),
+                force_binds_query_var,
+                bound_query_var,
+            },
+        }
+    }
+}
+
+impl<'db> TyVisitable<'db> for CandidateStatePayload<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        self.kind.visit_with(visitor);
+        self.candidate_inst.visit_with(visitor);
+        self.target_inst.visit_with(visitor);
+        self.assumptions.visit_with(visitor);
+    }
+}
+
+impl<'db> TyFoldable<'db> for CandidateStatePayload<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: TyFolder<'db>,
+    {
+        Self {
+            kind: self.kind.fold_with(db, folder),
+            candidate_inst: self.candidate_inst.fold_with(db, folder),
+            target_inst: self.target_inst.fold_with(db, folder),
+            assumptions: self.assumptions.fold_with(db, folder),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum CandidateKind<'db> {
     TraitImpl {
@@ -1341,6 +1548,7 @@ struct TraitResolutionContext<'db> {
     nested_depth: usize,
     header_checks_remaining: usize,
     active_keys: FxHashSet<Key<'db>>,
+    seen_candidate_states: FxHashSet<CandidateStateKey<'db>>,
 }
 
 impl<'db> TraitResolutionContext<'db> {
@@ -1361,6 +1569,7 @@ impl<'db> TraitResolutionContext<'db> {
             nested_depth: 0,
             header_checks_remaining: MAX_HEADER_SUBGOAL_CHECKS,
             active_keys: FxHashSet::default(),
+            seen_candidate_states: FxHashSet::default(),
         }
     }
 
@@ -1384,6 +1593,7 @@ impl<'db> TraitResolutionContext<'db> {
             nested_depth: 0,
             header_checks_remaining: MAX_HEADER_SUBGOAL_CHECKS,
             active_keys: FxHashSet::default(),
+            seen_candidate_states: FxHashSet::default(),
         }
     }
 
@@ -1784,6 +1994,95 @@ impl<'db> TraitResolutionContext<'db> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn record_candidate_state(
+        &mut self,
+        parent: &Key<'db>,
+        table: &mut PersistentUnificationTable<'db>,
+        kind: &CandidateKind<'db>,
+        candidate_inst: TraitInstId<'db>,
+        target_inst: TraitInstId<'db>,
+        assumptions: PredicateListId<'db>,
+        finished: bool,
+    ) -> bool {
+        let state_kind = match *kind {
+            CandidateKind::TraitImpl {
+                root_goal,
+                selected_impl,
+                constraints,
+                goal_mode,
+            } => CandidateStateKind::TraitImpl {
+                root_goal,
+                selected_impl,
+                constraints,
+                goal_mode,
+            },
+            CandidateKind::TraitImplRecheck {
+                root_goal,
+                selected_impl,
+                saw_undecided,
+            } => CandidateStateKind::TraitImplRecheck {
+                root_goal,
+                selected_impl,
+                saw_undecided,
+            },
+            CandidateKind::TraitAssumption { root_goal } => {
+                CandidateStateKind::TraitAssumption { root_goal }
+            }
+            CandidateKind::NormalizeAssumption {
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+            } => CandidateStateKind::NormalizeAssumption {
+                orig_trait_ref,
+                orig_assoc_ty,
+                bound,
+                bound_query_var: binds_query_var(self.db, table, orig_trait_ref),
+            },
+            CandidateKind::NormalizeImpl {
+                query,
+                selected_impl,
+                assoc_ty,
+                constraints,
+                sole_impl_candidate,
+            } => CandidateStateKind::NormalizeImpl {
+                orig_trait_ref: query.trait_ref,
+                mode: query.mode,
+                selected_impl,
+                assoc_ty,
+                constraints,
+                sole_impl_candidate,
+                bound_query_var: binds_query_var(self.db, table, query.trait_ref),
+            },
+            CandidateKind::NormalizeImplRecheck {
+                orig_trait_ref,
+                assoc_ty,
+                mode,
+                origin,
+                force_binds_query_var,
+            } => CandidateStateKind::NormalizeImplRecheck {
+                orig_trait_ref,
+                mode,
+                origin,
+                assoc_ty,
+                force_binds_query_var,
+                bound_query_var: binds_query_var(self.db, table, orig_trait_ref),
+            },
+        };
+        let payload = CandidateStatePayload {
+            kind: state_kind,
+            candidate_inst,
+            target_inst,
+            assumptions,
+        };
+        let state = parent.canonicalize_solution(self.db, table, payload);
+        self.seen_candidate_states.insert(CandidateStateKey {
+            parent: *parent,
+            finished,
+            state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn unify_or_normalize_candidate(
         &mut self,
         parent: &Key<'db>,
@@ -1802,6 +2101,19 @@ impl<'db> TraitResolutionContext<'db> {
             let snapshot = table.snapshot();
             if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok() {
                 table.commit(snapshot);
+                if visited.len() > 1
+                    && !self.record_candidate_state(
+                        parent,
+                        &mut table,
+                        &kind,
+                        candidate_inst,
+                        target_inst,
+                        assumptions,
+                        true,
+                    )
+                {
+                    return Transition::Reject;
+                }
                 return self.finish_candidate_unification(
                     parent,
                     table,
@@ -1821,6 +2133,17 @@ impl<'db> TraitResolutionContext<'db> {
                 let candidate_inst = candidate_inst.fold_with(self.db, &mut table);
                 let target_inst = target_inst.fold_with(self.db, &mut table);
                 let folded_assumptions = assumptions.fold_with(self.db, &mut table);
+                if !self.record_candidate_state(
+                    parent,
+                    &mut table,
+                    &kind,
+                    candidate_inst,
+                    target_inst,
+                    folded_assumptions,
+                    false,
+                ) {
+                    return Transition::Reject;
+                }
                 let make_norm_query = |proj: AssocTy<'db>| NormalizeQuery {
                     trait_ref: proj.trait_,
                     name: proj.name,
@@ -1862,6 +2185,19 @@ impl<'db> TraitResolutionContext<'db> {
                 if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok()
                 {
                     table.commit(mismatch_snapshot);
+                    if visited.len() > 1
+                        && !self.record_candidate_state(
+                            parent,
+                            &mut table,
+                            &kind,
+                            candidate_inst,
+                            target_inst,
+                            assumptions,
+                            true,
+                        )
+                    {
+                        return Transition::Reject;
+                    }
                     self.finish_candidate_unification(parent, table, kind, assumptions, false, None)
                 } else {
                     table.rollback_to(mismatch_snapshot);
@@ -3324,6 +3660,7 @@ fn solve_with_budget<'db>(
             0
         },
         active_keys,
+        seen_candidate_states: FxHashSet::default(),
     };
     let mut observer = UnresolvedGoalObserver::default();
     let config = Config {

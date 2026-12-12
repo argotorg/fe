@@ -2478,3 +2478,166 @@ fn test_valid() {
     let diags = diagnostics_for(&db, top_mod);
     assert!(diags.is_empty(), "{diags:#?}");
 }
+
+#[test]
+fn tablesolve_converging_two_sided_projection_pairs_deduplicate() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_converging_two_sided_pairs.fe".into(),
+        r#"
+trait Tr {
+    type A1
+    type A2
+    type A3
+    type A4
+    type A5
+    type A6
+    type A7
+    type A8
+    type A9
+    type A10
+    type A11
+    type A12
+    type A13
+    type A14
+}
+struct W<T> {
+    t: T,
+}
+struct Skip<I> {
+    inner: I,
+}
+impl<X> Tr for W<X> {
+    type A1 = u8
+    type A2 = u8
+    type A3 = u8
+    type A4 = u8
+    type A5 = u8
+    type A6 = u8
+    type A7 = u8
+    type A8 = u8
+    type A9 = u8
+    type A10 = u8
+    type A11 = u8
+    type A12 = u8
+    type A13 = u8
+    type A14 = u8
+}
+impl<I: Tr> Tr for Skip<I> {
+    type A1 = I::A1
+    type A2 = I::A2
+    type A3 = I::A3
+    type A4 = I::A4
+    type A5 = I::A5
+    type A6 = I::A6
+    type A7 = I::A7
+    type A8 = I::A8
+    type A9 = I::A9
+    type A10 = I::A10
+    type A11 = I::A11
+    type A12 = I::A12
+    type A13 = I::A13
+    type A14 = I::A14
+}
+
+trait Rel<X> {}
+trait Need {}
+trait NeedDeep {}
+struct Pair<U, T> {
+    u: U,
+    t: T,
+}
+impl<U, T> Need for Pair<U, T>
+where
+    U: Rel<(
+        <W<T> as Tr>::A1,
+        <W<T> as Tr>::A2,
+        <W<T> as Tr>::A3,
+        <W<T> as Tr>::A4,
+        <W<T> as Tr>::A5,
+        <W<T> as Tr>::A6,
+        <W<T> as Tr>::A7,
+        <W<T> as Tr>::A8,
+        <W<T> as Tr>::A9,
+        <W<T> as Tr>::A10,
+        <W<T> as Tr>::A11,
+        <W<T> as Tr>::A12,
+        <W<T> as Tr>::A13,
+        <W<T> as Tr>::A14,
+    )>,
+{}
+
+impl<U, T> NeedDeep for Pair<U, T>
+where
+    U: Rel<(
+        <Skip<W<T>> as Tr>::A1,
+        <Skip<W<T>> as Tr>::A2,
+        <Skip<W<T>> as Tr>::A3,
+        <Skip<W<T>> as Tr>::A4,
+        <Skip<W<T>> as Tr>::A5,
+        <Skip<W<T>> as Tr>::A6,
+        <Skip<W<T>> as Tr>::A7,
+        <Skip<W<T>> as Tr>::A8,
+    )>,
+{}
+
+fn make_pair<U, T>(_ u: U) -> Pair<U, T> {
+    todo()
+}
+fn require_need<P: Need>(_ p: P) {}
+fn require_need_deep<P: NeedDeep>(_ p: P) {}
+fn take_u16_pair<U>(_ p: Pair<U, u16>) {}
+
+fn check_many<U>(_ u: U)
+where
+    U: Rel<(
+        <W<bool> as Tr>::A1,
+        <W<bool> as Tr>::A2,
+        <W<bool> as Tr>::A3,
+        <W<bool> as Tr>::A4,
+        <W<bool> as Tr>::A5,
+        <W<bool> as Tr>::A6,
+        <W<bool> as Tr>::A7,
+        <W<bool> as Tr>::A8,
+        <W<bool> as Tr>::A9,
+        <W<bool> as Tr>::A10,
+        <W<bool> as Tr>::A11,
+        <W<bool> as Tr>::A12,
+        <W<bool> as Tr>::A13,
+        <W<bool> as Tr>::A14,
+    )>,
+{
+    let p = make_pair(u)
+    require_need(p)
+    take_u16_pair(p)
+}
+
+fn check_deep<U>(_ u: U)
+where
+    U: Rel<(
+        <Skip<W<bool>> as Tr>::A1,
+        <Skip<W<bool>> as Tr>::A2,
+        <Skip<W<bool>> as Tr>::A3,
+        <Skip<W<bool>> as Tr>::A4,
+        <Skip<W<bool>> as Tr>::A5,
+        <Skip<W<bool>> as Tr>::A6,
+        <Skip<W<bool>> as Tr>::A7,
+        <Skip<W<bool>> as Tr>::A8,
+    )>,
+{
+    let p = make_pair(u)
+    require_need_deep(p)
+    take_u16_pair(p)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let start = std::time::Instant::now();
+    let diags = diagnostics_for(&db, top_mod);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "expected linear deduplication, took {elapsed:?}"
+    );
+    assert!(diags.is_empty(), "{diags:#?}");
+}
