@@ -76,7 +76,7 @@ pub(crate) fn sol_codec_bits<'db>(
 }
 
 /// std's scope and `T` when `inst` is `SolLanes: LaneCodec<T>`.
-fn sol_codec_elem<'db>(
+pub(crate) fn sol_codec_elem<'db>(
     db: &'db dyn HirAnalysisDb,
     inst: TraitInstId<'db>,
 ) -> Option<(ScopeId<'db>, TyId<'db>)> {

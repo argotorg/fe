@@ -5,8 +5,8 @@ use super::{
     const_ty::ConstTyData,
     fold::TyFoldable,
     normalize::{normalize_from_assumptions, normalize_ty},
-    trait_def::{ImplementorId, TraitInstId},
-    ty_def::{BorrowKind, Kind, TyData, TyFlags, TyId},
+    trait_def::{ImplementorId, TraitInstId, TraitRefId},
+    ty_def::{AssocTy, BorrowKind, Kind, ShapeMode, TyData, TyFlags, TyId},
     visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
 };
 use crate::analysis::{
@@ -15,7 +15,9 @@ use crate::analysis::{
     ty::{
         trait_resolution::{
             constraint::ty_constraints,
-            table_solver::{TargetSolutionMatch, TargetSolutionStatus, has_solution, solve},
+            table_solver::{
+                TargetSolutionMatch, TargetSolutionStatus, has_solution, solve, solve_normalize,
+            },
         },
         unify::UnificationTable,
     },
@@ -23,8 +25,8 @@ use crate::analysis::{
 use crate::{
     Ingot,
     hir_def::{
-        GenericArg, HirIngot, ModeMarker, PathId, TraitRefId, TypeId, TypeKind,
-        scope_graph::ScopeId,
+        GenericArg, HirIngot, IdentId, ImplTrait, ModeMarker, PathId, TraitRefId as HirTraitRefId,
+        TypeId, TypeKind, scope_graph::ScopeId,
     },
 };
 use common::indexmap::IndexSet;
@@ -45,6 +47,86 @@ pub struct TraitSolverQuery<'db> {
     pub assumptions: PredicateListId<'db>,
     /// Select an implementation at this goal; obligations still use assumptions.
     pub require_impl: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub struct NormalizeQuery<'db> {
+    pub trait_ref: TraitRefId<'db>,
+    pub name: IdentId<'db>,
+    pub mode: Option<ShapeMode>,
+    pub scope: ScopeId<'db>,
+    pub assumptions: PredicateListId<'db>,
+    pub resolve_impls: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum SolverGoal<'db> {
+    Trait(TraitSolverQuery<'db>),
+    NormalizesTo(NormalizeQuery<'db>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum NormalizeSource<'db> {
+    Assumption,
+    Callable,
+    Impl(Option<ImplTrait<'db>>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum NormalizeAnswer<'db> {
+    Resolved {
+        ty: TyId<'db>,
+        source: NormalizeSource<'db>,
+    },
+    BindsQueryVar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum ProjectionStep<'db> {
+    Resolved {
+        ty: TyId<'db>,
+        origin: Option<ImplTrait<'db>>,
+    },
+    Unresolved,
+    Limit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CanonicalSolverGoal<'db> {
+    raw: SolverGoal<'db>,
+    canonical: Canonical<SolverGoal<'db>>,
+    original: Canonicalized<'db, SolverGoal<'db>>,
+}
+
+impl<'db> CanonicalSolverGoal<'db> {
+    pub(crate) fn from_goal(db: &'db dyn HirAnalysisDb, raw: SolverGoal<'db>) -> Self {
+        let original = Canonicalized::new(db, raw);
+        Self {
+            raw,
+            canonical: original.canonical(),
+            original,
+        }
+    }
+
+    pub(crate) fn goal(&self) -> SolverGoal<'db> {
+        self.raw
+    }
+
+    pub(crate) fn canonical(&self) -> Canonical<SolverGoal<'db>> {
+        self.canonical
+    }
+
+    pub(crate) fn extract_solution<S, U>(
+        &self,
+        table: &mut crate::analysis::ty::unify::UnificationTableBase<'db, S>,
+        solution: Solution<U>,
+    ) -> U
+    where
+        S: crate::analysis::ty::unify::UnificationStore<'db>,
+        U: TyFoldable<'db> + SalsaValue,
+    {
+        self.original.extract_solution(table, solution)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,7 +369,10 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
     }
 }
 
-#[salsa::tracked(cycle_initial=is_query_satisfiable_cycle_initial)]
+#[salsa::tracked(
+    cycle_initial = is_query_satisfiable_cycle_initial,
+    cycle_fn = is_query_satisfiable_cycle_fn
+)]
 fn is_query_satisfiable<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_ingot: Ingot<'db>,
@@ -316,7 +401,105 @@ fn is_query_satisfiable_cycle_initial<'db>(
     }
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=query_has_solution_cycle_initial)]
+fn is_query_satisfiable_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &GoalSatisfiability<'db>,
+    value: GoalSatisfiability<'db>,
+    _origin_ingot: Ingot<'db>,
+    _query: Canonical<TraitSolverQuery<'db>>,
+) -> GoalSatisfiability<'db> {
+    if cycle.iteration() >= 8
+        && matches!(
+            last,
+            GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
+        )
+    {
+        last.clone()
+    } else {
+        value
+    }
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = normalize_projection_step_cycle_initial,
+    cycle_fn = normalize_projection_step_cycle_fn
+)]
+fn normalize_projection_step_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin_ingot: Ingot<'db>,
+    query: Canonical<NormalizeQuery<'db>>,
+) -> Solution<ProjectionStep<'db>> {
+    if collect_flags(db, query.value().trait_ref).contains(TyFlags::HAS_INVALID) {
+        return Solution {
+            value: ProjectionStep::Unresolved,
+        };
+    }
+
+    solve_normalize(db, origin_ingot, query)
+}
+
+fn normalize_projection_step_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _origin_ingot: Ingot<'db>,
+    _query: Canonical<NormalizeQuery<'db>>,
+) -> Solution<ProjectionStep<'db>> {
+    Solution {
+        value: ProjectionStep::Unresolved,
+    }
+}
+
+fn normalize_projection_step_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &Solution<ProjectionStep<'db>>,
+    value: Solution<ProjectionStep<'db>>,
+    _origin_ingot: Ingot<'db>,
+    _query: Canonical<NormalizeQuery<'db>>,
+) -> Solution<ProjectionStep<'db>> {
+    if cycle.iteration() >= 8 && matches!(last.value, ProjectionStep::Unresolved) {
+        Solution {
+            value: ProjectionStep::Unresolved,
+        }
+    } else {
+        value
+    }
+}
+
+pub(crate) fn normalize_projection_step<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    assoc: &AssocTy<'db>,
+    scope: ScopeId<'db>,
+    resolve_impls: bool,
+) -> ProjectionStep<'db> {
+    let assumptions = if resolve_impls {
+        solve_cx.assumptions().extend_all_bounds(db)
+    } else {
+        solve_cx.assumptions()
+    };
+    let query = NormalizeQuery {
+        trait_ref: assoc.trait_,
+        name: assoc.name,
+        mode: assoc.mode,
+        scope,
+        assumptions,
+        resolve_impls,
+    };
+    let canonicalized = Canonicalized::new(db, query);
+    let sol =
+        normalize_projection_step_query(db, solve_cx.origin_ingot(), canonicalized.canonical());
+    let mut table = UnificationTable::new(db);
+    canonicalized.extract_solution(&mut table, sol)
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial=query_has_solution_cycle_initial,
+    cycle_fn=query_has_solution_cycle_fn
+)]
 fn query_has_solution<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_ingot: Ingot<'db>,
@@ -339,6 +522,24 @@ fn query_has_solution_cycle_initial<'db>(
     _relation: TargetSolutionMatch,
 ) -> TargetSolutionStatus {
     TargetSolutionStatus::Incomplete
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_has_solution_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &TargetSolutionStatus,
+    value: TargetSolutionStatus,
+    _origin_ingot: Ingot<'db>,
+    _query: Canonical<TraitSolverQuery<'db>>,
+    _target: Canonical<TraitInstId<'db>>,
+    _relation: TargetSolutionMatch,
+) -> TargetSolutionStatus {
+    if cycle.iteration() >= 8 && *last != value {
+        TargetSolutionStatus::Incomplete
+    } else {
+        value
+    }
 }
 
 pub(crate) fn goal_query_has_solution<'db>(
@@ -817,7 +1018,7 @@ pub(crate) fn explicit_trait_path_arg_count<'db>(
 
 pub(crate) fn explicit_trait_ref_arg_count<'db>(
     db: &'db dyn HirAnalysisDb,
-    trait_ref: TraitRefId<'db>,
+    trait_ref: HirTraitRefId<'db>,
 ) -> usize {
     trait_ref
         .path(db)
@@ -1039,6 +1240,9 @@ pub enum TraitSolveCompletion {
     MaximumTypeDepth,
     /// Salsa is iterating a recursive query to a fixpoint.
     Cycle,
+    /// A projection inside the goal remains undecided because resolving it
+    /// would bind a query inference variable.
+    UndecidedProjection,
 }
 
 impl TraitSolveCompletion {

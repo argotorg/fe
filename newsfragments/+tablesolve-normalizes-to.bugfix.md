@@ -1,0 +1,1 @@
+Associated-type projection normalization now runs inside the tabled trait solver (`NormalizesTo`) alongside trait proving, resolving recursive generic implementations, blanket-bound projections, non-`Self` impl header projections, and `Clearable`/`SolPacked` cycles cleanly while reporting divergent associated-type definitions at the `impl`.
