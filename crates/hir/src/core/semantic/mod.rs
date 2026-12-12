@@ -38,7 +38,10 @@ use crate::analysis::ty::shape::{
     names_assoc_ty, names_shape_without_mode,
 };
 use crate::analysis::ty::ty_def::{AssocTy, BorrowKind, Kind, ShapeMode};
-use crate::analysis::ty::{ty_check::written_type_bounds, ty_error::check_written_ty};
+use crate::analysis::ty::{
+    ty_check::written_type_bounds,
+    ty_error::{check_written_ty, has_non_visibility_written_ty_error},
+};
 use crate::hir_def::params::{FuncParamMode, KindBound as HirKindBound};
 use crate::hir_def::scope_graph::ScopeId;
 use crate::span::types::LazyTySpan;
@@ -5010,7 +5013,9 @@ impl<'db> ImplTrait<'db> {
     }
 
     /// Diagnostics for implementor lowering failures.
-    /// Returns `(Some(implementor), [])` on success, or `(None, diags)` on failure.
+    /// Returns `(Some(implementor), diags)` when the implementor lowers
+    /// (carrying any non-fatal written-type errors such as visibility errors on
+    /// an otherwise valid target), or `(None, diags)` on failure.
     pub(crate) fn implementor_with_errors(
         self,
         db: &'db dyn HirAnalysisDb,
@@ -5020,26 +5025,23 @@ impl<'db> ImplTrait<'db> {
         };
         use crate::analysis::ty::diagnostics::TraitLowerDiag;
 
-        // First check implementor type
-        let errors = self.check_ty(db);
-        if !errors.is_empty() {
-            return (None, errors);
-        }
+        // First check the written implementor type. A visibility error leaves
+        // the target type usable for lowering and later impl checks; any other
+        // written-type error (or an invalid/function target) stops here.
+        let mut errors = self.check_ty(db);
         let ty = self.ty(db);
-        if ty.has_invalid(db) {
-            return (
-                None,
-                ty.emit_diag(db, self.span().ty().into())
-                    .into_iter()
-                    .collect(),
-            );
+        if has_non_visibility_written_ty_error(&errors) || ty.has_invalid(db) || ty.is_func(db) {
+            if errors.is_empty() {
+                errors.extend(ty.emit_diag(db, self.span().ty().into()));
+            }
+            return (None, errors);
         }
         // An implementor type whose bounds don't hold is reported with the
         // impl's written types, and nothing about the impl follows from it.
         if let Some(hir_ty) = self.type_ref(db).to_opt()
             && written_type_bounds(db, self.into()).is_ill_formed(hir_ty)
         {
-            return (None, Vec::new());
+            return (None, errors);
         }
         // A normalized self type can expose bounds not visible on the written
         // projection (e.g. `T::F<bool>` where `T: Family<F = Box>`).
@@ -5050,13 +5052,14 @@ impl<'db> ImplTrait<'db> {
         )
         .diag(self.span().ty().into(), true)
         {
-            return (None, vec![diag]);
+            errors.push(diag);
+            return (None, errors);
         }
 
         match self.lowered_implementor(db) {
-            Ok(implementor) => (Some(implementor), Vec::new()),
+            Ok(implementor) => (Some(implementor), errors),
             Err(err) => {
-                let mut diags = Vec::new();
+                let mut diags = errors;
                 match err {
                     ImplTraitLowerError::ParseError => {}
                     ImplTraitLowerError::TraitRef(lower_err) => match lower_err {

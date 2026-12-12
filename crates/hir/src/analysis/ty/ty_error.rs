@@ -369,6 +369,15 @@ pub(crate) fn check_written_ty<'db>(
     )
 }
 
+/// Whether `diags` from `check_written_ty` contains any error other than
+/// visibility (`PathResDiag::Invisible`). A visibility error leaves the denoted
+/// type usable for subsequent checks; any other written-type error does not.
+pub(crate) fn has_non_visibility_written_ty_error(diags: &[TyDiagCollection<'_>]) -> bool {
+    diags
+        .iter()
+        .any(|diag| !matches!(diag, TyDiagCollection::PathRes(PathResDiag::Invisible(..))))
+}
+
 pub(crate) fn check_written_ty_with_cx<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
@@ -646,7 +655,7 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
         if !ty.is_const_ty(self.db) {
             walk_type(self, ctxt, hir_ty);
         }
-        if self.diags.len() > errors_before {
+        if has_non_visibility_written_ty_error(&self.diags[errors_before..]) {
             return;
         }
 
@@ -676,8 +685,10 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
             }
         }
 
-        // A type is checked further only when nothing inside it was reported.
-        if ty.has_invalid(self.db) || self.diags.len() > errors_before {
+        // A type is checked further only when nothing inside it failed beyond visibility.
+        if ty.has_invalid(self.db)
+            || has_non_visibility_written_ty_error(&self.diags[errors_before..])
+        {
             return;
         }
         if ty.has_projection(self.db)
