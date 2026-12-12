@@ -5,9 +5,9 @@ use super::{
     const_ty::ConstTyData,
     fold::TyFoldable,
     normalize::{normalize_from_assumptions, normalize_ty},
-    trait_def::{ImplementorId, TraitInstId},
-    ty_def::{BorrowKind, TyData, TyFlags, TyId},
-    visitor::{TyVisitable, TyVisitor, walk_ty},
+    trait_def::{ImplementorId, TraitInstId, TraitRefId},
+    ty_def::{AssocTy, BorrowKind, Kind, ShapeMode, TyData, TyFlags, TyId},
+    visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -15,14 +15,19 @@ use crate::analysis::{
     ty::{
         trait_resolution::{
             constraint::ty_constraints,
-            table_solver::{TargetSolutionMatch, TargetSolutionStatus, has_solution, solve},
+            table_solver::{
+                TargetSolutionMatch, TargetSolutionStatus, has_solution, solve, solve_normalize,
+            },
         },
         unify::UnificationTable,
     },
 };
 use crate::{
     Ingot,
-    hir_def::{HirIngot, ModeMarker, scope_graph::ScopeId},
+    hir_def::{
+        GenericArg, HirIngot, IdentId, ImplTrait, ModeMarker, PathId, TraitRefId as HirTraitRefId,
+        TypeId, TypeKind, scope_graph::ScopeId,
+    },
 };
 use common::indexmap::IndexSet;
 use constraint::collect_constraints;
@@ -42,6 +47,99 @@ pub struct TraitSolverQuery<'db> {
     pub assumptions: PredicateListId<'db>,
     /// Select an implementation at this goal; obligations still use assumptions.
     pub require_impl: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub struct NormalizeQuery<'db> {
+    pub trait_ref: TraitRefId<'db>,
+    pub name: IdentId<'db>,
+    pub mode: Option<ShapeMode>,
+    pub scope: ScopeId<'db>,
+    pub assumptions: PredicateListId<'db>,
+    pub resolve_impls: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum EitherSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub struct EitherNormalizeAnswer<'db> {
+    pub side: EitherSide,
+    pub answer: NormalizeAnswer<'db>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum SolverGoal<'db> {
+    Trait(TraitSolverQuery<'db>),
+    NormalizesTo(NormalizeQuery<'db>),
+    NormalizeEither(NormalizeQuery<'db>, NormalizeQuery<'db>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum NormalizeSource<'db> {
+    Assumption,
+    Callable,
+    Impl(Option<ImplTrait<'db>>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum NormalizeAnswer<'db> {
+    Resolved {
+        ty: TyId<'db>,
+        source: NormalizeSource<'db>,
+    },
+    BindsQueryVar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum ProjectionStep<'db> {
+    Resolved {
+        ty: TyId<'db>,
+        origin: Option<ImplTrait<'db>>,
+    },
+    Unresolved,
+    Limit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CanonicalSolverGoal<'db> {
+    raw: SolverGoal<'db>,
+    canonical: Canonical<SolverGoal<'db>>,
+    original: Canonicalized<'db, SolverGoal<'db>>,
+}
+
+impl<'db> CanonicalSolverGoal<'db> {
+    pub(crate) fn from_goal(db: &'db dyn HirAnalysisDb, raw: SolverGoal<'db>) -> Self {
+        let original = Canonicalized::new(db, raw);
+        Self {
+            raw,
+            canonical: original.canonical(),
+            original,
+        }
+    }
+
+    pub(crate) fn goal(&self) -> SolverGoal<'db> {
+        self.raw
+    }
+
+    pub(crate) fn canonical(&self) -> Canonical<SolverGoal<'db>> {
+        self.canonical
+    }
+
+    pub(crate) fn extract_solution<S, U>(
+        &self,
+        table: &mut crate::analysis::ty::unify::UnificationTableBase<'db, S>,
+        solution: Solution<U>,
+    ) -> U
+    where
+        S: crate::analysis::ty::unify::UnificationStore<'db>,
+        U: TyFoldable<'db> + SalsaValue,
+    {
+        self.original.extract_solution(table, solution)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,7 +382,10 @@ pub(crate) fn normalize_trait_inst_preserving_validity<'db>(
     }
 }
 
-#[salsa::tracked(cycle_initial=is_query_satisfiable_cycle_initial)]
+#[salsa::tracked(
+    cycle_initial = is_query_satisfiable_cycle_initial,
+    cycle_fn = is_query_satisfiable_cycle_fn
+)]
 fn is_query_satisfiable<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_ingot: Ingot<'db>,
@@ -313,7 +414,105 @@ fn is_query_satisfiable_cycle_initial<'db>(
     }
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=query_has_solution_cycle_initial)]
+fn is_query_satisfiable_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &GoalSatisfiability<'db>,
+    value: GoalSatisfiability<'db>,
+    _origin_ingot: Ingot<'db>,
+    _query: Canonical<TraitSolverQuery<'db>>,
+) -> GoalSatisfiability<'db> {
+    if cycle.iteration() >= 8
+        && matches!(
+            last,
+            GoalSatisfiability::UnSat(_) | GoalSatisfiability::NeedsConfirmation { .. }
+        )
+    {
+        last.clone()
+    } else {
+        value
+    }
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = normalize_projection_step_cycle_initial,
+    cycle_fn = normalize_projection_step_cycle_fn
+)]
+fn normalize_projection_step_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin_ingot: Ingot<'db>,
+    query: Canonical<NormalizeQuery<'db>>,
+) -> Solution<ProjectionStep<'db>> {
+    if collect_flags(db, query.value().trait_ref).contains(TyFlags::HAS_INVALID) {
+        return Solution {
+            value: ProjectionStep::Unresolved,
+        };
+    }
+
+    solve_normalize(db, origin_ingot, query)
+}
+
+fn normalize_projection_step_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _origin_ingot: Ingot<'db>,
+    _query: Canonical<NormalizeQuery<'db>>,
+) -> Solution<ProjectionStep<'db>> {
+    Solution {
+        value: ProjectionStep::Unresolved,
+    }
+}
+
+fn normalize_projection_step_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &Solution<ProjectionStep<'db>>,
+    value: Solution<ProjectionStep<'db>>,
+    _origin_ingot: Ingot<'db>,
+    _query: Canonical<NormalizeQuery<'db>>,
+) -> Solution<ProjectionStep<'db>> {
+    if cycle.iteration() >= 8 && matches!(last.value, ProjectionStep::Unresolved) {
+        Solution {
+            value: ProjectionStep::Unresolved,
+        }
+    } else {
+        value
+    }
+}
+
+pub(crate) fn normalize_projection_step<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    assoc: &AssocTy<'db>,
+    scope: ScopeId<'db>,
+    resolve_impls: bool,
+) -> ProjectionStep<'db> {
+    let assumptions = if resolve_impls {
+        solve_cx.assumptions().extend_all_bounds(db)
+    } else {
+        solve_cx.assumptions()
+    };
+    let query = NormalizeQuery {
+        trait_ref: assoc.trait_,
+        name: assoc.name,
+        mode: assoc.mode,
+        scope,
+        assumptions,
+        resolve_impls,
+    };
+    let canonicalized = Canonicalized::new(db, query);
+    let sol =
+        normalize_projection_step_query(db, solve_cx.origin_ingot(), canonicalized.canonical());
+    let mut table = UnificationTable::new(db);
+    canonicalized.extract_solution(&mut table, sol)
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial=query_has_solution_cycle_initial,
+    cycle_fn=query_has_solution_cycle_fn
+)]
 fn query_has_solution<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_ingot: Ingot<'db>,
@@ -336,6 +535,24 @@ fn query_has_solution_cycle_initial<'db>(
     _relation: TargetSolutionMatch,
 ) -> TargetSolutionStatus {
     TargetSolutionStatus::Incomplete
+}
+
+#[allow(clippy::too_many_arguments)]
+fn query_has_solution_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &TargetSolutionStatus,
+    value: TargetSolutionStatus,
+    _origin_ingot: Ingot<'db>,
+    _query: Canonical<TraitSolverQuery<'db>>,
+    _target: Canonical<TraitInstId<'db>>,
+    _relation: TargetSolutionMatch,
+) -> TargetSolutionStatus {
+    if cycle.iteration() >= 8 && *last != value {
+        TargetSolutionStatus::Incomplete
+    } else {
+        value
+    }
 }
 
 pub(crate) fn goal_query_has_solution<'db>(
@@ -422,11 +639,7 @@ pub(crate) fn check_ty_wf<'db>(
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
     // Check the arguments and the structural content of the application base
-    // (projections and const expressions). The base's *constraints* are not
-    // checked here: `ty_constraints` of a partial application instantiates
-    // the constraint binder with missing arguments, producing spurious
-    // unsatisfied goals; the fully-applied type's constraints are checked
-    // below.
+    // (projections and const expressions).
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
         let wf = check_ty_wf(db, solve_cx, arg);
@@ -471,7 +684,20 @@ pub(crate) fn check_ty_wf<'db>(
         return check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db));
     }
 
-    check_goals_wf(db, solve_cx, ty_constraints(db, ty).list(db))
+    let constraints = ty_constraints(db, ty).list(db);
+    if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
+        // `ty_constraints` fills missing parameters of a partial application
+        // with inference variables; skip goals mentioning an inference var
+        // and check the concrete goals for the supplied arguments.
+        let goals: Vec<_> = constraints
+            .iter()
+            .copied()
+            .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
+            .collect();
+        check_goals_wf(db, solve_cx, &goals)
+    } else {
+        check_goals_wf(db, solve_cx, constraints)
+    }
 }
 
 /// A well-formedness check that re-enters itself (for example through an
@@ -775,66 +1001,167 @@ impl<'db> WellFormedness<'db> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+enum TraitInstWfMode {
+    All,
+    Requirements { explicit_args: usize },
+    RequirementsWithoutSelf { explicit_args: usize },
+}
+
+impl TraitInstWfMode {
+    fn with_self(self) -> bool {
+        matches!(self, Self::All | Self::Requirements { .. })
+    }
+
+    fn with_args(self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
+pub(crate) fn explicit_trait_path_arg_count<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+) -> usize {
+    path.generic_args(db)
+        .data(db)
+        .iter()
+        .filter(|arg| matches!(arg, GenericArg::Type(_) | GenericArg::Const(_)))
+        .count()
+}
+
+pub(crate) fn explicit_trait_ref_arg_count<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_ref: HirTraitRefId<'db>,
+) -> usize {
+    trait_ref
+        .path(db)
+        .to_opt()
+        .map_or(0, |path| explicit_trait_path_arg_count(db, path))
+}
+
+pub(crate) fn explicit_trait_ty_arg_count<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mut ty: TypeId<'db>,
+) -> usize {
+    while let TypeKind::Mode(_, inner) = ty.data(db) {
+        let Some(inner) = inner.to_opt() else {
+            return 0;
+        };
+        ty = inner;
+    }
+    match ty.data(db) {
+        TypeKind::Path(path) => path
+            .to_opt()
+            .map_or(0, |path| explicit_trait_path_arg_count(db, path)),
+        _ => 0,
+    }
+}
+
 /// Checks if the given trait instance are well-formed, i.e., the arguments of
 /// the trait satisfies all constraints under the given assumptions.
-#[salsa::tracked(
-    returns(copy),
-    cycle_initial = check_trait_inst_wf_cycle_initial,
-    cycle_fn = check_trait_inst_wf_cycle_fn
-)]
 pub(crate) fn check_trait_inst_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
 ) -> WellFormedness<'db> {
-    trait_inst_wf(db, solve_cx, trait_inst, true)
+    trait_inst_wf(db, solve_cx, trait_inst, TraitInstWfMode::All)
+}
+
+/// What a written bound's trait requires of its arguments. An explicitly
+/// written type argument's own bounds are checked where it is written
+/// (`written_type_bounds`), as any written type's are; defaulted type
+/// arguments (which are completed only at this use site) and const arguments
+/// are checked here.
+pub(crate) fn check_trait_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    trait_inst: TraitInstId<'db>,
+    explicit_args: usize,
+) -> WellFormedness<'db> {
+    trait_inst_wf(
+        db,
+        solve_cx,
+        trait_inst,
+        TraitInstWfMode::Requirements { explicit_args },
+    )
+}
+
+/// [`check_trait_requirements`] for a bound whose `Self` stands for a type not
+/// known where it is written, as an associated type's bound, an effect key's
+/// trait or a trait's own `where Self:` bound: the trait's requirements that
+/// mention that `Self`, once instantiated, fall to what provides it.
+pub(crate) fn check_trait_requirements_without_self<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    trait_inst: TraitInstId<'db>,
+    explicit_args: usize,
+) -> WellFormedness<'db> {
+    trait_inst_wf(
+        db,
+        solve_cx,
+        trait_inst,
+        TraitInstWfMode::RequirementsWithoutSelf { explicit_args },
+    )
 }
 
 /// A trait-instance well-formedness check that re-enters itself is
 /// provisionally well formed until the fixpoint settles, matching
 /// [`check_ty_wf_cycle_initial`].
-fn check_trait_inst_wf_cycle_initial<'db>(
+fn trait_inst_wf_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _trait_inst: TraitInstId<'db>,
+    _mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
     WellFormedness::WellFormed
 }
 
-fn check_trait_inst_wf_cycle_fn<'db>(
+fn trait_inst_wf_cycle_fn<'db>(
     _db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
     last: &WellFormedness<'db>,
     value: WellFormedness<'db>,
     _solve_cx: TraitSolveCx<'db>,
     _trait_inst: TraitInstId<'db>,
+    _mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
     wf_cycle_fn(cycle, last, value)
 }
 
-/// [`check_trait_inst_wf`] for a trait reference whose `Self` stands for a
-/// type not known where it is written, as an associated type's bound or an
-/// effect key's trait: the trait's requirements that mention that `Self`,
-/// once instantiated, fall to what provides it.
-pub(crate) fn check_trait_inst_wf_without_self<'db>(
-    db: &'db dyn HirAnalysisDb,
-    solve_cx: TraitSolveCx<'db>,
-    trait_inst: TraitInstId<'db>,
-) -> WellFormedness<'db> {
-    trait_inst_wf(db, solve_cx, trait_inst, false)
-}
-
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = trait_inst_wf_cycle_initial,
+    cycle_fn = trait_inst_wf_cycle_fn
+)]
 fn trait_inst_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     trait_inst: TraitInstId<'db>,
-    with_self: bool,
+    mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
-    let args = &trait_inst.args(db)[usize::from(!with_self)..];
-    for &ty in args
-        .iter()
-        .chain(trait_inst.assoc_type_bindings(db).values())
+    let self_ty = trait_inst.self_ty(db);
+    let check_arg = |idx: usize, ty: TyId<'db>| match mode {
+        TraitInstWfMode::All => true,
+        TraitInstWfMode::Requirements { explicit_args } => {
+            idx > explicit_args || ty.is_const_ty(db)
+        }
+        TraitInstWfMode::RequirementsWithoutSelf { explicit_args } => {
+            idx > 0 && (idx > explicit_args || ty.is_const_ty(db))
+        }
+    };
+    for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
+        if check_arg(idx, ty) {
+            let wf = check_ty_wf(db, solve_cx, ty);
+            if !wf.is_wf() {
+                return wf;
+            }
+        }
+    }
+    for &ty in trait_inst
+        .assoc_type_bindings(db)
+        .values()
+        .filter(|ty| mode.with_args() || ty.is_const_ty(db))
     {
         let wf = check_ty_wf(db, solve_cx, ty);
         if !wf.is_wf() {
@@ -844,7 +1171,6 @@ fn trait_inst_wf<'db>(
 
     let constraints =
         collect_constraints(db, trait_inst.def(db).into()).instantiate(db, trait_inst.args(db));
-    let self_ty = trait_inst.self_ty(db);
     let assumptions = solve_cx.assumptions();
 
     // Normalize constraints after instantiation to resolve associated types
@@ -853,7 +1179,7 @@ fn trait_inst_wf<'db>(
         let normalized_list: Vec<_> = constraints
             .list(db)
             .iter()
-            .filter(|&&goal| with_self || !mentions_ty(db, goal, self_ty))
+            .filter(|&&goal| mode.with_self() || !mentions_ty(db, goal, self_ty))
             .map(|&goal| goal.normalize(db, scope, assumptions))
             .collect();
         PredicateListId::new(db, normalized_list)
@@ -927,6 +1253,9 @@ pub enum TraitSolveCompletion {
     MaximumTypeDepth,
     /// Salsa is iterating a recursive query to a fixpoint.
     Cycle,
+    /// A projection inside the goal remains undecided because resolving it
+    /// would bind a query inference variable.
+    UndecidedProjection,
 }
 
 impl TraitSolveCompletion {

@@ -60,7 +60,11 @@ pub enum Pin {
 /// no implementation is selected for is undecided while one could still
 /// apply to an instance of it (its parameters, or bounds they leave open),
 /// and unpinned otherwise.
-#[salsa::tracked(returns(copy), cycle_initial = ty_pin_cycle_initial)]
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = ty_pin_cycle_initial,
+    cycle_fn = ty_pin_cycle_fn
+)]
 pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
     let Some(adt) = ty.adt_def(db) else {
         return Pin::Unpinned;
@@ -108,6 +112,20 @@ pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
 
 fn ty_pin_cycle_initial<'db>(_: &'db dyn HirAnalysisDb, _: salsa::Id, _: TyId<'db>) -> Pin {
     Pin::Unpinned
+}
+
+fn ty_pin_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &Pin,
+    value: Pin,
+    _ty: TyId<'db>,
+) -> Pin {
+    if cycle.iteration() >= 8 && *last != Pin::Unpinned {
+        *last
+    } else {
+        value
+    }
 }
 
 /// The type that is or may be pinned that `ty` is or holds in a field, or

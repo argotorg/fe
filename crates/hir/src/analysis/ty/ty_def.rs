@@ -43,12 +43,7 @@ use crate::analysis::{
     HirAnalysisDb,
     name_resolution::PathRes,
     semantic::{SemanticDiagnosticId, int_const},
-    ty::{
-        adt_def::AdtRef,
-        provider::AddressSpace,
-        trait_resolution::{TraitSolveCx, check_ty_wf},
-        ty_error::emit_invalid_ty_error,
-    },
+    ty::{adt_def::AdtRef, provider::AddressSpace, ty_error::emit_invalid_ty_error},
 };
 use crate::hir_def::CallableDef;
 
@@ -978,16 +973,6 @@ impl<'db> TyId<'db> {
         emit_invalid_ty_error(db, self, span)
     }
 
-    pub(super) fn emit_wf_diag(
-        self,
-        db: &'db dyn HirAnalysisDb,
-        solve_cx: TraitSolveCx<'db>,
-        assumptions: PredicateListId<'db>,
-        span: DynLazySpan<'db>,
-    ) -> Option<TyDiagCollection<'db>> {
-        check_ty_wf(db, solve_cx.with_assumptions(assumptions), self).diag(span, true)
-    }
-
     pub(super) fn ty_var(
         db: &'db dyn HirAnalysisDb,
         sort: TyVarSort,
@@ -1852,6 +1837,10 @@ pub enum InvalidCause<'db> {
     /// than the normalizer allows.
     TypeNormalizationLimit,
 
+    /// A projection resolved through an impl whose definition of it can't be
+    /// normalized within the limits; reported at the impl.
+    DivergentAssocTy,
+
     // TraitConstraintNotSat(PredicateId),
     ParseError,
 
@@ -2061,6 +2050,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
+            InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
         }
     }
 }

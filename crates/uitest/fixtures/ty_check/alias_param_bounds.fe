@@ -251,3 +251,15 @@ fn variant_ok() -> Maybe<Small> {
 }
 
 fn qualified_ok(_ item: <Tagged<Small> as HasItem>::Item) {}
+
+struct NeedPreset<P: Preset> {
+    p: P,
+}
+
+type AliasNeed<P: Preset> = NeedPreset<P>
+
+fn alias_need_sig(_ x: AliasNeed<bool>) {}
+
+fn alias_need_body() {
+    let _: AliasNeed<bool> = NeedPreset { p: true }
+}

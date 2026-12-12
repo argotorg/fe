@@ -5,7 +5,10 @@ use super::{
     const_expr::ConstExpr,
     const_ty::{ConstCaptureEnv, ConstTyData, ConstTyId},
     trait_def::{ImplementorId, TraitInstId, TraitRefId},
-    trait_resolution::{PredicateListId, TraitGoalSolution, TraitSolverQuery},
+    trait_resolution::{
+        EitherNormalizeAnswer, NormalizeAnswer, NormalizeQuery, PredicateListId, ProjectionStep,
+        SolverGoal, TraitGoalSolution, TraitSolverQuery,
+    },
     ty_check::{
         ClosureInfo, EffectArg, EffectArgTarget, ExprProp, LocalBinding, ResolvedEffectArg,
     },
@@ -347,6 +350,63 @@ impl<'db> TyVisitable<'db> for TraitSolverQuery<'db> {
     {
         self.goal.visit_with(visitor);
         self.assumptions.visit_with(visitor);
+    }
+}
+
+impl<'db> TyVisitable<'db> for NormalizeQuery<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        self.trait_ref.visit_with(visitor);
+        self.assumptions.visit_with(visitor);
+    }
+}
+
+impl<'db> TyVisitable<'db> for SolverGoal<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        match self {
+            Self::Trait(query) => query.visit_with(visitor),
+            Self::NormalizesTo(query) => query.visit_with(visitor),
+            Self::NormalizeEither(left, right) => {
+                left.visit_with(visitor);
+                right.visit_with(visitor);
+            }
+        }
+    }
+}
+
+impl<'db> TyVisitable<'db> for EitherNormalizeAnswer<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        self.answer.visit_with(visitor);
+    }
+}
+
+impl<'db> TyVisitable<'db> for NormalizeAnswer<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        if let Self::Resolved { ty, .. } = self {
+            ty.visit_with(visitor);
+        }
+    }
+}
+
+impl<'db> TyVisitable<'db> for ProjectionStep<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        if let Self::Resolved { ty, .. } = self {
+            ty.visit_with(visitor);
+        }
     }
 }
 
