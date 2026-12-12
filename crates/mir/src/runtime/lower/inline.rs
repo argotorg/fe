@@ -747,7 +747,11 @@ impl<'db> Splice<'_, 'db> {
             };
             body.stmt_origins.push(vec![self.origin; stmts.len()]);
             body.terminator_origins.push(self.origin);
-            body.blocks.push(RBlock { stmts, terminator });
+            body.blocks.push(RBlock {
+                stmts,
+                terminator,
+                unroll_hint: block.unroll_hint,
+            });
         }
         blocks
     }
@@ -777,7 +781,11 @@ fn split_block(body: &mut RuntimeBody<'_>, block: RBlockId, stmt: usize) -> RBlo
     );
     body.stmt_origins.push(origins);
     body.terminator_origins.push(body.terminator_origins[index]);
-    body.blocks.push(RBlock { stmts, terminator });
+    body.blocks.push(RBlock {
+        stmts,
+        terminator,
+        unroll_hint: None,
+    });
     RBlockId::new(body.blocks.len() - 1)
 }
 

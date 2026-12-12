@@ -766,6 +766,7 @@ impl<'db> RmirEmitter<'db> {
         self.blocks.push(RBlock {
             stmts: Vec::new(),
             terminator: RTerminator::Return(None),
+            unroll_hint: None,
         });
         self.stmt_origins.push(Vec::new());
         self.terminator_origins.push(self.current_origin);

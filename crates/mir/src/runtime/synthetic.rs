@@ -304,6 +304,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
             blocks: vec![RBlock {
                 stmts: Vec::new(),
                 terminator: RTerminator::Stop,
+                unroll_hint: None,
             }],
         }
     }
@@ -1585,6 +1586,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
         self.blocks.push(RBlock {
             stmts: Vec::new(),
             terminator: RTerminator::Trap(TrapKind::Unreachable),
+            unroll_hint: None,
         });
         id
     }

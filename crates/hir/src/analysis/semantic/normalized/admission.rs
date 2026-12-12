@@ -209,6 +209,7 @@ pub fn normalize_runtime_semantic_body<'db>(
                 origin: SemOrigin::Synthetic,
                 kind: NTerminatorKind::Unreachable,
             },
+            unroll_hint: None,
         });
     }
     let defined = |value: NValueId| match body.values[value.index()].definition {

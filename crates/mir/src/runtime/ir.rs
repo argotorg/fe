@@ -742,6 +742,7 @@ pub struct RuntimeParam<'db> {
 pub struct RBlock<'db> {
     pub stmts: Vec<RStmt<'db>>,
     pub terminator: RTerminator<'db>,
+    pub unroll_hint: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]

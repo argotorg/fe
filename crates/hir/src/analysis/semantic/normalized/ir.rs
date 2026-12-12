@@ -730,6 +730,7 @@ pub struct NBlock<'db> {
     pub params: Box<[NValueId]>,
     pub statements: Vec<NStatement<'db>>,
     pub terminator: NTerminator<'db>,
+    pub unroll_hint: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]

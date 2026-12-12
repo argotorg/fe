@@ -132,14 +132,18 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
         let cfg = RawCfg::new(self.raw);
         self.classify_roots(Some(&cfg))?;
         self.phi_locals = cfg.phi_locals(self.raw, &self.root_for_local);
-        self.blocks = (0..self.raw.blocks.len())
-            .map(|_| NBlock {
+        self.blocks = self
+            .raw
+            .blocks
+            .iter()
+            .map(|block| NBlock {
                 params: Box::default(),
                 statements: Vec::new(),
                 terminator: NTerminator {
                     origin: crate::analysis::semantic::SemOrigin::Synthetic,
                     kind: NTerminatorKind::Unreachable,
                 },
+                unroll_hint: block.unroll_hint,
             })
             .collect();
 
@@ -199,6 +203,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                 origin: crate::analysis::semantic::SemOrigin::Body(self.raw.template_owner),
                 kind: NTerminatorKind::Return(None),
             },
+            unroll_hint: None,
         });
         self.allocate_entry_values()?;
         Ok(NormalizedArtifacts {
