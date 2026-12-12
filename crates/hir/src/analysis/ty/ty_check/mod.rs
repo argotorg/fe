@@ -1260,8 +1260,7 @@ fn infer_body_cycle_initial<'db>(
     _: salsa::Id,
     key: BodyInferenceKey<'db>,
 ) -> (Vec<FuncBodyDiag<'db>>, TypedBody<'db>) {
-    let mut typed = TypedBody::empty(db);
-    typed.tables_mut().result_ty = TyId::invalid(db, InvalidCause::TypeLoweringCycle);
+    let typed = TypedBody::empty_lowering_cycle(db);
     let span = key
         .owner(db)
         .body(db)
@@ -1275,11 +1274,13 @@ fn infer_body_cycle_initial<'db>(
     )
 }
 
-/// Whether inference met a type lowering cycle, in the body or in the
-/// result type it checks the body against. Its typed body is then a
-/// provisional fixpoint value, which compile-time evaluation must not run:
-/// a value computed from it could make the cycle converge on a success.
-pub(crate) fn inference_met_lowering_cycle<'db>(
+/// Whether inference met a cycle through typing: a lowering cycle in its
+/// diagnostics, the placeholder of a body still being typed, or a type it
+/// recorded that names such a cycle anywhere in it. Its typed body is then a
+/// provisional fixpoint value, and evaluating that body is part of the cycle,
+/// which compile-time evaluation must not run: a value computed from it could
+/// make the cycle converge on a success.
+pub(crate) fn inference_met_typing_cycle<'db>(
     db: &'db dyn HirAnalysisDb,
     (diags, typed_body): &(Vec<FuncBodyDiag<'db>>, TypedBody<'db>),
 ) -> bool {
@@ -1288,10 +1289,41 @@ pub(crate) fn inference_met_lowering_cycle<'db>(
             diag,
             FuncBodyDiag::Ty(TyDiagCollection::Ty(TyLowerDiag::TypeLoweringCycle(_)))
         )
-    }) || matches!(
-        typed_body.result_ty().invalid_cause(db),
-        Some(InvalidCause::TypeLoweringCycle)
-    )
+    }) || typed_body.is_cycle_placeholder(db)
+        || names_typing_cycle(db, typed_body.result_ty())
+        || typed_body.body().is_some_and(|body| {
+            body.exprs(db)
+                .iter()
+                .any(|(expr, _)| names_typing_cycle(db, typed_body.expr_ty(db, expr)))
+                || body
+                    .pats(db)
+                    .iter()
+                    .any(|(pat, _)| names_typing_cycle(db, typed_body.pat_ty(db, pat)))
+        })
+}
+
+/// Whether any invalid cause inside `ty`, not only the first reportable one,
+/// is a cycle through typing.
+pub(crate) fn names_typing_cycle<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    struct TypingCycleVisitor<'db> {
+        db: &'db dyn HirAnalysisDb,
+        found: bool,
+    }
+    impl<'db> TyVisitor<'db> for TypingCycleVisitor<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            self.found |= cause.is_typing_cycle();
+        }
+    }
+
+    if !ty.has_invalid(db) {
+        return false;
+    }
+    let mut visitor = TypingCycleVisitor { db, found: false };
+    visitor.visit_ty(ty);
+    visitor.found
 }
 
 /// Forces evaluation of a const item's value and reports failures
@@ -7560,6 +7592,15 @@ impl<'db> TypedBody<'db> {
         let mut typed = Self::empty(db);
         typed.tables_mut().result_ty = TyId::invalid(db, InvalidCause::TypeLoweringCycle);
         typed
+    }
+
+    /// Whether this is the placeholder of a body whose typing is in progress.
+    pub(crate) fn is_cycle_placeholder(&self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.body().is_none()
+            && matches!(
+                self.result_ty().invalid_cause(db),
+                Some(InvalidCause::TypeLoweringCycle)
+            )
     }
 
     fn empty(db: &'db dyn HirAnalysisDb) -> Self {

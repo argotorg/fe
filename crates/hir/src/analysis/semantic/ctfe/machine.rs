@@ -39,10 +39,7 @@ use crate::{
             evidence::EvidenceList,
             normalize::normalize_ty,
             provider::AddressSpace,
-            ty_check::{
-                BodyOwner, EffectParamSite, LocalBinding, ParamSite, infer_body,
-                inference_met_lowering_cycle,
-            },
+            ty_check::{BodyOwner, EffectParamSite, LocalBinding, ParamSite, names_typing_cycle},
             ty_def::{ConstAbort, InvalidCause, TyData, TyId},
         },
     },
@@ -137,6 +134,11 @@ pub enum CtfeError<'db> {
     /// eval queries below, so a recursive definition converges to this error
     /// instead of panicking on the salsa dependency cycle.
     RecursiveConst {
+        origin: SemOrigin<'db>,
+    },
+    /// Evaluation needs a body whose typing is part of a cycle: it is still
+    /// being typed, or a type it was typed with needs this evaluation.
+    TypingCycle {
         origin: SemOrigin<'db>,
     },
     CalleeError {
@@ -1366,8 +1368,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             owner @ (BodyOwner::Func(_, _)
             | BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }) => {
-                if inference_met_lowering_cycle(self.db, infer_body(self.db, owner)) {
-                    return Err(CtfeError::InvalidBody { origin });
+                // A body whose typing is part of a cycle is provisional, and
+                // evaluating it is part of that cycle. Refusing it the same way
+                // in every iteration, including when only its admission check
+                // sees the cycle, keeps the cycle named whichever query starts
+                // it.
+                if instance.in_typing_cycle(self.db) {
+                    return Err(CtfeError::TypingCycle { origin });
                 }
                 // An instance that reaches the instance limits recurses
                 // without end, as evaluation past its own limit does.
@@ -2254,6 +2261,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 RuntimeSizeError::InvalidType(InvalidCause::ConstEvalNegativeExponent {
                     ..
                 }) => CtfeError::NegativeExponent { origin },
+                // The size depends on a type whose resolution needs this
+                // evaluation's own result.
+                RuntimeSizeError::InvalidType(cause) if cause.is_typing_cycle() => {
+                    CtfeError::TypingCycle { origin }
+                }
                 RuntimeSizeError::InvalidType(cause) => CtfeError::InvalidOperation {
                     origin,
                     message: cause.pretty_print(self.db),
@@ -2292,6 +2304,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             key.owner(self.db).scope(),
             key.instantiate_typed_body(self.db).assumptions(),
         );
+        // The error of a layout carries no cause, so a cycle the type names
+        // is read from the type.
+        if names_typing_cycle(self.db, ty) {
+            return Err(CtfeError::TypingCycle { origin }.into());
+        }
         let slots = storage_slot_span(self.db, ty)
             .map_err(|_| CtfeError::InvalidOperation {
                 origin,

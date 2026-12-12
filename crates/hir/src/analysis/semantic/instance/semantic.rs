@@ -52,7 +52,8 @@ use crate::{
                 BodyOwner, Callable, ConstIntrinsicKind, EffectArg, EffectArgTarget,
                 EffectParamSite, EffectProviderProvenance, EffectProviderSpecialization,
                 ForLoopStep, LocalBinding, ParamSite, ResolvedEffectArg, SemanticExprLowering,
-                SmirLoweringIssue, TypedBody,
+                SmirLoweringIssue, TypedBody, infer_body, inference_met_typing_cycle,
+                names_typing_cycle,
             },
             ty_def::{BorrowKind, InvalidCause, TyData, TyId},
             ty_is_snapshot,
@@ -1791,6 +1792,87 @@ impl<'db> SemanticInstance<'db> {
 }
 
 impl<'db> SemanticInstance<'db> {
+    /// The layout intrinsics of this body in expression order, each with its
+    /// first generic argument normalized in the body's context.
+    fn intrinsic_layout_args(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<(ExprId, ConstIntrinsicKind, TyId<'db>)> {
+        let typed_body = self.key(db).typed_body(db);
+        let Some(body) = typed_body.body() else {
+            return Vec::new();
+        };
+        body.exprs(db)
+            .iter()
+            .filter_map(|(expr, _)| {
+                let SemanticExprLowering::ConstIntrinsic { callable, kind } =
+                    typed_body.semantic_expr_lowering(expr)?
+                else {
+                    return None;
+                };
+                let arg = callable.generic_args().first().copied()?;
+                Some((
+                    expr,
+                    *kind,
+                    normalize_ty(db, arg, body.scope(), self.assumptions(db)),
+                ))
+            })
+            .collect()
+    }
+
+    /// Whether the typing of this body is part of a cycle. Its typed body is
+    /// then a provisional fixpoint value, and evaluating it is part of the
+    /// cycle: its inference met one, it is still being typed, a layout
+    /// argument it takes names one, or it calls a function still being typed.
+    /// Evaluation refuses such a body as the cycle, the same way in every
+    /// fixpoint iteration.
+    ///
+    /// This is not a cached query. As one, it read the typed body of the
+    /// instance that heads the fixpoint, and the fixpoint of
+    /// `instantiated_typed_body` did not converge ("too many cycle
+    /// iterations") on a const pattern that names itself.
+    pub(crate) fn in_typing_cycle(self, db: &'db dyn HirAnalysisDb) -> bool {
+        let key = self.key(db);
+        inference_met_typing_cycle(db, infer_body(db, key.owner(db)))
+            || key.typed_body(db).is_cycle_placeholder(db)
+            || self.intrinsic_layout_typing_cycle(db)
+            || self.calls_typing_cycle(db)
+    }
+
+    /// Whether this body calls a function that is still being typed. Its own
+    /// analysis reads the callee's provisional typed body, which has none of
+    /// the callee's inputs, and fails for the call with a diagnostic that
+    /// hides the cycle; evaluating the call would refuse as the cycle.
+    ///
+    /// Only a callee still being typed counts. A callee whose finished typing
+    /// met a cycle is not read here: evaluation reaches that callee, and
+    /// refuses it as the cycle, only when it runs the call, so a call on a
+    /// branch that is not taken does not make this body part of the cycle.
+    fn calls_typing_cycle(self, db: &'db dyn HirAnalysisDb) -> bool {
+        instance_calls(db, self).into_iter().any(|(_, callee)| {
+            matches!(callee.key.owner(db), BodyOwner::Func(..))
+                && callee.key.typed_body(db).is_cycle_placeholder(db)
+        })
+    }
+
+    /// Whether the size some `size_of` of this body takes is that of a type
+    /// whose resolution is a cycle through typing. Admission finds that fault
+    /// before evaluation would, and says only that the body is invalid; the
+    /// evaluator names it as the cycle. The error of a storage layout carries
+    /// no cause, so the argument of `storage_slots` is read directly: a cycle
+    /// that it names is found, one only a field type of it holds is not.
+    fn intrinsic_layout_typing_cycle(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.intrinsic_layout_args(db)
+            .into_iter()
+            .any(|(_, kind, arg)| match kind {
+                ConstIntrinsicKind::SizeOf => matches!(
+                    runtime_size_bytes(db, arg),
+                    Err(RuntimeSizeError::InvalidType(cause)) if cause.is_typing_cycle()
+                ),
+                ConstIntrinsicKind::StorageSlots => names_typing_cycle(db, arg),
+            })
+    }
+
     fn ensure_body_admitted(
         self,
         db: &'db dyn HirAnalysisDb,
@@ -1806,56 +1888,45 @@ impl<'db> SemanticInstance<'db> {
             ));
         }
 
-        if let Some(body) = typed_body.body() {
-            for (expr, _) in body.exprs(db).iter() {
-                let Some(SemanticExprLowering::ConstIntrinsic { callable, kind }) =
-                    typed_body.semantic_expr_lowering(expr)
-                else {
-                    continue;
-                };
-                let Some(arg) = callable.generic_args().first().copied() else {
-                    continue;
-                };
-                let arg = normalize_ty(db, arg, body.scope(), self.assumptions(db));
-                let origin = SemOrigin::Expr(expr);
-                match kind {
-                    ConstIntrinsicKind::SizeOf => {
-                        if let Err(error) = runtime_size_bytes(db, arg) {
-                            return Err(SemanticBodyAdmissionError::InvalidConcreteType(
-                                invalid_size_diagnostic(
-                                    db,
+        for (expr, kind, arg) in self.intrinsic_layout_args(db) {
+            let origin = SemOrigin::Expr(expr);
+            match kind {
+                ConstIntrinsicKind::SizeOf => {
+                    if let Err(error) = runtime_size_bytes(db, arg) {
+                        return Err(SemanticBodyAdmissionError::InvalidConcreteType(
+                            invalid_size_diagnostic(
+                                db,
+                                self,
+                                SemanticDiagnosticSpan::Origin {
+                                    owner: self.key(db).owner(db),
+                                    origin,
+                                },
+                                arg,
+                                error,
+                            ),
+                        ));
+                    }
+                }
+                ConstIntrinsicKind::StorageSlots => {
+                    if let Err(error) = storage_slot_span(db, arg) {
+                        return Err(SemanticBodyAdmissionError::InvalidConcreteType(
+                            SemanticDiagnosticId::new(
+                                db,
+                                SemanticDiagnostic::new(
                                     self,
+                                    SemanticDiagnosticKind::InvalidConcreteType,
+                                    format!(
+                                        "`{}` cannot be laid out in storage: {}",
+                                        arg.pretty_print(db),
+                                        error.summary()
+                                    ),
                                     SemanticDiagnosticSpan::Origin {
                                         owner: self.key(db).owner(db),
                                         origin,
                                     },
-                                    arg,
-                                    error,
                                 ),
-                            ));
-                        }
-                    }
-                    ConstIntrinsicKind::StorageSlots => {
-                        if let Err(error) = storage_slot_span(db, arg) {
-                            return Err(SemanticBodyAdmissionError::InvalidConcreteType(
-                                SemanticDiagnosticId::new(
-                                    db,
-                                    SemanticDiagnostic::new(
-                                        self,
-                                        SemanticDiagnosticKind::InvalidConcreteType,
-                                        format!(
-                                            "`{}` cannot be laid out in storage: {}",
-                                            arg.pretty_print(db),
-                                            error.summary()
-                                        ),
-                                        SemanticDiagnosticSpan::Origin {
-                                            owner: self.key(db).owner(db),
-                                            origin,
-                                        },
-                                    ),
-                                ),
-                            ));
-                        }
+                            ),
+                        ));
                     }
                 }
             }
@@ -2098,11 +2169,10 @@ fn unencodable_panic<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> Option<TyId<'db>> {
-    if !instance
-        .key(db)
-        .typed_body(db)
-        .smir_lowering_issues(db)
-        .is_empty()
+    // A body whose typing is in progress has no calls to follow yet.
+    let typed_body = instance.key(db).typed_body(db);
+    if typed_body.is_cycle_placeholder(db)
+        || !typed_body.smir_lowering_issues(db).is_empty()
         || instance_limit_violation(db, instance).is_some()
     {
         return None;
@@ -2147,12 +2217,9 @@ pub(crate) fn instance_limit_violation<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> Option<SemanticDiagnosticId<'db>> {
-    if !instance
-        .key(db)
-        .typed_body(db)
-        .smir_lowering_issues(db)
-        .is_empty()
-    {
+    // A body whose typing is in progress has no calls to follow yet.
+    let typed_body = instance.key(db).typed_body(db);
+    if typed_body.is_cycle_placeholder(db) || !typed_body.smir_lowering_issues(db).is_empty() {
         return None;
     }
     // Growth a function's own calls make is visible in its identity instance,

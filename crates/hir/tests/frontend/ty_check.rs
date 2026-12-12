@@ -8,6 +8,7 @@ use fe_hir::analysis::ty::{
 use fe_hir::hir_def::{Expr, Partial, TopLevelMod};
 use fe_hir::span::LazySpan;
 use fe_hir::test_db::{HirAnalysisTestDb, initialize_test_analysis_pass};
+use salsa::Setter;
 use test_utils::{fixture_shards, fixtures::Fixture, snap_test};
 
 fixture_shards!(
@@ -2834,5 +2835,341 @@ impl<T> UnknownTrait for Wrap<T> {
             .count(),
         1,
         "expected normalization limit diagnostic only at Grow impl, got: {diags:#?}"
+    );
+}
+
+/// Const fns whose body writes a type that evaluates a const fn again, as a
+/// constant in a type, are a cycle through typing. Typing the body needs the
+/// evaluation, and the evaluation needs the typed body. It is reported as the
+/// cycle in a type, at the written types, the same way whichever function is
+/// checked first and warm or fresh, never as a panic or silently.
+#[test]
+fn a_const_fn_whose_body_type_evaluates_itself_is_a_typing_cycle() {
+    const CYCLE: &str = "cycle detected while resolving this type";
+    struct Case {
+        name: &'static str,
+        source: &'static str,
+        /// The const fns, and the function that uses one of them, if any.
+        const_fns: &'static [&'static str],
+        user: Option<&'static str>,
+        /// The types written in the source that may carry the report.
+        written: &'static [&'static str],
+        /// A replacement that makes the source acyclic.
+        acyclic: (&'static str, &'static str),
+    }
+    let cases = [
+        Case {
+            name: "self_call",
+            source: "struct Arr<const N: usize> {}\n\
+                     const fn g(_ n: usize) -> usize { core::size_of<Arr<{g(0)}>>() }\n\
+                     fn use_g(_ x: own Arr<{g(1)}>) {}\n",
+            const_fns: &["g"],
+            user: Some("use_g"),
+            written: &["Arr<{g(0)}>", "Arr<{g(1)}>"],
+            acyclic: ("{g(0)}", "{0}"),
+        },
+        Case {
+            name: "short_circuit",
+            source: "struct Arr<const N: usize> {}\n\
+                     const fn g(_ n: usize) -> usize { if n == 0 { 0 } else { core::size_of<Arr<{g(0)}>>() } }\n\
+                     fn use_g(_ x: own Arr<{g(1)}>) {}\n",
+            const_fns: &["g"],
+            user: Some("use_g"),
+            written: &["Arr<{g(0)}>", "Arr<{g(1)}>"],
+            acyclic: ("{g(0)}", "{0}"),
+        },
+        Case {
+            name: "zero_arg",
+            source: "struct Arr<const N: usize> {}\n\
+                     const fn g() -> usize { core::size_of<Arr<{g()}>>() }\n\
+                     fn use_g(_ x: own Arr<{g()}>) {}\n",
+            const_fns: &["g"],
+            user: Some("use_g"),
+            written: &["Arr<{g()}>"],
+            acyclic: ("{g()}", "{0}"),
+        },
+        Case {
+            name: "unused",
+            source: "struct Arr<const N: usize> {}\n\
+                     const fn g(_ n: usize) -> usize { core::size_of<Arr<{g(0)}>>() }\n",
+            const_fns: &["g"],
+            user: None,
+            written: &["Arr<{g(0)}>"],
+            acyclic: ("{g(0)}", "{0}"),
+        },
+        Case {
+            name: "mutual",
+            source: "struct Arr<const N: usize> {}\n\
+                     const fn g(_ n: usize) -> usize { core::size_of<Arr<{h(0)}>>() }\n\
+                     const fn h(_ n: usize) -> usize { core::size_of<Arr<{g(0)}>>() }\n\
+                     fn use_g(_ x: own Arr<{g(1)}>) {}\n",
+            const_fns: &["g", "h"],
+            user: Some("use_g"),
+            written: &["Arr<{h(0)}>", "Arr<{g(0)}>", "Arr<{g(1)}>"],
+            acyclic: ("{h(0)}", "{0}"),
+        },
+        Case {
+            name: "storage_slots",
+            source: "struct Arr<const N: usize> {}\n\
+                     const fn g(_ n: usize) -> usize { core::intrinsic::storage_slots<Arr<{g(0)}>>() as usize }\n\
+                     fn use_g(_ x: own Arr<{g(1)}>) {}\n",
+            const_fns: &["g"],
+            user: Some("use_g"),
+            written: &["Arr<{g(0)}>", "Arr<{g(1)}>"],
+            acyclic: (
+                "core::intrinsic::storage_slots<Arr<{g(0)}>>() as usize",
+                "0",
+            ),
+        },
+    ];
+
+    /// The diagnostics as (primary span text, primary span start, message),
+    /// with `first` checked before the module's own passes.
+    fn signature(
+        db: &HirAnalysisTestDb,
+        file: common::file::File,
+        first: &str,
+    ) -> Vec<(String, usize, String)> {
+        let (top_mod, _) = db.top_mod(file);
+        let function = top_mod
+            .all_funcs(db)
+            .iter()
+            .copied()
+            .find(|function| {
+                function
+                    .name(db)
+                    .to_opt()
+                    .is_some_and(|name| name.data(db) == first)
+            })
+            .expect("the function to check first");
+        // Demand this body before module analysis, so the order in which
+        // the module's passes reach the cycle cannot hide a dependence on it.
+        let _ = check_func_body(db, function);
+        let text = file.text(db);
+        let mut result: Vec<_> = diagnostics_for(db, top_mod)
+            .into_iter()
+            .map(|diag| {
+                let range = diag
+                    .sub_diagnostics
+                    .iter()
+                    .find_map(|label| label.span.as_ref())
+                    .map(|span| span.range);
+                (
+                    range
+                        .map(|range| text[range].to_string())
+                        .unwrap_or_default(),
+                    range.map_or(0, |range| usize::from(range.start())),
+                    diag.message,
+                )
+            })
+            .collect();
+        result.sort();
+        result
+    }
+
+    for case in &cases {
+        let (old, new) = case.acyclic;
+        let acyclic = case.source.replace(old, new);
+        assert_ne!(acyclic, case.source, "{}", case.name);
+        let line_of = |prefix: &str| {
+            let start = case
+                .source
+                .find(prefix)
+                .unwrap_or_else(|| panic!("{}: no line {prefix}", case.name));
+            let end = start + case.source[start..].find('\n').unwrap();
+            start..end
+        };
+        let mut firsts: Vec<&str> = case.const_fns.to_vec();
+        firsts.extend(case.user);
+        let mut reference: Option<Vec<(String, usize, String)>> = None;
+        for (index, first) in firsts.into_iter().enumerate() {
+            let mut warm_db = HirAnalysisTestDb::default();
+            let file = warm_db.new_stand_alone("evaluates_itself.fe".into(), "");
+            // The first demand is also checked across edits: the source, the
+            // acyclic source, and the source again, each against a fresh
+            // database. The other demands start on a fresh database.
+            let states: &[(&str, bool)] = if index == 0 {
+                &[
+                    (case.source, true),
+                    (acyclic.as_str(), false),
+                    (case.source, true),
+                ]
+            } else {
+                &[(case.source, true)]
+            };
+            for &(text, cyclic) in states {
+                let place = format!("{}, {first} first, cyclic {cyclic}", case.name);
+                file.set_text(&mut warm_db).to(text.to_owned());
+                let warm = signature(&warm_db, file, first);
+                if index == 0 {
+                    let mut fresh_db = HirAnalysisTestDb::default();
+                    let fresh_file = fresh_db.new_stand_alone("evaluates_itself.fe".into(), text);
+                    let fresh = signature(&fresh_db, fresh_file, first);
+                    assert_eq!(warm, fresh, "{place}: warm and fresh differ");
+                }
+                if !cyclic {
+                    assert!(warm.is_empty(), "{place}: {warm:#?}");
+                    continue;
+                }
+                assert!(!warm.is_empty(), "{place}: no diagnostic");
+                for (primary, _, message) in &warm {
+                    assert!(message.contains(CYCLE), "{place}: {message}");
+                    assert!(
+                        case.written.iter().any(|ty| ty.contains(primary.as_str())),
+                        "{place}: {primary:?}"
+                    );
+                }
+                for name in case.const_fns.iter().copied().chain(case.user) {
+                    let item = line_of(&format!(
+                        "{} {name}(",
+                        if name == "use_g" { "fn" } else { "const fn" }
+                    ));
+                    assert!(
+                        warm.iter().any(|(_, start, _)| item.contains(start)),
+                        "{place}: nothing reported inside {name}: {warm:#?}"
+                    );
+                }
+                match &reference {
+                    Some(expected) => assert_eq!(&warm, expected, "{place}: differs"),
+                    None => reference = Some(warm),
+                }
+            }
+        }
+    }
+}
+
+/// A const fn whose body writes a type that calls the const fn that calls it
+/// again, only on a branch the evaluation does not take, is no cycle: calls
+/// are evaluated, and the call that would close the cycle is never run. It is
+/// accepted whichever function is checked first, warm or fresh.
+#[test]
+fn a_call_on_an_untaken_branch_is_not_a_typing_cycle() {
+    let sources = [
+        (
+            "with_arg",
+            "struct Arr<const N: usize> {}\n\
+             const fn k(_ b: bool) -> usize { if b { 1 } else { g(0) } }\n\
+             const fn g(_ n: usize) -> usize { core::size_of<Arr<{k(true)}>>() }\n\
+             fn use_g(_ x: own Arr<{g(1)}>) {}\n",
+        ),
+        (
+            "zero_arg",
+            "struct Arr<const N: usize> {}\n\
+             const fn k() -> usize { if true { 1 } else { g() } }\n\
+             const fn g() -> usize { core::size_of<Arr<{k()}>>() }\n\
+             fn use_g(_ x: own Arr<{g()}>) {}\n",
+        ),
+    ];
+
+    /// The messages of the diagnostics, with `first` checked before the
+    /// module's own passes.
+    fn messages(db: &HirAnalysisTestDb, file: common::file::File, first: &str) -> Vec<String> {
+        let (top_mod, _) = db.top_mod(file);
+        let function = top_mod
+            .all_funcs(db)
+            .iter()
+            .copied()
+            .find(|function| {
+                function
+                    .name(db)
+                    .to_opt()
+                    .is_some_and(|name| name.data(db) == first)
+            })
+            .expect("the function to check first");
+        let _ = check_func_body(db, function);
+        let mut result: Vec<_> = diagnostics_for(db, top_mod)
+            .into_iter()
+            .map(|diag| diag.message)
+            .collect();
+        result.sort();
+        result
+    }
+
+    for (name, source) in sources {
+        for first in ["k", "g", "use_g"] {
+            let mut warm_db = HirAnalysisTestDb::default();
+            let file = warm_db.new_stand_alone("untaken_branch.fe".into(), "");
+            // The source, an edit that closes the cycle, and the source again.
+            let cyclic = source
+                .replace("if b { 1 }", "if b { g(1) }")
+                .replace("if true { 1 }", "if true { g() }");
+            assert_ne!(cyclic, source, "{name}");
+            for (text, accepted) in [(source, true), (cyclic.as_str(), false), (source, true)] {
+                let place = format!("{name}, {first} first, accepted {accepted}");
+                file.set_text(&mut warm_db).to(text.to_owned());
+                let warm = messages(&warm_db, file, first);
+                let mut fresh_db = HirAnalysisTestDb::default();
+                let fresh_file = fresh_db.new_stand_alone("untaken_branch.fe".into(), text);
+                let fresh = messages(&fresh_db, fresh_file, first);
+                assert_eq!(warm, fresh, "{place}: warm and fresh differ");
+                if accepted {
+                    assert!(warm.is_empty(), "{place}: {warm:#?}");
+                } else {
+                    assert!(!warm.is_empty(), "{place}: no diagnostic");
+                }
+            }
+        }
+    }
+}
+
+/// A cycle through a body's typing is named as that cycle only. A fault in a
+/// body's type that is not one (an arithmetic fault, a recursive constant
+/// item) keeps its own report.
+#[test]
+fn typing_cycle_name_leaves_value_cycles_alone() {
+    /// The distinct reports as (primary span text, message), each once for
+    /// each place it is made.
+    fn reports(source: &str) -> Vec<(String, String)> {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("value_cycles.fe".into(), source);
+        let (top_mod, _) = db.top_mod(file);
+        let text = file.text(&db);
+        let mut seen = std::collections::BTreeSet::new();
+        diagnostics_for(&db, top_mod)
+            .into_iter()
+            .filter_map(|diag| {
+                let range = diag
+                    .sub_diagnostics
+                    .iter()
+                    .find_map(|label| label.span.as_ref())
+                    .map(|span| span.range)?;
+                seen.insert((usize::from(range.start()), diag.message.clone()))
+                    .then(|| (text[range].to_string(), diag.message))
+            })
+            .collect()
+    }
+
+    let div = reports(
+        "struct Arr<const N: usize> {}\n\
+         const fn h(_ n: usize) -> usize { core::size_of<Arr<{1 / 0}>>() }\n\
+         fn use_h(_ x: own Arr<{h(1)}>) {}\n",
+    );
+    assert_eq!(div.len(), 1, "{div:#?}");
+    assert!(div[0].1.contains("division by zero"), "{div:#?}");
+
+    let recursive = reports(
+        "struct Arr<const N: usize> {}\n\
+         const C: usize = C + 1\n\
+         const fn h(_ n: usize) -> usize { core::size_of<Arr<{C}>>() }\n\
+         fn use_h(_ x: own Arr<{h(1)}>) {}\n",
+    );
+    assert_eq!(recursive.len(), 1, "{recursive:#?}");
+    assert!(
+        recursive[0].1.contains("recursive constant definition"),
+        "{recursive:#?}"
+    );
+    assert_eq!(recursive[0].0, "C", "{recursive:#?}");
+
+    let item = reports(
+        "const C: usize = C + 1\n\
+         const D: usize = C\n\
+         struct Arr<const N: usize> {}\n\
+         fn use_d(_ x: own Arr<{D}>) {}\n",
+    );
+    assert_eq!(item.len(), 2, "{item:#?}");
+    assert!(
+        item.iter()
+            .all(|(_, message)| message.contains("recursive constant definition")),
+        "{item:#?}"
     );
 }

@@ -272,6 +272,7 @@ impl<'db> RequirementFailure<'db> {
             InvalidCause::ConstEvalBodyCheck { diagnostic, .. } => {
                 EvaluationStop::BodyCheck(*diagnostic)
             }
+            cause if cause.is_typing_cycle() => return Self::Recursive,
             _ => return Self::NotEstablished,
         })
     }

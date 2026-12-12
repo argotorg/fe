@@ -1857,6 +1857,14 @@ pub enum InvalidCause<'db> {
 }
 
 impl<'db> InvalidCause<'db> {
+    /// Whether this cause names a cycle through typing: a type, or a constant
+    /// in a type, whose resolution needs itself. Evaluation refuses a body
+    /// whose types carry one as `CtfeError::TypingCycle`, so the refusal is
+    /// the same in every fixpoint iteration whichever query heads the cycle.
+    pub(crate) fn is_typing_cycle(&self) -> bool {
+        matches!(self, InvalidCause::TypeLoweringCycle)
+    }
+
     /// An evaluation fault with the expression it occurred at and its label.
     /// Type checking reports faults in instantiated call return types and
     /// leaves other specialized layouts to concrete demand; any other invalid

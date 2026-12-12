@@ -1,5 +1,6 @@
-// Evaluating `f<1>()` checks `f<1>`'s body, whose types evaluate `f<1>()`
-// again. The check of `f<1>` settles, and its move conflict is reported.
+// The type `[u8; f<N>()]` written in `f`'s body needs `f<1>()` while `f<1>` is being
+// typed. The cycle is reported at the type and at the use, and the body is not
+// analysed for moves.
 struct Token { id: usize }
 const fn take(_ t: own Token) {}
 
