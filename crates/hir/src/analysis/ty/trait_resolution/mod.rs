@@ -60,9 +60,22 @@ pub struct NormalizeQuery<'db> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum EitherSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub struct EitherNormalizeAnswer<'db> {
+    pub side: EitherSide,
+    pub answer: NormalizeAnswer<'db>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum SolverGoal<'db> {
     Trait(TraitSolverQuery<'db>),
     NormalizesTo(NormalizeQuery<'db>),
+    NormalizeEither(NormalizeQuery<'db>, NormalizeQuery<'db>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
