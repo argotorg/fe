@@ -967,20 +967,8 @@ pub(crate) fn check_param_product<'db>(
                         assumptions,
                         lowering_cx.const_bodies(),
                     );
-                    if !ty.has_invalid(db)
-                        && !ty.is_star_kind(db)
-                        && !is_associated_shape(db, ty)
-                        && *ty.kind(db) != Kind::Shape
-                    {
-                        return vec![if ty.is_const_ty(db) {
-                            TyLowerDiag::NormalTypeExpected {
-                                span: span.into(),
-                                given: ty,
-                            }
-                            .into()
-                        } else {
-                            TyLowerDiag::ExpectedStarKind(span.into()).into()
-                        }];
+                    if let Some(diag) = non_shape_star_kind_diag(db, ty, span) {
+                        return vec![diag];
                     }
                 }
                 diags
@@ -1136,10 +1124,21 @@ pub(crate) fn check_return_shape<'db>(
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, elem)| {
-                    Some(shape(
-                        elem.to_opt()?,
-                        span.clone().into_tuple_type().elem_ty(idx),
-                    ))
+                    let elem = elem.to_opt()?;
+                    let elem_span = span.clone().into_tuple_type().elem_ty(idx);
+                    let mut elem_diags = shape(elem, elem_span.clone());
+                    if elem_diags.is_empty()
+                        && !matches!(elem.data(db), TypeKind::Mode(..) | TypeKind::Tuple(_))
+                        && !mentions_mode(db, elem)
+                        && let Some(diag) = non_shape_star_kind_diag(
+                            db,
+                            lower_hir_ty(db, elem, scope, assumptions),
+                            elem_span,
+                        )
+                    {
+                        elem_diags.push(diag);
+                    }
+                    Some(elem_diags)
                 })
                 .flatten()
                 .collect();
@@ -1182,4 +1181,27 @@ pub(crate) fn check_return_shape<'db>(
         }
         _ => check(ty, span),
     }
+}
+
+fn non_shape_star_kind_diag<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    span: LazyTySpan<'db>,
+) -> Option<TyDiagCollection<'db>> {
+    if ty.has_invalid(db)
+        || ty.is_star_kind(db)
+        || is_associated_shape(db, ty)
+        || *ty.kind(db) == Kind::Shape
+    {
+        return None;
+    }
+    Some(if ty.is_const_ty(db) {
+        TyLowerDiag::NormalTypeExpected {
+            span: span.into(),
+            given: ty,
+        }
+        .into()
+    } else {
+        TyLowerDiag::ExpectedStarKind(span.into()).into()
+    })
 }

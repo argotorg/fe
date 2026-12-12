@@ -9,3 +9,7 @@ fn bad() -> (Box, u8) {
 fn bad2() -> (mut Box, u8) {
     todo()
 }
+
+fn g() -> (mut u8, Box) {
+    todo()
+}

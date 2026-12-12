@@ -1723,7 +1723,7 @@ fn written_applications<'db>(
         for entry in written_types(db, item) {
             if let WrittenEntry::Type(written) = entry {
                 for &ty in written
-                    .lowered
+                    .valid_lowered(db)
                     .iter()
                     .chain(&written.requirements.applications)
                 {
@@ -1776,8 +1776,7 @@ pub(super) struct WrittenType<'db> {
     pub(super) scope: ScopeId<'db>,
     /// The statement it is written in, in a body.
     pub(super) stmt: Option<StmtId>,
-    /// Its lowering, unless that is invalid or the listing lowers nothing
-    /// (`written_type_sites`).
+    /// Its lowering, unless the listing lowers nothing (`written_type_sites`).
     lowered: Option<TyId<'db>>,
     /// How the path was positioned when written (`TypePosition::GenericArg`
     /// resolves ambiguous one-segment paths to constants before types).
@@ -1786,6 +1785,12 @@ pub(super) struct WrittenType<'db> {
     requirements: PathRequirements<'db>,
     /// The index of the first entry nested in this type.
     nested_from: usize,
+}
+
+impl<'db> WrittenType<'db> {
+    fn valid_lowered(&self, db: &dyn HirAnalysisDb) -> Option<TyId<'db>> {
+        self.lowered.filter(|ty| !ty.has_invalid(db))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
@@ -2066,7 +2071,7 @@ fn collect_written<'db>(
                 }
                 let (ty, requirements) =
                     lower_hir_ty_with_requirements(db, hir_ty, scope, assumptions, position);
-                ((!ty.has_invalid(db)).then_some(ty), requirements)
+                (Some(ty), requirements)
             } else {
                 (None, PathRequirements::default())
             };
@@ -2217,7 +2222,7 @@ fn written_type_check_query<'db>(
                         .copied()
                         .collect();
                     let unmet = written
-                        .lowered
+                        .valid_lowered(db)
                         .and_then(|ty| check_type_requirements(db, ty, written.scope, &nested))
                         .or_else(|| {
                             written
@@ -2274,7 +2279,7 @@ pub(crate) fn written_type_bounds<'db>(
     written_type_bounds_query(db, WrittenTypeRegion::new(db, item))
 }
 
-#[salsa::tracked(returns(ref))]
+#[salsa::tracked(returns(ref), cycle_initial = written_type_bounds_cycle_initial)]
 fn written_type_bounds_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
@@ -2310,6 +2315,14 @@ fn written_type_bounds_query<'db>(
     }
 }
 
+fn written_type_bounds_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _region: WrittenTypeRegion<'db>,
+) -> WrittenTypeBounds<'db> {
+    WrittenTypeBounds::default()
+}
+
 /// The bound each type in `entries` (`written_types`) fails where it is
 /// written, by entry, under the assumptions and solver `env` gives the
 /// type's scope. A type is checked as fully applied, the trait of a
@@ -2337,28 +2350,25 @@ pub(super) fn written_bound_failures<'db>(
             continue;
         }
         let (assumptions, solve_cx) = env(written.scope);
-        let (ty, requirements) = lower_hir_ty_with_requirements(
-            db,
-            written.hir_ty,
-            written.scope,
-            assumptions,
-            written.position,
-        );
+        let owned;
+        let (ty, requirements) = match written.lowered {
+            Some(ty) => (ty, &written.requirements),
+            None => {
+                owned = lower_hir_ty_with_requirements(
+                    db,
+                    written.hir_ty,
+                    written.scope,
+                    assumptions,
+                    written.position,
+                );
+                (owned.0, &owned.1)
+            }
+        };
         let alias_failure = requirements.bounds.iter().find_map(|&bound| {
             check_goals_wf(db, solve_cx, &[bound]).diag(written.span.clone(), true)
         });
         let failure = alias_failure.or_else(|| {
-            // A partial application's bounds are those of the type it is applied
-            // in. A shape, such as `D::Step<ref>`, is checked like a type.
-            // A projection (`AssocTy` or `QualifiedTy`) may also have a higher
-            // kind (`* -> *`), e.g. `<Missing as Family>::F`; its trait ref
-            // still needs to be checked without checking unsupplied args.
             let checked = !ty.has_invalid(db)
-                && (!matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_))
-                    || matches!(
-                        ty.decompose_ty_app(db).0.data(db),
-                        TyData::AssocTy(_) | TyData::QualifiedTy(_)
-                    ))
                 && !(ty.has_projection(db)
                     && normalize_ty(db, ty, written.scope, assumptions).has_invalid(db));
             checked

@@ -6,8 +6,8 @@ use super::{
     fold::TyFoldable,
     normalize::{normalize_from_assumptions, normalize_ty},
     trait_def::{ImplementorId, TraitInstId},
-    ty_def::{BorrowKind, TyData, TyFlags, TyId},
-    visitor::{TyVisitable, TyVisitor, walk_ty},
+    ty_def::{BorrowKind, Kind, TyData, TyFlags, TyId},
+    visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -422,11 +422,7 @@ pub(crate) fn check_ty_wf<'db>(
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
     // Check the arguments and the structural content of the application base
-    // (projections and const expressions). The base's *constraints* are not
-    // checked here: `ty_constraints` of a partial application instantiates
-    // the constraint binder with missing arguments, producing spurious
-    // unsatisfied goals; the fully-applied type's constraints are checked
-    // below.
+    // (projections and const expressions).
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
         let wf = check_ty_wf(db, solve_cx, arg);
@@ -471,7 +467,20 @@ pub(crate) fn check_ty_wf<'db>(
         return check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db));
     }
 
-    check_goals_wf(db, solve_cx, ty_constraints(db, ty).list(db))
+    let constraints = ty_constraints(db, ty).list(db);
+    if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
+        // `ty_constraints` fills missing parameters of a partial application
+        // with inference variables; skip goals mentioning an inference var
+        // and check the concrete goals for the supplied arguments.
+        let goals: Vec<_> = constraints
+            .iter()
+            .copied()
+            .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
+            .collect();
+        check_goals_wf(db, solve_cx, &goals)
+    } else {
+        check_goals_wf(db, solve_cx, constraints)
+    }
 }
 
 /// A well-formedness check that re-enters itself (for example through an

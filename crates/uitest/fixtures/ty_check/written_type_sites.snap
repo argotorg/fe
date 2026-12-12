@@ -369,12 +369,6 @@ error[6-0003]: trait bound is not satisfied
    │              trait bound `u16: Gate` is not satisfied
 
 error[8-0000]: type mismatch
-   ┌─ written_type_sites.fe:19:30
-   │
-19 │ const C: <W<u16> as Ty>::A = 1
-   │                              ^ expected `W<u16>::A`, but `{integer}` is given
-
-error[8-0000]: type mismatch
    ┌─ written_type_sites.fe:25:33
    │
 25 │ fn ret() -> <W<u16> as Ty>::A { 1 }

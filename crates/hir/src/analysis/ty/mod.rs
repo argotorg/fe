@@ -702,6 +702,13 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
                 let (Some(body), Some(expected_ty)) = (c.value_body(db), c.ty(db)) else {
                     continue;
                 };
+                let expected_ty = if c.hir_ty(db).is_some_and(|hir_ty| {
+                    ty_check::written_type_bounds(db, impl_.into()).is_ill_formed(hir_ty)
+                }) {
+                    TyId::invalid(db, InvalidCause::Other)
+                } else {
+                    expected_ty
+                };
                 let (body_diags, _) = ty_check::check_anon_const_body(db, body, expected_ty);
                 diags.extend(body_diags.iter().map(|diag| diag.to_voucher()));
                 // CTFE-validate the value, but only when it type-checks cleanly

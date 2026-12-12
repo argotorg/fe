@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/impl_self_normalized_bounds.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ impl_self_normalized_bounds.fe:13:38
+   │
+13 │ impl<T: Family<F = Box>> Mark<T> for T::F<bool> {}
+   │                                      ^^^^^^^^^^ `bool` doesn't implement `Gate`

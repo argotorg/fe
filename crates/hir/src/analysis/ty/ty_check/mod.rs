@@ -315,18 +315,29 @@ pub fn check_impl_trait_const_bodies<'db>(
         let Some(body) = impl_const.value_body(db) else {
             continue;
         };
-        let expected_ty = impl_const
+        let trait_const = impl_const
             .name(db)
-            .and_then(|name| trait_hir.const_(db, name))
-            .and_then(|c| c.ty_binder(db))
-            .map(|binder| binder.instantiate(db, trait_args))
-            .or_else(|| impl_const.ty(db));
-        let Some(expected_ty) = expected_ty else {
+            .and_then(|name| trait_hir.const_(db, name));
+        let expected_ty = if let Some(trait_const) = trait_const {
+            if trait_const.hir_ty(db).is_some_and(|hir_ty| {
+                written_type_bounds(db, trait_hir.into()).is_ill_formed(hir_ty)
+            }) {
+                TyId::invalid(db, InvalidCause::Other)
+            } else if let Some(binder) = trait_const.ty_binder(db) {
+                binder.instantiate(db, trait_args)
+            } else {
+                continue;
+            }
+        } else if impl_const
+            .hir_ty(db)
+            .is_some_and(|hir_ty| written_type_bounds(db, impl_trait.into()).is_ill_formed(hir_ty))
+        {
+            TyId::invalid(db, InvalidCause::Other)
+        } else if let Some(ty) = impl_const.ty(db) {
+            ty
+        } else {
             continue;
         };
-        if expected_ty.has_invalid(db) {
-            continue;
-        }
         let body_diags = &check_anon_const_body(db, body, expected_ty).0;
         if generated_origin.is_none() {
             diags.extend(body_diags.iter().cloned());
@@ -383,6 +394,14 @@ pub fn check_trait_const_default_bodies<'db>(
         if flags.contains(TyFlags::HAS_INVALID) {
             continue;
         }
+        let expected_ty = if trait_const
+            .hir_ty(db)
+            .is_some_and(|hir_ty| written_type_bounds(db, trait_.into()).is_ill_formed(hir_ty))
+        {
+            TyId::invalid(db, InvalidCause::Other)
+        } else {
+            expected_ty
+        };
         let body_diags = &check_anon_const_body(db, body, expected_ty).0;
         if flags.contains(TyFlags::HAS_PARAM) {
             // A declared type mentioning `Self` or generic params (`const C:
@@ -1291,7 +1310,11 @@ pub fn check_const_value<'db>(
     let Some(body) = const_.body(db).to_opt() else {
         return Vec::new();
     };
-    if const_.ty(db).has_invalid(db) {
+    if const_.ty(db).has_invalid(db)
+        || const_
+            .hir_ty(db)
+            .is_some_and(|hir_ty| written_type_bounds(db, const_.into()).is_ill_formed(hir_ty))
+    {
         return Vec::new();
     }
 
@@ -3493,7 +3516,7 @@ impl<'db> TyChecker<'db> {
         // with the message's.
         let arm_ret_span = arm_span.clone().ret_ty();
         let annotated = arm.ret_ty.map(|hir_ty| {
-            let ty = self.lower_ty(hir_ty, arm_ret_span.clone(), true);
+            let ty = self.lower_ty(hir_ty, arm_ret_span.clone());
             if written_type_bounds(self.db, ItemKind::Contract(contract)).is_ill_formed(hir_ty) {
                 TyId::invalid(self.db, InvalidCause::Other)
             } else {
@@ -3653,12 +3676,7 @@ impl<'db> TyChecker<'db> {
             )
     }
 
-    fn lower_ty(
-        &mut self,
-        hir_ty: HirTyId<'db>,
-        span: LazyTySpan<'db>,
-        star_kind_required: bool,
-    ) -> TyId<'db> {
+    fn lower_ty(&mut self, hir_ty: HirTyId<'db>, span: LazyTySpan<'db>) -> TyId<'db> {
         let ty = lower_hir_ty(self.db, hir_ty, self.env.scope(), self.env.assumptions());
 
         // The written type's errors; its bounds are checked with every other
@@ -3685,7 +3703,7 @@ impl<'db> TyChecker<'db> {
             return TyId::invalid(self.db, InvalidCause::Other);
         }
 
-        if !star_kind_required || ty.is_star_kind(self.db) {
+        if ty.is_star_kind(self.db) {
             ty
         } else if ty.is_const_ty(self.db) {
             if ty.has_invalid(self.db) {

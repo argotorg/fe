@@ -742,7 +742,7 @@ fn impls_matching<'db>(
             }
             let snapshot = table.snapshot();
             let inst = table.instantiate_with_fresh_vars(*impl_);
-            let matches = header_unifies(db, table, inst, ty, header) && applies(table, inst);
+            let matches = header_unifies(db, table, inst, ty) && applies(table, inst);
             table.rollback_to(snapshot);
             matches
         })
@@ -755,16 +755,10 @@ fn header_unifies<'db>(
     table: &mut UnificationTable<'db>,
     inst: ImplementorId<'db>,
     ty: TyId<'db>,
-    header: ImplHeader<'db>,
 ) -> bool {
     let impl_ty = table.instantiate_to_term(inst.self_ty(db));
     let ty = table.instantiate_to_term(ty);
-    if table.unify(impl_ty, ty).is_err() {
-        return false;
-    }
-    match header {
-        ImplHeader::SelfTy | ImplHeader::Trait(_) => true,
-    }
+    table.unify(impl_ty, ty).is_ok()
 }
 
 /// Returns all implementors for the given `ty`.

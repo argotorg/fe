@@ -877,7 +877,7 @@ impl<'db> TyChecker<'db> {
             param_shapes.push(shape);
         }
         let ret = match ret_ty {
-            Some(ret_ty) => self.lower_ty(ret_ty, closure_span.ret_ty(), true),
+            Some(ret_ty) => self.lower_ty(ret_ty, closure_span.ret_ty()),
             None => expectation
                 .and_then(|expectation| expectation.ret)
                 .unwrap_or_else(|| self.fresh_ty()),
@@ -1125,7 +1125,7 @@ impl<'db> TyChecker<'db> {
                 opaque.map_tys(self.db, &mut |ty| self.normalize_ty(ty))
             }
             Some(ty) => {
-                let lowered = self.lower_ty(ty, span.clone(), true);
+                let lowered = self.lower_ty(ty, span.clone());
                 match expected {
                     // A mode-free annotation constrains a product's type and
                     // keeps its parts' modes.
@@ -1418,7 +1418,7 @@ impl<'db> TyChecker<'db> {
         };
 
         let span = expr.span(self.body()).into_cast_expr().ty();
-        let target_ty = self.lower_ty(hir_target_ty, span, true);
+        let target_ty = self.lower_ty(hir_target_ty, span);
         if target_ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
         }

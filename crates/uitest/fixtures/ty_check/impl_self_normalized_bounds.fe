@@ -1,0 +1,13 @@
+trait Gate {}
+
+struct Box<T: Gate> {
+    t: T,
+}
+
+trait Family {
+    type F: * -> *
+}
+
+trait Mark<T> {}
+
+impl<T: Family<F = Box>> Mark<T> for T::F<bool> {}

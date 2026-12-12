@@ -2015,17 +2015,19 @@ impl<'db> VariantView<'db> {
                 _ => false,
             };
 
-            let errors = check_written_ty(
-                db,
-                scope,
-                hir_ty,
-                span.clone(),
-                assumptions,
-                ConstBodyLowering::Eager,
-            );
-            if !is_const_path && !errors.is_empty() {
-                out.extend(errors);
-                continue;
+            if !is_const_path {
+                let errors = check_written_ty(
+                    db,
+                    scope,
+                    hir_ty,
+                    span.clone(),
+                    assumptions,
+                    ConstBodyLowering::Eager,
+                );
+                if !errors.is_empty() {
+                    out.extend(errors);
+                    continue;
+                }
             }
 
             let ty = lower_hir_ty(db, hir_ty, scope, assumptions);

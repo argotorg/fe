@@ -5041,6 +5041,17 @@ impl<'db> ImplTrait<'db> {
         {
             return (None, Vec::new());
         }
+        // A normalized self type can expose bounds not visible on the written
+        // projection (e.g. `T::F<bool>` where `T: Family<F = Box>`).
+        if let Some(diag) = check_ty_wf(
+            db,
+            TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
+            ty,
+        )
+        .diag(self.span().ty().into(), true)
+        {
+            return (None, vec![diag]);
+        }
 
         match self.lowered_implementor(db) {
             Ok(implementor) => (Some(implementor), Vec::new()),
