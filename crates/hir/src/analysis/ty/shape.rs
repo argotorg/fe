@@ -15,8 +15,8 @@ use super::{
     fold::{TyFoldable, TyFolder},
     trait_resolution::PredicateListId,
     ty_def::{AssocTy, BorrowKind, InvalidCause, Kind, ShapeCon, ShapeMode, TyData, TyId},
-    ty_error::collect_hir_ty_diags,
-    ty_lower::{lower_hir_ty, lower_hir_ty_with_minter},
+    ty_error::{collect_hir_ty_diags, collect_hir_ty_diags_with_cx},
+    ty_lower::{lower_hir_ty, lower_hir_ty_in_mode, lower_hir_ty_with_minter},
     visitor::{TyVisitable, TyVisitor, walk_assoc_ty},
 };
 use crate::{
@@ -630,6 +630,17 @@ pub fn lower_param_product<'db>(
     assumptions: PredicateListId<'db>,
     mode: Option<BorrowKind>,
 ) -> Option<Shape<'db>> {
+    lower_param_product_with_minter(db, ty, scope, assumptions, mode, &LoweringContext::new())
+}
+
+fn lower_param_product_with_minter<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    mode: Option<BorrowKind>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Option<Shape<'db>> {
     let TypeKind::Tuple(elems) = ty.data(db) else {
         return None;
     };
@@ -641,7 +652,7 @@ pub fn lower_param_product<'db>(
         ty.to_opt().map_or_else(
             || TyId::invalid(db, InvalidCause::ParseError),
             |ty| {
-                let ty = lower_hir_ty(db, ty, scope, assumptions);
+                let ty = lower_hir_ty_with_minter(db, ty, scope, assumptions, lowering_cx);
                 if ty.is_star_kind(db) || ty.has_invalid(db) {
                     ty
                 } else {
@@ -657,21 +668,22 @@ pub fn lower_param_product<'db>(
             Shape::Access(maybe_mut_kind(mode), lower_opt(*inner))
         }
         TypeKind::Mode(TypeMode::Ref, inner) => Shape::Access(BorrowKind::Ref, lower_opt(*inner)),
-        _ => lower_param_product(db, elem, scope, assumptions, mode).unwrap_or_else(|| {
-            let ty = lower_hir_ty(db, elem, scope, assumptions);
-            // A part naming a shape, an associated one or a parameter, is
-            // that shape, at the function's mode.
-            if is_associated_shape(db, ty) || *ty.kind(db) == Kind::Shape {
-                Shape::Opaque(shape_at_item_mode(db, ty, mode))
-            } else if ty.is_star_kind(db) || ty.has_invalid(db) {
-                Shape::Access(BorrowKind::Ref, ty)
-            } else {
-                Shape::Access(
-                    BorrowKind::Ref,
-                    TyId::invalid(db, InvalidCause::NotFullyApplied),
-                )
-            }
-        }),
+        _ => lower_param_product_with_minter(db, elem, scope, assumptions, mode, lowering_cx)
+            .unwrap_or_else(|| {
+                let ty = lower_hir_ty_with_minter(db, elem, scope, assumptions, lowering_cx);
+                // A part naming a shape, an associated one or a parameter, is
+                // that shape, at the function's mode.
+                if is_associated_shape(db, ty) || *ty.kind(db) == Kind::Shape {
+                    Shape::Opaque(shape_at_item_mode(db, ty, mode))
+                } else if ty.is_star_kind(db) || ty.has_invalid(db) {
+                    Shape::Access(BorrowKind::Ref, ty)
+                } else {
+                    Shape::Access(
+                        BorrowKind::Ref,
+                        TyId::invalid(db, InvalidCause::NotFullyApplied),
+                    )
+                }
+            }),
     };
     Some(Shape::Tuple(
         elems
@@ -737,18 +749,19 @@ pub(crate) fn assoc_tys<'db>(
 /// it is one: a product written with its parts' modes (`(own A, B)`), or a
 /// tuple naming a shape (`(A, D::Step<ref>)`), whose other parts are views.
 /// `None` for a tuple of types alone, which the argument's kind decides.
-pub fn lower_shape_list<'db>(
+pub(crate) fn lower_shape_list<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
 ) -> Option<TyId<'db>> {
     let TypeKind::Tuple(elems) = ty.data(db) else {
         return None;
     };
     if is_param_product(db, ty) {
         return Some(
-            match lower_param_product(db, ty, scope, assumptions, None) {
+            match lower_param_product_with_minter(db, ty, scope, assumptions, None, lowering_cx) {
                 Some(Shape::Tuple(params)) => TyId::params_shape(db, &params),
                 _ => TyId::invalid(db, InvalidCause::Other),
             },
@@ -760,7 +773,7 @@ pub fn lower_shape_list<'db>(
         .map(|elem| {
             elem.to_opt().map_or_else(
                 || TyId::invalid(db, InvalidCause::ParseError),
-                |elem| lower_hir_ty(db, elem, scope, assumptions),
+                |elem| lower_hir_ty_with_minter(db, elem, scope, assumptions, lowering_cx),
             )
         })
         .collect();
@@ -844,18 +857,26 @@ pub(crate) fn lower_shape_value<'db>(
 
 /// Diagnostics for a written associated shape value: each part's type is
 /// checked as a type, under its mode if it has one.
-pub fn shape_value_diags<'db>(
+pub(crate) fn shape_value_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     span: LazyTySpan<'db>,
     assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
 ) -> Vec<TyDiagCollection<'db>> {
     match ty.data(db) {
         TypeKind::Mode(_, inner) => inner.to_opt().map_or_else(Vec::new, |inner| {
-            collect_hir_ty_diags(db, scope, inner, span.into_mode_type().inner(), assumptions)
+            collect_hir_ty_diags_with_cx(
+                db,
+                scope,
+                inner,
+                span.into_mode_type().inner(),
+                assumptions,
+                lowering_cx,
+            )
         }),
-        _ => param_product_diags(db, ty, scope, span, assumptions),
+        _ => param_product_diags(db, ty, scope, span, assumptions, lowering_cx),
     }
 }
 
@@ -867,15 +888,16 @@ pub fn is_param_product<'db>(db: &'db dyn HirAnalysisDb, ty: HirTyId<'db>) -> bo
 
 /// Diagnostics for a written product parameter type: each part's type is
 /// checked as a type, under its mode if it has one.
-pub fn param_product_diags<'db>(
+pub(crate) fn param_product_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     span: LazyTySpan<'db>,
     assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
 ) -> Vec<TyDiagCollection<'db>> {
     let TypeKind::Tuple(elems) = ty.data(db) else {
-        return collect_hir_ty_diags(db, scope, ty, span, assumptions);
+        return collect_hir_ty_diags_with_cx(db, scope, ty, span, assumptions, lowering_cx);
     };
     elems
         .data(db)
@@ -904,9 +926,22 @@ pub fn param_product_diags<'db>(
                 .to_opt()
                 .map(|inner| {
                     let span = span.into_mode_type().inner();
-                    let diags = collect_hir_ty_diags(db, scope, inner, span.clone(), assumptions);
+                    let diags = collect_hir_ty_diags_with_cx(
+                        db,
+                        scope,
+                        inner,
+                        span.clone(),
+                        assumptions,
+                        lowering_cx,
+                    );
                     if diags.is_empty() {
-                        let ty = lower_hir_ty(db, inner, scope, assumptions);
+                        let ty = lower_hir_ty_in_mode(
+                            db,
+                            inner,
+                            scope,
+                            assumptions,
+                            lowering_cx.const_bodies(),
+                        );
                         if !ty.has_invalid(db) && !ty.is_star_kind(db) {
                             return vec![if ty.is_const_ty(db) {
                                 TyLowerDiag::NormalTypeExpected {
@@ -922,11 +957,26 @@ pub fn param_product_diags<'db>(
                     diags
                 })
                 .unwrap_or_default(),
-            _ if mentions_mode(db, elem) => param_product_diags(db, elem, scope, span, assumptions),
+            _ if mentions_mode(db, elem) => {
+                param_product_diags(db, elem, scope, span, assumptions, lowering_cx)
+            }
             _ => {
-                let diags = collect_hir_ty_diags(db, scope, elem, span.clone(), assumptions);
+                let diags = collect_hir_ty_diags_with_cx(
+                    db,
+                    scope,
+                    elem,
+                    span.clone(),
+                    assumptions,
+                    lowering_cx,
+                );
                 if diags.is_empty() {
-                    let ty = lower_hir_ty(db, elem, scope, assumptions);
+                    let ty = lower_hir_ty_in_mode(
+                        db,
+                        elem,
+                        scope,
+                        assumptions,
+                        lowering_cx.const_bodies(),
+                    );
                     if !ty.has_invalid(db)
                         && !ty.is_star_kind(db)
                         && !is_associated_shape(db, ty)

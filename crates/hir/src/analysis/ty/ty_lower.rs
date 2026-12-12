@@ -914,7 +914,7 @@ fn lower_type_arg<'db>(
         // A tuple whose parts carry modes or name a shape is a parameter
         // list, a shape: `Fn<(own A, B)>`.
         Some((ty, HirTyKind::Tuple(_)))
-            if let Some(list) = lower_shape_list(db, ty, scope, assumptions) =>
+            if let Some(list) = lower_shape_list(db, ty, scope, assumptions, lowering_cx) =>
         {
             list
         }
