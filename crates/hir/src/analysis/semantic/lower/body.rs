@@ -2945,9 +2945,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             }
             Stmt::While(cond, body_expr) => self.lower_loop(Some(*cond), *body_expr),
             Stmt::Loop(body_expr) => self.lower_loop(None, *body_expr),
-            Stmt::For(pat, _, body_expr, unroll) => {
-                self.lower_for(stmt, *pat, *body_expr, *unroll)
-            }
+            Stmt::For(pat, _, body_expr, unroll) => self.lower_for(stmt, *pat, *body_expr, *unroll),
             Stmt::Continue => {
                 let is_reachable = !self.is_terminated(self.current);
                 let scope = self.loop_stack.last_mut().expect("continue outside loop");
