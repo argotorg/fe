@@ -414,40 +414,50 @@ pub fn goal_holds<'db>(
 
 /// Checks if the given type is well-formed, i.e., the arguments of the given
 /// type applications satisfies the constraints under the given assumptions.
-#[salsa::tracked(
-    returns(copy),
-    cycle_initial = check_ty_wf_cycle_initial,
-    cycle_fn = check_ty_wf_cycle_fn
-)]
 pub(crate) fn check_ty_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
+    ty_wf(db, solve_cx, ty, None)
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = ty_wf_cycle_initial,
+    cycle_fn = ty_wf_cycle_fn
+)]
+fn ty_wf<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: TyId<'db>,
+    skip_ty: Option<TyId<'db>>,
+) -> WellFormedness<'db> {
     // Check the arguments and the structural content of the application base
     // (projections and const expressions).
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        let wf = check_ty_wf(db, solve_cx, arg);
+        let wf = ty_wf(db, solve_cx, arg, skip_ty);
         if !wf.is_wf() {
             return wf;
         }
     }
     match base.data(db) {
         TyData::AssocTy(assoc) => {
-            let wf = check_projected_trait_use_wf(db, solve_cx, assoc.trait_.as_predicate(db));
+            let wf =
+                check_projected_trait_use_wf(db, solve_cx, assoc.trait_.as_predicate(db), skip_ty);
             if !wf.is_wf() {
                 return wf;
             }
         }
         TyData::QualifiedTy(inst) => {
-            let wf = check_projected_trait_use_wf(db, solve_cx, *inst);
+            let wf = check_projected_trait_use_wf(db, solve_cx, *inst, skip_ty);
             if !wf.is_wf() {
                 return wf;
             }
         }
         TyData::ConstTy(const_ty) => {
-            let wf = check_const_ty_wf(db, solve_cx, *const_ty);
+            let wf = check_const_ty_wf(db, solve_cx, *const_ty, skip_ty);
             if !wf.is_wf() {
                 return wf;
             }
@@ -460,6 +470,9 @@ pub(crate) fn check_ty_wf<'db>(
         | TyData::Invalid(_) => {}
     }
 
+    let goal_allowed =
+        |goal: TraitInstId<'db>| skip_ty.is_none_or(|skip| !mentions_ty(db, goal, skip));
+
     if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_)) {
         let normalized = normalize_ty(
             db,
@@ -467,18 +480,33 @@ pub(crate) fn check_ty_wf<'db>(
             solve_cx.origin_scope(db),
             solve_cx.assumptions().extend_all_bounds(db),
         );
-        return check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db));
+        let constraints = ty_constraints(db, normalized).list(db);
+        return if skip_ty.is_some() {
+            let goals: Vec<_> = constraints
+                .iter()
+                .copied()
+                .filter(|&goal| goal_allowed(goal))
+                .collect();
+            check_goals_wf(db, solve_cx, &goals)
+        } else {
+            check_goals_wf(db, solve_cx, constraints)
+        };
     }
 
     let constraints = ty_constraints(db, ty).list(db);
-    if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
+    let partial = matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_));
+    if partial || skip_ty.is_some() {
         // `ty_constraints` fills missing parameters of a partial application
         // with inference variables; skip goals mentioning an inference var
-        // and check the concrete goals for the supplied arguments.
+        // (and any deferred `skip_ty` obligations) and check the remaining
+        // concrete goals.
         let goals: Vec<_> = constraints
             .iter()
             .copied()
-            .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
+            .filter(|&goal| {
+                (!partial || !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
+                    && goal_allowed(goal)
+            })
             .collect();
         check_goals_wf(db, solve_cx, &goals)
     } else {
@@ -489,11 +517,12 @@ pub(crate) fn check_ty_wf<'db>(
 /// A well-formedness check that re-enters itself (for example through an
 /// impl or constraint whose own header mentions the same type) is
 /// provisionally well formed until the fixpoint settles.
-fn check_ty_wf_cycle_initial<'db>(
+fn ty_wf_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _ty: TyId<'db>,
+    _skip_ty: Option<TyId<'db>>,
 ) -> WellFormedness<'db> {
     WellFormedness::WellFormed
 }
@@ -513,13 +542,14 @@ fn wf_cycle_fn<'db>(
     }
 }
 
-fn check_ty_wf_cycle_fn<'db>(
+fn ty_wf_cycle_fn<'db>(
     _db: &'db dyn HirAnalysisDb,
     cycle: &salsa::Cycle,
     last: &WellFormedness<'db>,
     value: WellFormedness<'db>,
     _solve_cx: TraitSolveCx<'db>,
     _ty: TyId<'db>,
+    _skip_ty: Option<TyId<'db>>,
 ) -> WellFormedness<'db> {
     wf_cycle_fn(cycle, last, value)
 }
@@ -549,8 +579,9 @@ fn check_const_ty_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     const_ty: super::const_ty::ConstTyId<'db>,
+    skip_ty: Option<TyId<'db>>,
 ) -> WellFormedness<'db> {
-    let wf = check_ty_wf(db, solve_cx, const_ty.ty(db));
+    let wf = ty_wf(db, solve_cx, const_ty.ty(db), skip_ty);
     if !wf.is_wf() {
         return wf;
     }
@@ -559,16 +590,20 @@ fn check_const_ty_wf<'db>(
         ConstTyData::Computation { description, .. } => {
             let evaluated = const_ty.evaluate(db, Some(description.ty()));
             if evaluated != const_ty {
-                return check_ty_wf(db, solve_cx, TyId::const_ty(db, evaluated));
+                return ty_wf(db, solve_cx, TyId::const_ty(db, evaluated), skip_ty);
             }
             if let ConstRepr::Term(term) = description.repr() {
-                return check_ty_wf(db, solve_cx, TyId::const_ty(db, *term));
+                return ty_wf(db, solve_cx, TyId::const_ty(db, *term), skip_ty);
             }
         }
-        ConstTyData::Value(value) => return check_sem_const_wf(db, solve_cx, value.value()),
-        ConstTyData::Description(value) => return check_sem_const_wf(db, solve_cx, *value),
+        ConstTyData::Value(value) => {
+            return check_sem_const_wf(db, solve_cx, value.value(), skip_ty);
+        }
+        ConstTyData::Description(value) => {
+            return check_sem_const_wf(db, solve_cx, *value, skip_ty);
+        }
         ConstTyData::Abstract(expr, _) => {
-            let wf = check_const_expr_wf(db, solve_cx, *expr);
+            let wf = check_const_expr_wf(db, solve_cx, *expr, skip_ty);
             if !wf.is_wf() {
                 return wf;
             }
@@ -586,16 +621,17 @@ fn check_sem_const_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     value: SemConstId<'db>,
+    skip_ty: Option<TyId<'db>>,
 ) -> WellFormedness<'db> {
     match value.value(db) {
-        SemConstValue::Description(term) => check_ty_wf(db, solve_cx, TyId::const_ty(db, *term)),
+        SemConstValue::Description(term) => ty_wf(db, solve_cx, TyId::const_ty(db, *term), skip_ty),
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => {
             for child in elems.iter().copied() {
-                let wf = check_ty_wf(db, solve_cx, sem_const_ty(db, child));
+                let wf = ty_wf(db, solve_cx, sem_const_ty(db, child), skip_ty);
                 if !wf.is_wf() {
                     return wf;
                 }
-                let wf = check_sem_const_wf(db, solve_cx, child);
+                let wf = check_sem_const_wf(db, solve_cx, child, skip_ty);
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -604,11 +640,11 @@ fn check_sem_const_wf<'db>(
         }
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => {
             for child in fields.iter().copied() {
-                let wf = check_ty_wf(db, solve_cx, sem_const_ty(db, child));
+                let wf = ty_wf(db, solve_cx, sem_const_ty(db, child), skip_ty);
                 if !wf.is_wf() {
                     return wf;
                 }
-                let wf = check_sem_const_wf(db, solve_cx, child);
+                let wf = check_sem_const_wf(db, solve_cx, child, skip_ty);
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -623,6 +659,7 @@ fn check_const_expr_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     expr: super::const_expr::ConstExprId<'db>,
+    skip_ty: Option<TyId<'db>>,
 ) -> WellFormedness<'db> {
     struct TyCollector<'db> {
         db: &'db dyn HirAnalysisDb,
@@ -648,7 +685,7 @@ fn check_const_expr_wf<'db>(
             invocation.key.visit_with(&mut collector);
             invocation.args.visit_with(&mut collector);
             for ty in collector.tys {
-                let wf = check_ty_wf(db, solve_cx, ty);
+                let wf = ty_wf(db, solve_cx, ty, skip_ty);
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -665,7 +702,7 @@ fn check_const_expr_wf<'db>(
             index: rhs,
         } => {
             for ty in [*lhs, *rhs] {
-                let wf = check_ty_wf(db, solve_cx, ty);
+                let wf = ty_wf(db, solve_cx, ty, skip_ty);
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -677,34 +714,34 @@ fn check_const_expr_wf<'db>(
             otherwise,
         } => {
             for ty in [*cond, *then, *otherwise] {
-                let wf = check_ty_wf(db, solve_cx, ty);
+                let wf = ty_wf(db, solve_cx, ty, skip_ty);
                 if !wf.is_wf() {
                     return wf;
                 }
             }
         }
         ConstExpr::UnOp { expr, .. } | ConstExpr::Field { value: expr, .. } => {
-            let wf = check_ty_wf(db, solve_cx, *expr);
+            let wf = ty_wf(db, solve_cx, *expr, skip_ty);
             if !wf.is_wf() {
                 return wf;
             }
         }
         ConstExpr::Cast { expr, to } => {
             for ty in [*expr, *to] {
-                let wf = check_ty_wf(db, solve_cx, ty);
+                let wf = ty_wf(db, solve_cx, ty, skip_ty);
                 if !wf.is_wf() {
                     return wf;
                 }
             }
         }
         ConstExpr::TraitConst(assoc) => {
-            let wf = check_projected_trait_use_wf(db, solve_cx, assoc.inst());
+            let wf = check_projected_trait_use_wf(db, solve_cx, assoc.inst(), skip_ty);
             if !wf.is_wf() {
                 return wf;
             }
         }
         ConstExpr::InherentConst(use_) => {
-            let wf = check_ty_wf(db, solve_cx, use_.receiver_ty());
+            let wf = ty_wf(db, solve_cx, use_.receiver_ty(), skip_ty);
             if !wf.is_wf() {
                 return wf;
             }
@@ -718,20 +755,24 @@ fn check_projected_trait_use_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
+    skip_ty: Option<TyId<'db>>,
 ) -> WellFormedness<'db> {
     for &arg in inst.args(db) {
-        let wf = check_ty_wf(db, solve_cx, arg);
+        let wf = ty_wf(db, solve_cx, arg, skip_ty);
         if !wf.is_wf() {
             return wf;
         }
     }
     for &ty in inst.assoc_type_bindings(db).values() {
-        let wf = check_ty_wf(db, solve_cx, ty);
+        let wf = ty_wf(db, solve_cx, ty, skip_ty);
         if !wf.is_wf() {
             return wf;
         }
     }
 
+    if skip_ty.is_some_and(|skip| mentions_ty(db, inst, skip)) {
+        return WellFormedness::WellFormed;
+    }
     unsatisfied_goal(db, solve_cx, inst).unwrap_or(WellFormedness::WellFormed)
 }
 
@@ -928,19 +969,19 @@ fn trait_inst_wf<'db>(
     mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
     let self_ty = trait_inst.self_ty(db);
+    let skip_ty = (!mode.with_self()).then_some(self_ty);
     let check_arg = |idx: usize, ty: TyId<'db>| match mode {
         TraitInstWfMode::All => true,
         TraitInstWfMode::Requirements { explicit_args } => {
             idx > explicit_args || ty.is_const_ty(db)
         }
         TraitInstWfMode::RequirementsWithoutSelf { explicit_args } => {
-            idx > 0
-                && ((idx > explicit_args && !mentions_ty(db, ty, self_ty)) || ty.is_const_ty(db))
+            idx > 0 && (idx > explicit_args || ty.is_const_ty(db))
         }
     };
     for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
         if check_arg(idx, ty) {
-            let wf = check_ty_wf(db, solve_cx, ty);
+            let wf = ty_wf(db, solve_cx, ty, skip_ty);
             if !wf.is_wf() {
                 return wf;
             }
@@ -951,7 +992,7 @@ fn trait_inst_wf<'db>(
         .values()
         .filter(|ty| mode.with_args() || ty.is_const_ty(db))
     {
-        let wf = check_ty_wf(db, solve_cx, ty);
+        let wf = ty_wf(db, solve_cx, ty, skip_ty);
         if !wf.is_wf() {
             return wf;
         }
