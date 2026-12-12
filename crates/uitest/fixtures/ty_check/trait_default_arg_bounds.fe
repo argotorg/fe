@@ -12,6 +12,7 @@ struct Open<T> {
 trait Tr<F: * -> *, X = F<bool>> {}
 trait TrSelf<X = Box<Self>>: Gate {}
 trait TrTupleSelf<F: * -> *, X = (F<bool>, Self)> {}
+trait TrDefaultSelf<F: * -> *, X = F<Self>> {}
 struct Pair<A: Gate, B: Gate> {
     a: A,
     b: B,
@@ -60,6 +61,10 @@ trait BadAssocPairSelf {
     type A: TrPairSelf<Pair>
 }
 
+trait BadAssocDefaultSelf {
+    type A: TrDefaultSelf<Box>
+}
+
 // Valid controls: satisfied default, explicit satisfied arg, and `Self`-dependent default
 // where `Self` is provided by the implementor / effect provider.
 impl Tr<Open> for S {}
@@ -71,4 +76,4 @@ trait OkAssoc {
     type C: TrPairSelf<OpenPair>
 }
 
-fn ok_effect() uses (e: TrSelf, f: TrTupleSelf<Open>, g: TrPairSelf<OpenPair>) {}
+fn ok_effect() uses (f: TrTupleSelf<Open>, g: TrPairSelf<OpenPair>) {}

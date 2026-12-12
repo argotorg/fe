@@ -5,61 +5,67 @@ expression: diags
 input_file: fixtures/ty_check/trait_default_arg_bounds.fe
 ---
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:28:6
+   ┌─ trait_default_arg_bounds.fe:29:6
    │
-28 │ impl Tr<Box> for S {}
+29 │ impl Tr<Box> for S {}
    │      ^^^^^^^ `bool` doesn't implement `Gate`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:30:17
+   ┌─ trait_default_arg_bounds.fe:31:17
    │
-30 │ fn bad_param<T: Tr<Box>>() {}
+31 │ fn bad_param<T: Tr<Box>>() {}
    │                 ^^^^^^^ `bool` doesn't implement `Gate`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:34:8
+   ┌─ trait_default_arg_bounds.fe:35:8
    │
-34 │     T: Tr<Box>,
+35 │     T: Tr<Box>,
    │        ^^^^^^^ `bool` doesn't implement `Gate`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:38:17
+   ┌─ trait_default_arg_bounds.fe:39:17
    │
-38 │ trait BadSuper: Tr<Box> {}
+39 │ trait BadSuper: Tr<Box> {}
    │                 ^^^^^^^ `bool` doesn't implement `Gate`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:41:13
+   ┌─ trait_default_arg_bounds.fe:42:13
    │
-41 │     type A: Tr<Box>
+42 │     type A: Tr<Box>
    │             ^^^^^^^ `bool` doesn't implement `Gate`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:44:26
+   ┌─ trait_default_arg_bounds.fe:45:26
    │
-44 │ fn bad_effect() uses (e: Tr<Box>) {}
+45 │ fn bad_effect() uses (e: Tr<Box>) {}
    │                          ^^^^^^^ `bool` doesn't implement `Gate`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:48:13
+   ┌─ trait_default_arg_bounds.fe:49:13
    │
-48 │     type A: TrTupleSelf<Box>
+49 │     type A: TrTupleSelf<Box>
    │             ^^^^^^^^^^^^^^^^ `bool` doesn't implement `Gate`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:51:37
+   ┌─ trait_default_arg_bounds.fe:52:37
    │
-51 │ fn bad_effect_tuple_self() uses (e: TrTupleSelf<Box>) {}
+52 │ fn bad_effect_tuple_self() uses (e: TrTupleSelf<Box>) {}
    │                                     ^^^^^^^^^^^^^^^^ `bool` doesn't implement `Gate`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:55:11
+   ┌─ trait_default_arg_bounds.fe:56:11
    │
-55 │     Self: TrTupleSelf<Box>,
+56 │     Self: TrTupleSelf<Box>,
    │           ^^^^^^^^^^^^^^^^ `bool` doesn't implement `Gate`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_default_arg_bounds.fe:60:13
+   ┌─ trait_default_arg_bounds.fe:61:13
    │
-60 │     type A: TrPairSelf<Pair>
+61 │     type A: TrPairSelf<Pair>
    │             ^^^^^^^^^^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_default_arg_bounds.fe:65:13
+   │
+65 │     type A: TrDefaultSelf<Box>
+   │             ^^^^^^^^^^^^^^^^^^ `Self::A` doesn't implement `Gate`
