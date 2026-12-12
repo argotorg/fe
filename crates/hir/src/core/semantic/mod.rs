@@ -215,6 +215,7 @@ pub fn constraints_for<'db>(
         ),
         ItemKind::ImplTrait(i) => collect_constraints(db, i.into()).instantiate_identity(),
         ItemKind::TypeAlias(a) => collect_constraints(db, a.into()).instantiate_identity(),
+        ItemKind::TypeFn(def) => collect_constraints(db, def.into()).instantiate_identity(),
         _ => PredicateListId::empty_list(db),
     }
 }
@@ -3455,6 +3456,7 @@ impl<'db> WhereClauseView<'db> {
             WhereClauseOwner::Func(f) => f.span().where_clause(),
             WhereClauseOwner::Struct(s) => s.span().where_clause(),
             WhereClauseOwner::Enum(e) => e.span().where_clause(),
+            WhereClauseOwner::TypeFn(def) => def.span().where_clause(),
             WhereClauseOwner::Impl(i) => i.span().where_clause(),
             WhereClauseOwner::Trait(t) => t.span().where_clause(),
             WhereClauseOwner::ImplTrait(i) => i.span().where_clause(),

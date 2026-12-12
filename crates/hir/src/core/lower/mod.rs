@@ -467,7 +467,12 @@ impl<'db> LitKind<'db> {
 
 impl<'db> IntegerId<'db> {
     fn lower_ast(ctxt: &mut FileLowerCtxt<'db>, ast: ast::LitInt) -> Self {
-        let text = ast.token().text();
+        Self::lower_token(ctxt, ast.token())
+    }
+
+    /// Lowers an `Int` token, such as a recursive type fn arm pattern.
+    pub(super) fn lower_token(ctxt: &mut FileLowerCtxt<'db>, token: &SyntaxToken) -> Self {
+        let text = token.text();
         // Parser ensures that the text is valid pair with a radix and a number.
         if text.len() < 2 {
             return Self::new(ctxt.db(), BigUint::from_str_radix(text, 10).unwrap());
