@@ -43,10 +43,10 @@ limits are errors. Conditions go through ordinary semantic borrow and layout
 checking as anonymous const bodies. They add no solver assumptions and do not
 filter impl candidates.
 
-Generic functions, records, enums and inherent methods support conditions on
-their parameters, as described below. Const conditions in traits, trait impls
-with generic parameters and generic `impl` blocks themselves are rejected,
-including a trait's implicit `Self` scope.
+Generic functions, records, enums, recursive type functions and inherent
+methods support conditions on their parameters, as described below. Const
+conditions in traits, trait impls with generic parameters and generic `impl`
+blocks themselves are rejected, including a trait's implicit `Self` scope.
 
 A predicate that is a lone path naming a type, as in `where T`, is almost
 always a missing trait bound, so it is reported as one.
@@ -221,6 +221,22 @@ records, enums and array lengths. A predicate cannot use the enum's conditions
 to justify itself, but ordinary trait bounds are available when it is formed,
 as in `where T::ALLOWED`. Like records, constrained enums must be fully
 applied.
+
+## Recursive type functions
+
+A recursive type function's conditions apply to every application, as a
+record's do, at written types, defaults, aliases, fields, trait arguments,
+paths and inferred types. A generic use needs an exactly matching condition.
+Its arms can forward its conditions into the records they write; its own
+recursive calls are not forwarded but checked when they are unfolded: each
+unfolding step checks the conditions at its arguments before it selects an
+arm. An application whose unfolding reaches an application that does not meet
+them is rejected where it is written, and the error names the application
+reached. A step whose conditions read a parameter is not taken, so such an
+application stays a type of its own. A type function is fully applied when all
+of its own parameters are given; a result of a higher kind can then be passed
+to a higher-kinded parameter, and its conditions are checked where that
+argument is written.
 
 ## Inherent methods
 
