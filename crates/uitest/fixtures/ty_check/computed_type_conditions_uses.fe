@@ -1,0 +1,40 @@
+struct Unit {}
+struct Pair {}
+struct Cmp<A, B> {}
+trait Tr<T> {}
+
+recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+    match N {
+        0 => Unit
+        _ => Cmp<Pow2<{N - 1}>, Pair>
+    }
+}
+// C1
+fn ok(_ x: own Pow2<3>) -> Cmp<Cmp<Cmp<Unit, Pair>, Pair>, Pair> { x }
+fn bad(_ x: own Pow2<40>) {}
+// positions
+struct Field { f: Pow2<40> }
+struct WithDefault<T = Pow2<40>> {}
+fn trait_arg<X: Tr<Pow2<40>>>() {}
+type A<const N: usize> = Pow2<N>
+fn via_alias(_ x: own A<40>) {}
+fn in_body() { let _s: usize = core::size_of<Pow2<40>>() }
+fn nested(_ x: own Cmp<Pow2<40>, Pair>) {}
+
+// C2
+recursive type fn T2<const N: usize>() -> (*) where N > 0 {
+    match N {
+        1 => Pair
+        _ => Cmp<T2<{N - 1}>, Pair>
+    }
+}
+fn t2_ok(_ x: own T2<3>) -> Cmp<Cmp<Pair, Pair>, Pair> { x }
+fn t2_bad(_ x: own T2<0>) {}
+
+// C7
+recursive type fn ConstWhere<const N: usize>() -> (*) where N > 0 {
+    match N {
+        0 => bool
+        _ => ConstWhere<{N - 1}>
+    }
+}

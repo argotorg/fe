@@ -9,4 +9,4 @@ error[8-0092]: const where predicates are not supported here yet
 2 │ impl<const N: usize> S<N> where N > 0 { fn read(self) {} }
   │                                 ^^^^^ not yet supported in traits, trait impls with generic parameters, generic `impl` blocks, or items nested in generic items
   │
-  = const where predicates are supported on functions, structs, enums, and inherent methods, including methods of generic `impl` blocks; inside an `impl`, the conditions of the types in its header hold without restating them
+  = const where predicates are supported on functions, structs, enums, recursive type functions, and inherent methods, including methods of generic `impl` blocks; inside an `impl`, the conditions of the types in its header hold without restating them

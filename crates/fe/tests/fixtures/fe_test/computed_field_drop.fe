@@ -1,0 +1,106 @@
+// A value held in a field written as a computed type is destroyed like the
+// same value in a field written as the type it computes.
+use core::ops::Drop
+use core::ptr
+
+// Each drop counts itself through a raw pointer, which no scope owns.
+struct Counted {
+    counter: *u256,
+}
+
+impl Drop for Counted {
+    fn drop(own self) {
+        unsafe { *self.counter += 1 }
+    }
+}
+
+struct Node<A> { l: A, r: A }
+
+recursive type fn VTree<const N: usize>() -> (*) {
+    match N {
+        0 => Counted
+        _ => Node<VTree<{N - 1}>>
+    }
+}
+
+struct Written { t: Node<Counted> }
+struct Computed { t: VTree<1> }
+struct Generic<const N: usize> { t: VTree<N> }
+struct Nested { t: (VTree<1>, [VTree<0>; 2]) }
+
+// A computed type that is plain data: nothing to destroy.
+struct Plain { v: u256 }
+recursive type fn Chain<const N: usize>() -> (*) {
+    match N {
+        0 => Plain
+        _ => Node<Chain<{N - 1}>>
+    }
+}
+struct PlainHolder { t: Chain<2> }
+
+fn counter() -> *u256 {
+    let counter = ptr::alloc<u256>()
+    unsafe { *counter = 0 }
+    counter
+}
+
+fn count(_ counter: *u256) -> u256 {
+    unsafe { *counter }
+}
+
+fn pair(_ counter: *u256) -> Node<Counted> {
+    Node { l: Counted { counter }, r: Counted { counter } }
+}
+
+#[test]
+fn a_field_written_as_the_computed_type_is_destroyed() {
+    let counter = counter()
+    {
+        let _w = Written { t: pair(counter) }
+    }
+    assert(count(counter) == 2)
+    {
+        let _c = Computed { t: pair(counter) }
+    }
+    assert(count(counter) == 4)
+}
+
+#[test]
+fn a_field_computed_from_a_parameter_is_destroyed() {
+    let counter = counter()
+    {
+        let _g = Generic<1> { t: pair(counter) }
+    }
+    assert(count(counter) == 2)
+}
+
+#[test]
+fn computed_types_nested_in_a_field_are_destroyed() {
+    let counter = counter()
+    {
+        let _n = Nested {
+            t: (
+                pair(counter),
+                [Counted { counter }, Counted { counter }],
+            ),
+        }
+    }
+    assert(count(counter) == 4)
+}
+
+#[test]
+fn a_computed_field_is_destroyed_when_moved_into_a_function() {
+    let counter = counter()
+    consume(Computed { t: pair(counter) })
+    assert(count(counter) == 2)
+}
+
+fn consume(_ value: own Computed) {}
+
+#[test]
+fn a_computed_field_of_plain_data_holds_nothing_to_destroy() {
+    let holder = PlainHolder {
+        t: Node { l: Node { l: Plain { v: 1 }, r: Plain { v: 2 } }, r: Node { l: Plain { v: 3 }, r: Plain { v: 4 } } },
+    }
+    assert(holder.t.l.l.v + holder.t.r.r.v == 5)
+}

@@ -1,0 +1,59 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/computed_type_conditions_unfolding.fe
+---
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_unfolding.fe:11:18
+   │
+ 5 │ recursive type fn T3<const N: usize>() -> (*) where N > 0 {
+   │                                                     ----- required by this predicate
+   ·
+11 │ fn bad2(_ x: own T3<2>) {}
+   │                  ^^^^^ condition evaluated to `false`
+   │
+   = computing this type reaches `T3<0>`, which does not meet the condition
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_unfolding.fe:12:18
+   │
+ 5 │ recursive type fn T3<const N: usize>() -> (*) where N > 0 {
+   │                                                     ----- required by this predicate
+   ·
+12 │ fn bad3(_ x: own T3<3>) {}
+   │                  ^^^^^ condition evaluated to `false`
+   │
+   = computing this type reaches `T3<0>`, which does not meet the condition
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_unfolding.fe:13:23
+   │
+ 5 │ recursive type fn T3<const N: usize>() -> (*) where N > 0 {
+   │                                                     ----- required by this predicate
+   ·
+13 │ fn twice(_ x: own Cmp<T3<2>, T3<2>>) {}
+   │                       ^^^^^ condition evaluated to `false`
+   │
+   = computing this type reaches `T3<0>`, which does not meet the condition
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_unfolding.fe:13:30
+   │
+ 5 │ recursive type fn T3<const N: usize>() -> (*) where N > 0 {
+   │                                                     ----- required by this predicate
+   ·
+13 │ fn twice(_ x: own Cmp<T3<2>, T3<2>>) {}
+   │                              ^^^^^ condition evaluated to `false`
+   │
+   = computing this type reaches `T3<0>`, which does not meet the condition
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_unfolding.fe:15:30
+   │
+ 5 │ recursive type fn T3<const N: usize>() -> (*) where N > 0 {
+   │                                                     ----- required by this predicate
+   ·
+15 │ fn instantiated() { let _x = mk<2>() }
+   │                              ^^^^^^^ condition evaluated to `false`
+   │
+   = computing this type reaches `T3<0>`, which does not meet the condition

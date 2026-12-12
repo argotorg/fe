@@ -1,0 +1,59 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/computed_type_conditions_assoc_const.fe
+---
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_assoc_const.fe:15:20
+   │
+ 8 │ recursive type fn Seq<P: HasPoints, const N: usize>() -> (*) where { P::POINTS >= N } {
+   │                                                                    ------------------ required by this predicate
+   ·
+15 │ fn ge_bad(_ x: own Seq<Eight, 9>) {}
+   │                    ^^^^^^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_assoc_const.fe:18:38
+   │
+ 8 │ recursive type fn Seq<P: HasPoints, const N: usize>() -> (*) where { P::POINTS >= N } {
+   │                                                                    ------------------ required by this predicate
+   ·
+18 │ fn ge_generic<P: HasPoints>(_ x: own Seq<P, 3>) where { P::POINTS >= 3 } {}
+   │                                      ^^^^^^^^^ symbolic forwarding of this expression is not supported; concrete evaluation is required
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_assoc_const.fe:21:38
+   │
+ 8 │ recursive type fn Seq<P: HasPoints, const N: usize>() -> (*) where { P::POINTS >= N } {
+   │                                                                    ------------------ required by this predicate
+   ·
+21 │ fn ge_missing<P: HasPoints>(_ x: own Seq<P, 3>) {}
+   │                                      ^^^^^^^^^ symbolic forwarding of this expression is not supported; concrete evaluation is required
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_assoc_const.fe:29:20
+   │
+23 │ recursive type fn Exact<P: HasPoints, const N: usize>() -> (*) where { P::POINTS == N } {
+   │                                                                      ------------------ required by this predicate
+   ·
+29 │ fn eq_use(_ x: own Exact<Eight, 8>) {}
+   │                    ^^^^^^^^^^^^^^^ condition evaluated to `false`
+   │
+   = computing this type reaches `Exact<Eight, 7>`, which does not meet the condition
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_assoc_const.fe:34:38
+   │
+33 │ struct SP<P: HasPoints, const N: usize> where { P::POINTS >= N } {}
+   │                                               ------------------ required by this predicate
+34 │ fn sp_generic<P: HasPoints>(_ x: own SP<P, 3>) where { P::POINTS >= 3 } {}
+   │                                      ^^^^^^^^ symbolic forwarding of this expression is not supported; concrete evaluation is required
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_assoc_const.fe:35:38
+   │
+33 │ struct SP<P: HasPoints, const N: usize> where { P::POINTS >= N } {}
+   │                                               ------------------ required by this predicate
+34 │ fn sp_generic<P: HasPoints>(_ x: own SP<P, 3>) where { P::POINTS >= 3 } {}
+35 │ fn sp_missing<P: HasPoints>(_ x: own SP<P, 3>) {}
+   │                                      ^^^^^^^^ symbolic forwarding of this expression is not supported; concrete evaluation is required

@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/computed_type_conditions_ground.fe
+---
+error[8-0091]: const where predicate failed
+  ┌─ computed_type_conditions_ground.fe:4:52
+  │
+4 │ recursive type fn G<const N: usize>() -> (*) where 1 > 2 {
+  │                                                    ^^^^^ condition evaluated to `false`

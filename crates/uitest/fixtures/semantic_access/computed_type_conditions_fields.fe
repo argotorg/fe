@@ -1,0 +1,20 @@
+struct Unit {}
+struct Pair {}
+struct Cmp<A, B> {}
+
+// `T3<2>` meets the condition, and unfolding it reaches `T3<0>`, which does not.
+recursive type fn T3<const N: usize>() -> (*) where N > 0 {
+    match N {
+        0 => Unit
+        _ => Cmp<T3<{N - 1}>, Pair>
+    }
+}
+
+// `FwT3<N>` states the condition of its field, so the field is forwarded and
+// is not checked where it is written. The failure is reported where a concrete
+// value of the record is needed.
+struct FwT3<const N: usize> where N > 0 { f: T3<N> }
+fn use_fwt3(_ x: own FwT3<2>) {}
+fn destructure(x: own FwT3<2>) {
+    let FwT3 { f } = x
+}

@@ -1,0 +1,18 @@
+struct Unit {}
+struct Pair {}
+struct Cmp<A, B> {}
+
+recursive type fn T3<const N: usize>() -> (*) where N > 0 {
+    match N {
+        0 => Unit
+        _ => Cmp<T3<{N - 1}>, Pair>
+    }
+}
+fn bad2(_ x: own T3<2>) {}
+fn bad3(_ x: own T3<3>) {}
+fn twice(_ x: own Cmp<T3<2>, T3<2>>) {}
+fn mk<const N: usize>() -> T3<N> where N > 0 { core::todo() }
+fn instantiated() { let _x = mk<2>() }
+// Known limit, shared with payload faults: a generic body is not instantiated while checking.
+fn g<const N: usize>() -> usize where N > 0 { core::size_of<T3<N>>() }
+fn h() -> usize { g<2>() }

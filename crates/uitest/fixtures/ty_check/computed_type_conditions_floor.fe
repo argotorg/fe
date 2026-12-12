@@ -1,0 +1,15 @@
+struct Unit {}
+struct Pair {}
+struct Cmp<A, B> {}
+recursive type fn Gt<const N: usize>() -> (*) where N > 0 { match N { 1 => Pair, _ => Cmp<Gt<{N - 1}>, Pair> } }
+recursive type fn Ge<const N: usize>() -> (*) where N >= 1 { match N { 1 => Pair, _ => Cmp<Ge<{N - 1}>, Pair> } }
+recursive type fn Lt<const N: usize>() -> (*) where 0 < N { match N { 1 => Pair, _ => Cmp<Lt<{N - 1}>, Pair> } }
+recursive type fn Braced<const N: usize>() -> (*) where { N > 0 } { match N { 1 => Pair, _ => Cmp<Braced<{N - 1}>, Pair> } }
+recursive type fn Two<const N: usize>() -> (*) where N > 1 { match N { 0 => Unit, _ => Cmp<Two<{N - 2}>, Pair> } }
+recursive type fn Half<const N: usize>() -> (*) where N > 0 { match N { _ => Cmp<Half<{N / 2}>, Pair> } }
+recursive type fn NotEq<const N: usize>() -> (*) where N != 0 { match N { 1 => Pair, _ => Cmp<NotEq<{N - 1}>, Pair> } }
+recursive type fn Both<const N: usize>() -> (*) where N > 0 && N < 9 { match N { 1 => Pair, _ => Cmp<Both<{N - 1}>, Pair> } }
+recursive type fn Other<const M: usize, const N: usize>() -> (*) where M > 0 { match N { 1 => Pair, _ => Cmp<Other<M, {N - 1}>, Pair> } }
+fn gt(_ x: own Gt<3>) {}
+fn half(_ x: own Half<4>) {}
+fn not_eq_use(_ x: own NotEq<0>) {}

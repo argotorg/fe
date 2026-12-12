@@ -1,0 +1,22 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/computed_type_conditions_fields.fe
+---
+error[16-0010]: invalid concrete type in `fn use_fwt3`
+   ┌─ computed_type_conditions_fields.fe:17:15
+   │
+ 6 │ recursive type fn T3<const N: usize>() -> (*) where N > 0 {
+   │                                                     ----- required by this predicate
+   ·
+17 │ fn use_fwt3(_ x: own FwT3<2>) {}
+   │               ^ `T3<0>` does not meet its condition: condition evaluated to `false`
+
+error[16-0010]: invalid concrete type in `fn destructure`
+   ┌─ computed_type_conditions_fields.fe:19:22
+   │
+ 6 │ recursive type fn T3<const N: usize>() -> (*) where N > 0 {
+   │                                                     ----- required by this predicate
+   ·
+19 │     let FwT3 { f } = x
+   │                      ^ `T3<0>` does not meet its condition: condition evaluated to `false`

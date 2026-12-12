@@ -1,0 +1,49 @@
+// A record that names itself only inside the arm of a computed type contains
+// itself, as it does when the field is written as the record.
+struct Node<A> { l: A, r: A }
+
+// Directly.
+struct Direct { f: Loop<1> }
+recursive type fn Loop<const N: usize>() -> (*) {
+    match N {
+        0 => Direct
+        _ => Loop<{N - 1}>
+    }
+}
+
+// Inside a constructor the arm builds.
+struct Wrapped { f: Nest<2> }
+recursive type fn Nest<const N: usize>() -> (*) {
+    match N {
+        0 => Wrapped
+        _ => Node<Nest<{N - 1}>>
+    }
+}
+
+// Through another record.
+struct Outer { inner: Inner }
+struct Inner { f: ViaOuter<1> }
+recursive type fn ViaOuter<const N: usize>() -> (*) {
+    match N {
+        0 => Outer
+        _ => ViaOuter<{N - 1}>
+    }
+}
+
+// Behind a pointer the record is finite.
+struct Linked { next: Behind<1> }
+recursive type fn Behind<const N: usize>() -> (*) {
+    match N {
+        0 => *Linked
+        _ => Behind<{N - 1}>
+    }
+}
+
+// The record is only an argument that the application drops.
+struct Ignored { f: Drops<Ignored, 1> }
+recursive type fn Drops<L, const N: usize>() -> (*) {
+    match N {
+        0 => u256
+        _ => Drops<L, {N - 1}>
+    }
+}

@@ -19,10 +19,10 @@ error[3-0058]: type normalization limit exceeded
    ┌─ type_alias_ty_errors.fe:36:10
    │
 36 │ type C = <W<A15> as Grow>::Out
-   │          ^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+   │          ^^^^^^^^^^^^^^^^^^^^^ the types here cannot be resolved within the limit
 
 error[3-0058]: type normalization limit exceeded
    ┌─ type_alias_ty_errors.fe:39:12
    │
 39 │     let _: <W<A15> as Grow>::Out = true
-   │            ^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+   │            ^^^^^^^^^^^^^^^^^^^^^ the types here cannot be resolved within the limit

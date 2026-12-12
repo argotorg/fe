@@ -1,0 +1,33 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/computed_type_conditions_floor.fe
+---
+error[3-0097]: invalid recursive type function declaration
+   ┌─ computed_type_conditions_floor.fe:10:95
+   │
+10 │ recursive type fn NotEq<const N: usize>() -> (*) where N != 0 { match N { 1 => Pair, _ => Cmp<NotEq<{N - 1}>, Pair> } }
+   │                                                                                               ^^^^^^^^^^^^^^ the recursive subtraction may underflow in this arm
+
+error[3-0097]: invalid recursive type function declaration
+   ┌─ computed_type_conditions_floor.fe:11:102
+   │
+11 │ recursive type fn Both<const N: usize>() -> (*) where N > 0 && N < 9 { match N { 1 => Pair, _ => Cmp<Both<{N - 1}>, Pair> } }
+   │                                                                                                      ^^^^^^^^^^^^^ the recursive subtraction may underflow in this arm
+
+error[3-0097]: invalid recursive type function declaration
+   ┌─ computed_type_conditions_floor.fe:12:110
+   │
+12 │ recursive type fn Other<const M: usize, const N: usize>() -> (*) where M > 0 { match N { 1 => Pair, _ => Cmp<Other<M, {N - 1}>, Pair> } }
+   │                                                                                                              ^^^^^^^^^^^^^^^^^ the recursive subtraction may underflow in this arm
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_floor.fe:14:18
+   │
+ 9 │ recursive type fn Half<const N: usize>() -> (*) where N > 0 { match N { _ => Cmp<Half<{N / 2}>, Pair> } }
+   │                                                       ----- required by this predicate
+   ·
+14 │ fn half(_ x: own Half<4>) {}
+   │                  ^^^^^^^ condition evaluated to `false`
+   │
+   = computing this type reaches `Half<0>`, which does not meet the condition

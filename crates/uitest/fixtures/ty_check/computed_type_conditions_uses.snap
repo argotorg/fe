@@ -1,0 +1,76 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/computed_type_conditions_uses.fe
+---
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_uses.fe:14:17
+   │
+ 6 │ recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+   │                                                       ------ required by this predicate
+   ·
+14 │ fn bad(_ x: own Pow2<40>) {}
+   │                 ^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_uses.fe:16:19
+   │
+ 6 │ recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+   │                                                       ------ required by this predicate
+   ·
+16 │ struct Field { f: Pow2<40> }
+   │                   ^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_uses.fe:17:24
+   │
+ 6 │ recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+   │                                                       ------ required by this predicate
+   ·
+17 │ struct WithDefault<T = Pow2<40>> {}
+   │                        ^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_uses.fe:18:20
+   │
+ 6 │ recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+   │                                                       ------ required by this predicate
+   ·
+18 │ fn trait_arg<X: Tr<Pow2<40>>>() {}
+   │                    ^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_uses.fe:20:23
+   │
+ 6 │ recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+   │                                                       ------ required by this predicate
+   ·
+20 │ fn via_alias(_ x: own A<40>) {}
+   │                       ^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_uses.fe:21:46
+   │
+ 6 │ recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+   │                                                       ------ required by this predicate
+   ·
+21 │ fn in_body() { let _s: usize = core::size_of<Pow2<40>>() }
+   │                                              ^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_uses.fe:22:24
+   │
+ 6 │ recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+   │                                                       ------ required by this predicate
+   ·
+22 │ fn nested(_ x: own Cmp<Pow2<40>, Pair>) {}
+   │                        ^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_uses.fe:32:20
+   │
+25 │ recursive type fn T2<const N: usize>() -> (*) where N > 0 {
+   │                                                     ----- required by this predicate
+   ·
+32 │ fn t2_bad(_ x: own T2<0>) {}
+   │                    ^^^^^ condition evaluated to `false`

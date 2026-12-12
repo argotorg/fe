@@ -1,0 +1,30 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/computed_type_containment.fe
+---
+error[3-0002]: recursive type definition
+  ┌─ computed_type_containment.fe:6:8
+  │
+6 │ struct Direct { f: Loop<1> }
+  │        ^^^^^^      ------- recursion occurs here
+  │        │
+  │        recursive type definition here
+
+error[3-0002]: recursive type definition
+   ┌─ computed_type_containment.fe:15:8
+   │
+15 │ struct Wrapped { f: Nest<2> }
+   │        ^^^^^^^      ------- recursion occurs here
+   │        │
+   │        recursive type definition here
+
+error[3-0002]: recursive type definition
+   ┌─ computed_type_containment.fe:24:8
+   │
+24 │ struct Outer { inner: Inner }
+   │        ^^^^^          ----- recursion occurs here
+   │        │
+   │        recursive type definition here
+25 │ struct Inner { f: ViaOuter<1> }
+   │                   ----------- recursion occurs here

@@ -1,0 +1,84 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/computed_type_conditions_generic.fe
+---
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_generic.fe:12:37
+   │
+ 6 │ recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+   │                                                       ------ required by this predicate
+   ·
+12 │ fn missing<const N: usize>(_ x: own Pow2<N>) {}
+   │                                     ^^^^^^^ no matching const requirement in the caller after substitution
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_generic.fe:16:26
+   │
+14 │ fn sized<const N: usize>() -> usize where N < 32 { core::size_of<Pow2<N>>() }
+   │                                           ------ required by this predicate
+15 │ fn call_ok() -> usize { sized<3>() }
+16 │ fn call_bad() -> usize { sized<40>() }
+   │                          ^^^^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_generic.fe:18:35
+   │
+ 6 │ recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+   │                                                       ------ required by this predicate
+   ·
+18 │ struct Drops<const N: usize> { f: Pow2<N> }
+   │                                   ^^^^^^^ no matching const requirement in the caller after substitution
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_generic.fe:29:40
+   │
+ 4 │ struct Bounded<const N: usize> where N > 0 {}
+   │                                      ----- required by this predicate
+   ·
+29 │         _ => Cmp<ArmsMissing<{N - 1}>, Bounded<N>>
+   │                                        ^^^^^^^^^^ no matching const requirement in the caller after substitution
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_generic.fe:44:21
+   │
+36 │ recursive type fn RPow<H: * -> *, const N: usize>() -> (* -> *) where N < 8 {
+   │                                                                       ----- required by this predicate
+   ·
+44 │ fn hk_bad() { takes<RPow<Box1, 9>>() }
+   │                     ^^^^^^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_generic.fe:46:41
+   │
+36 │ recursive type fn RPow<H: * -> *, const N: usize>() -> (* -> *) where N < 8 {
+   │                                                                       ----- required by this predicate
+   ·
+46 │ fn hk_missing<const N: usize>() { takes<RPow<Box1, N>>() }
+   │                                         ^^^^^^^^^^^^^ no matching const requirement in the caller after substitution
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_generic.fe:47:27
+   │
+36 │ recursive type fn RPow<H: * -> *, const N: usize>() -> (* -> *) where N < 8 {
+   │                                                                       ----- required by this predicate
+   ·
+47 │ fn hk_extra(_ x: own Comp<RPow<Box1, 9>, Par1, u32>) {}
+   │                           ^^^^^^^^^^^^^ condition evaluated to `false`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_generic.fe:57:83
+   │
+57 │ recursive type fn InBound<X, const M: usize, const N: usize>() -> (*) where X: Tr<InBound<u8, M, M>>, N < 32 {
+   │                                                                                   ^^^^^^^^^^^^^^^^^   ------ required by this predicate
+   │                                                                                   │
+   │                                                                                   no matching const requirement in the caller after substitution
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ computed_type_conditions_generic.fe:63:69
+   │
+56 │ struct Lt32<const N: usize> where N < 32 {}
+   │                                   ------ required by this predicate
+   ·
+63 │ struct InBoundRecord<X, const M: usize, const N: usize> where X: Tr<Lt32<M>>, N < 32 {}
+   │                                                                     ^^^^^^^ no matching const requirement in the caller after substitution

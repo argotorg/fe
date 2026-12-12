@@ -1,0 +1,63 @@
+struct Unit {}
+struct Pair {}
+struct Cmp<A, B> {}
+struct Bounded<const N: usize> where N > 0 {}
+
+recursive type fn Pow2<const N: usize>() -> (*) where N < 32 {
+    match N {
+        0 => Unit
+        _ => Cmp<Pow2<{N - 1}>, Pair>
+    }
+}
+fn missing<const N: usize>(_ x: own Pow2<N>) {}
+fn stated<const N: usize>(_ x: own Pow2<N>) where N < 32 {}
+fn sized<const N: usize>() -> usize where N < 32 { core::size_of<Pow2<N>>() }
+fn call_ok() -> usize { sized<3>() }
+fn call_bad() -> usize { sized<40>() }
+struct Forwards<const N: usize> where N < 32 { f: Pow2<N> }
+struct Drops<const N: usize> { f: Pow2<N> }
+
+recursive type fn Arms<const N: usize>() -> (*) where N > 0 {
+    match N {
+        1 => Bounded<N>
+        _ => Cmp<Arms<{N - 1}>, Pair>
+    }
+}
+recursive type fn ArmsMissing<const N: usize>() -> (*) {
+    match N {
+        0 => Unit
+        _ => Cmp<ArmsMissing<{N - 1}>, Bounded<N>>
+    }
+}
+
+struct Par1<T> {}
+struct Box1<T> {}
+struct Comp<G: * -> *, F: * -> *, A> {}
+recursive type fn RPow<H: * -> *, const N: usize>() -> (* -> *) where N < 8 {
+    match N {
+        0 => Par1
+        _ => Comp<H, RPow<H, {N - 1}>>
+    }
+}
+fn takes<F: * -> *>() {}
+fn hk_ok() { takes<RPow<Box1, 3>>() }
+fn hk_bad() { takes<RPow<Box1, 9>>() }
+fn hk_generic<const N: usize>() where N < 8 { takes<RPow<Box1, N>>() }
+fn hk_missing<const N: usize>() { takes<RPow<Box1, N>>() }
+fn hk_extra(_ x: own Comp<RPow<Box1, 9>, Par1, u32>) {}
+
+// A self-application in the declaration's own bound is not an unfolding step,
+// so it is checked like any other application: `M < 32` is not established
+// for `InBound<u8, M, M>`, as for the record that bounds on `Lt32<M>`.
+trait Tr<T> {}
+struct K {}
+impl<T> Tr<T> for K {}
+impl<T> Tr<T> for u8 {}
+struct Lt32<const N: usize> where N < 32 {}
+recursive type fn InBound<X, const M: usize, const N: usize>() -> (*) where X: Tr<InBound<u8, M, M>>, N < 32 {
+    match N {
+        0 => Unit
+        _ => Cmp<InBound<X, M, {N - 1}>, Pair>
+    }
+}
+struct InBoundRecord<X, const M: usize, const N: usize> where X: Tr<Lt32<M>>, N < 32 {}

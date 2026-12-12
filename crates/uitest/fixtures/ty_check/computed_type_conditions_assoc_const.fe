@@ -1,0 +1,35 @@
+struct Unit {}
+struct Pair {}
+struct Cmp<A, B> {}
+trait HasPoints { const POINTS: usize }
+struct Eight {}
+impl HasPoints for Eight { const POINTS: usize = 8 }
+
+recursive type fn Seq<P: HasPoints, const N: usize>() -> (*) where { P::POINTS >= N } {
+    match N {
+        0 => Unit
+        _ => Cmp<Seq<P, {N - 1}>, Pair>
+    }
+}
+fn ge_ok(_ x: own Seq<Eight, 4>) {}
+fn ge_bad(_ x: own Seq<Eight, 9>) {}
+// Not forwardable today, as for records: a condition that reads a trait's
+// associated constant through a type parameter has no forwarding key.
+fn ge_generic<P: HasPoints>(_ x: own Seq<P, 3>) where { P::POINTS >= 3 } {}
+// Not forwardable today, as for records: a condition that reads a trait's
+// associated constant through a type parameter has no forwarding key.
+fn ge_missing<P: HasPoints>(_ x: own Seq<P, 3>) {}
+
+recursive type fn Exact<P: HasPoints, const N: usize>() -> (*) where { P::POINTS == N } {
+    match N {
+        0 => Unit
+        _ => Cmp<Exact<P, {N - 1}>, Pair>
+    }
+}
+fn eq_use(_ x: own Exact<Eight, 8>) {}
+
+// The same condition on a record: both paths change together if records gain
+// this forwarding.
+struct SP<P: HasPoints, const N: usize> where { P::POINTS >= N } {}
+fn sp_generic<P: HasPoints>(_ x: own SP<P, 3>) where { P::POINTS >= 3 } {}
+fn sp_missing<P: HasPoints>(_ x: own SP<P, 3>) {}

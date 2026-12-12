@@ -1,0 +1,11 @@
+struct Unit {}
+struct Pair {}
+struct Cmp<A, B> {}
+recursive type fn G<const N: usize>() -> (*) where 1 > 2 {
+    match N {
+        0 => Unit
+        _ => Cmp<G<{N - 1}>, Pair>
+    }
+}
+fn use1(_ x: own G<1>) {}
+fn use2(_ x: own G<2>) {}
