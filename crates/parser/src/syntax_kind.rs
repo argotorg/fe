@@ -29,6 +29,9 @@ pub enum SyntaxKind {
     /// b'x'
     #[regex(r"b'([^'\\\n\r]|\\[^\n\r])*'")]
     Byte,
+    /// b"MyBytes"
+    #[token("b\"", lex_byte_string)]
+    ByteString,
     /// `(`
     #[token("(")]
     LParen,
@@ -594,6 +597,7 @@ impl SyntaxKind {
             SyntaxKind::Int
                 | SyntaxKind::String
                 | SyntaxKind::Byte
+                | SyntaxKind::ByteString
                 | SyntaxKind::TrueKw
                 | SyntaxKind::FalseKw
         )
@@ -649,6 +653,7 @@ impl SyntaxKind {
             SyntaxKind::Int => "integer",
             SyntaxKind::String => "string literal",
             SyntaxKind::Byte => "byte literal",
+            SyntaxKind::ByteString => "byte string literal",
             SyntaxKind::LParen => "`(`",
             SyntaxKind::RParen => "`)`",
             SyntaxKind::LBrace => "`{`",
@@ -891,6 +896,7 @@ impl SyntaxKind {
                 | SyntaxKind::Int
                 | SyntaxKind::String
                 | SyntaxKind::Byte
+                | SyntaxKind::ByteString
                 | SyntaxKind::LParen
                 | SyntaxKind::RParen
                 | SyntaxKind::LBrace
@@ -978,4 +984,23 @@ impl From<SyntaxKind> for rowan::SyntaxKind {
     fn from(kind: SyntaxKind) -> Self {
         Self(kind as u16)
     }
+}
+
+/// Lexes the body and closing quote of a byte string literal starting after `b"`.
+/// Unterminated literals consume to EOF so the parser diagnoses the literal directly
+/// rather than splitting `b` as an identifier and `"` as an invalid token.
+fn lex_byte_string(lexer: &mut logos::Lexer<'_, SyntaxKind>) {
+    let rem = lexer.remainder();
+    let mut chars = rem.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '"' {
+            lexer.bump(idx + 1);
+            return;
+        }
+        if ch == '\\' && chars.next().is_none() {
+            lexer.bump(rem.len());
+            return;
+        }
+    }
+    lexer.bump(rem.len());
 }

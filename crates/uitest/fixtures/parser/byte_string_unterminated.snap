@@ -1,0 +1,18 @@
+---
+source: crates/uitest/tests/parser.rs
+expression: diags
+input_file: fixtures/parser/byte_string_unterminated.fe
+---
+error[1-0001]: unterminated byte string literal
+  ┌─ byte_string_unterminated.fe:2:13
+  │
+2 │       let s = b"abc\"
+  │ ╭─────────────^
+3 │ │
+  │ ╰^ unterminated byte string literal
+
+error[1-0001]: expected newline or `}`
+  ┌─ byte_string_unterminated.fe:3:1
+  │
+3 │
+  │ ^ expected newline or `}`

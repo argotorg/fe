@@ -16,6 +16,7 @@ impl Lit {
             SK::TrueKw | SK::FalseKw => LitKind::Bool(LitBool { token }),
             SK::String => LitKind::String(LitString { token }),
             SK::Byte => LitKind::Byte(LitByte { token }),
+            SK::ByteString => LitKind::ByteString(LitByteString { token }),
             _ => unreachable!(),
         }
     }
@@ -103,6 +104,39 @@ impl LitByte {
     }
 }
 
+/// Decodes one escape sequence after `\` inside a byte or byte string literal.
+/// `start` is the byte offset of `\` inside `contents`.
+fn decode_byte_escape(
+    start: usize,
+    contents: &str,
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    range: impl Fn(usize, usize) -> TextRange,
+) -> Result<u8, (&'static str, TextRange)> {
+    // The lexer ends a terminated literal only after an escape's character.
+    let (esc_idx, escape) = chars.next().expect("escaped character");
+    match escape {
+        'n' => Ok(b'\n'),
+        'r' => Ok(b'\r'),
+        't' => Ok(b'\t'),
+        '0' => Ok(0),
+        '\\' => Ok(b'\\'),
+        '\'' => Ok(b'\''),
+        '"' => Ok(b'"'),
+        'x' => {
+            let digits: String = chars.by_ref().take(2).map(|(_, ch)| ch).collect();
+            let end = chars.peek().map_or(contents.len(), |&(end, _)| end);
+            if digits.len() != 2 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(("invalid byte escape", range(start, end)));
+            }
+            Ok(u8::from_str_radix(&digits, 16).expect("two hex digits"))
+        }
+        _ => Err((
+            "invalid byte escape",
+            range(start, esc_idx + escape.len_utf8()),
+        )),
+    }
+}
+
 /// Decodes a byte literal `b'..'`: one ASCII character, or an escape for a
 /// control character, a quote, a backslash or any byte (`\xNN`).
 pub(crate) fn decode_byte_literal(text: &str) -> Result<u8, (&'static str, TextRange)> {
@@ -120,28 +154,7 @@ pub(crate) fn decode_byte_literal(text: &str) -> Result<u8, (&'static str, TextR
             let len = TextSize::try_from(text.len()).expect("token length fits TextSize");
             return Err(("empty byte literal", TextRange::up_to(len)));
         }
-        Some((_, '\\')) => {
-            // The lexer ends a literal only after an escape's character.
-            let (_, escape) = chars.next().expect("escaped character");
-            match escape {
-                'n' => b'\n',
-                'r' => b'\r',
-                't' => b'\t',
-                '0' => 0,
-                '\\' => b'\\',
-                '\'' => b'\'',
-                '"' => b'"',
-                'x' => {
-                    let digits: String = chars.by_ref().take(2).map(|(_, ch)| ch).collect();
-                    let end = chars.peek().map_or(contents.len(), |&(end, _)| end);
-                    if digits.len() != 2 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(("invalid byte escape", range(0, end)));
-                    }
-                    u8::from_str_radix(&digits, 16).expect("two hex digits")
-                }
-                _ => return Err(("invalid byte escape", range(0, 1 + escape.len_utf8()))),
-            }
-        }
+        Some((start, '\\')) => decode_byte_escape(start, contents, &mut chars, range)?,
         Some((_, ch)) if ch.is_ascii() => ch as u8,
         Some((_, ch)) => {
             return Err((
@@ -159,10 +172,75 @@ pub(crate) fn decode_byte_literal(text: &str) -> Result<u8, (&'static str, TextR
     Ok(byte)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LitByteString {
+    token: SyntaxToken,
+}
+impl LitByteString {
+    pub fn token(&self) -> &SyntaxToken {
+        &self.token
+    }
+
+    /// Decodes a lexed byte string literal. Error ranges are relative to its token.
+    pub fn value(&self) -> Result<Vec<u8>, (&'static str, TextRange)> {
+        decode_byte_string_literal(self.token.text())
+    }
+}
+
+/// Returns the inner contents of a terminated `b"..."` token, or `None` if
+/// the token reached EOF without an unescaped closing `"`.
+fn byte_string_contents(text: &str) -> Option<&str> {
+    let body = text.strip_prefix("b\"")?;
+    let mut chars = body.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some(&body[..idx]),
+            '\\' => {
+                chars.next()?;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Decodes a byte string literal `b"..."`: zero or more ASCII characters or
+/// byte escapes (`\"`, `\\`, `\n`, `\r`, `\t`, `\0`, `\'`, `\xNN`).
+pub(crate) fn decode_byte_string_literal(text: &str) -> Result<Vec<u8>, (&'static str, TextRange)> {
+    let Some(contents) = byte_string_contents(text) else {
+        let len = TextSize::try_from(text.len()).expect("token length fits TextSize");
+        return Err(("unterminated byte string literal", TextRange::up_to(len)));
+    };
+    // Offsets within the literal's contents, which follow `b"`.
+    let range = |start: usize, end: usize| {
+        TextRange::new(
+            TextSize::try_from(start + 2).expect("token offset fits TextSize"),
+            TextSize::try_from(end + 2).expect("token offset fits TextSize"),
+        )
+    };
+    let mut decoded = Vec::with_capacity(contents.len());
+    let mut chars = contents.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        let byte = match ch {
+            '\\' => decode_byte_escape(start, contents, &mut chars, range)?,
+            ch if ch.is_ascii() => ch as u8,
+            ch => {
+                return Err((
+                    "non-ASCII character in byte string literal; use a `\\x` escape",
+                    range(start, start + ch.len_utf8()),
+                ));
+            }
+        };
+        decoded.push(byte);
+    }
+    Ok(decoded)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::From, derive_more::TryInto)]
 pub enum LitKind {
     Int(LitInt),
     Bool(LitBool),
     String(LitString),
     Byte(LitByte),
+    ByteString(LitByteString),
 }

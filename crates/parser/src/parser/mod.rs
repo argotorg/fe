@@ -94,13 +94,32 @@ pub(crate) enum ProbeKind {
 
 impl<S: TokenStream> Parser<S> {
     /// Create a parser with the given token stream.
+    ///
+    /// Every token that can enter the parser or the syntax tree passes through
+    /// this loop once, outside any dry run. Byte string lexical faults belong
+    /// to the token and are diagnosed here once at their exact byte spans.
     pub fn new(mut stream: S, recovery_mode: RecoveryMode) -> Self {
+        let mut tokens = Vec::new();
+        let mut errors = Vec::new();
+        let mut offset = rowan::TextSize::from(0);
+        while let Some(tok) = stream.next() {
+            if tok.syntax_kind() == SyntaxKind::ByteString
+                && let Err((msg, range)) = crate::ast::decode_byte_string_literal(tok.text())
+            {
+                errors.push(ParseError::Msg(
+                    msg.to_string(),
+                    TextRange::new(offset + range.start(), offset + range.end()),
+                ));
+            }
+            offset += rowan::TextSize::of(tok.text());
+            tokens.push(tok);
+        }
         Self {
-            tokens: std::iter::from_fn(|| stream.next()).collect(),
+            tokens,
             token_pos: 0,
             builder: rowan::GreenNodeBuilder::new(),
             parents: Vec::new(),
-            errors: Vec::new(),
+            errors,
             current_pos: rowan::TextSize::from(0),
             end_of_prev_token: rowan::TextSize::from(0),
             is_newline_trivia: true,
@@ -977,4 +996,32 @@ where
     parser.bump_expected(brackets.1);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+
+    #[test]
+    fn dry_run_rollback_adds_no_byte_string_errors() {
+        for source in [
+            r#"fn f() { let _ = b"\q" }"#,
+            r#"fn f() { let _ = b"abc"#,
+            r#"#[example(k = b"abc")] fn f() {}"#,
+            r#"fn f(_ x: [u8; 3]) { let b"abc" = x }"#,
+        ] {
+            let mut parser = Parser::new(Lexer::new(source), RecoveryMode::Recover);
+            let cp = parser.enter::<RootScope>(None);
+            let errors_before = parser.errors.len();
+            parser.dry_run(|p| {
+                let _ = p.parse(ItemListScope::default());
+            });
+            assert_eq!(parser.errors.len(), errors_before, "{source}");
+            let _ = parser.parse(ItemListScope::default());
+            parser.leave(cp);
+            let (_, errors) = parser.finish();
+            assert!(!errors.is_empty(), "{source}");
+        }
+    }
 }

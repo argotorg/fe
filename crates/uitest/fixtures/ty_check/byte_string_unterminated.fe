@@ -1,0 +1,2 @@
+fn unterminated() {
+    let _ = b"abc

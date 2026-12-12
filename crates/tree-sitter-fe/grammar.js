@@ -1593,6 +1593,7 @@ module.exports = grammar({
       $.integer_literal,
       $.string_literal,
       $.byte_literal,
+      $.byte_string_literal,
       $.boolean_literal,
     ),
 
@@ -1628,6 +1629,23 @@ module.exports = grammar({
         /\\x[0-9a-fA-F]{2}/,
       ),
       "'",
+    )),
+
+    // `b"..."`: zero or more ASCII characters or byte escapes, `[u8; N]`.
+    byte_string_literal: $ => seq(
+      'b"',
+      repeat(choice(
+        $._byte_string_content,
+        $.byte_escape_sequence,
+      )),
+      '"',
+    ),
+
+    _byte_string_content: $ => token.immediate(prec(1, /[\x01-\x21\x23-\x5b\x5d-\x7f]+/)),
+
+    byte_escape_sequence: $ => token.immediate(choice(
+      /\\[\\"nrt0']/,
+      /\\x[0-9a-fA-F]{2}/,
     )),
 
     boolean_literal: $ => choice('true', 'false'),

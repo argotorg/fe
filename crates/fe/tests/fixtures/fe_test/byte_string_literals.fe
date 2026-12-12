@@ -1,0 +1,180 @@
+const EMPTY: [u8; 0] = b""
+const HEADER: [u8; 4] = b"\x00\x01\xfe\xff"
+
+const fn byte_len<const N: usize>(_ data: [u8; N]) -> usize {
+    N
+}
+
+const fn sum_bytes<const N: usize>(_ data: [u8; N]) -> u256 {
+    var total: u256 = 0
+    var i: usize = 0
+    while i < N {
+        total += data[i] as u256
+        i += 1
+    }
+    total
+}
+
+const fn scan_bytes<const N: usize>(_ data: [u8; N]) -> [u256; 6] {
+    var total: u256 = 0
+    var semis: u256 = 0
+    var lines: u256 = 0
+    var i: usize = 0
+    while i < N {
+        let byte = data[i]
+        total += byte as u256
+        if byte == b';' { semis += 1 }
+        if byte == b'\n' {
+            lines += 1
+        }
+        i += 1
+    }
+    let first: u256 = if N > 0 { data[0] as u256 } else { 0 }
+    let last: u256 = if N > 0 { data[N - 1] as u256 } else { 0 }
+    [N as u256, total, semis, lines, first, last]
+}
+
+const EMPTY_LEN: usize = byte_len(b"")
+const LONG_LEN: usize = byte_len(b"0123456789abcdef0123456789abcdef0123456789abcdef")
+const LONG_SUM: u256 = sum_bytes(b"0123456789abcdef0123456789abcdef0123456789abcdef")
+
+const BIG_SUMMARY: [u256; 6] = scan_bytes(
+    b"uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+uint x = 123; if (x > 0) { x += 1; } else { x += 2; } // end00;
+",
+)
+
+static_assert(EMPTY_LEN == 0)
+static_assert(LONG_LEN == 48)
+static_assert(LONG_SUM == 3366)
+static_assert(BIG_SUMMARY[0] == 4096)
+static_assert(BIG_SUMMARY[1] == 265728)
+static_assert(BIG_SUMMARY[2] == 256)
+static_assert(BIG_SUMMARY[3] == 64)
+static_assert(BIG_SUMMARY[4] == 117)
+static_assert(BIG_SUMMARY[5] == 10)
+
+#[test]
+fn runtime_byte_strings() {
+    let empty = b""
+    assert!(byte_len(empty) == 0)
+    assert!(empty == EMPTY)
+
+    let hello = b"hello"
+    assert!(hello[0] == b'h')
+    assert!(hello[1] == b'e')
+    assert!(hello[2] == b'l')
+    assert!(hello[3] == b'l')
+    assert!(hello[4] == b'o')
+    assert!(hello == [b'h', b'e', b'l', b'l', b'o'])
+    let from_str: [u8; 5] = "hello"
+    assert!(hello == from_str)
+
+    let escapes = b"\"\\\n\r\t\0\'\x00\x7f\xff\xaB"
+    assert!(escapes[0] == 34)
+    assert!(escapes[1] == 92)
+    assert!(escapes[2] == 10)
+    assert!(escapes[3] == 13)
+    assert!(escapes[4] == 9)
+    assert!(escapes[5] == 0)
+    assert!(escapes[6] == 39)
+    assert!(escapes[7] == 0)
+    assert!(escapes[8] == 127)
+    assert!(escapes[9] == 255)
+    assert!(escapes[10] == 171)
+
+    let multiline = b"a
+b"
+    assert!(multiline == [b'a', 10, b'b'])
+
+    assert!(HEADER[0] == 0)
+    assert!(HEADER[1] == 1)
+    assert!(HEADER[2] == 254)
+    assert!(HEADER[3] == 255)
+
+    let over_31 = b"0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert!(byte_len(over_31) == 48)
+    assert!(over_31[0] == b'0')
+    assert!(over_31[31] == b'f')
+    assert!(over_31[47] == b'f')
+    assert!(sum_bytes(over_31) == 3366)
+}
+
+#[test]
+fn const_fn_over_long_byte_string() {
+    assert!(EMPTY_LEN == 0)
+    assert!(LONG_LEN == 48)
+    assert!(LONG_SUM == 3366)
+}
+
+#[test]
+fn const_fn_over_4096_byte_string() {
+    assert!(BIG_SUMMARY[0] == 4096)
+    assert!(BIG_SUMMARY[1] == 265728)
+    assert!(BIG_SUMMARY[2] == 256)
+    assert!(BIG_SUMMARY[3] == 64)
+    assert!(BIG_SUMMARY[4] == b'u' as u256)
+    assert!(BIG_SUMMARY[5] == b'\n' as u256)
+}

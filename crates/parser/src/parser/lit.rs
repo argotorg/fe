@@ -38,7 +38,18 @@ impl super::Parse for LitScope {
     }
 }
 
-pub fn is_lit(kind: SyntaxKind) -> bool {
+/// Reports a `ByteString` token in a non-expression literal position (patterns
+/// and key-value attribute values). Lexical faults are reported once per token
+/// in [`Parser::new`].
+pub(crate) fn report_disallowed_byte_string<S: TokenStream>(
+    parser: &mut Parser<S>,
+    not_allowed_msg: &str,
+) {
+    debug_assert_eq!(parser.current_kind(), Some(SyntaxKind::ByteString));
+    parser.error_msg_on_current_token(not_allowed_msg);
+}
+
+pub fn is_scalar_lit(kind: SyntaxKind) -> bool {
     matches!(
         kind,
         SyntaxKind::Int
@@ -47,4 +58,8 @@ pub fn is_lit(kind: SyntaxKind) -> bool {
             | SyntaxKind::String
             | SyntaxKind::Byte
     )
+}
+
+pub fn is_lit(kind: SyntaxKind) -> bool {
+    is_scalar_lit(kind) || kind == SyntaxKind::ByteString
 }

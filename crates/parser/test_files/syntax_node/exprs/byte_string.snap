@@ -1,0 +1,23 @@
+---
+source: crates/parser/tests/syntax_node.rs
+expression: node
+input_file: test_files/syntax_node/exprs/byte_string.fe
+---
+Root@0..35
+  TupleExpr@0..34
+    LParen@0..1 "("
+    LitExpr@1..4
+      Lit@1..4
+        ByteString@1..4 "b\"\""
+    Comma@4..5 ","
+    WhiteSpace@5..6 " "
+    LitExpr@6..14
+      Lit@6..14
+        ByteString@6..14 "b\"hello\""
+    Comma@14..15 ","
+    WhiteSpace@15..16 " "
+    LitExpr@16..33
+      Lit@16..33
+        ByteString@16..33 "b\"\\n\\0\\xff\\\"\\\\\\'\""
+    RParen@33..34 ")"
+  Newline@34..35 "\n"

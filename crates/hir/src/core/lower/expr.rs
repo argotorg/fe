@@ -14,14 +14,16 @@ impl<'db> Expr<'db> {
     pub(super) fn lower_ast(ctxt: &mut BodyCtxt<'_, 'db>, ast: ast::Expr) -> ExprId {
         let expr = match ast.kind() {
             ast::ExprKind::Lit(lit) => {
-                if let Some(lit) = lit
-                    .lit()
-                    .and_then(|lit| LitKind::lower_ast(ctxt.f_ctxt, lit))
-                {
-                    Self::Lit(lit)
-                } else {
+                let Some(ast_lit) = lit.lit() else {
                     return ctxt.push_invalid_expr(HirOrigin::raw(&ast));
+                };
+                if let ast::LitKind::ByteString(byte_str) = ast_lit.kind() {
+                    return Self::lower_byte_string(ctxt, &ast, byte_str);
                 }
+                let Some(lit) = LitKind::lower_ast(ctxt.f_ctxt, ast_lit) else {
+                    return ctxt.push_invalid_expr(HirOrigin::raw(&ast));
+                };
+                Self::Lit(lit)
             }
 
             ast::ExprKind::Block(block) => {
@@ -261,6 +263,33 @@ impl<'db> Expr<'db> {
         };
 
         ctxt.push_expr(expr, HirOrigin::raw(&ast))
+    }
+
+    /// Lowers a byte string literal `b"..."` directly to a fixed-length `[u8; N]`
+    /// array expression: `[b_0, b_1, ...]` for `N > 0`, and `[b'\x00'; 0]` for
+    /// `N = 0` so the element type stays `u8` even without contextual typing.
+    fn lower_byte_string(
+        ctxt: &mut BodyCtxt<'_, 'db>,
+        ast: &ast::Expr,
+        byte_str: ast::LitByteString,
+    ) -> ExprId {
+        let Ok(bytes) = byte_str.value() else {
+            return ctxt.push_invalid_expr(HirOrigin::raw(ast));
+        };
+        let ptr = SyntaxNodePtr::new(ast.syntax());
+        if bytes.is_empty() {
+            let zero = ctxt.push_expr(Self::Lit(LitKind::Byte(0)), HirOrigin::Expanded(ptr));
+            let len = Body::lower_synthetic_usize(ctxt.f_ctxt, 0, ptr);
+            return ctxt.push_expr(
+                Self::ArrayRep(zero, Partial::Present(len)),
+                HirOrigin::Expanded(ptr),
+            );
+        }
+        let elems = bytes
+            .into_iter()
+            .map(|byte| ctxt.push_expr(Self::Lit(LitKind::Byte(byte)), HirOrigin::Expanded(ptr)))
+            .collect();
+        ctxt.push_expr(Self::Array(elems), HirOrigin::Expanded(ptr))
     }
 
     /// Lowers `block` as the expression `ast`, which is the block itself or

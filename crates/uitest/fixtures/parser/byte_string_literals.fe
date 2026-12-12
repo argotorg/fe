@@ -1,0 +1,11 @@
+#[example(k = b"abc")]
+fn bad_byte_strings(_ x: [u8; 3]) -> u8 {
+    let a = b"é"
+    let b = b"\q"
+    let c = b"\x4"
+    let d = b"\xg0"
+    match x {
+        b"abc" => 1
+        _ => 2
+    }
+}

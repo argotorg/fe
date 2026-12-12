@@ -1,0 +1,2 @@
+fn unterminated() {
+    let s = b"abc\"

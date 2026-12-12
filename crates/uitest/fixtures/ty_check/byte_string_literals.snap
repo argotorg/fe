@@ -1,0 +1,106 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/byte_string_literals.fe
+---
+error[1-0001]: non-ASCII character in byte string literal; use a `\x` escape
+   ┌─ byte_string_literals.fe:40:15
+   │
+40 │     let _ = b"é"
+   │               ^ non-ASCII character in byte string literal; use a `\x` escape
+
+error[1-0001]: invalid byte escape
+   ┌─ byte_string_literals.fe:44:15
+   │
+44 │     let _ = b"\q"
+   │               ^^ invalid byte escape
+
+error[1-0001]: invalid byte escape
+   ┌─ byte_string_literals.fe:45:15
+   │
+45 │     let _ = b"\x4"
+   │               ^^^ invalid byte escape
+
+error[1-0001]: invalid byte escape
+   ┌─ byte_string_literals.fe:46:15
+   │
+46 │     let _ = b"\xg0"
+   │               ^^^^ invalid byte escape
+
+error[1-0001]: invalid byte escape
+   ┌─ byte_string_literals.fe:47:15
+   │
+47 │     let _ = b"\u{41}"
+   │               ^^ invalid byte escape
+
+error[1-0001]: byte string literals are not allowed in patterns
+   ┌─ byte_string_literals.fe:53:9
+   │
+53 │         b"abc" => 1
+   │         ^^^^^^ byte string literals are not allowed in patterns
+
+error[8-0000]: type mismatch
+  ┌─ byte_string_literals.fe:5:5
+  │
+5 │     b"abc"
+  │     ^^^^^^ expected `[u8; 4]`, but `[u8; 3]` is given
+
+error[8-0000]: type mismatch
+  ┌─ byte_string_literals.fe:9:5
+  │
+9 │     b"abc"
+  │     ^^^^^^ expected `[u8; 2]`, but `[u8; 3]` is given
+
+error[8-0000]: type mismatch
+   ┌─ byte_string_literals.fe:13:5
+   │
+13 │     b""
+   │     ^^^ expected `[u8; 1]`, but `[u8; 0]` is given
+
+error[8-0000]: type mismatch
+   ┌─ byte_string_literals.fe:18:5
+   │
+18 │     b"abc"
+   │     ^^^^^^ expected `u256`, but `u8` is given
+
+error[8-0000]: type mismatch
+   ┌─ byte_string_literals.fe:18:5
+   │
+18 │     b"abc"
+   │     ^^^^^^ expected `[u256; 3]`, but `[u8; 3]` is given
+
+error[8-0000]: type mismatch
+   ┌─ byte_string_literals.fe:22:5
+   │
+22 │     b""
+   │     ^^^ expected `u256`, but `u8` is given
+
+error[8-0000]: type mismatch
+   ┌─ byte_string_literals.fe:27:5
+   │
+27 │     b"abc"
+   │     ^^^^^^ expected `String<3>`, but `[u8; 3]` is given
+
+error[8-0000]: type mismatch
+   ┌─ byte_string_literals.fe:31:5
+   │
+31 │     b"abc"
+   │     ^^^^^^ expected `DynString`, but `[u8; 3]` is given
+
+error[8-0000]: type mismatch
+   ┌─ byte_string_literals.fe:35:5
+   │
+35 │     b"hello"
+   │     ^^^^^^^^ expected `u256`, but `[u8; 5]` is given
+
+error[8-0000]: type mismatch
+   ┌─ byte_string_literals.fe:65:18
+   │
+65 │     #[selector = b"abcd"]
+   │                  ^^^^^^^ expected `u32`, but `[u8; 4]` is given
+
+error[8-0083]: `assert!` message must be a string literal
+   ┌─ byte_string_literals.fe:60:19
+   │
+60 │     assert!(true, b"msg")
+   │                   ^^^^^^ use a string literal for the revert message
