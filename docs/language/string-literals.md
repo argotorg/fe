@@ -127,3 +127,48 @@ fn digit(_ c: u8) -> u8 {
     c - b'0'
 }
 ```
+
+## Byte string literals
+
+A byte string literal, `b"..."`, is an expression of type `[u8; N]`, where `N`
+is the number of bytes after escapes are decoded. Unlike `String<N>`, a byte
+string literal has no 31-byte limit and fixes its array length `N` directly
+without needing an expected `[u8; N]` context, including `b""` of type
+`[u8; 0]`.
+
+Ordinary characters must be ASCII; literal newlines are allowed. It accepts the
+same escapes as byte literals (`\"`, `\\`, `\n`, `\r`, `\t`, `\0`, `\'`, and
+`\xNN` for any byte `0x00` through `0xff`). Direct non-ASCII characters,
+unknown or incomplete escapes, and unterminated literals are lexical faults of
+the token and are reported wherever the token appears in a file.
+
+Byte string literals are literal expressions and are accepted anywhere a
+literal expression is grammatical (except `assert!` revert messages, which
+require an ordinary string literal). In any other position, a well-formed byte
+string literal follows `"..."`: it is an unexpected token where literals are
+not grammatical, and it is specifically refused where a non-expression literal
+is grammatical (patterns and key-value attribute values such as
+`#[attr(key = b"...")]`). Raw byte strings (`br"..."`) are not supported.
+
+On the EVM, a run-time `[u8; N]` constant stores one 32-byte word per element
+in the data section, so a 4,096-byte run-time literal requires 131,072 bytes of
+data (131,170 bytes of runtime bytecode in a minimal contract, of which 98 bytes
+are the contract's own code, exceeding the 24,576-byte contract size limit).
+Very large run-time byte string literals also compile slowly (for example, a
+65,536-byte run-time literal times out past 120 seconds on the EVM and 60
+seconds on native targets); compile-time `const` evaluation avoids emitting a
+run-time data section.
+
+As with ordinary multi-line `"..."` literals, `fe fmt` currently strips `\r`
+from `\r\n` and trims trailing spaces on lines inside multi-line byte string
+literals, which changes their decoded bytes and `[u8; N]` length.
+
+```fe
+const MAGIC: [u8; 4] = b"\x00\x01fe"
+
+const fn byte_len<const N: usize>(_ data: [u8; N]) -> usize {
+    N
+}
+
+const LEN: usize = byte_len(b"a byte string longer than thirty-one bytes")
+```

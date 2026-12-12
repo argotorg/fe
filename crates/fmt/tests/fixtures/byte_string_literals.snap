@@ -1,0 +1,14 @@
+---
+source: crates/fmt/tests/format_snapshots.rs
+expression: output
+input_file: tests/fixtures/byte_string_literals.fe
+---
+const HEADER: [u8; 4] = b"\x00\x01\xfe\xff"
+
+fn inspect() -> [u8; 5] {
+    let empty = b""
+    let escapes = b"\"\\\n\r\t\0\'\x7f"
+    let multiline = b"first
+second"
+    b"hello"
+}
