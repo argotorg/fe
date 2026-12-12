@@ -206,6 +206,39 @@ fn valid(var counter: own Counter, pointer: *Counter) {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn assoc_fn_path_finds_local_trait_impl_on_foreign_type() {
+    // `Address` is defined in `std`, but the trait and its impl are local.
+    // `Address::arbitrary` must find the impl from the call site, as the
+    // method-call form and `Address::CONST` already do.
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "assoc_fn_path_local_trait_impl_on_foreign_type.fe".into(),
+        r#"
+use std::evm::Address
+
+trait Arbitrary {
+    const SEED: u256
+    fn arbitrary(_ seed: u256) -> Self
+}
+
+impl Arbitrary for Address {
+    const SEED: u256 = 5
+    fn arbitrary(_ seed: u256) -> Self {
+        Address::from_word_truncate(seed)
+    }
+}
+
+fn make() -> Address {
+    Address::arbitrary(Address::SEED)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
 #[test]
 fn pointer_equality_uses_the_eq_trait() {
     let mut db = HirAnalysisTestDb::default();

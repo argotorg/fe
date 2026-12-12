@@ -1528,15 +1528,11 @@ fn resolve_segment<'db>(
                 && resolve_tail_as_value
                 && lowering_cx.const_bodies() == ConstBodyLowering::Eager
             {
+                // Select from the call-site scope, as for associated consts, so
+                // impls in the caller's ingot are found for a type from another
+                // ingot (`ExternalType::local_trait_fn()`).
                 let receiver_ty = Canonicalized::new(db, ty);
-                match select_method_candidate(
-                    db,
-                    &receiver_ty,
-                    ident,
-                    parent_scope,
-                    assumptions,
-                    None,
-                ) {
+                match select_method_candidate(db, &receiver_ty, ident, scope, assumptions, None) {
                     Ok(cand) => {
                         *decided_by_value = true;
                         return Ok(PathRes::Method(ty, cand));
