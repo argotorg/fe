@@ -2101,3 +2101,119 @@ fn probe_cyclic(_ x: <W<u8> as Tr2>::Out) {}
         "expected depth limit diagnostic, got: {diags:#?}"
     );
 }
+
+#[test]
+fn tablesolve_non_injective_projection_pair_does_not_bind_arg() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_non_injective_projection_pair.fe".into(),
+        r#"
+trait Tr {
+    type Out
+}
+struct W<T> {
+    t: T,
+}
+impl<T> Tr for W<T> {
+    type Out = u8
+}
+
+trait Rel<X> {}
+trait Need {}
+
+struct Pair<U, T> {
+    u: U,
+    t: T,
+}
+impl<U, T> Need for Pair<U, T>
+where
+    U: Rel<<W<T> as Tr>::Out>,
+{}
+
+fn make_pair<U, T>(_ u: U) -> Pair<U, T> {
+    todo()
+}
+fn require_need<P: Need>(_ p: P) {}
+fn take_u16_pair<U>(_ p: Pair<U, u16>) {}
+
+fn check<U>(_ u: U)
+where
+    U: Rel<<W<bool> as Tr>::Out>,
+{
+    let p = make_pair(u)
+    require_need(p)
+    take_u16_pair(p)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn tablesolve_unsat_candidate_constraint_does_not_emit_undecided_projection() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_unsat_candidate_constraint_undecided.fe".into(),
+        r#"
+trait Missing {}
+trait Tr {
+    type Out
+}
+struct W<T> {
+    t: T,
+}
+impl Tr for W<u8> {
+    type Out = u8
+}
+impl Tr for W<u16> {
+    type Out = u16
+}
+
+trait Pick<X, Y> {}
+struct Tag {}
+impl Pick<u8, u8> for Tag {}
+impl<T> Pick<u8, <W<T> as Tr>::Out> for Tag
+where
+    W<T>: Tr,
+    bool: Missing,
+{}
+
+trait PickNorm<X, Y> {
+    type Res
+}
+struct NormTag {}
+impl PickNorm<u8, u8> for NormTag {
+    type Res = u8
+}
+impl<T> PickNorm<u8, <W<T> as Tr>::Out> for NormTag
+where
+    W<T>: Tr,
+    bool: Missing,
+{
+    type Res = u16
+}
+
+fn make_val<X>() -> X {
+    todo()
+}
+fn infer_pick<S, X>(_ s: S, _ x: X)
+where
+    S: Pick<X, u8>,
+{}
+
+fn test_trait_impl() {
+    let x = make_val()
+    infer_pick(Tag {}, x)
+}
+
+fn norm_res() -> <NormTag as PickNorm<u8, u8>>::Res {
+    0
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}

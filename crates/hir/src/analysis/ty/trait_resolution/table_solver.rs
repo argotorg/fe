@@ -521,6 +521,61 @@ fn is_shape_eval_with_normalizable_assoc<'db>(db: &'db dyn HirAnalysisDb, ty: Ty
         && has_normalizable_assoc_ty(db, args[0])
 }
 
+fn has_distinct_projection_pair_in_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    table: &mut PersistentUnificationTable<'db>,
+    lhs: TyId<'db>,
+    rhs: TyId<'db>,
+) -> bool {
+    let lhs = lhs.fold_with(db, table);
+    let rhs = rhs.fold_with(db, table);
+    if lhs == rhs {
+        return false;
+    }
+    if has_normalizable_assoc_ty(db, lhs)
+        && has_normalizable_assoc_ty(db, rhs)
+        && (is_shape_eval_with_normalizable_assoc(db, lhs)
+            || is_shape_eval_with_normalizable_assoc(db, rhs))
+    {
+        return true;
+    }
+    match (lhs.data(db), rhs.data(db)) {
+        (TyData::AssocTy(l), TyData::AssocTy(r)) => {
+            is_normalizable_assoc(db, l) && is_normalizable_assoc(db, r)
+        }
+        (TyData::TyApp(l_abs, l_arg), TyData::TyApp(r_abs, r_arg)) => {
+            has_distinct_projection_pair_in_ty(db, table, *l_abs, *r_abs)
+                || has_distinct_projection_pair_in_ty(db, table, *l_arg, *r_arg)
+        }
+        _ => false,
+    }
+}
+
+fn has_distinct_projection_pair<'db>(
+    db: &'db dyn HirAnalysisDb,
+    table: &mut PersistentUnificationTable<'db>,
+    candidate: TraitInstId<'db>,
+    goal: TraitInstId<'db>,
+) -> bool {
+    if candidate.def(db) != goal.def(db) || candidate.args(db).len() != goal.args(db).len() {
+        return false;
+    }
+    for (&c_arg, &g_arg) in candidate.args(db).iter().zip(goal.args(db)) {
+        if has_distinct_projection_pair_in_ty(db, table, c_arg, g_arg) {
+            return true;
+        }
+    }
+    for (&binding, &g_assoc_ty) in goal.assoc_type_bindings(db) {
+        let Some(c_assoc_ty) = candidate.bound_assoc_ty(db, binding) else {
+            return false;
+        };
+        if has_distinct_projection_pair_in_ty(db, table, c_assoc_ty, g_assoc_ty) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Unifies all pairs of `(lhs, rhs)` that do not involve normalizable `AssocTy`s,
 /// rejecting immediately if any non-projection part cannot unify.
 fn unify_non_projection_parts<'db>(
@@ -820,6 +875,7 @@ enum Branch<'db> {
         mode: Option<ShapeMode>,
         origin: Option<ImplTrait<'db>>,
         header_answer: Option<Solution<NormalizeAnswer<'db>>>,
+        force_binds_query_var: bool,
         remaining_goals: Vec<TraitInstId<'db>>,
         assumptions: PredicateListId<'db>,
     },
@@ -1346,6 +1402,7 @@ impl<'db> TraitResolutionContext<'db> {
             mode,
             origin,
             header_answer,
+            force_binds_query_var,
             ref mut remaining_goals,
             assumptions,
         } = branch
@@ -1422,7 +1479,7 @@ impl<'db> TraitResolutionContext<'db> {
             };
         }
 
-        if binds_query_var(self.db, table, orig_trait_ref) {
+        if force_binds_query_var || binds_query_var(self.db, table, orig_trait_ref) {
             if let Some(sol) = header_answer {
                 return Transition::Answer(SolverAnswer::NormalizesTo(sol));
             }
@@ -1449,12 +1506,16 @@ impl<'db> TraitResolutionContext<'db> {
         resolve_impls: bool,
         visited: Vec<(TraitInstId<'db>, TraitInstId<'db>)>,
     ) -> ContextTransition<Self> {
-        let snapshot = table.snapshot();
-        if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok() {
-            table.commit(snapshot);
-            return self.finish_candidate_unification(parent, table, kind, assumptions);
+        let distinct_projection_pair =
+            has_distinct_projection_pair(self.db, &mut table, candidate_inst, target_inst);
+        if !distinct_projection_pair {
+            let snapshot = table.snapshot();
+            if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok() {
+                table.commit(snapshot);
+                return self.finish_candidate_unification(parent, table, kind, assumptions, false);
+            }
+            table.rollback_to(snapshot);
         }
-        table.rollback_to(snapshot);
 
         let mismatch_snapshot = table.snapshot();
         match first_mismatching_projection(self.db, &mut table, candidate_inst, target_inst) {
@@ -1491,6 +1552,16 @@ impl<'db> TraitResolutionContext<'db> {
                     },
                 }
             }
+            Ok(None) if distinct_projection_pair => {
+                if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok()
+                {
+                    table.commit(mismatch_snapshot);
+                    self.finish_candidate_unification(parent, table, kind, assumptions, false)
+                } else {
+                    table.rollback_to(mismatch_snapshot);
+                    Transition::Reject
+                }
+            }
             Ok(None) | Err(_) => {
                 table.rollback_to(mismatch_snapshot);
                 Transition::Reject
@@ -1504,6 +1575,7 @@ impl<'db> TraitResolutionContext<'db> {
         mut table: PersistentUnificationTable<'db>,
         kind: CandidateKind<'db>,
         assumptions: PredicateListId<'db>,
+        saw_undecided: bool,
     ) -> ContextTransition<Self> {
         match kind {
             CandidateKind::TraitImpl {
@@ -1534,11 +1606,14 @@ impl<'db> TraitResolutionContext<'db> {
                     root_goal,
                     remaining_goals,
                     selected_impl,
-                    saw_undecided: false,
+                    saw_undecided,
                 };
                 self.continue_trait_branch(parent, branch, assumptions)
             }
             CandidateKind::TraitAssumption { root_goal } => {
+                if saw_undecided {
+                    return self.answer_trait_undecided(parent, &mut table, root_goal);
+                }
                 let selected_impl =
                     ImplementorId::assumption(self.db, root_goal.fold_with(self.db, &mut table));
                 self.finish_trait_branch(parent, table, root_goal, selected_impl)
@@ -1548,7 +1623,7 @@ impl<'db> TraitResolutionContext<'db> {
                 orig_assoc_ty,
                 bound,
             } => {
-                if binds_query_var(self.db, &mut table, orig_trait_ref) {
+                if saw_undecided || binds_query_var(self.db, &mut table, orig_trait_ref) {
                     return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
                         value: NormalizeAnswer::BindsQueryVar,
                     }));
@@ -1578,27 +1653,29 @@ impl<'db> TraitResolutionContext<'db> {
                 let mut header_table = table.clone();
                 let header_bound_query_var =
                     binds_query_var(self.db, &mut header_table, query.trait_ref);
-                let header_answer = if sole_impl_candidate && !header_bound_query_var {
-                    let resolved = assoc_ty.fold_with(self.db, &mut header_table);
-                    let resolved = query
-                        .mode
-                        .map_or(resolved, |mode| resolved.at_shape_mode(self.db, mode));
-                    let query_var_count = collect_variables(self.db, &parent.value()).len() as u32;
-                    let sol = parent.canonicalize_solution(
-                        self.db,
-                        &mut header_table,
-                        NormalizeAnswer::Resolved {
-                            ty: resolved,
-                            source: NormalizeSource::Impl(origin),
-                        },
-                    );
-                    (!collect_variables(self.db, &sol.value)
-                        .into_iter()
-                        .any(|var| var.key.0 >= query_var_count))
-                    .then_some(sol)
-                } else {
-                    None
-                };
+                let header_answer =
+                    if sole_impl_candidate && !saw_undecided && !header_bound_query_var {
+                        let resolved = assoc_ty.fold_with(self.db, &mut header_table);
+                        let resolved = query
+                            .mode
+                            .map_or(resolved, |mode| resolved.at_shape_mode(self.db, mode));
+                        let query_var_count =
+                            collect_variables(self.db, &parent.value()).len() as u32;
+                        let sol = parent.canonicalize_solution(
+                            self.db,
+                            &mut header_table,
+                            NormalizeAnswer::Resolved {
+                                ty: resolved,
+                                source: NormalizeSource::Impl(origin),
+                            },
+                        );
+                        (!collect_variables(self.db, &sol.value)
+                            .into_iter()
+                            .any(|var| var.key.0 >= query_var_count))
+                        .then_some(sol)
+                    } else {
+                        None
+                    };
 
                 let mut remaining_goals: Vec<_> = constraints
                     .list(self.db)
@@ -1623,6 +1700,7 @@ impl<'db> TraitResolutionContext<'db> {
                     mode: query.mode,
                     origin,
                     header_answer,
+                    force_binds_query_var: saw_undecided,
                     remaining_goals,
                     assumptions,
                 };
@@ -2381,18 +2459,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     unreachable!("NormalizingCandidate only suspends on NormalizesTo");
                 };
                 match rebase.extract_solution(&mut table, sol) {
-                    NormalizeAnswer::BindsQueryVar => match kind {
-                        CandidateKind::TraitImpl { root_goal, .. }
-                        | CandidateKind::TraitAssumption { root_goal } => {
-                            self.answer_trait_undecided(parent, &mut table, root_goal)
-                        }
-                        CandidateKind::NormalizeImpl { .. }
-                        | CandidateKind::NormalizeAssumption { .. } => {
-                            Transition::Answer(SolverAnswer::NormalizesTo(Solution {
-                                value: NormalizeAnswer::BindsQueryVar,
-                            }))
-                        }
-                    },
+                    NormalizeAnswer::BindsQueryVar => {
+                        self.finish_candidate_unification(parent, table, kind, assumptions, true)
+                    }
                     NormalizeAnswer::Resolved { ty, .. } => {
                         let updated_candidate =
                             replace_assoc_ty(self.db, candidate_inst, projection, ty);
@@ -2513,6 +2582,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 mode,
                 origin,
                 header_answer,
+                force_binds_query_var,
                 remaining_goals,
                 assumptions: _,
             } => {
@@ -2552,23 +2622,24 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 if table.unify(pending_folded, solution_folded).is_err() {
                     return Ok(Transition::Reject);
                 }
-                if is_undecided {
-                    Transition::Answer(SolverAnswer::NormalizesTo(Solution {
-                        value: NormalizeAnswer::BindsQueryVar,
-                    }))
+                let force_binds_query_var = force_binds_query_var || is_undecided;
+                let header_answer = if force_binds_query_var {
+                    None
                 } else {
-                    let branch = Branch::NormalizeImplSubgoals {
-                        table,
-                        orig_trait_ref,
-                        assoc_ty,
-                        mode,
-                        origin,
-                        header_answer,
-                        remaining_goals,
-                        assumptions: pending_query.assumptions,
-                    };
-                    self.continue_normalize_impl_branch(parent, branch)
-                }
+                    header_answer
+                };
+                let branch = Branch::NormalizeImplSubgoals {
+                    table,
+                    orig_trait_ref,
+                    assoc_ty,
+                    mode,
+                    origin,
+                    header_answer,
+                    force_binds_query_var,
+                    remaining_goals,
+                    assumptions: pending_query.assumptions,
+                };
+                self.continue_normalize_impl_branch(parent, branch)
             }
         };
         if let Some(stop) = &mut self.root_normalize_stop
