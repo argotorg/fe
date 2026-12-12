@@ -2284,3 +2284,197 @@ fn check<I: Iterator, U: Rel<I::Item>>(_ p: Pair<U, I>) {
     let diags = diagnostics_for(&db, top_mod);
     assert!(diags.is_empty(), "{diags:#?}");
 }
+
+#[test]
+fn tablesolve_deferred_header_equality_rechecked_after_candidate_subgoals() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_deferred_header_equality.fe".into(),
+        r#"
+trait Tr {
+    type Out
+}
+struct W<T> {
+    t: T,
+}
+impl Tr for W<u8> {
+    type Out = u8
+}
+
+trait Pick<X, Y> {}
+struct Tag {}
+impl Pick<u16, u16> for Tag {}
+impl<T> Pick<u8, <W<T> as Tr>::Out> for Tag
+where
+    W<T>: Tr,
+{}
+
+trait MatchPick<X, Y> {}
+impl<T> MatchPick<u8, <W<T> as Tr>::Out> for Tag
+where
+    W<T>: Tr,
+{}
+
+trait PickNorm<X, Y> {
+    type Res
+}
+struct NormTag {}
+impl PickNorm<u16, u16> for NormTag {
+    type Res = u16
+}
+impl<T> PickNorm<u16, <W<T> as Tr>::Out> for NormTag
+where
+    W<T>: Tr,
+{
+    type Res = u8
+}
+
+fn make_val<X>() -> X {
+    todo()
+}
+fn infer_pick<S, X>(_ s: S, _ x: X)
+where
+    S: Pick<X, u16>,
+{}
+fn infer_match_pick<S, X>(_ s: S, _ x: X)
+where
+    S: MatchPick<X, u8>,
+{}
+fn take_u16(_ x: u16) {}
+fn take_u8(_ x: u8) {}
+
+fn test_impossible_candidate_rejected() {
+    let x = make_val()
+    infer_pick(Tag {}, x)
+    take_u16(x)
+}
+
+fn test_matching_candidate_confirmed() {
+    let x = make_val()
+    infer_match_pick(Tag {}, x)
+    take_u8(x)
+}
+
+fn test_norm_res() -> u16 {
+    let x: <NormTag as PickNorm<u16, u16>>::Res = 0
+    x
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
+fn tablesolve_deferred_header_partially_bound_query_var_stays_undecided() {
+    let mut db = HirAnalysisTestDb::default();
+    let defer_file = db.new_stand_alone(
+        "tablesolve_deferred_header_partial_var_defer.fe".into(),
+        r#"
+trait Tr {
+    type Out
+}
+struct W<T> {
+    t: T,
+}
+struct X {}
+struct Y {}
+impl Tr for W<X> {
+    type Out = u8
+}
+impl Tr for W<Y> {
+    type Out = bool
+}
+
+struct Wrap<T> {
+    x: T,
+}
+trait Conv<P, Out> {}
+struct S {}
+impl<T> Conv<Wrap<T>, <W<T> as Tr>::Out> for S
+where
+    W<T>: Tr,
+{}
+
+fn make<Z>() -> Z {
+    todo()
+}
+fn go<Q, Z>(_ q: Q, _ z: Z)
+where
+    Q: Conv<Z, u8>,
+{}
+fn take_wrap_y(_ w: Wrap<Y>) {}
+
+fn test_bare_then_y() {
+    let z = make()
+    go(S {}, z)
+    take_wrap_y(z)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(defer_file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(
+        diagnostics_contain(&diags, "trait bound is not satisfied"),
+        "expected deferred Conv<Wrap<Y>, u8> bound error, got: {diags:#?}"
+    );
+    assert!(
+        !diagnostics_contain(&diags, "expected `Wrap<Y>`, but `Wrap<X>` is given"),
+        "must not commit Wrap<X> early from undecided branch: {diags:#?}"
+    );
+
+    let competing_file = db.new_stand_alone(
+        "tablesolve_deferred_header_partial_var_competing.fe".into(),
+        r#"
+use core::marker::Clearable
+
+trait Tr {
+    type Out
+}
+struct W<T> {
+    t: T,
+}
+struct X {}
+struct Y {}
+impl Tr for W<X> {
+    type Out = u8
+}
+impl Tr for W<Y> {
+    type Out = bool
+}
+
+struct Wrap<T> {
+    x: T,
+}
+struct Other<T> {
+    x: T,
+}
+trait Conv<P, Out> {}
+struct S {}
+impl<T> Conv<Wrap<T>, <W<T> as Tr>::Out> for S
+where
+    W<T>: Tr,
+{}
+impl<T: Clearable> Conv<Other<T>, u8> for S {}
+
+fn make<Z>() -> Z {
+    todo()
+}
+fn go<Q, Z>(_ q: Q, _ z: Z)
+where
+    Q: Conv<Z, u8>,
+{}
+fn take_other(_ o: Other<u8>) {}
+
+fn test_valid() {
+    let z = make()
+    go(S {}, z)
+    take_other(z)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(competing_file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}

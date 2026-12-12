@@ -480,6 +480,107 @@ fn binds_query_var<'db>(
     false
 }
 
+fn unbound_query_var_tys<'db>(
+    db: &'db dyn HirAnalysisDb,
+    table: &mut PersistentUnificationTable<'db>,
+    parent: &Key<'db>,
+) -> Vec<TyId<'db>> {
+    struct VarCollector<'db> {
+        db: &'db dyn HirAnalysisDb,
+        tys: IndexSet<TyId<'db>>,
+    }
+
+    impl<'db> TyVisitor<'db> for VarCollector<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.has_var(self.db) {
+                return;
+            }
+            match ty.data(self.db) {
+                TyData::TyVar(_) => {
+                    self.tys.insert(ty);
+                }
+                TyData::ConstTy(cty) if matches!(cty.data(self.db), ConstTyData::TyVar(..)) => {
+                    self.tys.insert(ty);
+                    walk_ty(self, ty);
+                }
+                _ => walk_ty(self, ty),
+            }
+        }
+    }
+
+    let mut parent_vars = VarCollector {
+        db,
+        tys: IndexSet::default(),
+    };
+    parent.value().visit_with(&mut parent_vars);
+
+    let mut folded_vars = VarCollector {
+        db,
+        tys: IndexSet::default(),
+    };
+    for ty in parent_vars.tys {
+        let folded = ty.fold_with(db, table);
+        folded.visit_with(&mut folded_vars);
+    }
+
+    let mut seen_reps = FxHashSet::default();
+    let mut out = Vec::new();
+    for var_ty in folded_vars.tys {
+        let rep_key = match var_ty.data(db) {
+            TyData::TyVar(rep) => Some(rep.key),
+            TyData::ConstTy(cty) => match cty.data(db) {
+                ConstTyData::TyVar(rep, _) => Some(rep.key),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(key) = rep_key
+            && seen_reps.insert(key)
+        {
+            out.push(var_ty);
+        }
+    }
+    out
+}
+
+fn any_var_bound_or_aliased<'db>(
+    db: &'db dyn HirAnalysisDb,
+    table: &mut PersistentUnificationTable<'db>,
+    vars: &[TyId<'db>],
+) -> bool {
+    let mut seen_reps = FxHashSet::default();
+    for &var_ty in vars {
+        let orig_sort = match var_ty.data(db) {
+            TyData::TyVar(v) => v.sort,
+            TyData::ConstTy(cty) => match cty.data(db) {
+                ConstTyData::TyVar(v, _) => v.sort,
+                _ => return true,
+            },
+            _ => return true,
+        };
+        let folded = var_ty.fold_with(db, table);
+        let rep = match folded.data(db) {
+            TyData::TyVar(v) => Some((v.sort, v.key)),
+            TyData::ConstTy(cty) => match cty.data(db) {
+                ConstTyData::TyVar(v, _) => Some((v.sort, v.key)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((rep_sort, rep_key)) = rep else {
+            return true;
+        };
+        if rep_sort != orig_sort || !seen_reps.insert(rep_key) {
+            return true;
+        }
+    }
+    false
+}
+
 fn materialize_goal_assoc_bindings<'db>(
     db: &'db dyn HirAnalysisDb,
     candidate: TraitInstId<'db>,
@@ -828,12 +929,27 @@ enum Clause<'db> {
 }
 
 #[derive(Clone)]
+struct DeferredHeader<'db> {
+    candidate_inst: TraitInstId<'db>,
+    target_inst: TraitInstId<'db>,
+    scope: ScopeId<'db>,
+    resolve_impls: bool,
+    visited: Vec<(TraitInstId<'db>, TraitInstId<'db>)>,
+    unbound_query_vars: Vec<TyId<'db>>,
+}
+
+#[derive(Clone)]
 enum CandidateKind<'db> {
     TraitImpl {
         root_goal: TraitInstId<'db>,
         selected_impl: ImplementorId<'db>,
         constraints: PredicateListId<'db>,
         goal_mode: Option<BorrowKind>,
+    },
+    TraitImplRecheck {
+        root_goal: TraitInstId<'db>,
+        selected_impl: ImplementorId<'db>,
+        saw_undecided: bool,
     },
     TraitAssumption {
         root_goal: TraitInstId<'db>,
@@ -850,6 +966,13 @@ enum CandidateKind<'db> {
         constraints: PredicateListId<'db>,
         sole_impl_candidate: bool,
     },
+    NormalizeImplRecheck {
+        orig_trait_ref: TraitRefId<'db>,
+        assoc_ty: TyId<'db>,
+        mode: Option<ShapeMode>,
+        origin: Option<ImplTrait<'db>>,
+        force_binds_query_var: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -860,6 +983,7 @@ enum Branch<'db> {
         remaining_goals: Vec<TraitInstId<'db>>,
         selected_impl: ImplementorId<'db>,
         saw_undecided: bool,
+        deferred_header: Option<DeferredHeader<'db>>,
     },
     NormalizingGoalProjection {
         table: PersistentUnificationTable<'db>,
@@ -902,6 +1026,7 @@ enum Branch<'db> {
         force_binds_query_var: bool,
         remaining_goals: Vec<TraitInstId<'db>>,
         assumptions: PredicateListId<'db>,
+        deferred_header: Option<DeferredHeader<'db>>,
     },
 }
 
@@ -1374,8 +1499,46 @@ impl<'db> TraitResolutionContext<'db> {
         Transition::Answer(SolverAnswer::Trait(TraitAnswer::UndecidedProjection(sol)))
     }
 
-    fn continue_trait_branch(
+    fn prepare_deferred_header_recheck(
         &self,
+        table: &mut PersistentUnificationTable<'db>,
+        deferred: &DeferredHeader<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> Result<Option<(TraitInstId<'db>, TraitInstId<'db>)>, StopReason> {
+        let folded_candidate = deferred.candidate_inst.fold_with(self.db, table);
+        let folded_target = deferred.target_inst.fold_with(self.db, table);
+        if folded_candidate == deferred.candidate_inst && folded_target == deferred.target_inst {
+            return Ok(None);
+        }
+        if self.type_depth_budget.exceeded(self.db, folded_candidate)
+            || self.type_depth_budget.exceeded(self.db, folded_target)
+        {
+            return Err(StopReason::MaximumTypeDepth);
+        }
+        let folded_candidate = structural_normalize_trait_inst_preserving_validity(
+            self.db,
+            folded_candidate,
+            deferred.scope,
+            assumptions,
+            deferred.resolve_impls,
+        );
+        let folded_target = structural_normalize_trait_inst_preserving_validity(
+            self.db,
+            folded_target,
+            deferred.scope,
+            assumptions,
+            deferred.resolve_impls,
+        );
+        if self.type_depth_budget.exceeded(self.db, folded_candidate)
+            || self.type_depth_budget.exceeded(self.db, folded_target)
+        {
+            return Err(StopReason::MaximumTypeDepth);
+        }
+        Ok(Some((folded_candidate, folded_target)))
+    }
+
+    fn continue_trait_branch(
+        &mut self,
         parent: &Key<'db>,
         mut branch: Branch<'db>,
         assumptions: PredicateListId<'db>,
@@ -1386,6 +1549,7 @@ impl<'db> TraitResolutionContext<'db> {
             ref mut remaining_goals,
             selected_impl: _,
             saw_undecided: _,
+            deferred_header: _,
         } = branch
         else {
             unreachable!("continue_trait_branch requires TraitSubgoals");
@@ -1397,11 +1561,44 @@ impl<'db> TraitResolutionContext<'db> {
                 root_goal,
                 selected_impl,
                 saw_undecided,
+                deferred_header,
                 ..
             } = branch
             else {
                 unreachable!();
             };
+            if let Some(deferred) = deferred_header {
+                let (folded_candidate, folded_target) = match self.prepare_deferred_header_recheck(
+                    &mut table,
+                    &deferred,
+                    assumptions,
+                ) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
+                        return self.answer_trait_undecided(parent, &mut table, root_goal);
+                    }
+                    Err(reason) => return Transition::Stop(reason),
+                };
+                let saw_undecided = saw_undecided
+                    || any_var_bound_or_aliased(self.db, &mut table, &deferred.unbound_query_vars);
+                let mut visited = deferred.visited;
+                visited.push((folded_candidate, folded_target));
+                return self.unify_or_normalize_candidate(
+                    parent,
+                    table,
+                    CandidateKind::TraitImplRecheck {
+                        root_goal,
+                        selected_impl,
+                        saw_undecided,
+                    },
+                    folded_candidate,
+                    folded_target,
+                    deferred.scope,
+                    assumptions,
+                    deferred.resolve_impls,
+                    visited,
+                );
+            }
             if saw_undecided {
                 return self.answer_trait_undecided(parent, &mut table, root_goal);
             }
@@ -1446,14 +1643,10 @@ impl<'db> TraitResolutionContext<'db> {
     ) -> ContextTransition<Self> {
         let Branch::NormalizeImplSubgoals {
             ref mut table,
-            orig_trait_ref,
-            assoc_ty,
-            mode,
-            origin,
             header_answer,
-            force_binds_query_var,
             ref mut remaining_goals,
             assumptions,
+            ..
         } = branch
         else {
             unreachable!("continue_normalize_impl_branch requires NormalizeImplSubgoals");
@@ -1528,7 +1721,55 @@ impl<'db> TraitResolutionContext<'db> {
             };
         }
 
-        if force_binds_query_var || binds_query_var(self.db, table, orig_trait_ref) {
+        let Branch::NormalizeImplSubgoals {
+            mut table,
+            orig_trait_ref,
+            assoc_ty,
+            mode,
+            origin,
+            header_answer,
+            force_binds_query_var,
+            assumptions,
+            deferred_header,
+            ..
+        } = branch
+        else {
+            unreachable!();
+        };
+
+        if let Some(deferred) = deferred_header {
+            let (folded_candidate, folded_target) =
+                match self.prepare_deferred_header_recheck(&mut table, &deferred, assumptions) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
+                        return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                            value: NormalizeAnswer::BindsQueryVar,
+                        }));
+                    }
+                    Err(reason) => return Transition::Stop(reason),
+                };
+            let mut visited = deferred.visited;
+            visited.push((folded_candidate, folded_target));
+            return self.unify_or_normalize_candidate(
+                parent,
+                table,
+                CandidateKind::NormalizeImplRecheck {
+                    orig_trait_ref,
+                    assoc_ty,
+                    mode,
+                    origin,
+                    force_binds_query_var,
+                },
+                folded_candidate,
+                folded_target,
+                deferred.scope,
+                assumptions,
+                deferred.resolve_impls,
+                visited,
+            );
+        }
+
+        if force_binds_query_var || binds_query_var(self.db, &mut table, orig_trait_ref) {
             if let Some(sol) = header_answer {
                 return Transition::Answer(SolverAnswer::NormalizesTo(sol));
             }
@@ -1537,9 +1778,9 @@ impl<'db> TraitResolutionContext<'db> {
             }));
         }
 
-        let resolved = assoc_ty.fold_with(self.db, table);
+        let resolved = assoc_ty.fold_with(self.db, &mut table);
         let resolved = mode.map_or(resolved, |mode| resolved.at_shape_mode(self.db, mode));
-        self.answer_normalize_resolved(parent, table, resolved, NormalizeSource::Impl(origin))
+        self.answer_normalize_resolved(parent, &mut table, resolved, NormalizeSource::Impl(origin))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1561,7 +1802,14 @@ impl<'db> TraitResolutionContext<'db> {
             let snapshot = table.snapshot();
             if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok() {
                 table.commit(snapshot);
-                return self.finish_candidate_unification(parent, table, kind, assumptions, false);
+                return self.finish_candidate_unification(
+                    parent,
+                    table,
+                    kind,
+                    assumptions,
+                    false,
+                    None,
+                );
             }
             table.rollback_to(snapshot);
         }
@@ -1614,7 +1862,7 @@ impl<'db> TraitResolutionContext<'db> {
                 if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok()
                 {
                     table.commit(mismatch_snapshot);
-                    self.finish_candidate_unification(parent, table, kind, assumptions, false)
+                    self.finish_candidate_unification(parent, table, kind, assumptions, false, None)
                 } else {
                     table.rollback_to(mismatch_snapshot);
                     Transition::Reject
@@ -1634,6 +1882,7 @@ impl<'db> TraitResolutionContext<'db> {
         kind: CandidateKind<'db>,
         assumptions: PredicateListId<'db>,
         saw_undecided: bool,
+        deferred_header: Option<DeferredHeader<'db>>,
     ) -> ContextTransition<Self> {
         match kind {
             CandidateKind::TraitImpl {
@@ -1665,6 +1914,37 @@ impl<'db> TraitResolutionContext<'db> {
                     remaining_goals,
                     selected_impl,
                     saw_undecided,
+                    deferred_header,
+                };
+                self.continue_trait_branch(parent, branch, assumptions)
+            }
+            CandidateKind::TraitImplRecheck {
+                root_goal,
+                selected_impl,
+                saw_undecided: prev_undecided,
+            } => {
+                let saw_undecided = saw_undecided || prev_undecided;
+                let assumptions_list = assumptions.list(self.db);
+                let root_inst = root_goal.fold_with(self.db, &mut table);
+                let remaining_goals: Vec<_> = projection_traits(self.db, root_inst)
+                    .into_iter()
+                    .filter(|inst| {
+                        !self.goal_can_use_assumptions(*inst) || !assumptions_list.contains(inst)
+                    })
+                    .collect();
+                if remaining_goals.is_empty() {
+                    if saw_undecided {
+                        return self.answer_trait_undecided(parent, &mut table, root_goal);
+                    }
+                    return self.finish_trait_branch(parent, table, root_goal, selected_impl);
+                }
+                let branch = Branch::TraitSubgoals {
+                    table,
+                    root_goal,
+                    remaining_goals,
+                    selected_impl,
+                    saw_undecided,
+                    deferred_header: None,
                 };
                 self.continue_trait_branch(parent, branch, assumptions)
             }
@@ -1711,29 +1991,31 @@ impl<'db> TraitResolutionContext<'db> {
                 let mut header_table = table.clone();
                 let header_bound_query_var =
                     binds_query_var(self.db, &mut header_table, query.trait_ref);
-                let header_answer =
-                    if sole_impl_candidate && !saw_undecided && !header_bound_query_var {
-                        let resolved = assoc_ty.fold_with(self.db, &mut header_table);
-                        let resolved = query
-                            .mode
-                            .map_or(resolved, |mode| resolved.at_shape_mode(self.db, mode));
-                        let query_var_count =
-                            collect_variables(self.db, &parent.value()).len() as u32;
-                        let sol = parent.canonicalize_solution(
-                            self.db,
-                            &mut header_table,
-                            NormalizeAnswer::Resolved {
-                                ty: resolved,
-                                source: NormalizeSource::Impl(origin),
-                            },
-                        );
-                        (!collect_variables(self.db, &sol.value)
-                            .into_iter()
-                            .any(|var| var.key.0 >= query_var_count))
-                        .then_some(sol)
-                    } else {
-                        None
-                    };
+                let header_answer = if sole_impl_candidate
+                    && !saw_undecided
+                    && deferred_header.is_none()
+                    && !header_bound_query_var
+                {
+                    let resolved = assoc_ty.fold_with(self.db, &mut header_table);
+                    let resolved = query
+                        .mode
+                        .map_or(resolved, |mode| resolved.at_shape_mode(self.db, mode));
+                    let query_var_count = collect_variables(self.db, &parent.value()).len() as u32;
+                    let sol = parent.canonicalize_solution(
+                        self.db,
+                        &mut header_table,
+                        NormalizeAnswer::Resolved {
+                            ty: resolved,
+                            source: NormalizeSource::Impl(origin),
+                        },
+                    );
+                    (!collect_variables(self.db, &sol.value)
+                        .into_iter()
+                        .any(|var| var.key.0 >= query_var_count))
+                    .then_some(sol)
+                } else {
+                    None
+                };
 
                 let mut remaining_goals: Vec<_> = constraints
                     .list(self.db)
@@ -1761,8 +2043,33 @@ impl<'db> TraitResolutionContext<'db> {
                     force_binds_query_var: saw_undecided,
                     remaining_goals,
                     assumptions,
+                    deferred_header,
                 };
                 self.continue_normalize_impl_branch(parent, branch)
+            }
+            CandidateKind::NormalizeImplRecheck {
+                orig_trait_ref,
+                assoc_ty,
+                mode,
+                origin,
+                force_binds_query_var,
+            } => {
+                if saw_undecided
+                    || force_binds_query_var
+                    || binds_query_var(self.db, &mut table, orig_trait_ref)
+                {
+                    return Transition::Answer(SolverAnswer::NormalizesTo(Solution {
+                        value: NormalizeAnswer::BindsQueryVar,
+                    }));
+                }
+                let resolved = assoc_ty.fold_with(self.db, &mut table);
+                let resolved = mode.map_or(resolved, |mode| resolved.at_shape_mode(self.db, mode));
+                self.answer_normalize_resolved(
+                    parent,
+                    &mut table,
+                    resolved,
+                    NormalizeSource::Impl(origin),
+                )
             }
         }
     }
@@ -2162,6 +2469,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             remaining_goals,
                             selected_impl,
                             saw_undecided: false,
+                            deferred_header: None,
                         };
                         Ok(self.continue_trait_branch(key, branch, query.assumptions))
                     }
@@ -2397,6 +2705,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 remaining_goals,
                 selected_impl,
                 saw_undecided,
+                deferred_header,
             } => {
                 let SolverGoal::Trait(pending_query) = rebase.goal() else {
                     unreachable!("TraitSubgoals only suspends on Trait");
@@ -2456,6 +2765,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     remaining_goals,
                     selected_impl,
                     saw_undecided: saw_undecided || is_undecided,
+                    deferred_header,
                 };
                 self.continue_trait_branch(parent, branch, pending_query.assumptions)
             }
@@ -2600,7 +2910,39 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 };
                 match norm_answer {
                     NormalizeAnswer::BindsQueryVar => {
-                        self.finish_candidate_unification(parent, table, kind, assumptions, true)
+                        let deferred = match &kind {
+                            CandidateKind::TraitImpl { .. }
+                            | CandidateKind::NormalizeImpl { .. } => {
+                                let unbound_query_vars = match &kind {
+                                    CandidateKind::TraitImpl { .. } => {
+                                        unbound_query_var_tys(self.db, &mut table, parent)
+                                    }
+                                    CandidateKind::NormalizeImpl { .. } => Vec::new(),
+                                    _ => unreachable!(),
+                                };
+                                Some(DeferredHeader {
+                                    candidate_inst,
+                                    target_inst,
+                                    scope,
+                                    resolve_impls,
+                                    visited,
+                                    unbound_query_vars,
+                                })
+                            }
+                            CandidateKind::TraitImplRecheck { .. }
+                            | CandidateKind::TraitAssumption { .. }
+                            | CandidateKind::NormalizeAssumption { .. }
+                            | CandidateKind::NormalizeImplRecheck { .. } => None,
+                        };
+                        let saw_undecided = deferred.is_none();
+                        self.finish_candidate_unification(
+                            parent,
+                            table,
+                            kind,
+                            assumptions,
+                            saw_undecided,
+                            deferred,
+                        )
                     }
                     NormalizeAnswer::Resolved { ty, .. } => {
                         let updated_candidate =
@@ -2750,6 +3092,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 force_binds_query_var,
                 remaining_goals,
                 assumptions: _,
+                deferred_header,
             } => {
                 let SolverGoal::Trait(pending_query) = rebase.goal() else {
                     unreachable!("NormalizeImplSubgoals only suspends on Trait");
@@ -2803,6 +3146,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     force_binds_query_var,
                     remaining_goals,
                     assumptions: pending_query.assumptions,
+                    deferred_header,
                 };
                 self.continue_normalize_impl_branch(parent, branch)
             }
