@@ -363,13 +363,19 @@ pub fn instantiated_typed_body<'db>(
         let (scope, assumptions) = (env.normalization_scope(db), env.assumptions(db));
         body = body.with_known_params(db, |shape| normalize_ty(db, shape, scope, assumptions));
     }
-    let evidence = instance_evidence(
-        db,
-        body.signature(),
-        key.evidence(db),
-        TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db)),
-    );
-    body.bind_evidence(db, evidence);
+    // Only the assumptions the body's proofs name are proved: an assumption
+    // no proof names is never read.
+    let named = body.named_assumptions(db);
+    if !named.is_empty() {
+        let evidence = instance_evidence(
+            db,
+            body.signature(),
+            key.evidence(db),
+            named,
+            TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db)),
+        );
+        body.bind_evidence(db, evidence);
+    }
     // A body's row provider parameters are the providers its call binds.
     let owner = match key.owner(db) {
         BodyOwner::Closure { def, .. } => (def.body.scope(), Some(def.expr)),

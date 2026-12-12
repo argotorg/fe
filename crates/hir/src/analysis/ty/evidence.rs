@@ -135,6 +135,19 @@ impl<'db> EvidenceId<'db> {
             ),
         }
     }
+
+    /// Pushes each assumption this proof names. Keep in step with `bind`: an
+    /// assumption not listed here is never read.
+    pub(crate) fn collect_assumptions(self, db: &'db dyn HirAnalysisDb, out: &mut Vec<u32>) {
+        match self.data(db) {
+            Evidence::Assumption(index) => out.push(*index),
+            Evidence::Impl { conds, .. } => {
+                for cond in conds {
+                    cond.collect_assumptions(db, out);
+                }
+            }
+        }
+    }
 }
 
 #[salsa::tracked(returns(copy))]
@@ -186,6 +199,14 @@ impl<'db> EvidenceList<'db> {
                 .map(|entry| entry.map(|evidence| evidence.bind(db, bound)))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Pushes each assumption these proofs name. Keep in step with `bind`: an
+    /// assumption not listed here is never read.
+    pub(crate) fn collect_assumptions(self, db: &'db dyn HirAnalysisDb, out: &mut Vec<u32>) {
+        for evidence in self.entries(db).iter().flatten() {
+            evidence.collect_assumptions(db, out);
+        }
     }
 }
 
@@ -620,15 +641,19 @@ pub(crate) fn impl_const_bound_evidence<'db>(
 
 /// The evidence an instance runs with: its key's proofs, `supplied`, of the
 /// assumptions its body is checked under, instantiated as `goals`, with a
-/// proof in `solve_cx` of each closed goal `supplied` gives no closed proof
-/// of. A use leaves its callee's closed goals to the instance, and a proof
-/// of one naming the use's own assumptions names those of a body the
-/// instance does not run in.
+/// proof in `solve_cx` of each closed goal that the body's proofs name (the
+/// indices `named`) and `supplied` gives no closed proof of. A use leaves its
+/// callee's closed goals to the instance, and a proof of one naming the use's
+/// own assumptions names those of a body the instance does not run in. An
+/// assumption no proof names is never read, and proving it could only add a
+/// dependency the body does not have (a type function's arm constants name
+/// none of the declaration's bounds).
 #[salsa::tracked(returns(copy))]
 pub(crate) fn instance_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     goals: PredicateListId<'db>,
     supplied: EvidenceList<'db>,
+    named: Vec<u32>,
     solve_cx: TraitSolveCx<'db>,
 ) -> EvidenceList<'db> {
     EvidenceList::of(
@@ -639,7 +664,10 @@ pub(crate) fn instance_evidence<'db>(
             .enumerate()
             .map(|(index, &goal)| {
                 let supplied = supplied.get(db, index);
-                if is_closed_goal(db, goal) && !supplied.is_some_and(|proof| proof.is_closed(db)) {
+                if named.contains(&(index as u32))
+                    && is_closed_goal(db, goal)
+                    && !supplied.is_some_and(|proof| proof.is_closed(db))
+                {
                     prove(db, solve_cx, goal)
                 } else {
                     supplied

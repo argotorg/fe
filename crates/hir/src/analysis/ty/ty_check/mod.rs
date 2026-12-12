@@ -5304,6 +5304,18 @@ pub enum SemanticExprLowering<'db> {
 
 impl<'db> SemanticExprLowering<'db> {
     /// The callable the expression names: for a sum shape, the core method.
+    pub(super) fn callable(&self) -> &Callable<'db> {
+        match self {
+            Self::Call { callable }
+            | Self::CodeRegionIntrinsic { callable, .. }
+            | Self::ConstIntrinsic { callable, .. }
+            | Self::SumShape {
+                method: callable, ..
+            } => callable,
+        }
+    }
+
+    /// The callable the expression names: for a sum shape, the core method.
     pub(super) fn callable_mut(&mut self) -> &mut Callable<'db> {
         match self {
             Self::Call { callable }
@@ -5313,6 +5325,16 @@ impl<'db> SemanticExprLowering<'db> {
                 method: callable, ..
             } => callable,
         }
+    }
+
+    /// Every callable the expression records.
+    pub(super) fn callables(&self) -> impl Iterator<Item = &Callable<'db>> {
+        match self {
+            Self::SumShape { method, panic, .. } => [Some(method), panic.as_ref()],
+            lowering => [Some(lowering.callable()), None],
+        }
+        .into_iter()
+        .flatten()
     }
 
     /// Every callable the expression records.
@@ -5622,8 +5644,47 @@ impl<'db> TypedBody<'db> {
         Arc::ptr_eq(&self.tables, &other.tables)
     }
 
+    /// The assumptions the body's evidence names, in increasing order, each
+    /// once: those `bind_evidence` replaces. Keep in step with
+    /// `bind_evidence`: an assumption not listed here is never read.
+    pub(crate) fn named_assumptions(&self, db: &'db dyn HirAnalysisDb) -> Vec<u32> {
+        let tables = &self.tables;
+        let mut named = Vec::new();
+        for callable in tables
+            .semantic_expr_lowering
+            .values()
+            .flat_map(SemanticExprLowering::callables)
+        {
+            callable.collect_assumptions(db, &mut named);
+        }
+        for plan in tables.for_loop_plans.values().flatten() {
+            for call in &plan.calls {
+                call.callable.collect_assumptions(db, &mut named);
+            }
+        }
+        for const_ref in tables.const_refs.values().flatten() {
+            if let ConstRef::TraitConst {
+                evidence,
+                bound_evidence,
+                ..
+            } = const_ref
+            {
+                if let Some(evidence) = evidence {
+                    evidence.collect_assumptions(db, &mut named);
+                }
+                if let Some(bound_evidence) = bound_evidence {
+                    bound_evidence.collect_assumptions(db, &mut named);
+                }
+            }
+        }
+        named.sort_unstable();
+        named.dedup();
+        named
+    }
+
     /// Replaces the assumptions the body's evidence names with `bound`'s
-    /// proofs of them: an instance's own.
+    /// proofs of them: an instance's own. Keep in step with
+    /// `named_assumptions`: an assumption not listed there is never read.
     pub(crate) fn bind_evidence(&mut self, db: &'db dyn HirAnalysisDb, bound: EvidenceList<'db>) {
         if bound.entries(db).is_empty() {
             return;

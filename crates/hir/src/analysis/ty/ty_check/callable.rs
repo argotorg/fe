@@ -587,6 +587,17 @@ impl<'db> Callable<'db> {
         self.bound_evidence
     }
 
+    /// Pushes each assumption this call's evidence names. Keep in step with
+    /// `bind_evidence`: an assumption not listed here is never read.
+    pub(super) fn collect_assumptions(&self, db: &'db dyn HirAnalysisDb, out: &mut Vec<u32>) {
+        if let Some(evidence) = self.evidence {
+            evidence.collect_assumptions(db, out);
+        }
+        if let Some(bound_evidence) = self.bound_evidence {
+            bound_evidence.collect_assumptions(db, out);
+        }
+    }
+
     /// Replaces the assumptions this call's evidence names, its caller's,
     /// with `bound`'s proofs of them.
     pub(super) fn bind_evidence(&mut self, db: &'db dyn HirAnalysisDb, bound: EvidenceList<'db>) {
