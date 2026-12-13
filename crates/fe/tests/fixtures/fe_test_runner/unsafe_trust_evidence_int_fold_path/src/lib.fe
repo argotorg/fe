@@ -1,0 +1,4 @@
+pub fn f() -> usize {
+    let a: [u8; l::NAMED + 0] = [0; 7]
+    a.len()
+}

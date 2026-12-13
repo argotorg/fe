@@ -1836,7 +1836,7 @@ fn eval_int_expr<'db>(
                 .ok_or(ConstIntError::NotIntExpr)?,
                 _ => return Err(ConstIntError::NotIntExpr),
             };
-            let Some(value) = const_ty.evaluate(db, None).integer_value(db) else {
+            let Some(value) = const_ty.evaluate_into(db, evidence, None).integer_value(db) else {
                 return Err(ConstIntError::NotIntExpr);
             };
             wrap_int(db, expected.unwrap_or_else(|| TyId::u256(db)), value)

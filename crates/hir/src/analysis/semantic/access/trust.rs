@@ -419,6 +419,15 @@ pub(crate) fn const_selection_reliance<'db>(
         return PackageEvidence::default();
     }
     let ConstTyData::UnEvaluated { body, ty, .. } = selected.data(db) else {
+        // A selected constant that is already a value is one of the compiler's
+        // own codec constants (`sol_codec_bits`), written in an embedded library.
+        debug_assert!(
+            matches!(
+                selected.data(db),
+                ConstTyData::Value(_) | ConstTyData::Description(_) | ConstTyData::Invalid(_)
+            ),
+            "a selected constant is unevaluated, a value or invalid"
+        );
         return PackageEvidence::default();
     };
     let user = BodyOwner::AnonConstBody {

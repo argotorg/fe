@@ -5533,6 +5533,8 @@ fn test_cli_check_judges_what_compile_time_evaluation_used() {
     let denied: &[(&str, Option<usize>)] = &[
         // A constant read in a body, and an inherent associated constant.
         ("named_read", Some(1)),
+        // A constant folded inside integer arithmetic.
+        ("int_fold_path", None),
         ("inherent_const_read", None),
         // Constants written in types and arguments.
         ("type_level", None),
@@ -7554,4 +7556,95 @@ fn test_cli_build_payable_return_abi() {
         deposit["outputs"],
         serde_json::json!([{"name": "", "type": "uint256"}])
     );
+}
+
+/// Programs that read an associated constant folded inside arithmetic, receive
+/// a message whose selector evaluates nothing from `u`, and create a contract
+/// whose slot does: each is refused or accepted by what it evaluates, and
+/// every program is accepted with the permission for `u`.
+#[test]
+fn test_cli_check_judges_selection_arithmetic_selectors_and_slots() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw_len() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw_len() } }\n\
+         unsafe const fn raw_u256() -> u256 { 9 }\n\
+         pub const fn peek_u256() -> u256 { unsafe { raw_u256() } }\n",
+    );
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "pub trait Tr { type A\n fn get() -> usize }\n\
+         pub struct S {}\n\
+         impl Tr for S { type A = [u8; u::peek()]\n fn get() -> usize { 1 } }\n\
+         pub fn needs<T: Tr>() -> usize { 1 }\n\
+         pub trait HasN { const N: usize }\n\
+         pub struct S2 {}\n\
+         impl HasN for S2 { const N: usize = u::peek() }\n\
+         pub msg OkM {\n    #[selector = 0x11111111]\n    Ping -> u256,\n}\n\
+         pub contract SlotC {\n    #[slot(u::peek_u256())]\n    mut x: u256,\n    init() {}\n}\n",
+    );
+
+    // (name, program, refused without the permission for `u`)
+    let programs: &[(&str, &str, bool)] = &[
+        (
+            "p1_trait_const_in_arithmetic",
+            "pub fn f() -> usize {\n    let a: [u8; <mid::S2 as mid::HasN>::N + 0] = [0; 4]\n    a.len()\n}\n",
+            true,
+        ),
+        (
+            "p4_selector_without_unsafe",
+            "pub contract App {\n    recv mid::OkM { Ping -> u256 { 1 } }\n}\n",
+            false,
+        ),
+        (
+            "p5_create_a_contract_with_an_unsafe_slot",
+            "use std::evm::{Evm, Wei}\n\
+             #[test]\nfn deploy() uses (evm: mut Evm) {\n    let _ = evm.create2<mid::SlotC>(value: Wei::zero(), args: (), salt: 0)\n}\n",
+            true,
+        ),
+    ];
+    for (name, src, refused) in programs {
+        for granted in [false, true] {
+            let u = if granted {
+                "u = { path = \"../u\", allow_unsafe = true }"
+            } else {
+                "u = { path = \"../u\" }"
+            };
+            let app = format!("{name}{}", if granted { "_granted" } else { "" });
+            write_file(
+                &format!("{app}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{app}\"\nversion = \"0.1.0\"\n[dependencies]\n{u}\nmid = {{ path = \"../mid\" }}\n"
+                ),
+            );
+            write_file(&format!("{app}/src/lib.fe"), src);
+            let (out, rc) = run_fe_main(&["check", root.join(&app).to_str().unwrap()]);
+            if *refused && !granted {
+                assert_ne!(rc, 0, "{name}: expected a trust error:\n{out}");
+                assert!(
+                    out.contains("reaches unsafe code in `u`, which is not allowed to use it"),
+                    "{name}: unexpected diagnostics:\n{out}"
+                );
+            } else {
+                assert_eq!(
+                    rc, 0,
+                    "{name} (granted: {granted}): expected acceptance:\n{out}"
+                );
+            }
+        }
+    }
 }
