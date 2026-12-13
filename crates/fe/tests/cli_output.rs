@@ -5914,11 +5914,7 @@ fn test_cli_check_does_not_evaluate_a_constant_that_names_a_parameter_where_it_i
 ///   `app_lone_struct_field`, `app_inherent_const_ty`);
 /// - through a constant written in the associated type of a generic impl
 ///   (`app_root_param_assoc_ty`).
-const TRUST_OPEN_GAPS: &[&str] = &[
-    "app_sol_compat",
-    "app_lane_codec_bits",
-    "app_root_param_assoc_ty",
-];
+const TRUST_OPEN_GAPS: &[&str] = &["app_sol_compat", "app_root_param_assoc_ty"];
 
 #[test]
 fn test_cli_check_follows_expr_generic_dep_slot_and_selector_constants() {

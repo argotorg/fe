@@ -287,12 +287,45 @@ pub struct StateIndexLanes<'db> {
     pub bits: u16,
 }
 
-#[salsa::tracked(returns(copy))]
+/// The lanes of a collection, with the unsafe code that finding them used:
+/// the `LaneCodec` selected for its codec and entry, and the evaluation of that
+/// codec's `BITS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub struct StateIndexLanesEvaluated<'db> {
+    pub lanes: Option<StateIndexLanes<'db>>,
+    pub evidence: crate::analysis::semantic::PackageEvidence<'db>,
+}
+
 pub fn state_index_lanes<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     collection_ty: TyId<'db>,
+) -> Option<StateIndexLanes<'db>> {
+    state_index_lanes_evaluated(db, scope, assumptions, collection_ty).lanes
+}
+
+#[salsa::tracked(returns(copy))]
+pub fn state_index_lanes_evaluated<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    collection_ty: TyId<'db>,
+) -> StateIndexLanesEvaluated<'db> {
+    let mut evidence = crate::analysis::semantic::EvidenceBuilder::default();
+    let lanes = state_index_lanes_into(db, scope, assumptions, collection_ty, &mut evidence);
+    StateIndexLanesEvaluated {
+        lanes,
+        evidence: evidence.finish(db),
+    }
+}
+
+fn state_index_lanes_into<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    collection_ty: TyId<'db>,
+    evidence: &mut crate::analysis::semantic::EvidenceBuilder<'db>,
 ) -> Option<StateIndexLanes<'db>> {
     let state_index = resolve_core_trait(db, scope, &["ops", "StateIndex"])?;
     let inst = TraitInstId::new_simple(db, state_index, vec![collection_ty]);
@@ -308,21 +341,23 @@ pub fn state_index_lanes<'db>(
     }
     let lane_codec = resolve_core_trait(db, scope, &["ops", "LaneCodec"])?;
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
-    let Selection::Unique(resolved) = resolve_trait_impl_instance(
-        db,
-        solve_cx,
-        TraitInstId::new_simple(db, lane_codec, vec![codec, entry]),
-    ) else {
+    let lane_inst = TraitInstId::new_simple(db, lane_codec, vec![codec, entry]);
+    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, lane_inst) else {
         return None;
     };
-    let bits = super::const_ty::const_ty_from_resolved_trait_const(
+    let selected = super::const_ty::const_ty_from_resolved_trait_const(
         db,
         solve_cx,
         resolved,
         IdentId::new(db, "BITS".to_string()),
-    )?
-    .evaluate(db, Some(TyId::u256(db)))
-    .integer_value(db)?;
+    )?;
+    evidence.union(
+        db,
+        crate::analysis::semantic::const_selection_reliance(db, solve_cx, &[lane_inst], selected),
+    );
+    let evaluated = selected.evaluate_with_evidence(db, Some(TyId::u256(db)));
+    evidence.union(db, evaluated.evidence);
+    let bits = evaluated.value.integer_value(db)?;
     let bits = u16::try_from(bits).ok()?;
     (bits > 0 && bits <= 128).then_some(StateIndexLanes { codec, bits })
 }

@@ -1581,6 +1581,20 @@ impl<'db> SemanticInstance<'db> {
         )
     }
 
+    /// `state_index_lanes`, with the unsafe code that finding the lanes used.
+    pub fn state_index_lanes_evaluated(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+    ) -> crate::analysis::ty::provider::StateIndexLanesEvaluated<'db> {
+        crate::analysis::ty::provider::state_index_lanes_evaluated(
+            db,
+            self.normalization_scope(db),
+            self.assumptions(db),
+            self.normalized_ty(db, ty),
+        )
+    }
+
     /// The key and element types of `ty` when its elements are places
     /// (`core::ops::StateIndex`), in this instance.
     #[salsa::tracked(returns(copy))]

@@ -640,6 +640,21 @@ fn collect_semantic_access_with_blocked<'db>(
                 );
             }
         }
+        // The lanes of a collection it indexes are found by evaluating the
+        // codec's `BITS`.
+        if let Some(trust) = trust.as_ref().filter(|_| !compile_time) {
+            for (origin, evidence) in lane_codec_entries(db, instance) {
+                let requesting = call
+                    .clone()
+                    .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
+                diags.extend(
+                    trust
+                        .judge_evidence(db, evidence, requesting, &mut seen_untrusted)
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
+            }
+        }
         match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { warnings, .. } => {
                 if own.contains(&instance) {
@@ -707,6 +722,48 @@ fn collect_semantic_access_with_blocked<'db>(
         }
     }
     diags
+}
+
+/// The unsafe code that finding the lanes of each collection an instance
+/// indexes used (`LaneCodec::BITS`), each with the indexing statement.
+fn lane_codec_entries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+    let SemanticBodyAdmission::Ready(admitted) = semantic_body_admission(db, instance) else {
+        return Vec::new();
+    };
+    let body = admitted.body(db);
+    let mut found = Vec::new();
+    for statement in body.blocks.iter().flat_map(|block| &block.statements) {
+        let mut visit = |place: &NPlace<'db>| {
+            for (idx, projection) in place.path.iter().enumerate() {
+                let NDataProjection::Entry(_) = projection else {
+                    continue;
+                };
+                let Some(collection) = body.place_prefix_ty(db, place, idx) else {
+                    continue;
+                };
+                let evidence = instance
+                    .state_index_lanes_evaluated(db, collection)
+                    .evidence;
+                if !evidence.is_empty() {
+                    found.push((statement.origin, evidence));
+                }
+            }
+        };
+        match &statement.kind {
+            NStatementKind::Define { expr, .. } => expr.for_each_place_operand(&mut visit),
+            NStatementKind::Store { destination, .. } => visit(destination),
+            NStatementKind::Drop {
+                target: NDropTarget::Place(place),
+            } => visit(place),
+            NStatementKind::Drop { .. }
+            | NStatementKind::End { .. }
+            | NStatementKind::CheckIndex { .. } => {}
+        }
+    }
+    found
 }
 
 /// What a drop of `target` is attributed to: the statement, or for a drop at
