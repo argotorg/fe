@@ -216,16 +216,26 @@ pub(crate) fn instance_ctfe_evidence<'db>(
             }
         }
     }
-    // What its typing evaluated, and the constants written in the types it
-    // uses, which evaluation runs where the types are used.
+    found.extend(
+        lowering_entries(db, instance)
+            .into_iter()
+            .map(|(origin, evidence)| (origin, evidence, None)),
+    );
+    found
+}
+
+/// The evaluations made while typing `instance`'s body and lowering the types
+/// it uses, each with the place that asked for the value: what its typing
+/// evaluated, and the constants written in the types it uses, which
+/// evaluation runs where the types are used.
+fn lowering_entries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+    let mut found = Vec::new();
     let key = instance.key(db);
     let typed_body = key.typed_body(db);
-    found.extend(
-        typed_body
-            .ctfe_evidence()
-            .iter()
-            .map(|&(origin, evidence)| (origin, evidence, None)),
-    );
+    found.extend(typed_body.ctfe_evidence().iter().copied());
     let origin = SemOrigin::Body(key.owner(db));
     for written in written_consts_of(db, key, typed_body) {
         let TyData::ConstTy(const_ty) = written.data(db) else {
@@ -233,10 +243,38 @@ pub(crate) fn instance_ctfe_evidence<'db>(
         };
         let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
         if is_evaluated(db, evaluated.value) && !evaluated.evidence.is_empty() {
-            found.push((origin, evaluated.evidence, None));
+            found.push((origin, evaluated.evidence));
         }
     }
     found
+}
+
+/// The unsafe code used by the evaluations made while typing `instance`'s
+/// body and lowering the types it uses (`lowering_entries`). Running the
+/// instance runs these evaluations' results, so entering it during evaluation
+/// adds their evidence. Evaluating such a value can reach the instance again;
+/// the cycle starts from nothing.
+#[salsa::tracked(returns(copy), cycle_initial = instance_lowering_evidence_cycle_initial)]
+pub(crate) fn instance_lowering_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+        return PackageEvidence::default();
+    }
+    let mut used = EvidenceBuilder::default();
+    for (_, evidence) in lowering_entries(db, instance) {
+        used.union(db, evidence);
+    }
+    used.finish(db)
+}
+
+fn instance_lowering_evidence_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    PackageEvidence::default()
 }
 
 /// Whether evaluating a constant finished with a value, rather than leaving
