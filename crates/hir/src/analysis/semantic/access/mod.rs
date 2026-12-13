@@ -55,9 +55,9 @@ use crate::{
             drop_glue::{adt_drop_impl, ty_has_drop_glue},
             provider::AddressSpace,
             ty_check::{
-                BodyOwner, ReturnProjectionStep, declaration_const_evaluations,
-                declaration_evaluation_evidence, declared_requirement_evidence,
-                written_type_consts,
+                BodyOwner, ReturnProjectionStep, contract_selector_evaluations,
+                declaration_const_evaluations, declaration_evaluation_evidence,
+                declared_requirement_evidence, written_type_consts,
             },
             ty_def::TyData,
         },
@@ -495,6 +495,7 @@ fn collect_semantic_access_with_blocked<'db>(
     let mut seen = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
+    let mut seen_contracts = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
     // What the checks of the module's own declarations evaluate is judged where
     // the declaration is: the values of constants, assertions, defaults and
@@ -585,6 +586,38 @@ fn collect_semantic_access_with_blocked<'db>(
                         }));
                     }
                 }
+            }
+        }
+        // A contract of another package that this module's code receives
+        // messages for, or creates, is checked and built for this package: what
+        // its declaration evaluates (its slots, the selectors of the variants it
+        // receives) is judged where it is reached, the first time.
+        if let Some(trust) = trust.as_ref().filter(|_| !compile_time)
+            && let BodyOwner::ContractInit { contract }
+            | BodyOwner::ContractRecvArm { contract, .. } = owner
+            && contract.top_mod(db).ingot(db) != top_mod.ingot(db)
+            && seen_contracts.insert(contract)
+        {
+            let requesting = call.clone().unwrap_or_else(|| body_span(owner));
+            let evaluations = declaration_const_evaluations(db, ItemKind::Contract(contract))
+                .into_iter()
+                .chain(
+                    contract_selector_evaluations(db, contract)
+                        .into_iter()
+                        .map(|(_, evaluation)| evaluation),
+                );
+            for evaluation in evaluations {
+                diags.extend(
+                    trust
+                        .judge_evidence(
+                            db,
+                            declaration_evaluation_evidence(db, evaluation),
+                            requesting.clone(),
+                            &mut seen_untrusted,
+                        )
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
             }
         }
         // The constants it names run at compile time, wherever its code

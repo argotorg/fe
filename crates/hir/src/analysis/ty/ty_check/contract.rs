@@ -787,13 +787,13 @@ fn check_handler_conflict<'db>(
     }
 }
 
-/// Evaluates a msg variant's `SELECTOR` associated const via CTFE.
-pub(crate) fn eval_msg_variant_selector<'db>(
+/// The implementation of `MsgVariant` for `variant_ty`, looked for in the
+/// scope's ingot and then in the variant's own.
+pub(crate) fn msg_variant_hir_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     variant_ty: TyId<'db>,
     scope: ScopeId<'db>,
-    diags: &mut Vec<FuncBodyDiag<'db>>,
-) -> Option<u32> {
+) -> Option<crate::hir_def::ImplTrait<'db>> {
     let msg_variant_trait = resolve_core_trait(db, scope, &["message", "MsgVariant"])?;
 
     let canonical_ty = Canonical::new(db, variant_ty);
@@ -808,10 +808,18 @@ pub(crate) fn eval_msg_variant_selector<'db>(
             .find(|impl_| impl_.trait_def(db) == msg_variant_trait)
             .copied()
     })?;
+    Some(impl_.hir_impl_trait(db))
+}
 
+/// The body of a msg variant's `SELECTOR` value: the one lookup that the
+/// selector's evaluation, its dispatch and its trust check share.
+pub(crate) fn msg_variant_selector_body<'db>(
+    db: &'db dyn HirAnalysisDb,
+    variant_ty: TyId<'db>,
+    scope: ScopeId<'db>,
+) -> Option<Body<'db>> {
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
-    let selector_const = impl_
-        .hir_impl_trait(db)
+    let selector_const = msg_variant_hir_impl(db, variant_ty, scope)?
         .hir_consts(db)
         .iter()
         .find(|c| c.name.to_opt() == Some(selector_name))?;
@@ -823,7 +831,54 @@ pub(crate) fn eval_msg_variant_selector<'db>(
     ) {
         return None;
     }
+    Some(body)
+}
 
+/// The selector evaluations of the variants the arms of `contract` receive,
+/// each with the ingot that wrote the variant.
+pub(crate) fn contract_selector_evaluations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    contract: Contract<'db>,
+) -> Vec<(common::ingot::Ingot<'db>, super::DeclarationEvaluation<'db>)> {
+    let mut seen = FxHashSet::<TyId<'db>>::default();
+    let mut found = Vec::new();
+    for (idx, recv) in contract.recvs(db).data(db).iter().enumerate() {
+        for arm_idx in 0..recv.arms.data(db).len() {
+            let Some(variant) =
+                recv_arm_resolution(db, contract, idx as u32, arm_idx as u32).variant
+            else {
+                continue;
+            };
+            if !seen.insert(variant.ty) {
+                continue;
+            }
+            let Some(body) = msg_variant_selector_body(db, variant.ty, contract.scope()) else {
+                continue;
+            };
+            let Some(ingot) = variant.ty.ingot(db) else {
+                continue;
+            };
+            found.push((
+                ingot,
+                super::DeclarationEvaluation {
+                    body,
+                    expected: TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::U32))),
+                    policy: crate::analysis::semantic::ConstUsePolicy::RequireValue,
+                },
+            ));
+        }
+    }
+    found
+}
+
+/// Evaluates a msg variant's `SELECTOR` associated const via CTFE.
+pub(crate) fn eval_msg_variant_selector<'db>(
+    db: &'db dyn HirAnalysisDb,
+    variant_ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    diags: &mut Vec<FuncBodyDiag<'db>>,
+) -> Option<u32> {
+    let body = msg_variant_selector_body(db, variant_ty, scope)?;
     let expected_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::U32)));
     let result = super::check_anon_const_body(db, body, expected_ty);
     diags.extend(result.0.clone());

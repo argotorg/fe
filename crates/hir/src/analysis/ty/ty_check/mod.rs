@@ -26,7 +26,8 @@ pub use self::contract::{
     recv_arm_resolution, recv_msg,
 };
 pub(crate) use self::contract::{
-    contract_field_slot, contract_slot_bodies, eval_msg_variant_selector,
+    contract_field_slot, contract_selector_evaluations, contract_slot_bodies,
+    eval_msg_variant_selector, msg_variant_hir_impl,
 };
 pub(crate) use self::env::{func_declared_bounds, func_signature};
 pub use self::path::RecordLike;
@@ -1572,6 +1573,31 @@ pub(crate) fn declaration_const_evaluations<'db>(
                 .filter(|evaluation| well_typed(evaluation)),
         ),
         ItemKind::ImplTrait(impl_trait) => {
+            // The `SELECTOR` of a variant that a `msg` desugars into.
+            if matches!(
+                impl_trait.origin(db),
+                crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Msg(_))
+            ) {
+                let selector_name = IdentId::new(db, "SELECTOR".to_string());
+                found.extend(
+                    impl_trait
+                        .hir_consts(db)
+                        .iter()
+                        .find(|c| c.name.to_opt() == Some(selector_name))
+                        .and_then(|c| c.value.to_opt())
+                        .map(|body| DeclarationEvaluation {
+                            body,
+                            expected: TyId::new(
+                                db,
+                                TyData::TyBase(TyBase::Prim(
+                                    crate::analysis::ty::ty_def::PrimTy::U32,
+                                )),
+                            ),
+                            policy: ConstUsePolicy::RequireValue,
+                        })
+                        .filter(|evaluation| well_typed(evaluation)),
+                );
+            }
             if let Some(consts) = impl_trait_const_bodies(db, impl_trait) {
                 found.extend(
                     consts
@@ -1596,15 +1622,28 @@ pub(crate) fn declaration_const_evaluations<'db>(
                 })
                 .filter(|evaluation| well_typed(evaluation)),
         ),
-        ItemKind::Contract(contract) => found.extend(
-            contract_slot_bodies(db, contract)
-                .map(|body| DeclarationEvaluation {
-                    body,
-                    expected: TyId::u256(db),
-                    policy: ConstUsePolicy::RequireValue,
-                })
-                .filter(|evaluation| well_typed(evaluation)),
-        ),
+        ItemKind::Contract(contract) => {
+            found.extend(
+                contract_slot_bodies(db, contract)
+                    .map(|body| DeclarationEvaluation {
+                        body,
+                        expected: TyId::u256(db),
+                        policy: ConstUsePolicy::RequireValue,
+                    })
+                    .filter(|evaluation| well_typed(evaluation)),
+            );
+            // A variant written in another package is evaluated by the check
+            // of the contract that receives it; the package's own variants
+            // are judged where its `msg` declares them.
+            let own = contract.top_mod(db).ingot(db);
+            found.extend(
+                contract_selector_evaluations(db, contract)
+                    .into_iter()
+                    .filter(|(ingot, _)| *ingot != own)
+                    .map(|(_, evaluation)| evaluation)
+                    .filter(|evaluation| well_typed(evaluation)),
+            );
+        }
         _ => {}
     }
     if let Some(owner) = GenericParamOwner::from_item_opt(item) {

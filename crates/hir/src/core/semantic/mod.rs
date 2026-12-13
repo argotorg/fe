@@ -2820,33 +2820,11 @@ pub(crate) fn get_variant_selector_info<'db>(
     use crate::analysis::semantic::{
         EvalOutcome, GenericSubst, SemConstScalar, SemConstValue, eval_body_owner_const,
     };
-    use crate::analysis::ty::{
-        canonical::Canonical,
-        corelib::resolve_core_trait,
-        trait_def::impls_for_ty,
-        ty_def::{PrimTy, TyBase, TyData},
-    };
+    use crate::analysis::ty::ty_def::{PrimTy, TyBase, TyData};
     use num_traits::ToPrimitive;
 
-    let Some(msg_variant_trait) = resolve_core_trait(db, scope, &["message", "MsgVariant"]) else {
-        return VariantSelectorInfo {
-            value: None,
-            signature: None,
-        };
-    };
-    let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
-    ];
-
-    let Some(impl_) = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
-            .iter()
-            .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
-            .copied()
-    }) else {
+    let Some(hir_impl) = crate::analysis::ty::ty_check::msg_variant_hir_impl(db, variant_ty, scope)
+    else {
         return VariantSelectorInfo {
             value: None,
             signature: None,
@@ -2854,7 +2832,6 @@ pub(crate) fn get_variant_selector_info<'db>(
     };
 
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
-    let hir_impl = impl_.hir_impl_trait(db);
     let Some(selector_const) = hir_impl
         .hir_consts(db)
         .iter()
