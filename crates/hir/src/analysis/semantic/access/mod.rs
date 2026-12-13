@@ -788,6 +788,15 @@ fn contract_bodies<'db>(
     iter::once(BodyOwner::ContractInit { contract }).chain(arms)
 }
 
+/// What an instance generates: the callees its statements stand for, and the
+/// unsafe code that finding the lanes of each collection it indexes used
+/// (`LaneCodec::BITS`), each with the indexing statement.
+#[derive(Default)]
+struct GeneratedCallees<'db> {
+    callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
+    lanes: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
+}
+
 /// The instances the compiler runs for `instance` that no semantic call site
 /// records, each with the statement or body that makes it run:
 /// - for each entry of a place it names, the collection's
@@ -804,15 +813,6 @@ fn contract_bodies<'db>(
 /// - the bodies of a contract whose code it embeds to create it: a
 ///   high-level contract's, named by a `Contract` metadata builtin's type
 ///   argument, or a manual contract root named by a code region.
-/// What an instance generates: the callees its statements stand for, and the
-/// unsafe code that finding the lanes of each collection it indexes used
-/// (`LaneCodec::BITS`), each with the indexing statement.
-#[derive(Default)]
-struct GeneratedCallees<'db> {
-    callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
-    lanes: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
-}
-
 fn generated_callees<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,

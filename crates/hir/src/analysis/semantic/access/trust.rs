@@ -820,6 +820,8 @@ fn declared_members<'db>(
 struct Reads<'db> {
     consts: Vec<WrittenConst<'db>>,
     evidence: Vec<PackageEvidence<'db>>,
+    /// The projections read, each once.
+    visited: FxHashSet<(TraitInstId<'db>, IdentId<'db>)>,
 }
 
 /// The constants written in the associated types that `instance`'s code
@@ -837,10 +839,9 @@ fn projected_assoc_ty_reads<'db>(
 ) -> Reads<'db> {
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
     let mut found = Reads::default();
-    let mut visited = FxHashSet::default();
     for &(goal, name) in typed_body.path_trust_goals() {
         if let Some(name) = name {
-            read_projection(db, solve_cx, goal, name, &mut visited, &mut found);
+            read_projection(db, solve_cx, goal, name, &mut found);
         }
     }
     let args = key.subst(db).generic_args(db);
@@ -848,7 +849,7 @@ fn projected_assoc_ty_reads<'db>(
     for item in items {
         let projected = written_type_projected(db, item, declared_members(db, key.owner(db), item));
         for (goal, name) in substitute_projected(db, projected, param_owner, args) {
-            read_projection(db, solve_cx, goal, name, &mut visited, &mut found);
+            read_projection(db, solve_cx, goal, name, &mut found);
         }
     }
     // The arm of a `recv` receives a variant, and its check reads the variant's
@@ -869,7 +870,6 @@ fn projected_assoc_ty_reads<'db>(
             None,
             IdentId::new(db, "Return".to_string()),
             &[],
-            &mut visited,
             &mut found,
         );
     }
@@ -902,10 +902,10 @@ fn read_projection<'db>(
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
     name: IdentId<'db>,
-    visited: &mut FxHashSet<(TraitInstId<'db>, IdentId<'db>)>,
     found: &mut Reads<'db>,
 ) {
-    if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !visited.insert((goal, name)) {
+    if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !found.visited.insert((goal, name))
+    {
         return;
     }
     let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal) else {
@@ -919,7 +919,6 @@ fn read_projection<'db>(
             Some(resolved.trait_inst()),
             name,
             resolved.impl_args(db),
-            visited,
             found,
         );
     }
@@ -935,7 +934,6 @@ fn read_assoc_ty<'db>(
     trait_inst: Option<TraitInstId<'db>>,
     name: IdentId<'db>,
     impl_args: &[TyId<'db>],
-    visited: &mut FxHashSet<(TraitInstId<'db>, IdentId<'db>)>,
     found: &mut Reads<'db>,
 ) {
     let (item, owner, args, member) = match implementation
@@ -987,7 +985,7 @@ fn read_assoc_ty<'db>(
         args,
     );
     for (goal, nested_name) in nested {
-        read_projection(db, solve_cx, goal, nested_name, visited, found);
+        read_projection(db, solve_cx, goal, nested_name, found);
     }
 }
 
