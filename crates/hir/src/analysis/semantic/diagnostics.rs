@@ -20,7 +20,7 @@ use crate::{
         ty::ty_check::{BodyOwner, SmirLoweringIssue},
     },
     hir_def::{Body, ExprId, ItemKind, Partial},
-    span::LazySpan,
+    span::{DynLazySpan, LazySpan},
 };
 
 pub(crate) fn operand_origin<'db>(operand: NOperand, fallback: SemOrigin<'db>) -> SemOrigin<'db> {
@@ -271,6 +271,7 @@ impl<'db> SemanticDiagnosticSpan<'db> {
             }
             Self::HirExpr { body, expr } => expr.span(body).resolve(db),
             Self::Item(item) => item.span().resolve(db),
+            Self::Written(ref span) => span.resolve(db),
         }
     }
 }
@@ -380,6 +381,9 @@ pub enum SemanticDiagnosticSpan<'db> {
     },
     /// An item, for what its declaration asks the compiler to evaluate.
     Item(ItemKind<'db>),
+    /// A type written in a declaration: where a requirement of the type is
+    /// checked.
+    Written(DynLazySpan<'db>),
 }
 
 #[salsa::interned]

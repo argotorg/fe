@@ -2438,15 +2438,16 @@ fn written_type_check<'db>(
 pub(crate) fn declared_requirement_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
-) -> PackageEvidence<'db> {
-    written_type_check_query(db, WrittenTypeRegion::new(db, item)).evidence
+) -> &'db [(DynLazySpan<'db>, PackageEvidence<'db>)] {
+    &written_type_check_query(db, WrittenTypeRegion::new(db, item)).evidence
 }
 
 /// The requirement check of the types written in an item.
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 struct WrittenTypeCheck<'db> {
     diags: Vec<FuncBodyDiag<'db>>,
-    evidence: PackageEvidence<'db>,
+    /// The evidence of each written type, with the span of the type.
+    evidence: Vec<(DynLazySpan<'db>, PackageEvidence<'db>)>,
 }
 
 #[salsa::tracked(returns(ref))]
@@ -2459,10 +2460,12 @@ fn written_type_check_query<'db>(
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enclosing_item(db, scope)))
     };
     let mut diags = Vec::new();
-    let mut used = EvidenceBuilder::default();
+    let mut evidence = Vec::new();
     // The failing application each entry reported, if any.
     let mut reported: Vec<Option<TyId<'db>>> = Vec::with_capacity(entries.len());
     for entry in entries {
+        let mut used = EvidenceBuilder::default();
+        let mut span = None;
         // A use of an alias meets the bounds of its parameters, as a use of a
         // struct does (`written_bound_failures`). Its requirements are checked
         // once they hold.
@@ -2472,13 +2475,15 @@ fn written_type_check_query<'db>(
                 for &(body, expected) in bodies {
                     let check = anon_const_position_check(db, body, expected);
                     diags.extend(check.diags);
-                    for (_, evidence) in check.evidence {
-                        used.union(db, evidence);
+                    for (_, found) in check.evidence {
+                        used.union(db, found);
                     }
+                    span = Some(body.span().into());
                 }
                 None
             }
             WrittenEntry::Type(written) => {
+                span = Some(written.span.clone());
                 let has_unmet_bound = !written.requirements.bounds.is_empty()
                     && !check_goals_wf(db, solve_cx(written.scope), &written.requirements.bounds)
                         .is_wf();
@@ -2523,11 +2528,14 @@ fn written_type_check_query<'db>(
             }
         };
         reported.push(report);
+        let found = used.finish(db);
+        if let Some(span) = span
+            && !found.is_empty()
+        {
+            evidence.push((span, found));
+        }
     }
-    WrittenTypeCheck {
-        diags,
-        evidence: used.finish(db),
-    }
+    WrittenTypeCheck { diags, evidence }
 }
 
 /// The bounds of the types written in an item outside its bodies.

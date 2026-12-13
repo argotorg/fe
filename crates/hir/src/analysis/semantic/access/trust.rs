@@ -219,11 +219,7 @@ pub(crate) fn instance_ctfe_evidence<'db>(
             }
         }
     }
-    found.extend(
-        lowering_entries(db, instance)
-            .into_iter()
-            .map(|(origin, evidence)| (origin, evidence, None)),
-    );
+    found.extend(lowering_entries(db, instance));
     found
 }
 
@@ -234,19 +230,36 @@ pub(crate) fn instance_ctfe_evidence<'db>(
 fn lowering_entries<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>, Option<Ingot<'db>>)> {
     let mut found = Vec::new();
     let key = instance.key(db);
     let typed_body = key.typed_body(db);
-    found.extend(typed_body.ctfe_evidence().iter().copied());
+    found.extend(
+        typed_body
+            .ctfe_evidence()
+            .iter()
+            .map(|&(origin, evidence)| (origin, evidence, None)),
+    );
     let origin = SemOrigin::Body(key.owner(db));
     // The evaluations that discharging the requirements of the body and of
     // the types it uses made.
-    found.extend(body_requirement_evidence(db, key.owner(db)).iter().copied());
+    found.extend(
+        body_requirement_evidence(db, key.owner(db))
+            .iter()
+            .map(|&(origin, evidence)| (origin, evidence, None)),
+    );
     for item in written_sources(db, key.owner(db)).1 {
-        let evidence = declared_requirement_evidence(db, item);
+        let mut used = EvidenceBuilder::default();
+        for &(_, evidence) in declared_requirement_evidence(db, item) {
+            used.union(db, evidence);
+        }
+        let evidence = used.finish(db);
         if !evidence.is_empty() {
-            found.push((origin, evidence));
+            // The types written in a declaration, or inside a body, are judged
+            // where they are written. The walk leaves these entries out for the
+            // checked package, which judges them from its own items.
+            let declared_in = Some(item.top_mod(db).ingot(db));
+            found.push((origin, evidence, declared_in));
         }
     }
     for written in written_consts_of(db, key, typed_body) {
@@ -255,7 +268,7 @@ fn lowering_entries<'db>(
         };
         let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
         if is_evaluated(db, evaluated.value) && !evaluated.evidence.is_empty() {
-            found.push((origin, evaluated.evidence));
+            found.push((origin, evaluated.evidence, None));
         }
     }
     found
@@ -275,7 +288,7 @@ pub(crate) fn instance_lowering_evidence<'db>(
         return PackageEvidence::default();
     }
     let mut used = EvidenceBuilder::default();
-    for (_, evidence) in lowering_entries(db, instance) {
+    for (_, evidence, _) in lowering_entries(db, instance) {
         used.union(db, evidence);
     }
     used.finish(db)

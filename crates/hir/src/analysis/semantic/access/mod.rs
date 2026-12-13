@@ -519,17 +519,20 @@ fn collect_semantic_access_with_blocked<'db>(
                         .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
                 );
             }
-            diags.extend(
-                trust
-                    .judge_evidence(
-                        db,
-                        declared_requirement_evidence(db, item),
-                        SemanticDiagnosticSpan::Item(item),
-                        &mut seen_untrusted,
-                    )
-                    .into_iter()
-                    .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-            );
+            // Each written type is judged where it is written.
+            for (span, evidence) in declared_requirement_evidence(db, item) {
+                diags.extend(
+                    trust
+                        .judge_evidence(
+                            db,
+                            *evidence,
+                            SemanticDiagnosticSpan::Written(span.clone()),
+                            &mut seen_untrusted,
+                        )
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
+            }
             if !matches!(
                 item,
                 ItemKind::Struct(_)

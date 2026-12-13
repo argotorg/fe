@@ -5420,6 +5420,37 @@ fn test_cli_test_unsafe_trust_follows_the_decode_of_the_arguments_of_init() {
 }
 
 #[test]
+fn test_cli_check_denies_a_parameter_requirement_once() {
+    let denials = |fixture: &str| {
+        let fixture_dir = fe_test_runner_fixture_dir(fixture);
+        let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+        let (output, exit_code) = run_fe_main(&["check", fixture_dir]);
+        (output.matches("error[16-0015]").count(), exit_code, output)
+    };
+
+    // A requirement of a type written in a signature belongs to the
+    // declaration: one denial, at the parameter's type.
+    let (count, exit_code, output) = denials("unsafe_trust_param_requirement");
+    assert_ne!(exit_code, 0, "expected a trust error:\n{output}");
+    assert_eq!(count, 1, "one denial for the parameter's type:\n{output}");
+    assert!(
+        output.contains("fn accepts(_ value: p::Provider<7>) {}")
+            && output.contains("unsafe code in `leaf`"),
+        "unexpected diagnostics:\n{output}"
+    );
+
+    // What the body writes is its own: a second denial, at that use.
+    let (count, exit_code, output) = denials("unsafe_trust_param_requirement_body");
+    assert_ne!(exit_code, 0, "expected a trust error:\n{output}");
+    assert_eq!(count, 2, "one denial for each written use:\n{output}");
+
+    // With the permission, none.
+    let (count, exit_code, output) = denials("unsafe_trust_param_requirement_allowed");
+    assert_eq!(exit_code, 0, "expected the program to be accepted:\n{output}");
+    assert_eq!(count, 0, "no denial with the permission:\n{output}");
+}
+
+#[test]
 fn test_cli_test_unsafe_trust_follows_type_alias_bounds_and_written_projections() {
     let temp = tempdir().expect("tempdir");
     let root = temp.path();
