@@ -13,6 +13,7 @@ use super::{
         ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext,
         UnevaluatedConstPolicy, const_ty_from_sem_const,
     },
+    family_fault::{family_faults, has_invalid_const_param},
     generic_defaults::{DefaultApplication, GenericArgError, tuple_as_shape},
     normalize::normalize_ty,
     provider::AddressSpace,
@@ -31,6 +32,7 @@ use crate::analysis::name_resolution::{
     NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
     resolve_ident_to_bucket, resolve_path_with_minter, resolve_type_path_definition,
     resolve_type_position_path_with_minter, resolve_valid_trait_path,
+    traits_in_scope::declared_super_traits,
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -426,9 +428,8 @@ fn lower_trait_family<'db>(
         return TyId::invalid(db, InvalidCause::PathResolutionFailed { path });
     };
     let parts = lower_trait_ref_parts(db, path, scope, assumptions, trait_, lowering_cx);
-    if parts.has_non_arguments || parts.explicit.len() > trait_.original_params(db).len() {
-        return TyId::invalid(db, InvalidCause::Other);
-    }
+    // As for the arguments of any generic type, one that failed to lower fails
+    // the family, and the error is reported where it is written.
     if let Some(cause) = parts
         .explicit
         .iter()
@@ -437,6 +438,17 @@ fn lower_trait_family<'db>(
         .find_map(|&ty| super::ty_error::first_invalid_ty_cause(db, ty))
     {
         return TyId::invalid(db, cause);
+    }
+    if let Some(fault) = family_faults(db, trait_, path, scope, assumptions, lowering_cx)
+        .into_iter()
+        .next()
+    {
+        return TyId::invalid(db, InvalidCause::Family(Box::new(fault)));
+    }
+    // Never form a family on a trait whose const parameter type is invalid,
+    // whatever its cause and regardless of how many arguments are written.
+    if has_invalid_const_param(db, trait_) {
+        return TyId::invalid(db, InvalidCause::Other);
     }
     let TraitRefParts {
         explicit: mut args,
@@ -463,6 +475,32 @@ fn lower_trait_family<'db>(
     }
     args.extend(bindings.into_iter().map(|(_, value)| value));
     TyId::foldl(db, head, &args)
+}
+
+/// A super trait of `trait_`, directly or through others, that declares the
+/// associated type `name`. The super traits are read from the declarations
+/// ([`declared_super_traits`]): lowering them evaluates the parameters of each,
+/// which is not safe where a family is formed.
+pub(crate) fn super_trait_declaring<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: crate::hir_def::Trait<'db>,
+    name: crate::hir_def::IdentId<'db>,
+) -> Option<crate::hir_def::Trait<'db>> {
+    let mut seen = vec![trait_];
+    let mut pending = vec![trait_];
+    while let Some(current) = pending.pop() {
+        for super_trait in declared_super_traits(db, current) {
+            if seen.contains(&super_trait) {
+                continue;
+            }
+            if super_trait.assoc_ty(db, name).is_some() {
+                return Some(super_trait);
+            }
+            seen.push(super_trait);
+            pending.push(super_trait);
+        }
+    }
+    None
 }
 
 /// Lowers `path`, written in a type `position`, from its single resolution

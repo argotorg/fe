@@ -143,6 +143,16 @@ pub enum TyLowerDiag<'db> {
         name: IdentId<'db>,
         mode: Option<TypeMode>,
     },
+    /// A binding of an associated item that `trait_` does not declare;
+    /// `declared_by` is a super trait that does.
+    UnknownAssocBinding {
+        span: DynLazySpan<'db>,
+        name: IdentId<'db>,
+        trait_: Trait<'db>,
+        declared_by: Option<Trait<'db>>,
+        /// The binding names a shape, written at a mode.
+        shape: bool,
+    },
     /// A `mut?` function whose result has no `mut?` part, so no call uses it
     /// at `mut`.
     MaybeMutWithoutResult(DynLazySpan<'db>),
@@ -451,6 +461,7 @@ impl TyLowerDiag<'_> {
             Self::MaybeMutBound(_) => 71,
             Self::MaybeMutInShape(_) => 85,
             Self::DuplicateAssocBinding { .. } => 86,
+            Self::UnknownAssocBinding { .. } => 97,
             Self::ViewTypeMode { .. } => 59,
             Self::StateOnlyValue { .. } => 61,
             Self::InvalidTypeArgKind { .. } => 1,

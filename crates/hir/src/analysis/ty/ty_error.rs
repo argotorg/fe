@@ -349,6 +349,31 @@ pub(crate) fn generic_arg_list_diags<'db>(
     checker.diags
 }
 
+/// The paths through tuple elements to every `mut?` part of a shape argument.
+pub(crate) fn maybe_mut_part_positions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TypeId<'db>,
+) -> Vec<Vec<usize>> {
+    match ty.data(db) {
+        TypeKind::Mode(TypeMode::MaybeMut, _) => vec![Vec::new()],
+        TypeKind::Tuple(elems) => elems
+            .data(db)
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, elem)| Some((elem.to_opt()?, idx)))
+            .flat_map(|(elem, idx)| {
+                maybe_mut_part_positions(db, elem)
+                    .into_iter()
+                    .map(move |mut part| {
+                        part.insert(0, idx);
+                        part
+                    })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The parts of a shape argument written `mut?`, at any depth: a shape's
 /// modes are concrete, and an argument names no mode `mut?` could take.
 fn maybe_mut_parts<'db>(
@@ -1271,6 +1296,8 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),
+
+        InvalidCause::Family(fault) => fault.diag(|_| span.clone()),
 
         InvalidCause::NotAType(_) => return None,
 
