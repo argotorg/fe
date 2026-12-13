@@ -452,7 +452,11 @@ fn collect_semantic_access_with_blocked<'db>(
         }
     }
     // Each instance carries the call in the module's own code that reached
-    // it, `None` for the module's own bodies. A build enters an entry with
+    // it, `None` for the module's own bodies, and whether it runs only at
+    // compile time: a constant's body, and what that body calls. What
+    // compile-time code used is judged by the evidence of the evaluation
+    // that its declaration check makes, not by the static descent into the
+    // functions it calls, so a branch it does not take is not judged. A build enters an entry with
     // the target's root effect providing its effects, which may select other
     // implementations than its identity instance does.
     let mut pending: VecDeque<_> = owners
@@ -477,14 +481,19 @@ fn collect_semantic_access_with_blocked<'db>(
             iter::once(identity_semantic_instance_key(db, owner)).chain(root)
         })
         .map(|key| {
+            let compile_time = matches!(
+                key.owner(db),
+                BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. }
+            );
             (
                 SemanticInstance::new(db, key),
                 None::<SemanticDiagnosticSpan>,
+                compile_time,
             )
         })
         .collect();
     // Warnings are reported once, for the module's own bodies.
-    let own: FxHashSet<_> = pending.iter().map(|(instance, _)| *instance).collect();
+    let own: FxHashSet<_> = pending.iter().map(|(instance, _, _)| *instance).collect();
     let trust = UnsafeTrust::for_root(db, top_mod);
     let mut seen = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
@@ -532,14 +541,14 @@ fn collect_semantic_access_with_blocked<'db>(
             }
         }
     }
-    while let Some((instance, call)) = pending.pop_front() {
-        if !seen.insert(instance) {
+    while let Some((instance, call, compile_time)) = pending.pop_front() {
+        if !seen.insert((instance, compile_time)) {
             continue;
         }
         let owner = instance.key(db).owner(db);
         // A body of the module itself is judged where it runs: its own unsafe
         // code is trusted, but what its entry relies on is not.
-        if let Some(trust) = &trust {
+        if let Some(trust) = trust.as_ref().filter(|_| !compile_time) {
             let sites = trust.untrusted_sites(db, instance);
             if !sites.is_empty() {
                 let call = call.clone().unwrap_or_else(|| body_span(owner));
@@ -558,8 +567,13 @@ fn collect_semantic_access_with_blocked<'db>(
         }
         // The constants it names run at compile time, wherever its code
         // runs: what they used is judged here, at the place that names them.
-        if let Some(trust) = &trust {
-            for &(origin, evidence) in instance_ctfe_evidence(db, instance) {
+        if let Some(trust) = trust.as_ref().filter(|_| !compile_time) {
+            for &(origin, evidence, constant_ingot) in instance_ctfe_evidence(db, instance) {
+                // A constant of the checked package itself is judged where it
+                // is declared.
+                if constant_ingot == Some(top_mod.ingot(db)) {
+                    continue;
+                }
                 let requesting = call
                     .clone()
                     .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
@@ -624,9 +638,9 @@ fn collect_semantic_access_with_blocked<'db>(
                     }
                 };
                 pending.extend(
-                    callees
-                        .into_iter()
-                        .map(|(key, call)| (SemanticInstance::new(db, key), Some(call))),
+                    callees.into_iter().map(|(key, call)| {
+                        (SemanticInstance::new(db, key), Some(call), compile_time)
+                    }),
                 );
             }
             SemanticAccessCheckResult::Blocked(body) => blocked.push(body.clone()),

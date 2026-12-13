@@ -189,7 +189,7 @@ impl<'db> UnsafeTrust<'db> {
 pub(crate) fn instance_ctfe_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>, Option<Ingot<'db>>)> {
     if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
         return Vec::new();
     }
@@ -209,7 +209,10 @@ pub(crate) fn instance_ctfe_evidence<'db>(
             let evaluated = eval_const_ref(db, *constant);
             if matches!(evaluated.outcome, EvalOutcome::Ready(_)) && !evaluated.evidence.is_empty()
             {
-                found.push((stmt.origin, evaluated.evidence));
+                // The package that declares the constant, whose own check
+                // judges what its declaration evaluates.
+                let declared_in = constant.instance(db).owner(db).scope().ingot(db);
+                found.push((stmt.origin, evaluated.evidence, Some(declared_in)));
             }
         }
     }
@@ -217,7 +220,12 @@ pub(crate) fn instance_ctfe_evidence<'db>(
     // uses, which evaluation runs where the types are used.
     let key = instance.key(db);
     let typed_body = key.typed_body(db);
-    found.extend(typed_body.ctfe_evidence().iter().copied());
+    found.extend(
+        typed_body
+            .ctfe_evidence()
+            .iter()
+            .map(|&(origin, evidence)| (origin, evidence, None)),
+    );
     let origin = SemOrigin::Body(key.owner(db));
     for written in written_consts_of(db, key, typed_body) {
         let TyData::ConstTy(const_ty) = written.data(db) else {
@@ -225,7 +233,7 @@ pub(crate) fn instance_ctfe_evidence<'db>(
         };
         let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
         if is_evaluated(db, evaluated.value) && !evaluated.evidence.is_empty() {
-            found.push((origin, evaluated.evidence));
+            found.push((origin, evaluated.evidence, None));
         }
     }
     found
