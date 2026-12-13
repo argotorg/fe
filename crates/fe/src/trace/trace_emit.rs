@@ -874,14 +874,27 @@ mod tests {
             )),
             "overflow payload must be straight-line code"
         );
-        for immediate in ["0x4e487b71", "0x11"] {
-            assert!(
-                payload.iter().any(|instruction| opcodes
-                    .get(&instruction.key)
-                    .is_some_and(|opcode| opcode.immediate.as_deref() == Some(immediate))),
-                "shared payload must encode Panic(0x11), missing {immediate}"
-            );
-        }
+        let has_panic_selector = payload.iter().any(|instruction| {
+            opcodes.get(&instruction.key).is_some_and(|opcode| {
+                matches!(
+                    opcode.immediate.as_deref(),
+                    Some(
+                        "0x4e487b71"
+                            | "0x4e487b7100000000000000000000000000000000000000000000000000000000"
+                    )
+                )
+            })
+        });
+        assert!(
+            has_panic_selector,
+            "shared payload must encode Panic(0x11), missing selector 0x4e487b71"
+        );
+        assert!(
+            payload.iter().any(|instruction| opcodes
+                .get(&instruction.key)
+                .is_some_and(|opcode| opcode.immediate.as_deref() == Some("0x11"))),
+            "shared payload must encode Panic(0x11), missing 0x11"
+        );
         let revert = tail[revert_index];
         assert!(
             revert.classification != debug_export::InstructionClassification::SourceMapped
