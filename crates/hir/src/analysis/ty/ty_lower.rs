@@ -25,6 +25,7 @@ use super::{
         },
     },
     ty_def::{InvalidCause, Kind, TyData, TyId, TyParam},
+    visitor::TyVisitor,
 };
 use crate::analysis::name_resolution::{
     NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
@@ -1622,7 +1623,8 @@ impl<'db> TyParamPrecursor<'db> {
                     scope,
                     lowered_idx.checked_sub(explicit_offset),
                 );
-                let const_ty = ConstTyId::new(db, ConstTyData::TyParam(param, const_ty()));
+                let ty = non_recursive_const_param_ty(db, &param, const_ty());
+                let const_ty = ConstTyId::new(db, ConstTyData::TyParam(param, ty));
                 TyId::new(db, TyData::ConstTy(const_ty))
             }
             Variant::Const(None) => TyId::invalid(db, InvalidCause::Other),
@@ -1696,6 +1698,46 @@ impl<'db> TyParamPrecursor<'db> {
         };
         let assumptions = generic_param_owner_assumptions(db, scope);
         Some(lower_const_ty_ty(db, scope, ty, assumptions))
+    }
+}
+
+/// `ty` as the declared type of the const parameter `param`, or an error if
+/// it names `param` itself or a const parameter whose type is that error.
+/// Such a type has no finite value: in `trait Tr<const N: Self::A>`, `N` has
+/// the type `<Self as Tr<N>>::A`, in which `N` again has that type, so
+/// evaluating the parameter list would not settle. The error settles it and
+/// is reported at the written type.
+fn non_recursive_const_param_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    param: &TyParam<'db>,
+    ty: TyId<'db>,
+) -> TyId<'db> {
+    struct Recursive<'a, 'db> {
+        db: &'db dyn HirAnalysisDb,
+        param: &'a TyParam<'db>,
+        found: bool,
+    }
+    impl<'db> TyVisitor<'db> for Recursive<'_, 'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_const_param(&mut self, param: &TyParam<'db>, _: TyId<'db>) {
+            self.found |= param == self.param;
+        }
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            self.found |= matches!(cause, InvalidCause::RecursiveConstParamTy);
+        }
+    }
+    let mut visitor = Recursive {
+        db,
+        param,
+        found: false,
+    };
+    visitor.visit_ty(ty);
+    if visitor.found {
+        TyId::invalid(db, InvalidCause::RecursiveConstParamTy)
+    } else {
+        ty
     }
 }
 
