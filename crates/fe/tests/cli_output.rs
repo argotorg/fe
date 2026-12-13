@@ -5482,6 +5482,27 @@ fn test_cli_check_denies_a_parameter_requirement_once() {
 }
 
 #[test]
+fn test_cli_check_judges_a_default_where_it_is_applied() {
+    let check = |fixture: &str| {
+        let dir = fe_test_runner_fixture_dir(fixture);
+        run_fe_main(&["check", dir.to_str().expect("fixture dir utf8")])
+    };
+    // A field that repeats the default's type relies on `u_impl`'s unsafe impl
+    // whether or not the default is overridden.
+    let (output, exit_code) = check("unsafe_trust_default_repeated");
+    assert_ne!(exit_code, 0, "expected a denial:\n{output}");
+    assert_eq!(
+        output
+            .matches("relies on an `unsafe impl` that `u_impl` wrote")
+            .count(),
+        1,
+        "one denial:\n{output}"
+    );
+    let (output, exit_code) = check("unsafe_trust_default_repeated_allowed");
+    assert_eq!(exit_code, 0, "with the permission:\n{output}");
+}
+
+#[test]
 fn test_cli_test_unsafe_trust_follows_type_alias_bounds_and_written_projections() {
     let temp = tempdir().expect("tempdir");
     let root = temp.path();

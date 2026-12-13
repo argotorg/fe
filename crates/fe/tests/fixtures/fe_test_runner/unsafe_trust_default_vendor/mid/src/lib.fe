@@ -1,0 +1,4 @@
+pub type BadAlias = t::CheckedAlias<u_impl::Sup>
+pub struct Holder<T = BadAlias> { pub x: T }
+pub struct Repeated<T = t::CheckedAlias<u_impl::Sup>> { pub a: t::CheckedAlias<u_impl::Sup>, pub b: T }
+pub struct Plain<T> { pub a: t::CheckedAlias<u_impl::Sup>, pub b: T }

@@ -1,0 +1,6 @@
+// The struct repeats its default type as an independent field type, which
+// relies on `u_impl` whether or not the default is overridden. Expected: refused.
+pub fn f() -> u256 {
+    let r = mid::Repeated<u8> { a: 1, b: 2 }
+    r.a
+}

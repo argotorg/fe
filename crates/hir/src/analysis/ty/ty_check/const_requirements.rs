@@ -2154,7 +2154,9 @@ fn collect_written<'db>(
         /// Type parameter defaults, and how deep the walk is inside one.
         /// `check_generic_default_bodies` owns the anonymous constants there,
         /// and finds them with the same rule (`written_type_const_args`).
-        defaults: FxHashSet<crate::hir_def::TypeId<'db>>,
+        /// The spans of the type parameter defaults: a default is told from
+        /// another occurrence of the same written type by where it is.
+        defaults: FxHashSet<DynLazySpan<'db>>,
         default_depth: usize,
         /// The statement being walked, in a body.
         stmt: Option<StmtId>,
@@ -2185,9 +2187,11 @@ fn collect_written<'db>(
             param: &crate::hir_def::GenericParam<'db>,
         ) {
             if let crate::hir_def::GenericParam::Type(param) = param
-                && let Some(default) = param.default_ty
+                && param.default_ty.is_some()
+                && let Some(span) = ctxt.span()
             {
-                self.defaults.insert(default);
+                self.defaults
+                    .insert(span.into_type_param().default_ty().into());
             }
             crate::visitor::walk_generic_param(self, ctxt, param);
         }
@@ -2338,7 +2342,9 @@ fn collect_written<'db>(
             walk_nested: impl FnOnce(&mut Self),
         ) {
             let db = self.db;
-            let in_default = self.defaults.contains(&hir_ty);
+            let in_default = span
+                .as_ref()
+                .is_some_and(|span| self.defaults.contains(span));
             self.default_depth += usize::from(in_default);
             let (lowered, requirements) = if self.lower {
                 let assumptions = assumptions_at(db, scope);
