@@ -163,6 +163,8 @@ pub(crate) fn path_arg_diags<'db>(
                         assumptions,
                         lowering_cx,
                         diags: Vec::new(),
+                        effect_key: None,
+                        needs_unresolved_effect: false,
                     };
                     checker.visit_generic_arg(&mut VisitorCtxt::new(db, scope, span), arg);
                     checker.diags
@@ -268,27 +270,55 @@ pub(crate) fn path_arg_diags<'db>(
         .collect()
 }
 
-/// Diagnostics for the types written as generic arguments of `path`'s
-/// segments, each at its own span, as a written type reports them. `path`
-/// itself isn't resolved: its resolution reports its own segments. With
-/// `call`, the last segment's arguments are a call's, which infers a `_`.
-pub(crate) fn path_generic_arg_diags<'db>(
+/// Which part of a written path this site owns. Expression paths report
+/// their own resolution errors; an effect key is checked at its root.
+#[derive(Clone, Copy)]
+pub(crate) enum WrittenPath {
+    Arguments { call: bool },
+    EffectKey,
+    UnresolvedEffectKey,
+}
+
+pub(crate) fn written_path_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     path_span: LazyPathSpan<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
-    call: bool,
+    mode: WrittenPath,
 ) -> Vec<TyDiagCollection<'db>> {
+    check_written_path(db, path, path_span, scope, assumptions, mode).0
+}
+
+/// The written path diagnostics and whether an unresolved effect key still
+/// needs its effect-list diagnostic alongside them.
+pub(crate) fn check_written_path<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    path_span: LazyPathSpan<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    mode: WrittenPath,
+) -> (Vec<TyDiagCollection<'db>>, bool) {
     let lowering_cx = LoweringContext::new();
     let mut checker = WrittenTyChecker {
         db,
         assumptions,
         lowering_cx: &lowering_cx,
         diags: Vec::new(),
+        effect_key: match mode {
+            WrittenPath::Arguments { .. } => None,
+            _ => Some(mode),
+        },
+        needs_unresolved_effect: false,
     };
-    checker.visit_path_args(path, path_span, scope, call);
-    checker.diags
+    match mode {
+        WrittenPath::Arguments { call } => {
+            checker.visit_path_args(path, path_span, scope, call);
+        }
+        _ => checker.visit_path(&mut VisitorCtxt::new(db, scope, path_span), path),
+    };
+    (checker.diags, checker.needs_unresolved_effect)
 }
 
 /// Diagnostics for the types written in `args`, a method call's generic
@@ -307,6 +337,8 @@ pub(crate) fn generic_arg_list_diags<'db>(
         assumptions,
         lowering_cx: &lowering_cx,
         diags: Vec::new(),
+        effect_key: None,
+        needs_unresolved_effect: false,
     };
     for (idx, arg) in args.data(db).iter().enumerate() {
         if !matches!(arg, GenericArg::Infer) {
@@ -379,6 +411,8 @@ pub(crate) fn check_written_ty_with_cx<'db>(
         assumptions,
         lowering_cx,
         diags: Vec::new(),
+        effect_key: None,
+        needs_unresolved_effect: false,
     };
     checker.visit_ty(&mut VisitorCtxt::new(db, scope, span), hir_ty);
     checker.diags
@@ -389,6 +423,8 @@ struct WrittenTyChecker<'a, 'db> {
     assumptions: PredicateListId<'db>,
     lowering_cx: &'a LoweringContext<'db>,
     diags: Vec<TyDiagCollection<'db>>,
+    effect_key: Option<WrittenPath>,
+    needs_unresolved_effect: bool,
 }
 
 impl<'db> WrittenTyChecker<'_, 'db> {
@@ -401,18 +437,19 @@ impl<'db> WrittenTyChecker<'_, 'db> {
     /// Visits what `path`'s segments write. A trait's arguments are checked as
     /// a trait reference's are, since a binding's value depends on what it binds.
     /// With `call`, the last segment's arguments are a call's, which infers a
-    /// `_`.
+    /// `_`. Returns whether the last segment produced an argument diagnostic.
     fn visit_path_args(
         &mut self,
         path: PathId<'db>,
         path_span: LazyPathSpan<'db>,
         scope: ScopeId<'db>,
         call: bool,
-    ) {
+    ) -> bool {
         let db = self.db;
         if let Some(parent) = path.parent(db) {
             self.visit_path_args(parent, path_span.clone(), scope, false);
         }
+        let before = self.diags.len();
         if path.generic_args(db).is_given(db)
             && let Some(NameResKind::Scope(ScopeId::Item(ItemKind::Trait(_)))) =
                 resolve_type_path_definition(db, path, scope)
@@ -425,7 +462,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                 self.assumptions,
                 self.lowering_cx,
             ));
-            return;
+            return self.diags.len() != before;
         }
         if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
             let span = path_span
@@ -443,6 +480,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                 self.visit_generic_arg(&mut VisitorCtxt::new(db, scope, span), arg);
             }
         }
+        self.diags.len() != before
     }
 }
 
@@ -694,9 +732,13 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
     }
 
     fn visit_path(&mut self, ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>, path: PathId<'db>) {
+        // Only the key's root can name a trait. Its arguments are ordinary
+        // written types.
+        let key_mode = self.effect_key.take();
+        let effect_key = key_mode.is_some();
+        let unresolved_key = matches!(key_mode, Some(WrittenPath::UnresolvedEffectKey));
         let scope = ctxt.scope();
         let path_span = ctxt.span().unwrap();
-
         let mut invisible = None;
         let mut check_visibility = |path: PathId<'db>,
                                     reso: &mut PathRes<'db>,
@@ -723,10 +765,35 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
             // own errors, and what fails through them reports nothing more.
             Err(err) => {
                 let before = self.diags.len();
-                if !err.is_independent_of_args(self.db) {
-                    self.visit_path_args(path, path_span.clone(), scope, false);
+                let independent = err.is_independent_of_args(self.db);
+                let last_arg_error = (effect_key || !independent)
+                    && self.visit_path_args(path, path_span.clone(), scope, false);
+                if unresolved_key {
+                    match err.kind {
+                        PathResErrorKind::NotFound { .. } => {
+                            // The effect list historically substitutes a final
+                            // segment's argument diagnostic for an unknown key.
+                            // An earlier unknown name with no such diagnostic
+                            // still needs the unresolved-key error.
+                            self.needs_unresolved_effect = independent && !last_arg_error;
+                        }
+                        PathResErrorKind::TraitGenericArgType { .. }
+                        | PathResErrorKind::AssocArgKindMismatch { .. } => {}
+                        // The resolver's positional mismatches and the
+                        // written binding diagnostics concern separate checks.
+                        _ => {
+                            self.push_opt_diag(err.into_diag(
+                                self.db,
+                                path,
+                                path_span,
+                                ExpectedPathKind::Trait,
+                            ));
+                        }
+                    }
+                    return;
                 }
-                if self.diags.len() == before
+                if !effect_key
+                    && self.diags.len() == before
                     && let Some(diag) =
                         err.into_diag(self.db, path, path_span.clone(), ExpectedPathKind::Type)
                 {
@@ -736,7 +803,8 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
             }
         };
 
-        if !matches!(res, PathRes::Ty(_) | PathRes::TyAlias(..))
+        if !effect_key
+            && !matches!(res, PathRes::Ty(_) | PathRes::TyAlias(..))
             && let Some(ident) = path.ident(self.db).to_opt()
         {
             let span = path_span.clone().segment(path.segment_index(self.db));
@@ -754,7 +822,15 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
             self.diags.push(diag.into());
         }
 
-        self.visit_path_args(path, path_span, scope, false);
+        let before_args = self.diags.len();
+        self.visit_path_args(path, path_span.clone(), scope, false);
+        if effect_key
+            && self.diags.len() == before_args
+            && let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = res
+            && ty.has_invalid(self.db)
+        {
+            self.push_opt_diag(emit_invalid_ty_error(self.db, ty, path_span.into()));
+        }
     }
 
     fn visit_trait_ref(
