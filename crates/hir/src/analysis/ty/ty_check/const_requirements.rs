@@ -2652,20 +2652,27 @@ fn written_type_check<'db>(
 }
 
 /// The unsafe code used by the evaluations that discharging the requirements
-/// of the types written in `item` made.
+/// of the types written in `item` made, for the types that `members` selects.
 pub(crate) fn declared_requirement_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
-) -> &'db [(DynLazySpan<'db>, PackageEvidence<'db>)] {
-    &written_type_check_query(db, WrittenTypeRegion::new(db, item)).evidence
+    members: Members,
+) -> Vec<(DynLazySpan<'db>, PackageEvidence<'db>)> {
+    written_type_check_query(db, WrittenTypeRegion::new(db, item))
+        .evidence
+        .iter()
+        .filter(|(_, member, _)| members.keeps(*member))
+        .map(|(span, _, evidence)| (span.clone(), *evidence))
+        .collect()
 }
 
 /// The requirement check of the types written in an item.
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 struct WrittenTypeCheck<'db> {
     diags: Vec<FuncBodyDiag<'db>>,
-    /// The evidence of each written type, with the span of the type.
-    evidence: Vec<(DynLazySpan<'db>, PackageEvidence<'db>)>,
+    /// The evidence of each written type, with the span of the type and the
+    /// member of its impl or trait that writes it.
+    evidence: Vec<(DynLazySpan<'db>, Option<ItemMember>, PackageEvidence<'db>)>,
 }
 
 fn written_types_cycle_initial<'db>(
@@ -2692,6 +2699,11 @@ fn written_type_check_query<'db>(
     for entry in entries {
         let mut used = EvidenceBuilder::default();
         let mut span = None;
+        let member = match entry {
+            WrittenEntry::Projection(_) => None,
+            WrittenEntry::ConstBodies(_, member) => *member,
+            WrittenEntry::Type(written) => written.member,
+        };
         // A use of an alias meets the bounds of its parameters, as a use of a
         // struct does (`written_bound_failures`). Its requirements are checked
         // once they hold.
@@ -2758,7 +2770,7 @@ fn written_type_check_query<'db>(
         if let Some(span) = span
             && !found.is_empty()
         {
-            evidence.push((span, found));
+            evidence.push((span, member, found));
         }
     }
     WrittenTypeCheck { diags, evidence }

@@ -7594,6 +7594,10 @@ fn test_cli_check_judges_selection_arithmetic_selectors_and_slots() {
          pub trait TrO { type A\n fn get() -> usize }\n\
          pub struct S6 {}\n\
          impl TrO for S6 { type A = <X as Tr2>::B\n fn get() -> usize { 1 } }\n\
+         pub struct Guarded<const N: usize> where N < u::peek() {}\n\
+         pub trait TrR { type A\n fn get() -> usize }\n\
+         pub struct S7 {}\n\
+         impl TrR for S7 { type A = Guarded<1>\n fn get() -> usize { 1 } }\n\
          pub msg OkM {\n    #[selector = 0x11111111]\n    Ping -> u256,\n}\n\
          pub contract SlotC {\n    #[slot(u::peek_u256())]\n    mut x: u256,\n    init() {}\n}\n",
     );
@@ -7639,6 +7643,16 @@ fn test_cli_check_judges_selection_arithmetic_selectors_and_slots() {
             "o1_unused_nested_projection",
             "pub fn f() -> usize { <mid::S6 as mid::TrO>::get() }\n",
             false,
+        ),
+        (
+            "r1_unused_associated_type_with_a_requirement",
+            "pub fn f() -> usize { <mid::S7 as mid::TrR>::get() }\n",
+            false,
+        ),
+        (
+            "r2_used_associated_type_with_a_requirement",
+            "pub fn f() { let _a: <mid::S7 as mid::TrR>::A = mid::Guarded<1> {} }\n",
+            true,
         ),
         (
             "p4_selector_without_unsafe",

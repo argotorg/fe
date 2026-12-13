@@ -56,7 +56,7 @@ use crate::{
             msg_variant_item_abi_evidence,
             provider::AddressSpace,
             ty_check::{
-                BodyOwner, ReturnProjectionStep, contract_selector_evaluations,
+                BodyOwner, Members, ReturnProjectionStep, contract_selector_evaluations,
                 declaration_const_evaluations, declaration_evaluation_evidence,
                 declared_requirement_evidence, written_type_consts,
             },
@@ -523,13 +523,13 @@ fn collect_semantic_access_with_blocked<'db>(
                 );
             }
             // Each written type is judged where it is written.
-            for (span, evidence) in declared_requirement_evidence(db, item) {
+            for (span, evidence) in declared_requirement_evidence(db, item, Members::All) {
                 diags.extend(
                     trust
                         .judge_evidence(
                             db,
-                            *evidence,
-                            SemanticDiagnosticSpan::Written(span.clone()),
+                            evidence,
+                            SemanticDiagnosticSpan::Written(span),
                             &mut seen_untrusted,
                         )
                         .into_iter()

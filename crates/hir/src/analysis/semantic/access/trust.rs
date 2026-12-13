@@ -260,7 +260,8 @@ fn lowering_entries<'db>(
     );
     for item in written_sources(db, key.owner(db)).1 {
         let mut used = EvidenceBuilder::default();
-        for &(_, evidence) in declared_requirement_evidence(db, item) {
+        let members = declared_members(db, key.owner(db), item);
+        for (_, evidence) in declared_requirement_evidence(db, item, members) {
             used.union(db, evidence);
         }
         let evidence = used.finish(db);
@@ -272,11 +273,20 @@ fn lowering_entries<'db>(
             found.push((origin, evidence, declared_in));
         }
     }
-    for written in written_consts_of(db, key, typed_body) {
+    let reads = projected_assoc_ty_reads(db, key, typed_body);
+    for written in written_consts_of(db, key, typed_body)
+        .into_iter()
+        .chain(reads.consts)
+    {
         let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
             continue;
         };
         let evidence = written_const_evidence(db, *const_ty, written.expected);
+        if !evidence.is_empty() {
+            found.push((origin, evidence, None));
+        }
+    }
+    for evidence in reads.evidence {
         if !evidence.is_empty() {
             found.push((origin, evidence, None));
         }
@@ -496,6 +506,16 @@ fn selected_impl_declaration_entries<'db>(
         for written in header {
             if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
                 let evidence = written_const_evidence(db, *const_ty, written.expected);
+                if !evidence.is_empty() {
+                    found.push((origin, evidence));
+                }
+            }
+        }
+        for (item, members) in [
+            (ItemKind::ImplTrait(implementation), Members::Header),
+            (ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
+        ] {
+            for (_, evidence) in declared_requirement_evidence(db, item, members) {
                 if !evidence.is_empty() {
                     found.push((origin, evidence));
                 }
@@ -743,7 +763,6 @@ fn written_consts_of<'db>(
         let written = written_consts_in(db, item, declared_members(db, key.owner(db), item));
         found.extend(instantiate_written(db, written, param_owner, args));
     }
-    found.extend(projected_assoc_ty_consts(db, key, typed_body));
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
     collect_concrete_adts(db, typed_body, &mut seen, &mut adts);
@@ -795,6 +814,14 @@ fn declared_members<'db>(
     }
 }
 
+/// What reading associated types found: the constants they write, and the
+/// unsafe code that discharging the requirements of the types they write used.
+#[derive(Default)]
+struct Reads<'db> {
+    consts: Vec<WrittenConst<'db>>,
+    evidence: Vec<PackageEvidence<'db>>,
+}
+
 /// The constants written in the associated types that `instance`'s code
 /// projects: for each written projection `<T as Tr>::A` of its body and of the
 /// items it is written in, what the implementation that answers it writes as
@@ -803,13 +830,13 @@ fn declared_members<'db>(
 /// what reads the type; the implementation's other members are not read. For
 /// the arm of a contract's `recv`, the projection is
 /// `<variant as MsgVariant>::Return`, which the check of the arm reads.
-fn projected_assoc_ty_consts<'db>(
+fn projected_assoc_ty_reads<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
     typed_body: &TypedBody<'db>,
-) -> Vec<WrittenConst<'db>> {
+) -> Reads<'db> {
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
-    let mut found = Vec::new();
+    let mut found = Reads::default();
     let mut visited = FxHashSet::default();
     for &(goal, name) in typed_body.path_trust_goals() {
         if let Some(name) = name {
@@ -876,7 +903,7 @@ fn read_projection<'db>(
     goal: TraitInstId<'db>,
     name: IdentId<'db>,
     visited: &mut FxHashSet<(TraitInstId<'db>, IdentId<'db>)>,
-    found: &mut Vec<WrittenConst<'db>>,
+    found: &mut Reads<'db>,
 ) {
     if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !visited.insert((goal, name)) {
         return;
@@ -909,7 +936,7 @@ fn read_assoc_ty<'db>(
     name: IdentId<'db>,
     impl_args: &[TyId<'db>],
     visited: &mut FxHashSet<(TraitInstId<'db>, IdentId<'db>)>,
-    found: &mut Vec<WrittenConst<'db>>,
+    found: &mut Reads<'db>,
 ) {
     let (item, owner, args, member) = match implementation
         .types(db)
@@ -942,7 +969,12 @@ fn read_assoc_ty<'db>(
         }
     };
     let members = Members::Only(member);
-    found.extend(instantiate_written(
+    found.evidence.extend(
+        declared_requirement_evidence(db, item, members)
+            .into_iter()
+            .map(|(_, evidence)| evidence),
+    );
+    found.consts.extend(instantiate_written(
         db,
         written_consts_in(db, item, members),
         Some(owner),
