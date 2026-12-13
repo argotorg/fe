@@ -1610,7 +1610,7 @@ pub(crate) fn declaration_const_evaluations<'db>(
         for view in owner.params(db) {
             found.extend(
                 check_generic_default_body_types(db, owner, view.idx)
-                    .into_iter()
+                    .iter()
                     .filter(|checked| checked.ctfe_ready)
                     .map(|checked| DeclarationEvaluation {
                         body: checked.body,
