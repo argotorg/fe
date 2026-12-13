@@ -21,6 +21,7 @@ use crate::analysis::ty::{
 };
 use crate::hir_def::{GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId};
 use crate::semantic::{constraints_for, param_env};
+use crate::visitor::ItemMember;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PredicateKey<'db> {
@@ -1854,7 +1855,7 @@ pub(crate) fn check_declared_type_requirements<'db>(
 pub(super) enum WrittenEntry<'db> {
     /// Anonymous constants written in a type or trait reference, each with
     /// the type its position checks it against.
-    ConstBodies(Vec<(Body<'db>, TyId<'db>)>),
+    ConstBodies(Vec<(Body<'db>, TyId<'db>)>, Option<ItemMember>),
     /// A written type, listed after the types nested in it.
     Type(WrittenType<'db>),
     /// A projection a qualified path names in a body's expression or
@@ -1884,6 +1885,9 @@ pub(super) struct WrittenType<'db> {
     in_default: bool,
     /// The index of the first entry nested in this type.
     nested_from: usize,
+    /// The member of an impl or trait that writes it; `None` for what the
+    /// item's header writes, and for any other item.
+    member: Option<ItemMember>,
 }
 
 impl<'db> WrittenType<'db> {
@@ -2159,7 +2163,7 @@ fn header_end<'db>(db: &'db dyn HirAnalysisDb, item: ItemKind<'db>) -> usize {
     match first {
         // The anonymous constants of a type are listed just before the types
         // nested in it.
-        Some(start) if start > 0 && matches!(entries[start - 1], WrittenEntry::ConstBodies(_)) => {
+        Some(start) if start > 0 && matches!(entries[start - 1], WrittenEntry::ConstBodies(..)) => {
             start - 1
         }
         Some(start) => start,
@@ -2291,7 +2295,7 @@ fn collect_written_consts<'db>(
     for entry in &written_types(db, item)[range] {
         // The constants written in a trait reference (an impl header's, a
         // bound's), which have no type of their own: the position gives it.
-        if let WrittenEntry::ConstBodies(bodies) = entry {
+        if let WrittenEntry::ConstBodies(bodies, _) = entry {
             for &(body, expected) in bodies {
                 out.push(WrittenConst {
                     const_ty: TyId::const_ty(
@@ -2434,8 +2438,18 @@ fn collect_written<'db>(
         stmt: Option<StmtId>,
         /// How deep the walk is inside a written type.
         type_depth: usize,
+        /// The member of an impl or trait being walked.
+        member: Option<ItemMember>,
     }
     impl<'db> Visitor<'db> for Collector<'db> {
+        fn enter_member(&mut self, member: ItemMember) {
+            self.member = Some(member);
+        }
+
+        fn exit_member(&mut self) {
+            self.member = None;
+        }
+
         // Nested items and bodies are their own regions.
         fn visit_item(
             &mut self,
@@ -2481,7 +2495,8 @@ fn collect_written<'db>(
                 let bodies =
                     trait_ref_const_args(self.db, path, scope, assumptions_at(self.db, scope));
                 if !bodies.is_empty() {
-                    self.entries.push(WrittenEntry::ConstBodies(bodies));
+                    self.entries
+                        .push(WrittenEntry::ConstBodies(bodies, self.member));
                 }
             }
             walk_trait_ref(self, ctxt, trait_ref);
@@ -2623,7 +2638,8 @@ fn collect_written<'db>(
                 if self.default_depth == 0 {
                     let bodies = written_const_args(db, hir_ty, scope, assumptions);
                     if !bodies.is_empty() {
-                        self.entries.push(WrittenEntry::ConstBodies(bodies));
+                        self.entries
+                            .push(WrittenEntry::ConstBodies(bodies, self.member));
                     }
                 }
                 let (ty, requirements) =
@@ -2648,6 +2664,7 @@ fn collect_written<'db>(
                     requirements,
                     in_default: self.default_depth > 0,
                     nested_from,
+                    member: self.member,
                 }));
             }
             self.default_depth -= usize::from(in_default);
@@ -2662,6 +2679,7 @@ fn collect_written<'db>(
         default_depth: 0,
         stmt: None,
         type_depth: 0,
+        member: None,
     };
     collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
     collector.entries
@@ -2785,7 +2803,7 @@ fn written_type_check_query<'db>(
         // once they hold.
         let report = match entry {
             WrittenEntry::Projection(_) => None,
-            WrittenEntry::ConstBodies(bodies) => {
+            WrittenEntry::ConstBodies(bodies, _) => {
                 for &(body, expected) in bodies {
                     let check = anon_const_position_check(db, body, expected);
                     diags.extend(check.diags);
