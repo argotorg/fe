@@ -2641,3 +2641,62 @@ where
     );
     assert!(diags.is_empty(), "{diags:#?}");
 }
+
+#[test]
+fn tablesolve_structural_normalizer_folds_closure_trait_consts() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_structural_normalizer_closure_consts.fe".into(),
+        r#"
+use core::functional::Fn
+
+trait Preset {}
+trait Size {
+    const N: usize
+}
+struct W<T> {
+    x: T,
+}
+impl<T: Preset> Size for W<T> {
+    const N: usize = 4
+}
+impl Size for u8 {
+    const N: usize = 8
+}
+
+trait Give<U> {}
+struct Holder<T> {
+    x: T,
+}
+impl<T: Preset> Give<W<T>> for Holder<T> {}
+
+trait Both<H, U, F> {}
+struct S {}
+impl<T: Preset, U, F> Both<Holder<T>, U, F> for S
+where
+    F: Fn() -> [u8; 4],
+    Holder<T>: Give<U>,
+{}
+
+fn make_u<U>() -> U {
+    todo()
+}
+fn make_arr<U: Size>(_ u: U) -> [u8; U::N] {
+    todo()
+}
+fn check_both<Q, H, U, F>(_ q: Q, _ h: H, _ u: U, _ f: F)
+where
+    Q: Both<H, U, F>,
+{}
+
+fn test<T: Preset>(_ h: Holder<T>) {
+    let u = make_u()
+    let f = || { make_arr(u) }
+    check_both(S {}, h, u, f)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}

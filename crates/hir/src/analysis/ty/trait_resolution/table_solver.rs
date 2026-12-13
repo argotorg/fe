@@ -109,6 +109,13 @@ fn is_normalizable_assoc<'db>(db: &'db dyn HirAnalysisDb, assoc: &AssocTy<'db>) 
     !(assoc.mode.is_none() && assoc.is_shape(db))
 }
 
+fn is_shape_eval_head<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    matches!(
+        ty.decompose_ty_app(db).0.data(db),
+        TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier))
+    )
+}
+
 /// Whether the impl `header` can match the `goal`, checked before the header
 /// is instantiated and normalized.
 fn impl_header_may_match<'db>(
@@ -123,6 +130,16 @@ fn impl_header_may_match<'db>(
             }
             (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
                 header == goal
+            }
+            // Concrete impl headers cannot unify with a rigid type parameter
+            // in the goal, except shape evaluations whose reduction can yield
+            // a parameter or variable.
+            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
+                if !is_shape_eval_head(db, header)
+                    && (!param.is_trait_self()
+                        || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
+            {
+                false
             }
             _ => true,
         }
@@ -218,6 +235,16 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
 
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         match ty.data(db) {
+            TyData::TyBase(
+                TyBase::Prim(_)
+                | TyBase::Adt(_)
+                | TyBase::Contract(_)
+                | TyBase::Func(_)
+                | TyBase::Shape(_),
+            )
+            | TyData::TyVar(_)
+            | TyData::Invalid(_)
+            | TyData::Never => ty,
             TyData::TyParam(p @ TyParam { owner, .. }) if p.is_trait_self() => {
                 if let Some(impl_) = owner.resolve_to::<ImplTrait>(db) {
                     if !self.in_progress.insert(ty) {
@@ -230,6 +257,7 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
                 }
                 ty
             }
+            TyData::TyParam(_) => ty,
             TyData::TyApp(..)
                 if let (base, &[shape]) = ty.decompose_ty_app(db)
                     && let TyData::TyBase(TyBase::Shape(
@@ -278,8 +306,11 @@ fn structural_normalize_trait_inst_preserving_validity<'db>(
     assumptions: PredicateListId<'db>,
     resolve_impls: bool,
 ) -> TraitInstId<'db> {
-    let original_has_invalid = collect_flags(db, inst).contains(TyFlags::HAS_INVALID);
     let normalized = structural_normalize_ty(db, inst, scope, assumptions, resolve_impls);
+    if normalized == inst {
+        return inst;
+    }
+    let original_has_invalid = collect_flags(db, inst).contains(TyFlags::HAS_INVALID);
     if !original_has_invalid && collect_flags(db, normalized).contains(TyFlags::HAS_INVALID) {
         inst
     } else {
@@ -294,8 +325,11 @@ fn structural_normalize_trait_ref_preserving_validity<'db>(
     assumptions: PredicateListId<'db>,
     resolve_impls: bool,
 ) -> TraitRefId<'db> {
-    let original_has_invalid = collect_flags(db, trait_ref).contains(TyFlags::HAS_INVALID);
     let normalized = structural_normalize_ty(db, trait_ref, scope, assumptions, resolve_impls);
+    if normalized == trait_ref {
+        return trait_ref;
+    }
+    let original_has_invalid = collect_flags(db, trait_ref).contains(TyFlags::HAS_INVALID);
     if !original_has_invalid && collect_flags(db, normalized).contains(TyFlags::HAS_INVALID) {
         trait_ref
     } else {
@@ -361,7 +395,7 @@ fn first_outermost_normalizable_assoc_ty<'db>(
         }
 
         fn visit_ty(&mut self, ty: TyId<'db>) {
-            if self.found.is_none() {
+            if self.found.is_none() && ty.has_projection(self.db) {
                 walk_ty(self, ty);
             }
         }
@@ -440,6 +474,12 @@ fn projection_traits<'db>(
     impl<'db> TyVisitor<'db> for ProjectionTraits<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if ty.has_projection(self.db) {
+                walk_ty(self, ty);
+            }
         }
 
         fn visit_assoc_ty(&mut self, assoc: &AssocTy<'db>) {
@@ -640,7 +680,7 @@ fn has_distinct_projection_pair_in_ty<'db>(
 ) -> bool {
     let lhs = lhs.fold_with(db, table);
     let rhs = rhs.fold_with(db, table);
-    if lhs == rhs {
+    if lhs == rhs || !lhs.has_projection(db) || !rhs.has_projection(db) {
         return false;
     }
     if has_normalizable_assoc_ty(db, lhs)
@@ -699,6 +739,9 @@ fn unify_non_projection_parts<'db>(
     let rhs = rhs.fold_with(db, table);
     if lhs == rhs {
         return Ok(());
+    }
+    if !lhs.has_projection(db) && !rhs.has_projection(db) {
+        return table.unify(lhs, rhs);
     }
     if is_shape_eval_with_normalizable_assoc(db, lhs)
         || is_shape_eval_with_normalizable_assoc(db, rhs)
@@ -1274,18 +1317,62 @@ struct TargetAnswer<'db> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct TypeDepthBudget {
+struct TypeDepthBudget<'db> {
     initial_max_depth: usize,
     max_tree_size: usize,
+    root_assumptions: Option<(PredicateListId<'db>, usize)>,
 }
 
-impl TypeDepthBudget {
-    fn new<'db>(
+impl<'db> TypeDepthBudget<'db> {
+    fn new(
         db: &'db dyn HirAnalysisDb,
         root: SolverGoal<'db>,
         target: Option<TargetAnswer<'db>>,
     ) -> Self {
-        let mut initial_max_depth = maximum_ty_depth(db, &root);
+        let root_assumptions_id = match root {
+            SolverGoal::Trait(q) => Some(q.assumptions),
+            SolverGoal::NormalizesTo(q) => Some(q.assumptions),
+            SolverGoal::NormalizeEither(l, r) if l.assumptions == r.assumptions => {
+                Some(l.assumptions)
+            }
+            SolverGoal::NormalizeEither(..) => None,
+        };
+        let (assumptions_size, assumptions_depth) = match root_assumptions_id {
+            Some(assumptions) => (
+                visitable_size_within(db, &assumptions, PROJECTION_WORK_LIMIT),
+                maximum_ty_depth(db, &assumptions),
+            ),
+            None => (None, 0),
+        };
+        let (mut initial_max_depth, root_size) = match (root, assumptions_size) {
+            (SolverGoal::Trait(q), Some(ra_size)) => {
+                let goal_depth = maximum_ty_depth(db, &q.goal);
+                let goal_size = visitable_size_within(
+                    db,
+                    &q.goal,
+                    PROJECTION_WORK_LIMIT.saturating_sub(ra_size),
+                )
+                .map(|s| s + ra_size)
+                .unwrap_or(PROJECTION_WORK_LIMIT);
+                (goal_depth.max(assumptions_depth), goal_size)
+            }
+            (SolverGoal::NormalizesTo(q), Some(ra_size)) => {
+                let ref_depth = maximum_ty_depth(db, &q.trait_ref);
+                let ref_size = visitable_size_within(
+                    db,
+                    &q.trait_ref,
+                    PROJECTION_WORK_LIMIT.saturating_sub(ra_size),
+                )
+                .map(|s| s + ra_size)
+                .unwrap_or(PROJECTION_WORK_LIMIT);
+                (ref_depth.max(assumptions_depth), ref_size)
+            }
+            _ => (
+                maximum_ty_depth(db, &root),
+                visitable_size_within(db, &root, PROJECTION_WORK_LIMIT)
+                    .unwrap_or(PROJECTION_WORK_LIMIT),
+            ),
+        };
         let mut target_size = 0;
         if let Some(target) = target {
             let target_inst = target.inst.value();
@@ -1293,23 +1380,65 @@ impl TypeDepthBudget {
             target_size = visitable_size_within(db, &target_inst, PROJECTION_WORK_LIMIT)
                 .unwrap_or(PROJECTION_WORK_LIMIT);
         }
-        let root_size = visitable_size_within(db, &root, PROJECTION_WORK_LIMIT)
-            .unwrap_or(PROJECTION_WORK_LIMIT);
         let max_tree_size = root_size
             .max(target_size)
             .saturating_add(MAXIMUM_TYPE_SIZE_GROWTH);
+        let root_assumptions = root_assumptions_id
+            .zip(assumptions_size)
+            .filter(|&(_, ra_size)| ra_size <= max_tree_size);
         Self {
             initial_max_depth,
             max_tree_size,
+            root_assumptions,
         }
     }
 
-    fn exceeded<'db, V>(self, db: &'db dyn HirAnalysisDb, value: V) -> bool
+    fn exceeded<V>(self, db: &'db dyn HirAnalysisDb, value: V) -> bool
     where
         V: TyVisitable<'db>,
     {
         visitable_size_within(db, &value, self.max_tree_size).is_none()
             || type_depth_growth_exceeded(self.initial_max_depth, maximum_ty_depth(db, &value))
+    }
+
+    fn exceeded_goal(self, db: &'db dyn HirAnalysisDb, goal: SolverGoal<'db>) -> bool {
+        if let Some((ra, ra_size)) = self.root_assumptions {
+            match goal {
+                SolverGoal::Trait(q) if q.assumptions == ra => {
+                    return visitable_size_within(db, &q.goal, self.max_tree_size - ra_size)
+                        .is_none()
+                        || type_depth_growth_exceeded(
+                            self.initial_max_depth,
+                            maximum_ty_depth(db, &q.goal),
+                        );
+                }
+                SolverGoal::NormalizesTo(q) if q.assumptions == ra => {
+                    return visitable_size_within(db, &q.trait_ref, self.max_tree_size - ra_size)
+                        .is_none()
+                        || type_depth_growth_exceeded(
+                            self.initial_max_depth,
+                            maximum_ty_depth(db, &q.trait_ref),
+                        );
+                }
+                SolverGoal::NormalizeEither(l, r) if l.assumptions == ra && r.assumptions == ra => {
+                    let Some(rem) = self.max_tree_size.checked_sub(ra_size.saturating_mul(2))
+                    else {
+                        return true;
+                    };
+                    let Some(s1) = visitable_size_within(db, &l.trait_ref, rem) else {
+                        return true;
+                    };
+                    return visitable_size_within(db, &r.trait_ref, rem - s1).is_none()
+                        || type_depth_growth_exceeded(
+                            self.initial_max_depth,
+                            maximum_ty_depth(db, &l.trait_ref)
+                                .max(maximum_ty_depth(db, &r.trait_ref)),
+                        );
+                }
+                _ => {}
+            }
+        }
+        self.exceeded(db, goal)
     }
 }
 
@@ -1542,7 +1671,7 @@ struct TraitResolutionContext<'db> {
     origin_ingot: crate::Ingot<'db>,
     prepared_queries: FxHashMap<Key<'db>, PreparedQuery<'db>>,
     target: Option<TargetAnswer<'db>>,
-    type_depth_budget: TypeDepthBudget,
+    type_depth_budget: TypeDepthBudget<'db>,
     normalize_work_remaining: usize,
     root_normalize_stop: Option<Box<RootNormalizeStop<'db>>>,
     nested_depth: usize,
@@ -2095,6 +2224,40 @@ impl<'db> TraitResolutionContext<'db> {
         resolve_impls: bool,
         visited: Vec<(TraitInstId<'db>, TraitInstId<'db>)>,
     ) -> ContextTransition<Self> {
+        let candidate_flags = collect_flags(self.db, candidate_inst);
+        let target_flags = collect_flags(self.db, target_inst);
+        let can_skip_projection_scan = !candidate_flags.contains(TyFlags::HAS_PROJECTION)
+            && !target_flags.contains(TyFlags::HAS_PROJECTION)
+            && (visited.len() == 1
+                || (!candidate_flags.contains(TyFlags::HAS_VAR)
+                    && !target_flags.contains(TyFlags::HAS_VAR)));
+        if can_skip_projection_scan {
+            if unify_trait_inst_parts(self.db, &mut table, candidate_inst, target_inst).is_ok() {
+                if visited.len() > 1
+                    && !self.record_candidate_state(
+                        parent,
+                        &mut table,
+                        &kind,
+                        candidate_inst,
+                        target_inst,
+                        assumptions,
+                        true,
+                    )
+                {
+                    return Transition::Reject;
+                }
+                return self.finish_candidate_unification(
+                    parent,
+                    table,
+                    kind,
+                    assumptions,
+                    false,
+                    None,
+                );
+            }
+            return Transition::Reject;
+        }
+
         let distinct_projection_pair =
             has_distinct_projection_pair(self.db, &mut table, candidate_inst, target_inst);
         if !distinct_projection_pair {
@@ -2163,7 +2326,7 @@ impl<'db> TraitResolutionContext<'db> {
                         )
                     }
                 };
-                if self.type_depth_budget.exceeded(self.db, goal) {
+                if self.type_depth_budget.exceeded_goal(self.db, goal) {
                     return Transition::Stop(StopReason::MaximumTypeDepth);
                 }
                 Transition::Suspend {
@@ -2427,7 +2590,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
         &mut self,
         goal: Self::Goal,
     ) -> Result<CanonicalizeOutcome<Self::Key, Self::Rebase, Self::StopReason>, Self::Error> {
-        let exceeds_type_depth = self.type_depth_budget.exceeded(self.db, goal);
+        let exceeds_type_depth = self.type_depth_budget.exceeded_goal(self.db, goal);
         let exceeds_normalize_work = !exceeds_type_depth
             && match goal {
                 SolverGoal::NormalizesTo(q) => {
@@ -2520,7 +2683,17 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     secondary,
                     Canonical::new(self.db, structural_goal),
                 );
-                clauses.extend(implementors.iter().copied().map(Clause::Implementor));
+                let goal_is_mut = structural_goal.is_mut(self.db);
+                clauses.extend(
+                    implementors
+                        .iter()
+                        .copied()
+                        .filter(|&impl_| {
+                            impl_header_may_match(self.db, impl_, structural_goal)
+                                && (!goal_is_mut || impl_.gives_mut(self.db))
+                        })
+                        .map(Clause::Implementor),
+                );
                 if callable_implementor(self.db, structural_goal).is_some() {
                     clauses.push(Clause::Callable);
                 }
@@ -2533,8 +2706,19 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     clauses.push(Clause::SolCodec);
                 }
                 if !query.require_impl && self.goal_can_use_assumptions(structural_goal) {
-                    clauses
-                        .extend((0..query.assumptions.list(self.db).len()).map(Clause::Assumption));
+                    let goal_def = structural_goal.def(self.db);
+                    clauses.extend(
+                        query
+                            .assumptions
+                            .list(self.db)
+                            .iter()
+                            .enumerate()
+                            .filter(|&(_, &assumption)| {
+                                assumption.def(self.db) == goal_def
+                                    && (!goal_is_mut || assumption.is_mut(self.db))
+                            })
+                            .map(|(idx, _)| Clause::Assumption(idx)),
+                    );
                 }
                 Ok(CallbackOutcome::Continue(clauses))
             }
@@ -2698,7 +2882,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         };
                         if self
                             .type_depth_budget
-                            .exceeded(self.db, SolverGoal::NormalizesTo(norm_query))
+                            .exceeded_goal(self.db, SolverGoal::NormalizesTo(norm_query))
                         {
                             return Ok(Transition::Stop(StopReason::MaximumTypeDepth));
                         }
@@ -2716,11 +2900,6 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         })
                     }
                     Clause::Implementor(selected_impl) => {
-                        if !impl_header_may_match(self.db, selected_impl, structural_goal)
-                            || structural_goal.is_mut(self.db) && !selected_impl.gives_mut(self.db)
-                        {
-                            return Ok(Transition::Reject);
-                        }
                         let Some(candidate) = structural_goal
                             .assoc_type_bindings(self.db)
                             .keys()
@@ -2765,11 +2944,6 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         let Some(&assumption) = query.assumptions.list(self.db).get(index) else {
                             return Ok(Transition::Reject);
                         };
-                        if assumption.def(self.db) != structural_goal.def(self.db)
-                            || (structural_goal.is_mut(self.db) && !assumption.is_mut(self.db))
-                        {
-                            return Ok(Transition::Reject);
-                        }
                         let assumption =
                             materialize_goal_assoc_bindings(self.db, assumption, structural_goal);
                         let assumption = structural_normalize_trait_inst_preserving_validity(
@@ -2875,7 +3049,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         };
                         if self
                             .type_depth_budget
-                            .exceeded(self.db, SolverGoal::NormalizesTo(norm_query))
+                            .exceeded_goal(self.db, SolverGoal::NormalizesTo(norm_query))
                         {
                             Transition::Stop(StopReason::MaximumTypeDepth)
                         } else {
@@ -3013,7 +3187,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     };
                     if self
                         .type_depth_budget
-                        .exceeded(self.db, SolverGoal::NormalizesTo(selected_query))
+                        .exceeded_goal(self.db, SolverGoal::NormalizesTo(selected_query))
                     {
                         return Ok(Transition::Stop(StopReason::MaximumTypeDepth));
                     }
@@ -3081,7 +3255,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 }
                 let resumed_root = root_goal.fold_with(self.db, &mut table);
                 let resumed_assumptions = pending_query.assumptions.fold_with(self.db, &mut table);
-                if self.type_depth_budget.exceeded(
+                if self.type_depth_budget.exceeded_goal(
                     self.db,
                     SolverGoal::Trait(TraitSolverQuery {
                         goal: resumed_root,
@@ -3149,7 +3323,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 };
                 if self
                     .type_depth_budget
-                    .exceeded(self.db, SolverGoal::Trait(next_query))
+                    .exceeded_goal(self.db, SolverGoal::Trait(next_query))
                 {
                     return Ok(Transition::Stop(StopReason::MaximumTypeDepth));
                 }
@@ -3382,7 +3556,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         };
                         if self
                             .type_depth_budget
-                            .exceeded(self.db, SolverGoal::NormalizesTo(next_query))
+                            .exceeded_goal(self.db, SolverGoal::NormalizesTo(next_query))
                         {
                             return Ok(Transition::Stop(StopReason::MaximumTypeDepth));
                         }
@@ -3639,7 +3813,7 @@ fn solve_with_budget<'db>(
     db: &'db dyn HirAnalysisDb,
     origin_ingot: crate::Ingot<'db>,
     query: TraitQuery<'db>,
-    type_depth_budget: TypeDepthBudget,
+    type_depth_budget: TypeDepthBudget<'db>,
     nested_depth: usize,
     active_keys: FxHashSet<Key<'db>>,
 ) -> GoalSatisfiability<'db> {
