@@ -2570,6 +2570,7 @@ dependencies = [
  "fe-test-utils",
  "glob",
  "petgraph",
+ "rustc-hash 2.1.1",
  "salsa",
  "smol_str 0.1.24",
  "tempfile",

@@ -942,8 +942,9 @@ impl<'db> EvaluationTrust<'db> {
         Self::for_roots(db, top_mod, &[])
     }
 
-    /// The trusts of the explicit build `roots`, or those `new` finds when
-    /// `roots` is empty.
+    /// The trusts of the explicit build `roots`, in the order given, or those
+    /// `new` finds when `roots` is empty, in the order of their package URLs
+    /// (so the order does not depend on how the dependency graph was loaded).
     pub fn for_roots(
         db: &'db dyn HirAnalysisDb,
         top_mod: TopLevelMod<'db>,
@@ -967,8 +968,9 @@ impl<'db> EvaluationTrust<'db> {
             return Self(trusts);
         }
         let graph = db.dependency_graph();
+        let mut found = Vec::new();
         if graph.is_trust_root(db, base) && seen.insert(base.clone()) {
-            trusts.push(UnsafeTrust::for_explicit_root(db, ingot));
+            found.push((base.clone(), UnsafeTrust::for_explicit_root(db, ingot)));
         }
         let mut pending = VecDeque::from([base.clone()]);
         let mut visited = FxHashSet::default();
@@ -982,17 +984,21 @@ impl<'db> EvaluationTrust<'db> {
                     && seen.insert(dependent.clone())
                     && let Some(root) = db.workspace().containing_ingot(db, dependent.clone())
                 {
-                    trusts.push(UnsafeTrust::for_explicit_root(db, root));
+                    found.push((dependent.clone(), UnsafeTrust::for_explicit_root(db, root)));
                 }
                 pending.push_back(dependent);
             }
         }
-        Self(trusts)
+        found.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+        Self(found.into_iter().map(|(_, trust)| trust).collect())
     }
 
     /// The unsafe code that `evidence` names which some root does not allow,
     /// reported for the code at `requesting`: one entry for each root and
-    /// package, and none for a package already in `seen`.
+    /// package, in the order of the roots. A package already in `seen` when
+    /// the call starts is not reported again, and the packages reported by
+    /// this call are added to `seen` when it ends, so that one root's denial
+    /// does not hide another root's.
     pub fn judge_evidence(
         &self,
         db: &'db dyn HirAnalysisDb,
@@ -1000,9 +1006,15 @@ impl<'db> EvaluationTrust<'db> {
         requesting: SemanticDiagnosticSpan<'db>,
         seen: &mut FxHashSet<(common::ingot::Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
     ) -> Vec<UntrustedUnsafeUse<'db>> {
-        self.0
-            .iter()
-            .flat_map(|trust| trust.judge_evidence(db, evidence, requesting.clone(), seen))
-            .collect()
+        let mut denied = Vec::new();
+        let mut reported = FxHashSet::default();
+        for trust in &self.0 {
+            // Each root judges against what was reported before this call.
+            let mut local = seen.clone();
+            denied.extend(trust.judge_evidence(db, evidence, requesting.clone(), &mut local));
+            reported.extend(local.into_iter().filter(|key| !seen.contains(key)));
+        }
+        seen.extend(reported);
+        denied
     }
 }
