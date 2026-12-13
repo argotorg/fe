@@ -848,11 +848,44 @@ impl ToDoc for ast::TypeBound {
                 None => trait_bound.to_doc(ctx),
             }
         } else if let Some(kind_bound) = self.kind_bound() {
-            alloc.text(ctx.snippet_trimmed(&kind_bound))
+            match constraint_kind_text(self.syntax()) {
+                // A kind that names `Constraint` keeps its parentheses, which
+                // are part of it: `G: (Constraint)` is not `G: Constraint`.
+                Some(text) => alloc.text(text),
+                // Any other kind is formatted as it has always been.
+                None => alloc.text(ctx.snippet_trimmed(&kind_bound)),
+            }
         } else {
             alloc.nil()
         }
     }
+}
+
+/// The kind bound `bound` written as one canonical text, when it names
+/// `Constraint`: no space inside parentheses and one on each side of an arrow.
+/// `None` when it names no `Constraint`, or holds a token other than those of a
+/// kind (a comment in a kind bound does not parse).
+fn constraint_kind_text(bound: &parser::SyntaxNode) -> Option<String> {
+    let mut text = String::new();
+    let mut names_constraint = false;
+    for element in bound.descendants_with_tokens() {
+        let NodeOrToken::Token(token) = element else {
+            continue;
+        };
+        match token.kind() {
+            SyntaxKind::Star => text.push('*'),
+            SyntaxKind::LParen => text.push('('),
+            SyntaxKind::RParen => text.push(')'),
+            SyntaxKind::Arrow => text.push_str(" -> "),
+            SyntaxKind::Ident => {
+                names_constraint |= token.text() == "Constraint";
+                text.push_str(token.text());
+            }
+            SyntaxKind::WhiteSpace | SyntaxKind::Newline => {}
+            _ => return None,
+        }
+    }
+    names_constraint.then_some(text)
 }
 
 impl ToDoc for ast::TraitRef {
@@ -909,10 +942,40 @@ impl ToDoc for ast::Type {
             TypeKind::Mode(mode) => mode.to_doc(ctx),
             TypeKind::Ptr(ptr) => ptr.to_doc(ctx),
             TypeKind::Path(path) => path.to_doc(ctx),
-            TypeKind::TraitFamily(_) => ctx.alloc.nil(),
+            TypeKind::TraitFamily(family) => family.to_doc(ctx),
             TypeKind::Tuple(tuple) => tuple.to_doc(ctx),
             TypeKind::Array(array) => array.to_doc(ctx),
             TypeKind::Never(never) => never.to_doc(ctx),
+        }
+    }
+}
+
+impl ToDoc for ast::TraitFamilyType {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        let alloc = &ctx.alloc;
+
+        if has_comment_tokens(self.syntax()) {
+            let indent = ctx.config.indent_width as isize;
+            return token_doc(
+                ctx,
+                self.syntax(),
+                indent,
+                |node| {
+                    ast::TraitRef::cast(node)
+                        .map(|reference| TokenPiece::new(reference.to_doc(ctx)))
+                },
+                |token| match token.kind() {
+                    SyntaxKind::TraitKw => {
+                        Some(TokenPiece::new(alloc.text(ctx.token(&token))).space_after())
+                    }
+                    _ => None,
+                },
+            );
+        }
+
+        match self.trait_ref() {
+            Some(reference) => alloc.text("trait ").append(reference.to_doc(ctx)),
+            None => alloc.text("trait"),
         }
     }
 }

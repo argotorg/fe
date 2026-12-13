@@ -785,6 +785,40 @@ mod tests {
 
     #[test]
     #[wasm_bindgen_test]
+    fn trait_family_tokens_distinguish_declarations_and_where_predicates() {
+        // The name after `trait` is a trait item in the first and a family in
+        // the predicate of the second.
+        for (source, traits, families) in [
+            (
+                "struct S<T> where T: Copy, { value: T }\ntrait Next: Parent {}",
+                1,
+                0,
+            ),
+            (
+                "struct S<T> where { true }, trait Family: Bound { value: T }",
+                0,
+                1,
+            ),
+        ] {
+            let (green, errors) = crate::parse_source_file(source, RecoveryMode::NoRecover);
+            assert!(errors.is_empty(), "{source}: {errors:?}");
+            let root = crate::SyntaxNode::new_root(green);
+            let count = |kind| {
+                root.descendants()
+                    .filter(|node| node.kind() == kind)
+                    .count()
+            };
+            assert_eq!(count(crate::SyntaxKind::Trait), traits, "{source}");
+            assert_eq!(
+                count(crate::SyntaxKind::TraitFamilyType),
+                families,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[wasm_bindgen_test]
     fn generic_param() {
         let source = r#"<T: Trait + Trait2<X, Y>, U, const N: usize>"#;
         let gp = parse_generic_params(source);
