@@ -1076,11 +1076,11 @@ struct Fam<P: * -> Constraint> {}
         );
     }
 
-    // Primitive parent segment (`u8::Mode`) is not a plain path.
+    // A missing member of a primitive reports at the declaration.
     let prim_parent =
         format!("{prelude}trait Bad<const N: u8::Mode> {{}}\ntype U = Fam<trait Bad<1>>\n");
     let codes = diagnostic_codes("prim_parent_seg.fe", &prim_parent);
-    assert!(codes.iter().any(|c| c == "3-0098"), "{codes:?}");
+    assert_eq!(codes, ["2-0002"]);
 
     // Empty generic arguments on a module segment must not bypass the plain const parameter check.
     let mod_empty_non_plain = format!(
@@ -1095,6 +1095,35 @@ struct Fam<P: * -> Constraint> {}
     );
     let codes = diagnostic_codes("trait_self_non_plain.fe", &trait_self_non_plain);
     assert_eq!(codes, ["3-0098"], "{codes:?}");
+}
+
+#[test]
+fn family_const_parameter_diagnostics_follow_the_declaration() {
+    let source = r#"
+trait HasTy { type Ty }
+struct S {}
+impl HasTy for S { type Ty = usize }
+trait Invalid<const N: String<8>> {}
+trait Mixed<T: HasTy<Ty = usize>, const Bad: [u8; 2], const Good: T::Ty, const Flag: bool> {}
+struct Fam<P: * -> Constraint> {}
+type InvalidUse = Fam<trait Invalid<"a">>
+fn use_invalid(_ x: Fam<trait Invalid<"b">>) {}
+type MixedUse = Fam<trait Mixed<S, { [1, 2] }, 1, 2>>
+"#;
+    let mut diagnostics = primary_span_texts("family_const_declaration.fe", source);
+    diagnostics.sort();
+    assert_eq!(
+        diagnostics,
+        [
+            ("3-0009".to_string(), "String<8>".to_string()),
+            ("3-0009".to_string(), "[u8; 2]".to_string()),
+            ("3-0011".to_string(), "2".to_string()),
+            (
+                "3-0098".to_string(),
+                "trait Mixed<S, { [1, 2] }, 1, 2>".to_string()
+            ),
+        ]
+    );
 }
 
 #[test]

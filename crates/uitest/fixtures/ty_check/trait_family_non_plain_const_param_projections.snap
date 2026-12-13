@@ -85,17 +85,6 @@ error[3-0098]: a family of a trait whose const parameter type is not a plain typ
     = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
 
 error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
-    ┌─ trait_family_non_plain_const_param_projections.fe:124:17
-    │
- 45 │ trait ConcreteProjMissing<const N: <NoImpl as HasA>::A = 1> {}
-    │                                    ------------------- type of const parameter `N` is declared here
-    ·
-124 │     require<Fam<trait ConcreteProjMissing<1>>>()
-    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ConcreteProjMissing` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
-    │
-    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
-
-error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
     ┌─ trait_family_non_plain_const_param_projections.fe:125:17
     │
  46 │ trait ViaProjAlias<const N: ProjAliasChain = 1> {}
@@ -281,82 +270,5 @@ error[3-0098]: a family of a trait whose const parameter type is not a plain typ
     ·
 141 │     require<Fam<trait MutA<1>>>()
     │                 ^^^^^^^^^^^^^ `MutA` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
-    │
-    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
-
-error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
-    ┌─ trait_family_non_plain_const_param_projections.fe:142:17
-    │
-106 │ trait UnboundParamProj<T, const N: T::A> {}
-    │                                    ---- type of const parameter `N` is declared here
-    ·
-142 │     require<Fam<trait UnboundParamProj<One, 1>>>()
-    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `UnboundParamProj` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
-    │
-    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
-
-error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
-    ┌─ trait_family_non_plain_const_param_projections.fe:143:17
-    │
-107 │ trait SelfSuperProj<const N: Self::A>: HasA {}
-    │                              ------- type of const parameter `N` is declared here
-    ·
-143 │     require<Fam<trait SelfSuperProj<1>>>()
-    │                 ^^^^^^^^^^^^^^^^^^^^^^ `SelfSuperProj` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
-    │
-    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
-
-error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
-    ┌─ trait_family_non_plain_const_param_projections.fe:144:17
-    │
-108 │ trait SelfWhereProj<const N: Self::A> where Self: HasA<A = u8> {}
-    │                              ------- type of const parameter `N` is declared here
-    ·
-144 │     require<Fam<trait SelfWhereProj<1>>>()
-    │                 ^^^^^^^^^^^^^^^^^^^^^^ `SelfWhereProj` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
-    │
-    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
-
-error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
-    ┌─ trait_family_non_plain_const_param_projections.fe:145:17
-    │
-109 │ trait SelfUnboundProj<const N: Self::A> {}
-    │                                ------- type of const parameter `N` is declared here
-    ·
-145 │     require<Fam<trait SelfUnboundProj<1>>>()
-    │                 ^^^^^^^^^^^^^^^^^^^^^^^^ `SelfUnboundProj` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
-    │
-    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
-
-error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
-    ┌─ trait_family_non_plain_const_param_projections.fe:146:17
-    │
-110 │ trait BareSuperAssoc<const N: A>: HasA {}
-    │                               - type of const parameter `N` is declared here
-    ·
-146 │     require<Fam<trait BareSuperAssoc<1>>>()
-    │                 ^^^^^^^^^^^^^^^^^^^^^^^ `BareSuperAssoc` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
-    │
-    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
-
-error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
-    ┌─ trait_family_non_plain_const_param_projections.fe:147:17
-    │
-111 │ trait BareTraitSelf<const N: BareTraitSelf> {}
-    │                              ------------- type of const parameter `N` is declared here
-    ·
-147 │     require<Fam<trait BareTraitSelf<1>>>()
-    │                 ^^^^^^^^^^^^^^^^^^^^^^ `BareTraitSelf` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
-    │
-    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
-
-error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
-    ┌─ trait_family_non_plain_const_param_projections.fe:148:17
-    │
-120 │ trait SumDep<const N: usize = 1, T: H<{ N + 1 }, A = u8> = One, const M: T::A = 2> {}
-    │                                                                          ---- type of const parameter `M` is declared here
-    ·
-148 │     require<Fam<trait SumDep>>()
-    │                 ^^^^^^^^^^^^ `SumDep` has const parameter `M` whose type is not a primitive, non-generic struct or enum, or plain type alias
     │
     = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)

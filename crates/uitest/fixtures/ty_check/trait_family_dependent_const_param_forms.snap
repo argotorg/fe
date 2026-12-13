@@ -196,17 +196,6 @@ error[3-0098]: a family of a trait whose const parameter type is not a plain typ
    │
    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
 
-error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
-   ┌─ trait_family_dependent_const_param_forms.fe:67:21
-   │
-28 │ trait DepAssoc<const N: A> {
-   │                         - type of const parameter `N` is declared here
-   ·
-67 │ type ViaAssoc = Fam<trait DepAssoc<1>>
-   │                     ^^^^^^^^^^^^^^^^^ `DepAssoc` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
-   │
-   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
-
 error[8-0031]: type annotation is needed
    ┌─ trait_family_dependent_const_param_forms.fe:60:9
    │

@@ -1,10 +1,9 @@
 //! What a written trait family gets wrong that needs no subject to see.
 //!
-//! [`family_faults`] is the single source of truth shared by lowering and the
-//! written-type visitor. A family is formed where it is lowered, in every
-//! position, and an invalid family carries the first fault as its cause. The
-//! written-type check reports every fault where it runs, at the span of the
-//! part that is wrong, through [`FamilyFault::diag`].
+//! [`family_faults`] is shared by lowering and the written-type visitor. The
+//! visitor reports each fault at its span through [`FamilyFault::diag`].
+//! Lowering leaves a family with an unsupported const parameter type unavailable.
+//! The visitor checks the declaration before reporting that refusal.
 
 use crate::analysis::name_resolution::{
     NameResKind, diagnostics::PathResDiag, resolve_type_path_definition,
@@ -105,24 +104,29 @@ pub(crate) fn first_non_plain_const_param<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: Trait<'db>,
 ) -> Option<NonPlainConstParam<'db>> {
-    let owner = GenericParamOwner::Trait(trait_);
+    non_plain_const_params(db, trait_).next()
+}
+
+fn non_plain_const_params<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+) -> impl Iterator<Item = NonPlainConstParam<'db>> {
     let mut visited_aliases = Vec::new();
-    for view in owner.params(db) {
-        let GenericParam::Const(const_param) = view.param else {
-            continue;
-        };
-        let Some(ty) = const_param.ty.to_opt() else {
-            continue;
-        };
-        visited_aliases.clear();
-        if !is_plain_const_param_ty(db, trait_.scope(), ty, &mut visited_aliases) {
-            return Some(NonPlainConstParam {
-                param_idx: view.idx,
-                name: const_param.name.to_opt(),
-            });
-        }
-    }
-    None
+    GenericParamOwner::Trait(trait_)
+        .params(db)
+        .filter_map(move |view| {
+            let GenericParam::Const(const_param) = view.param else {
+                return None;
+            };
+            let ty = const_param.ty.to_opt()?;
+            visited_aliases.clear();
+            (!is_plain_const_param_ty(db, trait_.scope(), ty, &mut visited_aliases)).then_some(
+                NonPlainConstParam {
+                    param_idx: view.idx,
+                    name: const_param.name.to_opt(),
+                },
+            )
+        })
 }
 
 pub(crate) struct WrittenFamilyParam<'db> {
@@ -198,21 +202,8 @@ pub(crate) fn first_invalid_const_param<'db>(
         let Some(&param) = evaluated.get(view.idx) else {
             continue;
         };
-        let invalid_ty = match param.data(db) {
-            TyData::Invalid(_) => Some(param),
-            TyData::ConstTy(const_ty) => {
-                let ty = const_ty.ty(db);
-                ty.has_invalid(db).then_some(ty)
-            }
-            _ => None,
-        };
-        if let Some(ty) = invalid_ty {
-            let has_decl = const_param.name.is_present() && const_param.ty.is_present();
-            let undiagnosed = has_decl
-                && matches!(
-                    first_invalid_ty_cause(db, ty),
-                    Some(InvalidCause::Other | InvalidCause::CycleRecovery)
-                );
+        let has_decl = const_param.name.is_present() && const_param.ty.is_present();
+        if let Some(undiagnosed) = invalid_const_param(db, param, has_decl) {
             return Some((
                 NonPlainConstParam {
                     param_idx: view.idx,
@@ -223,6 +214,82 @@ pub(crate) fn first_invalid_const_param<'db>(
         }
     }
     None
+}
+
+fn invalid_const_param<'db>(
+    db: &'db dyn HirAnalysisDb,
+    param: TyId<'db>,
+    has_decl: bool,
+) -> Option<bool> {
+    let ty = match param.data(db) {
+        TyData::Invalid(_) => param,
+        TyData::ConstTy(const_ty) => const_ty.ty(db),
+        _ => return None,
+    };
+    ty.has_invalid(db).then(|| {
+        has_decl
+            && matches!(
+                first_invalid_ty_cause(db, ty),
+                Some(InvalidCause::Other | InvalidCause::CycleRecovery)
+            )
+    })
+}
+
+/// Finds the refusal to report at the family use. An invalid type already
+/// reported at its declaration still prevents forming the family.
+fn const_param_refusal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+) -> Option<FamilyFault<'db>> {
+    let param = if first_non_plain_const_param(db, trait_).is_some() {
+        non_plain_const_params(db, trait_)
+            .find(|param| !const_param_declaration_reports(db, trait_, param.param_idx))
+    } else {
+        first_invalid_const_param(db, trait_)
+            .and_then(|(param, undiagnosed)| undiagnosed.then_some(param))
+    }?;
+    Some(FamilyFault::NonPlainConstParam {
+        trait_,
+        param_idx: param.param_idx,
+        param: param.name,
+    })
+}
+
+#[salsa::tracked(cycle_initial = const_param_declaration_reports_cycle_initial)]
+fn const_param_declaration_reports<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    index: usize,
+) -> bool {
+    let owner = GenericParamOwner::Trait(trait_);
+    let view = owner.param_view(db, index);
+    let has_decl = view.name().is_present();
+    let Some(&ty) = trait_.original_params(db).get(index) else {
+        return false;
+    };
+    if invalid_const_param(db, ty, has_decl) != Some(false) {
+        return false;
+    }
+    owner
+        .diags_const_param_types_in(db, [view])
+        .into_iter()
+        .any(|diag| {
+            // The declaration can itself contain a family. Its refusal cannot
+            // establish that the underlying parameter type was already diagnosed.
+            !matches!(
+                diag,
+                TyDiagCollection::Ty(TyLowerDiag::FamilyNonPlainConstParam { .. })
+            )
+        })
+}
+
+fn const_param_declaration_reports_cycle_initial(
+    _db: &dyn HirAnalysisDb,
+    _: salsa::Id,
+    _trait: Trait<'_>,
+    _index: usize,
+) -> bool {
+    false
 }
 
 /// A part of the generic arguments of the trait path of a family.
@@ -451,19 +518,9 @@ pub(crate) fn family_faults<'db>(
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Vec<FamilyFault<'db>> {
-    let refused = first_non_plain_const_param(db, trait_).or_else(|| {
-        first_invalid_const_param(db, trait_)
-            .and_then(|(param, undiagnosed)| undiagnosed.then_some(param))
-    });
     let args = path.generic_args(db).data(db);
     let mut faults = Vec::new();
-    if let Some(param) = refused {
-        faults.push(FamilyFault::NonPlainConstParam {
-            trait_,
-            param_idx: param.param_idx,
-            param: param.name,
-        });
-    }
+    faults.extend(const_param_refusal(db, trait_));
 
     // `_` and a mode are no argument of a trait, and count as written.
     let mut written = 0;

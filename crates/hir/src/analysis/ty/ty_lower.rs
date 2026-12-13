@@ -13,9 +13,7 @@ use super::{
         ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext,
         UnevaluatedConstPolicy, const_ty_from_sem_const,
     },
-    family_fault::{
-        FamilyFault, family_faults, first_invalid_const_param, first_non_plain_const_param,
-    },
+    family_fault::{family_faults, first_invalid_const_param, first_non_plain_const_param},
     generic_defaults::{DefaultApplication, tuple_as_shape},
     normalize::normalize_ty,
     provider::AddressSpace,
@@ -429,15 +427,9 @@ fn lower_trait_family<'db>(
     let Some(trait_) = resolve_valid_trait_path(db, path, scope, assumptions, lowering_cx) else {
         return TyId::invalid(db, InvalidCause::PathResolutionFailed { path });
     };
-    if let Some(param) = first_non_plain_const_param(db, trait_) {
-        return TyId::invalid(
-            db,
-            InvalidCause::Family(Box::new(FamilyFault::NonPlainConstParam {
-                trait_,
-                param_idx: param.param_idx,
-                param: param.name,
-            })),
-        );
+    if first_non_plain_const_param(db, trait_).is_some() {
+        // The written checker reports the refusal after checking its declaration.
+        return TyId::invalid(db, InvalidCause::Other);
     }
     let parts = lower_trait_ref_parts(db, path, scope, assumptions, trait_, lowering_cx);
     // As for the arguments of any generic type, one that failed to lower fails

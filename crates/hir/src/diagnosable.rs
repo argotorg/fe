@@ -2180,11 +2180,19 @@ impl<'db> GenericParamOwner<'db> {
     }
 
     pub fn diags_const_param_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        self.diags_const_param_types_in(db, self.params(db))
+    }
+
+    pub(crate) fn diags_const_param_types_in(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        params: impl IntoIterator<Item = GenericParamView<'db>>,
+    ) -> Vec<TyDiagCollection<'db>> {
         use ty::ty_def::{InvalidCause, TyData};
 
         let mut out = Vec::new();
         let param_set = ty::ty_lower::collect_generic_params(db, self);
-        for view in self.params(db) {
+        for view in params {
             let GenericParam::Const(c) = view.param else {
                 continue;
             };
