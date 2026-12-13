@@ -137,7 +137,7 @@ pub(crate) struct LoweringContext<'db> {
     /// The constants written in the lowered types (unevaluated), when
     /// `recording_resolutions` is enabled: an array length or a constant
     /// argument. Evaluating them runs the code they name.
-    consts: Option<std::cell::RefCell<Vec<ConstTyId<'db>>>>,
+    consts: Option<std::cell::RefCell<Vec<(ConstTyId<'db>, Option<TyId<'db>>)>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
     recording_paused: std::cell::Cell<bool>,
@@ -204,12 +204,14 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
-    /// Called by lowering for each constant it writes into a type.
-    pub(crate) fn record_const(&self, const_ty: ConstTyId<'db>) {
+    /// Called by lowering for each constant it writes into a type, with the
+    /// type its position gives it when that is known: the constant has no
+    /// type of its own, and evaluating it needs one.
+    pub(crate) fn record_const(&self, const_ty: ConstTyId<'db>, expected: Option<TyId<'db>>) {
         if let Some(consts) = &self.consts
             && !self.recording_paused.get()
         {
-            consts.borrow_mut().push(const_ty);
+            consts.borrow_mut().push((const_ty, expected));
         }
     }
 
@@ -230,7 +232,7 @@ impl<'db> LoweringContext<'db> {
     }
 
     /// The constants recorded so far.
-    pub(crate) fn recorded_consts(&self) -> Vec<ConstTyId<'db>> {
+    pub(crate) fn recorded_consts(&self) -> Vec<(ConstTyId<'db>, Option<TyId<'db>>)> {
         self.consts
             .as_ref()
             .map(|consts| consts.borrow().clone())
@@ -242,7 +244,7 @@ impl<'db> LoweringContext<'db> {
     ) -> (
         Vec<(PathId<'db>, PathRes<'db>)>,
         Vec<TraitInstId<'db>>,
-        Vec<ConstTyId<'db>>,
+        Vec<(ConstTyId<'db>, Option<TyId<'db>>)>,
     ) {
         (
             self.resolutions

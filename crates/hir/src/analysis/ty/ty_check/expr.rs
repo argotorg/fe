@@ -5325,8 +5325,10 @@ impl<'db> TyChecker<'db> {
                 .applicable_ty(self.db)
                 .and_then(|applicable| applicable.const_ty);
 
-            let len_ty = ConstTyId::from_body(self.db, len_body, expected_len_ty, None);
-            let len_ty = TyId::const_ty(self.db, len_ty);
+            let len_const = ConstTyId::from_body(self.db, len_body, expected_len_ty, None);
+            // Writing the length asks for its value, whatever the type makes of it.
+            self.env.record_path_const(len_const, expected_len_ty);
+            let len_ty = TyId::const_ty(self.db, len_const);
             let array_ty = TyId::app(self.db, array, len_ty);
 
             if let Some(diag) = array_ty.emit_diag(self.db, len_body.span().into()) {

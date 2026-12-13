@@ -36,8 +36,8 @@ use crate::{
             EvalOutcome, SConst, SExpr, SStmtKind, SemOrigin, SemanticInstance,
             SemanticInstanceKey,
             ctfe::{
-                EvidenceBuilder, PackageEvidence, Reliance, eval_const_ref,
-                graph_unsafe_impl_ingots, graph_unsafe_ingots,
+                CtfeConfig, EvidenceBuilder, PackageEvidence, Reliance, eval_const_ref,
+                force_const_term_value, graph_unsafe_impl_ingots, graph_unsafe_ingots,
             },
             diagnostics::SemanticDiagnosticSpan,
             instantiated_effect_env,
@@ -51,8 +51,8 @@ use crate::{
             trait_def::{ImplementorOrigin, TraitInstId},
             trait_resolution::{TraitSolveCx, constraint::collect_constraints},
             ty_check::{
-                BodyOwner, TypedBody, body_requirement_evidence, declared_requirement_evidence,
-                written_type_consts, written_type_trust_goals,
+                BodyOwner, TypedBody, WrittenConst, body_requirement_evidence,
+                declared_requirement_evidence, written_type_consts, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -220,6 +220,11 @@ pub(crate) fn instance_ctfe_evidence<'db>(
         }
     }
     found.extend(lowering_entries(db, instance));
+    found.extend(
+        selected_impl_declaration_entries(db, instance)
+            .into_iter()
+            .map(|(origin, evidence)| (origin, evidence, None)),
+    );
     found
 }
 
@@ -263,12 +268,12 @@ fn lowering_entries<'db>(
         }
     }
     for written in written_consts_of(db, key, typed_body) {
-        let TyData::ConstTy(const_ty) = written.data(db) else {
+        let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
             continue;
         };
-        let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
-        if is_evaluated(db, evaluated.value) && !evaluated.evidence.is_empty() {
-            found.push((origin, evaluated.evidence, None));
+        let evidence = written_const_evidence(db, *const_ty, written.expected);
+        if !evidence.is_empty() {
+            found.push((origin, evidence, None));
         }
     }
     found
@@ -294,6 +299,14 @@ pub(crate) fn instance_lowering_evidence<'db>(
     used.finish(db)
 }
 
+fn instance_impl_reliance_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    PackageEvidence::default()
+}
+
 fn instance_lowering_evidence_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
@@ -302,13 +315,44 @@ fn instance_lowering_evidence_cycle_initial<'db>(
     PackageEvidence::default()
 }
 
-/// Whether evaluating a constant finished with a value, rather than leaving
-/// it waiting on a parameter or failing.
-pub(super) fn is_evaluated<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
-    matches!(
-        const_ty.data(db),
-        ConstTyData::Value(..) | ConstTyData::Description(..)
-    )
+/// The unsafe code used to evaluate a constant written in a type, when the
+/// evaluation finishes with a value. A call in the constant stays a term of
+/// the type until something needs its value, so a term is forced here: the
+/// value is what the type holds, and forcing is what runs the code. A constant
+/// that waits on a parameter, or fails, has no value to judge.
+pub(super) fn written_const_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    position_ty: Option<TyId<'db>>,
+) -> PackageEvidence<'db> {
+    // A constant written as an array length or a generic argument has no type
+    // of its own; its position gives it one.
+    let ty = const_ty.ty(db);
+    let expected = if ty.has_invalid(db) {
+        position_ty
+    } else {
+        Some(ty)
+    };
+    let evaluated = const_ty.evaluate_with_evidence(db, expected);
+    match evaluated.value.data(db) {
+        ConstTyData::Value(..) | ConstTyData::Description(..) => evaluated.evidence,
+        ConstTyData::Computation { .. } | ConstTyData::Abstract(..) => {
+            let forced = force_const_term_value(
+                db,
+                evaluated.value,
+                CtfeConfig::default(),
+                SemOrigin::Synthetic,
+            );
+            if !matches!(forced.outcome, EvalOutcome::Ready(_)) {
+                return PackageEvidence::default();
+            }
+            let mut used = EvidenceBuilder::default();
+            used.union(db, evaluated.evidence);
+            used.union(db, forced.evidence);
+            used.finish(db)
+        }
+        _ => PackageEvidence::default(),
+    }
 }
 
 /// The `unsafe impl`s that `instance` relies on, one for each package that
@@ -330,15 +374,76 @@ pub(super) fn is_evaluated<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<
 /// call that supplies the implementation. The embedded libraries are trusted
 /// for every root and are not recorded; which of the packages named is
 /// trusted is the root's policy (`UnsafeTrust::judge_evidence`).
-#[salsa::tracked(returns(copy))]
+#[salsa::tracked(returns(copy), cycle_initial = instance_impl_reliance_cycle_initial)]
 pub(crate) fn instance_impl_reliance<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> PackageEvidence<'db> {
+    // With no `unsafe impl` outside the embedded libraries there is nothing to
+    // find, and the proofs are not read: evaluation asks for this, and reading
+    // them reads the written types of items, which evaluation may be lowering.
     let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
     if impl_ingots.is_empty() {
         return PackageEvidence::default();
     }
+    let user = instance.key(db).owner(db);
+    let mut relied = EvidenceBuilder::default();
+    walk_selected_impls(db, instance, |implementation, _| {
+        let author = implementation.top_mod(db).ingot(db);
+        if implementation.is_unsafe(db) && impl_ingots.contains(&author) {
+            relied.push(Reliance {
+                author,
+                user,
+                site: TrustSite::UnsafeImpl(implementation),
+            });
+        }
+    });
+    relied.finish(db)
+}
+
+/// The evaluations made by the constants written in the declarations of the
+/// implementations that `instance`'s proofs select (the header and associated
+/// types of the impl, and the trait's own): selecting an implementation reads
+/// them. This is read by the walk only. Evaluation does not add it when it
+/// enters an instance: lowering these types evaluates constants itself, so
+/// asking for them from inside an evaluation would make the evaluation wait on
+/// its own lowering.
+fn selected_impl_declaration_entries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+    let watched = graph_unsafe_ingots(db, db.dependency_graph());
+    if watched.is_empty() {
+        return Vec::new();
+    }
+    let origin = SemOrigin::Body(instance.key(db).owner(db));
+    let mut found = Vec::new();
+    walk_selected_impls(db, instance, |implementation, trait_| {
+        for item in [ItemKind::ImplTrait(implementation), ItemKind::Trait(trait_)] {
+            if !watched.contains(&item.top_mod(db).ingot(db)) {
+                continue;
+            }
+            for written in written_type_consts(db, item) {
+                if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
+                    let evidence = written_const_evidence(db, *const_ty, written.expected);
+                    if !evidence.is_empty() {
+                        found.push((origin, evidence));
+                    }
+                }
+            }
+        }
+    });
+    found
+}
+
+/// Visits each implementation that the proofs behind `instance` select, with
+/// its trait, in the order the walk meets them (see `instance_impl_reliance`
+/// for which proofs these are).
+fn walk_selected_impls<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    mut visit: impl FnMut(ImplTrait<'db>, crate::hir_def::Trait<'db>),
+) {
     let key = instance.key(db);
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
     let typed_body = key.typed_body(db);
@@ -362,7 +467,6 @@ pub(crate) fn instance_impl_reliance<'db>(
     // Depth first, in the order the proofs are listed.
     pending.reverse();
     let mut visited = FxHashSet::default();
-    let mut relied = EvidenceBuilder::default();
     while let Some(proof) = pending.pop() {
         if !visited.insert(proof) {
             continue;
@@ -375,25 +479,15 @@ pub(crate) fn instance_impl_reliance<'db>(
         else {
             continue;
         };
-        if let ImplementorOrigin::Hir(implementation) = selected.origin(db)
-            && implementation.is_unsafe(db)
-        {
-            let author = implementation.top_mod(db).ingot(db);
-            if impl_ingots.contains(&author) {
-                relied.push(Reliance {
-                    author,
-                    user: key.owner(db),
-                    site: TrustSite::UnsafeImpl(implementation),
-                });
-            }
-        }
         let trait_inst = instantiated.trait_(db);
+        if let ImplementorOrigin::Hir(implementation) = selected.origin(db) {
+            visit(implementation, trait_inst.def(db));
+        }
         let mut selected_proofs = conds.clone();
         selected_proofs.extend(supertrait_bound_proofs(db, solve_cx, trait_inst));
         selected_proofs.extend(assoc_type_bound_proofs(db, solve_cx, trait_inst));
         pending.extend(selected_proofs.into_iter().rev());
     }
-    relied.finish(db)
 }
 
 /// The proofs of the supertrait bounds of `trait_inst`'s trait, instantiated
@@ -527,6 +621,19 @@ fn written_sources<'db>(
         }
         BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
     }
+    // The impl or trait that declares a method or an associated constant
+    // value writes types of its own (its header, its associated types).
+    let declaring = match owner {
+        BodyOwner::Func(func, _) => func.scope().parent_item(db),
+        BodyOwner::AnonConstBody { body, .. } => body.scope().parent_item(db),
+        _ => None,
+    };
+    items.extend(declaring.filter(|item| {
+        matches!(
+            item,
+            ItemKind::Impl(_) | ItemKind::ImplTrait(_) | ItemKind::Trait(_)
+        )
+    }));
     (param_owner, items)
 }
 
@@ -537,7 +644,7 @@ fn written_consts_of<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
     typed_body: &TypedBody<'db>,
-) -> Vec<TyId<'db>> {
+) -> Vec<WrittenConst<'db>> {
     let mut found = typed_body.path_consts().to_vec();
     let args = key.subst(db).generic_args(db);
     let (param_owner, items) = written_sources(db, key.owner(db));
@@ -570,18 +677,18 @@ fn written_consts_of<'db>(
 /// `written` with the generic parameters of `param_owner` replaced by `args`.
 fn instantiate_written<'db>(
     db: &'db dyn HirAnalysisDb,
-    written: Vec<TyId<'db>>,
+    written: Vec<WrittenConst<'db>>,
     param_owner: Option<GenericParamOwner<'db>>,
     args: &[TyId<'db>],
-) -> Vec<TyId<'db>> {
+) -> Vec<WrittenConst<'db>> {
     let subst = param_owner
         .filter(|_| !args.is_empty())
         .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
     written
         .into_iter()
-        .filter_map(|ty| match &subst {
-            Some(subst) => substitute_complete(db, ty, subst).ok(),
-            None => Some(ty),
+        .filter_map(|written| match &subst {
+            Some(subst) => written.substituted(db, subst),
+            None => Some(written),
         })
         .collect()
 }
@@ -776,7 +883,7 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
             SemanticDiagnosticSpan::Origin {
                 origin: SemOrigin::Body(_),
                 ..
-            }
+            } | SemanticDiagnosticSpan::Item(_)
         );
         let subject = if is_body { "body" } else { "call" };
         let (title, primary) = match self.site {

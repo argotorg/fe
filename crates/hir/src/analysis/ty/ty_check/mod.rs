@@ -3,8 +3,8 @@ mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
-    check_declared_type_requirements, declared_requirement_evidence, written_type_bounds,
-    written_type_consts, written_type_trust_goals,
+    WrittenConst, check_declared_type_requirements, declared_requirement_evidence,
+    written_type_bounds, written_type_consts, written_type_trust_goals,
 };
 mod contract;
 mod effect_env;
@@ -5455,7 +5455,7 @@ mod typed_body_tables {
         pub(super) path_trust_goals: Vec<TraitInstId<'db>>,
         /// The constants written in types in the body's paths, as constant
         /// types: array lengths and constant arguments, unevaluated.
-        pub(super) path_consts: Vec<TyId<'db>>,
+        pub(super) path_consts: Vec<WrittenConst<'db>>,
         /// What the compile-time evaluations made while typing the body
         /// used, with the place that asked for each, for the unsafe trust
         /// check. Carries no types, so instantiation leaves it as it is.
@@ -5939,9 +5939,12 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         this.path_trust_goals
             .iter_mut()
             .for_each(|goal| *goal = goal.fold_with(db, folder));
-        this.path_consts
-            .iter_mut()
-            .for_each(|written| *written = written.fold_with(db, folder));
+        this.path_consts.iter_mut().for_each(|written| {
+            written.const_ty = written.const_ty.fold_with(db, folder);
+            written.expected = written
+                .expected
+                .map(|expected| expected.fold_with(db, folder));
+        });
         this.into()
     }
 }
@@ -6012,7 +6015,7 @@ impl<'db> TypedBody<'db> {
     }
 
     /// The constants written in types in the body's paths, as constant types.
-    pub(crate) fn path_consts(&self) -> &[TyId<'db>] {
+    pub(crate) fn path_consts(&self) -> &[WrittenConst<'db>] {
         &self.tables.path_consts
     }
 

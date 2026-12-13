@@ -434,9 +434,16 @@ the implementation proves, calls a method or reads a constant of it, or calls
 a default method of its trait for its type. Supertraits of every selected
 trait, bounds on the provider of an effect (including the effects that a row
 stands for), and bounds that a trait puts on an associated type of a selected
-implementation count in the same way. So it needs `allow_unsafe = true` where
-it is relied on, as its `unsafe` blocks do where they run. An `unsafe impl`
-that nothing relies on needs no trust. Only the embedded `core` and `std` are
+implementation count in the same way. Compile-time constant evaluation reached
+from a checked package is judged by the same trust rule, including associated
+constants, type-position and generic-default constants, `msg` selectors and
+`SolCompat` ABI type queries, contract `#[slot]` and ABI boundary constants,
+`LaneCodec::BITS`, and `where` constant predicates; unreached items and
+overridden generic defaults in dependencies are not judged by this check
+(pre-existing eager checking of dependency modules during dependency diagnostic
+collection is outside this rule). So it needs `allow_unsafe = true` where
+it is relied on or evaluated, as its `unsafe` blocks do where they run. An
+`unsafe impl` or constant that nothing relies on or evaluates needs no trust. Only the embedded `core` and `std` are
 trusted without `allow_unsafe = true`, and a checked workspace member trusts
 same-workspace dependencies and dependencies reachable through
 `allow_unsafe = true` from itself, not an unrelated sibling's

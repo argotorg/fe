@@ -1,0 +1,27 @@
+// Each initializer below calls a function of `dep` that runs unsafe code, and
+// nothing trusts `dep`. The initializer of an associated constant is judged
+// where it is written, whether or not anything reads it: in an inherent impl,
+// in an `impl Trait`, and as the default of a trait, including one whose
+// declared type mentions a parameter of the trait and still type-checks as
+// written. A default that needs the types of an implementation (`const K:
+// Self::X = ..`) is judged where it is read.
+struct S {}
+impl S {
+    const INHERENT: i8 = dep::peek_inherent()
+}
+trait Tr {
+    const OVERRIDDEN: i8
+    const DEFAULT: i8 = dep::peek_default()
+}
+impl Tr for S {
+    const OVERRIDDEN: i8 = dep::peek_overridden()
+}
+
+trait Wide<const N: usize> {
+    const FILLED: [i8; N] = [dep::peek_param(); N]
+}
+
+#[test]
+fn nothing_reads_a_constant() {
+    assert!(true)
+}

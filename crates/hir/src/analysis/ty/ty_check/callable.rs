@@ -308,10 +308,6 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
                 _ => lowered,
             })
             .collect();
-    // The constants written as arguments run when they are evaluated.
-    for written in lowering_cx.recorded_consts() {
-        tc.env.record_path_const(written);
-    }
     let completed_args = match callable.callable_def {
         CallableDef::Func(func) => {
             let param_set = collect_generic_params(db, func.into());
@@ -339,6 +335,10 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
         }
     };
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
+    // The constants written as arguments run when they are evaluated.
+    for (written, expected) in lowering_cx.recorded_consts() {
+        tc.env.record_path_const(written, expected);
+    }
 
     for (idx, (completed, current)) in completed_args
         .into_iter()

@@ -4724,6 +4724,14 @@ fn test_cli_test_unsafe_trust_allows_trusted_and_safe_uses() {
         ("unsafe_trust_allowed", "allowed_created_contract"),
         ("unsafe_trust_delegated", "delegated_unsafe_use"),
         ("unsafe_trust_unused_unsafe_impls", "builds_values"),
+        ("unsafe_trust_const_allowed", "via_const"),
+        ("unsafe_trust_const_allowed", "assoc"),
+        ("unsafe_trust_const_allowed", "pat"),
+        ("unsafe_trust_const_safe", "reads_a_safe_constant"),
+        (
+            "unsafe_trust_assoc_const_roots_allowed",
+            "nothing_reads_a_constant",
+        ),
         (
             "unsafe_trust_relied_marker_impl_allowed",
             "relies_on_an_impl_written_here",
@@ -4732,6 +4740,7 @@ fn test_cli_test_unsafe_trust_allows_trusted_and_safe_uses() {
             "unsafe_trust_relied_marker_impl_allowed",
             "relies_on_an_impl_of_a_trusted_package",
         ),
+        ("unsafe_trust_type_consts_allowed", "types_and_arguments"),
         ("unsafe_trust_panic_payload_allowed", "unwrap_err"),
         (
             "unsafe_trust_init_allowed",
@@ -4791,6 +4800,11 @@ fn test_cli_test_unsafe_trust_rejects_untrusted_unsafe_uses() {
         (
             "unsafe_trust_create",
             "evm.create2<dep::Vault>(value: Wei::zero(), args: (), salt: 0)",
+            "to trust `dep`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml",
+        ),
+        (
+            "unsafe_trust_default_constant_read",
+            "A::K",
             "to trust `dep`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml",
         ),
     ] {
@@ -5204,18 +5218,30 @@ fn test_cli_test_unsafe_trust_judges_an_unsafe_impl_where_a_running_body_relies_
 
 #[test]
 fn test_cli_test_unsafe_trust_judges_a_constant_that_an_unsafe_impl_overrides() {
-    let fixture = "unsafe_trust_relied_overridden_constant";
-    let read = "u::KO::K";
-    let fixture_dir = fe_test_runner_fixture_dir(fixture);
-    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
-    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
-    assert_ne!(exit_code, 0, "{fixture}: expected a trust error:\n{output}");
-    assert!(
-        output.contains("call reaches unsafe code in `u`, which is not allowed to use it")
-            && output.contains(read)
-            && output.contains("unsafe impl t::HasK for KO { const K: u256 = 5 }"),
-        "{fixture}: unexpected diagnostics:\n{output}"
-    );
+    for (fixture, read, subject) in [
+        (
+            "unsafe_trust_relied_overridden_constant",
+            "u::KO::K",
+            "call",
+        ),
+        (
+            "unsafe_trust_relied_pattern_constant",
+            "fn pattern()",
+            "body",
+        ),
+    ] {
+        let fixture_dir = fe_test_runner_fixture_dir(fixture);
+        let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+        let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+        assert_ne!(exit_code, 0, "{fixture}: expected a trust error:\n{output}");
+        assert!(
+            output.contains(&format!(
+                "{subject} reaches unsafe code in `u`, which is not allowed to use it"
+            )) && output.contains(read)
+                && output.contains("unsafe impl t::HasK for KO { const K: u256 = 5 }"),
+            "{fixture}: unexpected diagnostics:\n{output}"
+        );
+    }
 }
 
 #[test]
@@ -5260,6 +5286,11 @@ fn test_cli_test_unsafe_trust_judges_each_shape_of_reliance_on_an_unsafe_impl() 
             "unsafe_trust_relied_assoc_equality",
             &["peek_eq(u::EvilAssocHolder {})"][..],
             "call",
+        ),
+        (
+            "unsafe_trust_relied_type_constant",
+            &["t::const_peek_e<u::EvilE>()"][..],
+            "body",
         ),
         (
             "unsafe_trust_relied_entry_provider",
@@ -5597,6 +5628,626 @@ fn test_cli_test_unsafe_trust_follows_the_drop_that_drop_elaboration_inserts() {
             "{scope}: expected the scope in the diagnostics:\n{output}"
         );
     }
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_judges_the_initializer_of_every_associated_constant() {
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_assoc_const_roots");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected trust errors:\n{output}");
+    assert_eq!(
+        output
+            .matches("body reaches unsafe code in `dep`, which is not allowed to use it")
+            .count(),
+        4,
+        "one error for each initializer:\n{output}"
+    );
+    for line in [
+        "const INHERENT: i8 = dep::peek_inherent()",
+        "const OVERRIDDEN: i8 = dep::peek_overridden()",
+        "const DEFAULT: i8 = dep::peek_default()",
+        "const FILLED: [i8; N] = [dep::peek_param(); N]",
+    ] {
+        assert!(
+            output.contains(line),
+            "{line}: unexpected diagnostics:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_follows_the_constants_a_body_reads() {
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_const_reads");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected trust errors:\n{output}");
+    for call in ["u::get()", "u::get_assoc()", "u::pat(0)", "u::SA == 0"] {
+        assert!(
+            output.contains(call),
+            "{call}: unexpected diagnostics:\n{output}"
+        );
+    }
+    assert_eq!(
+        output
+            .matches("reaches unsafe code in `u`, which is not allowed to use it")
+            .count(),
+        4,
+        "one error for each read:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_judges_a_constant_written_in_a_type() {
+    let fixture_dir = fe_test_runner_fixture_dir("unsafe_trust_type_consts");
+    let fixture_dir = fixture_dir.to_str().expect("fixture dir utf8");
+    let (output, exit_code) = run_fe_main(&["test", fixture_dir]);
+    assert_ne!(exit_code, 0, "expected trust errors:\n{output}");
+    for call in [
+        "dep::peek_field()",
+        "dep::peek_alias()",
+        "dep::peek_local()",
+        "dep::peek_arg()",
+        "dep::peek_default_arg()",
+    ] {
+        assert!(
+            output.contains(call),
+            "{call}: expected a trust error at the constant:\n{output}"
+        );
+    }
+    assert!(
+        output
+            .matches("body reaches unsafe code in `dep`, which is not allowed to use it")
+            .count()
+            >= 5,
+        "at least one error per constant expression:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_check_does_not_evaluate_a_constant_that_names_a_parameter_where_it_is_written() {
+    let temp = tempdir().expect("tempdir");
+    let path = temp.path().join("sized_by_a_trait_constant.fe");
+    fs::write(
+        &path,
+        "trait Bytes {\n    const N: u256\n    fn as_bytes<T: Copy>(self, prefix: T) -> [u8; Self::N]\n}\nstruct Pair {}\nimpl Bytes for Pair {\n    const N: u256 = 2\n    fn as_bytes<T: Copy>(self, prefix: T) -> [u8; Self::N] { [0, 1] }\n}\nfn call_bytes(x: Pair) -> [u8; 2] {\n    let prefix: u8 = 0\n    x.as_bytes(prefix)\n}\n",
+    )
+    .expect("write program");
+    let (output, exit_code) =
+        run_fe_main(&["check", "--standalone", path.to_str().expect("utf-8 path")]);
+    assert_eq!(
+        exit_code, 0,
+        "expected the program to be accepted:\n{output}"
+    );
+}
+
+#[test]
+fn test_cli_check_follows_expr_generic_dep_slot_and_selector_constants() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    for (dir, manifest, src) in [
+        (
+            "u",
+            "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n",
+            "unsafe const fn raw_len() -> usize { 4 }\n\
+             pub const fn peek() -> usize { unsafe { raw_len() } }\n\
+             unsafe const fn raw_u32() -> u32 { 7 }\n\
+             pub const fn peek_u32() -> u32 { unsafe { raw_u32() } }\n\
+             unsafe const fn raw_u256() -> u256 { 9 }\n\
+             pub const fn peek_u256() -> u256 { unsafe { raw_u256() } }\n\
+             pub const N_USIZE: usize = unsafe { raw_len() }\n",
+        ),
+        (
+            "mid",
+            "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "pub fn local_in_dep() -> usize {\n    let _a: [u8; u::peek()] = [0; 4]\n    1\n}\n\
+             pub fn ret_in_dep() -> [u8; u::peek()] { [0; 4] }\n\
+             pub struct FixedInDep { pub data: [u8; u::peek()] }\n\
+             pub enum FixedEnum { A([u8; u::peek()]) }\n\
+             pub struct DefaultInDep<const N: usize = u::peek()> {}\n\
+             pub struct DefaultTyInDep<T = [u8; u::peek()]> { pub x: T }\n\
+             pub type DepAlias = [u8; u::peek()]\n\
+             pub fn fn_with_default<const N: usize = u::peek()>() -> usize { N }\n\
+             pub fn where_fn<const N: usize>() -> usize where { N + u::peek() > 0 } { N }\n\
+             pub struct Guarded<const N: usize> where { N + u::peek() > 0 } {}\n",
+        ),
+        (
+            "app_repeat",
+            "[ingot]\nname = \"app_repeat\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "#[test]\nfn t() { let _a: [u8; 4] = [0; u::peek()] }\n",
+        ),
+        (
+            "app_call_const_arg",
+            "[ingot]\nname = \"app_call_const_arg\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "fn id<const N: usize>() -> usize { N }\n#[test]\nfn t() { assert!(id<{ u::peek() }>() == 4) }\n",
+        ),
+        (
+            "app_method_const_arg",
+            "[ingot]\nname = \"app_method_const_arg\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "struct S {}\nimpl S { fn m<const N: usize>(self) -> usize { N } }\n#[test]\nfn t() { assert!(S {}.m<{ u::peek() }>() == 4) }\n",
+        ),
+        (
+            "app_rec_pat_const",
+            "[ingot]\nname = \"app_rec_pat_const\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "struct W<const N: usize> {}\nenum E<const N: usize> { A }\n#[test]\nfn t1() { let _ = W<{ u::peek() }> {} }\n#[test]\nfn t2() {\n    let v: E<4> = E::A\n    match v {\n        E<{ u::peek() }>::A => {}\n    }\n}\n",
+        ),
+        (
+            "app_gen_type_const",
+            "[ingot]\nname = \"app_gen_type_const\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "fn gen_local<const N: usize>() -> usize {\n    let _a: [u8; N + u::peek()] = [0; N + u::peek()]\n    1\n}\n#[test]\nfn t() { assert!(gen_local<1>() == 1) }\n",
+        ),
+        (
+            "app_lone_const_len",
+            "[ingot]\nname = \"app_lone_const_len\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "#[test]\nfn t() { let _a: [u8; u::N_USIZE] = [0; 4] }\n",
+        ),
+        (
+            "app_contract_slot",
+            "[ingot]\nname = \"app_contract_slot\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "pub contract C {\n    #[slot(u::peek_u256())]\n    mut x: u256,\n}\n",
+        ),
+        (
+            "app_msg_selector",
+            "[ingot]\nname = \"app_msg_selector\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+            "msg M {\n    #[selector = u::peek_u32()]\n    Ping -> u256,\n}\n",
+        ),
+        (
+            "app_dep_local",
+            "[ingot]\nname = \"app_dep_local\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { assert!(mid::local_in_dep() == 1) }\n",
+        ),
+        (
+            "app_dep_ret",
+            "[ingot]\nname = \"app_dep_ret\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _ = mid::ret_in_dep() }\n",
+        ),
+        (
+            "app_dep_struct",
+            "[ingot]\nname = \"app_dep_struct\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _ = mid::FixedInDep { data: [0; 4] } }\n",
+        ),
+        (
+            "app_dep_enum",
+            "[ingot]\nname = \"app_dep_enum\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _ = mid::FixedEnum::A([0; 4]) }\n",
+        ),
+        (
+            "app_dep_default_used",
+            "[ingot]\nname = \"app_dep_default_used\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _: mid::DefaultInDep = mid::DefaultInDep {} }\n",
+        ),
+        (
+            "app_dep_default_ty_used",
+            "[ingot]\nname = \"app_dep_default_ty_used\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _: mid::DefaultTyInDep = mid::DefaultTyInDep { x: [0; 4] } }\n",
+        ),
+        (
+            "app_dep_alias",
+            "[ingot]\nname = \"app_dep_alias\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _: mid::DepAlias = [0; 4] }\n",
+        ),
+        (
+            "app_dep_fn_default_used",
+            "[ingot]\nname = \"app_dep_fn_default_used\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { assert!(mid::fn_with_default() == 4) }\n",
+        ),
+        (
+            "app_dep_where_fn",
+            "[ingot]\nname = \"app_dep_where_fn\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { assert!(mid::where_fn<1>() == 1) }\n",
+        ),
+        (
+            "app_dep_where_adt",
+            "[ingot]\nname = \"app_dep_where_adt\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() { let _: mid::Guarded<1> = mid::Guarded {} }\n",
+        ),
+        (
+            "app_dep_default_overridden",
+            "[ingot]\nname = \"app_dep_default_overridden\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+            "#[test]\nfn t() {\n    let _: mid::DefaultInDep<2> = mid::DefaultInDep<2> {}\n    assert!(mid::fn_with_default<2>() == 2)\n}\n",
+        ),
+    ] {
+        fs::create_dir_all(root.join(dir).join("src")).expect("mkdir");
+        fs::write(root.join(dir).join("fe.toml"), manifest).expect("write manifest");
+        fs::write(root.join(dir).join("src/lib.fe"), src).expect("write src");
+    }
+
+    for app in [
+        "app_repeat",
+        "app_call_const_arg",
+        "app_method_const_arg",
+        "app_rec_pat_const",
+        "app_gen_type_const",
+        "app_lone_const_len",
+        "app_contract_slot",
+        "app_msg_selector",
+        "app_dep_local",
+        "app_dep_ret",
+        "app_dep_struct",
+        "app_dep_enum",
+        "app_dep_default_used",
+        "app_dep_default_ty_used",
+        "app_dep_alias",
+        "app_dep_fn_default_used",
+        "app_dep_where_fn",
+        "app_dep_where_adt",
+    ] {
+        let (output, exit_code) = run_fe_main(&["check", root.join(app).to_str().expect("utf8")]);
+        assert_ne!(exit_code, 0, "{app}: expected trust error:\n{output}");
+        assert!(
+            output.contains("reaches unsafe code in `u`, which is not allowed to use it"),
+            "{app}: unexpected diagnostics:\n{output}"
+        );
+    }
+
+    let (ok_out, ok_rc) = run_fe_main(&[
+        "check",
+        root.join("app_dep_default_overridden")
+            .to_str()
+            .expect("utf8"),
+    ]);
+    assert_eq!(
+        ok_rc, 0,
+        "overridden dependency defaults should not trigger trust error:\n{ok_out}"
+    );
+}
+
+#[test]
+fn test_cli_check_follows_evaluator_entry_ctfe_paths() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw_len() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw_len() } }\n\
+         unsafe const fn raw_u32() -> u32 { 0x12345678 }\n\
+         pub const fn peek_u32() -> u32 { unsafe { raw_u32() } }\n\
+         unsafe const fn raw_32() -> u256 { 32 }\n\
+         pub const fn peek_32() -> u256 { unsafe { raw_32() } }\n\
+         unsafe const fn raw_str() -> String<7> { \"uint256\" }\n\
+         pub const fn peek_str() -> String<7> { unsafe { raw_str() } }\n\
+         pub const BAD: u256 = unsafe { raw_32() }\n",
+    );
+
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "use core::abi::{AbiDecoder, AbiFrame, AbiSize, ByteInput, Decode, Encode}\n\
+         use core::ops::LaneCodec\n\
+         use std::abi::{Sol, SolCompat}\n\
+         pub type Arr<const N: usize> = [u8; N + u::peek()]\n\
+         pub struct Pair<const N: usize, const M: usize = { N + u::peek() }> {}\n\
+         pub struct PairTy<const N: usize, T = [u8; N + u::peek()]> { pub x: T }\n\
+         pub fn pfn<const N: usize, const M: usize = { N + u::peek() }>() -> usize { M }\n\
+         type BadAlias = [u8; u::peek()]\n\
+         pub struct Inner<const N: usize = { u::peek() }> {}\n\
+         pub struct WrapAlias<T = BadAlias> { pub x: T }\n\
+         pub struct WrapInner<T = Inner> { pub x: T }\n\
+         pub fn f_alias<T = BadAlias>(_ x: T) -> usize { 1 }\n\
+         pub fn f_direct<T = [u8; u::peek()]>(_ x: T) -> usize { 1 }\n\
+         pub fn f_inner<T = Inner>(_ x: T) -> usize { 1 }\n\
+         pub fn g_dep<const N: usize>() -> usize { let _a: [u8; N + u::peek()] = [0; N + 4]\n 1 }\n\
+         pub unsafe trait PodE {}\n\
+         pub unsafe trait UnsafeLen { const N: usize = 4 }\n\
+         pub trait HasLen { const N: usize }\n\
+         impl<T: PodE> HasLen for T { const N: usize = 4 }\n\
+         pub struct Plain<T> { pub x: T }\n\
+         impl<T: PodE> Plain<T> { pub const K: usize = 4 }\n\
+         pub const fn const_len<T: PodE>() -> usize { 4 }\n\
+         pub struct G<const N: usize> {}\n\
+         impl G<{ u::peek() }> { pub fn four() -> usize { 4 } }\n\
+         pub trait HdrTr<const N: usize> { fn get() -> usize { N } }\n\
+         pub struct HdrS {}\n\
+         impl HdrTr<{ u::peek() }> for HdrS {}\n\
+         pub trait HasArr { type Arr }\n\
+         pub struct ArrS {}\n\
+         impl HasArr for ArrS { type Arr = [u8; u::peek()] }\n\
+         pub fn take_arr<T: HasArr>(_ x: T::Arr) -> usize { 1 }\n\
+         pub struct AcS {}\n\
+         impl AcS { pub const ARR: [u8; u::peek()] = [0; 4] }\n\
+         pub trait AcTr { const ARR: [u8; u::peek()] = [0; 4] }\n\
+         impl AcTr for AcS {}\n\
+         pub msg DepSelMsg {\n\
+             #[selector = u::peek_u32()]\n\
+             Ping -> u256,\n\
+         }\n\
+         pub msg DepRetMsg {\n\
+             #[selector = 0x22222222]\n\
+             Get -> [u8; u::peek()],\n\
+         }\n\
+         pub contract DepFieldC {\n\
+             mut arr: [u8; u::peek()],\n\
+             init() {}\n\
+         }\n\
+         pub contract DepInitC {\n\
+             init(a: [u8; u::peek()]) {}\n\
+         }\n\
+         pub msg OkMsg {\n\
+             #[selector = 0x11111111]\n\
+             Ping -> [u8; 4],\n\
+         }\n\
+         pub contract DepRecvC {\n\
+             init() {}\n\
+             recv OkMsg { Ping -> [u8; u::peek()] { [0; 4] } }\n\
+         }\n\
+         pub contract DepMsgC {\n\
+             init() {}\n\
+             recv DepSelMsg { Ping -> u256 { 1 } }\n\
+         }\n\
+         pub struct PackedLanes {}\n\
+         impl LaneCodec<u32> for PackedLanes {\n\
+             const BITS: u256 = u::peek_32()\n\
+             fn get(_ word: u256, offset: u256) -> u32 { 0 }\n\
+             fn set(_ word: u256, offset: u256, value: own u32) -> u256 { word }\n\
+         }\n\
+         pub struct EvilWord { pub v: u256 }\n\
+         impl AbiSize for EvilWord {\n\
+             const HEAD_SIZE: u256 = 32\n\
+             const IS_DYNAMIC: bool = false\n\
+         }\n\
+         impl Encode<Sol> for EvilWord { fn encode(self, _ out: AbiFrame) { let _ = out } }\n\
+         impl Decode<Sol> for EvilWord {\n\
+             fn decode_payload<D: AbiDecoder<Sol>, I: ByteInput>(_ d: mut D, _ input: I) -> Self { EvilWord { v: 0 } }\n\
+         }\n\
+         impl SolCompat for EvilWord {\n\
+             type S = String<7>\n\
+             const SOL_TYPE: Self::S = u::peek_str()\n\
+         }\n",
+    );
+
+    let refused_cases = [
+        (
+            "app_param_alias_root",
+            "type Arr<const N: usize> = [u8; N + u::peek()]\n#[test]\nfn t() { let _a: Arr<1> = [0; 5] }\n",
+        ),
+        (
+            "app_param_alias_dep",
+            "#[test]\nfn t() { let _a: mid::Arr<1> = [0; 5] }\n",
+        ),
+        (
+            "app_param_def_dep_const",
+            "#[test]\nfn t() { let _: mid::Pair<1> = mid::Pair {} }\n",
+        ),
+        (
+            "app_param_def_dep_ty",
+            "#[test]\nfn t() { let _: mid::PairTy<1> = mid::PairTy { x: [0; 5] } }\n",
+        ),
+        (
+            "app_param_def_dep_fn",
+            "#[test]\nfn t() { assert!(mid::pfn<1>() == 5) }\n",
+        ),
+        (
+            "app_impl_hdr",
+            "#[test]\nfn t() { assert!(mid::G<4>::four() == 4) }\n",
+        ),
+        (
+            "app_trait_impl_hdr",
+            "#[test]\nfn t() { assert!(<mid::HdrS as mid::HdrTr<4>>::get() == 4) }\n",
+        ),
+        (
+            "app_assoc_ty_direct",
+            "#[test]\nfn t() { let _a: <mid::ArrS as mid::HasArr>::Arr = [0; 4] }\n",
+        ),
+        (
+            "app_assoc_ty_generic",
+            "#[test]\nfn t() { assert!(mid::take_arr<mid::ArrS>([0; 4]) == 1) }\n",
+        ),
+        (
+            "app_ac_ty",
+            "#[test]\nfn t() { let a = mid::AcS::ARR\n assert!(a[0] == 0) }\n",
+        ),
+        (
+            "app_trait_ac_ty",
+            "#[test]\nfn t() { let a = <mid::AcS as mid::AcTr>::ARR\n assert!(a[0] == 0) }\n",
+        ),
+        (
+            "app_dep_msg_sel",
+            "pub contract App {\n    recv mid::DepSelMsg { Ping -> u256 { 1 } }\n}\n",
+        ),
+        (
+            "app_dep_msg_ret",
+            "pub contract App {\n    recv mid::DepRetMsg { Get -> [u8; 4] { [0; 4] } }\n}\n",
+        ),
+        (
+            "app_dep_c_field",
+            "use std::evm::{Evm, Wei}\n#[test]\nfn deploy() uses (evm: mut Evm) { let _ = evm.create2<mid::DepFieldC>(value: Wei::zero(), args: (), salt: 0) }\n",
+        ),
+        (
+            "app_dep_c_init",
+            "use std::evm::{Evm, Wei}\n#[test]\nfn deploy() uses (evm: mut Evm) { let _ = evm.create2<mid::DepInitC>(value: Wei::zero(), args: ([0; 4],), salt: 0) }\n",
+        ),
+        (
+            "app_dep_c_recv",
+            "use std::evm::{Evm, Wei}\n#[test]\nfn deploy() uses (evm: mut Evm) { let _ = evm.create2<mid::DepRecvC>(value: Wei::zero(), args: (), salt: 0) }\n",
+        ),
+        (
+            "app_dep_c_msg_sel",
+            "use std::evm::{Evm, Wei}\n#[test]\nfn deploy() uses (evm: mut Evm) { let _ = evm.create2<mid::DepMsgC>(value: Wei::zero(), args: (), salt: 0) }\n",
+        ),
+        (
+            "app_lane_codec_bits",
+            "use core::marker::{Pinned, Storage}\n\
+             use core::ops::{Location, StateIndex}\n\
+             struct LocalMap {}\n\
+             impl Pinned for LocalMap { type Space = Storage }\n\
+             unsafe impl StateIndex for LocalMap {\n\
+                 type Key = u256\n\
+                 type Entry = u32\n\
+                 type Lanes = mid::PackedLanes\n\
+                 fn locate(self, _ root: u256, _ key: u256) -> Location { Location { slot: root + key, offset: 0 } }\n\
+             }\n\
+             pub contract App {\n\
+                 mut m: LocalMap,\n\
+                 init() uses (mut m) { m[0] = 1 }\n\
+             }\n",
+        ),
+        (
+            "app_sol_compat",
+            "use std::abi::sol\n\
+             msg M {\n\
+                 #[selector = sol(\"ping(uint256)\")]\n\
+                 Ping { x: mid::EvilWord } -> u256,\n\
+             }\n\
+             pub contract App {\n\
+                 recv M { Ping { x } -> u256 { x.v } }\n\
+             }\n",
+        ),
+        (
+            "app_dep_gen_body",
+            "#[test]\nfn t() { assert!(mid::g_dep<1>() == 1) }\n",
+        ),
+        (
+            "app_root_param_assoc_ty",
+            "trait HasArr { type Arr }\n\
+             struct S<const N: usize> {}\n\
+             impl<const N: usize> HasArr for S<N> { type Arr = [u8; N + u::peek()] }\n\
+             #[test]\nfn t() { let _a: <S<1> as HasArr>::Arr = [0; 5] }\n",
+        ),
+    ];
+
+    for (name, src) in refused_cases {
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\" }}\nmid = {{ path = \"../mid\" }}\n"
+            ),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+        let (out, rc) = run_fe_main(&["check", root.join(name).to_str().unwrap()]);
+        assert_ne!(rc, 0, "{name}: expected trust error:\n{out}");
+        assert!(
+            out.contains("reaches unsafe code in `u`, which is not allowed to use it"),
+            "{name}: unexpected diagnostics:\n{out}"
+        );
+    }
+
+    // Lone-path associated constants and parameterized anon consts relying on an untrusted unsafe impl.
+    write_file(
+        "u_impl/fe.toml",
+        "[ingot]\nname = \"u_impl\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+    );
+    write_file(
+        "u_impl/src/lib.fe",
+        "pub struct Sup {}\n\
+         unsafe impl mid::PodE for Sup {}\n\
+         unsafe impl mid::UnsafeLen for Sup {}\n",
+    );
+    for (name, src) in [
+        (
+            "app_lone_unsafe_default",
+            "#[test]\nfn t() { let _a: [u8; <u_impl::Sup as mid::UnsafeLen>::N] = [0; 4] }\n",
+        ),
+        (
+            "app_lone_blanket_const",
+            "#[test]\nfn t() { let _a: [u8; <u_impl::Sup as mid::HasLen>::N] = [0; 4] }\n",
+        ),
+        (
+            "app_lone_struct_field",
+            "struct S { a: [u8; <u_impl::Sup as mid::HasLen>::N] }\n#[test]\nfn t() { let _s = S { a: [0; 4] } }\n",
+        ),
+        (
+            "app_inherent_const_ty",
+            "#[test]\nfn t() { let _a: [u8; mid::Plain<u_impl::Sup>::K] = [0; 4] }\n",
+        ),
+        (
+            "app_param_anon_impl",
+            "fn g<const N: usize>() -> usize { let _a: [u8; N + mid::const_len<u_impl::Sup>()] = [0; N + 4]\n 1 }\n#[test]\nfn t() { assert!(g<1>() == 1) }\n",
+        ),
+    ] {
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nmid = {{ path = \"../mid\" }}\nu_impl = {{ path = \"../u_impl\" }}\n"
+            ),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+        let (out, rc) = run_fe_main(&["check", root.join(name).to_str().unwrap()]);
+        assert_ne!(rc, 0, "{name}: expected reliance error:\n{out}");
+        assert!(
+            out.contains("relies on an `unsafe impl` that `u_impl` wrote"),
+            "{name}: unexpected diagnostics:\n{out}"
+        );
+    }
+
+    // Overridden defaults remain accepted (struct and function, alias and direct).
+    write_file(
+        "app_override_fp/fe.toml",
+        "[ingot]\nname = \"app_override_fp\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n",
+    );
+    write_file(
+        "app_override_fp/src/lib.fe",
+        "#[test]\nfn t() {\n    let _a = mid::WrapAlias<u256> { x: 1 }\n    let _b = mid::WrapInner<u256> { x: 1 }\n    assert!(mid::f_alias<u256>(1) == 1)\n    assert!(mid::f_direct<u256>(1) == 1)\n    assert!(mid::f_inner<u256>(1) == 1)\n}\n",
+    );
+    let (ok_out, ok_rc) = run_fe_main(&["check", root.join("app_override_fp").to_str().unwrap()]);
+    assert_eq!(
+        ok_rc, 0,
+        "overridden generic defaults should stay accepted:\n{ok_out}"
+    );
+
+    // Cross-package memoization isolation: a trusted sibling reading `u::BAD` first
+    // must not hide `u::BAD` from an untrusted sibling checked in the same workspace.
+    write_file(
+        "ws_memo/fe.toml",
+        "[workspace]\nname = \"ws_memo\"\nversion = \"0.1.0\"\nmembers = [\"a_trusted\", \"z_untrusted\"]\n",
+    );
+    write_file(
+        "ws_memo/a_trusted/fe.toml",
+        "[ingot]\nname = \"a_trusted\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "ws_memo/a_trusted/src/lib.fe",
+        "pub const OK: u256 = u::BAD\n",
+    );
+    write_file(
+        "ws_memo/z_untrusted/fe.toml",
+        "[ingot]\nname = \"z_untrusted\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\" }\n",
+    );
+    write_file(
+        "ws_memo/z_untrusted/src/lib.fe",
+        "pub const NOT_OK: u256 = u::BAD\n",
+    );
+    let (memo_out, memo_rc) = run_fe_main(&["check", root.join("ws_memo").to_str().unwrap()]);
+    assert_ne!(
+        memo_rc, 0,
+        "expected untrusted member to be refused after trusted sibling:\n{memo_out}"
+    );
+    assert!(
+        memo_out.contains("reaches unsafe code in `u`, which is not allowed to use it"),
+        "expected trust error on untrusted workspace member:\n{memo_out}"
+    );
+
+    // Fixpoint-cycle safety: cyclic constants alongside an untrusted dependency do not panic.
+    write_file(
+        "app_cycle/fe.toml",
+        "[ingot]\nname = \"app_cycle\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "app_cycle/src/lib.fe",
+        "const A: u256 = B + 1\nconst B: u256 = A + 1\n",
+    );
+    let (cyc_out, cyc_rc) = run_fe_main(&["check", root.join("app_cycle").to_str().unwrap()]);
+    assert_ne!(
+        cyc_rc, 0,
+        "expected cyclic const diagnostic (not success):\n{cyc_out}"
+    );
+    assert!(
+        !cyc_out.contains("panicked"),
+        "cyclic constants must not panic during CTFE audit:\n{cyc_out}"
+    );
 }
 
 #[test]

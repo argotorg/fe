@@ -1,0 +1,14 @@
+// A constant written in a type, a const generic argument or the default of a
+// generic parameter is evaluated where it is written, and calls a function of
+// `dep` that runs unsafe code. Each uses its own function so each is judged.
+pub struct Fixed { pub data: [u8; dep::peek_field()] }
+pub type Alias = [u8; dep::peek_alias()]
+pub struct Buf<const N: usize> {}
+pub struct Default<const N: usize = dep::peek_default_arg()> {}
+
+#[test]
+fn types_and_arguments() {
+    let _local: [u8; dep::peek_local()] = [0; dep::peek_local()]
+    let _arg: Buf<{ dep::peek_arg() }> = Buf {}
+    assert!(true)
+}

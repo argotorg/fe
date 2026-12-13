@@ -264,7 +264,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// The constants written in types in the body's paths (array lengths and
     /// constant arguments, as constant types), whose evaluation runs the code
     /// they name.
-    path_consts: Vec<TyId<'db>>,
+    path_consts: Vec<super::const_requirements::WrittenConst<'db>>,
 
     /// The unsafe code that compile-time evaluations made while typing the
     /// body used, each with the place that asked for the value, retained on
@@ -314,8 +314,13 @@ impl<'db> TyCheckEnv<'db> {
     pub(super) fn record_path_const(
         &mut self,
         const_ty: crate::analysis::ty::const_ty::ConstTyId<'db>,
+        expected: Option<TyId<'db>>,
     ) {
-        self.path_consts.push(TyId::const_ty(self.db, const_ty));
+        self.path_consts
+            .push(super::const_requirements::WrittenConst {
+                const_ty: TyId::const_ty(self.db, const_ty),
+                expected,
+            });
     }
 
     /// Records that evaluating a constant for the code at `origin` used the
@@ -799,11 +804,13 @@ impl<'db> TyCheckEnv<'db> {
         );
         self.path_trust_goals.extend(bounds.iter().copied());
         self.path_trust_goals.extend(projections);
-        self.path_consts.extend(
-            consts
-                .into_iter()
-                .map(|const_ty| TyId::const_ty(self.db, const_ty)),
-        );
+        self.path_consts
+            .extend(consts.into_iter().map(|(const_ty, expected)| {
+                super::const_requirements::WrittenConst {
+                    const_ty: TyId::const_ty(self.db, const_ty),
+                    expected,
+                }
+            }));
         for (alias, args) in alias_uses {
             self.path_consts
                 .extend(super::const_requirements::alias_consts(
@@ -1824,9 +1831,12 @@ impl<'db> TyCheckEnv<'db> {
         self.path_trust_goals
             .iter_mut()
             .for_each(|goal| *goal = goal.fold_with(self.db, &mut prober));
-        self.path_consts
-            .iter_mut()
-            .for_each(|written| *written = written.fold_with(self.db, &mut prober));
+        self.path_consts.iter_mut().for_each(|written| {
+            written.const_ty = written.const_ty.fold_with(self.db, &mut prober);
+            written.expected = written
+                .expected
+                .map(|expected| expected.fold_with(self.db, &mut prober));
+        });
         let mut expr_place = SecondaryMap::new();
         let mut expr_places: PrimaryMap<super::ExprPlaceId, Place<'db>> = PrimaryMap::new();
         for expr in self.body.exprs(self.db).keys() {

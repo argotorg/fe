@@ -445,14 +445,14 @@ impl<'db> GenericParamTypeSet<'db> {
                 let Some(arg) = arg else {
                     return Ok(None);
                 };
-                // A default that the use instantiates is evaluated where the use
-                // is, so its constant is a written constant of the use. An
-                // overridden default is never instantiated, so never recorded.
-                if from_default
-                    && let Some(lowering_cx) = application.lowering_cx()
+                // A constant argument, or a default that the use instantiates, is
+                // evaluated where the use is, as the parameter's type says, so it
+                // is a written constant of the use. An overridden default is never
+                // instantiated, so never recorded.
+                if let Some(lowering_cx) = application.lowering_cx()
                     && let TyData::ConstTy(const_ty) = arg.data(db)
                 {
-                    lowering_cx.record_const(*const_ty);
+                    lowering_cx.record_const(*const_ty, expected);
                 }
                 // Explicit eager const arguments must have the same identity
                 // here as after TyId::app; later defaults capture this prefix.

@@ -1195,7 +1195,7 @@ pub(crate) struct PathRequirements<'db> {
     /// The constants written in the lowered type (array lengths and constant
     /// arguments), unevaluated. Evaluating them runs the code they name, so
     /// the unsafe trust check evaluates them where the type is used.
-    pub(crate) consts: Vec<ConstTyId<'db>>,
+    pub(crate) consts: Vec<(ConstTyId<'db>, Option<TyId<'db>>)>,
 }
 
 impl<'db> PathRequirements<'db> {
@@ -1954,13 +1954,38 @@ fn collect_alias_trust_goals<'db>(
     }
 }
 
+/// A constant written in a type, unevaluated (as a constant type), with the
+/// type its position gives it when that is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct WrittenConst<'db> {
+    pub(crate) const_ty: TyId<'db>,
+    pub(crate) expected: Option<TyId<'db>>,
+}
+
+impl<'db> WrittenConst<'db> {
+    /// The constant with the generic parameters of `subst` replaced.
+    pub(crate) fn substituted(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        subst: &CompleteSubst<'db>,
+    ) -> Option<Self> {
+        Some(Self {
+            const_ty: substitute_complete(db, self.const_ty, subst).ok()?,
+            expected: match self.expected {
+                Some(expected) => Some(substitute_complete(db, expected, subst).ok()?),
+                None => None,
+            },
+        })
+    }
+}
+
 /// The constants written in the types of `item` (array lengths and constant
 /// arguments, unevaluated, each as a constant type), excluding generic
 /// parameter defaults, which are only evaluated when not overridden.
 pub(crate) fn written_type_consts<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
-) -> Vec<TyId<'db>> {
+) -> Vec<WrittenConst<'db>> {
     let mut visited = FxHashSet::default();
     let mut consts = Vec::new();
     collect_written_consts(db, item, &mut visited, &mut consts);
@@ -1973,7 +1998,7 @@ pub(super) fn alias_consts<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: crate::hir_def::TypeAlias<'db>,
     args: &[TyId<'db>],
-) -> Vec<TyId<'db>> {
+) -> Vec<WrittenConst<'db>> {
     let mut visited = FxHashSet::default();
     let mut consts = Vec::new();
     collect_alias_consts(db, alias, args, &mut visited, &mut consts);
@@ -1985,7 +2010,7 @@ fn collect_alias_consts<'db>(
     alias: crate::hir_def::TypeAlias<'db>,
     args: &[TyId<'db>],
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
-    out: &mut Vec<TyId<'db>>,
+    out: &mut Vec<WrittenConst<'db>>,
 ) {
     if !visited.insert(alias) {
         return;
@@ -1998,7 +2023,7 @@ fn collect_alias_consts<'db>(
     }
     if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
         for written in raw {
-            if let Ok(instantiated) = substitute_complete(db, written, &subst) {
+            if let Some(instantiated) = written.substituted(db, &subst) {
                 out.push(instantiated);
             }
         }
@@ -2011,7 +2036,7 @@ fn collect_written_consts<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
-    out: &mut Vec<TyId<'db>>,
+    out: &mut Vec<WrittenConst<'db>>,
 ) {
     for entry in written_types(db, item) {
         let WrittenEntry::Type(written) = entry else {
@@ -2025,7 +2050,10 @@ fn collect_written_consts<'db>(
                 .requirements
                 .consts
                 .iter()
-                .map(|&const_ty| TyId::const_ty(db, const_ty)),
+                .map(|&(const_ty, expected)| WrittenConst {
+                    const_ty: TyId::const_ty(db, const_ty),
+                    expected,
+                }),
         );
         for (alias, args) in &written.requirements.alias_uses {
             collect_alias_consts(db, *alias, args, visited, out);
