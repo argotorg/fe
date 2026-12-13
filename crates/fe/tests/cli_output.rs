@@ -5487,19 +5487,34 @@ fn test_cli_check_judges_a_default_where_it_is_applied() {
         let dir = fe_test_runner_fixture_dir(fixture);
         run_fe_main(&["check", dir.to_str().expect("fixture dir utf8")])
     };
-    // A field that repeats the default's type relies on `u_impl`'s unsafe impl
+    // An omitted argument applies the default, whose alias relies on `u_impl`'s
+    // unsafe impl; a field that repeats the default's type relies on it
     // whether or not the default is overridden.
-    let (output, exit_code) = check("unsafe_trust_default_repeated");
-    assert_ne!(exit_code, 0, "expected a denial:\n{output}");
-    assert_eq!(
-        output
-            .matches("relies on an `unsafe impl` that `u_impl` wrote")
-            .count(),
-        1,
-        "one denial:\n{output}"
-    );
-    let (output, exit_code) = check("unsafe_trust_default_repeated_allowed");
-    assert_eq!(exit_code, 0, "with the permission:\n{output}");
+    for (fixture, allowed) in [
+        (
+            "unsafe_trust_default_omitted",
+            "unsafe_trust_default_omitted_allowed",
+        ),
+        (
+            "unsafe_trust_default_repeated",
+            "unsafe_trust_default_repeated_allowed",
+        ),
+    ] {
+        let (output, exit_code) = check(fixture);
+        assert_ne!(exit_code, 0, "{fixture}: expected a denial:\n{output}");
+        assert_eq!(
+            output
+                .matches("relies on an `unsafe impl` that `u_impl` wrote")
+                .count(),
+            1,
+            "{fixture}: one denial:\n{output}"
+        );
+        let (output, exit_code) = check(allowed);
+        assert_eq!(exit_code, 0, "{allowed}: with the permission:\n{output}");
+    }
+    // The argument is written, so the default is not applied.
+    let (output, exit_code) = check("unsafe_trust_default_explicit");
+    assert_eq!(exit_code, 0, "an explicit argument is accepted:\n{output}");
 }
 
 #[test]

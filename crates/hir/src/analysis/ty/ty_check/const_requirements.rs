@@ -1954,6 +1954,60 @@ fn collect_alias_trust_goals<'db>(
     }
 }
 
+/// What the written default of the type parameter `param_idx` of `owner`
+/// requires and evaluates, as written (in terms of the owner's parameters):
+/// the trait goals that reliance proves (bounds, projections and an alias's)
+/// and the constants. The checks of the declaration leave a default out, as
+/// an overridden one is not relied on; a use that applies it carries these.
+pub(crate) fn default_written_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    param_idx: usize,
+) -> (Vec<TraitInstId<'db>>, Vec<WrittenConst<'db>>) {
+    let view = owner.param_view(db, param_idx);
+    let crate::hir_def::GenericParam::Type(param) = view.param else {
+        return (Vec::new(), Vec::new());
+    };
+    if param.default_ty.is_none() {
+        return (Vec::new(), Vec::new());
+    }
+    let default_span: DynLazySpan<'db> = view.span().into_type_param().default_ty().into();
+    let entries = written_types(db, owner.scope().item());
+    let Some(top) = entries.iter().position(
+        |entry| matches!(entry, WrittenEntry::Type(written) if written.span == default_span),
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let WrittenEntry::Type(top_entry) = &entries[top] else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut goals = Vec::new();
+    let mut consts = Vec::new();
+    let mut visited = FxHashSet::default();
+    for entry in &entries[top_entry.nested_from..=top] {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        goals.extend(written.requirements.bounds.iter().copied());
+        goals.extend(written.requirements.projections.iter().copied());
+        consts.extend(
+            written
+                .requirements
+                .consts
+                .iter()
+                .map(|&(const_ty, expected)| WrittenConst {
+                    const_ty: TyId::const_ty(db, const_ty),
+                    expected,
+                }),
+        );
+        for (alias, args) in &written.requirements.alias_uses {
+            collect_alias_trust_goals(db, *alias, args, &mut visited, &mut goals);
+            collect_alias_consts(db, *alias, args, &mut visited, &mut consts);
+        }
+    }
+    (goals, consts)
+}
+
 /// A constant written in a type, unevaluated (as a constant type), with the
 /// type its position gives it when that is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

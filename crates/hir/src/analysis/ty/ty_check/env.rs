@@ -310,6 +310,12 @@ pub(super) struct ClosureExpectation<'db> {
 }
 
 impl<'db> TyCheckEnv<'db> {
+    /// Records a trait goal that reliance proves, from a type the body writes
+    /// or a default it applies.
+    pub(super) fn record_path_goal(&mut self, goal: TraitInstId<'db>) {
+        self.path_trust_goals.push(goal);
+    }
+
     /// Records a constant written in a type in the body, unevaluated.
     pub(super) fn record_path_const(
         &mut self,

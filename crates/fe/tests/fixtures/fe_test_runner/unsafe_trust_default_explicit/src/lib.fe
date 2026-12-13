@@ -1,0 +1,5 @@
+// The argument is written, so the default is not applied. Expected: accepted.
+pub fn f() -> u8 {
+    let h = mid::Holder<u8> { x: 7 }
+    h.x
+}

@@ -231,6 +231,14 @@ impl<'db> LoweringContext<'db> {
             .unwrap_or_default()
     }
 
+    /// The trait instances recorded so far.
+    pub(crate) fn recorded_projections(&self) -> Vec<TraitInstId<'db>> {
+        self.projections
+            .as_ref()
+            .map(|projections| projections.borrow().clone())
+            .unwrap_or_default()
+    }
+
     /// The constants recorded so far.
     pub(crate) fn recorded_consts(&self) -> Vec<(ConstTyId<'db>, Option<TyId<'db>>)> {
         self.consts

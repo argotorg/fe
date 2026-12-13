@@ -382,6 +382,33 @@ fn check_argument<'db>(
     Ok(arg)
 }
 
+/// Records, for the use that applies the default of the type parameter
+/// `index` of `owner`, what that default's written type requires and
+/// evaluates, with the arguments before it (`subst`) in place of the
+/// owner's parameters. An explicit argument carries its own, from where it is
+/// written.
+fn carry_default_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
+    subst: &CompleteSubst<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) {
+    let (goals, consts) = super::ty_check::default_written_requirements(db, owner, index.0);
+    for goal in goals {
+        if let Ok(goal) = substitute_complete(db, goal, subst) {
+            lowering_cx.record_projection(goal);
+        }
+    }
+    for written in consts {
+        if let Some(written) = written.substituted(db, subst)
+            && let TyData::ConstTy(const_ty) = written.const_ty.data(db)
+        {
+            lowering_cx.record_const(*const_ty, written.expected);
+        }
+    }
+}
+
 impl<'db> GenericParamTypeSet<'db> {
     pub(crate) fn complete_args(
         self,
@@ -453,6 +480,13 @@ impl<'db> GenericParamTypeSet<'db> {
                     && let TyData::ConstTy(const_ty) = arg.data(db)
                 {
                     lowering_cx.record_const(*const_ty, expected);
+                }
+                // An omitted argument takes the default, which brings what the
+                // default writes: the bounds, projections and constants the
+                // lowered default no longer holds (an alias's bounds, a
+                // constant already evaluated). They hold of the use.
+                if from_default && let Some(lowering_cx) = application.lowering_cx() {
+                    carry_default_requirements(db, owner, index, &subst, lowering_cx);
                 }
                 // Explicit eager const arguments must have the same identity
                 // here as after TyId::app; later defaults capture this prefix.

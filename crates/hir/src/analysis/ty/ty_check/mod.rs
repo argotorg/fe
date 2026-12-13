@@ -4,7 +4,8 @@ use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
     WrittenConst, check_declared_type_requirements, declared_requirement_evidence,
-    written_type_bounds, written_type_consts, written_type_trust_goals,
+    default_written_requirements, written_type_bounds, written_type_consts,
+    written_type_trust_goals,
 };
 mod contract;
 mod effect_env;
