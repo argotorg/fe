@@ -1108,6 +1108,7 @@ trait Mixed<T: HasTy<Ty = usize>, const Bad: [u8; 2], const Good: T::Ty, const F
 struct Fam<P: * -> Constraint> {}
 type InvalidUse = Fam<trait Invalid<"a">>
 fn use_invalid(_ x: Fam<trait Invalid<"b">>) {}
+struct DefaultUse<T = Fam<trait Invalid<"c">>> {}
 type MixedUse = Fam<trait Mixed<S, { [1, 2] }, 1, 2>>
 "#;
     let mut diagnostics = primary_span_texts("family_const_declaration.fe", source);

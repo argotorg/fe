@@ -13,7 +13,9 @@ use super::{
         ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext,
         UnevaluatedConstPolicy, const_ty_from_sem_const,
     },
-    family_fault::{family_faults, first_invalid_const_param, first_non_plain_const_param},
+    family_fault::{
+        FamilyFault, family_faults, first_invalid_const_param, first_non_plain_const_param,
+    },
     generic_defaults::{DefaultApplication, tuple_as_shape},
     normalize::normalize_ty,
     provider::AddressSpace,
@@ -427,9 +429,15 @@ fn lower_trait_family<'db>(
     let Some(trait_) = resolve_valid_trait_path(db, path, scope, assumptions, lowering_cx) else {
         return TyId::invalid(db, InvalidCause::PathResolutionFailed { path });
     };
-    if first_non_plain_const_param(db, trait_).is_some() {
-        // The written checker reports the refusal after checking its declaration.
-        return TyId::invalid(db, InvalidCause::Other);
+    if let Some(param) = first_non_plain_const_param(db, trait_) {
+        return TyId::invalid(
+            db,
+            InvalidCause::Family(Box::new(FamilyFault::NonPlainConstParam {
+                trait_,
+                param_idx: param.param_idx,
+                param: param.name,
+            })),
+        );
     }
     let parts = lower_trait_ref_parts(db, path, scope, assumptions, trait_, lowering_cx);
     // As for the arguments of any generic type, one that failed to lower fails
@@ -530,6 +538,21 @@ pub(crate) fn lower_type_position_path<'db>(
     )?;
     Ok(match res {
         PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) | PathRes::Func(ty) => ty,
+        res => lower_non_type_path_resolution(db, res, scope, assumptions, position),
+    })
+}
+
+// Ordinary nested type paths only need the resolved type. Keep the locals for
+// lowering values and errors out of the frame used for recursive resolution.
+#[inline(never)]
+fn lower_non_type_path_resolution<'db>(
+    db: &'db dyn HirAnalysisDb,
+    res: PathRes<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    position: TypePosition,
+) -> TyId<'db> {
+    match res {
         PathRes::Const(const_def, ty) => {
             if let Some(body) = const_def.body(db).to_opt() {
                 let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
@@ -606,7 +629,7 @@ pub(crate) fn lower_type_position_path<'db>(
             TyId::const_ty(db, const_ty)
         }
         res => TyId::invalid(db, InvalidCause::NotAType(res)),
-    })
+    }
 }
 
 fn lower_hir_ty_cycle_initial<'db>(

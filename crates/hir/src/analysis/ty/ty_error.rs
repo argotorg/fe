@@ -30,8 +30,8 @@ use super::{
     const_ty::{ConstBodyLowering, ConstTyData, LoweringContext, ty_is_fully_ground},
     diagnostics::{ImplDiag, RevealedBy, TyDiagCollection, TyLowerDiag},
     family_fault::{
-        FaultSite, family_faults, first_invalid_const_param, first_non_plain_const_param,
-        refused_family_params,
+        FamilyFault, FaultSite, family_faults, first_invalid_const_param,
+        first_non_plain_const_param, refused_family_params,
     },
     generic_defaults::tuple_as_shape,
     normalize::normalize_ty,
@@ -1817,7 +1817,14 @@ pub(crate) fn diag_from_invalid_cause<'db>(
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),
 
-        InvalidCause::Family(fault) => fault.diag(|_| span.clone()),
+        InvalidCause::Family(fault) => {
+            // The written family check owns this refusal and checks whether
+            // the declaration already reported the parameter.
+            if matches!(*fault, FamilyFault::NonPlainConstParam { .. }) {
+                return None;
+            }
+            fault.diag(|_| span.clone())
+        }
 
         InvalidCause::NotAType(_) => return None,
 
