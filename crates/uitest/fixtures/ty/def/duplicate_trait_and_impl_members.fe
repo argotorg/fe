@@ -89,10 +89,14 @@ trait DistinctNamespaces {
 
 // Valid control: dual-body implementation for a `mut?` trait method.
 trait MaybeMutTrait {
-    fn poke(mut? self)
+    fn poke(mut? self) -> mut? u8
 }
 
-impl MaybeMutTrait for S {
-    fn poke(self) {}
-    fn poke(mut self) {}
+struct DualBody {
+    value: u8,
+}
+
+impl MaybeMutTrait for DualBody {
+    fn poke(self) -> ref u8 { ref self.value }
+    fn poke(mut self) -> mut u8 { mut self.value }
 }
