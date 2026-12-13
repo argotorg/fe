@@ -433,7 +433,7 @@ fn canonicalize_const<'db>(
 ) -> (SConst<'db>, Option<SemConstId<'db>>) {
     let value = match constant {
         SConst::Ref(cref) => {
-            let EvalOutcome::Ready(value) = eval_const_ref(db, *cref) else {
+            let EvalOutcome::Ready(value) = eval_const_ref(db, *cref).outcome else {
                 return (constant.clone(), None);
             };
             let value = canonicalize_const_value(db, value);

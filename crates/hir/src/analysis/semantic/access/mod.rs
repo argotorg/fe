@@ -60,6 +60,8 @@ use crate::{
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
+pub use self::trust::TrustSite;
+pub(crate) use self::trust::{instance_impl_reliance, unsafe_entry_site};
 use self::{
     check::{access_components, drop_components},
     place::Step,

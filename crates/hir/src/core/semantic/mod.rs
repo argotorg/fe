@@ -2890,7 +2890,9 @@ pub(crate) fn get_variant_selector_info<'db>(
             expected: expected_ty,
         },
         GenericSubst::none(db),
-    ) {
+    )
+    .outcome
+    {
         EvalOutcome::Ready(value) => match value.value(db) {
             SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },

@@ -29,7 +29,7 @@ pub(super) fn evaluated_const_ref_value<'db>(
     db: &'db dyn MirDb,
     cref: SemanticConstRef<'db>,
 ) -> SemConstId<'db> {
-    match eval_const_ref(db, cref) {
+    match eval_const_ref(db, cref).outcome {
         EvalOutcome::Ready(value) => value,
         outcome => {
             panic!("runtime constant was not validated before lowering: {cref:?}: {outcome:?}")

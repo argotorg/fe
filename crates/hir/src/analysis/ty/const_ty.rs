@@ -364,7 +364,7 @@ pub fn evaluate_type_level_int_const_expr<'db>(
         return None;
     }
     let term = ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty));
-    match force_const_term_value(db, term, CtfeConfig::default(), SemOrigin::Synthetic) {
+    match force_const_term_value(db, term, CtfeConfig::default(), SemOrigin::Synthetic).outcome {
         EvalOutcome::Ready(value) => Some(const_ty_from_sem_const(db, value.value())),
         EvalOutcome::Blocked(_) | EvalOutcome::Failed(_) => None,
     }
@@ -908,7 +908,7 @@ pub fn evaluate_type_level_const_expr<'db>(
         }
         _ => (SemOrigin::Synthetic, None),
     };
-    match force_const_term_value(db, term, CtfeConfig::default(), origin) {
+    match force_const_term_value(db, term, CtfeConfig::default(), origin).outcome {
         EvalOutcome::Ready(value) => Some(const_ty_from_sem_const(db, value.value())),
         EvalOutcome::Blocked(_) => None,
         EvalOutcome::Failed(failure) => Some(ConstTyId::invalid(
@@ -1573,7 +1573,7 @@ pub(crate) fn validate_unevaluated_const_ty<'db>(
             expected: check_ty,
         };
         if let EvalOutcome::Failed(failure) =
-            eval_body_owner_const(db, owner, capture.generic_subst(db))
+            eval_body_owner_const(db, owner, capture.generic_subst(db)).outcome
         {
             return Err(invalid_cause_from_eval_failure(db, owner, failure));
         }
@@ -1863,7 +1863,9 @@ pub(crate) fn evaluate_const_ty<'db>(
             description,
             CtfeConfig::default(),
             SemOrigin::Body(source.owner(db)),
-        ) {
+        )
+        .outcome
+        {
             EvalOutcome::Ready(value) => {
                 const_ty_from_sem_const(db, value.value()).evaluate(db, expected_ty)
             }
@@ -1882,7 +1884,9 @@ pub(crate) fn evaluate_const_ty<'db>(
             ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_)
         )
     {
-        match force_const_term_value(db, const_ty, CtfeConfig::default(), SemOrigin::Synthetic) {
+        match force_const_term_value(db, const_ty, CtfeConfig::default(), SemOrigin::Synthetic)
+            .outcome
+        {
             EvalOutcome::Ready(value) => {
                 return const_ty_from_sem_const(db, value.value()).evaluate(db, expected_ty);
             }
@@ -2175,7 +2179,7 @@ pub(crate) fn evaluate_const_ty<'db>(
         EvidenceList::none(db),
     );
     let request = const_computation_for_instance(db, key, Vec::new());
-    let evaluated = match describe_const_computation(db, request, CtfeConfig::default()) {
+    let evaluated = match describe_const_computation(db, request, CtfeConfig::default()).outcome {
         EvalOutcome::Ready(description) => match description.repr() {
             ConstRepr::Value(value) => const_ty_from_sem_const(db, value.value()),
             ConstRepr::Term(_) => ConstTyId::new(

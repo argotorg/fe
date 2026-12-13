@@ -213,7 +213,7 @@ pub(super) fn check_runtime_body_supported<'db>(
             } = &stmt.kind
             {
                 let const_name = semantic_const_ref_name(db, key, *cref);
-                let value = match eval_const_ref(db, *cref) {
+                let value = match eval_const_ref(db, *cref).outcome {
                     EvalOutcome::Ready(value) => value,
                     EvalOutcome::Blocked(info) => {
                         return Err(LowerError::Unsupported(format!(

@@ -251,7 +251,7 @@ impl<'db> TyChecker<'db> {
         let lit = match resolve_semantic_const_ref(self.db, cref, value_ty, SemOrigin::Synthetic)
             .map(|cref| {
                 let owner = cref.instance(self.db).owner(self.db);
-                (owner, eval_const_ref(self.db, cref))
+                (owner, eval_const_ref(self.db, cref).outcome)
             }) {
             Some((_, EvalOutcome::Ready(value))) => match value.value(self.db) {
                 SemConstValue::Scalar {

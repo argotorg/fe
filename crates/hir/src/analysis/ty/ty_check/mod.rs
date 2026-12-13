@@ -686,7 +686,7 @@ pub(super) fn condition_outcome<'db>(
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
 ) -> ConditionOutcome<'db> {
-    condition_outcome_from(db, owner, eval_body_owner_const(db, owner, subst))
+    condition_outcome_from(db, owner, eval_body_owner_const(db, owner, subst).outcome)
 }
 
 /// `condition_outcome` with `impl_env` deciding the impls `subst` selects:
@@ -706,7 +706,7 @@ pub(super) fn condition_outcome_in<'db>(
         impl_env,
         EvidenceList::none(db),
     );
-    let outcome = eval_const_instance(db, SemanticInstance::new(db, key));
+    let outcome = eval_const_instance(db, SemanticInstance::new(db, key)).outcome;
     condition_outcome_from(db, owner, outcome)
 }
 
@@ -1112,7 +1112,9 @@ fn eval_static_assert_comparison_operand<'db>(
     if !diags_allow_evaluation(db, body_diags) {
         return None;
     }
-    eval_body_owner_const(db, owner, GenericSubst::none(db)).into_ready()
+    eval_body_owner_const(db, owner, GenericSubst::none(db))
+        .outcome
+        .into_ready()
 }
 
 /// The checked body of `owner`, with its own diagnostics: one mode's of a
@@ -1376,7 +1378,7 @@ fn const_body_ctfe_diags_with_context<'db>(
     let outcome = if let Some(cause) = language_failure {
         Err(cause)
     } else if require_value {
-        Ok(eval_body_owner_const(db, owner, GenericSubst::none(db)))
+        Ok(eval_body_owner_const(db, owner, GenericSubst::none(db)).outcome)
     } else {
         // A dependent declaration may describe opaque computations, such as
         // extern const calls, that only a value demand has to execute.
@@ -1389,7 +1391,7 @@ fn const_body_ctfe_diags_with_context<'db>(
             EvidenceList::none(db),
         );
         let request = const_computation_for_instance(db, key, Vec::new());
-        match describe_const_computation(db, request, CtfeConfig::default()) {
+        match describe_const_computation(db, request, CtfeConfig::default()).outcome {
             EvalOutcome::Failed(failure) => Ok(EvalOutcome::Failed(failure)),
             EvalOutcome::Ready(_) | EvalOutcome::Blocked(_) => return diags,
         }

@@ -1,0 +1,301 @@
+//! Package evidence: which packages' `unsafe` code a compile-time
+//! computation actually used.
+//!
+//! An evaluation returns its value together with the evidence it gathered.
+//! The evidence is the union of the direct uses on the path that was
+//! executed and the evidence of every sub-evaluation whose value was used,
+//! so an unexecuted branch or callee contributes nothing. It is a function of
+//! the evaluation's key, so it is cached with the value and does not depend
+//! on request order or cache state. The policy that judges it lives in
+//! `access::trust`; nothing here knows which packages a build trusts.
+use common::ingot::Ingot;
+use rustc_hash::FxHashSet;
+use salsa::SalsaValue;
+
+use crate::{
+    analysis::{
+        HirAnalysisDb,
+        semantic::{SemOrigin, access::TrustSite},
+        ty::ty_check::BodyOwner,
+    },
+    hir_def::{BlockKind, Body, Expr, ExprId, HirIngot, ItemKind, Partial, StmtId},
+    span::lazy_spans::{LazyBodySpan, LazyExprSpan, LazyStmtSpan},
+    visitor::{Visitor, VisitorCtxt, walk_body, walk_expr, walk_stmt},
+};
+
+use super::outcome::EvalOutcome;
+
+/// One package's unsafe code that an evaluation used: the package that wrote
+/// it, the body that holds the unsafe code (or relies on the `unsafe impl`),
+/// and where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct Reliance<'db> {
+    pub author: Ingot<'db>,
+    pub user: BodyOwner<'db>,
+    pub site: TrustSite<'db>,
+}
+
+#[salsa::interned]
+#[derive(Debug)]
+pub struct EvidenceSet<'db> {
+    #[returns(ref)]
+    pub entries: Box<[Reliance<'db>]>,
+}
+
+/// The packages whose unsafe code an evaluation used, one entry per author
+/// package (the first found, in execution order). Empty is the common case
+/// and costs nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub struct PackageEvidence<'db>(Option<EvidenceSet<'db>>);
+
+impl<'db> PackageEvidence<'db> {
+    pub fn is_empty(self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn entries(self, db: &'db dyn HirAnalysisDb) -> &'db [Reliance<'db>] {
+        match self.0 {
+            Some(set) => set.entries(db),
+            None => &[],
+        }
+    }
+}
+
+/// A value computed at compile time, with the evidence of the unsafe code
+/// its computation used.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct Evaluated<'db, T> {
+    pub outcome: EvalOutcome<'db, T>,
+    pub evidence: PackageEvidence<'db>,
+}
+
+impl<'db, T> Evaluated<'db, T> {
+    pub fn new(outcome: EvalOutcome<'db, T>, evidence: PackageEvidence<'db>) -> Self {
+        Self { outcome, evidence }
+    }
+
+    /// An outcome that ran nothing.
+    pub fn without_evidence(outcome: EvalOutcome<'db, T>) -> Self {
+        Self::new(outcome, PackageEvidence::default())
+    }
+
+    pub fn map<U>(
+        self,
+        f: impl FnOnce(EvalOutcome<'db, T>) -> EvalOutcome<'db, U>,
+    ) -> Evaluated<'db, U> {
+        Evaluated {
+            outcome: f(self.outcome),
+            evidence: self.evidence,
+        }
+    }
+}
+
+/// Evidence being gathered by one evaluation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EvidenceBuilder<'db> {
+    entries: Vec<Reliance<'db>>,
+}
+
+impl<'db> EvidenceBuilder<'db> {
+    /// Adds `reliance` unless an entry of its author is already present.
+    pub(crate) fn push(&mut self, reliance: Reliance<'db>) {
+        if !self
+            .entries
+            .iter()
+            .any(|entry| entry.author == reliance.author)
+        {
+            self.entries.push(reliance);
+        }
+    }
+
+    pub(crate) fn union(&mut self, db: &'db dyn HirAnalysisDb, evidence: PackageEvidence<'db>) {
+        for &reliance in evidence.entries(db) {
+            self.push(reliance);
+        }
+    }
+
+    pub(crate) fn union_builder(&mut self, other: &EvidenceBuilder<'db>) {
+        for &reliance in &other.entries {
+            self.push(reliance);
+        }
+    }
+
+    pub(crate) fn finish(&self, db: &'db dyn HirAnalysisDb) -> PackageEvidence<'db> {
+        if self.entries.is_empty() {
+            PackageEvidence::default()
+        } else {
+            PackageEvidence(Some(EvidenceSet::new(
+                db,
+                self.entries.clone().into_boxed_slice(),
+            )))
+        }
+    }
+}
+
+/// The packages of the dependency graph, other than the embedded libraries,
+/// that contain any `unsafe` fn, `unsafe impl` or `unsafe` block. When this
+/// is empty no evaluation can use unsafe code of a package that needs trust.
+#[salsa::tracked(returns(ref))]
+pub fn graph_unsafe_ingots<'db>(
+    db: &'db dyn HirAnalysisDb,
+    graph: common::dependencies::DependencyGraph,
+) -> FxHashSet<Ingot<'db>> {
+    let workspace = db.workspace();
+    let mut found = FxHashSet::default();
+    for url in graph.petgraph(db).node_weights() {
+        if common::stdlib::is_embedded_builtin(url) {
+            continue;
+        }
+        let Some(ingot) = workspace.containing_ingot(db, url.clone()) else {
+            continue;
+        };
+        if ingot_has_unsafe(db, ingot) {
+            found.insert(ingot);
+        }
+    }
+    found
+}
+
+/// The packages of the dependency graph, other than the embedded libraries,
+/// that contain an `unsafe impl`.
+#[salsa::tracked(returns(ref))]
+pub fn graph_unsafe_impl_ingots<'db>(
+    db: &'db dyn HirAnalysisDb,
+    graph: common::dependencies::DependencyGraph,
+) -> FxHashSet<Ingot<'db>> {
+    let workspace = db.workspace();
+    let mut found = FxHashSet::default();
+    for url in graph.petgraph(db).node_weights() {
+        if common::stdlib::is_embedded_builtin(url) {
+            continue;
+        }
+        let Some(ingot) = workspace.containing_ingot(db, url.clone()) else {
+            continue;
+        };
+        if ingot
+            .all_impl_traits(db)
+            .iter()
+            .any(|implementation| implementation.is_unsafe(db))
+        {
+            found.insert(ingot);
+        }
+    }
+    found
+}
+
+fn ingot_has_unsafe<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> bool {
+    if ingot
+        .all_impl_traits(db)
+        .iter()
+        .any(|implementation| implementation.is_unsafe(db))
+        || ingot.all_funcs(db).iter().any(|func| func.is_unsafe(db))
+    {
+        return true;
+    }
+    for &top_mod in ingot.all_modules(db) {
+        for &item in top_mod.all_items(db) {
+            if let ItemKind::Body(body) = item
+                && body
+                    .exprs(db)
+                    .values()
+                    .any(|data| matches!(data, Partial::Present(Expr::Block(_, BlockKind::Unsafe))))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The expressions and statements of a body that lie inside one of its
+/// `unsafe` blocks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SalsaValue)]
+pub struct UnsafeRegions {
+    exprs: FxHashSet<ExprId>,
+    stmts: FxHashSet<StmtId>,
+}
+
+impl UnsafeRegions {
+    pub fn contains_expr(&self, expr: ExprId) -> bool {
+        self.exprs.contains(&expr)
+    }
+
+    pub fn contains_stmt(&self, stmt: StmtId) -> bool {
+        self.stmts.contains(&stmt)
+    }
+
+    pub fn contains<'db>(&self, origin: SemOrigin<'db>) -> bool {
+        match origin {
+            SemOrigin::Expr(expr) => self.contains_expr(expr),
+            SemOrigin::Stmt(stmt) => self.contains_stmt(stmt),
+            SemOrigin::Pat(_) | SemOrigin::Body(_) | SemOrigin::Synthetic => false,
+        }
+    }
+}
+
+/// The `unsafe` blocks of `body` as sets of expressions and
+/// statements, or `None` when the body has none.
+#[salsa::tracked(returns(ref))]
+pub fn unsafe_regions<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> Option<UnsafeRegions> {
+    if !body
+        .exprs(db)
+        .values()
+        .any(|data| matches!(data, Partial::Present(Expr::Block(_, BlockKind::Unsafe))))
+    {
+        return None;
+    }
+    let mut collector = UnsafeRegionCollector {
+        root: body,
+        depth: 0,
+        regions: UnsafeRegions::default(),
+    };
+    collector.visit_body(&mut VisitorCtxt::with_body(db, body), body);
+    Some(collector.regions)
+}
+
+struct UnsafeRegionCollector<'db> {
+    root: Body<'db>,
+    depth: usize,
+    regions: UnsafeRegions,
+}
+
+impl<'db> Visitor<'db> for UnsafeRegionCollector<'db> {
+    fn visit_body(&mut self, ctxt: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
+        // Expression and statement ids belong to one body: nested bodies
+        // (array lengths) have their own owners.
+        if body == self.root {
+            walk_body(self, ctxt, body);
+        }
+    }
+
+    fn visit_stmt(
+        &mut self,
+        ctxt: &mut VisitorCtxt<'db, LazyStmtSpan<'db>>,
+        stmt: StmtId,
+        _: &crate::hir_def::Stmt<'db>,
+    ) {
+        if self.depth > 0 {
+            self.regions.stmts.insert(stmt);
+        }
+        walk_stmt(self, ctxt, stmt)
+    }
+
+    fn visit_expr(
+        &mut self,
+        ctxt: &mut VisitorCtxt<'db, LazyExprSpan<'db>>,
+        expr: ExprId,
+        data: &Expr<'db>,
+    ) {
+        let unsafe_block = matches!(data, Expr::Block(_, BlockKind::Unsafe));
+        if unsafe_block {
+            self.depth += 1;
+        }
+        if self.depth > 0 {
+            self.regions.exprs.insert(expr);
+        }
+        walk_expr(self, ctxt, expr);
+        if unsafe_block {
+            self.depth -= 1;
+        }
+    }
+}

@@ -76,7 +76,9 @@ fn semantic_ctfe_evaluates_frame_local_borrows(fixture: dir_test::Fixture<&str>)
         &db,
         BodyOwner::Func(func, None),
         GenericSubst::for_body_owner(&db, BodyOwner::Func(func, None), vec![]),
-    ) {
+    )
+    .outcome
+    {
         EvalOutcome::Ready(value) => value,
         outcome => panic!("{outcome:?}"),
     };
@@ -94,7 +96,9 @@ fn semantic_ctfe_keeps_a_projection_frame_for_its_session() {
         &db,
         BodyOwner::Func(func, None),
         GenericSubst::for_body_owner(&db, BodyOwner::Func(func, None), vec![]),
-    ) {
+    )
+    .outcome
+    {
         EvalOutcome::Ready(value) => value,
         outcome => panic!("{outcome:?}"),
     };
@@ -118,7 +122,9 @@ fn semantic_ctfe_projects_interned_constants_in_linear_time() {
             &db,
             BodyOwner::Func(func, None),
             GenericSubst::for_body_owner(&db, BodyOwner::Func(func, None), vec![]),
-        ) {
+        )
+        .outcome
+        {
             EvalOutcome::Ready(value) => Ok(value.pretty_print(&db)),
             outcome => Err(format!("{outcome:?}")),
         };
@@ -161,7 +167,8 @@ fn semantic_ctfe_preserves_const_and_anonymous_result_modes() {
             },
         ] {
             let result =
-                eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+                eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                    .outcome;
             if expected.as_capability(&db).is_some() {
                 assert!(
                     matches!(
@@ -225,7 +232,8 @@ fn semantic_ctfe_defers_effectful_calls_like_pure_calls() {
         db.assert_no_diags(top_mod);
         let owner = BodyOwner::Func(find_func(&db, top_mod, "symbolic"), None);
         let generic =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         assert!(
             matches!(generic, EvalOutcome::Blocked(_)),
             "{fixture}: {generic:?}"
@@ -242,7 +250,9 @@ fn semantic_ctfe_defers_effectful_calls_like_pure_calls() {
             &db,
             owner,
             GenericSubst::for_body_owner(&db, owner, vec![two]),
-        ) {
+        )
+        .outcome
+        {
             EvalOutcome::Ready(value) => value,
             outcome => panic!("{fixture}: {outcome:?}"),
         };
@@ -268,7 +278,9 @@ fn semantic_ctfe_provider_edits_match_fresh_databases() {
             db,
             BodyOwner::Func(func, None),
             GenericSubst::for_body_owner(db, BodyOwner::Func(func, None), vec![]),
-        ) {
+        )
+        .outcome
+        {
             EvalOutcome::Ready(value) => value.pretty_print(db),
             outcome => panic!("{outcome:?}"),
         }
@@ -498,6 +510,7 @@ const fn high_word_string_as_bytes() -> [u8; 4] {
             BodyOwner::Func(func, None),
             GenericSubst::for_owner(db, func.into(), Vec::new()),
         )
+        .outcome
     }
 
     fn eval_bytes<'db>(db: &'db HirAnalysisTestDb, func: fe_hir::hir_def::Func<'db>) -> Vec<u8> {
@@ -716,6 +729,7 @@ const fn truncated_concat() -> [u8; 6] {
         BodyOwner::Func(func, None),
         GenericSubst::for_owner(&db, func.into(), Vec::new()),
     )
+    .outcome
     .into_ready()
     .unwrap();
     match value.value(&db) {
@@ -799,7 +813,8 @@ const fn invalid_const() -> usize {
         BodyOwner::Func(func, None),
         GenericSubst::for_owner(&db, func.into(), Vec::new()),
         Vec::new(),
-    );
+    )
+    .outcome;
 
     assert!(
         matches!(
@@ -846,7 +861,8 @@ const fn invalid_call_like_expr() -> u256 {
         BodyOwner::Func(func, None),
         GenericSubst::for_owner(&db, func.into(), Vec::new()),
         Vec::new(),
-    );
+    )
+    .outcome;
 
     assert!(
         matches!(
@@ -1629,6 +1645,7 @@ fn check_length() {
             BodyOwner::Func(func, None),
             GenericSubst::for_owner(&db, func.into(), Vec::new()),
         )
+        .outcome
         .into_ready()
         .expect("selected associated constant should evaluate");
         let SemConstValue::Scalar {
@@ -1677,6 +1694,7 @@ const fn inherent() -> u8 { Marker<3>::OTHER.value }
             BodyOwner::Func(func, None),
             GenericSubst::for_owner(&db, func.into(), Vec::new()),
         )
+        .outcome
         .into_ready()
         .expect("generic const record should evaluate");
         let SemConstValue::Scalar {
@@ -1740,7 +1758,9 @@ const fn answer() -> u32 {
         &db,
         BodyOwner::Func(func, None),
         GenericSubst::for_owner(&db, func.into(), Vec::new()),
-    ) {
+    )
+    .outcome
+    {
         EvalOutcome::Ready(value) => value,
         outcome => panic!("{outcome:?}"),
     };

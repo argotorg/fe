@@ -835,7 +835,7 @@ pub(crate) fn eval_msg_variant_selector<'db>(
         body,
         expected: expected_ty,
     };
-    match eval_body_owner_const(db, owner, GenericSubst::none(db)) {
+    match eval_body_owner_const(db, owner, GenericSubst::none(db)).outcome {
         EvalOutcome::Ready(value) => {
             if let SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
@@ -899,7 +899,8 @@ pub(crate) fn contract_field_slot<'db>(
         body,
         expected: u256,
     };
-    if let EvalOutcome::Ready(value) = eval_body_owner_const(db, owner, GenericSubst::none(db))
+    if let EvalOutcome::Ready(value) =
+        eval_body_owner_const(db, owner, GenericSubst::none(db)).outcome
         && let SemConstValue::Scalar {
             value: SemConstScalar::Int { value },
             ..

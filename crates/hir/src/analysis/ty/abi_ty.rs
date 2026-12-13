@@ -513,7 +513,9 @@ fn declared_sol_compat_abi_type<'db>(
         db,
         BodyOwner::AnonConstBody { body, expected },
         GenericSubst::complete(db, subst),
-    ) else {
+    )
+    .outcome
+    else {
         return None;
     };
 
@@ -533,7 +535,9 @@ fn declared_sol_compat_abi_type<'db>(
         BodyOwner::func(db, func),
         GenericSubst::complete(db, subst),
         vec![value],
-    ) else {
+    )
+    .outcome
+    else {
         return None;
     };
     // The result is a `PackedBytes<N>`: its first `N` bytes, big-endian

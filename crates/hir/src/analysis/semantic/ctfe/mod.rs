@@ -1,4 +1,5 @@
 mod canonicalize;
+mod evidence;
 mod machine;
 mod outcome;
 mod primitive;
@@ -8,6 +9,11 @@ mod service;
 pub use canonicalize::canonicalize_semantic_consts;
 pub(crate) use canonicalize::{
     canonicalize_semantic_const_refs, canonicalize_semantic_consts_for_runtime,
+};
+pub(crate) use evidence::EvidenceBuilder;
+pub use evidence::{
+    Evaluated, PackageEvidence, Reliance, UnsafeRegions, graph_unsafe_impl_ingots,
+    graph_unsafe_ingots, unsafe_regions,
 };
 pub use machine::{
     CtfeConfig, CtfeError, eval_body_owner_const, eval_body_owner_const_with_args,

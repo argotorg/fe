@@ -15,7 +15,7 @@
 //!
 //! This is build policy, not typing: whether a caller builds depends on what
 //! the dependency's bodies contain, but nothing it means does.
-use std::{cell::OnceCell, collections::HashSet};
+use std::collections::HashSet;
 
 use common::{
     diagnostics::{
@@ -25,6 +25,7 @@ use common::{
     stdlib::is_embedded_builtin,
 };
 use rustc_hash::FxHashSet;
+use salsa::SalsaValue;
 use url::Url;
 
 use crate::{
@@ -32,7 +33,9 @@ use crate::{
         HirAnalysisDb,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            SemOrigin, SemanticInstance, SemanticInstanceKey, diagnostics::SemanticDiagnosticSpan,
+            SemOrigin, SemanticInstance, SemanticInstanceKey,
+            ctfe::{EvidenceBuilder, PackageEvidence, Reliance, graph_unsafe_impl_ingots},
+            diagnostics::SemanticDiagnosticSpan,
             instantiated_effect_env,
         },
         ty::{
@@ -48,19 +51,14 @@ use crate::{
             visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
         },
     },
-    hir_def::{
-        BlockKind, Expr, GenericParamOwner, HirIngot, ImplTrait, ItemKind, Partial, TopLevelMod,
-    },
+    hir_def::{BlockKind, Expr, GenericParamOwner, ImplTrait, ItemKind, Partial, TopLevelMod},
     span::LazySpan,
 };
 
 /// The ingots whose unsafe code may run, for a walk from a trust root.
 pub(super) struct UnsafeTrust<'db> {
     trusted: HashSet<Url>,
-    root: Ingot<'db>,
-    /// The `unsafe impl`s of the program that an untrusted ingot wrote, found
-    /// when first asked.
-    untrusted_impls: OnceCell<FxHashSet<ImplTrait<'db>>>,
+    _db: std::marker::PhantomData<&'db ()>,
 }
 
 impl<'db> UnsafeTrust<'db> {
@@ -75,8 +73,7 @@ impl<'db> UnsafeTrust<'db> {
         let graph = db.dependency_graph();
         graph.is_trust_root(db, root.base(db)).then(|| Self {
             trusted: graph.trusted_ingots_for(db, root.base(db)),
-            root,
-            untrusted_impls: OnceCell::new(),
+            _db: std::marker::PhantomData,
         })
     }
 
@@ -91,106 +88,22 @@ impl<'db> UnsafeTrust<'db> {
             || !db.dependency_graph().contains_url(db, url)
     }
 
-    /// The `unsafe impl`s of the ingots the root depends on that an untrusted
-    /// ingot wrote. Empty in the common case, which lets the walk skip every
-    /// proof it would read. The root is trusted and so is `core` and `std`.
-    fn untrusted_impls(&self, db: &'db dyn HirAnalysisDb) -> &FxHashSet<ImplTrait<'db>> {
-        self.untrusted_impls.get_or_init(|| {
-            let graph = db.dependency_graph();
-            let mut found = FxHashSet::default();
-            for url in graph.dependency_urls(db, self.root.base(db)) {
-                let Some(ingot) = db.workspace().containing_ingot(db, url) else {
-                    continue;
-                };
-                if self.allows(db, ingot) {
-                    continue;
-                }
-                found.extend(
-                    ingot
-                        .all_impl_traits(db)
-                        .iter()
-                        .copied()
-                        .filter(|implementation| implementation.is_unsafe(db)),
-                );
-            }
-            found
-        })
-    }
-
-    /// The `unsafe impl`s of untrusted ingots that `instance` relies on, in
-    /// the order the walk meets them. An instance relies on an implementation
-    /// that proves one of the assumptions its body runs with:
-    /// - a bound of the function, of its implementation or of its trait, or
-    ///   `Self: Trait` for a member of a trait (`instance_evidence`);
-    /// - a bound that an effect puts on its provider, including the effects a
-    ///   row stands for (`forwarded_witnesses` of the instantiated effect
-    ///   environment);
-    /// - a bound declared on a concrete struct or enum type used by the body;
-    /// - and, for each implementation these select, the proofs of its
-    ///   conditions, of its trait's supertraits, and of the bounds its trait
-    ///   puts on its associated types, as instantiated by the implementation.
-    ///
-    /// The proofs form a graph that shares its parts, so each is read once.
-    /// An assumption of a generic caller proves nothing here: it is judged at
-    /// the call that supplies the implementation.
+    /// The `unsafe impl`s of untrusted ingots that `instance` relies on: the
+    /// root-independent `instance_impl_reliance`, less what the root trusts.
     fn relied_unsafe_impls(
         &self,
         db: &'db dyn HirAnalysisDb,
         instance: SemanticInstance<'db>,
     ) -> Vec<ImplTrait<'db>> {
-        let untrusted = self.untrusted_impls(db);
-        if untrusted.is_empty() {
-            return Vec::new();
-        }
-        let key = instance.key(db);
-        let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
-        let typed_body = key.typed_body(db);
-        let goals = typed_body.signature();
-        let mut pending: Vec<EvidenceId<'db>> =
-            instance_evidence(db, goals, key.evidence(db), solve_cx)
-                .entries(db)
-                .iter()
-                .flatten()
-                .copied()
-                .collect();
-        if let Some(env) = instantiated_effect_env(db, instance) {
-            pending.extend(
-                env.forwarded_witnesses(db)
-                    .iter()
-                    .filter_map(|&witness| prove(db, solve_cx, witness)),
-            );
-        }
-        pending.extend(concrete_adt_bound_proofs(db, solve_cx, typed_body));
-        pending.extend(path_and_written_trust_proofs(db, solve_cx, key, typed_body));
-        // Depth first, in the order the proofs are listed.
-        pending.reverse();
-        let mut visited = FxHashSet::default();
-        let mut relied = Vec::new();
-        while let Some(proof) = pending.pop() {
-            if !visited.insert(proof) {
-                continue;
-            }
-            let Evidence::Impl {
-                selected,
-                instantiated,
-                conds,
-            } = proof.data(db)
-            else {
-                continue;
-            };
-            if let ImplementorOrigin::Hir(implementation) = selected.origin(db)
-                && untrusted.contains(&implementation)
-                && !relied.contains(&implementation)
-            {
-                relied.push(implementation);
-            }
-            let trait_inst = instantiated.trait_(db);
-            let mut selected_proofs = conds.clone();
-            selected_proofs.extend(supertrait_bound_proofs(db, solve_cx, trait_inst));
-            selected_proofs.extend(assoc_type_bound_proofs(db, solve_cx, trait_inst));
-            pending.extend(selected_proofs.into_iter().rev());
-        }
-        relied
+        instance_impl_reliance(db, instance)
+            .entries(db)
+            .iter()
+            .filter(|reliance| !self.allows(db, reliance.author))
+            .filter_map(|reliance| match reliance.site {
+                TrustSite::UnsafeImpl(implementation) => Some(implementation),
+                TrustSite::Origin(_) => None,
+            })
+            .collect()
     }
 
     /// The unsafe code `instance` runs, or relies on, when an untrusted ingot
@@ -221,6 +134,91 @@ impl<'db> UnsafeTrust<'db> {
             )
             .collect()
     }
+}
+
+/// The `unsafe impl`s that `instance` relies on, one for each package that
+/// wrote any, in the order the walk meets them, whoever the checked root is.
+/// An instance relies on an implementation that proves one of the
+/// assumptions its body runs with:
+/// - a bound of the function, of its implementation or of its trait, or
+///   `Self: Trait` for a member of a trait (`instance_evidence`);
+/// - a bound that an effect puts on its provider, including the effects a
+///   row stands for (`forwarded_witnesses` of the instantiated effect
+///   environment);
+/// - a bound declared on a concrete struct or enum type used by the body;
+/// - and, for each implementation these select, the proofs of its
+///   conditions, of its trait's supertraits, and of the bounds its trait
+///   puts on its associated types, as instantiated by the implementation.
+///
+/// The proofs form a graph that shares its parts, so each is read once. An
+/// assumption of a generic caller proves nothing here: it is judged at the
+/// call that supplies the implementation. The embedded libraries are trusted
+/// for every root and are not recorded; which of the packages named is
+/// trusted is the root's policy (`UnsafeTrust::judge_evidence`).
+#[salsa::tracked(returns(copy))]
+pub(crate) fn instance_impl_reliance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
+    if impl_ingots.is_empty() {
+        return PackageEvidence::default();
+    }
+    let key = instance.key(db);
+    let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
+    let typed_body = key.typed_body(db);
+    let goals = typed_body.signature();
+    let mut pending: Vec<EvidenceId<'db>> =
+        instance_evidence(db, goals, key.evidence(db), solve_cx)
+            .entries(db)
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+    if let Some(env) = instantiated_effect_env(db, instance) {
+        pending.extend(
+            env.forwarded_witnesses(db)
+                .iter()
+                .filter_map(|&witness| prove(db, solve_cx, witness)),
+        );
+    }
+    pending.extend(concrete_adt_bound_proofs(db, solve_cx, typed_body));
+    pending.extend(path_and_written_trust_proofs(db, solve_cx, key, typed_body));
+    // Depth first, in the order the proofs are listed.
+    pending.reverse();
+    let mut visited = FxHashSet::default();
+    let mut relied = EvidenceBuilder::default();
+    while let Some(proof) = pending.pop() {
+        if !visited.insert(proof) {
+            continue;
+        }
+        let Evidence::Impl {
+            selected,
+            instantiated,
+            conds,
+        } = proof.data(db)
+        else {
+            continue;
+        };
+        if let ImplementorOrigin::Hir(implementation) = selected.origin(db)
+            && implementation.is_unsafe(db)
+        {
+            let author = implementation.top_mod(db).ingot(db);
+            if impl_ingots.contains(&author) {
+                relied.push(Reliance {
+                    author,
+                    user: key.owner(db),
+                    site: TrustSite::UnsafeImpl(implementation),
+                });
+            }
+        }
+        let trait_inst = instantiated.trait_(db);
+        let mut selected_proofs = conds.clone();
+        selected_proofs.extend(supertrait_bound_proofs(db, solve_cx, trait_inst));
+        selected_proofs.extend(assoc_type_bound_proofs(db, solve_cx, trait_inst));
+        pending.extend(selected_proofs.into_iter().rev());
+    }
+    relied.finish(db)
 }
 
 /// The proofs of the supertrait bounds of `trait_inst`'s trait, instantiated
@@ -449,31 +447,56 @@ fn unsafe_site<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Option
     })
 }
 
-/// Whether `owner` is a method of an `unsafe impl`, or the value of one of
-/// its associated constants.
-fn is_unsafe_impl_member<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> bool {
+/// The `unsafe impl` that `owner` is a method of, or whose associated
+/// constant `owner` is the value of.
+fn unsafe_impl_of_member<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Option<ImplTrait<'db>> {
     match owner {
-        BodyOwner::Func(func, _) => matches!(
-            func.scope().parent_item(db),
-            Some(ItemKind::ImplTrait(impl_trait)) if impl_trait.is_unsafe(db)
-        ),
-        BodyOwner::AnonConstBody { body, .. } => matches!(
-            body.scope().parent_item(db),
+        BodyOwner::Func(func, _) => match func.scope().parent_item(db) {
+            Some(ItemKind::ImplTrait(impl_trait)) if impl_trait.is_unsafe(db) => Some(impl_trait),
+            _ => None,
+        },
+        BodyOwner::AnonConstBody { body, .. } => match body.scope().parent_item(db) {
             Some(ItemKind::ImplTrait(impl_trait))
                 if impl_trait.is_unsafe(db)
                     && impl_trait
                         .hir_consts(db)
                         .iter()
-                        .any(|assoc| assoc.value == Partial::Present(body))
-        ),
-        _ => false,
+                        .any(|assoc| assoc.value == Partial::Present(body)) =>
+            {
+                Some(impl_trait)
+            }
+            _ => None,
+        },
+        _ => None,
     }
+}
+
+/// Whether `owner` is a method of an `unsafe impl`, or the value of one of
+/// its associated constants.
+fn is_unsafe_impl_member<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> bool {
+    unsafe_impl_of_member(db, owner).is_some()
+}
+
+/// The unsafe code that running `owner` at all uses, whatever its body does:
+/// the `unsafe impl` of a member of one, or the body of an `unsafe fn`.
+pub(crate) fn unsafe_entry_site<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Option<TrustSite<'db>> {
+    if let Some(implementation) = unsafe_impl_of_member(db, owner) {
+        return Some(TrustSite::UnsafeImpl(implementation));
+    }
+    matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db))
+        .then_some(TrustSite::Origin(SemOrigin::Body(owner)))
 }
 
 /// The unsafe code that a call reaches: a place in the body of the called
 /// function, or an `unsafe impl` that the call relies on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum TrustSite<'db> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TrustSite<'db> {
     Origin(SemOrigin<'db>),
     UnsafeImpl(ImplTrait<'db>),
 }
