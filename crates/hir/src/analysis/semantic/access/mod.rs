@@ -53,6 +53,7 @@ use crate::{
         ty::{
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
             drop_glue::{adt_drop_impl, ty_has_drop_glue},
+            msg_variant_item_abi_evidence,
             provider::AddressSpace,
             ty_check::{
                 BodyOwner, ReturnProjectionStep, contract_selector_evaluations,
@@ -529,6 +530,21 @@ fn collect_semantic_access_with_blocked<'db>(
                             db,
                             *evidence,
                             SemanticDiagnosticSpan::Written(span.clone()),
+                            &mut seen_untrusted,
+                        )
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
+            }
+            // The check of a `msg` variant evaluates the `SolCompat` types of its
+            // fields.
+            if let Some(evidence) = msg_variant_item_abi_evidence(db, item) {
+                diags.extend(
+                    trust
+                        .judge_evidence(
+                            db,
+                            evidence,
+                            SemanticDiagnosticSpan::Item(item),
                             &mut seen_untrusted,
                         )
                         .into_iter()

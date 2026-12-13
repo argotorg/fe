@@ -5,9 +5,10 @@ use parser::{
     ast::{self, AttrListOwner as _, prelude::*},
 };
 
+use crate::analysis::semantic::{EvidenceBuilder, PackageEvidence};
 use crate::analysis::ty::abi_ty::{
     AbiTypeError, parse_function_signature, semantic_ty_to_abi_desc,
-    semantic_ty_to_abi_desc_with_source, suggested_fe_type_for_sol_type,
+    semantic_ty_to_abi_desc_evaluated, suggested_fe_type_for_sol_type,
 };
 use crate::analysis::ty::adt_def::{
     AdtRef, ConcreteTypeView, instantiate_adt_field_source_for_concrete_demand,
@@ -138,6 +139,16 @@ fn field_abi_failures<'db>(
     db: &'db dyn HirAnalysisDb,
     struct_: Struct<'db>,
 ) -> Vec<(usize, TyId<'db>, FieldAbiFailure<'db>)> {
+    field_abi_failures_evaluated(db, struct_, &mut EvidenceBuilder::default())
+}
+
+/// `field_abi_failures`, adding to `evidence` the unsafe code that the
+/// evaluations of the fields' ABI types used.
+fn field_abi_failures_evaluated<'db>(
+    db: &'db dyn HirAnalysisDb,
+    struct_: Struct<'db>,
+    evidence: &mut EvidenceBuilder<'db>,
+) -> Vec<(usize, TyId<'db>, FieldAbiFailure<'db>)> {
     let (Some(sol_ty), Some(abi_size_trait), Some(encode_trait), Some(decode_trait)) = (
         resolve_lib_type_path(db, struct_.scope(), "std::abi::Sol"),
         resolve_core_trait(db, struct_.scope(), &["abi", "AbiSize"]),
@@ -159,9 +170,10 @@ fn field_abi_failures<'db>(
                 return Some((idx, field_ty, FieldAbiFailure::ReportedElsewhere));
             }
             let source = instantiate_adt_field_source_for_concrete_demand(db, adt, 0, idx, &[]);
-            let failure = match semantic_ty_to_abi_desc_with_source(
+            let failure = match semantic_ty_to_abi_desc_evaluated(
                 db,
                 ConcreteTypeView::new(field_ty, source),
+                evidence,
             ) {
                 Err(AbiTypeError::Recursive(_)) => FieldAbiFailure::ReportedElsewhere,
                 Err(AbiTypeError::InvalidConst { cause, message }) => {
@@ -194,6 +206,34 @@ fn field_abi_failures<'db>(
             Some((idx, field_ty, failure))
         })
         .collect()
+}
+
+/// The unsafe code that checking the fields of the msg variant `struct_`
+/// used: the evaluation of the `SolCompat` types of its fields, which the
+/// check of the variant's fields and of its `sol("...")` signature make.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn msg_variant_abi_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    struct_: Struct<'db>,
+) -> PackageEvidence<'db> {
+    let mut evidence = EvidenceBuilder::default();
+    field_abi_failures_evaluated(db, struct_, &mut evidence);
+    evidence.finish(db)
+}
+
+/// The unsafe code that checking `item` used, when it is the variant struct of
+/// a `msg` (`msg_variant_abi_evidence`).
+pub(crate) fn msg_variant_item_abi_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Option<PackageEvidence<'db>> {
+    let ItemKind::Struct(struct_) = item else {
+        return None;
+    };
+    let Some(ItemKind::Mod(mod_)) = struct_.scope().parent_item(db) else {
+        return None;
+    };
+    is_msg_desugared_mod(db, mod_).then(|| msg_variant_abi_evidence(db, struct_))
 }
 
 /// Whether the generated impls of the msg variant `struct_` go undiagnosed,

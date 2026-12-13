@@ -5904,20 +5904,6 @@ fn test_cli_check_does_not_evaluate_a_constant_that_names_a_parameter_where_it_i
     );
 }
 
-/// Programs of the constant-evaluation trust tests below that the check does
-/// not yet refuse, though the rule says it should. Each reads or relies on
-/// unsafe code of a package the application does not trust:
-/// - through a message selector, a `SolCompat` ABI type or the lane codec of a
-///   storage collection (`app_msg_selector`, `app_dep_msg_sel`,
-///   `app_dep_msg_ret`, `app_dep_c_msg_sel`, `app_sol_compat`,
-///   `app_lane_codec_bits`), whose evaluation is not judged yet;
-/// - (resolved) through the associated constant of a trait or inherent impl that selects
-///   an `unsafe impl` (`app_lone_unsafe_default`, `app_lone_blanket_const`,
-///   `app_lone_struct_field`, `app_inherent_const_ty`);
-/// - through a constant written in the associated type of a generic impl
-///   (`app_root_param_assoc_ty`).
-const TRUST_OPEN_GAPS: &[&str] = &["app_sol_compat"];
-
 #[test]
 fn test_cli_check_follows_expr_generic_dep_slot_and_selector_constants() {
     let temp = tempdir().expect("tempdir");
@@ -6070,9 +6056,6 @@ fn test_cli_check_follows_expr_generic_dep_slot_and_selector_constants() {
         "app_dep_where_fn",
         "app_dep_where_adt",
     ] {
-        if TRUST_OPEN_GAPS.contains(&app) {
-            continue;
-        }
         let (output, exit_code) = run_fe_main(&["check", root.join(app).to_str().expect("utf8")]);
         assert_ne!(exit_code, 0, "{app}: expected trust error:\n{output}");
         assert!(
@@ -6327,9 +6310,6 @@ fn test_cli_check_follows_evaluator_entry_ctfe_paths() {
             ),
         );
         write_file(&format!("{name}/src/lib.fe"), src);
-        if TRUST_OPEN_GAPS.contains(&name) {
-            continue;
-        }
         let (out, rc) = run_fe_main(&["check", root.join(name).to_str().unwrap()]);
         assert_ne!(rc, 0, "{name}: expected trust error:\n{out}");
         assert!(
@@ -6378,9 +6358,6 @@ fn test_cli_check_follows_evaluator_entry_ctfe_paths() {
             ),
         );
         write_file(&format!("{name}/src/lib.fe"), src);
-        if TRUST_OPEN_GAPS.contains(&name) {
-            continue;
-        }
         let (out, rc) = run_fe_main(&["check", root.join(name).to_str().unwrap()]);
         assert_ne!(rc, 0, "{name}: expected reliance error:\n{out}");
         assert!(

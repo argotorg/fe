@@ -72,6 +72,7 @@ pub(crate) mod unsafe_check;
 pub mod visitor;
 
 pub use msg_selector::MsgAnalysisPass;
+pub(crate) use msg_selector::msg_variant_item_abi_evidence;
 pub use provider::{
     AddressSpace, ProviderKind, ProviderSemantics, RootProviderRegistration, RootProviderScope,
     RootProviderSiteKind, provider_semantics, registered_root_providers,
