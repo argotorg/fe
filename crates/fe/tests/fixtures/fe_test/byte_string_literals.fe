@@ -148,6 +148,9 @@ fn runtime_byte_strings() {
     let multiline = b"a
 b"
     assert!(multiline == [b'a', 10, b'b'])
+    let multiline_text: [u8; 3] = "a
+b"
+    assert!(multiline_text == multiline)
 
     assert!(HEADER[0] == 0)
     assert!(HEADER[1] == 1)

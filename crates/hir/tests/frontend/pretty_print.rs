@@ -35,7 +35,7 @@ fn string_literal_printing_roundtrips_decoded_values() {
         (r#""'é🦀""#, "'é🦀", r#""'é🦀""#),
         ("\"e\u{301}\"", "e\u{301}", "\"e\u{301}\""),
         (
-            "\"first\nsecond\r\t\"",
+            "\"first\r\nsecond\\r\t\"",
             "first\nsecond\r\t",
             r#""first\nsecond\r\t""#,
         ),

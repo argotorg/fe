@@ -21,6 +21,19 @@ fn format_snap(fixture: Fixture<&str>) {
 }
 
 #[test]
+fn preserves_source_line_endings_inside_literals() {
+    let text = "\"first  \r\n  second  \nthird\"";
+    let source = format!("fn f() {{\r\n let text = {text}  \r\n let bytes = b{text}\r\n}}\r\n");
+    let formatted = format_str(&source, &Config::default()).unwrap();
+    assert!(formatted.contains(&format!("let text = {text}\n")));
+    assert!(formatted.contains(&format!("let bytes = b{text}\n")));
+    assert_eq!(
+        format_str(&formatted, &Config::default()).unwrap(),
+        formatted
+    );
+}
+
+#[test]
 fn comments_between_methods_format_in_one_pass() {
     let config = Config::default();
     for modifier in ["pub ", "unsafe ", "pub unsafe "] {

@@ -52,26 +52,31 @@ impl LitString {
     }
 
     /// Decodes a lexed string literal. Error ranges are relative to its token.
-    pub fn value(&self) -> Result<String, TextRange> {
+    pub fn value(&self) -> Result<String, (&'static str, TextRange)> {
         decode_string_literal(self.token.text())
     }
 }
 
 /// The lexer retains source spelling; all semantic consumers use decoded text.
 /// Keep the documented quote, backslash and control escapes in one place.
-pub(crate) fn decode_string_literal(text: &str) -> Result<String, TextRange> {
+pub(crate) fn decode_string_literal(text: &str) -> Result<String, (&'static str, TextRange)> {
     let contents = &text[1..text.len() - 1];
     let mut decoded = String::with_capacity(contents.len());
-    let mut chars = contents.char_indices();
+    let mut chars = contents.char_indices().peekable();
     while let Some((start, ch)) = chars.next() {
+        if ch == '\r' {
+            decoded.push(char::from(decode_source_cr(start + 1, &mut chars)?));
+            continue;
+        }
         if ch != '\\' {
             decoded.push(ch);
             continue;
         }
         let start = TextSize::try_from(start + 1).expect("token offset fits TextSize");
-        let (end, escape) = chars
-            .next()
-            .ok_or(TextRange::at(start, TextSize::from(1)))?;
+        let (end, escape) = chars.next().ok_or((
+            "invalid string escape",
+            TextRange::at(start, TextSize::from(1)),
+        ))?;
         let value = match escape {
             '"' => '"',
             '\\' => '\\',
@@ -81,12 +86,27 @@ pub(crate) fn decode_string_literal(text: &str) -> Result<String, TextRange> {
             _ => {
                 let end = TextSize::try_from(end + 1 + escape.len_utf8())
                     .expect("token offset fits TextSize");
-                return Err(TextRange::new(start, end));
+                return Err(("invalid string escape", TextRange::new(start, end)));
             }
         };
         decoded.push(value);
     }
     Ok(decoded)
+}
+
+/// Decode a source line break at a CR within a string token.
+fn decode_source_cr(
+    offset: usize,
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> Result<u8, (&'static str, TextRange)> {
+    if chars.next_if(|&(_, ch)| ch == '\n').is_some() {
+        return Ok(b'\n');
+    }
+    let offset = TextSize::try_from(offset).expect("token offset fits TextSize");
+    Err((
+        "bare carriage return in a literal; write `\\r`",
+        TextRange::at(offset, TextSize::from(1)),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -223,6 +243,7 @@ pub(crate) fn decode_byte_string_literal(text: &str) -> Result<Vec<u8>, (&'stati
     while let Some((start, ch)) = chars.next() {
         let byte = match ch {
             '\\' => decode_byte_escape(start, contents, &mut chars, range)?,
+            '\r' => decode_source_cr(start + 2, &mut chars)?,
             ch if ch.is_ascii() => ch as u8,
             ch => {
                 return Err((
@@ -243,4 +264,55 @@ pub enum LitKind {
     String(LitString),
     Byte(LitByte),
     ByteString(LitByteString),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_byte_string_literal, decode_string_literal};
+    use crate::{RecoveryMode, SyntaxNode, parse_source_file};
+
+    #[test]
+    fn string_source_line_endings() {
+        for (source, expected) in [
+            ("a\nb", "a\nb"),
+            ("a\r\nb", "a\nb"),
+            (r"a\nb", "a\nb"),
+            (r"a\rb", "a\rb"),
+            (r"a\r\nb", "a\r\nb"),
+        ] {
+            let string = format!("\"{source}\"");
+            let bytes = format!("b{string}");
+            assert_eq!(decode_string_literal(&string).unwrap(), expected);
+            assert_eq!(
+                decode_byte_string_literal(&bytes).unwrap(),
+                expected.as_bytes()
+            );
+        }
+        assert_eq!(decode_string_literal("\"é\r\n終\"").unwrap(), "é\n終");
+
+        let source = include_str!("../../tests/fixtures/string_bare_cr.fe");
+        let expected: Vec<_> = source
+            .match_indices('\r')
+            .map(|(offset, _)| offset)
+            .collect();
+        assert_eq!(expected.len(), 2);
+        for recovery in [RecoveryMode::Recover, RecoveryMode::NoRecover] {
+            let (green, errors) = parse_source_file(source, recovery);
+            assert_eq!(SyntaxNode::new_root(green).to_string(), source);
+            let mut actual: Vec<_> = errors
+                .iter()
+                .map(|error| {
+                    assert_eq!(
+                        error.msg(),
+                        "bare carriage return in a literal; write `\\r`"
+                    );
+                    let range = error.range();
+                    assert_eq!(usize::from(range.len()), 1);
+                    usize::from(range.start())
+                })
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+    }
 }

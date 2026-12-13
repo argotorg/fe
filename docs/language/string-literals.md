@@ -16,7 +16,11 @@ typing and constant evaluation, consistently for EVM and native targets. Lengths
 and capacities count decoded UTF-8 bytes: `"é\n"` occupies three bytes, and
 `"\\n"` occupies two bytes (a backslash followed by the letter `n`).
 
-The syntax tree retains the original source spelling for diagnostics and tools.
+Inside an ordinary string or byte string literal, a line feed in the source
+denotes one line feed in the value. A carriage return followed by a line feed
+also denotes one line feed. A bare carriage return is an error. Use `\r`
+for a carriage return in the value or `\r\n` to write both bytes. The
+syntax tree and formatter preserve the original spelling inside the literal.
 
 ## Literal types
 
@@ -158,10 +162,6 @@ Very large run-time byte string literals also compile slowly (for example, a
 65,536-byte run-time literal times out past 120 seconds on the EVM and 60
 seconds on native targets); compile-time `const` evaluation avoids emitting a
 run-time data section.
-
-As with ordinary multi-line `"..."` literals, `fe fmt` currently strips `\r`
-from `\r\n` and trims trailing spaces on lines inside multi-line byte string
-literals, which changes their decoded bytes and `[u8; N]` length.
 
 ```fe
 const MAGIC: [u8; 4] = b"\x00\x01fe"

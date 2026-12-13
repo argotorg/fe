@@ -19,9 +19,7 @@ impl super::Parse for LitScope {
         let token = parser.current_token().expect("literal token");
         assert!(is_lit(token.syntax_kind()));
         let error = match token.syntax_kind() {
-            SyntaxKind::String => decode_string_literal(token.text())
-                .err()
-                .map(|range| ("invalid string escape", range)),
+            SyntaxKind::String => decode_string_literal(token.text()).err(),
             SyntaxKind::Byte => decode_byte_literal(token.text()).err(),
             _ => None,
         };

@@ -1,3 +1,2 @@
 *.snap whitespace=-blank-at-eol
 crates/fmt/tests/fixtures/uses_new_line_crlf.fe -text whitespace=cr-at-eol
-crates/fe/tests/fixtures/fe_test/byte_string_literals.fe -text
