@@ -499,6 +499,23 @@ where
         )
     }
 
+    /// Like `instantiate_to_term`, but stops applying `ty` once it has `kind`.
+    /// A type that is already as applied as `kind` asks for is left as it is.
+    pub fn instantiate_to_kind(&mut self, mut ty: TyId<'db>, kind: &Kind) -> TyId<'db> {
+        if ty.has_invalid(self.db) {
+            return ty;
+        }
+
+        while ty.kind(self.db) != kind
+            && let Some(prop) = ty.applicable_ty(self.db)
+        {
+            let arg = self.new_var_for(prop);
+            ty = TyId::app(self.db, ty, arg);
+        }
+
+        ty
+    }
+
     pub fn instantiate_to_term(&mut self, mut ty: TyId<'db>) -> TyId<'db> {
         if ty.has_invalid(self.db) {
             return ty;
