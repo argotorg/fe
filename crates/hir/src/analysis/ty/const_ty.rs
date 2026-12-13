@@ -39,12 +39,12 @@ use crate::analysis::{
     name_resolution::{PathRes, resolve_path},
     semantic::{
         BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, EvalFailure,
-        EvalOutcome, GenericSubst, ImplEnv, PrimitiveFault, SConst, SemConstId, SemConstScalar,
-        SemConstValue, SemOrigin, SemanticInstanceKey, UnaryOp, VariantIndex, VerifiedConstValueId,
-        const_computation_for_instance, describe_const_computation, enum_const,
-        eval_body_owner_const, execute_source_int_binary, execute_source_int_unary,
-        force_const_description, force_const_term_value, int_const, int_ty_shape,
-        normalize_int_to_shape, sem_const_from_ty,
+        EvalOutcome, EvidenceBuilder, GenericSubst, ImplEnv, PackageEvidence, PrimitiveFault,
+        SConst, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstanceKey, UnaryOp,
+        VariantIndex, VerifiedConstValueId, const_computation_for_instance,
+        describe_const_computation, enum_const, eval_body_owner_const, execute_source_int_binary,
+        execute_source_int_unary, force_const_description, force_const_term_value, int_const,
+        int_ty_shape, normalize_int_to_shape, sem_const_from_ty,
     },
     ty::trait_resolution::PredicateListId,
     ty::ty_def::{Kind, TyBase, TyData, TyVarSort},
@@ -1841,11 +1841,36 @@ pub(super) fn try_eval_const_int_expr<'db>(
     .ok()
 }
 
+/// A constant evaluated at the type level, with the evidence of the unsafe
+/// code its evaluation used. The evidence is a field beside the value and
+/// never part of the type: `[u8; 7]` is one type whatever computed the 7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct EvaluatedConstTy<'db> {
+    pub value: ConstTyId<'db>,
+    pub evidence: PackageEvidence<'db>,
+}
+
 #[salsa::tracked(returns(copy), cycle_initial=evaluate_const_ty_cycle_initial)]
 pub(crate) fn evaluate_const_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
+) -> EvaluatedConstTy<'db> {
+    let mut evidence = EvidenceBuilder::default();
+    let value = evaluate_const_ty_into(db, const_ty, expected_ty, &mut evidence);
+    EvaluatedConstTy {
+        value,
+        evidence: evidence.finish(db),
+    }
+}
+
+/// The value of `evaluate_const_ty`, with the evidence of each evaluation it
+/// ran added to `evidence`.
+fn evaluate_const_ty_into<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+    evidence: &mut EvidenceBuilder<'db>,
 ) -> ConstTyId<'db> {
     if let ConstTyData::Computation {
         description,
@@ -1858,16 +1883,16 @@ pub(crate) fn evaluate_const_ty<'db>(
         {
             return const_ty;
         }
-        return match force_const_description(
+        let forced = force_const_description(
             db,
             description,
             CtfeConfig::default(),
             SemOrigin::Body(source.owner(db)),
-        )
-        .outcome
-        {
+        );
+        evidence.union(db, forced.evidence);
+        return match forced.outcome {
             EvalOutcome::Ready(value) => {
-                const_ty_from_sem_const(db, value.value()).evaluate(db, expected_ty)
+                const_ty_from_sem_const(db, value.value()).evaluate_into(db, evidence, expected_ty)
             }
             EvalOutcome::Blocked(_) => const_ty,
             EvalOutcome::Failed(failure) => ConstTyId::invalid(
@@ -1884,11 +1909,16 @@ pub(crate) fn evaluate_const_ty<'db>(
             ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_)
         )
     {
-        match force_const_term_value(db, const_ty, CtfeConfig::default(), SemOrigin::Synthetic)
-            .outcome
-        {
+        let forced =
+            force_const_term_value(db, const_ty, CtfeConfig::default(), SemOrigin::Synthetic);
+        evidence.union(db, forced.evidence);
+        match forced.outcome {
             EvalOutcome::Ready(value) => {
-                return const_ty_from_sem_const(db, value.value()).evaluate(db, expected_ty);
+                return const_ty_from_sem_const(db, value.value()).evaluate_into(
+                    db,
+                    evidence,
+                    expected_ty,
+                );
             }
             EvalOutcome::Blocked(_) => {}
             EvalOutcome::Failed(failure) => {
@@ -1906,7 +1936,7 @@ pub(crate) fn evaluate_const_ty<'db>(
         && let ConstExpr::InherentConst(use_) = expr.data(db)
         && let Some(resolved) = const_ty_from_inherent_const_use(db, *use_)
     {
-        let evaluated = resolved.evaluate(db, expected_ty.or(Some(*ty)));
+        let evaluated = resolved.evaluate_into(db, evidence, expected_ty.or(Some(*ty)));
         if evaluated.ty(db).has_invalid(db) || !selected_const_requires_original_use(db, evaluated)
         {
             return evaluated;
@@ -1917,7 +1947,7 @@ pub(crate) fn evaluate_const_ty<'db>(
         && let ConstExpr::TraitConst(assoc) = expr.data(db)
     {
         if let Some(resolved) = const_ty_from_assoc_const_use(db, *assoc) {
-            let evaluated = resolved.evaluate(db, expected_ty.or(Some(*ty)));
+            let evaluated = resolved.evaluate_into(db, evidence, expected_ty.or(Some(*ty)));
             if evaluated.ty(db).has_invalid(db) {
                 return evaluated;
             }
@@ -2007,16 +2037,16 @@ pub(crate) fn evaluate_const_ty<'db>(
                             && let TyData::ConstTy(arg_const) = arg.data(db)
                         {
                             let expected = expected_ty.or(Some(arg_const.ty(db)));
-                            return arg_const.evaluate(db, expected);
+                            return arg_const.evaluate_into(db, evidence, expected);
                         }
-                        return const_ty.evaluate(db, expected_ty);
+                        return const_ty.evaluate_into(db, evidence, expected_ty);
                     }
                 }
                 PathRes::Const(const_def, ty) => {
                     if let Some(body) = const_def.body(db).to_opt() {
                         let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
                         let expected = expected_ty.or(Some(ty));
-                        return const_ty.evaluate(db, expected);
+                        return const_ty.evaluate_into(db, evidence, expected);
                     }
                 }
                 PathRes::TraitConst(recv_ty, inst, name) => {
@@ -2049,7 +2079,7 @@ pub(crate) fn evaluate_const_ty<'db>(
 
                     let solve_cx = TraitSolveCx::new(db, use_scope).with_assumptions(assumptions);
                     if let Some(const_ty) = const_ty_from_trait_const(db, solve_cx, inst, name) {
-                        let evaluated = const_ty.evaluate(db, expected_ty);
+                        let evaluated = const_ty.evaluate_into(db, evidence, expected_ty);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
                         }
@@ -2079,7 +2109,7 @@ pub(crate) fn evaluate_const_ty<'db>(
                     };
 
                     if let Some(const_ty) = const_ty_from_inherent_const(db, impl_, recv_ty, name) {
-                        let evaluated = const_ty.evaluate(db, expected_ty);
+                        let evaluated = const_ty.evaluate_into(db, evidence, expected_ty);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
                         }
@@ -2103,7 +2133,7 @@ pub(crate) fn evaluate_const_ty<'db>(
                             Box::new([]),
                         ),
                     );
-                    return const_ty.evaluate(db, expected_ty);
+                    return const_ty.evaluate_into(db, evidence, expected_ty);
                 }
                 _ => {}
             }
@@ -2179,7 +2209,9 @@ pub(crate) fn evaluate_const_ty<'db>(
         EvidenceList::none(db),
     );
     let request = const_computation_for_instance(db, key, Vec::new());
-    let evaluated = match describe_const_computation(db, request, CtfeConfig::default()).outcome {
+    let described = describe_const_computation(db, request, CtfeConfig::default());
+    evidence.union(db, described.evidence);
+    let evaluated = match described.outcome {
         EvalOutcome::Ready(description) => match description.repr() {
             ConstRepr::Value(value) => const_ty_from_sem_const(db, value.value()),
             ConstRepr::Term(_) => ConstTyId::new(
@@ -2467,8 +2499,11 @@ fn evaluate_const_ty_cycle_initial<'db>(
     _: salsa::Id,
     const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
-) -> ConstTyId<'db> {
-    const_ty
+) -> EvaluatedConstTy<'db> {
+    EvaluatedConstTy {
+        value: const_ty,
+        evidence: PackageEvidence::default(),
+    }
 }
 
 pub(crate) fn const_ty_from_assoc_const_use<'db>(
@@ -2957,8 +2992,31 @@ impl<'db> ConstTyId<'db> {
         self.pretty_print_with_mode(db, TypePrintMode::Concrete)
     }
 
+    /// The evaluated value. Types carry no evidence: `[u8; 7]` is one type
+    /// whatever computed the 7. Callers that must judge what the evaluation
+    /// used call `evaluate_with_evidence`.
     pub fn evaluate(self, db: &'db dyn HirAnalysisDb, expected_ty: Option<TyId<'db>>) -> Self {
+        evaluate_const_ty(db, self, expected_ty).value
+    }
+
+    pub fn evaluate_with_evidence(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+    ) -> EvaluatedConstTy<'db> {
         evaluate_const_ty(db, self, expected_ty)
+    }
+
+    /// `evaluate`, adding the evidence of the evaluation to `evidence`.
+    fn evaluate_into(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        evidence: &mut EvidenceBuilder<'db>,
+        expected_ty: Option<TyId<'db>>,
+    ) -> Self {
+        let evaluated = evaluate_const_ty(db, self, expected_ty);
+        evidence.union(db, evaluated.evidence);
+        evaluated.value
     }
 
     pub(super) fn from_body(

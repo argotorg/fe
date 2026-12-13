@@ -12,7 +12,9 @@ use crate::analysis::{
     semantic::{
         BinaryOp, EffectProviderSubst, ImplEnv, SConst, SExpr, SLocalId, SStmt, SStmtKind,
         STerminatorKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticBody,
-        SemanticInstance, SemanticInstanceKey, SemanticLocalRole, UnaryOp, array_const, bool_const,
+        SemanticInstance, SemanticInstanceKey, SemanticLocalRole, UnaryOp,
+        access::{instance_impl_reliance, unsafe_entry_site},
+        array_const, bool_const,
         consts::{instantiate_const_template, retype_verified_sem_const},
         enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
         int_const, int_ty_shape, normalize_int_to_shape, sem_const_from_ty, sem_const_ty,
@@ -35,7 +37,7 @@ use crate::hir_def::CompBinOp;
 use crate::hir_def::scope_graph::ScopeId;
 
 use super::{
-    evidence::{Evaluated, EvidenceBuilder},
+    evidence::{Evaluated, EvidenceBuilder, graph_unsafe_ingots, unsafe_regions},
     machine::{
         CtfeConfig, CtfeError, execute_resolved_const_computation_with_steps, primitive_error,
         sem_const_dependency,
@@ -377,6 +379,7 @@ fn extract_pure_body_term<'db>(
     if stack.len() >= extraction.depth_limit
         || stack.contains(&key.owner(db))
         || matches!(key.owner(db), BodyOwner::Func(func, _) if !func.is_const(db))
+        || records_unsafe_use(db, key)
     {
         return None;
     }
@@ -464,6 +467,24 @@ fn extract_pure_body_term<'db>(
     }
     let term = state.terms.get(result.index()).cloned().flatten()?;
     (term.term.ty(db) == key.typed_body(db).result_ty()).then_some(term)
+}
+
+/// Whether running `key`'s body records a use of unsafe code (see
+/// `CtfeMachine::record_entered`). A term would erase it, so the machine runs
+/// the body when the term is forced: a refused call becomes an `Invocation`
+/// term, and a refused constant makes extraction give up.
+fn records_unsafe_use<'db>(db: &'db dyn HirAnalysisDb, key: SemanticInstanceKey<'db>) -> bool {
+    let watched = graph_unsafe_ingots(db, db.dependency_graph());
+    if watched.is_empty() {
+        return false;
+    }
+    let owner = key.owner(db);
+    (watched.contains(&owner.scope().ingot(db))
+        && (unsafe_entry_site(db, owner).is_some()
+            || owner
+                .body(db)
+                .is_some_and(|body| unsafe_regions(db, body).is_some())))
+        || !instance_impl_reliance(db, SemanticInstance::new(db, key)).is_empty()
 }
 
 /// The terms a path through a body has defined so far.
