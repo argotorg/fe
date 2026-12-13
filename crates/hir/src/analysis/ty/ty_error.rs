@@ -24,9 +24,10 @@ use crate::analysis::{
 
 use super::{
     const_ty::{ConstBodyLowering, ConstTyData, LoweringContext, ty_is_fully_ground},
-    diagnostics::{ImplDiag, TyDiagCollection, TyLowerDiag},
+    diagnostics::{ImplDiag, RevealedBy, TyDiagCollection, TyLowerDiag},
     normalize::normalize_ty,
     shape::{check_param_product, check_shape_value, lower_shape_list, lower_shape_value},
+    trait_lower::TraitArgError,
     trait_resolution::PredicateListId,
     ty_def::{InvalidCause, Kind, ShapeMode, TyData, TyId},
     ty_lower::{lower_hir_ty_in_mode, lower_kind_in_bounds},
@@ -1022,6 +1023,59 @@ pub(crate) fn demanded_ground_const_cause<'db>(
     let mut visitor = GroundConstDemand { db, cause: None };
     visitor.visit_ty(ty);
     visitor.cause
+}
+
+/// The diagnostic that `error`, which completing the arguments of `trait_`
+/// gave, reports at `span`: the one a bound `subject: Trait<..>` reports for
+/// the same trait reference.
+pub(crate) fn trait_arg_error_diag<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: crate::hir_def::Trait<'db>,
+    error: &TraitArgError<'db>,
+    span: DynLazySpan<'db>,
+) -> Option<TyDiagCollection<'db>> {
+    let ident = trait_.name(db).to_opt()?;
+    Some(match error.clone() {
+        TraitArgError::InvalidArg {
+            arg,
+            applied_default,
+        } => {
+            let fault = emit_invalid_ty_error(db, arg, span.clone())?;
+            if applied_default {
+                TyLowerDiag::RevealedConstFault {
+                    site: span,
+                    revealed_by: RevealedBy::AppliedDefault,
+                    fault: Box::new(fault),
+                }
+                .into()
+            } else {
+                fault
+            }
+        }
+        TraitArgError::ArgNumMismatch { expected, given } => PathResDiag::ArgNumMismatch {
+            span,
+            ident,
+            expected,
+            given,
+        }
+        .into(),
+        TraitArgError::ArgKindMisMatch { expected, given }
+        | TraitArgError::AssocArgKindMismatch { expected, given } => PathResDiag::ArgKindMismatch {
+            span,
+            ident,
+            expected,
+            given,
+        }
+        .into(),
+        TraitArgError::ArgTypeMismatch { expected, given } => PathResDiag::ArgTypeMismatch {
+            span,
+            ident,
+            expected,
+            given,
+        }
+        .into(),
+        TraitArgError::Ignored => return None,
+    })
 }
 
 pub fn emit_invalid_ty_error<'db>(

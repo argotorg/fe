@@ -5054,7 +5054,7 @@ impl<'db> ImplTrait<'db> {
             TraitSolveCx::new(db, self.scope()).with_assumptions(param_env(db, self.into())),
             ty,
         )
-        .diag(self.span().ty().into(), true)
+        .diag(db, self.span().ty().into(), true)
         {
             return (None, vec![diag]);
         }

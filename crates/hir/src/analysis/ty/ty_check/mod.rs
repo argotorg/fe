@@ -100,8 +100,8 @@ use super::{
     instantiate_trait_self,
     trait_def::{TraitInstId, selected_assoc_const_body_template},
     trait_resolution::{
-        CanonicalGoalQuery, GoalSatisfiability, PredicateListId, TraitSolveCx, WellFormedness,
-        check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
+        CanonicalGoalQuery, FamilyGoalError, GoalSatisfiability, PredicateListId, TraitSolveCx,
+        WellFormedness, check_goals_wf, check_trait_requirements_without_self, check_ty_wf,
         explicit_trait_ty_arg_count, goal_query_has_no_distinct_solution,
         is_goal_query_satisfiable, is_goal_satisfiable,
     },
@@ -879,7 +879,7 @@ pub(crate) fn effect_key_wf_diag<'db>(
         ),
         explicit_trait_ty_arg_count(db, key_ty),
     );
-    wf.diag(span.into(), true).map(FuncBodyDiag::Ty)
+    wf.diag(db, span.into(), true).map(FuncBodyDiag::Ty)
 }
 
 fn check_effect_key_at<'db>(
@@ -7875,6 +7875,10 @@ struct TyCheckerFinalizer<'db> {
     /// statement they are written in, which the types of that statement's
     /// expressions, nested ones included, are not reported for again.
     written_goals: FxHashSet<(Option<StmtId>, TraitInstId<'db>)>,
+    /// Unformable applied-family goal errors reported where a type is written
+    /// in the body, by statement, so expressions carrying that type do not
+    /// report them again.
+    written_unformable: FxHashSet<(Option<StmtId>, FamilyGoalError<'db>)>,
     /// The statements enclosing the one being visited, innermost last.
     stmts: Vec<StmtId>,
     /// The alias bounds that the body's paths require, with inference's
@@ -8171,6 +8175,7 @@ impl<'db> TyCheckerFinalizer<'db> {
             direct_call_callees,
             range_checked_literals,
             written_goals: FxHashSet::default(),
+            written_unformable: FxHashSet::default(),
             stmts: Vec::new(),
             path_bounds,
             diags: checker.diags,
@@ -8200,14 +8205,17 @@ impl<'db> TyCheckerFinalizer<'db> {
             )
         });
         for (entry, failure) in entries.iter().zip(failures) {
-            if let (const_requirements::WrittenEntry::Type(written), Some(diag)) = (entry, failure)
+            if let (const_requirements::WrittenEntry::Type(written), Some((wf, diag))) =
+                (entry, failure)
             {
-                if let TyDiagCollection::Satisfiability(TraitConstraintDiag::TraitBoundNotSat {
-                    primary_goal,
-                    ..
-                }) = &diag
-                {
-                    self.written_goals.insert((written.stmt, *primary_goal));
+                match wf {
+                    WellFormedness::IllFormed { goal, .. } => {
+                        self.written_goals.insert((written.stmt, goal));
+                    }
+                    WellFormedness::UnformableGoal(err) => {
+                        self.written_unformable.insert((written.stmt, err));
+                    }
+                    WellFormedness::WellFormed => {}
                 }
                 self.diags.push(diag.into());
             }
@@ -8234,11 +8242,20 @@ impl<'db> TyCheckerFinalizer<'db> {
                     TraitSolveCx::new(self.db, projection.scope).with_assumptions(self.assumptions),
                     ty,
                 )
-                && let WellFormedness::IllFormed { goal, .. } = wf
-                && self.written_goals.insert((projection.stmt, goal))
+                && match wf {
+                    WellFormedness::IllFormed { goal, .. } => {
+                        self.written_goals.insert((projection.stmt, goal))
+                    }
+                    WellFormedness::UnformableGoal(err) => {
+                        self.written_unformable.insert((projection.stmt, err))
+                    }
+                    WellFormedness::WellFormed => false,
+                }
             {
-                self.diags
-                    .extend(wf.diag(projection.span.clone(), true).map(Into::into));
+                self.diags.extend(
+                    wf.diag(self.db, projection.span.clone(), true)
+                        .map(Into::into),
+                );
             }
         }
     }
@@ -8267,7 +8284,7 @@ impl<'db> TyCheckerFinalizer<'db> {
                 .find(|ty| ty.has_var(db))
             {
                 self.check_unknown(unknown, site, false);
-            } else if let Some(diag) = check_goals_wf(db, solve_cx, &[goal]).diag(site, true) {
+            } else if let Some(diag) = check_goals_wf(db, solve_cx, &[goal]).diag(db, site, true) {
                 self.diags.push(diag.into());
             }
         }
@@ -8518,12 +8535,29 @@ impl<'db> TyCheckerFinalizer<'db> {
                     .any(|&stmt| self.written_goals.contains(&(Some(stmt), goal)))
             }
         };
+        let reported_unformable_where_written = |err| {
+            if self.stmts.is_empty() {
+                self.written_unformable.contains(&(None, err))
+            } else {
+                self.stmts
+                    .iter()
+                    .any(|&stmt| self.written_unformable.contains(&(Some(stmt), err)))
+            }
+        };
         let wf = check_ty_wf(self.db, solve_cx, ty);
-        if let WellFormedness::IllFormed { goal, .. } = wf
-            && !reported_where_written(goal)
-            && !projection_trait_insts(self.db, ty).contains(&goal)
-        {
-            self.diags.extend(wf.diag(span, true).map(Into::into));
+        match wf {
+            WellFormedness::IllFormed { goal, .. }
+                if !reported_where_written(goal)
+                    && !projection_trait_insts(self.db, ty).contains(&goal) =>
+            {
+                self.diags
+                    .extend(wf.diag(self.db, span, true).map(Into::into));
+            }
+            WellFormedness::UnformableGoal(err) if !reported_unformable_where_written(err) => {
+                self.diags
+                    .extend(wf.diag(self.db, span, true).map(Into::into));
+            }
+            _ => {}
         }
     }
 }

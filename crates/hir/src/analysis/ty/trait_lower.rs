@@ -564,6 +564,7 @@ fn lower_trait_ref_cycle_initial<'db>(
     Err(TraitRefLowerError::Cycle)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub(crate) enum TraitArgError<'db> {
     ArgNumMismatch {
         expected: usize,
@@ -721,7 +722,7 @@ pub(crate) fn lower_trait_ref_parts<'db>(
 
 /// Completes the arguments of `trait_` implemented by `self_ty` from the
 /// `explicit` ones, filling omitted trailing parameters with their defaults.
-fn complete_trait_args<'db>(
+pub(crate) fn complete_trait_args<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: Trait<'db>,
     self_ty: TyId<'db>,

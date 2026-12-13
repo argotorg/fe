@@ -251,7 +251,7 @@ impl<'db> WherePredicateBoundView<'db> {
                 } else {
                     check_trait_requirements(db, solve_cx, inst, explicit_args)
                 };
-                out.extend(wf.diag(span.into(), false));
+                out.extend(wf.diag(db, span.into(), false));
             }
             Err(error) => out.extend(trait_bound_lowering_diag(
                 db,
@@ -808,7 +808,7 @@ impl<'db> Trait<'db> {
                                 inst,
                                 explicit_trait_ref_arg_count(db, tr),
                             )
-                            .diag(span.into(), true),
+                            .diag(db, span.into(), true),
                         );
                     }
                     Err(error) => diags.extend(trait_bound_lowering_diag(
@@ -897,7 +897,7 @@ impl<'db> Trait<'db> {
                     inst,
                     explicit_trait_ref_arg_count(db, trait_ref),
                 )
-                .diag(view.span().into(), true),
+                .diag(db, view.span().into(), true),
             );
         }
         diags
@@ -944,7 +944,7 @@ impl<'db> Impl<'db> {
             // A part written ill-formed is reported with the impl's written
             // types, and the normalized type only if none is.
             InherentImplAdmissibility::IllFormed { wf, .. } if !self.ty_is_ill_formed(db) => {
-                out.extend(wf.diag(self.span().target_ty().into(), true));
+                out.extend(wf.diag(db, self.span().target_ty().into(), true));
             }
             InherentImplAdmissibility::Admissible { .. }
             | InherentImplAdmissibility::NotAllowed { .. }
@@ -1895,9 +1895,11 @@ impl<'db> ImplTrait<'db> {
             .hir_trait_ref(db)
             .to_opt()
             .map_or(0, |tr| explicit_trait_ref_arg_count(db, tr));
-        if let Some(diag) = check_trait_requirements(db, solve_cx, trait_inst, explicit_args)
-            .diag(self.span().trait_ref().into(), true)
-        {
+        if let Some(diag) = check_trait_requirements(db, solve_cx, trait_inst, explicit_args).diag(
+            db,
+            self.span().trait_ref().into(),
+            true,
+        ) {
             diags.push(diag);
             return diags;
         }
@@ -2363,7 +2365,7 @@ impl<'db> GenericParamOwner<'db> {
                                 inst,
                                 explicit_trait_ref_arg_count(db, *tr),
                             )
-                            .diag(span.into(), false),
+                            .diag(db, span.into(), false),
                         );
                     }
                     Err(error) => {

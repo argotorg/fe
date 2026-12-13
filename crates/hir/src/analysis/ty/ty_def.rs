@@ -2,8 +2,8 @@
 
 use crate::{
     hir_def::{
-        Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, PathId, Struct, Trait,
-        TypeAlias as HirTypeAlias, VariantKind,
+        Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, ModeMarker, PathId, Struct,
+        Trait, TypeAlias as HirTypeAlias, VariantKind,
         prim_ty::{IntTy as HirIntTy, PrimTy as HirPrimTy, UintTy as HirUintTy},
         scope_graph::ScopeId,
     },
@@ -25,8 +25,8 @@ use smallvec::SmallVec;
 use super::{
     adt_def::{AdtDef, Pin, instantiate_adt_field_shape},
     const_ty::{
-        ConstCaptureEnv, ConstTyData, ConstTyId, TypePrintMode, UnevaluatedConstPolicy,
-        const_ty_from_sem_const, demand_concrete_array_length,
+        ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext, TypePrintMode,
+        UnevaluatedConstPolicy, const_ty_from_sem_const, demand_concrete_array_length,
     },
     diagnostics::TyDiagCollection,
     effects::{place_effect_provider_param_index_map, rows::RowComponent},
@@ -34,6 +34,7 @@ use super::{
     normalize::normalize_ty,
     shape::Shape,
     trait_def::{AssocBinding, TraitInstId, TraitRefId},
+    trait_lower::{TraitArgError, complete_trait_args},
     trait_resolution::PredicateListId,
     ty_lower::collect_generic_params,
     unify::{InferenceKey, UnificationTable},
@@ -245,6 +246,7 @@ impl<'db> TyId<'db> {
         // Leaf types have fixed flags; only composite types need the cached walk.
         match self.data(db) {
             TyData::TyBase(TyBase::Closure(_)) => ty_flags(db, self),
+            TyData::TyBase(TyBase::TraitFamily(_)) => TyFlags::HAS_FAMILY,
             TyData::TyBase(_) | TyData::Never => TyFlags::empty(),
             TyData::TyVar(_) => TyFlags::HAS_VAR,
             TyData::TyParam(_) => TyFlags::HAS_PARAM,
@@ -1031,6 +1033,16 @@ impl<'db> TyId<'db> {
 
         let data = ConstTyData::TyVar(ty_var, ty);
         Self::new(db, TyData::ConstTy(ConstTyId::new(db, data)))
+    }
+
+    /// The head of a trait family, if this type is one or an application
+    /// of one: the family named by `trait Name<..>`, whatever slots are
+    /// filled.
+    pub fn family_head(self, db: &'db dyn HirAnalysisDb) -> Option<FamilyCon<'db>> {
+        match self.base_ty(db).data(db) {
+            TyData::TyBase(TyBase::TraitFamily(family)) => Some(*family),
+            _ => None,
+        }
     }
 
     /// Perform type level application.
@@ -2707,6 +2719,11 @@ impl<'db> FamilyCon<'db> {
         Self::new(db, trait_, written, bindings)
     }
 
+    /// The slot after the last one that is not the subject.
+    pub fn subject_slot(self, db: &'db dyn HirAnalysisDb) -> usize {
+        usize::from(self.written(db)) + self.bindings(db).len()
+    }
+
     /// Not inlined: `<TyBase as HasKind>::kind` runs on every application, and
     /// the loops here would otherwise enlarge its stack frame.
     #[inline(never)]
@@ -2769,6 +2786,85 @@ impl<'db> FamilyCon<'db> {
             None => format!("trait {head}"),
         }
     }
+}
+
+/// The goal an applied family stands for: `subject: Trait<written.., defaults..>`
+/// with the bindings, the arguments omitted after the written ones filled in
+/// from the defaults of the trait as for any trait reference. `None` unless
+/// `ty` is a family head applied to every slot.
+///
+/// This is the one place the goal is formed. It is never formed while a family
+/// is lowered, applied or folded: the default of a trait may write its own
+/// family at a larger subject, and forming the goal there would not end.
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = family_goal_cycle_initial,
+    cycle_fn = family_goal_cycle_fn
+)]
+pub(crate) fn family_goal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<Result<TraitInstId<'db>, TraitArgError<'db>>> {
+    let (head, args) = ty.decompose_ty_app(db);
+    let TyData::TyBase(TyBase::TraitFamily(family)) = head.data(db) else {
+        return None;
+    };
+    let written = usize::from(family.written(db));
+    let bindings = family.bindings(db);
+    if args.len() != written + bindings.len() + 1 {
+        return None;
+    }
+    let trait_ = family.trait_(db);
+    let subject = args[args.len() - 1];
+    let assoc: common::indexmap::IndexMap<_, _> = bindings
+        .iter()
+        .copied()
+        .zip(args[written..written + bindings.len()].iter().copied())
+        .collect();
+    Some(
+        complete_trait_args(
+            db,
+            trait_,
+            subject,
+            &args[..written],
+            &LoweringContext::new(),
+        )
+        .map(|completed| TraitInstId::new(db, trait_, completed, assoc, ModeMarker::None)),
+    )
+}
+
+/// The goal of a family that is being formed is taken to be an error reported
+/// elsewhere until it is known: the default that forms it may be written with
+/// the same family in a type of its body, whose check asks for the goal. The
+/// goal is then formed again from the value the default has, and the question
+/// is settled when two rounds agree.
+fn family_goal_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _ty: TyId<'db>,
+) -> Option<Result<TraitInstId<'db>, TraitArgError<'db>>> {
+    Some(Err(TraitArgError::Ignored))
+}
+
+/// If a family-goal cycle oscillates instead of converging (for instance when
+/// an ill-formed bound or default toggles between failing and being skipped
+/// across rounds), lock in a real error once seen so fixpoint iteration settles
+/// on the failure rather than hitting Salsa's iteration limit.
+fn family_goal_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &Option<Result<TraitInstId<'db>, TraitArgError<'db>>>,
+    value: Option<Result<TraitInstId<'db>, TraitArgError<'db>>>,
+    _ty: TyId<'db>,
+) -> Option<Result<TraitInstId<'db>, TraitArgError<'db>>> {
+    if cycle.iteration() >= 8 {
+        let last_err = matches!(last, Some(Err(err)) if !matches!(err, TraitArgError::Ignored));
+        let value_err = matches!(&value, Some(Err(err)) if !matches!(err, TraitArgError::Ignored));
+        if last_err || (matches!(last, Some(Ok(_))) && !value_err) {
+            return last.clone();
+        }
+    }
+    value
 }
 
 /// A constructor of shape terms, the types of `shape` kind a callable's
@@ -3372,6 +3468,7 @@ bitflags! {
         const HAS_VAR = 0b0000_0010;
         const HAS_PARAM = 0b0000_0100;
         const HAS_PROJECTION = 0b0000_1000;
+        const HAS_FAMILY = 0b0001_0000;
     }
 }
 

@@ -2310,7 +2310,11 @@ fn written_type_bounds_query<'db>(
         })
         .collect();
     WrittenTypeBounds {
-        diags: failures.into_iter().flatten().collect(),
+        diags: failures
+            .into_iter()
+            .flatten()
+            .map(|(_, diag)| diag)
+            .collect(),
         ill_formed,
     }
 }
@@ -2334,7 +2338,7 @@ pub(super) fn written_bound_failures<'db>(
     db: &'db dyn HirAnalysisDb,
     entries: &[WrittenEntry<'db>],
     env: impl Fn(ScopeId<'db>) -> (PredicateListId<'db>, TraitSolveCx<'db>),
-) -> Vec<Option<TyDiagCollection<'db>>> {
+) -> Vec<Option<(WellFormedness<'db>, TyDiagCollection<'db>)>> {
     // Whether each entry, or a type nested in it, fails or has an error.
     let mut blocked: Vec<bool> = Vec::with_capacity(entries.len());
     let mut failures = Vec::with_capacity(entries.len());
@@ -2365,7 +2369,9 @@ pub(super) fn written_bound_failures<'db>(
             }
         };
         let alias_failure = requirements.bounds.iter().find_map(|&bound| {
-            check_goals_wf(db, solve_cx, &[bound]).diag(written.span.clone(), true)
+            let wf = check_goals_wf(db, solve_cx, &[bound]);
+            wf.diag(db, written.span.clone(), true)
+                .map(|diag| (wf, diag))
         });
         let failure = alias_failure.or_else(|| {
             if ty.has_invalid(db) {
@@ -2377,12 +2383,15 @@ pub(super) fn written_bound_failures<'db>(
             if normalized.is_some_and(|n| n.has_invalid(db)) {
                 return None;
             }
-            check_ty_wf(db, solve_cx, ty)
-                .diag(written.span.clone(), true)
+            let wf = check_ty_wf(db, solve_cx, ty);
+            wf.diag(db, written.span.clone(), true)
+                .map(|diag| (wf, diag))
                 .or_else(|| {
-                    normalized
-                        .filter(|&n| n != ty)
-                        .and_then(|n| check_ty_wf(db, solve_cx, n).diag(written.span.clone(), true))
+                    normalized.filter(|&n| n != ty).and_then(|n| {
+                        let wf = check_ty_wf(db, solve_cx, n);
+                        wf.diag(db, written.span.clone(), true)
+                            .map(|diag| (wf, diag))
+                    })
                 })
         });
         // Not every error makes a type invalid, as a function named as a type
