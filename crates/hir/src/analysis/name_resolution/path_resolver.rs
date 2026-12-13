@@ -2799,7 +2799,7 @@ fn ty_from_adtref<'db>(
     );
     let applied = match completed_args {
         Ok(args) => TyId::foldl(db, ty, &args),
-        Err(error) => TyId::invalid(db, error.cause),
+        Err(error) => TyId::invalid(db, error.into_application_cause()),
     };
     if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) = applied.data(db)
     {
