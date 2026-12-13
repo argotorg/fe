@@ -1,0 +1,27 @@
+// Bound elaboration of `T::A` repeats through the argument of a family or a
+// goal only, so it has to stop there. The bound on `call_missing` is then
+// still checked, and is not satisfied by `T`.
+trait Rel<T> {}
+struct Family<P: * -> Constraint> {}
+struct Requirement<G: (Constraint)> {}
+type Apply<P: * -> Constraint, S> = Requirement<P<S>>
+trait Marker {
+    fn secret() -> u256
+}
+trait Step<X> {
+    type A: Step<Family<trait Rel<Self::B>>, A = Self>
+    type B
+}
+trait StepGoal<X> {
+    type A: StepGoal<Apply<trait Rel<u8>, Self::B>, A = Self>
+    type B
+}
+fn call_missing<U: Marker>() -> u256 {
+    U::secret()
+}
+fn through_family<T: Step<u8, A = T>>() -> u256 {
+    call_missing<T>()
+}
+fn through_goal<T: StepGoal<u8, A = T>>() -> u256 {
+    call_missing<T>()
+}

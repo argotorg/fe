@@ -492,3 +492,68 @@ fn probe() {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn unknown_associated_binding_is_reported() {
+    let messages = |source: &str| {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("unknown_binding.fe".into(), source);
+        let (top_mod, _) = db.top_mod(file);
+        diagnostics_for(&db, top_mod)
+    };
+    let supers =
+        "trait Super {\n    type Item\n    fn get(self) -> Self::Item\n}\ntrait Sub: Super {}\n";
+
+    // A family is a goal, which an unknown binding could never satisfy. (A
+    // bound with an unknown binding is accepted, as before.)
+    let source = "trait Eq {}\nstruct Family<P: * -> Constraint> {}\ntype Phantom = Family<trait Eq<NoSuchAssoc = u8>>\n";
+    let diags = messages(source);
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.message == "`Eq` has no associated type `NoSuchAssoc`"),
+        "{source}: {diags:#?}"
+    );
+    let source = "trait Eq {}\nfn f<T: Eq<NoSuchAssoc = u8>>() {}\n";
+    let diags = messages(source);
+    assert!(diags.is_empty(), "{source}: {diags:#?}");
+
+    // An item declared only by a super trait is bound on that trait.
+    let diags = messages(&format!(
+        "{supers}struct Family<P: * -> Constraint> {{}}\ntype Phantom = Family<trait Sub<Item = u8>>\n"
+    ));
+    let reported = diags
+        .iter()
+        .find(|diag| diag.message == "`Sub` has no associated type `Item`")
+        .unwrap_or_else(|| panic!("{diags:#?}"));
+    assert!(
+        reported
+            .notes
+            .iter()
+            .any(|note| note.contains("`Item` is declared by `Super`")),
+        "{reported:#?}"
+    );
+
+    // Binding it on the trait that declares it is accepted.
+    let diags = messages(&format!(
+        "{supers}fn g<T: Super<Item = u8>>(_ t: T) -> u8 {{ t.get() }}\n"
+    ));
+    assert!(diags.is_empty(), "{diags:#?}");
+
+    // A shape bound at a mode is named as a shape.
+    let diags = messages(
+        "trait Super {\n    type Item\n    shape Step\n}\ntrait Sub: Super {}\nstruct Family<P: * -> Constraint> {}\n\ntype Bad1 = Family<trait Sub<Item = u8>>\ntype Bad2 = Family<trait Sub<Step<ref> = ref u8>>\n",
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.message == "`Sub` has no associated shape `Step`"),
+        "{diags:#?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|diag| diag.message == "`Sub` has no associated type `Item`"),
+        "{diags:#?}"
+    );
+}

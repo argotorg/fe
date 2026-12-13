@@ -1,0 +1,18 @@
+// The requirement of a trait mentions its constant parameter, and the body of
+// the default of that parameter writes the family of the trait. The value of
+// the default is needed to know whether the family is well formed, and the
+// body is checked before the value exists, so the default cannot be evaluated:
+// an ordinary error at the default, with no cycle left behind. The ordinary
+// form with a bound has the same dependency, and master stops with an internal
+// error there.
+struct Wrap<T> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+struct Arr<const K: usize> {}
+trait Never {}
+
+trait SelfLoop<const N: usize = {
+    let _x: Wrap<App<trait SelfLoop, u8>> = Wrap {}
+    1
+}> where Arr<N>: Never {}
+fn f(_ x: App<trait SelfLoop, u8>) {}

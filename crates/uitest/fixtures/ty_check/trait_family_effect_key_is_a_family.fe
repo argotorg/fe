@@ -1,0 +1,2 @@
+trait Eq {}
+fn f() uses (x: trait Eq) {}

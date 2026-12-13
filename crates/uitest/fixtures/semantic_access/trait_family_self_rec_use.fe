@@ -1,0 +1,11 @@
+struct Fam<P: * -> Constraint> {}
+trait SelfRecType<A = Fam<trait SelfRecType>> {}
+fn use_self_rec(_ x: own Fam<trait SelfRecType>) -> Fam<trait SelfRecType<Fam<trait SelfRecType>>> {
+    x
+}
+
+const fn count<P: * -> Constraint>() -> usize { 4 }
+trait SelfRecConst<const N: usize = { count<trait SelfRecConst>() }> {}
+fn use_self_rec_const(_ x: own Fam<trait SelfRecConst>) -> Fam<trait SelfRecConst<4>> {
+    x
+}

@@ -1,0 +1,8 @@
+trait Foo {}
+impl trait Foo {
+    pub fn bar() -> u256 { 1 }
+}
+type Goal<P: * -> Constraint, A> = P<A>
+impl Goal<trait Foo, u8> {
+    pub fn bar() -> u256 { 1 }
+}

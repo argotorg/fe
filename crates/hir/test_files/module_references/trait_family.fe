@@ -1,0 +1,14 @@
+// The trait a well-formed family names is a reference to the trait; malformed
+// trait references are deferred to the general malformed-trait-ref goto work.
+trait NoDef<A> {}
+trait HasItem {
+    type Item
+}
+struct Fam<P: * -> Constraint> {}
+mod hidden {
+    trait Secret {}
+    struct Inside<P: * -> Constraint> {}
+    fn inside(_ x: Inside<trait Secret>) {}
+}
+fn refused(_ x: Fam<trait NoDef>) {}
+fn bound(_ x: Fam<trait HasItem<Item = u8>>) {}

@@ -1485,3 +1485,191 @@ fn matched(_ o: own Option<S<X>>) -> u256 {{
         "{diags:#?}"
     );
 }
+
+#[test]
+fn a_written_family_follows_the_visibility_of_a_written_type() {
+    // The trait of a family is checked where an ordinary path is checked, so a
+    // private trait in a family reports exactly where a private struct reports.
+    let header = "mod inner {\n    VIS struct S {}\n    pub struct W<T> {}\n    pub struct V<T, U> {}\n    VIS trait Secret {}\n}\ntrait HasItem {\n    type Item\n}\ntrait Marker {}\nstruct Family<P: * -> Constraint> {}\n";
+    let codes = |vis: &str, body: &str| {
+        let mut db = HirAnalysisTestDb::default();
+        let source = format!("{}{body}", header.replace("VIS", vis));
+        let file = db.new_stand_alone("written_types.fe".into(), &source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_test_analysis_pass();
+        passes
+            .run_on_module(&db, module)
+            .into_iter()
+            .map(|diag| diag.to_complete(&db).error_code.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // Each written-type position checks visibility, including effect keys.
+    // The ordinary type and the family report the same diagnostics.
+    for body in [
+        "impl Marker for W<X> {}\n",
+        "impl W<X> {}\n",
+        "fn f() { let _: W<X> = inner::W {} }\n",
+        "fn f() { let _f = |_x: W<X>| {} }\n",
+        "fn f(_ x: W<X>) {}\n",
+        "struct Holder { field: W<X> }\n",
+        "type Alias = W<X>\n",
+        "fn f() uses (e: W<X>) {}\n",
+    ] {
+        let ordinary = codes("", &body.replace("W<X>", "inner::W<inner::S>"));
+        let family = codes(
+            "",
+            &body.replace("W<X>", "inner::W<Family<trait inner::Secret>>"),
+        );
+        assert_eq!(family, ordinary, "{body}");
+        assert!(ordinary.iter().any(|code| code == "2-0003"), "{body}");
+        // The same program with public names has no diagnostics.
+        assert_eq!(
+            codes(
+                "pub",
+                &body.replace("W<X>", "inner::W<Family<trait inner::Secret>>")
+            ),
+            Vec::<String>::new(),
+            "{body}"
+        );
+    }
+    // A `where` subject also checks visibility. A concrete subject reports
+    // the concrete-type restriction alongside the private name.
+    assert_eq!(
+        codes(
+            "",
+            "fn f<T>() where inner::V<T, inner::W<Family<trait inner::Secret>>>: Marker {}\n"
+        ),
+        ["2-0003"]
+    );
+    assert_eq!(
+        codes(
+            "pub",
+            "fn f<T>() where inner::V<T, inner::W<Family<trait inner::Secret>>>: Marker {}\n"
+        ),
+        Vec::<String>::new()
+    );
+    let mut direct = codes("", "fn f() where trait inner::Secret: Marker {}\n");
+    direct.sort();
+    let mut ordinary_direct = codes("", "fn f() where inner::S: Marker {}\n");
+    ordinary_direct.sort();
+    assert_eq!(ordinary_direct, ["2-0003", "6-0005"]);
+    assert_eq!(direct, ordinary_direct);
+
+    let duplicate = codes(
+        "pub",
+        "fn f(_ x: Family<trait HasItem<Item = u8, Item = u16>>) {}\n",
+    );
+    assert_eq!(duplicate, ["3-0086"]);
+
+    // Ordinary annotations keep compiling, and written-type visibility holds
+    // for a private name in a `let` type without a family.
+    let controls = codes(
+        "pub",
+        "fn g() { let _: inner::W<u8> = inner::W {}\n    let _: (u8, bool) = (1, true)\n    let _: [u8; 2] = [1, 2] }\n",
+    );
+    assert_eq!(controls, Vec::<String>::new());
+    let unchanged = codes("", "fn g() { let _: inner::W<inner::S> = inner::W {} }\n");
+    assert_eq!(unchanged, ["2-0003"]);
+}
+
+#[test]
+fn inherent_impls_on_constraint_types_are_refused() {
+    let codes = |source: &str| {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("inherent_constraint.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_test_analysis_pass();
+        passes
+            .run_on_module(&db, module)
+            .into_iter()
+            .map(|diag| diag.to_complete(&db).error_code.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // A trait family and a constraint term take no inherent implementation.
+    for source in [
+        "trait Foo {}\nimpl trait Foo {\n    pub fn bar() -> u256 { 1 }\n}\n",
+        "trait Foo {}\ntype Goal<P: * -> Constraint, A> = P<A>\nimpl Goal<trait Foo, u8> {\n    pub fn bar() -> u256 { 1 }\n}\n",
+    ] {
+        let codes = codes(source);
+        assert!(
+            codes.iter().any(|code| code == "6-0011"),
+            "{source}: {codes:?}"
+        );
+    }
+
+    // A struct that takes a trait family as an argument is an ordinary type.
+    let codes = codes(
+        "trait Foo {}\nstruct Goal<P: * -> Constraint, A> {}\nimpl Goal<trait Foo, u8> {\n    pub fn bar() -> u256 { 1 }\n}\n",
+    );
+    assert_eq!(codes, Vec::<String>::new());
+}
+
+#[test]
+fn constant_types_are_no_goal_or_family() {
+    let messages = |source: &str| {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("constant_kind.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_test_analysis_pass();
+        passes
+            .run_on_module(&db, module)
+            .into_iter()
+            .map(|diag| diag.to_complete(&db).message)
+            .collect::<Vec<_>>()
+    };
+    let codes = |source: &str| {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("constant_kind.fe".into(), source);
+        let (module, _) = db.top_mod(file);
+        let mut passes = initialize_test_analysis_pass();
+        passes
+            .run_on_module(&db, module)
+            .into_iter()
+            .map(|diag| diag.to_complete(&db).error_code.to_string())
+            .collect::<Vec<_>>()
+    };
+    let star = "expected `*` kind in this context";
+
+    // An associated constant of a trait has a type of kind `*`.
+    let in_trait = messages(
+        "trait Eq {}\ntrait Bad<G: (Constraint), P: * -> Constraint> {\n    const A: G\n    const B: P\n    const C: trait Eq\n}\n",
+    );
+    assert_eq!(
+        in_trait.iter().filter(|message| *message == star).count(),
+        3,
+        "{in_trait:?}"
+    );
+
+    // So does a top-level constant, which is not evaluated against another kind.
+    let top_level = messages("trait Eq {}\nconst X: trait Eq = 1\n");
+    assert_eq!(
+        top_level.iter().filter(|message| *message == star).count(),
+        1,
+        "{top_level:?}"
+    );
+    // The constant is refused without an internal error, whose codes are the
+    // 16-series.
+    let top_level_codes = codes("trait Eq {}\nconst X: trait Eq = 1\n");
+    assert!(
+        !top_level_codes.iter().any(|code| code.starts_with("16-")),
+        "{top_level_codes:?}"
+    );
+
+    // Ordinary constants have no diagnostics.
+    let ordinary = messages("trait Ok<T> {\n    const A: T\n}\nconst Y: u8 = 1\n");
+    assert_eq!(ordinary, Vec::<String>::new());
+
+    // A type constructor also has non-`*` kind, so the constant-type check on
+    // the base refuses it uniformly without an internal error.
+    let constructor_in_trait = messages("trait T {\n    const D: Option\n}\n");
+    assert_eq!(constructor_in_trait, vec![star.to_string()]);
+    let constructor = messages("const C: Option = 1\n");
+    assert_eq!(constructor, vec![star.to_string()]);
+    let constructor_codes = codes("const C: Option = 1\n");
+    assert!(
+        !constructor_codes.iter().any(|code| code.starts_with("16-")),
+        "{constructor_codes:?}"
+    );
+}

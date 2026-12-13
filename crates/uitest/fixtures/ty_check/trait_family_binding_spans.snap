@@ -1,0 +1,50 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_binding_spans.fe
+---
+error[2-0011]: incorrect number of generic arguments for `NoDef`; expected 1, given 0
+  ┌─ trait_family_binding_spans.fe:8:21
+  │
+8 │ fn c(_ x: Fam<trait NoDef>) {}
+  │                     ^^^^^ expected 1 arguments, but 0 were given
+
+error[3-0083]: a mode argument names an associated shape's mode
+   ┌─ trait_family_binding_spans.fe:14:33
+   │
+14 │ fn g(_ x: Fam<trait HasItem<Item<ref> = u8>>) {}
+   │                                 ^^^^^ only an associated shape takes `ref` or `mut`, as in `D::Step<ref>`
+
+error[3-0084]: an associated shape needs a mode here
+   ┌─ trait_family_binding_spans.fe:13:28
+   │
+13 │ fn e(_ x: Fam<trait Driver<Step = u8>>) {}
+   │                            ^^^^ write `<ref>` or `<mut>` after it, as in `D::Step<ref>`; only a `mut?` item's own signature names one without
+
+error[3-0084]: an associated shape needs a mode here
+   ┌─ trait_family_binding_spans.fe:15:33
+   │
+15 │ type InAlias = Fam<trait Driver<Step = u8>>
+   │                                 ^^^^ write `<ref>` or `<mut>` after it, as in `D::Step<ref>`; only a `mut?` item's own signature names one without
+
+error[3-0086]: `Item` is bound more than once
+  ┌─ trait_family_binding_spans.fe:6:40
+  │
+6 │ fn a(_ x: Fam<trait HasItem<Item = u8, Item = u16>>) {}
+  │                             ----       ^^^^ `Item` is bound again here
+  │                             │
+  │                             `Item` is first bound here
+
+error[3-0086]: `Item` is bound more than once
+  ┌─ trait_family_binding_spans.fe:9:28
+  │
+9 │ fn d<T: HasItem<Item = u8, Item = u16>>() {}
+  │                 ----       ^^^^ `Item` is bound again here
+  │                 │
+  │                 `Item` is first bound here
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+  ┌─ trait_family_binding_spans.fe:7:29
+  │
+7 │ fn b(_ x: Fam<trait HasItem<NoSuch = u8>>) {}
+  │                             ^^^^^^ `NoSuch` is not declared by `HasItem`

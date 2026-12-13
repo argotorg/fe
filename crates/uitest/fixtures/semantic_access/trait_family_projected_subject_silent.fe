@@ -1,0 +1,19 @@
+trait K {
+    const V: usize
+}
+trait T<const N: usize = { 1 / Self::V }>: K {}
+struct Z {}
+impl K for Z {
+    const V: usize = 0
+}
+trait Get {
+    type Out
+}
+struct S {}
+impl Get for S {
+    type Out = Z
+}
+struct Req<G: (Constraint)> {}
+type App<Q: * -> Constraint, A> = Req<Q<A>>
+
+type BadOnly = App<trait T, <S as Get>::Out>

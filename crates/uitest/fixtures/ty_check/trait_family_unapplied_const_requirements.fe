@@ -1,0 +1,25 @@
+// A requirement of a trait that holds whatever the subject is, and that names
+// a constant between braces, is checked for a family that lacks its subject, as
+// it is when the constant is written without braces. A requirement that names
+// a parameter not given yet is not.
+trait Bar {}
+struct Arr<const N: usize> {}
+const fn id(_ x: usize) -> usize { x }
+
+trait TDirect<const N: usize> where Arr<N>: Bar {}
+trait TAdd<const N: usize> where Arr<{ N + 1 }>: Bar {}
+trait TCall<const N: usize> where Arr<{ id(N) }>: Bar {}
+trait TBlock<const N: usize>
+    where Arr<{
+        let a: usize = N
+        a
+    }>: Bar
+{}
+trait TOpen<const N: usize, const M: usize = 0> where Arr<{ M + 1 }>: Bar {}
+
+struct Fam<P: * -> Constraint> {}
+type FamDirect = Fam<trait TDirect<99>>
+type FamAdd = Fam<trait TAdd<99>>
+type FamCall = Fam<trait TCall<99>>
+type FamBlock = Fam<trait TBlock<99>>
+type FamOpen = Fam<trait TOpen<99>>

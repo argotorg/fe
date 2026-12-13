@@ -21,3 +21,4 @@ mod pattern_matching;
 mod pretty_print;
 mod shape_param_places;
 mod ty_check;
+mod type_sizes;

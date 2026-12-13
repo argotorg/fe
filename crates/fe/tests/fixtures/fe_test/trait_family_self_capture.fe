@@ -1,0 +1,68 @@
+struct Fam<P: * -> Constraint> {}
+
+trait Shift<const N: usize, const M: usize = { N + 1 }> {
+    fn id<const K: usize>(_ x: own Fam<trait Shift<K>>) -> Fam<trait Shift<K>> {
+        x
+    }
+}
+
+impl Shift<1> for u8 {}
+
+fn caller<const K: usize>(x: own Fam<trait Shift<K>>) -> Fam<trait Shift<K>> {
+    <u8 as Shift<1>>::id<K>(x)
+}
+
+trait Tag {
+    fn tag() -> u256
+}
+impl<const K: usize> Tag for Fam<trait Shift<K>> {
+    fn tag() -> u256 { 20 }
+}
+
+#[test]
+fn test_static_trait_call() {
+    assert(Fam<trait Shift<4>>::tag() == 20)
+}
+
+fn tag_of<const K: usize>(_ x: Fam<trait Shift<K>>) -> u256 {
+    Fam<trait Shift<K>>::tag()
+}
+
+#[test]
+fn test_call_through_a_generic_caller() {
+    let f: Fam<trait Shift<4>> = Fam {}
+    let g: Fam<trait Shift<4>> = caller<4>(x: f)
+    assert(tag_of(g) == 20)
+}
+
+// A family written inside a trait takes the `Self` of the implementation that
+// is called: the value comes from the type that `Self` is.
+trait Rel<A> {}
+trait SelfValue {
+    fn value() -> u256
+}
+impl SelfValue for u8 {
+    fn value() -> u256 { 31 }
+}
+impl SelfValue for bool {
+    fn value() -> u256 { 32 }
+}
+trait SelfTag {
+    fn self_tag() -> u256
+}
+impl<T: SelfValue> SelfTag for Fam<trait Rel<T>> {
+    fn self_tag() -> u256 { T::value() }
+}
+trait CapturesSelf: SelfValue {
+    fn through_self() -> u256 {
+        Fam<trait Rel<Self>>::self_tag()
+    }
+}
+impl CapturesSelf for u8 {}
+impl CapturesSelf for bool {}
+
+#[test]
+fn test_family_captures_self() {
+    assert(<u8 as CapturesSelf>::through_self() == 31)
+    assert(<bool as CapturesSelf>::through_self() == 32)
+}

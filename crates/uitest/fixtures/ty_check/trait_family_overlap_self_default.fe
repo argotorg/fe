@@ -1,0 +1,17 @@
+// `trait Hash` and `trait Hash<u8>` give the same goal `u8: Hash<u8>`, so the
+// goal does not tell which family `P` is. A generic impl over `P<A>` and one
+// over a concrete family overlap.
+trait Hash<Rhs = Self> {}
+trait Marker {
+    fn tag() -> u256
+}
+struct Both<G1: (Constraint), G2: (Constraint)> {}
+type AppliedBoth<P: * -> Constraint, A, B> = Both<P<A>, P<B>>
+
+impl<P: * -> Constraint, A, B> Marker for AppliedBoth<P, A, B> {
+    fn tag() -> u256 { 1 }
+}
+
+impl Marker for AppliedBoth<trait Hash, u8, u16> {
+    fn tag() -> u256 { 2 }
+}

@@ -1,0 +1,82 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_checks_in_effect_keys.fe
+---
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_effect_keys.fe:24:38
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+24 │ fn eff1() uses (x: Fam<trait hidden::Secret>) {}
+   │                                      ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_effect_keys.fe:28:41
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+28 │ fn eff4() uses (x: Derive<trait hidden::Secret>) {}
+   │                                         ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_effect_keys.fe:35:39
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+35 │     <Provider as Derive<trait hidden::Secret>>::run()
+   │                                       ^^^^^^ `Secret` is not visible
+
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_checks_in_effect_keys.fe:26:49
+   │
+26 │ fn eff3() uses (x: Fam<trait HasItem<Item = u8, Item = u16>>) {}
+   │                                      ----       ^^^^ `Item` is bound again here
+   │                                      │
+   │                                      `Item` is first bound here
+
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_checks_in_effect_keys.fe:30:52
+   │
+30 │ fn eff6() uses (x: Derive<trait HasItem<Item = u8, Item = u16>>) {}
+   │                                         ----       ^^^^ `Item` is bound again here
+   │                                         │
+   │                                         `Item` is first bound here
+
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_checks_in_effect_keys.fe:37:50
+   │
+37 │     <Provider as Derive<trait HasItem<Item = u8, Item = u16>>>::run()
+   │                                       ----       ^^^^ `Item` is bound again here
+   │                                       │
+   │                                       `Item` is first bound here
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+   ┌─ trait_family_checks_in_effect_keys.fe:25:38
+   │
+25 │ fn eff2() uses (x: Fam<trait HasItem<NoSuch = u8>>) {}
+   │                                      ^^^^^^ `NoSuch` is not declared by `HasItem`
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+   ┌─ trait_family_checks_in_effect_keys.fe:29:41
+   │
+29 │ fn eff5() uses (x: Derive<trait HasItem<NoSuch = u8>>) {}
+   │                                         ^^^^^^ `NoSuch` is not declared by `HasItem`
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+   ┌─ trait_family_checks_in_effect_keys.fe:36:39
+   │
+36 │     <Provider as Derive<trait HasItem<NoSuch = u8>>>::run()
+   │                                       ^^^^^^ `NoSuch` is not declared by `HasItem`
+
+error[8-0051]: unresolved effect
+   ┌─ trait_family_checks_in_effect_keys.fe:32:20
+   │
+32 │ fn eff7() uses (x: trait Eq) {}
+   │                    ^^^^^^^^ cannot resolve `trait Eq` as a type or trait
+   │
+   = consider defining a type or trait named `trait Eq`
+   = or bind the effect value with `uses (name: Type)`

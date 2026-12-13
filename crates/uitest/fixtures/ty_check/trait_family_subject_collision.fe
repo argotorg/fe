@@ -1,0 +1,20 @@
+// The requirements of a trait that do not mention its subject are checked
+// when the family is applied to a subject that equals or contains the
+// argument that fails them.
+trait Bar {}
+trait Foo<T: Bar> {}
+trait FooDefaultSelf<T: Bar = Self> {}
+struct Box<T> {}
+struct NoBar {}
+struct Requirement<G: (Constraint)> {}
+type Apply<P: * -> Constraint, S> = Requirement<P<S>>
+trait Marker {}
+
+type Equal = Apply<trait Foo<NoBar>, NoBar>
+type Inside = Apply<trait Foo<Box<NoBar>>, NoBar>
+type SubjectDefault = Apply<trait FooDefaultSelf, NoBar>
+fn in_signature(_ x: Apply<trait Foo<NoBar>, NoBar>) {}
+struct InField {
+    x: Apply<trait Foo<NoBar>, NoBar>,
+}
+impl Marker for Apply<trait Foo<NoBar>, NoBar> {}

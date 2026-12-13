@@ -1,0 +1,85 @@
+// Plain const parameters check their argument types and ranges; invalid plain
+// const-parameter types report their ordinary declaration diagnostics (3-0009,
+// 2-0003) and never form a family (even with zero or partial written arguments).
+enum Mode {
+    A,
+    B,
+}
+
+enum BadEnum {
+    A(u8),
+    B,
+}
+
+enum Empty {}
+
+struct NotConst {}
+
+mod hidden {
+    pub struct PrivStruct {}
+
+    enum PrivEnum {
+        A,
+        B,
+    }
+}
+
+type AliasU8 = u8
+type StructAlias = NotConst
+type BadEnumAlias = BadEnum
+type StringAlias = String
+
+trait PlainU8<const N: AliasU8> {}
+trait PlainBool<const B: bool> {}
+trait PlainMode<const E: Mode> {}
+
+trait BadStruct<const N: NotConst> {}
+trait BadStructDef<const N: NotConst = 1> {}
+trait BadStructPart<T, const N: NotConst = 1> {}
+trait BadModStruct<const N: hidden::PrivStruct> {}
+trait BadPayloadEnum<const N: BadEnum = 1> {}
+trait BadEmptyEnum<const N: Empty = 1> {}
+trait BadString<const N: String = 1> {}
+trait BadStructAlias<const N: StructAlias = 1> {}
+trait BadPayloadEnumAlias<const N: BadEnumAlias = 1> {}
+trait BadStringAlias<const N: StringAlias = 1> {}
+trait BadPrivEnum<const N: hidden::PrivEnum> {}
+
+// Non-generic unit enum with a `where` clause still counts as plain (only the
+// invalid `where` clause on `Weird` and the wrong arg type report errors).
+struct One {}
+enum Weird where One: TrWeird<Weird::A> {
+    A,
+    B,
+}
+trait TrWeird<const N: Weird> {}
+impl TrWeird<Weird::A> for One {}
+
+trait Unimplemented {}
+fn require<X: Unimplemented>() {}
+
+struct Fam<P: * -> Constraint> {}
+
+type OutOfRange = Fam<trait PlainU8<300>>
+type WrongType = Fam<trait PlainU8<true>>
+type WrongBool = Fam<trait PlainBool<1>>
+type WrongMode = Fam<trait PlainMode<1>>
+type WeirdOk = Fam<trait TrWeird<Weird::A>>
+type WeirdBad = Fam<trait TrWeird<1>>
+
+type InvalidStruct = Fam<trait BadStruct<1>>
+type InvalidModStruct = Fam<trait BadModStruct<1>>
+type InvalidPrivEnum = Fam<trait BadPrivEnum<1>>
+
+// Zero-argument and partial-argument families on invalid plain const-parameter
+// types must not form a valid family (so no 6-0003 from `require`).
+fn no_family_on_invalid_plain() {
+    require<Fam<trait BadStructDef>>()
+    require<Fam<trait BadStructPart<u8>>>()
+    require<Fam<trait BadPayloadEnum>>()
+    require<Fam<trait BadEmptyEnum>>()
+    require<Fam<trait BadString>>()
+    require<Fam<trait BadStructAlias>>()
+    require<Fam<trait BadPayloadEnumAlias>>()
+    require<Fam<trait BadStringAlias>>()
+}

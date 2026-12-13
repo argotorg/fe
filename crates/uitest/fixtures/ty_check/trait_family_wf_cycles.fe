@@ -1,0 +1,132 @@
+// Well-formed query cycles across every tracked query in the family goal and
+// well-formedness closure (`family_goal`, `check_ty_wf`,
+// `check_ty_wf_structural`, `check_trait_inst_wf`,
+// `check_trait_inst_wf_structural`) settle cleanly.
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+type Drop<T> = u8
+struct Box<T> {}
+
+trait Outer<A> {}
+impl<A> Outer<A> for u8 {}
+
+trait Need<const N: usize> {}
+impl Need<1> for u8 {}
+
+// 1. `check_trait_inst_wf` cycles: generic bound, where clause, mutual bounds, helper supertrait.
+const fn count_bound<X: Outer<App<trait LoopBound, u8>>>() -> usize {
+    1
+}
+trait LoopBound<const N: usize = { count_bound<u8>() }> {}
+type UseBound = App<trait LoopBound, u8>
+
+const fn count_where<X>() -> usize
+where
+    X: Outer<App<trait LoopWhere, u8>>,
+{
+    1
+}
+trait LoopWhere<const N: usize = { count_where<u8>() }> {}
+type UseWhere = App<trait LoopWhere, u8>
+
+const fn count_mut_a<X: Outer<App<trait LoopMutB, u8>>>() -> usize {
+    1
+}
+const fn count_mut_b<X: Outer<App<trait LoopMutA, u8>>>() -> usize {
+    1
+}
+trait LoopMutA<const N: usize = { count_mut_a<u8>() }> {}
+trait LoopMutB<const N: usize = { count_mut_b<u8>() }> {}
+type UseMut = App<trait LoopMutA, u8>
+
+trait IndirectHelper: Outer<App<trait LoopHelper, u8>> {}
+impl IndirectHelper for u8 {}
+const fn count_helper<X: IndirectHelper>() -> usize {
+    1
+}
+trait LoopHelper<const N: usize = { count_helper<u8>() }> {}
+type UseHelper = App<trait LoopHelper, u8>
+
+// 2. `check_ty_wf_structural` cycle: unapplied family in const fn param and body.
+const fn count_struct_ty(_ x: Box<Fam<trait LoopStructTy<u8>>>) -> usize {
+    let _y: Fam<trait LoopStructTy<u8>> = Fam {}
+    1
+}
+trait LoopStructTy<T>
+where
+    T: Need<{ count_struct_ty(Box {}) }>,
+{}
+type UseStructTy = Box<Fam<trait LoopStructTy<u8>>>
+
+// 3. `check_trait_inst_wf_structural` cycle: goal requirement through helper impl.
+trait HelpInstStruct {}
+impl<X> HelpInstStruct for X
+where
+    X: Need<{ count_inst_struct() }>,
+{}
+const fn count_inst_struct() -> usize {
+    let _y: App<trait LoopInstStruct, u8> = Req {}
+    1
+}
+trait LoopInstStruct<T = u8>
+where
+    T: HelpInstStruct,
+{}
+type UseInstStruct = Box<App<trait LoopInstStruct, u8>>
+
+// 4. Supertrait, associated type, dropped alias arg, nested family, module const,
+//    impl header, unapplied family in default, and struct field/ctor/where cycles.
+trait LoopSuper<const N: usize = 1>: Outer<App<trait LoopSuper, u8>> {}
+type UseSuper = App<trait LoopSuper, u8>
+
+trait LoopAssoc<const N: usize = 1> {
+    type Item: Outer<App<trait LoopAssoc, u8>>
+}
+impl LoopAssoc<1> for u8 {
+    type Item = u8
+}
+type UseAssoc = App<trait LoopAssoc, u8>
+
+const fn count_drop(_ x: Drop<App<trait LoopDrop, u8>>) -> usize {
+    1
+}
+trait LoopDrop<const N: usize = { count_drop(0) }> {}
+type UseDrop = App<trait LoopDrop, u8>
+
+trait Nested<A> {}
+const fn count_nested(_ x: Box<App<trait Nested<App<trait LoopNested, u8>>, u8>>) -> usize {
+    1
+}
+trait LoopNested<const N: usize = { count_nested(Box {}) }> {}
+type UseNested = App<trait LoopNested, u8>
+
+const MOD_N: usize = count_mod(Box {})
+const fn count_mod(_ x: Box<App<trait LoopMod, u8>>) -> usize {
+    1
+}
+trait LoopMod<const N: usize = MOD_N> {}
+type UseMod = App<trait LoopMod, u8>
+
+trait Marker {}
+impl Marker for App<trait LoopImpl, u8> {}
+const fn count_impl<X: Marker>() -> usize {
+    1
+}
+trait LoopImpl<const N: usize = { count_impl<App<trait LoopImpl, u8>>() }> {}
+type UseImpl = App<trait LoopImpl, u8>
+
+const fn count_unapp<P: * -> Constraint>() -> usize {
+    1
+}
+trait LoopUnapp<const N: usize = { count_unapp<trait LoopUnapp>() }> {}
+type UseUnapp = App<trait LoopUnapp, u8>
+
+struct Holder {
+    f: App<trait LoopField, u8>,
+}
+const fn count_field(_ h: Holder) -> usize {
+    1
+}
+trait LoopField<const N: usize = { count_field(Holder { f: Req {} }) }> {}
+type UseField = App<trait LoopField, u8>

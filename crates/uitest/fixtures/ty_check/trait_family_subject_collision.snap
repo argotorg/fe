@@ -1,0 +1,40 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_subject_collision.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_subject_collision.fe:13:20
+   │
+13 │ type Equal = Apply<trait Foo<NoBar>, NoBar>
+   │                    ^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_subject_collision.fe:14:21
+   │
+14 │ type Inside = Apply<trait Foo<Box<NoBar>>, NoBar>
+   │                     ^^^^^^^^^^^^^^^^^^^^^ `Box<NoBar>` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_subject_collision.fe:15:23
+   │
+15 │ type SubjectDefault = Apply<trait FooDefaultSelf, NoBar>
+   │                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_subject_collision.fe:16:28
+   │
+16 │ fn in_signature(_ x: Apply<trait Foo<NoBar>, NoBar>) {}
+   │                            ^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_subject_collision.fe:18:14
+   │
+18 │     x: Apply<trait Foo<NoBar>, NoBar>,
+   │              ^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_subject_collision.fe:20:23
+   │
+20 │ impl Marker for Apply<trait Foo<NoBar>, NoBar> {}
+   │                       ^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`

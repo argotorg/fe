@@ -1,0 +1,12 @@
+// A malformed family in a keyed `with` reports the failed written binding.
+// Inferring a provider also needs the key to be well formed.
+trait HasItem {
+    type Item
+}
+struct Fam<P: * -> Constraint> {}
+fn unknown_binding() {
+    with (Fam<trait HasItem<NoSuch = u8>> = Fam {}) {}
+}
+fn repeated_binding() {
+    with (Fam<trait HasItem<Item = u8, Item = u16>> = Fam {}) {}
+}

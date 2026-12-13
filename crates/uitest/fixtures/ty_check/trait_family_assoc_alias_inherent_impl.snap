@@ -1,0 +1,16 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_assoc_alias_inherent_impl.fe
+---
+error[6-0011]: invalid inherent implementation
+   ┌─ trait_family_assoc_alias_inherent_impl.fe:17:6
+   │
+17 │ impl AssocFam {
+   │      ^^^^^^^^ inherent impl is not allowed for `S::Fam`, which names a trait requirement
+
+error[6-0011]: invalid inherent implementation
+   ┌─ trait_family_assoc_alias_inherent_impl.fe:21:6
+   │
+21 │ impl AssocG {
+   │      ^^^^^^ inherent impl is not allowed for `S::G`, which names a trait requirement

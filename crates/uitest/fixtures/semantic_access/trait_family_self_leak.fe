@@ -1,0 +1,43 @@
+trait HasLen {
+    const LEN: usize
+}
+struct Four {}
+impl HasLen for Four {
+    const LEN: usize = 4
+}
+trait Sized<T: HasLen, const N: usize = { T::LEN }> {}
+trait Shift<const N: usize, const M: usize = { N + 1 }> {}
+struct Fam<P: * -> Constraint> {}
+
+trait Assoc {
+    type Out
+    const VAL: u256
+    fn m(self) -> u256
+}
+impl<T: HasLen> Assoc for Fam<trait Sized<T>> {
+    type Out = u256
+    const VAL: u256 = 10
+    fn m(self) -> u256 { 10 }
+}
+impl<const K: usize> Assoc for Fam<trait Shift<K>> {
+    type Out = u256
+    const VAL: u256 = 20
+    fn m(self) -> u256 { 20 }
+}
+
+// 1. Unqualified assoc type on Sized<Four>
+type A1 = Fam<trait Sized<Four>>::Out
+// 2. Unqualified assoc const on Shift<4> and Sized<Four>
+const C1: u256 = Fam<trait Shift<4>>::VAL
+const C2: u256 = Fam<trait Sized<Four>>::VAL
+// 3. Method calls
+fn call_m1(x: Fam<trait Shift<4>>) -> u256 { x.m() }
+fn call_m2(x: Fam<trait Sized<Four>>) -> u256 { x.m() }
+// 4. Inherent impl on Fam<trait Shift<K>>
+impl<const K: usize> Fam<trait Shift<K>> {
+    pub fn inh(self) -> u256 { 30 }
+    pub fn inh_assoc() -> u256 { 31 }
+}
+fn call_inh(x: Fam<trait Shift<4>>) -> u256 {
+    x.inh() + Fam<trait Shift<4>>::inh_assoc()
+}
