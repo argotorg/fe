@@ -789,11 +789,11 @@ fn check_handler_conflict<'db>(
 
 /// The implementation of `MsgVariant` for `variant_ty`, looked for in the
 /// scope's ingot and then in the variant's own.
-pub(crate) fn msg_variant_hir_impl<'db>(
+pub(crate) fn msg_variant_implementor<'db>(
     db: &'db dyn HirAnalysisDb,
     variant_ty: TyId<'db>,
     scope: ScopeId<'db>,
-) -> Option<crate::hir_def::ImplTrait<'db>> {
+) -> Option<crate::analysis::ty::trait_def::ImplementorId<'db>> {
     let msg_variant_trait = resolve_core_trait(db, scope, &["message", "MsgVariant"])?;
 
     let canonical_ty = Canonical::new(db, variant_ty);
@@ -802,13 +802,24 @@ pub(crate) fn msg_variant_hir_impl<'db>(
         Some(scope_ingot),
         variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
     ];
-    let impl_ = search_ingots.into_iter().flatten().find_map(|ingot| {
+    // Probing both the call-site ingot (for local traits implemented for
+    // external types) and the variant's ingot (for external traits implemented
+    // in the type's ingot).
+    search_ingots.into_iter().flatten().find_map(|ingot| {
         impls_for_ty(db, ingot, canonical_ty)
             .iter()
             .find(|impl_| impl_.trait_def(db) == msg_variant_trait)
             .copied()
-    })?;
-    Some(impl_.hir_impl_trait(db))
+    })
+}
+
+/// `msg_variant_implementor`, as the impl that the HIR declares.
+pub(crate) fn msg_variant_hir_impl<'db>(
+    db: &'db dyn HirAnalysisDb,
+    variant_ty: TyId<'db>,
+    scope: ScopeId<'db>,
+) -> Option<crate::hir_def::ImplTrait<'db>> {
+    Some(msg_variant_implementor(db, variant_ty, scope)?.hir_impl_trait(db))
 }
 
 /// The body of a msg variant's `SELECTOR` value: the one lookup that the
@@ -1117,24 +1128,8 @@ pub(super) fn get_msg_variant_return_type<'db>(
     variant_ty: TyId<'db>,
     scope: ScopeId<'db>,
 ) -> Option<TyId<'db>> {
-    let msg_variant_trait = resolve_core_trait(db, scope, &["message", "MsgVariant"])?;
-
-    let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
-    ];
-
-    // Find the MsgVariant impl specifically, probing both:
-    // - the call-site ingot (for local traits implemented for external types), and
-    // - the receiver type's ingot (for external traits implemented in the type's ingot).
-    let msg_variant_impl = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
-            .iter()
-            .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
-            .copied()
-    })?;
+    // The one lookup that the selector, the dispatch and the trust check share.
+    let msg_variant_impl = msg_variant_implementor(db, variant_ty, scope)?;
 
     // The candidate impl leaves the constants of its associated types
     // unevaluated: take `Return` as the impl defines it, checked.
