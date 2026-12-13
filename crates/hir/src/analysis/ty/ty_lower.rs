@@ -14,7 +14,7 @@ use super::{
         UnevaluatedConstPolicy, const_ty_from_sem_const,
     },
     family_fault::{family_faults, has_invalid_const_param},
-    generic_defaults::{DefaultApplication, GenericArgError, tuple_as_shape},
+    generic_defaults::{DefaultApplication, tuple_as_shape},
     normalize::normalize_ty,
     provider::AddressSpace,
     shape::lower_shape_list,
@@ -26,7 +26,7 @@ use super::{
             collect_candidate_constraints, collect_constraints, collect_func_decl_constraints,
         },
     },
-    ty_def::{FamilyCon, InvalidCause, Kind, TyBase, TyData, TyId, TyParam},
+    ty_def::{ArgumentFailureOrigin, FamilyCon, InvalidCause, Kind, TyBase, TyData, TyId, TyParam},
 };
 use crate::analysis::name_resolution::{
     NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
@@ -935,7 +935,18 @@ impl<'db> TyAlias<'db> {
         db: &'db dyn HirAnalysisDb,
         args: &[TyId<'db>],
         lowering_cx: &LoweringContext<'db>,
+        missing: impl FnMut(TyId<'db>) -> Option<TyId<'db>>,
+    ) -> (TyId<'db>, Option<Vec<TyId<'db>>>) {
+        self.instantiate_reporting(db, args, lowering_cx, missing, |_, _| {})
+    }
+
+    pub(crate) fn instantiate_reporting(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        args: &[TyId<'db>],
+        lowering_cx: &LoweringContext<'db>,
         mut missing: impl FnMut(TyId<'db>) -> Option<TyId<'db>>,
+        mut report: impl FnMut(Option<usize>, &InvalidCause<'db>),
     ) -> (TyId<'db>, Option<Vec<TyId<'db>>>) {
         let expected = self.param_set.explicit_param_count(db);
         debug_assert!(
@@ -950,14 +961,24 @@ impl<'db> TyAlias<'db> {
                 args,
                 DefaultApplication::StructuralMetadata(lowering_cx),
             )
-            .map_err(GenericArgError::into_application_cause)
+            .map_err(|error| {
+                if error.origin == ArgumentFailureOrigin::Application {
+                    report((!error.from_default).then_some(error.index), &error.cause);
+                }
+                error.into_application_cause()
+            })
             .and_then(|mut args| {
                 let n_given_args = args.len();
                 for &param in &self.params(db)[n_given_args..expected] {
-                    args.push(missing(param).ok_or(InvalidCause::UnboundTypeAliasParam {
-                        alias: self.alias,
-                        n_given_args,
-                    })?);
+                    let arg = missing(param).ok_or_else(|| {
+                        let cause = InvalidCause::UnboundTypeAliasParam {
+                            alias: self.alias,
+                            n_given_args,
+                        };
+                        report(None, &cause);
+                        cause
+                    })?;
+                    args.push(arg);
                 }
                 Ok(args)
             });
@@ -975,13 +996,29 @@ pub(crate) fn lower_generic_arg_list<'db>(
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Vec<TyId<'db>> {
+    lower_generic_arg_list_reporting(db, args, scope, assumptions, lowering_cx, |_, _| {})
+}
+
+pub(crate) fn lower_generic_arg_list_reporting<'db>(
+    db: &'db dyn HirAnalysisDb,
+    args: GenericArgListId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+    mut report: impl FnMut(usize, &InvalidCause<'db>),
+) -> Vec<TyId<'db>> {
+    let mut invalid_argument = |index, cause| {
+        report(index, &cause);
+        TyId::invalid(db, cause)
+    };
     args.data(db)
         .iter()
-        .map(|arg| match arg {
+        .enumerate()
+        .map(|(index, arg)| match arg {
             GenericArg::Type(ty_arg) => {
                 lower_type_arg(db, ty_arg.ty, scope, assumptions, lowering_cx)
             }
-            GenericArg::Mode(_) => TyId::invalid(db, InvalidCause::ModeArgNotShape),
+            GenericArg::Mode(_) => invalid_argument(index, InvalidCause::ModeArgNotShape),
             // A call infers `_` itself, and nothing else takes it.
             GenericArg::Infer => TyId::invalid(db, InvalidCause::InferArgOutsideCall),
             GenericArg::Const(const_arg) => TyId::const_ty(
@@ -990,7 +1027,9 @@ pub(crate) fn lower_generic_arg_list<'db>(
             ),
 
             // A trait path lowers its bindings itself.
-            GenericArg::AssocType(_) => TyId::invalid(db, InvalidCause::AssocBindingNotOnTrait),
+            GenericArg::AssocType(_) => {
+                invalid_argument(index, InvalidCause::AssocBindingNotOnTrait)
+            }
         })
         .collect()
 }
@@ -999,7 +1038,7 @@ pub(crate) fn lower_generic_arg_list<'db>(
 /// ambiguous: `String<N>` may parse `N` as a type even when `String` expects
 /// a const generic arg, so a path is lowered as the constant it names, if it
 /// names one.
-fn lower_type_arg<'db>(
+pub(crate) fn lower_type_arg<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: Partial<HirTyId<'db>>,
     scope: ScopeId<'db>,

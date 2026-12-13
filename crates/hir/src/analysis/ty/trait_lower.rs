@@ -627,13 +627,21 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     assumptions: PredicateListId<'db>,
     t: Trait<'db>,
     lowering_cx: &LoweringContext<'db>,
+    report_invalid_type_arg: impl FnOnce(usize),
 ) -> Result<TraitInstId<'db>, TraitArgError<'db>> {
     let parts = lower_trait_ref_parts(db, path, scope, assumptions, t, lowering_cx);
     // A trait takes no mode or `_`, which is reported where it is written.
     if parts.has_non_arguments {
         return Err(TraitArgError::Ignored);
     }
-    let args = complete_trait_args(db, t, t.self_param(db), &parts.explicit, lowering_cx)?;
+    let args = complete_trait_args_reporting(
+        db,
+        t,
+        t.self_param(db),
+        &parts.explicit,
+        lowering_cx,
+        report_invalid_type_arg,
+    )?;
     if let Some((expected, given)) = parts.assoc_kind_err {
         return Err(TraitArgError::AssocArgKindMismatch { expected, given });
     }
@@ -729,6 +737,17 @@ pub(crate) fn complete_trait_args<'db>(
     explicit: &[TyId<'db>],
     lowering_cx: &LoweringContext<'db>,
 ) -> Result<Vec<TyId<'db>>, TraitArgError<'db>> {
+    complete_trait_args_reporting(db, trait_, self_ty, explicit, lowering_cx, |_| {})
+}
+
+fn complete_trait_args_reporting<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    self_ty: TyId<'db>,
+    explicit: &[TyId<'db>],
+    lowering_cx: &LoweringContext<'db>,
+    report_invalid_type_arg: impl FnOnce(usize),
+) -> Result<Vec<TyId<'db>>, TraitArgError<'db>> {
     let trait_params: &[TyId<'db>] = trait_.params(db);
     let application = || match lowering_cx.const_bodies() {
         ConstBodyLowering::Eager => DefaultApplication::Evaluate(lowering_cx),
@@ -750,6 +769,7 @@ pub(crate) fn complete_trait_args<'db>(
             .get(error.index)
             .is_some_and(|arg| !arg.is_const_ty(db) && arg.has_invalid(db)) =>
         {
+            report_invalid_type_arg(error.index);
             TraitArgError::Ignored
         }
         // A default that faults for the trait's own parameters faults at

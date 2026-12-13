@@ -13,7 +13,10 @@ use super::{
     subst::substitute_complete,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
     ty_check::check_generic_default_body_types,
-    ty_def::{BorrowKind, InvalidCause, Kind, PrimTy, TyBase, TyData, TyId, TyParam},
+    ty_def::{
+        ArgumentFailure, ArgumentFailureOrigin, BorrowKind, InvalidCause, Kind, PrimTy, TyBase,
+        TyData, TyId, TyParam,
+    },
     ty_error::{check_written_ty, emit_invalid_ty_error, first_invalid_ty_cause},
     ty_lower::{
         CompleteSubst, GenericParamTypeSet, ParamBasis, SourceParamIndex, collect_generic_params,
@@ -149,7 +152,7 @@ pub(crate) fn generic_default<'db>(
                 .ok_or_else(|| DefaultLowerError::new(db, InvalidCause::TypeLoweringCycle, None))?;
             reject_forward_dependency(db, set, param_idx, ty)?;
             let ty = check_argument(db, ty, formal.kind(db), None, false)
-                .map_err(|cause| DefaultLowerError::new(db, cause, None))?;
+                .map_err(|failure| DefaultLowerError::new(db, failure.into_cause(), None))?;
             Ok(Some(GenericDefault::Type(Binder::bind(owner, ty))))
         }
         GenericParam::Const(param) => {
@@ -335,6 +338,7 @@ impl<'a, 'db> DefaultApplication<'a, 'db> {
 pub(crate) struct GenericArgError<'db> {
     pub index: usize,
     pub from_default: bool,
+    pub origin: ArgumentFailureOrigin,
     pub cause: InvalidCause<'db>,
     pub diagnostic_owner: Option<DefaultDiagnosticOwner<'db>>,
 }
@@ -358,24 +362,20 @@ fn check_argument<'db>(
     kind: &Kind<'db>,
     expected: Option<TyId<'db>>,
     evaluate: bool,
-) -> Result<TyId<'db>, InvalidCause<'db>> {
+) -> Result<TyId<'db>, ArgumentFailure<'db>> {
     if let Some(cause) = arg.invalid_cause(db) {
-        return Err(cause);
+        return Err(ArgumentFailure::Forwarded(cause));
     }
-    let arg = if evaluate {
-        arg.evaluate_const_ty(db, expected)?
-    } else {
-        arg.check_const_ty_without_eval(db, expected)?
-    };
+    let arg = arg.check_argument_const(db, expected, evaluate)?;
     let arg = tuple_as_shape(db, kind, arg);
     if !kind.does_match(arg.kind(db)) {
-        return Err(InvalidCause::KindMismatch {
+        return Err(ArgumentFailure::Local(InvalidCause::KindMismatch {
             expected: Some(kind.clone()),
             given: arg,
-        });
+        }));
     }
     if let Some(cause) = first_invalid_ty_cause(db, arg) {
-        return Err(cause);
+        return Err(ArgumentFailure::Forwarded(cause));
     }
     Ok(arg)
 }
@@ -424,6 +424,7 @@ impl<'db> GenericParamTypeSet<'db> {
             return Err(GenericArgError {
                 index: 0,
                 from_default: false,
+                origin: ArgumentFailureOrigin::Application,
                 cause: InvalidCause::TypeLoweringCycle,
                 diagnostic_owner: None,
             });
@@ -432,6 +433,7 @@ impl<'db> GenericParamTypeSet<'db> {
             return Err(GenericArgError {
                 index: self.explicit_param_count(db),
                 from_default: false,
+                origin: ArgumentFailureOrigin::Application,
                 cause: InvalidCause::TooManyGenericArgs {
                     expected: self.explicit_param_count(db),
                     given: provided.len(),
@@ -466,15 +468,15 @@ impl<'db> GenericParamTypeSet<'db> {
             // Deferred metadata and omitted defaults stay unevaluated.
             let evaluate =
                 application.evaluates() || (!from_default && !arg.preserves_const_arg_metadata(db));
-            let arg =
-                check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(|cause| {
-                    GenericArgError {
-                        index: source_param_idx,
-                        from_default,
-                        cause,
-                        diagnostic_owner: None,
-                    }
-                })?;
+            let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
+                |failure| GenericArgError {
+                    index: source_param_idx,
+                    from_default,
+                    origin: failure.origin(),
+                    cause: failure.into_cause(),
+                    diagnostic_owner: None,
+                },
+            )?;
             args.push(arg);
         }
         Ok(args.split_off(offset))
@@ -511,6 +513,7 @@ fn default_arg<'db>(
         GenericArgError {
             index: index.0,
             from_default: true,
+            origin: ArgumentFailureOrigin::Input,
             cause,
             diagnostic_owner: owned.then_some(DefaultDiagnosticOwner {
                 owner,

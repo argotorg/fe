@@ -48,6 +48,46 @@ use crate::analysis::{
 };
 use crate::hir_def::CallableDef;
 
+/// Status of a generic argument check before it is embedded in a type.
+pub(crate) enum ArgumentFailure<'db> {
+    Local(InvalidCause<'db>),
+    Forwarded(InvalidCause<'db>),
+    Unavailable(InvalidCause<'db>),
+}
+
+impl<'db> ArgumentFailure<'db> {
+    pub(crate) fn origin(&self) -> ArgumentFailureOrigin {
+        match self {
+            Self::Local(_) => ArgumentFailureOrigin::Application,
+            Self::Forwarded(_) => ArgumentFailureOrigin::Input,
+            Self::Unavailable(_) => ArgumentFailureOrigin::Unavailable,
+        }
+    }
+
+    pub(crate) fn into_cause(self) -> InvalidCause<'db> {
+        match self {
+            Self::Local(cause) | Self::Forwarded(cause) | Self::Unavailable(cause) => cause,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
+pub(crate) enum ArgumentFailureOrigin {
+    Application,
+    Input,
+    Unavailable,
+}
+
+impl ArgumentFailureOrigin {
+    pub(crate) fn failure(self, cause: InvalidCause<'_>) -> ArgumentFailure<'_> {
+        match self {
+            Self::Application => ArgumentFailure::Local(cause),
+            Self::Input => ArgumentFailure::Forwarded(cause),
+            Self::Unavailable => ArgumentFailure::Unavailable(cause),
+        }
+    }
+}
+
 pub const MAX_INLINE_STRING_BYTES: usize = 31;
 
 #[salsa::interned]
@@ -1063,45 +1103,69 @@ impl<'db> TyId<'db> {
     }
 
     pub fn app(db: &'db dyn HirAnalysisDb, lhs: Self, rhs: Self) -> TyId<'db> {
+        Self::app_reporting(db, lhs, rhs, |_| {})
+    }
+
+    fn app_reporting(
+        db: &'db dyn HirAnalysisDb,
+        lhs: Self,
+        rhs: Self,
+        mut report: impl FnMut(&InvalidCause<'db>),
+    ) -> TyId<'db> {
+        let mut invalid = |cause| {
+            report(&cause);
+            Self::invalid(db, cause)
+        };
         let Some(applicable_ty) = lhs.applicable_ty(db) else {
-            return Self::invalid(
-                db,
-                InvalidCause::KindMismatch {
-                    expected: None,
-                    given: rhs,
-                },
-            );
+            return invalid(InvalidCause::KindMismatch {
+                expected: None,
+                given: rhs,
+            });
         };
 
         let rhs = rhs
-            .check_const_arg(db, applicable_ty.const_ty)
-            .unwrap_or_else(|cause| Self::invalid(db, cause));
+            .check_argument_const(
+                db,
+                applicable_ty.const_ty,
+                !rhs.preserves_const_arg_metadata(db),
+            )
+            .unwrap_or_else(|failure| match failure {
+                ArgumentFailure::Local(cause) => invalid(cause),
+                _ => Self::invalid(db, failure.into_cause()),
+            });
 
         let applicable_kind = applicable_ty.kind;
         if !applicable_kind.does_match(rhs.kind(db)) {
-            return Self::invalid(
-                db,
-                InvalidCause::KindMismatch {
-                    expected: Some(applicable_kind),
-                    given: rhs,
-                },
-            );
+            return invalid(InvalidCause::KindMismatch {
+                expected: Some(applicable_kind),
+                given: rhs,
+            });
         };
 
         if lhs.base_ty(db).is_string(db)
             && let Some(given) = string_capacity_from_const_ty(db, rhs)
             && given > MAX_INLINE_STRING_BYTES
         {
-            return Self::invalid(
-                db,
-                InvalidCause::StringTooLarge {
-                    max: MAX_INLINE_STRING_BYTES,
-                    given,
-                },
-            );
+            return invalid(InvalidCause::StringTooLarge {
+                max: MAX_INLINE_STRING_BYTES,
+                given,
+            });
         }
 
         Self::new(db, TyData::TyApp(lhs, rhs))
+    }
+
+    pub(crate) fn check_argument_const(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+        evaluate: bool,
+    ) -> Result<Self, ArgumentFailure<'db>> {
+        if evaluate {
+            self.evaluate_const_arg(db, expected_ty)
+        } else {
+            self.check_const_metadata(db, expected_ty)
+        }
     }
 
     /// Whether application must retain this const argument as deferred metadata.
@@ -1115,10 +1179,19 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
     ) -> Result<TyId<'db>, InvalidCause<'db>> {
+        self.check_const_metadata(db, expected_ty)
+            .map_err(ArgumentFailure::into_cause)
+    }
+
+    fn check_const_metadata(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+    ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
-                    return Err(InvalidCause::Other);
+                    return Err(ArgumentFailure::Unavailable(InvalidCause::Other));
                 }
                 if matches!(
                     const_ty.data(db),
@@ -1130,14 +1203,14 @@ impl<'db> TyId<'db> {
                     return Ok(TyId::const_ty(db, const_ty.with_ty(db, expected_const_ty)));
                 }
                 if matches!(const_ty.data(db), ConstTyData::UnEvaluated { .. }) {
-                    return super::const_ty::validate_unevaluated_const_ty(
+                    return super::const_ty::validate_unevaluated_const_arg(
                         db,
                         *const_ty,
                         Some(expected_const_ty),
                     )
                     .map(|validated| TyId::const_ty(db, validated.const_ty));
                 }
-                let ty = super::const_ty::check_const_ty(
+                let ty = super::const_ty::check_const_argument_type(
                     db,
                     const_ty.ty(db),
                     Some(expected_const_ty),
@@ -1146,19 +1219,21 @@ impl<'db> TyId<'db> {
                 Ok(TyId::const_ty(db, const_ty.with_ty(db, ty)))
             }
             // An argument that is already invalid keeps its own cause.
-            (Some(_), TyData::Invalid(cause)) => Err(cause.clone()),
+            (Some(_), TyData::Invalid(cause)) => Err(ArgumentFailure::Forwarded(cause.clone())),
             (Some(expected_const_ty), _) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(InvalidCause::Other)
+                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
-                    Err(InvalidCause::ConstTyExpected {
+                    Err(ArgumentFailure::Local(InvalidCause::ConstTyExpected {
                         expected: expected_const_ty,
-                    })
+                    }))
                 }
             }
-            (None, TyData::ConstTy(const_ty)) => Err(InvalidCause::NormalTypeExpected {
-                given: TyId::const_ty(db, *const_ty),
-            }),
+            (None, TyData::ConstTy(const_ty)) => {
+                Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
+                    given: TyId::const_ty(db, *const_ty),
+                }))
+            }
             (None, _) => Ok(self),
         }
     }
@@ -1205,18 +1280,26 @@ impl<'db> TyId<'db> {
     ///
     /// For example, given base type B and arg types [A1, A2, A3],
     /// foldl would produce ((B A1) A2) A3).
-    pub fn foldl(db: &'db dyn HirAnalysisDb, mut base: Self, args: &[Self]) -> Self {
+    pub fn foldl(db: &'db dyn HirAnalysisDb, base: Self, args: &[Self]) -> Self {
+        Self::foldl_reporting(db, base, args, |_, _| {})
+    }
+
+    pub(crate) fn foldl_reporting(
+        db: &'db dyn HirAnalysisDb,
+        mut base: Self,
+        args: &[Self],
+        mut report: impl FnMut(usize, &InvalidCause<'db>),
+    ) -> Self {
         for (i, arg) in args.iter().enumerate() {
             if base.applicable_ty(db).is_some() {
-                base = Self::app(db, base, *arg);
+                base = Self::app_reporting(db, base, *arg, |cause| report(i, cause));
             } else {
-                return Self::invalid(
-                    db,
-                    InvalidCause::TooManyGenericArgs {
-                        expected: i,
-                        given: args.len(),
-                    },
-                );
+                let cause = InvalidCause::TooManyGenericArgs {
+                    expected: i,
+                    given: args.len(),
+                };
+                report(i, &cause);
+                return Self::invalid(db, cause);
             }
         }
         base
@@ -1235,15 +1318,25 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
     ) -> Result<TyId<'db>, InvalidCause<'db>> {
+        self.evaluate_const_arg(db, expected_ty)
+            .map_err(ArgumentFailure::into_cause)
+    }
+
+    fn evaluate_const_arg(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+    ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(InvalidCause::Other)
+                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
-                    let evaluated_const_ty = const_ty.evaluate(db, expected_const_ty.into());
+                    let (evaluated_const_ty, origin) =
+                        super::const_ty::evaluate_const_ty(db, *const_ty, Some(expected_const_ty));
                     let evaluated_const_ty_ty = evaluated_const_ty.ty(db);
                     if let Some(cause) = evaluated_const_ty_ty.invalid_cause(db) {
-                        Err(cause)
+                        Err(origin.failure(cause))
                     } else {
                         Ok(TyId::const_ty(db, evaluated_const_ty))
                     }
@@ -1251,21 +1344,23 @@ impl<'db> TyId<'db> {
             }
 
             // An argument that is already invalid keeps its own cause.
-            (Some(_), TyData::Invalid(cause)) => Err(cause.clone()),
+            (Some(_), TyData::Invalid(cause)) => Err(ArgumentFailure::Forwarded(cause.clone())),
 
             (Some(expected_const_ty), _) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(InvalidCause::Other)
+                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
-                    Err(InvalidCause::ConstTyExpected {
+                    Err(ArgumentFailure::Local(InvalidCause::ConstTyExpected {
                         expected: expected_const_ty,
-                    })
+                    }))
                 }
             }
 
-            (None, TyData::ConstTy(const_ty)) => Err(InvalidCause::NormalTypeExpected {
-                given: TyId::const_ty(db, *const_ty),
-            }),
+            (None, TyData::ConstTy(const_ty)) => {
+                Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
+                    given: TyId::const_ty(db, *const_ty),
+                }))
+            }
 
             (None, _) => Ok(self),
         }

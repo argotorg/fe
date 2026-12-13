@@ -114,6 +114,7 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
         &mut table,
         ty,
         ImplHeader::Trait(trait_def),
+        || {},
         |_, _| true,
     )
     .into_iter()
@@ -632,6 +633,16 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
     ty: Canonical<TyId<'db>>,
     assumptions: PredicateListId<'db>,
 ) -> Vec<ImplementorId<'db>> {
+    impls_for_ty_with_satisfied_constraints_reporting(db, ingot, ty, assumptions, || {})
+}
+
+pub(crate) fn impls_for_ty_with_satisfied_constraints_reporting<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    ty: Canonical<TyId<'db>>,
+    assumptions: PredicateListId<'db>,
+    report_blocked: impl FnOnce(),
+) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
     let solve_cx = TraitSolveCx::new(db, ingot.root_mod(db).scope()).with_assumptions(assumptions);
@@ -641,6 +652,7 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
         &mut table,
         ty,
         ImplHeader::SelfTy,
+        report_blocked,
         |table, inst| {
             inst.constraints(db).list(db).iter().all(|&constraint| {
                 matches!(
@@ -669,6 +681,7 @@ pub(crate) fn impls_for_trait_inst_with_possible_constraints<'db>(
         &mut table,
         inst.self_ty(db),
         ImplHeader::Trait(inst.def(db)),
+        || {},
         |table, candidate| {
             // The constraints are checked under the target's arguments too:
             // `impl<T, R: Read<T>> Read<T> for Buf<R>` needs its `T`.
@@ -713,9 +726,14 @@ fn impls_matching<'db>(
     table: &mut UnificationTable<'db>,
     ty: TyId<'db>,
     header: ImplHeader<'db>,
+    report_blocked: impl FnOnce(),
     mut applies: impl FnMut(&mut UnificationTable<'db>, ImplementorId<'db>) -> bool,
 ) -> Vec<ImplementorId<'db>> {
-    if ty.has_invalid(db) || ty.base_ty(db).is_never(db) {
+    if ty.has_invalid(db) {
+        report_blocked();
+        return vec![];
+    }
+    if ty.base_ty(db).is_never(db) {
         return vec![];
     }
     let trait_def = match header {
@@ -770,10 +788,18 @@ pub(crate) fn impls_for_ty<'db>(
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
-    impls_matching(db, ingot, &mut table, ty, ImplHeader::SelfTy, |_, _| true)
-        .into_iter()
-        .map(|implementor| complete_impl_trait(db, implementor))
-        .collect()
+    impls_matching(
+        db,
+        ingot,
+        &mut table,
+        ty,
+        ImplHeader::SelfTy,
+        || {},
+        |_, _| true,
+    )
+    .into_iter()
+    .map(|implementor| complete_impl_trait(db, implementor))
+    .collect()
 }
 
 /// Returns the selected body, its declared template type, and the checked

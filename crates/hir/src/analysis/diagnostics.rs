@@ -2187,8 +2187,8 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     let arg_kind = given.kind(db);
                     debug_assert!(!expected.does_match(arg_kind));
 
-                    let given_display = given.pretty_print(db);
-                    format_kind_mismatch(db, expected, Some(given_display), arg_kind)
+                    let given_display = (!given.has_invalid(db)).then(|| given.pretty_print(db));
+                    format_kind_mismatch(db, expected, given_display.map(String::as_str), arg_kind)
                 } else {
                     "too many generic arguments".to_string()
                 };
