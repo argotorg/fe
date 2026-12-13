@@ -401,6 +401,48 @@ pub(crate) fn instance_impl_reliance<'db>(
     relied.finish(db)
 }
 
+/// The `unsafe impl`s that selecting the constant `selected` relies on: those
+/// that prove `goals` (the trait instance a trait constant is selected for, or
+/// the bounds of the inherent impl a constant is selected from). The selection
+/// is read where the type-level evaluator resolves the constant, whether or
+/// not the machine goes on to run the selected body: a literal is folded, but
+/// still needs its selection. The evidence names the selected constant's body
+/// as its user.
+pub(crate) fn const_selection_reliance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goals: &[TraitInstId<'db>],
+    selected: ConstTyId<'db>,
+) -> PackageEvidence<'db> {
+    let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
+    if impl_ingots.is_empty() {
+        return PackageEvidence::default();
+    }
+    let ConstTyData::UnEvaluated { body, ty, .. } = selected.data(db) else {
+        return PackageEvidence::default();
+    };
+    let user = BodyOwner::AnonConstBody {
+        body: *body,
+        expected: ty.unwrap_or_else(|| TyId::unit(db)),
+    };
+    let proofs = goals
+        .iter()
+        .filter_map(|&goal| prove(db, solve_cx, goal))
+        .collect();
+    let mut relied = EvidenceBuilder::default();
+    walk_proofs(db, solve_cx, proofs, &mut |implementation, _| {
+        let author = implementation.top_mod(db).ingot(db);
+        if implementation.is_unsafe(db) && impl_ingots.contains(&author) {
+            relied.push(Reliance {
+                author,
+                user,
+                site: TrustSite::UnsafeImpl(implementation),
+            });
+        }
+    });
+    relied.finish(db)
+}
+
 /// The evaluations made by the constants written in the declarations of the
 /// implementations that `instance`'s proofs select (the header and associated
 /// types of the impl, and the trait's own): selecting an implementation reads
@@ -461,6 +503,19 @@ fn walk_selected_impls<'db>(
     }
     pending.extend(concrete_adt_bound_proofs(db, solve_cx, typed_body));
     pending.extend(path_and_written_trust_proofs(db, solve_cx, key, typed_body));
+    walk_proofs(db, solve_cx, pending, &mut visit);
+}
+
+/// Visits each implementation that the closure of `pending` selects: the
+/// proofs, those of the conditions of each selected implementation, of its
+/// trait's supertraits and of the bounds its trait puts on its associated
+/// types, each read once.
+fn walk_proofs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    mut pending: Vec<EvidenceId<'db>>,
+    visit: &mut impl FnMut(ImplTrait<'db>, crate::hir_def::Trait<'db>),
+) {
     // Depth first, in the order the proofs are listed.
     pending.reverse();
     let mut visited = FxHashSet::default();

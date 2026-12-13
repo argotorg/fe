@@ -5909,7 +5909,7 @@ fn test_cli_check_does_not_evaluate_a_constant_that_names_a_parameter_where_it_i
 ///   storage collection (`app_msg_selector`, `app_dep_msg_sel`,
 ///   `app_dep_msg_ret`, `app_dep_c_msg_sel`, `app_sol_compat`,
 ///   `app_lane_codec_bits`), whose evaluation is not judged yet;
-/// - through the associated constant of a trait or inherent impl that selects
+/// - (resolved) through the associated constant of a trait or inherent impl that selects
 ///   an `unsafe impl` (`app_lone_unsafe_default`, `app_lone_blanket_const`,
 ///   `app_lone_struct_field`, `app_inherent_const_ty`);
 /// - through a constant written in the associated type of a generic impl
@@ -5921,10 +5921,6 @@ const TRUST_OPEN_GAPS: &[&str] = &[
     "app_dep_c_msg_sel",
     "app_sol_compat",
     "app_lane_codec_bits",
-    "app_lone_unsafe_default",
-    "app_lone_blanket_const",
-    "app_lone_struct_field",
-    "app_inherent_const_ty",
     "app_root_param_assoc_ty",
 ];
 

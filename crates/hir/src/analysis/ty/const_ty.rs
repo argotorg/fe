@@ -1743,6 +1743,7 @@ fn eval_int_expr<'db>(
     expr: ExprId,
     expected: Option<TyId<'db>>,
     has_captures: &dyn Fn() -> bool,
+    evidence: &mut EvidenceBuilder<'db>,
 ) -> Result<BigInt, ConstIntError<'db>> {
     let Partial::Present(data) = expr.data(db, body) else {
         return Err(ConstIntError::NotIntExpr);
@@ -1755,7 +1756,7 @@ fn eval_int_expr<'db>(
             let Partial::Present(Stmt::Expr(inner)) = stmt.data(db, body) else {
                 return Err(ConstIntError::NotIntExpr);
             };
-            eval_int_expr(db, body, *inner, expected, has_captures)
+            eval_int_expr(db, body, *inner, expected, has_captures, evidence)
         }
         Expr::Lit(LitKind::Int(value)) => int_literal_value(db, expr, *value, expected, false),
         Expr::Un(inner, op) => {
@@ -1767,7 +1768,7 @@ fn eval_int_expr<'db>(
                 (UnOp::Minus, Expr::Lit(LitKind::Int(value))) => {
                     int_literal_value(db, expr, *value, expected, true)?
                 }
-                _ => eval_int_expr(db, body, *inner, expected, has_captures)?,
+                _ => eval_int_expr(db, body, *inner, expected, has_captures, evidence)?,
             };
             match op {
                 UnOp::Plus => Ok(value),
@@ -1790,8 +1791,8 @@ fn eval_int_expr<'db>(
                 return Err(ConstIntError::Overflow(expr));
             };
             let expected = expected.unwrap_or_else(|| TyId::u256(db));
-            let lhs = eval_int_expr(db, body, *lhs, Some(expected), has_captures)?;
-            let rhs = eval_int_expr(db, body, *rhs, Some(expected), has_captures)?;
+            let lhs = eval_int_expr(db, body, *lhs, Some(expected), has_captures, evidence)?;
+            let rhs = eval_int_expr(db, body, *rhs, Some(expected), has_captures, evidence)?;
             let op = BinaryOp::new(*op, body.scope().arithmetic_mode(db).into())
                 .ok_or(ConstIntError::NotIntExpr)?;
             let value = execute_source_int_binary(db, expected, op, lhs, rhs)
@@ -1820,13 +1821,19 @@ fn eval_int_expr<'db>(
                 PathRes::TraitConst(_, inst, name) => {
                     let solve_cx =
                         TraitSolveCx::new(db, body.scope()).with_assumptions(assumptions);
-                    const_ty_from_trait_const(db, solve_cx, inst, name)
+                    trait_const_selected(db, solve_cx, inst, name, evidence)
                         .ok_or(ConstIntError::NotIntExpr)?
                 }
-                PathRes::InherentConst(recv_ty, impl_, name) => {
-                    const_ty_from_inherent_const(db, impl_, recv_ty, name)
-                        .ok_or(ConstIntError::NotIntExpr)?
-                }
+                PathRes::InherentConst(recv_ty, impl_, name) => inherent_const_selected(
+                    db,
+                    body.scope(),
+                    assumptions,
+                    impl_,
+                    recv_ty,
+                    name,
+                    evidence,
+                )
+                .ok_or(ConstIntError::NotIntExpr)?,
                 _ => return Err(ConstIntError::NotIntExpr),
             };
             let Some(value) = const_ty.evaluate(db, None).integer_value(db) else {
@@ -1879,12 +1886,15 @@ pub(super) fn try_eval_const_int_expr<'db>(
     expr: ExprId,
     expected_ty: TyId<'db>,
 ) -> Option<BigInt> {
+    // The evidence of an evaluation that only asks whether an expression has a
+    // value is not kept: the use of the value gets its own evaluation.
     eval_int_expr(
         db,
         body,
         expr,
         int_ty_shape(db, expected_ty).map(|_| expected_ty),
         &|| false,
+        &mut EvidenceBuilder::default(),
     )
     .ok()
 }
@@ -1982,7 +1992,15 @@ fn evaluate_const_ty_into<'db>(
 
     if let ConstTyData::Abstract(expr, ty) = const_ty.data(db)
         && let ConstExpr::InherentConst(use_) = expr.data(db)
-        && let Some(resolved) = const_ty_from_inherent_const_use(db, *use_)
+        && let Some(resolved) = inherent_const_selected(
+            db,
+            use_.origin_scope(),
+            use_.assumptions(),
+            use_.impl_(),
+            use_.receiver_ty(),
+            use_.name(),
+            evidence,
+        )
     {
         let evaluated = resolved.evaluate_into(db, evidence, expected_ty.or(Some(*ty)));
         if evaluated.ty(db).has_invalid(db) || !selected_const_requires_original_use(db, evaluated)
@@ -1994,7 +2012,9 @@ fn evaluate_const_ty_into<'db>(
     if let ConstTyData::Abstract(expr, ty) = const_ty.data(db)
         && let ConstExpr::TraitConst(assoc) = expr.data(db)
     {
-        if let Some(resolved) = const_ty_from_assoc_const_use(db, *assoc) {
+        if let Some(resolved) =
+            trait_const_selected(db, assoc.solve_cx(db), assoc.inst(), assoc.name(), evidence)
+        {
             let evaluated = resolved.evaluate_into(db, evidence, expected_ty.or(Some(*ty)));
             if evaluated.ty(db).has_invalid(db) {
                 return evaluated;
@@ -2126,7 +2146,8 @@ fn evaluate_const_ty_into<'db>(
                     };
 
                     let solve_cx = TraitSolveCx::new(db, use_scope).with_assumptions(assumptions);
-                    if let Some(const_ty) = const_ty_from_trait_const(db, solve_cx, inst, name) {
+                    if let Some(const_ty) = trait_const_selected(db, solve_cx, inst, name, evidence)
+                    {
                         let evaluated = const_ty.evaluate_into(db, evidence, expected_ty);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
@@ -2156,7 +2177,15 @@ fn evaluate_const_ty_into<'db>(
                         ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty))
                     };
 
-                    if let Some(const_ty) = const_ty_from_inherent_const(db, impl_, recv_ty, name) {
+                    if let Some(const_ty) = inherent_const_selected(
+                        db,
+                        use_scope,
+                        assumptions,
+                        impl_,
+                        recv_ty,
+                        name,
+                        evidence,
+                    ) {
                         let evaluated = const_ty.evaluate_into(db, evidence, expected_ty);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
@@ -2204,7 +2233,14 @@ fn evaluate_const_ty_into<'db>(
         Expr::Block(..) | Expr::Un(..) | Expr::Bin(..) | Expr::Lit(LitKind::Int(..))
     ) {
         let expected_int_ty = expected_ty.filter(|ty| int_ty_shape(db, *ty).is_some());
-        match eval_int_expr(db, body, body.expr(db), expected_int_ty, &has_captures) {
+        match eval_int_expr(
+            db,
+            body,
+            body.expr(db),
+            expected_int_ty,
+            &has_captures,
+            evidence,
+        ) {
             Ok(value) => {
                 if let Some(word) = bigint_to_u256_word(&value) {
                     let mut table = UnificationTable::new(db);
@@ -2743,6 +2779,52 @@ pub(super) fn const_ty_from_trait_const<'db>(
         return None;
     };
     const_ty_from_resolved_trait_const(db, solve_cx, resolved, name)
+}
+
+/// `const_ty_from_trait_const`, adding to `evidence` the unsafe impls the
+/// selection relies on.
+fn trait_const_selected<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    inst: TraitInstId<'db>,
+    name: IdentId<'db>,
+    evidence: &mut EvidenceBuilder<'db>,
+) -> Option<ConstTyId<'db>> {
+    let selected = const_ty_from_trait_const(db, solve_cx, inst, name)?;
+    evidence.union(
+        db,
+        crate::analysis::semantic::const_selection_reliance(db, solve_cx, &[inst], selected),
+    );
+    Some(selected)
+}
+
+/// `const_ty_from_inherent_const`, adding to `evidence` the unsafe impls the
+/// selection relies on: those that prove the bounds of the inherent impl.
+fn inherent_const_selected<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    impl_: crate::hir_def::Impl<'db>,
+    receiver_ty: TyId<'db>,
+    name: IdentId<'db>,
+    evidence: &mut EvidenceBuilder<'db>,
+) -> Option<ConstTyId<'db>> {
+    let selected = const_ty_from_inherent_const(db, impl_, receiver_ty, name)?;
+    let (_, impl_args) = inherent_const_body_and_impl_args(db, impl_, receiver_ty, name)?;
+    let goals = collect_constraints(db, impl_.into())
+        .instantiate(db, &impl_args)
+        .list(db)
+        .to_vec();
+    evidence.union(
+        db,
+        crate::analysis::semantic::const_selection_reliance(
+            db,
+            TraitSolveCx::new(db, scope).with_assumptions(assumptions),
+            &goals,
+            selected,
+        ),
+    );
+    Some(selected)
 }
 
 pub(crate) fn const_ty_from_resolved_trait_const<'db>(
