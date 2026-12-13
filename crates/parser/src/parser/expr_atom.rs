@@ -420,9 +420,11 @@ impl super::Parse for RecordFieldScope {
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
 
+        // Skip trivia between the label and the colon too, so that
+        // `Point { x : n }` is parsed like `Point { x: n }`.
         if matches!(
-            parser.peek_two(),
-            (Some(SyntaxKind::Ident), Some(SyntaxKind::Colon))
+            parser.peek_n_non_trivia(2).as_slice(),
+            [SyntaxKind::Ident, SyntaxKind::Colon]
         ) {
             parser.bump_if(SyntaxKind::Ident);
             parser.bump_expected(SyntaxKind::Colon);
