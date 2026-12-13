@@ -5253,7 +5253,7 @@ impl<'db> ImplAssocTypeView<'db> {
                 .assoc_types(db)
                 .find(|assoc| assoc.name(db) == def.name.to_opt())
         });
-        let diags = assoc_ty_value_diags(
+        let mut diags = assoc_ty_value_diags(
             db,
             self.owner.into(),
             decl,
@@ -5262,15 +5262,22 @@ impl<'db> ImplAssocTypeView<'db> {
             ty,
             ty_span.clone(),
         );
-        if !diags.is_empty() {
-            return diags;
-        }
         // A definition that can't be normalized is reported here, and not
-        // where a projection resolves through it.
+        // where a projection resolves through it, even when the value also has
+        // another lowering error.
         if let Some(name) = def.name.to_opt()
             && impl_assoc_ty_diverges(db, self.owner, name)
+            && !diags.iter().any(|diag| {
+                matches!(
+                    diag,
+                    TyDiagCollection::Ty(TyLowerDiag::TypeNormalizationLimit(_))
+                )
+            })
         {
-            return vec![TyLowerDiag::TypeNormalizationLimit(ty_span.into()).into()];
+            diags.push(TyLowerDiag::TypeNormalizationLimit(ty_span.clone().into()).into());
+        }
+        if !diags.is_empty() {
+            return diags;
         }
         // A definition whose bounds don't hold is reported with the impl's
         // written types, and what it must satisfy isn't checked.

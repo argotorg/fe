@@ -2700,3 +2700,139 @@ fn test<T: Preset>(_ h: Holder<T>) {
     let diags = diagnostics_for(&db, top_mod);
     assert!(diags.is_empty(), "{diags:#?}");
 }
+
+#[test]
+fn tablesolve_divergent_assoc_ty_reported_with_illformed_impl_header() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_divergent_assoc_ty_illformed_header.fe".into(),
+        r#"
+trait Marker {}
+struct NoM {}
+struct NeedM<T: Marker> { x: T }
+struct Wrap<T> { x: T }
+trait Grow { type Out }
+
+impl<T> Grow for (NeedM<NoM>, Wrap<T>) {
+    type Out = <(NeedM<NoM>, Wrap<Wrap<T>>) as Grow>::Out
+}
+
+fn f(_ x: <(NeedM<NoM>, Wrap<u8>) as Grow>::Out) {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|diag| diag.message.contains("type normalization limit exceeded"))
+            .count(),
+        1,
+        "expected normalization limit diagnostic once, got: {diags:#?}"
+    );
+}
+
+#[test]
+fn tablesolve_divergent_assoc_ty_reported_with_private_impl_header() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_divergent_assoc_ty_private_header.fe".into(),
+        r#"
+mod hidden {
+    struct Priv {}
+    pub type PubPriv = Priv
+}
+struct Wrap<T> { x: T }
+trait Grow { type Out }
+
+impl<T> Grow for (hidden::Priv, Wrap<T>) {
+    type Out = <(hidden::Priv, Wrap<Wrap<T>>) as Grow>::Out
+}
+
+fn f(_ x: <(hidden::PubPriv, Wrap<u8>) as Grow>::Out) {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|diag| diag.message.contains("type normalization limit exceeded"))
+            .count(),
+        1,
+        "expected normalization limit diagnostic once, got: {diags:#?}"
+    );
+}
+
+#[test]
+fn tablesolve_divergent_assoc_ty_reported_alongside_rhs_error() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_divergent_assoc_ty_rhs_error.fe".into(),
+        r#"
+mod hidden {
+    struct Priv {}
+}
+struct Wrap<T> { x: T }
+trait Grow { type Out }
+
+impl<T> Grow for Wrap<T> {
+    type Out = (hidden::Priv, <Wrap<Wrap<T>> as Grow>::Out)
+}
+
+fn f(_ x: <Wrap<u8> as Grow>::Out) {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(
+        diagnostics_contain(&diags, "is not visible"),
+        "expected visibility diagnostic on RHS, got: {diags:#?}"
+    );
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|diag| diag.message.contains("type normalization limit exceeded"))
+            .count(),
+        1,
+        "expected normalization limit diagnostic once, got: {diags:#?}"
+    );
+}
+
+#[test]
+fn tablesolve_divergent_assoc_ty_not_duplicated_on_unregistered_impl() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "tablesolve_divergent_assoc_ty_unregistered_impl.fe".into(),
+        r#"
+struct Wrap<T> {
+    x: T,
+}
+trait Grow {
+    type Out
+}
+
+impl<T> Grow for Wrap<T> {
+    type Out = <Wrap<Wrap<T>> as Grow>::Out
+}
+
+impl<T> UnknownTrait for Wrap<T> {
+    type Out = <Wrap<u8> as Grow>::Out
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert!(
+        diagnostics_contain(&diags, "`UnknownTrait` is not found"),
+        "expected unknown trait diagnostic, got: {diags:#?}"
+    );
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|diag| diag.message.contains("type normalization limit exceeded"))
+            .count(),
+        1,
+        "expected normalization limit diagnostic only at Grow impl, got: {diags:#?}"
+    );
+}
