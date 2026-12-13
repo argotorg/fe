@@ -121,6 +121,18 @@ pub(crate) enum ConstBodyLowering {
     Deferred,
 }
 
+/// A constant written in a type, unevaluated, with the type its position gives
+/// it when that is known.
+pub(crate) type RecordedConst<'db> = (ConstTyId<'db>, Option<TyId<'db>>);
+
+/// What a recording lowering saw: the path resolutions, the trait instances
+/// that projected associated types, and the constants written.
+pub(crate) type RecordedLowering<'db> = (
+    Vec<(PathId<'db>, PathRes<'db>)>,
+    Vec<TraitInstId<'db>>,
+    Vec<RecordedConst<'db>>,
+);
+
 /// Policy for lowering types and paths.
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
@@ -137,7 +149,7 @@ pub(crate) struct LoweringContext<'db> {
     /// The constants written in the lowered types (unevaluated), when
     /// `recording_resolutions` is enabled: an array length or a constant
     /// argument. Evaluating them runs the code they name.
-    consts: Option<std::cell::RefCell<Vec<(ConstTyId<'db>, Option<TyId<'db>>)>>>,
+    consts: Option<std::cell::RefCell<Vec<RecordedConst<'db>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
     recording_paused: std::cell::Cell<bool>,
@@ -240,20 +252,14 @@ impl<'db> LoweringContext<'db> {
     }
 
     /// The constants recorded so far.
-    pub(crate) fn recorded_consts(&self) -> Vec<(ConstTyId<'db>, Option<TyId<'db>>)> {
+    pub(crate) fn recorded_consts(&self) -> Vec<RecordedConst<'db>> {
         self.consts
             .as_ref()
             .map(|consts| consts.borrow().clone())
             .unwrap_or_default()
     }
 
-    pub(crate) fn into_recorded(
-        self,
-    ) -> (
-        Vec<(PathId<'db>, PathRes<'db>)>,
-        Vec<TraitInstId<'db>>,
-        Vec<(ConstTyId<'db>, Option<TyId<'db>>)>,
-    ) {
+    pub(crate) fn into_recorded(self) -> RecordedLowering<'db> {
         (
             self.resolutions
                 .map(std::cell::RefCell::into_inner)
