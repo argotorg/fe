@@ -2093,6 +2093,20 @@ fn collect_written_consts<'db>(
     out: &mut Vec<WrittenConst<'db>>,
 ) {
     for entry in written_types(db, item) {
+        // The constants written in a trait reference (an impl header's, a
+        // bound's), which have no type of their own: the position gives it.
+        if let WrittenEntry::ConstBodies(bodies) = entry {
+            for &(body, expected) in bodies {
+                out.push(WrittenConst {
+                    const_ty: TyId::const_ty(
+                        db,
+                        ConstTyId::from_body(db, body, Some(expected), None),
+                    ),
+                    expected: Some(expected),
+                });
+            }
+            continue;
+        }
         let WrittenEntry::Type(written) = entry else {
             continue;
         };
@@ -2154,7 +2168,9 @@ pub(super) fn written_types<'db>(
     written_types_query(db, WrittenTypeRegion::new(db, item))
 }
 
-#[salsa::tracked]
+// Lowering a written type evaluates the constants in it, and evaluating them can
+// need the written types of other items: a cycle starts from nothing.
+#[salsa::tracked(cycle_initial = written_types_cycle_initial)]
 fn written_types_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
@@ -2538,7 +2554,15 @@ struct WrittenTypeCheck<'db> {
     evidence: Vec<(DynLazySpan<'db>, PackageEvidence<'db>)>,
 }
 
-#[salsa::tracked(returns(ref))]
+fn written_types_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _region: WrittenTypeRegion<'db>,
+) -> Vec<WrittenEntry<'db>> {
+    Vec::new()
+}
+
+#[salsa::tracked(returns(ref), cycle_initial = written_type_check_cycle_initial)]
 fn written_type_check_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
@@ -2624,6 +2648,17 @@ fn written_type_check_query<'db>(
         }
     }
     WrittenTypeCheck { diags, evidence }
+}
+
+fn written_type_check_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _region: WrittenTypeRegion<'db>,
+) -> WrittenTypeCheck<'db> {
+    WrittenTypeCheck {
+        diags: Vec::new(),
+        evidence: Vec::new(),
+    }
 }
 
 /// The bounds of the types written in an item outside its bodies.

@@ -420,9 +420,6 @@ fn selected_impl_declaration_entries<'db>(
     let mut found = Vec::new();
     walk_selected_impls(db, instance, |implementation, trait_| {
         for item in [ItemKind::ImplTrait(implementation), ItemKind::Trait(trait_)] {
-            if !watched.contains(&item.top_mod(db).ingot(db)) {
-                continue;
-            }
             for written in written_type_consts(db, item) {
                 if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
                     let evidence = written_const_evidence(db, *const_ty, written.expected);
