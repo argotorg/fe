@@ -640,21 +640,6 @@ fn collect_semantic_access_with_blocked<'db>(
                 );
             }
         }
-        // The lanes of a collection it indexes are found by evaluating the
-        // codec's `BITS`.
-        if let Some(trust) = trust.as_ref().filter(|_| !compile_time) {
-            for (origin, evidence) in lane_codec_entries(db, instance) {
-                let requesting = call
-                    .clone()
-                    .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
-                diags.extend(
-                    trust
-                        .judge_evidence(db, evidence, requesting, &mut seen_untrusted)
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
-            }
-        }
         match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { warnings, .. } => {
                 if own.contains(&instance) {
@@ -664,16 +649,28 @@ fn collect_semantic_access_with_blocked<'db>(
                             .map(|diag| Box::new(*diag) as Box<dyn DiagnosticVoucher + 'db>),
                     );
                 }
+                let generated = generated_callees(db, instance);
+                // The lanes of a collection it indexes are found by evaluating
+                // the codec's `BITS`.
+                if let Some(trust) = trust.as_ref().filter(|_| !compile_time) {
+                    for &(origin, evidence) in &generated.lanes {
+                        let requesting = call
+                            .clone()
+                            .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
+                        diags.extend(
+                            trust
+                                .judge_evidence(db, evidence, requesting, &mut seen_untrusted)
+                                .into_iter()
+                                .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                        );
+                    }
+                }
                 let callees: Vec<_> = match call {
                     Some(call) => instance
                         .callees(db)
                         .iter()
                         .map(|callee| callee.key)
-                        .chain(
-                            generated_callees(db, instance)
-                                .into_iter()
-                                .map(|(key, _)| key),
-                        )
+                        .chain(generated.callees.iter().map(|&(key, _)| key))
                         .map(|key| (key, call.clone()))
                         .collect(),
                     None => {
@@ -701,9 +698,10 @@ fn collect_semantic_access_with_blocked<'db>(
                                     })
                                 })
                             });
-                        let generated = generated_callees(db, instance)
-                            .into_iter()
-                            .map(|(key, origin)| (key, at(origin)));
+                        let generated = generated
+                            .callees
+                            .iter()
+                            .map(|&(key, origin)| (key, at(origin)));
                         calls.chain(loops).chain(generated).collect()
                     }
                 };
@@ -722,48 +720,6 @@ fn collect_semantic_access_with_blocked<'db>(
         }
     }
     diags
-}
-
-/// The unsafe code that finding the lanes of each collection an instance
-/// indexes used (`LaneCodec::BITS`), each with the indexing statement.
-fn lane_codec_entries<'db>(
-    db: &'db dyn HirAnalysisDb,
-    instance: SemanticInstance<'db>,
-) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
-    let SemanticBodyAdmission::Ready(admitted) = semantic_body_admission(db, instance) else {
-        return Vec::new();
-    };
-    let body = admitted.body(db);
-    let mut found = Vec::new();
-    for statement in body.blocks.iter().flat_map(|block| &block.statements) {
-        let mut visit = |place: &NPlace<'db>| {
-            for (idx, projection) in place.path.iter().enumerate() {
-                let NDataProjection::Entry(_) = projection else {
-                    continue;
-                };
-                let Some(collection) = body.place_prefix_ty(db, place, idx) else {
-                    continue;
-                };
-                let evidence = instance
-                    .state_index_lanes_evaluated(db, collection)
-                    .evidence;
-                if !evidence.is_empty() {
-                    found.push((statement.origin, evidence));
-                }
-            }
-        };
-        match &statement.kind {
-            NStatementKind::Define { expr, .. } => expr.for_each_place_operand(&mut visit),
-            NStatementKind::Store { destination, .. } => visit(destination),
-            NStatementKind::Drop {
-                target: NDropTarget::Place(place),
-            } => visit(place),
-            NStatementKind::Drop { .. }
-            | NStatementKind::End { .. }
-            | NStatementKind::CheckIndex { .. } => {}
-        }
-    }
-    found
 }
 
 /// What a drop of `target` is attributed to: the statement, or for a drop at
@@ -832,26 +788,39 @@ fn contract_bodies<'db>(
 /// - the bodies of a contract whose code it embeds to create it: a
 ///   high-level contract's, named by a `Contract` metadata builtin's type
 ///   argument, or a manual contract root named by a code region.
+/// What an instance generates: the callees its statements stand for, and the
+/// unsafe code that finding the lanes of each collection it indexes used
+/// (`LaneCodec::BITS`), each with the indexing statement.
+#[derive(Default)]
+struct GeneratedCallees<'db> {
+    callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
+    lanes: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
+}
+
 fn generated_callees<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> {
+) -> GeneratedCallees<'db> {
     let root = |owner| root_semantic_instance_key(db, owner).ok();
     if let Some((_, contract)) = instance.contract_metadata(db) {
         let owner = instance.key(db).owner(db);
-        return contract_bodies(db, contract)
-            .filter_map(root)
-            .map(|key| (key, SemOrigin::Body(owner)))
-            .collect();
+        return GeneratedCallees {
+            callees: contract_bodies(db, contract)
+                .filter_map(root)
+                .map(|key| (key, SemOrigin::Body(owner)))
+                .collect(),
+            lanes: Vec::new(),
+        };
     }
     let SemanticBodyAdmission::Ready(admitted) = semantic_body_admission(db, instance) else {
-        return Vec::new();
+        return GeneratedCallees::default();
     };
     let body = admitted.body(db);
     let owner = instance.key(db).owner(db);
     let scope = owner.scope();
     let assumptions = instance.assumptions(db);
     let mut callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> = Vec::new();
+    let mut lanes: Vec<(SemOrigin<'db>, PackageEvidence<'db>)> = Vec::new();
     let env = instance.key(db).impl_env(db);
     callees.extend(instance.call_sites(db).iter().filter_map(|(&expr, site)| {
         let callee = site.callee?.key;
@@ -921,8 +890,12 @@ fn generated_callees<'db>(
                     "locate",
                     vec![collection],
                 );
-                let codec_args = instance
-                    .state_index_lanes(db, collection)
+                let found = instance.state_index_lanes_evaluated(db, collection);
+                if !found.evidence.is_empty() {
+                    lanes.push((statement.origin, found.evidence));
+                }
+                let codec_args = found
+                    .lanes
                     .zip(body.place_prefix_ty(db, place, idx + 1))
                     .map(|(lanes, element)| vec![lanes.codec, instance.normalized_ty(db, element)]);
                 let codec = codec_args.into_iter().flat_map(|args| {
@@ -1016,7 +989,7 @@ fn generated_callees<'db>(
             NStatementKind::End { .. } | NStatementKind::CheckIndex { .. } => {}
         }
     }
-    callees
+    GeneratedCallees { callees, lanes }
 }
 
 /// The unsafe trust of a build for the compile-time evaluations that
