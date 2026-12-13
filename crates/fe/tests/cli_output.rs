@@ -7595,6 +7595,28 @@ fn test_cli_check_judges_selection_arithmetic_selectors_and_slots() {
          pub trait HasN { const N: usize }\n\
          pub struct S2 {}\n\
          impl HasN for S2 { const N: usize = u::peek() }\n\
+         pub trait Sup<const N: usize> {}\n\
+         pub trait TrS: Sup<{ u::peek() }> {}\n\
+         pub struct S1 {}\n\
+         impl Sup<4> for S1 {}\n\
+         impl TrS for S1 {}\n\
+         pub fn needs_s<T: TrS>() -> usize { 1 }\n\
+         pub trait TrC { type A\n const C: Self::A }\n\
+         pub struct S3 {}\n\
+         impl TrC for S3 { type A = [u8; u::peek()]\n const C: Self::A = [0; 4] }\n\
+         pub trait Tr2 { type B }\n\
+         pub struct X {}\n\
+         impl Tr2 for X { type B = [u8; u::peek()] }\n\
+         pub trait TrN { type A }\n\
+         pub struct S4 {}\n\
+         impl TrN for S4 { type A = <X as Tr2>::B }\n\
+         pub struct W<const N: usize> {}\n\
+         pub trait TrG { type A }\n\
+         pub struct S5 {}\n\
+         impl TrG for S5 { type A = W<{ u::peek() }> }\n\
+         pub trait TrO { type A\n fn get() -> usize }\n\
+         pub struct S6 {}\n\
+         impl TrO for S6 { type A = <X as Tr2>::B\n fn get() -> usize { 1 } }\n\
          pub msg OkM {\n    #[selector = 0x11111111]\n    Ping -> u256,\n}\n\
          pub contract SlotC {\n    #[slot(u::peek_u256())]\n    mut x: u256,\n    init() {}\n}\n",
     );
@@ -7614,6 +7636,31 @@ fn test_cli_check_judges_selection_arithmetic_selectors_and_slots() {
         (
             "p3_method_of_an_impl",
             "#[test]\nfn calls_a_method() { assert!(<mid::S as mid::Tr>::get() == 1) }\n",
+            false,
+        ),
+        (
+            "s1_constant_argument_of_a_supertrait",
+            "pub fn f() -> usize { mid::needs_s<mid::S1>() }\n",
+            true,
+        ),
+        (
+            "c1_constant_type_names_an_associated_type",
+            "pub fn f() -> usize {\n    let c = <mid::S3 as mid::TrC>::C\n    c.len()\n}\n",
+            true,
+        ),
+        (
+            "n1_nested_projection",
+            "pub fn f() -> usize {\n    let a: <mid::S4 as mid::TrN>::A = [0; 4]\n    a.len()\n}\n",
+            true,
+        ),
+        (
+            "g1_constant_argument_of_an_associated_type",
+            "pub fn f() { let _a: <mid::S5 as mid::TrG>::A = mid::W<4> {} }\n",
+            true,
+        ),
+        (
+            "o1_unused_nested_projection",
+            "pub fn f() -> usize { <mid::S6 as mid::TrO>::get() }\n",
             false,
         ),
         (

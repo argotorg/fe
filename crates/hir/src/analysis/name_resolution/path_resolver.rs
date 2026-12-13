@@ -1570,7 +1570,7 @@ fn resolve_segment<'db>(
                             impl_trait.candidate_trait_inst_result(db).ok()?
                         }
                     };
-                    if lowering_cx.impl_assoc_type() == Some(impl_trait) {
+                    let assoc_ty = if lowering_cx.impl_assoc_type() == Some(impl_trait) {
                         match lowering_cx.const_bodies() {
                             ConstBodyLowering::Eager => {
                                 lower_checked_impl_assoc_ty(db, impl_trait, ident)
@@ -1582,13 +1582,16 @@ fn resolve_segment<'db>(
                         .or_else(|| trait_inst.project_assoc_ty(db, ident))
                     } else {
                         trait_inst.project_assoc_ty(db, ident)
-                    }
+                    };
+                    assoc_ty.map(|assoc_ty| (assoc_ty, trait_inst))
                 })
             } else {
                 None
             };
 
-            if let Some(assoc_ty) = impl_self_assoc {
+            if let Some((assoc_ty, impl_trait_inst)) = impl_self_assoc {
+                // `Self::A` reads the implementation's own `A`.
+                lowering_cx.record_projection(impl_trait_inst, Some(ident));
                 if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path) {
                     return Ok(PathRes::Ty(res?));
                 }

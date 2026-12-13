@@ -51,10 +51,10 @@ use crate::{
             trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
             trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
             ty_check::{
-                BodyOwner, TypedBody, WrittenConst, assoc_const_ty_written_consts,
-                assoc_ty_written_consts, body_requirement_evidence, declared_requirement_evidence,
-                header_written_consts, msg_variant_hir_impl, recv_arm_resolution,
-                written_type_consts, written_type_projected, written_type_trust_goals,
+                BodyOwner, Members, TypedBody, WrittenConst, body_requirement_evidence,
+                declared_requirement_evidence, msg_variant_hir_impl, recv_arm_resolution,
+                written_consts_in, written_type_consts, written_type_projected,
+                written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -65,6 +65,7 @@ use crate::{
         BlockKind, Expr, GenericParamOwner, IdentId, ImplTrait, ItemKind, Partial, TopLevelMod,
     },
     span::LazySpan,
+    visitor::ItemMember,
 };
 
 /// The ingots whose unsafe code may run, for a walk from a trust root.
@@ -473,13 +474,25 @@ fn selected_impl_declaration_entries<'db>(
     }
     let origin = SemOrigin::Body(instance.key(db).owner(db));
     let mut found = Vec::new();
-    walk_selected_impls(db, instance, |implementation, _, args| {
-        let header = instantiate_written(
+    walk_selected_impls(db, instance, |implementation, trait_inst, args| {
+        // What selecting the implementation reads: its header, with the
+        // arguments it was selected with, and its trait's header and the bounds
+        // of its associated types (proving the trait reads them), with the
+        // trait instance's arguments. The types of a member are read where the
+        // member is used.
+        let hir_trait = trait_inst.def(db);
+        let mut header = instantiate_written(
             db,
-            header_written_consts(db, ItemKind::ImplTrait(implementation)),
+            written_consts_in(db, ItemKind::ImplTrait(implementation), Members::Header),
             Some(GenericParamOwner::ImplTrait(implementation)),
             args,
         );
+        header.extend(instantiate_written(
+            db,
+            written_consts_in(db, ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
+            Some(GenericParamOwner::Trait(hir_trait)),
+            trait_inst.args(db),
+        ));
         for written in header {
             if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
                 let evidence = written_const_evidence(db, *const_ty, written.expected);
@@ -498,7 +511,7 @@ fn selected_impl_declaration_entries<'db>(
 fn walk_selected_impls<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-    mut visit: impl FnMut(ImplTrait<'db>, crate::hir_def::Trait<'db>, &[TyId<'db>]),
+    mut visit: impl FnMut(ImplTrait<'db>, TraitInstId<'db>, &[TyId<'db>]),
 ) {
     let key = instance.key(db);
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
@@ -531,7 +544,7 @@ fn walk_proofs<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     mut pending: Vec<EvidenceId<'db>>,
-    visit: &mut impl FnMut(ImplTrait<'db>, crate::hir_def::Trait<'db>, &[TyId<'db>]),
+    visit: &mut impl FnMut(ImplTrait<'db>, TraitInstId<'db>, &[TyId<'db>]),
 ) {
     // Depth first, in the order the proofs are listed.
     pending.reverse();
@@ -550,7 +563,7 @@ fn walk_proofs<'db>(
         };
         let trait_inst = instantiated.trait_(db);
         if let ImplementorOrigin::Hir(implementation) = selected.origin(db) {
-            visit(implementation, trait_inst.def(db), instantiated.params(db));
+            visit(implementation, trait_inst, instantiated.params(db));
         }
         let mut selected_proofs = conds.clone();
         selected_proofs.extend(supertrait_bound_proofs(db, solve_cx, trait_inst));
@@ -628,7 +641,15 @@ fn concrete_adt_bound_proofs<'db>(
             AdtRef::Struct(s) => ItemKind::Struct(s),
             AdtRef::Enum(e) => ItemKind::Enum(e),
         };
-        prove_written_goals(db, solve_cx, item, Some(owner), args, &mut proofs);
+        prove_written_goals(
+            db,
+            solve_cx,
+            item,
+            Members::All,
+            Some(owner),
+            args,
+            &mut proofs,
+        );
     }
     proofs
 }
@@ -651,7 +672,8 @@ fn path_and_written_trust_proofs<'db>(
     let args = key.subst(db).generic_args(db);
     let (param_owner, items) = written_sources(db, key.owner(db));
     for item in items {
-        prove_written_goals(db, solve_cx, item, param_owner, args, &mut proofs);
+        let members = declared_members(db, key.owner(db), item);
+        prove_written_goals(db, solve_cx, item, members, param_owner, args, &mut proofs);
     }
     proofs
 }
@@ -718,19 +740,7 @@ fn written_consts_of<'db>(
     let args = key.subst(db).generic_args(db);
     let (param_owner, items) = written_sources(db, key.owner(db));
     for item in items {
-        // What an impl or trait that declares the code writes in its members is
-        // read where the member is used: the instance reads its header, and the
-        // declared type of the associated constant it computes.
-        let written = match item {
-            ItemKind::Impl(_) | ItemKind::ImplTrait(_) | ItemKind::Trait(_) => {
-                let mut written = header_written_consts(db, item);
-                if let BodyOwner::AnonConstBody { body, .. } = key.owner(db) {
-                    written.extend(assoc_const_ty_written_consts(db, item, body));
-                }
-                written
-            }
-            _ => written_type_consts(db, item),
-        };
+        let written = written_consts_in(db, item, declared_members(db, key.owner(db), item));
         found.extend(instantiate_written(db, written, param_owner, args));
     }
     found.extend(projected_assoc_ty_consts(db, key, typed_body));
@@ -752,12 +762,46 @@ fn written_consts_of<'db>(
     found
 }
 
+/// Which of the written types of `item`, the impl or trait that declares
+/// `owner`'s code, the code reads: the header, and the declared type of the
+/// associated constant it computes. What the other members write is read where
+/// they are used. Any other item is read whole.
+fn declared_members<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    item: ItemKind<'db>,
+) -> Members {
+    let body = match owner {
+        BodyOwner::AnonConstBody { body, .. } => Some(body),
+        _ => None,
+    };
+    let idx = match item {
+        ItemKind::ImplTrait(impl_trait) => impl_trait
+            .hir_consts(db)
+            .iter()
+            .position(|c| body.is_some() && c.value.to_opt() == body),
+        ItemKind::Impl(impl_) => impl_
+            .hir_consts(db)
+            .iter()
+            .position(|c| body.is_some() && c.value.to_opt() == body),
+        ItemKind::Trait(trait_) => trait_
+            .assoc_consts(db)
+            .position(|c| body.is_some() && c.default_body(db) == body),
+        _ => return Members::All,
+    };
+    match idx {
+        Some(idx) => Members::HeaderAnd(ItemMember::AssocConst(idx as u16)),
+        None => Members::Header,
+    }
+}
+
 /// The constants written in the associated types that `instance`'s code
 /// projects: for each written projection `<T as Tr>::A` of its body and of the
-/// items it is written in, the constants of the associated type `A` of the
-/// implementation that answers it, with that implementation's arguments. The
-/// projection is what reads the type; the implementation's other members are
-/// not read. For the arm of a contract's `recv`, the projection is
+/// items it is written in, what the implementation that answers it writes as
+/// `A` (or the trait's default for `A`), with that implementation's arguments,
+/// and what the projections in those types read in turn. The projection is
+/// what reads the type; the implementation's other members are not read. For
+/// the arm of a contract's `recv`, the projection is
 /// `<variant as MsgVariant>::Return`, which the check of the arm reads.
 fn projected_assoc_ty_consts<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -765,29 +809,21 @@ fn projected_assoc_ty_consts<'db>(
     typed_body: &TypedBody<'db>,
 ) -> Vec<WrittenConst<'db>> {
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
-    let mut projected: Vec<(TraitInstId<'db>, IdentId<'db>)> = typed_body
-        .path_trust_goals()
-        .iter()
-        .filter_map(|&(goal, name)| Some((goal, name?)))
-        .collect();
-    let args = key.subst(db).generic_args(db);
-    let (param_owner, items) = written_sources(db, key.owner(db));
-    let subst = param_owner
-        .filter(|_| !args.is_empty())
-        .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
-    for item in items {
-        for (goal, name) in written_type_projected(db, item) {
-            let goal = match &subst {
-                Some(subst) => match substitute_complete(db, goal, subst) {
-                    Ok(instantiated) => instantiated,
-                    Err(_) => continue,
-                },
-                None => goal,
-            };
-            projected.push((goal, name));
+    let mut found = Vec::new();
+    let mut visited = FxHashSet::default();
+    for &(goal, name) in typed_body.path_trust_goals() {
+        if let Some(name) = name {
+            read_projection(db, solve_cx, goal, name, &mut visited, &mut found);
         }
     }
-    let mut found = Vec::new();
+    let args = key.subst(db).generic_args(db);
+    let (param_owner, items) = written_sources(db, key.owner(db));
+    for item in items {
+        let projected = written_type_projected(db, item, declared_members(db, key.owner(db), item));
+        for (goal, name) in substitute_projected(db, projected, param_owner, args) {
+            read_projection(db, solve_cx, goal, name, &mut visited, &mut found);
+        }
+    }
     // The arm of a `recv` receives a variant, and its check reads the variant's
     // `Return`. The implementation is looked for in the variant's own package
     // as well as the contract's (`msg_variant_hir_impl`).
@@ -799,31 +835,128 @@ fn projected_assoc_ty_consts<'db>(
         && let Some(variant) = recv_arm_resolution(db, contract, recv_idx, arm_idx).variant
         && let Some(implementation) = msg_variant_hir_impl(db, variant.ty, contract.scope())
     {
-        found.extend(assoc_ty_written_consts(
+        read_assoc_ty(
             db,
+            solve_cx,
             implementation,
+            None,
             IdentId::new(db, "Return".to_string()),
             &[],
-        ));
-    }
-    let mut seen = FxHashSet::default();
-    for (goal, name) in projected {
-        if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !seen.insert((goal, name)) {
-            continue;
-        }
-        let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal) else {
-            continue;
-        };
-        if let ImplementorOrigin::Hir(implementation) = resolved.selected().origin(db) {
-            found.extend(assoc_ty_written_consts(
-                db,
-                implementation,
-                name,
-                resolved.impl_args(db),
-            ));
-        }
+            &mut visited,
+            &mut found,
+        );
     }
     found
+}
+
+/// `projected` with the generic parameters of `param_owner` replaced by `args`.
+fn substitute_projected<'db>(
+    db: &'db dyn HirAnalysisDb,
+    projected: Vec<(TraitInstId<'db>, IdentId<'db>)>,
+    param_owner: Option<GenericParamOwner<'db>>,
+    args: &[TyId<'db>],
+) -> Vec<(TraitInstId<'db>, IdentId<'db>)> {
+    let subst = param_owner
+        .filter(|_| !args.is_empty())
+        .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
+    projected
+        .into_iter()
+        .filter_map(|(goal, name)| match &subst {
+            Some(subst) => Some((substitute_complete(db, goal, subst).ok()?, name)),
+            None => Some((goal, name)),
+        })
+        .collect()
+}
+
+/// Reads what the implementation that answers `goal` writes as the
+/// associated type `name`, once for each projection.
+fn read_projection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    goal: TraitInstId<'db>,
+    name: IdentId<'db>,
+    visited: &mut FxHashSet<(TraitInstId<'db>, IdentId<'db>)>,
+    found: &mut Vec<WrittenConst<'db>>,
+) {
+    if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !visited.insert((goal, name)) {
+        return;
+    }
+    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal) else {
+        return;
+    };
+    if let ImplementorOrigin::Hir(implementation) = resolved.selected().origin(db) {
+        read_assoc_ty(
+            db,
+            solve_cx,
+            implementation,
+            Some(resolved.trait_inst()),
+            name,
+            resolved.impl_args(db),
+            visited,
+            found,
+        );
+    }
+}
+
+/// Reads the associated type `name` of `implementation`, instantiated with
+/// `impl_args`: its definition, or the default of the trait `trait_inst` when
+/// the implementation omits it, and the projections written in it.
+fn read_assoc_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    implementation: ImplTrait<'db>,
+    trait_inst: Option<TraitInstId<'db>>,
+    name: IdentId<'db>,
+    impl_args: &[TyId<'db>],
+    visited: &mut FxHashSet<(TraitInstId<'db>, IdentId<'db>)>,
+    found: &mut Vec<WrittenConst<'db>>,
+) {
+    let (item, owner, args, member) = match implementation
+        .types(db)
+        .iter()
+        .position(|assoc| assoc.name.to_opt() == Some(name))
+    {
+        Some(idx) => (
+            ItemKind::ImplTrait(implementation),
+            GenericParamOwner::ImplTrait(implementation),
+            impl_args,
+            ItemMember::AssocTypeDef(idx as u16),
+        ),
+        None => {
+            let Some(trait_inst) = trait_inst else {
+                return;
+            };
+            let hir_trait = trait_inst.def(db);
+            let Some(idx) = hir_trait
+                .assoc_types(db)
+                .position(|assoc| assoc.name(db) == Some(name))
+            else {
+                return;
+            };
+            (
+                ItemKind::Trait(hir_trait),
+                GenericParamOwner::Trait(hir_trait),
+                trait_inst.args(db).as_slice(),
+                ItemMember::AssocTypeDefault(idx as u16),
+            )
+        }
+    };
+    let members = Members::Only(member);
+    found.extend(instantiate_written(
+        db,
+        written_consts_in(db, item, members),
+        Some(owner),
+        args,
+    ));
+    let nested = substitute_projected(
+        db,
+        written_type_projected(db, item, members),
+        Some(owner),
+        args,
+    );
+    for (goal, nested_name) in nested {
+        read_projection(db, solve_cx, goal, nested_name, visited, found);
+    }
 }
 
 /// `written` with the generic parameters of `param_owner` replaced by `args`.
@@ -849,11 +982,12 @@ fn prove_written_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     item: ItemKind<'db>,
+    members: Members,
     param_owner: Option<GenericParamOwner<'db>>,
     args: &[TyId<'db>],
     proofs: &mut Vec<EvidenceId<'db>>,
 ) {
-    let goals = written_type_trust_goals(db, item);
+    let goals = written_type_trust_goals(db, item, members);
     if goals.is_empty() {
         return;
     }

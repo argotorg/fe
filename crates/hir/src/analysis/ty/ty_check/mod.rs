@@ -3,10 +3,9 @@ mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
-    WrittenConst, assoc_const_ty_written_consts, assoc_ty_written_consts,
-    check_declared_type_requirements, declared_requirement_evidence, default_written_requirements,
-    header_written_consts, written_type_bounds, written_type_consts, written_type_projected,
-    written_type_trust_goals,
+    Members, WrittenConst, check_declared_type_requirements, declared_requirement_evidence,
+    default_written_requirements, written_consts_in, written_type_bounds, written_type_consts,
+    written_type_projected, written_type_trust_goals,
 };
 mod contract;
 mod effect_env;

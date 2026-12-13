@@ -1911,78 +1911,59 @@ pub(super) struct WrittenProjection<'db> {
 pub(crate) fn written_type_trust_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
+    members: Members,
 ) -> Vec<TraitInstId<'db>> {
     let mut visited = FxHashSet::default();
     let mut goals = Vec::new();
-    collect_written_type_trust_goals(db, item, &mut visited, &mut goals);
+    collect_written_type_trust_goals(db, item, members, &mut visited, &mut goals);
     goals.into_iter().map(|(goal, _)| goal).collect()
 }
 
-/// The written associated-type projections of `item`'s types (excluding
-/// generic parameter defaults): the trait instance and the associated type
-/// each names, as written.
+/// The written associated-type projections of the types of `item` that
+/// `members` selects: the trait instance and the associated type each names,
+/// as written.
 pub(crate) fn written_type_projected<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
+    members: Members,
 ) -> Vec<(TraitInstId<'db>, IdentId<'db>)> {
     let mut visited = FxHashSet::default();
     let mut goals = Vec::new();
-    collect_written_type_trust_goals(db, item, &mut visited, &mut goals);
+    collect_written_type_trust_goals(db, item, members, &mut visited, &mut goals);
     goals
         .into_iter()
         .filter_map(|(goal, name)| Some((goal, name?)))
         .collect()
 }
 
-/// The constants written in the associated type `name` of `impl_trait`, with
-/// the impl's parameters replaced by `args`: what evaluating a projection
-/// that the implementation answers runs.
-pub(crate) fn assoc_ty_written_consts<'db>(
-    db: &'db dyn HirAnalysisDb,
-    impl_trait: crate::hir_def::ImplTrait<'db>,
-    name: IdentId<'db>,
-    args: &[TyId<'db>],
-) -> Vec<WrittenConst<'db>> {
-    let Some(span) = impl_trait.associated_type_span(db, name) else {
-        return Vec::new();
-    };
-    let span: DynLazySpan<'db> = span.ty().into();
-    let entries = written_types(db, ItemKind::ImplTrait(impl_trait));
-    let Some(top) = entries
-        .iter()
-        .position(|entry| matches!(entry, WrittenEntry::Type(written) if written.span == span))
-    else {
-        return Vec::new();
-    };
-    let WrittenEntry::Type(top_entry) = &entries[top] else {
-        return Vec::new();
-    };
-    let mut consts = Vec::new();
-    let mut visited = FxHashSet::default();
-    for entry in &entries[top_entry.nested_from..=top] {
-        let WrittenEntry::Type(written) = entry else {
-            continue;
-        };
-        consts.extend(
-            written
-                .requirements
-                .consts
-                .iter()
-                .map(|&(const_ty, expected)| WrittenConst {
-                    const_ty: TyId::const_ty(db, const_ty),
-                    expected,
-                }),
-        );
-        for (alias, alias_args) in &written.requirements.alias_uses {
-            collect_alias_consts(db, *alias, alias_args, &mut visited, &mut consts);
+/// Which written types of an impl or trait a read covers (the types of any
+/// other item have no member).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Members {
+    /// Everything the item writes.
+    All,
+    /// What its header writes: its trait reference, self type, parameters,
+    /// supertraits and `where` clause.
+    Header,
+    /// Its header and one member.
+    HeaderAnd(ItemMember),
+    /// Its header and the bounds of its associated types.
+    HeaderAndBounds,
+    /// One member alone.
+    Only(ItemMember),
+}
+
+impl Members {
+    fn keeps(self, member: Option<ItemMember>) -> bool {
+        match self {
+            Members::All => true,
+            Members::Header => member.is_none(),
+            Members::HeaderAnd(wanted) => member.is_none() || member == Some(wanted),
+            Members::HeaderAndBounds => {
+                matches!(member, None | Some(ItemMember::AssocTypeBounds(_)))
+            }
+            Members::Only(wanted) => member == Some(wanted),
         }
-    }
-    match CompleteSubst::for_owner(db, impl_trait.into(), args.to_vec()) {
-        Ok(subst) if !args.is_empty() => consts
-            .into_iter()
-            .filter_map(|written| written.substituted(db, &subst))
-            .collect(),
-        _ => consts,
     }
 }
 
@@ -2010,7 +1991,13 @@ fn collect_alias_trust_goals<'db>(
         return;
     }
     let mut raw = Vec::new();
-    collect_written_type_trust_goals(db, ItemKind::TypeAlias(alias), visited, &mut raw);
+    collect_written_type_trust_goals(
+        db,
+        ItemKind::TypeAlias(alias),
+        Members::All,
+        visited,
+        &mut raw,
+    );
     visited.remove(&alias);
     if raw.is_empty() {
         return;
@@ -2121,126 +2108,18 @@ pub(crate) fn written_type_consts<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> Vec<WrittenConst<'db>> {
-    let mut visited = FxHashSet::default();
-    let mut consts = Vec::new();
-    let all = written_types(db, item).len();
-    collect_written_consts(db, item, 0..all, &mut visited, &mut consts);
-    consts
+    written_consts_in(db, item, Members::All)
 }
 
-/// Where the types written by an impl's or trait's members (its associated
-/// types and constants) start among its written types: what comes before is
-/// its header (its trait reference, self type, parameters and `where`
-/// clause), which every use of the item instantiates. A member's types are
-/// read where the member is used.
-fn header_end<'db>(db: &'db dyn HirAnalysisDb, item: ItemKind<'db>) -> usize {
-    let entries = written_types(db, item);
-    let members: Vec<DynLazySpan<'db>> = match item {
-        ItemKind::ImplTrait(impl_trait) => (0..impl_trait.types(db).len())
-            .map(|idx| impl_trait.span().associated_type(idx).ty().into())
-            .chain(
-                (0..impl_trait.hir_consts(db).len())
-                    .map(|idx| impl_trait.span().associated_const(idx).ty().into()),
-            )
-            .collect(),
-        ItemKind::Impl(impl_) => (0..impl_.hir_consts(db).len())
-            .map(|idx| impl_.span().associated_const(idx).ty().into())
-            .collect(),
-        ItemKind::Trait(trait_) => (0..trait_.assoc_consts(db).count())
-            .map(|idx| trait_.span().associated_const(idx).ty().into())
-            .collect(),
-        _ => return entries.len(),
-    };
-    let first = entries
-        .iter()
-        .filter_map(|entry| match entry {
-            WrittenEntry::Type(written) if members.contains(&written.span) => {
-                Some(written.nested_from)
-            }
-            _ => None,
-        })
-        .min();
-    match first {
-        // The anonymous constants of a type are listed just before the types
-        // nested in it.
-        Some(start) if start > 0 && matches!(entries[start - 1], WrittenEntry::ConstBodies(..)) => {
-            start - 1
-        }
-        Some(start) => start,
-        None => entries.len(),
-    }
-}
-
-/// The constants written in the header of an impl or trait (see
-/// `header_end`), unevaluated.
-pub(crate) fn header_written_consts<'db>(
+/// The constants written in the types of `item` that `members` selects.
+pub(crate) fn written_consts_in<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
+    members: Members,
 ) -> Vec<WrittenConst<'db>> {
     let mut visited = FxHashSet::default();
     let mut consts = Vec::new();
-    collect_written_consts(db, item, 0..header_end(db, item), &mut visited, &mut consts);
-    consts
-}
-
-/// The constants written in the declared type of the associated constant
-/// whose value is `body`, in the impl or trait `item` that declares it.
-pub(crate) fn assoc_const_ty_written_consts<'db>(
-    db: &'db dyn HirAnalysisDb,
-    item: ItemKind<'db>,
-    body: Body<'db>,
-) -> Vec<WrittenConst<'db>> {
-    let span: DynLazySpan<'db> = match item {
-        ItemKind::ImplTrait(impl_trait) => {
-            let Some(idx) = impl_trait
-                .hir_consts(db)
-                .iter()
-                .position(|c| c.value.to_opt() == Some(body))
-            else {
-                return Vec::new();
-            };
-            impl_trait.span().associated_const(idx).ty().into()
-        }
-        ItemKind::Impl(impl_) => {
-            let Some(idx) = impl_
-                .hir_consts(db)
-                .iter()
-                .position(|c| c.value.to_opt() == Some(body))
-            else {
-                return Vec::new();
-            };
-            impl_.span().associated_const(idx).ty().into()
-        }
-        ItemKind::Trait(trait_) => {
-            let Some(view) = trait_
-                .assoc_consts(db)
-                .find(|c| c.default_body(db) == Some(body))
-            else {
-                return Vec::new();
-            };
-            view.span().ty().into()
-        }
-        _ => return Vec::new(),
-    };
-    let entries = written_types(db, item);
-    let Some(top) = entries
-        .iter()
-        .position(|entry| matches!(entry, WrittenEntry::Type(written) if written.span == span))
-    else {
-        return Vec::new();
-    };
-    let WrittenEntry::Type(top_entry) = &entries[top] else {
-        return Vec::new();
-    };
-    let mut visited = FxHashSet::default();
-    let mut consts = Vec::new();
-    collect_written_consts(
-        db,
-        item,
-        top_entry.nested_from..top + 1,
-        &mut visited,
-        &mut consts,
-    );
+    collect_written_consts(db, item, members, &mut visited, &mut consts);
     consts
 }
 
@@ -2268,8 +2147,13 @@ fn collect_alias_consts<'db>(
         return;
     }
     let mut raw = Vec::new();
-    let all = written_types(db, ItemKind::TypeAlias(alias)).len();
-    collect_written_consts(db, ItemKind::TypeAlias(alias), 0..all, visited, &mut raw);
+    collect_written_consts(
+        db,
+        ItemKind::TypeAlias(alias),
+        Members::All,
+        visited,
+        &mut raw,
+    );
     visited.remove(&alias);
     if raw.is_empty() {
         return;
@@ -2288,14 +2172,17 @@ fn collect_alias_consts<'db>(
 fn collect_written_consts<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
-    range: std::ops::Range<usize>,
+    members: Members,
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
     out: &mut Vec<WrittenConst<'db>>,
 ) {
-    for entry in &written_types(db, item)[range] {
+    for entry in written_types(db, item) {
         // The constants written in a trait reference (an impl header's, a
         // bound's), which have no type of their own: the position gives it.
-        if let WrittenEntry::ConstBodies(bodies, _) = entry {
+        if let WrittenEntry::ConstBodies(bodies, member) = entry {
+            if !members.keeps(*member) {
+                continue;
+            }
             for &(body, expected) in bodies {
                 out.push(WrittenConst {
                     const_ty: TyId::const_ty(
@@ -2311,6 +2198,9 @@ fn collect_written_consts<'db>(
             continue;
         };
         if written.in_default {
+            continue;
+        }
+        if !members.keeps(written.member) {
             continue;
         }
         out.extend(
@@ -2332,6 +2222,7 @@ fn collect_written_consts<'db>(
 fn collect_written_type_trust_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
+    members: Members,
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
     out: &mut Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
 ) {
@@ -2340,6 +2231,9 @@ fn collect_written_type_trust_goals<'db>(
             continue;
         };
         if written.in_default {
+            continue;
+        }
+        if !members.keeps(written.member) {
             continue;
         }
         out.extend(
