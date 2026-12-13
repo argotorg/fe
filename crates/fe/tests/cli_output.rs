@@ -7558,7 +7558,8 @@ fn test_cli_build_payable_return_abi() {
     );
 }
 
-/// Programs that read an associated constant folded inside arithmetic, receive
+/// Programs that read an associated constant folded inside arithmetic, use an
+/// implementation whose unused associated type evaluates unsafe code, receive
 /// a message whose selector evaluates nothing from `u`, and create a contract
 /// whose slot does: each is refused or accepted by what it evaluates, and
 /// every program is accepted with the permission for `u`.
@@ -7604,6 +7605,16 @@ fn test_cli_check_judges_selection_arithmetic_selectors_and_slots() {
             "p1_trait_const_in_arithmetic",
             "pub fn f() -> usize {\n    let a: [u8; <mid::S2 as mid::HasN>::N + 0] = [0; 4]\n    a.len()\n}\n",
             true,
+        ),
+        (
+            "p2_unused_associated_type",
+            "#[test]\nfn needs_the_impl() { assert!(mid::needs<mid::S>() == 1) }\n",
+            false,
+        ),
+        (
+            "p3_method_of_an_impl",
+            "#[test]\nfn calls_a_method() { assert!(<mid::S as mid::Tr>::get() == 1) }\n",
+            false,
         ),
         (
             "p4_selector_without_unsafe",

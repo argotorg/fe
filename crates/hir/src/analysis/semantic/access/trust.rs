@@ -46,14 +46,14 @@ use crate::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
             binder::Binder,
             const_ty::{ConstTyData, ConstTyId},
-            corelib::resolve_core_trait,
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             subst::substitute_complete,
             trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
             trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
             ty_check::{
-                BodyOwner, TypedBody, WrittenConst, assoc_ty_written_consts,
-                body_requirement_evidence, declared_requirement_evidence, recv_arm_resolution,
+                BodyOwner, TypedBody, WrittenConst, assoc_const_ty_written_consts,
+                assoc_ty_written_consts, body_requirement_evidence, declared_requirement_evidence,
+                header_written_consts, msg_variant_hir_impl, recv_arm_resolution,
                 written_type_consts, written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
@@ -392,7 +392,7 @@ pub(crate) fn instance_impl_reliance<'db>(
     }
     let user = instance.key(db).owner(db);
     let mut relied = EvidenceBuilder::default();
-    walk_selected_impls(db, instance, |implementation, _| {
+    walk_selected_impls(db, instance, |implementation, _, _| {
         let author = implementation.top_mod(db).ingot(db);
         if implementation.is_unsafe(db) && impl_ingots.contains(&author) {
             relied.push(Reliance {
@@ -443,7 +443,7 @@ pub(crate) fn const_selection_reliance<'db>(
         .filter_map(|&goal| prove(db, solve_cx, goal))
         .collect();
     let mut relied = EvidenceBuilder::default();
-    walk_proofs(db, solve_cx, proofs, &mut |implementation, _| {
+    walk_proofs(db, solve_cx, proofs, &mut |implementation, _, _| {
         let author = implementation.top_mod(db).ingot(db);
         if implementation.is_unsafe(db) && impl_ingots.contains(&author) {
             relied.push(Reliance {
@@ -473,14 +473,18 @@ fn selected_impl_declaration_entries<'db>(
     }
     let origin = SemOrigin::Body(instance.key(db).owner(db));
     let mut found = Vec::new();
-    walk_selected_impls(db, instance, |implementation, trait_| {
-        for item in [ItemKind::ImplTrait(implementation), ItemKind::Trait(trait_)] {
-            for written in written_type_consts(db, item) {
-                if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
-                    let evidence = written_const_evidence(db, *const_ty, written.expected);
-                    if !evidence.is_empty() {
-                        found.push((origin, evidence));
-                    }
+    walk_selected_impls(db, instance, |implementation, _, args| {
+        let header = instantiate_written(
+            db,
+            header_written_consts(db, ItemKind::ImplTrait(implementation)),
+            Some(GenericParamOwner::ImplTrait(implementation)),
+            args,
+        );
+        for written in header {
+            if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
+                let evidence = written_const_evidence(db, *const_ty, written.expected);
+                if !evidence.is_empty() {
+                    found.push((origin, evidence));
                 }
             }
         }
@@ -494,7 +498,7 @@ fn selected_impl_declaration_entries<'db>(
 fn walk_selected_impls<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-    mut visit: impl FnMut(ImplTrait<'db>, crate::hir_def::Trait<'db>),
+    mut visit: impl FnMut(ImplTrait<'db>, crate::hir_def::Trait<'db>, &[TyId<'db>]),
 ) {
     let key = instance.key(db);
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
@@ -527,7 +531,7 @@ fn walk_proofs<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     mut pending: Vec<EvidenceId<'db>>,
-    visit: &mut impl FnMut(ImplTrait<'db>, crate::hir_def::Trait<'db>),
+    visit: &mut impl FnMut(ImplTrait<'db>, crate::hir_def::Trait<'db>, &[TyId<'db>]),
 ) {
     // Depth first, in the order the proofs are listed.
     pending.reverse();
@@ -546,7 +550,7 @@ fn walk_proofs<'db>(
         };
         let trait_inst = instantiated.trait_(db);
         if let ImplementorOrigin::Hir(implementation) = selected.origin(db) {
-            visit(implementation, trait_inst.def(db));
+            visit(implementation, trait_inst.def(db), instantiated.params(db));
         }
         let mut selected_proofs = conds.clone();
         selected_proofs.extend(supertrait_bound_proofs(db, solve_cx, trait_inst));
@@ -714,12 +718,20 @@ fn written_consts_of<'db>(
     let args = key.subst(db).generic_args(db);
     let (param_owner, items) = written_sources(db, key.owner(db));
     for item in items {
-        found.extend(instantiate_written(
-            db,
-            written_type_consts(db, item),
-            param_owner,
-            args,
-        ));
+        // What an impl or trait that declares the code writes in its members is
+        // read where the member is used: the instance reads its header, and the
+        // declared type of the associated constant it computes.
+        let written = match item {
+            ItemKind::Impl(_) | ItemKind::ImplTrait(_) | ItemKind::Trait(_) => {
+                let mut written = header_written_consts(db, item);
+                if let BodyOwner::AnonConstBody { body, .. } = key.owner(db) {
+                    written.extend(assoc_const_ty_written_consts(db, item, body));
+                }
+                written
+            }
+            _ => written_type_consts(db, item),
+        };
+        found.extend(instantiate_written(db, written, param_owner, args));
     }
     found.extend(projected_assoc_ty_consts(db, key, typed_body));
     let mut seen = FxHashSet::default();
@@ -775,21 +787,25 @@ fn projected_assoc_ty_consts<'db>(
             projected.push((goal, name));
         }
     }
+    let mut found = Vec::new();
+    // The arm of a `recv` receives a variant, and its check reads the variant's
+    // `Return`. The implementation is looked for in the variant's own package
+    // as well as the contract's (`msg_variant_hir_impl`).
     if let BodyOwner::ContractRecvArm {
         contract,
         recv_idx,
         arm_idx,
     } = key.owner(db)
         && let Some(variant) = recv_arm_resolution(db, contract, recv_idx, arm_idx).variant
-        && let Some(msg_variant) =
-            resolve_core_trait(db, contract.scope(), &["message", "MsgVariant"])
+        && let Some(implementation) = msg_variant_hir_impl(db, variant.ty, contract.scope())
     {
-        projected.push((
-            TraitInstId::new_simple(db, msg_variant, vec![variant.ty]),
+        found.extend(assoc_ty_written_consts(
+            db,
+            implementation,
             IdentId::new(db, "Return".to_string()),
+            &[],
         ));
     }
-    let mut found = Vec::new();
     let mut seen = FxHashSet::default();
     for (goal, name) in projected {
         if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !seen.insert((goal, name)) {

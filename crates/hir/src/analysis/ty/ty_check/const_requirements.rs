@@ -2119,7 +2119,124 @@ pub(crate) fn written_type_consts<'db>(
 ) -> Vec<WrittenConst<'db>> {
     let mut visited = FxHashSet::default();
     let mut consts = Vec::new();
-    collect_written_consts(db, item, &mut visited, &mut consts);
+    let all = written_types(db, item).len();
+    collect_written_consts(db, item, 0..all, &mut visited, &mut consts);
+    consts
+}
+
+/// Where the types written by an impl's or trait's members (its associated
+/// types and constants) start among its written types: what comes before is
+/// its header (its trait reference, self type, parameters and `where`
+/// clause), which every use of the item instantiates. A member's types are
+/// read where the member is used.
+fn header_end<'db>(db: &'db dyn HirAnalysisDb, item: ItemKind<'db>) -> usize {
+    let entries = written_types(db, item);
+    let members: Vec<DynLazySpan<'db>> = match item {
+        ItemKind::ImplTrait(impl_trait) => (0..impl_trait.types(db).len())
+            .map(|idx| impl_trait.span().associated_type(idx).ty().into())
+            .chain(
+                (0..impl_trait.hir_consts(db).len())
+                    .map(|idx| impl_trait.span().associated_const(idx).ty().into()),
+            )
+            .collect(),
+        ItemKind::Impl(impl_) => (0..impl_.hir_consts(db).len())
+            .map(|idx| impl_.span().associated_const(idx).ty().into())
+            .collect(),
+        ItemKind::Trait(trait_) => (0..trait_.assoc_consts(db).count())
+            .map(|idx| trait_.span().associated_const(idx).ty().into())
+            .collect(),
+        _ => return entries.len(),
+    };
+    let first = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            WrittenEntry::Type(written) if members.contains(&written.span) => {
+                Some(written.nested_from)
+            }
+            _ => None,
+        })
+        .min();
+    match first {
+        // The anonymous constants of a type are listed just before the types
+        // nested in it.
+        Some(start) if start > 0 && matches!(entries[start - 1], WrittenEntry::ConstBodies(_)) => {
+            start - 1
+        }
+        Some(start) => start,
+        None => entries.len(),
+    }
+}
+
+/// The constants written in the header of an impl or trait (see
+/// `header_end`), unevaluated.
+pub(crate) fn header_written_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<WrittenConst<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut consts = Vec::new();
+    collect_written_consts(db, item, 0..header_end(db, item), &mut visited, &mut consts);
+    consts
+}
+
+/// The constants written in the declared type of the associated constant
+/// whose value is `body`, in the impl or trait `item` that declares it.
+pub(crate) fn assoc_const_ty_written_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    body: Body<'db>,
+) -> Vec<WrittenConst<'db>> {
+    let span: DynLazySpan<'db> = match item {
+        ItemKind::ImplTrait(impl_trait) => {
+            let Some(idx) = impl_trait
+                .hir_consts(db)
+                .iter()
+                .position(|c| c.value.to_opt() == Some(body))
+            else {
+                return Vec::new();
+            };
+            impl_trait.span().associated_const(idx).ty().into()
+        }
+        ItemKind::Impl(impl_) => {
+            let Some(idx) = impl_
+                .hir_consts(db)
+                .iter()
+                .position(|c| c.value.to_opt() == Some(body))
+            else {
+                return Vec::new();
+            };
+            impl_.span().associated_const(idx).ty().into()
+        }
+        ItemKind::Trait(trait_) => {
+            let Some(view) = trait_
+                .assoc_consts(db)
+                .find(|c| c.default_body(db) == Some(body))
+            else {
+                return Vec::new();
+            };
+            view.span().ty().into()
+        }
+        _ => return Vec::new(),
+    };
+    let entries = written_types(db, item);
+    let Some(top) = entries
+        .iter()
+        .position(|entry| matches!(entry, WrittenEntry::Type(written) if written.span == span))
+    else {
+        return Vec::new();
+    };
+    let WrittenEntry::Type(top_entry) = &entries[top] else {
+        return Vec::new();
+    };
+    let mut visited = FxHashSet::default();
+    let mut consts = Vec::new();
+    collect_written_consts(
+        db,
+        item,
+        top_entry.nested_from..top + 1,
+        &mut visited,
+        &mut consts,
+    );
     consts
 }
 
@@ -2147,7 +2264,8 @@ fn collect_alias_consts<'db>(
         return;
     }
     let mut raw = Vec::new();
-    collect_written_consts(db, ItemKind::TypeAlias(alias), visited, &mut raw);
+    let all = written_types(db, ItemKind::TypeAlias(alias)).len();
+    collect_written_consts(db, ItemKind::TypeAlias(alias), 0..all, visited, &mut raw);
     visited.remove(&alias);
     if raw.is_empty() {
         return;
@@ -2166,10 +2284,11 @@ fn collect_alias_consts<'db>(
 fn collect_written_consts<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
+    range: std::ops::Range<usize>,
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
     out: &mut Vec<WrittenConst<'db>>,
 ) {
-    for entry in written_types(db, item) {
+    for entry in &written_types(db, item)[range] {
         // The constants written in a trait reference (an impl header's, a
         // bound's), which have no type of their own: the position gives it.
         if let WrittenEntry::ConstBodies(bodies) = entry {
