@@ -56,7 +56,8 @@ use crate::{
             provider::AddressSpace,
             ty_check::{
                 BodyOwner, ReturnProjectionStep, declaration_const_evaluations,
-                declaration_evaluation_evidence, written_type_consts,
+                declaration_evaluation_evidence, declared_requirement_evidence,
+                written_type_consts,
             },
             ty_def::TyData,
         },
@@ -518,6 +519,17 @@ fn collect_semantic_access_with_blocked<'db>(
                         .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
                 );
             }
+            diags.extend(
+                trust
+                    .judge_evidence(
+                        db,
+                        declared_requirement_evidence(db, item),
+                        SemanticDiagnosticSpan::Item(item),
+                        &mut seen_untrusted,
+                    )
+                    .into_iter()
+                    .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+            );
             if !matches!(
                 item,
                 ItemKind::Struct(_)

@@ -10,6 +10,7 @@ use crate::analysis::name_resolution::{
     method_selection::{MethodCandidate, select_method_candidate},
     resolve_path_with_minter,
 };
+use crate::analysis::semantic::EvidenceBuilder;
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::trait_resolution::constraint::collect_constraints;
 use crate::analysis::ty::{
@@ -284,6 +285,23 @@ pub(super) enum Discharge<'db> {
     Fails(RequirementFailure<'db>),
 }
 
+/// A discharge with the unsafe code that evaluating its condition used, when
+/// the evaluation finished with a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(super) struct Discharged<'db> {
+    pub(super) discharge: Discharge<'db>,
+    pub(super) evidence: PackageEvidence<'db>,
+}
+
+impl<'db> Discharged<'db> {
+    fn without_evidence(discharge: Discharge<'db>) -> Self {
+        Self {
+            discharge,
+            evidence: PackageEvidence::default(),
+        }
+    }
+}
+
 /// Whether a predicate can be discharged.
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(super) enum FormationStatus<'db> {
@@ -317,6 +335,9 @@ impl<'db> PredicateFormation<'db> {
 pub(super) struct RequirementCheck<'db> {
     pub(super) diags: Vec<FuncBodyDiag<'db>>,
     pub(super) recursive: bool,
+    /// The unsafe code used by the evaluations that discharging requirements
+    /// made, each with the place that has the requirement.
+    pub(super) evidence: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
 }
 
 impl<'db> RequirementCheck<'db> {
@@ -358,6 +379,20 @@ impl<'db> RequirementCheck<'db> {
     fn extend(&mut self, other: Self) {
         self.recursive |= other.recursive;
         self.diags.extend(other.diags);
+        self.evidence.extend(other.evidence);
+    }
+
+    /// Keeps what `used` gathered for the requirements at `origin`.
+    fn record_evidence(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        origin: SemOrigin<'db>,
+        used: &mut EvidenceBuilder<'db>,
+    ) {
+        let evidence = std::mem::take(used).finish(db);
+        if !evidence.is_empty() {
+            self.evidence.push((origin, evidence));
+        }
     }
 }
 
@@ -654,6 +689,9 @@ struct BodyRequirements<'a, 'db> {
     /// The failing applications reported so far.
     entered: FxHashSet<TyId<'db>>,
     check: RequirementCheck<'db>,
+    /// The evidence gathered for the expression being checked.
+    used: EvidenceBuilder<'db>,
+    owner: BodyOwner<'db>,
 }
 
 impl<'a, 'db> BodyRequirements<'a, 'db> {
@@ -681,6 +719,8 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             written: written_applications(db, owner),
             entered: FxHashSet::default(),
             check: RequirementCheck::default(),
+            used: EvidenceBuilder::default(),
+            owner,
         }
     }
 
@@ -716,13 +756,19 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             if !reported_paths.insert((site, *application)) {
                 continue;
             }
-            if let Some(unmet) =
-                check_path_application(self.db, *application, self.scope, &self.written)
-            {
+            if let Some(unmet) = check_path_application(
+                self.db,
+                *application,
+                self.scope,
+                &self.written,
+                &mut self.used,
+            ) {
                 self.check
                     .unmet_type(site.clone(), unmet, &mut self.entered);
             }
         }
+        self.check
+            .record_evidence(self.db, SemOrigin::Body(self.owner), &mut self.used);
         self.written
             .extend(self.typed.path_applications().iter().map(|&(_, ty)| ty));
     }
@@ -734,7 +780,8 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
         let ty = self.typed.expr_ty(self.db, expr);
         let mut failed = false;
         if !is_function_ty(self.db, ty)
-            && let Some(unmet) = check_type_requirements(self.db, ty, self.scope, &self.written)
+            && let Some(unmet) =
+                check_type_requirements(self.db, ty, self.scope, &self.written, &mut self.used)
         {
             failed = true;
             self.unmet_type_at(expr, unmet);
@@ -747,11 +794,14 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 headers,
                 self.scope,
                 &self.written,
+                &mut self.used,
             )
         {
             self.unmet_type_at(expr, unmet);
         }
         self.check_callee(expr, data, ty);
+        self.check
+            .record_evidence(self.db, SemOrigin::Expr(expr), &mut self.used);
         CheckedExpr { expr, ty, failed }
     }
 
@@ -814,6 +864,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 definition.ret_ty(self.db).instantiate(self.db, args),
                 self.scope,
                 &self.written,
+                &mut self.used,
             )
         {
             self.unmet_type_at(expr, unmet);
@@ -831,6 +882,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                     headers,
                     self.scope,
                     &self.written,
+                    &mut self.used,
                 ) {
                     self.unmet_type_at(expr, unmet);
                 }
@@ -879,13 +931,15 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             .iter()
             .filter(|&&predicate| checked_at_uses(db, predicate))
         {
-            if let Discharge::Fails(failure) = discharge_requirement(
+            let discharged = discharge_requirement(
                 db,
                 WhereClauseOwner::Func(func),
                 predicate,
                 args.to_vec(),
                 premise_owner,
-            ) {
+            );
+            self.used.union(db, discharged.evidence);
+            if let Discharge::Fails(failure) = discharged.discharge {
                 self.check
                     .unmet(expr.span(self.body).into(), predicate, failure);
             }
@@ -927,6 +981,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
         } = self;
         let mut reported = written;
         reported.extend(entered);
+        let mut used = EvidenceBuilder::default();
         for &CheckedExpr { expr, ty, failed } in exprs {
             let own = if is_function_ty(db, ty) {
                 Some((ty, true))
@@ -941,7 +996,8 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 .into_iter()
                 .chain(callable_args.iter().map(|&ty| (ty, true)));
             for (ty, inferred) in types {
-                while let Some(unmet) = check_type_requirements(db, ty, scope, &reported) {
+                while let Some(unmet) = check_type_requirements(db, ty, scope, &reported, &mut used)
+                {
                     reported.insert(unmet.ty);
                     if inferred {
                         check.unmet_inferred(expr.span(body).into(), &unmet);
@@ -950,6 +1006,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                     }
                 }
             }
+            check.record_evidence(db, SemOrigin::Expr(expr), &mut used);
         }
         check
     }
@@ -1177,6 +1234,7 @@ fn check_path_application<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
+    evidence: &mut EvidenceBuilder<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let declaration = adt_declaration(db, ty)?;
     let arity = collect_generic_params(db, declaration.into())
@@ -1185,7 +1243,7 @@ fn check_path_application<'db>(
     if ty.decompose_ty_app(db).1.len() != arity {
         return None;
     }
-    check_type_requirements(db, ty, scope, reported)
+    check_type_requirements(db, ty, scope, reported, evidence)
 }
 
 /// The anonymous constants a body writes in expression and pattern
@@ -1449,6 +1507,7 @@ fn check_entered_header<'db>(
     headers: Vec<TyId<'db>>,
     scope: ScopeId<'db>,
     written: &FxHashSet<TyId<'db>>,
+    evidence: &mut EvidenceBuilder<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let body = typed.body()?;
     let mut carried = vec![expr];
@@ -1476,7 +1535,7 @@ fn check_entered_header<'db>(
     headers
         .into_iter()
         .filter(|&header| !carried.iter().any(|&ty| ty_mentions(db, ty, header)))
-        .find_map(|header| check_type_requirements(db, header, scope, written))
+        .find_map(|header| check_type_requirements(db, header, scope, written, evidence))
 }
 
 /// Whether `needle` occurs in `ty`.
@@ -1505,10 +1564,11 @@ fn check_type_requirements<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
+    evidence: &mut EvidenceBuilder<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements(db, arg, scope, reported) {
+        if let Some(failure) = check_type_requirements(db, arg, scope, reported, evidence) {
             return Some(failure);
         }
     }
@@ -1550,7 +1610,10 @@ fn check_type_requirements<'db>(
         .iter()
         .filter(|&&predicate| checked_at_uses(db, predicate))
         .find_map(|&predicate| {
-            match discharge_requirement(db, declaration, predicate, args.to_vec(), caller) {
+            let discharged =
+                discharge_requirement(db, declaration, predicate, args.to_vec(), caller);
+            evidence.union(db, discharged.evidence);
+            match discharged.discharge {
                 Discharge::Holds => None,
                 Discharge::Fails(failure) => Some(TypeRequirementFailure {
                     ty,
@@ -1568,15 +1631,20 @@ fn discharge_requirement<'db>(
     predicate: Body<'db>,
     args: Vec<TyId<'db>>,
     caller: Option<GenericParamOwner<'db>>,
-) -> Discharge<'db> {
+) -> Discharged<'db> {
     let typed = match &check_predicate_formation(db, predicate).status {
         FormationStatus::WellFormed(typed) => typed,
         FormationStatus::IllFormed => {
-            return Discharge::Fails(RequirementFailure::NotEstablished);
+            return Discharged::without_evidence(Discharge::Fails(
+                RequirementFailure::NotEstablished,
+            ));
         }
-        FormationStatus::Recursive => return Discharge::Fails(RequirementFailure::Recursive),
+        FormationStatus::Recursive => {
+            return Discharged::without_evidence(Discharge::Fails(RequirementFailure::Recursive));
+        }
     };
-    let not_instantiable = Discharge::Fails(RequirementFailure::NotInstantiable);
+    let not_instantiable =
+        Discharged::without_evidence(Discharge::Fails(RequirementFailure::NotInstantiable));
     // The use's arguments name the caller's parameters as its body and
     // assumptions do; premises are stated over the caller's full parameter
     // list instead.
@@ -1614,12 +1682,21 @@ fn discharge_requirement<'db>(
                 Vec::new(),
             );
             let subst = GenericSubst::for_body_owner(db, owner, use_args);
-            match condition_outcome_in(db, owner, subst, impl_env) {
-                ConditionOutcome::True => return Discharge::Holds,
-                ConditionOutcome::False => return Discharge::Fails(RequirementFailure::False),
+            let (outcome, evidence) = condition_outcome_in(db, owner, subst, impl_env);
+            let decided = |discharge| Discharged {
+                discharge,
+                evidence,
+            };
+            match outcome {
+                ConditionOutcome::True => return decided(Discharge::Holds),
+                ConditionOutcome::False => {
+                    return decided(Discharge::Fails(RequirementFailure::False));
+                }
                 // A body that fails its analysis fails whatever the arguments.
                 ConditionOutcome::Failed(cause @ InvalidCause::ConstEvalBodyCheck { .. }) => {
-                    return Discharge::Fails(RequirementFailure::from_evaluation(&cause));
+                    return decided(Discharge::Fails(RequirementFailure::from_evaluation(
+                        &cause,
+                    )));
                 }
                 ConditionOutcome::NotBool
                 | ConditionOutcome::Blocked(_)
@@ -1643,18 +1720,20 @@ fn discharge_requirement<'db>(
                     return not_instantiable;
                 };
                 if premise_key.as_ref() == Some(key) {
-                    return Discharge::Holds;
+                    return Discharged::without_evidence(Discharge::Holds);
                 }
             }
         }
-        return Discharge::Fails(if key.is_some() {
+        return Discharged::without_evidence(Discharge::Fails(if key.is_some() {
             RequirementFailure::NoMatchingPremise
         } else {
             RequirementFailure::NotForwardable
-        });
+        }));
     }
     let owner = BodyOwner::const_predicate(db, predicate);
-    match condition_outcome(db, owner, GenericSubst::for_body_owner(db, owner, args)) {
+    let (outcome, evidence) =
+        condition_outcome(db, owner, GenericSubst::for_body_owner(db, owner, args));
+    let discharge = match outcome {
         ConditionOutcome::True => Discharge::Holds,
         ConditionOutcome::False => Discharge::Fails(RequirementFailure::False),
         ConditionOutcome::NotBool | ConditionOutcome::Blocked(_) => {
@@ -1663,6 +1742,10 @@ fn discharge_requirement<'db>(
         ConditionOutcome::Failed(cause) => {
             Discharge::Fails(RequirementFailure::from_evaluation(&cause))
         }
+    };
+    Discharged {
+        discharge,
+        evidence,
     }
 }
 
@@ -1674,8 +1757,8 @@ fn requirement_cycle_initial<'db>(
     _predicate: Body<'db>,
     _args: Vec<TyId<'db>>,
     _caller: Option<GenericParamOwner<'db>>,
-) -> Discharge<'db> {
-    Discharge::Fails(RequirementFailure::Recursive)
+) -> Discharged<'db> {
+    Discharged::without_evidence(Discharge::Fails(RequirementFailure::Recursive))
 }
 
 // A predicate reached again while its formation is checked depends on
@@ -2347,19 +2430,36 @@ fn written_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db Vec<FuncBodyDiag<'db>> {
-    written_type_check_query(db, WrittenTypeRegion::new(db, item))
+    &written_type_check_query(db, WrittenTypeRegion::new(db, item)).diags
 }
 
-#[salsa::tracked]
+/// The unsafe code used by the evaluations that discharging the requirements
+/// of the types written in `item` made.
+pub(crate) fn declared_requirement_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> PackageEvidence<'db> {
+    written_type_check_query(db, WrittenTypeRegion::new(db, item)).evidence
+}
+
+/// The requirement check of the types written in an item.
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+struct WrittenTypeCheck<'db> {
+    diags: Vec<FuncBodyDiag<'db>>,
+    evidence: PackageEvidence<'db>,
+}
+
+#[salsa::tracked(returns(ref))]
 fn written_type_check_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
-) -> Vec<FuncBodyDiag<'db>> {
+) -> WrittenTypeCheck<'db> {
     let entries = written_types(db, region.item(db));
     let solve_cx = |scope| {
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enclosing_item(db, scope)))
     };
     let mut diags = Vec::new();
+    let mut used = EvidenceBuilder::default();
     // The failing application each entry reported, if any.
     let mut reported: Vec<Option<TyId<'db>>> = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -2370,7 +2470,11 @@ fn written_type_check_query<'db>(
             WrittenEntry::Projection(_) => None,
             WrittenEntry::ConstBodies(bodies) => {
                 for &(body, expected) in bodies {
-                    diags.extend(anon_const_position_check(db, body, expected).diags);
+                    let check = anon_const_position_check(db, body, expected);
+                    diags.extend(check.diags);
+                    for (_, evidence) in check.evidence {
+                        used.union(db, evidence);
+                    }
                 }
                 None
             }
@@ -2388,14 +2492,22 @@ fn written_type_check_query<'db>(
                         .collect();
                     let unmet = written
                         .valid_lowered(db)
-                        .and_then(|ty| check_type_requirements(db, ty, written.scope, &nested))
+                        .and_then(|ty| {
+                            check_type_requirements(db, ty, written.scope, &nested, &mut used)
+                        })
                         .or_else(|| {
                             written
                                 .requirements
                                 .applications
                                 .iter()
                                 .find_map(|&application| {
-                                    check_path_application(db, application, written.scope, &nested)
+                                    check_path_application(
+                                        db,
+                                        application,
+                                        written.scope,
+                                        &nested,
+                                        &mut used,
+                                    )
                                 })
                         });
                     unmet.map(|unmet| {
@@ -2412,7 +2524,10 @@ fn written_type_check_query<'db>(
         };
         reported.push(report);
     }
-    diags
+    WrittenTypeCheck {
+        diags,
+        evidence: used.finish(db),
+    }
 }
 
 /// The bounds of the types written in an item outside its bodies.

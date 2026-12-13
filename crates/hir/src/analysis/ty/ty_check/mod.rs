@@ -3,8 +3,8 @@ mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
-    check_declared_type_requirements, written_type_bounds, written_type_consts,
-    written_type_trust_goals,
+    check_declared_type_requirements, declared_requirement_evidence, written_type_bounds,
+    written_type_consts, written_type_trust_goals,
 };
 mod contract;
 mod effect_env;
@@ -124,7 +124,7 @@ use super::{
 use crate::analysis::semantic::SemanticCodeRegionRef;
 use crate::analysis::semantic::{
     BinaryOp, BlockedInfo, ConstDependency, ConstUsePolicy, CtfeConfig, CtfeError,
-    EffectProviderSubst, EvalFailure, EvalOutcome, GenericSubst, ImplEnv, Overflow,
+    EffectProviderSubst, EvalFailure, EvalOutcome, Evaluated, GenericSubst, ImplEnv, Overflow,
     PackageEvidence, RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
     SemanticDiagnosticId, SemanticInstance, SemanticInstanceKey, UnaryOp,
     const_computation_for_instance, describe_const_computation, eval_body_owner_const,
@@ -669,6 +669,34 @@ pub(crate) fn check_where_const_predicates<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: WhereClauseOwner<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
+    let mut diags = Vec::new();
+    for step in where_predicate_plan(db, owner) {
+        match step {
+            WherePredicateStep::Diags(found) => diags.extend(found),
+            WherePredicateStep::Evaluate(body) => {
+                let owner = BodyOwner::const_predicate(db, body);
+                let (outcome, _) = condition_outcome(db, owner, GenericSubst::none(db));
+                diags.extend(const_predicate_outcome_diag(db, body, outcome));
+            }
+        }
+    }
+    diags
+}
+
+/// What the check of a declaration's `where` conditions does, in order.
+enum WherePredicateStep<'db> {
+    /// Diagnostics found before any evaluation.
+    Diags(Vec<FuncBodyDiag<'db>>),
+    /// A ground condition that the check evaluates.
+    Evaluate(Body<'db>),
+}
+
+/// The steps of `check_where_const_predicates`: the single list of the
+/// conditions it evaluates.
+fn where_predicate_plan<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: WhereClauseOwner<'db>,
+) -> Vec<WherePredicateStep<'db>> {
     let predicates = owner.where_clause(db).const_predicates(db);
     if predicates.is_empty() {
         return Vec::new();
@@ -679,12 +707,14 @@ pub(crate) fn check_where_const_predicates<'db>(
     let (missing_bounds, predicates): (Vec<Body<'db>>, Vec<Body<'db>>) = predicates
         .iter()
         .partition(|body| predicate_names_a_type(db, **body));
-    let mut diags: Vec<FuncBodyDiag<'db>> = missing_bounds
-        .iter()
-        .map(|body| BodyDiag::WhereTypeBoundMissing(body.span().into()).into())
-        .collect();
+    let mut plan = vec![WherePredicateStep::Diags(
+        missing_bounds
+            .iter()
+            .map(|body| BodyDiag::WhereTypeBoundMissing(body.span().into()).into())
+            .collect(),
+    )];
     if predicates.is_empty() {
-        return diags;
+        return plan;
     }
     let generic_declaration = match owner {
         WhereClauseOwner::Func(func) if func.is_free_or_inherent(db) => {
@@ -712,12 +742,15 @@ pub(crate) fn check_where_const_predicates<'db>(
                 .is_none_or(|declaration| current != crate::hir_def::ItemKind::from(declaration))
             && Some(current) != inherited_impl
         {
-            diags.extend(
-                predicates.iter().map(|body| {
-                    BodyDiag::GenericConstPredicateUnsupported(body.span().into()).into()
-                }),
-            );
-            return diags;
+            plan.push(WherePredicateStep::Diags(
+                predicates
+                    .iter()
+                    .map(|body| {
+                        BodyDiag::GenericConstPredicateUnsupported(body.span().into()).into()
+                    })
+                    .collect(),
+            ));
+            return plan;
         }
         item = current.scope().parent_item(db);
     }
@@ -725,7 +758,7 @@ pub(crate) fn check_where_const_predicates<'db>(
     for &body in &predicates {
         let formation = const_requirements::check_predicate_formation(db, body);
         if formation.well_formed().is_none() {
-            diags.extend(formation.diags.iter().cloned());
+            plan.push(WherePredicateStep::Diags(formation.diags.clone()));
             continue;
         }
         if let Some(declaration) = generic_declaration
@@ -736,11 +769,9 @@ pub(crate) fn check_where_const_predicates<'db>(
         {
             continue;
         }
-        let owner = BodyOwner::const_predicate(db, body);
-        let outcome = condition_outcome(db, owner, GenericSubst::none(db));
-        diags.extend(const_predicate_outcome_diag(db, body, outcome));
+        plan.push(WherePredicateStep::Evaluate(body));
     }
-    diags
+    plan
 }
 
 /// What a boolean compile-time condition evaluated to. Only `True` holds: a
@@ -758,8 +789,8 @@ pub(super) fn condition_outcome<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
-) -> ConditionOutcome<'db> {
-    condition_outcome_from(db, owner, eval_body_owner_const(db, owner, subst).outcome)
+) -> (ConditionOutcome<'db>, PackageEvidence<'db>) {
+    condition_outcome_from(db, owner, eval_body_owner_const(db, owner, subst))
 }
 
 /// `condition_outcome` with `impl_env` deciding the impls `subst` selects:
@@ -770,7 +801,7 @@ pub(super) fn condition_outcome_in<'db>(
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
     impl_env: ImplEnv<'db>,
-) -> ConditionOutcome<'db> {
+) -> (ConditionOutcome<'db>, PackageEvidence<'db>) {
     let key = SemanticInstanceKey::of(
         db,
         owner,
@@ -779,16 +810,26 @@ pub(super) fn condition_outcome_in<'db>(
         impl_env,
         EvidenceList::none(db),
     );
-    let outcome = eval_const_instance(db, SemanticInstance::new(db, key)).outcome;
-    condition_outcome_from(db, owner, outcome)
+    condition_outcome_from(
+        db,
+        owner,
+        eval_const_instance(db, SemanticInstance::new(db, key)),
+    )
 }
 
+/// The outcome of a condition's evaluation, with the evidence of the unsafe
+/// code that the evaluation used, when it finished with a value.
 fn condition_outcome_from<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
-    outcome: EvalOutcome<'db, SemConstId<'db>>,
-) -> ConditionOutcome<'db> {
-    match outcome {
+    evaluated: Evaluated<'db, SemConstId<'db>>,
+) -> (ConditionOutcome<'db>, PackageEvidence<'db>) {
+    let evidence = if matches!(evaluated.outcome, EvalOutcome::Ready(_)) {
+        evaluated.evidence
+    } else {
+        PackageEvidence::default()
+    };
+    let outcome = match evaluated.outcome {
         EvalOutcome::Ready(value) => match static_assert_bool_value(db, value) {
             Some(true) => ConditionOutcome::True,
             Some(false) => ConditionOutcome::False,
@@ -798,7 +839,8 @@ fn condition_outcome_from<'db>(
         EvalOutcome::Failed(failure) => {
             ConditionOutcome::Failed(invalid_cause_from_eval_failure(db, owner, failure))
         }
-    }
+    };
+    (outcome, evidence)
 }
 
 /// The error of a condition whose evaluation was blocked on an unknown
@@ -1075,7 +1117,7 @@ pub fn check_static_assert<'db>(
         return body_diags.clone();
     }
 
-    match condition_outcome(db, owner, GenericSubst::none(db)) {
+    match condition_outcome(db, owner, GenericSubst::none(db)).0 {
         ConditionOutcome::True => Vec::new(),
         ConditionOutcome::False => {
             let mut diags = body_diags.clone();
@@ -1229,6 +1271,28 @@ pub(super) struct CheckedBody<'db> {
     pub(super) typed: TypedBody<'db>,
     /// Whether a requirement the body uses depends on itself.
     pub(super) recursive: bool,
+}
+
+/// The unsafe code used by the evaluations that discharging the requirements
+/// of `owner`'s body made, each with the place that has the requirement.
+pub(crate) fn body_requirement_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> &'db Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+    body_requirement_evidence_query(db, BodyInferenceKey::new(db, owner))
+}
+
+#[salsa::tracked(returns(ref))]
+fn body_requirement_evidence_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: BodyInferenceKey<'db>,
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+    let owner = key.owner(db);
+    let (diags, typed) = infer_body(db, owner);
+    if !diags_allow_evaluation(db, diags) {
+        return Vec::new();
+    }
+    const_requirements::check_body_requirements(db, owner, typed).evidence
 }
 
 pub(super) fn checked_body<'db>(
@@ -1477,6 +1541,17 @@ pub(crate) fn declaration_const_evaluations<'db>(
             .is_empty()
     };
     let mut found = Vec::new();
+    if let Some(owner) = WhereClauseOwner::from_item_opt(item) {
+        for step in where_predicate_plan(db, owner) {
+            if let WherePredicateStep::Evaluate(body) = step {
+                found.push(DeclarationEvaluation {
+                    body,
+                    expected: TyId::bool(db),
+                    policy: ConstUsePolicy::RequireValue,
+                });
+            }
+        }
+    }
     match item {
         ItemKind::Const(const_) => found.extend(const_value_evaluation(db, const_)),
         ItemKind::StaticAssert(assert_) => {

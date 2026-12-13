@@ -50,7 +50,10 @@ use crate::{
             subst::substitute_complete,
             trait_def::{ImplementorOrigin, TraitInstId},
             trait_resolution::{TraitSolveCx, constraint::collect_constraints},
-            ty_check::{BodyOwner, TypedBody, written_type_consts, written_type_trust_goals},
+            ty_check::{
+                BodyOwner, TypedBody, body_requirement_evidence, declared_requirement_evidence,
+                written_type_consts, written_type_trust_goals,
+            },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
             visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
@@ -237,6 +240,15 @@ fn lowering_entries<'db>(
     let typed_body = key.typed_body(db);
     found.extend(typed_body.ctfe_evidence().iter().copied());
     let origin = SemOrigin::Body(key.owner(db));
+    // The evaluations that discharging the requirements of the body and of
+    // the types it uses made.
+    found.extend(body_requirement_evidence(db, key.owner(db)).iter().copied());
+    for item in written_sources(db, key.owner(db)).1 {
+        let evidence = declared_requirement_evidence(db, item);
+        if !evidence.is_empty() {
+            found.push((origin, evidence));
+        }
+    }
     for written in written_consts_of(db, key, typed_body) {
         let TyData::ConstTy(const_ty) = written.data(db) else {
             continue;
