@@ -30,7 +30,9 @@ pub(crate) use path_resolver::{
 pub(crate) use path_resolver::{
     earliest_conflicting_inherent_const_impl, shadowed_inherent_fn_for_const,
 };
-pub(crate) use path_resolver::{resolve_trait_path_definition, resolve_type_path_definition};
+pub(crate) use path_resolver::{
+    resolve_trait_path_definition, resolve_type_path_definition, resolve_valid_trait_path,
+};
 use tracing::debug;
 pub use traits_in_scope::available_traits_in_scope;
 

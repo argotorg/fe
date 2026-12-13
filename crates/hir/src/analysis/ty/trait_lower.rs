@@ -83,7 +83,8 @@ fn raw_impl_self_key<'db>(
                     | TyBase::Contract(_)
                     | TyBase::Func(_)
                     | TyBase::Closure(_)
-                    | TyBase::Shape(_) => unreachable!(),
+                    | TyBase::Shape(_)
+                    | TyBase::TraitFamily(_) => unreachable!(),
                 },
                 NameResKind::Scope(
                     scope @ ScopeId::Item(
@@ -94,7 +95,7 @@ fn raw_impl_self_key<'db>(
             },
             HirTyKind::Tuple(tuple) => Some(ImplSelfKey::Prim(PrimTy::Tuple(tuple.data(db).len()))),
             HirTyKind::Array(..) => Some(ImplSelfKey::Prim(PrimTy::Array)),
-            HirTyKind::Never => None,
+            HirTyKind::Never | HirTyKind::TraitFamily(_) => None,
         }
     }
 
@@ -626,19 +627,66 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     t: Trait<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Result<TraitInstId<'db>, TraitArgError<'db>> {
+    let parts = lower_trait_ref_parts(db, path, scope, assumptions, t, lowering_cx);
+    // A trait takes no mode or `_`, which is reported where it is written.
+    if parts.has_non_arguments {
+        return Err(TraitArgError::Ignored);
+    }
+    let args = complete_trait_args(db, t, t.self_param(db), &parts.explicit, lowering_cx)?;
+    if let Some((expected, given)) = parts.assoc_kind_err {
+        return Err(TraitArgError::AssocArgKindMismatch { expected, given });
+    }
+    Ok(TraitInstId::new(
+        db,
+        t,
+        args,
+        parts.bindings,
+        ModeMarker::None,
+    ))
+}
+
+/// The arguments written on a trait path, lowered, without completing them.
+pub(crate) struct TraitRefParts<'db> {
+    /// The arguments written after the subject.
+    pub explicit: Vec<TyId<'db>>,
+    /// The associated bindings.
+    pub bindings: IndexMap<AssocBinding<'db>, TyId<'db>>,
+    /// First non-shape associated-type binding whose lowered value kind does
+    /// not match the trait's declared kind for that associated type.
+    pub assoc_kind_err: Option<(Kind<'db>, TyId<'db>)>,
+    /// Whether a mode or `_` is written among the arguments, which are no
+    /// arguments of a trait and are left out of `explicit`.
+    pub has_non_arguments: bool,
+}
+
+/// The arguments written after the subject of the trait reference `path` and
+/// its associated bindings, lowered; nothing is filled in from the defaults of
+/// the trait.
+pub(crate) fn lower_trait_ref_parts<'db>(
+    db: &'db (dyn HirAnalysisDb + 'static),
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    t: Trait<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> TraitRefParts<'db> {
     let generic_args = path.generic_args(db);
     // Lower provided explicit args (excluding Self) as a type's generic args
     // are: a path among them is the constant it names, if it names one.
     let lowered = lower_generic_arg_list(db, generic_args, scope, assumptions, lowering_cx);
-    let mut provided_explicit = Vec::new();
-    let mut assoc_bindings = IndexMap::new();
-    let mut assoc_kind_err = None;
+    let mut parts = TraitRefParts {
+        explicit: Vec::new(),
+        bindings: IndexMap::new(),
+        assoc_kind_err: None,
+        has_non_arguments: false,
+    };
     for (arg, lowered) in generic_args.data(db).iter().zip(lowered) {
         match arg {
-            GenericArg::Type(_) | GenericArg::Const(_) => provided_explicit.push(lowered),
-            // A trait takes no mode or `_`, which is reported where it is
-            // written.
-            GenericArg::Mode(_) | GenericArg::Infer => return Err(TraitArgError::Ignored),
+            GenericArg::Type(_) | GenericArg::Const(_) => parts.explicit.push(lowered),
+            GenericArg::Mode(_) | GenericArg::Infer => {
+                parts.has_non_arguments = true;
+                return parts;
+            }
             GenericArg::AssocType(AssocTypeGenericArg { name, mode, ty }) => {
                 if let (Some(name), Some(ty)) = (name.to_opt(), ty.to_opt()) {
                     let is_shape =
@@ -650,35 +698,25 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
                         lower_hir_ty_with_minter(db, ty, scope, assumptions, lowering_cx)
                     };
                     if !is_shape
-                        && assoc_kind_err.is_none()
+                        && parts.assoc_kind_err.is_none()
                         && let Some(expected) = assoc_ty_mismatch_expected_kind(db, t, name, ty)
                     {
-                        assoc_kind_err = Some((expected, ty));
+                        parts.assoc_kind_err = Some((expected, ty));
                     }
                     let mode = mode.map(|mode| match mode {
                         TypeMode::Mut => ShapeMode::Mut,
                         _ => ShapeMode::Ref,
                     });
                     // A second binding is reported where it is written.
-                    assoc_bindings
+                    parts
+                        .bindings
                         .entry(AssocBinding { name, mode })
                         .or_insert(ty);
                 }
             }
         }
     }
-
-    let args = complete_trait_args(db, t, t.self_param(db), &provided_explicit, lowering_cx)?;
-    if let Some((expected, given)) = assoc_kind_err {
-        return Err(TraitArgError::AssocArgKindMismatch { expected, given });
-    }
-    Ok(TraitInstId::new(
-        db,
-        t,
-        args,
-        assoc_bindings,
-        ModeMarker::None,
-    ))
+    parts
 }
 
 /// Completes the arguments of `trait_` implemented by `self_ty` from the

@@ -13,23 +13,24 @@ use super::{
         ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext,
         UnevaluatedConstPolicy, const_ty_from_sem_const,
     },
-    generic_defaults::{DefaultApplication, GenericArgError},
+    generic_defaults::{DefaultApplication, GenericArgError, tuple_as_shape},
     normalize::normalize_ty,
     provider::AddressSpace,
     shape::lower_shape_list,
-    trait_def::TraitInstId,
+    trait_def::{AssocBinding, TraitInstId},
+    trait_lower::{TraitRefParts, lower_trait_ref_parts},
     trait_resolution::{
         PredicateListId,
         constraint::{
             collect_candidate_constraints, collect_constraints, collect_func_decl_constraints,
         },
     },
-    ty_def::{InvalidCause, Kind, TyData, TyId, TyParam},
+    ty_def::{FamilyCon, InvalidCause, Kind, TyBase, TyData, TyId, TyParam},
 };
 use crate::analysis::name_resolution::{
     NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
     resolve_ident_to_bucket, resolve_path_with_minter, resolve_type_path_definition,
-    resolve_type_position_path_with_minter,
+    resolve_type_position_path_with_minter, resolve_valid_trait_path,
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -75,6 +76,10 @@ fn lower_hir_ty_impl<'db>(
             TypePosition::Type,
             lowering_cx,
         ),
+
+        HirTyKind::TraitFamily(reference) => {
+            lower_trait_family(db, *reference, scope, assumptions, lowering_cx)
+        }
 
         HirTyKind::Tuple(tuple_id) => {
             let elems = tuple_id.data(db);
@@ -397,6 +402,67 @@ fn lower_path_impl<'db>(
     };
     lower_type_position_path(db, path, scope, assumptions, position, lowering_cx)
         .unwrap_or_else(|_| TyId::invalid(db, InvalidCause::PathResolutionFailed { path }))
+}
+
+/// Lowers the family `trait Name<..>`: the head of the trait applied to the
+/// arguments written after the subject and then to the values of the written
+/// associated bindings, in the order of their names. The subject is applied
+/// where the family is used.
+///
+/// Not inlined: `lower_hir_ty_impl` recurses once for every level of a nested
+/// type, and the locals of this path would otherwise add to its stack frame.
+#[inline(never)]
+fn lower_trait_family<'db>(
+    db: &'db dyn HirAnalysisDb,
+    reference: Partial<crate::hir_def::TraitRefId<'db>>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> TyId<'db> {
+    let Some(path) = reference.to_opt().and_then(|r| r.path(db).to_opt()) else {
+        return TyId::invalid(db, InvalidCause::ParseError);
+    };
+    let Some(trait_) = resolve_valid_trait_path(db, path, scope, assumptions, lowering_cx) else {
+        return TyId::invalid(db, InvalidCause::PathResolutionFailed { path });
+    };
+    let parts = lower_trait_ref_parts(db, path, scope, assumptions, trait_, lowering_cx);
+    if parts.has_non_arguments || parts.explicit.len() > trait_.original_params(db).len() {
+        return TyId::invalid(db, InvalidCause::Other);
+    }
+    if let Some(cause) = parts
+        .explicit
+        .iter()
+        .chain(parts.bindings.values())
+        .filter(|ty| !ty.is_const_ty(db))
+        .find_map(|&ty| super::ty_error::first_invalid_ty_cause(db, ty))
+    {
+        return TyId::invalid(db, cause);
+    }
+    let TraitRefParts {
+        explicit: mut args,
+        bindings,
+        ..
+    } = parts;
+    let mut bindings: Vec<(AssocBinding<'db>, TyId<'db>)> = bindings.into_iter().collect();
+    bindings.sort_by(|(lhs, _), (rhs, _)| lhs.canonical_cmp(db, rhs));
+    let head = TyId::new(
+        db,
+        TyData::TyBase(TyBase::TraitFamily(FamilyCon::form(
+            db,
+            trait_,
+            args.len(),
+            bindings.iter().map(|&(binding, _)| binding).collect(),
+        ))),
+    );
+    // As for the arguments of any generic type, a tuple written for a shape
+    // lists views.
+    if !args.is_empty() {
+        for (arg, param) in args.iter_mut().zip(trait_.original_params(db)) {
+            *arg = tuple_as_shape(db, param.kind(db), *arg);
+        }
+    }
+    args.extend(bindings.into_iter().map(|(_, value)| value));
+    TyId::foldl(db, head, &args)
 }
 
 /// Lowers `path`, written in a type `position`, from its single resolution
@@ -1702,6 +1768,7 @@ impl<'db> TyParamPrecursor<'db> {
 pub(super) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
     match kind {
         HirKindBound::Mono => Kind::Star,
+        HirKindBound::Constraint => Kind::Constraint,
         HirKindBound::Shape => Kind::Shape,
         HirKindBound::Abs(lhs, rhs) => match (lhs, rhs) {
             (Partial::Present(lhs), Partial::Present(rhs)) => {
@@ -1727,4 +1794,423 @@ pub(crate) fn lower_kind_in_bounds<'db>(bounds: &[TypeBound<'db>]) -> Option<Kin
         }
     }
     None
+}
+
+#[cfg(test)]
+mod trait_family_repr_tests {
+    use super::*;
+    use crate::{
+        hir_def::{
+            AssocTypeGenericArg, PathKind, TraitRefId, TypeGenericArg, TypeId, TypeKind,
+            prim_ty::{PrimTy as HirPrimTy, UintTy as HirUintTy},
+        },
+        test_db::HirAnalysisTestDb,
+    };
+
+    fn path_from_segs<'db>(
+        db: &'db HirAnalysisTestDb,
+        segs: &[(&str, GenericArgListId<'db>)],
+    ) -> PathId<'db> {
+        let mut parent = None;
+        for &(name, args) in segs {
+            parent = Some(PathId::new(
+                db,
+                PathKind::Ident {
+                    ident: Partial::Present(IdentId::new(db, name.to_string())),
+                    generic_args: args,
+                },
+                parent,
+            ));
+        }
+        parent.expect("non-empty segment list")
+    }
+
+    fn path_hir_ty<'db>(db: &'db HirAnalysisTestDb, name: &str) -> TypeId<'db> {
+        TypeId::new(
+            db,
+            TypeKind::Path(Partial::Present(PathId::from_str(db, name))),
+        )
+    }
+
+    fn mk_assoc<'db>(db: &'db HirAnalysisTestDb, name: &str, ty: TypeId<'db>) -> GenericArg<'db> {
+        GenericArg::AssocType(AssocTypeGenericArg {
+            name: Partial::Present(IdentId::new(db, name.to_string())),
+            mode: None,
+            ty: Partial::Present(ty),
+        })
+    }
+
+    #[test]
+    fn valid_trait_path_agrees_with_ordinary_resolver_while_definition_lookup_recovers_faults() {
+        use crate::analysis::name_resolution::{
+            resolve_trait_path_definition, resolve_trait_path_with_observer_and_minter,
+        };
+
+        let mut db = HirAnalysisTestDb::default();
+        let source = r#"
+pub trait Top {}
+mod m {
+    pub trait Tr {}
+}
+mod sub {
+    fn anchor() {}
+}
+struct S {}
+trait Outer {
+    type Assoc
+}
+trait Gen<A> {}
+"#;
+        let file = db.new_stand_alone("trait_path_def.fe".into(), source);
+        let (top_mod, _) = db.top_mod(file);
+        let root_scope = top_mod.scope();
+        let assumptions = PredicateListId::empty_list(&db);
+        let cx = LoweringContext::new();
+        let sub_scope = top_mod
+            .all_mods(&db)
+            .iter()
+            .find(|m| m.name(&db).to_opt().is_some_and(|n| n.data(&db) == "sub"))
+            .unwrap()
+            .scope();
+        let outer_trait = *top_mod
+            .all_traits(&db)
+            .iter()
+            .find(|t| t.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Outer"))
+            .unwrap();
+        let gen_trait = *top_mod
+            .all_traits(&db)
+            .iter()
+            .find(|t| t.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Gen"))
+            .unwrap();
+        let m_tr = *top_mod
+            .all_traits(&db)
+            .iter()
+            .find(|t| t.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Tr"))
+            .unwrap();
+
+        let empty = GenericArgListId::given(&db, vec![]);
+        let one_u8 = GenericArgListId::given1_type(&db, path_hir_ty(&db, "u8"));
+        let none = GenericArgListId::none(&db);
+        let ordinary_trait = |path, scope| match resolve_trait_path_with_observer_and_minter(
+            &db,
+            path,
+            scope,
+            assumptions,
+            &mut |_, _| {},
+            &cx,
+        ) {
+            Ok(PathRes::Trait(inst)) => Some(inst.def(&db)),
+            _ => None,
+        };
+
+        // Module, self, ingot, and super with none or empty `<>` are valid; with `<u8>` they are
+        // invalid, while declaration lookup for diagnostics still finds the trait declaration.
+        for (prefix, tail, scope) in [
+            ("m", "Tr", root_scope),
+            ("self", "Top", root_scope),
+            ("ingot", "Top", root_scope),
+            ("super", "Top", sub_scope),
+        ] {
+            let p_none = path_from_segs(&db, &[(prefix, none), (tail, none)]);
+            let p_empty = path_from_segs(&db, &[(prefix, empty), (tail, none)]);
+            let p_arg = path_from_segs(&db, &[(prefix, one_u8), (tail, none)]);
+            let expected = resolve_valid_trait_path(&db, p_none, scope, assumptions, &cx);
+            assert!(expected.is_some(), "{prefix}::{tail} should resolve");
+            assert_eq!(expected, ordinary_trait(p_none, scope));
+            assert_eq!(
+                resolve_valid_trait_path(&db, p_empty, scope, assumptions, &cx),
+                expected,
+                "{prefix}<>::{tail} must agree with ordinary resolver"
+            );
+            assert_eq!(
+                resolve_valid_trait_path(&db, p_arg, scope, assumptions, &cx),
+                None,
+                "{prefix}<u8>::{tail} must be rejected as an invalid trait path"
+            );
+            assert_eq!(
+                resolve_trait_path_definition(&db, p_arg, scope),
+                expected,
+                "{prefix}<u8>::{tail} must still resolve to its declaration for diagnostics"
+            );
+        }
+
+        // Library root `core` with none, `<>`, `<u8>`.
+        let core_none = path_from_segs(&db, &[("core", none), ("ops", none), ("Add", none)]);
+        let core_empty = path_from_segs(&db, &[("core", empty), ("ops", none), ("Add", none)]);
+        let core_arg = path_from_segs(&db, &[("core", one_u8), ("ops", none), ("Add", none)]);
+        let add_trait = resolve_valid_trait_path(&db, core_none, root_scope, assumptions, &cx);
+        assert!(add_trait.is_some());
+        assert_eq!(
+            resolve_valid_trait_path(&db, core_empty, root_scope, assumptions, &cx),
+            add_trait
+        );
+        assert_eq!(
+            resolve_valid_trait_path(&db, core_arg, root_scope, assumptions, &cx),
+            None
+        );
+        assert_eq!(
+            resolve_trait_path_definition(&db, core_arg, root_scope),
+            add_trait
+        );
+
+        // Paths through a trait must match the ordinary resolver by construction.
+        let trait_self = path_from_segs(&db, &[("Outer", none), ("Self", none)]);
+        assert_eq!(
+            resolve_valid_trait_path(&db, trait_self, root_scope, assumptions, &cx),
+            Some(outer_trait)
+        );
+        assert_eq!(ordinary_trait(trait_self, root_scope), Some(outer_trait));
+
+        let mod_trait_self = path_from_segs(&db, &[("m", none), ("Tr", none), ("Self", none)]);
+        assert_eq!(
+            resolve_valid_trait_path(&db, mod_trait_self, root_scope, assumptions, &cx),
+            Some(m_tr)
+        );
+        assert_eq!(ordinary_trait(mod_trait_self, root_scope), Some(m_tr));
+
+        let double_self = path_from_segs(&db, &[("Outer", none), ("Self", none), ("Self", none)]);
+        assert_eq!(
+            resolve_valid_trait_path(&db, double_self, root_scope, assumptions, &cx),
+            Some(outer_trait)
+        );
+        assert_eq!(ordinary_trait(double_self, root_scope), Some(outer_trait));
+
+        let gen_self_ok = path_from_segs(&db, &[("Gen", one_u8), ("Self", one_u8)]);
+        assert_eq!(
+            resolve_valid_trait_path(&db, gen_self_ok, root_scope, assumptions, &cx),
+            Some(gen_trait)
+        );
+        assert_eq!(ordinary_trait(gen_self_ok, root_scope), Some(gen_trait));
+
+        let gen_self_missing = path_from_segs(&db, &[("Gen", none), ("Self", one_u8)]);
+        assert_eq!(
+            resolve_valid_trait_path(&db, gen_self_missing, root_scope, assumptions, &cx),
+            None
+        );
+        assert_eq!(ordinary_trait(gen_self_missing, root_scope), None);
+
+        let trait_assoc = path_from_segs(&db, &[("Outer", none), ("Assoc", none)]);
+        assert_eq!(
+            resolve_valid_trait_path(&db, trait_assoc, root_scope, assumptions, &cx),
+            None
+        );
+        assert_eq!(ordinary_trait(trait_assoc, root_scope), None);
+
+        // Non-trait non-final segments and bare `Self` are rejected identically.
+        for bad_prefix in ["S", "Outer", "u8"] {
+            let p = path_from_segs(&db, &[(bad_prefix, none), ("Top", none)]);
+            assert_eq!(
+                resolve_valid_trait_path(&db, p, root_scope, assumptions, &cx),
+                None
+            );
+            assert_eq!(ordinary_trait(p, root_scope), None);
+        }
+        assert_eq!(
+            resolve_valid_trait_path(
+                &db,
+                PathId::self_ty(&db, none),
+                root_scope,
+                assumptions,
+                &cx
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_valid_trait_path(
+                &db,
+                PathId::self_ty(&db, none),
+                outer_trait.scope(),
+                assumptions,
+                &cx
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_trait_path_definition(&db, PathId::self_ty(&db, none), outer_trait.scope()),
+            Some(outer_trait)
+        );
+    }
+
+    #[test]
+    fn infer_or_mode_arg_before_cyclic_assoc_binding_does_not_cycle() {
+        for (name, arg, expected_code) in [
+            ("infer_cycle.fe", "_", "3-0094"),
+            ("mode_cycle.fe", "ref", "3-0083"),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            let source = format!(
+                r#"
+trait Tr<T> {{
+    type Out
+}}
+fn caller<X: Tr<{arg}, Out = [u8; {{ helper() }}]>>() {{}}
+const fn helper() -> usize {{
+    let _f = caller<u8>
+    1
+}}
+"#
+            );
+            let file = db.new_stand_alone(name.into(), &source);
+            let (top_mod, _) = db.top_mod(file);
+            let codes: Vec<String> = db
+                .run_on_top_mod(top_mod)
+                .into_iter()
+                .map(|diag| diag.to_complete(&db).error_code.to_string())
+                .collect();
+            assert_eq!(codes, vec![expected_code.to_string()]);
+        }
+    }
+
+    #[test]
+    fn lower_trait_family_builds_canonical_constraint_constructor() {
+        let mut db = HirAnalysisTestDb::default();
+        let source = r#"
+mod m {
+    pub trait HasItems<A> {
+        type First
+        type Second
+    }
+}
+"#;
+        let file = db.new_stand_alone("family_repr.fe".into(), source);
+        let (top_mod, _) = db.top_mod(file);
+        let scope = top_mod.scope();
+        let assumptions = PredicateListId::empty_list(&db);
+
+        let none = GenericArgListId::none(&db);
+        let empty = GenericArgListId::given(&db, vec![]);
+        let u8_ty = path_hir_ty(&db, "u8");
+        let bool_ty = path_hir_ty(&db, "bool");
+        let args_ab = GenericArgListId::given(
+            &db,
+            vec![
+                GenericArg::Type(TypeGenericArg {
+                    ty: Partial::Present(u8_ty),
+                }),
+                mk_assoc(&db, "First", u8_ty),
+                mk_assoc(&db, "Second", bool_ty),
+            ],
+        );
+        let args_ba = GenericArgListId::given(
+            &db,
+            vec![
+                GenericArg::Type(TypeGenericArg {
+                    ty: Partial::Present(u8_ty),
+                }),
+                mk_assoc(&db, "Second", bool_ty),
+                mk_assoc(&db, "First", u8_ty),
+            ],
+        );
+
+        let path_ab = path_from_segs(&db, &[("m", none), ("HasItems", args_ab)]);
+        let path_ba = path_from_segs(&db, &[("m", empty), ("HasItems", args_ba)]);
+        let lower_fam = |path| {
+            lower_hir_ty(
+                &db,
+                TypeId::new(
+                    &db,
+                    TypeKind::TraitFamily(Partial::Present(TraitRefId::new(
+                        &db,
+                        Partial::Present(path),
+                    ))),
+                ),
+                scope,
+                assumptions,
+            )
+        };
+        let fam_ab = lower_fam(path_ab);
+        let fam_ba = lower_fam(path_ba);
+
+        // Order of associated bindings and empty `<>` on `m` produce the same canonical family.
+        assert_eq!(fam_ab, fam_ba);
+        assert!(!fam_ab.has_invalid(&db));
+        assert!(matches!(
+            fam_ab.base_ty(&db).data(&db),
+            TyData::TyBase(TyBase::TraitFamily(_))
+        ));
+        assert_eq!(
+            *fam_ab.kind(&db),
+            Kind::Abs(Box::new((Kind::Star, Kind::Constraint)))
+        );
+        assert!(fam_ab.kind(&db).yields_constraint());
+        assert!(!fam_ab.is_star_kind(&db));
+
+        // Applying the family to a subject yields a Constraint-kinded goal.
+        let subject = TyId::from_hir_prim_ty(&db, HirPrimTy::Uint(HirUintTy::U8));
+        let applied = TyId::app(&db, fam_ab, subject);
+        assert_eq!(*applied.kind(&db), Kind::Constraint);
+        assert!(applied.kind(&db).yields_constraint());
+        assert!(!applied.is_star_kind(&db));
+        assert_eq!(
+            applied.pretty_print(&db),
+            "u8: HasItems<u8, First = u8, Second = bool>"
+        );
+        assert_eq!(subject.kind(&db), &Kind::Star);
+    }
+
+    #[test]
+    fn const_slot_family_uses_typed_const_arrow_kind() {
+        let mut db = HirAnalysisTestDb::default();
+        let source = "trait Fixed<const N: usize> {}\n";
+        let file = db.new_stand_alone("family_const_kind.fe".into(), source);
+        let (top_mod, _) = db.top_mod(file);
+        let fixed = top_mod.all_traits(&db)[0];
+
+        let usize_ty = TyId::from_hir_prim_ty(&db, HirPrimTy::Uint(HirUintTy::Usize));
+        let u8_ty = TyId::from_hir_prim_ty(&db, HirPrimTy::Uint(HirUintTy::U8));
+        let head = TyId::new(
+            &db,
+            TyData::TyBase(TyBase::TraitFamily(FamilyCon::form(
+                &db,
+                fixed,
+                1,
+                Vec::new(),
+            ))),
+        );
+
+        let expected_head_kind = Kind::ConstAbs(Box::new((
+            Some(usize_ty),
+            Kind::Abs(Box::new((Kind::Star, Kind::Constraint))),
+        )));
+        assert_eq!(*head.kind(&db), expected_head_kind);
+        assert!(head.kind(&db).yields_constraint());
+        assert!(!head.is_star_kind(&db));
+        assert_eq!(
+            head.kind(&db).pretty_print(&db),
+            "const usize -> * -> Constraint"
+        );
+        let two_type_slots = Kind::Abs(Box::new((
+            Kind::Star,
+            Kind::Abs(Box::new((Kind::Star, Kind::Constraint))),
+        )));
+        assert!(!two_type_slots.does_match(head.kind(&db)));
+
+        // Applying a matching usize constant produces `* -> Constraint`;
+        // applying a type or a bool constant fails via `TyId::app`'s single rule.
+        let four = TyId::const_ty(&db, ConstTyId::integer(&db, usize_ty, 4usize.into()));
+        let fam = TyId::app(&db, head, four);
+        assert!(!fam.has_invalid(&db));
+        assert_eq!(
+            *fam.kind(&db),
+            Kind::Abs(Box::new((Kind::Star, Kind::Constraint)))
+        );
+
+        let bad_ty = TyId::app(&db, head, u8_ty);
+        assert!(bad_ty.has_invalid(&db));
+        assert_eq!(
+            super::super::ty_error::first_invalid_ty_cause(&db, bad_ty),
+            Some(InvalidCause::ConstTyExpected { expected: usize_ty })
+        );
+
+        let bad_const = TyId::const_ty(&db, ConstTyId::integer(&db, u8_ty, 1usize.into()));
+        let bad_const_app = TyId::app(&db, head, bad_const);
+        assert!(bad_const_app.has_invalid(&db));
+        assert_eq!(
+            super::super::ty_error::first_invalid_ty_cause(&db, bad_const_app),
+            Some(InvalidCause::ConstTyMismatch {
+                expected: usize_ty,
+                given: u8_ty,
+            })
+        );
+    }
 }

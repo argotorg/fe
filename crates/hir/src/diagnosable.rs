@@ -919,12 +919,15 @@ impl<'db> Impl<'db> {
             InherentImplAdmissibility::NotAllowed { ty, is_nominal }
                 if !self.ty_is_ill_formed(db) =>
             {
-                let base = ty.base_ty(db);
+                // A goal is named as written, with its subject.
+                let is_goal = ty.kind(db).yields_constraint();
+                let shown = if is_goal { ty } else { ty.base_ty(db) };
                 out.push(
                     ImplDiag::InherentImplIsNotAllowed {
                         primary: self.span().target_ty().into(),
-                        ty: base.pretty_print(db).to_string(),
+                        ty: shown.pretty_print(db).to_string(),
                         is_nominal,
+                        is_goal,
                     }
                     .into(),
                 );

@@ -20,7 +20,7 @@ use crate::analysis::{
         },
         trait_def::TraitInstId,
         ty_check::{EffectParamOwner, EvaluationStop, RecordLike, RequirementFailure},
-        ty_def::{BorrowKind, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
+        ty_def::{BorrowKind, FamilyCon, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
         ty_lower::collect_generic_params,
     },
 };
@@ -109,11 +109,27 @@ fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId
             TyBase::Prim(_) | TyBase::Func(_) | TyBase::Closure(_) | TyBase::Shape(_) => {
                 ty.pretty_print(db).to_string()
             }
+            TyBase::TraitFamily(family) => family.render(db, &family_path(db, *family), &[]),
         },
         TyData::ConstTy(_) => ty.pretty_print(db).to_string(),
         TyData::Never => "!".to_string(),
         TyData::Invalid(cause) => format!("invalid({})", cause.pretty_print(db)),
     }
+}
+
+/// The path of the trait of `family`, or its name where it has no path.
+fn family_path<'db>(db: &'db dyn SpannedHirAnalysisDb, family: FamilyCon<'db>) -> String {
+    family
+        .trait_(db)
+        .scope()
+        .pretty_path(db)
+        .unwrap_or_else(|| {
+            family
+                .trait_(db)
+                .name(db)
+                .to_opt()
+                .map_or("<missing>".to_string(), |name| name.data(db).clone())
+        })
 }
 
 fn pretty_print_ty_app_for_mismatch<'db>(
@@ -122,6 +138,15 @@ fn pretty_print_ty_app_for_mismatch<'db>(
 ) -> String {
     let (base, args) = ty.decompose_ty_app(db);
     match base.data(db) {
+        // A trait family prints as the goal it stands for, with the trait by
+        // its path.
+        TyData::TyBase(TyBase::TraitFamily(family)) => {
+            let filled: Vec<_> = args
+                .iter()
+                .map(|&arg| pretty_print_ty_for_mismatch(db, arg))
+                .collect();
+            family.render(db, &family_path(db, *family), &filled)
+        }
         TyData::TyBase(TyBase::Prim(PrimTy::BorrowMut)) => {
             let Some(inner) = args.first().copied() else {
                 return "mut <missing>".to_string();
@@ -7027,8 +7052,13 @@ impl DiagnosticVoucher for ImplDiag<'_> {
                 primary,
                 ty,
                 is_nominal,
+                is_goal,
             } => {
-                let msg = if *is_nominal {
+                let msg = if *is_goal {
+                    format!(
+                        "inherent impl is not allowed for `{ty}`, which names a trait requirement"
+                    )
+                } else if *is_nominal {
                     format!("inherent impl is not allowed for foreign type `{ty}`")
                 } else {
                     "inherent impl is not allowed for non nominal type".to_string()

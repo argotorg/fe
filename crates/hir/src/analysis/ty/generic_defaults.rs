@@ -367,22 +367,7 @@ fn check_argument<'db>(
     } else {
         arg.check_const_ty_without_eval(db, expected)?
     };
-    // A tuple type given for a shape lists views: `Fn<(A, B)>` takes `ref A`
-    // and `ref B`.
-    let (base, elems) = arg.decompose_ty_app(db);
-    let arg = if *kind == Kind::Shape
-        && matches!(
-            base.data(db),
-            TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_)))
-        ) {
-        let params: Vec<_> = elems
-            .iter()
-            .map(|&elem| Shape::Access(BorrowKind::Ref, elem))
-            .collect();
-        TyId::params_shape(db, &params)
-    } else {
-        arg
-    };
+    let arg = tuple_as_shape(db, kind, arg);
     if !kind.does_match(arg.kind(db)) {
         return Err(InvalidCause::KindMismatch {
             expected: Some(kind.clone()),
@@ -393,6 +378,30 @@ fn check_argument<'db>(
         return Err(cause);
     }
     Ok(arg)
+}
+
+/// A tuple type given for a shape lists views: `Fn<(A, B)>` takes `ref A` and
+/// `ref B`. Any other argument, and any other kind, is left as it is.
+pub(crate) fn tuple_as_shape<'db>(
+    db: &'db dyn HirAnalysisDb,
+    kind: &Kind<'db>,
+    arg: TyId<'db>,
+) -> TyId<'db> {
+    let (base, elems) = arg.decompose_ty_app(db);
+    if *kind == Kind::Shape
+        && matches!(
+            base.data(db),
+            TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_)))
+        )
+    {
+        let params: Vec<_> = elems
+            .iter()
+            .map(|&elem| Shape::Access(BorrowKind::Ref, elem))
+            .collect();
+        TyId::params_shape(db, &params)
+    } else {
+        arg
+    }
 }
 
 impl<'db> GenericParamTypeSet<'db> {

@@ -995,6 +995,116 @@ pub(crate) fn resolve_trait_path_definition<'db>(
     }
 }
 
+/// Outcome of resolving a trait-position path up to its final segment before
+/// lowering that final segment's generic arguments.
+enum TraitPathHead<'db> {
+    /// All non-final segments resolved (and were observed) and the final
+    /// segment denotes `trait_` (not `Self`), before lowering final-segment
+    /// generic arguments.
+    Trait {
+        trait_: Trait<'db>,
+        nameres: NameRes<'db>,
+        path: PathId<'db>,
+    },
+    /// The path resolved to something other than a trait (including bare
+    /// `Self`), already observed.
+    NonTrait(PathRes<'db>),
+}
+
+/// Resolves `path` written where a trait is expected up to its final segment,
+/// using the exact same non-final segment resolution and tail name lookup as
+/// [`resolve_trait_path_with_observer_and_minter`], stopping right before
+/// lowering the final segment's generic arguments when the target is a trait.
+fn resolve_trait_path_head<'db, F>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    observer: &mut F,
+    lowering_cx: &LoweringContext<'db>,
+) -> PathResolutionResult<'db, TraitPathHead<'db>>
+where
+    F: FnMut(PathId<'db>, &PathRes<'db>),
+{
+    let is_trait = |kind| matches!(kind, NameResKind::Scope(ScopeId::Item(ItemKind::Trait(_))));
+    let definition = resolve_type_path_definition(db, path, scope);
+    if let Some(outer) =
+        definition.and_then(|definition| shadowed_trait(db, path, scope, definition))
+    {
+        let NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) = outer.kind else {
+            unreachable!();
+        };
+        return Ok(TraitPathHead::Trait {
+            trait_,
+            nameres: outer.clone(),
+            path,
+        });
+    }
+
+    let path = match definition {
+        Some(kind) if !is_trait(kind) => PathId::new(
+            db,
+            PathKind::Ident {
+                ident: path.ident(db),
+                generic_args: GenericArgListId::none(db),
+            },
+            path.parent(db),
+        ),
+        _ => path,
+    };
+    let mut obs = |p: PathId<'db>, res: &mut PathRes<'db>, _| {
+        observer(p, res);
+        lowering_cx.record_resolution(p, res);
+    };
+    let parent_res = path
+        .parent(db)
+        .map(|parent| {
+            resolve_path_impl(
+                db,
+                parent,
+                scope,
+                assumptions,
+                false,
+                false,
+                true,
+                &mut obs,
+                lowering_cx,
+            )
+        })
+        .transpose()?;
+    let cx = SegmentResolveCx {
+        scope,
+        assumptions,
+        lowering_cx,
+        resolve_tail_as_value: false,
+        is_tail: true,
+    };
+    let mut head =
+        resolve_segment_inner::<TraitPathHead<'db>>(db, path, parent_res, cx, &mut false, None)?;
+    if let TraitPathHead::NonTrait(res) = &mut head {
+        obs(path, res, false);
+    }
+    Ok(head)
+}
+
+/// Whether `path`, written where a trait is expected in `scope`, denotes a
+/// trait that may be referred to here, answered by construction by the single
+/// [`resolve_trait_path_head`] helper that
+/// [`resolve_trait_path_with_observer_and_minter`] calls, without lowering or
+/// completing the final segment's generic arguments.
+pub(crate) fn resolve_valid_trait_path<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Option<Trait<'db>> {
+    match resolve_trait_path_head(db, path, scope, assumptions, &mut |_, _| {}, lowering_cx) {
+        Ok(TraitPathHead::Trait { trait_, .. }) => Some(trait_),
+        _ => None,
+    }
+}
+
 /// Resolves `path` written where a trait is expected.
 ///
 /// What the path names is looked up before any generic args are lowered
@@ -1017,37 +1127,16 @@ pub(crate) fn resolve_trait_path_with_observer_and_minter<'db, F>(
 where
     F: FnMut(PathId<'db>, &PathRes<'db>),
 {
-    let is_trait = |kind| matches!(kind, NameResKind::Scope(ScopeId::Item(ItemKind::Trait(_))));
-    let definition = resolve_type_path_definition(db, path, scope);
-    if let Some(outer) =
-        definition.and_then(|definition| shadowed_trait(db, path, scope, definition))
-    {
-        let res = resolve_name_res_with_minter(db, outer, path, scope, assumptions, lowering_cx)?;
-        lowering_cx.record_resolution(path, &res);
-        observer(path, &res);
-        return Ok(res);
+    match resolve_trait_path_head(db, path, scope, assumptions, observer, lowering_cx)? {
+        TraitPathHead::Trait { nameres, path, .. } => {
+            let res =
+                resolve_name_res_with_minter(db, &nameres, path, scope, assumptions, lowering_cx)?;
+            observer(path, &res);
+            lowering_cx.record_resolution(path, &res);
+            Ok(res)
+        }
+        TraitPathHead::NonTrait(res) => Ok(res),
     }
-
-    let path = match definition {
-        Some(kind) if !is_trait(kind) => PathId::new(
-            db,
-            PathKind::Ident {
-                ident: path.ident(db),
-                generic_args: GenericArgListId::none(db),
-            },
-            path.parent(db),
-        ),
-        _ => path,
-    };
-    resolve_path_with_observer_and_minter(
-        db,
-        path,
-        scope,
-        assumptions,
-        false,
-        &mut |path, res: &mut PathRes<'db>, _| observer(path, res),
-        lowering_cx,
-    )
 }
 
 /// How a path written where a type is expected chooses between the type and
@@ -1231,7 +1320,7 @@ fn find_written_path<'db, R>(
                 }
             })
         }
-        TypeKind::Never => None,
+        TypeKind::Never | TypeKind::TraitFamily(_) => None,
     }
 }
 
@@ -1358,6 +1447,65 @@ where
     Ok(res)
 }
 
+#[derive(Clone, Copy)]
+struct SegmentResolveCx<'a, 'db> {
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &'a LoweringContext<'db>,
+    resolve_tail_as_value: bool,
+    is_tail: bool,
+}
+
+trait SegmentOutput<'db>: Sized {
+    fn resolved(res: PathRes<'db>) -> Self;
+    fn finish_name_res(
+        db: &'db dyn HirAnalysisDb,
+        res: NameRes<'db>,
+        path: PathId<'db>,
+        cx: SegmentResolveCx<'_, 'db>,
+    ) -> PathResolutionResult<'db, Self>;
+}
+
+impl<'db> SegmentOutput<'db> for PathRes<'db> {
+    fn resolved(res: PathRes<'db>) -> Self {
+        res
+    }
+
+    fn finish_name_res(
+        db: &'db dyn HirAnalysisDb,
+        res: NameRes<'db>,
+        path: PathId<'db>,
+        cx: SegmentResolveCx<'_, 'db>,
+    ) -> PathResolutionResult<'db, Self> {
+        resolve_name_res_with_minter(db, &res, path, cx.scope, cx.assumptions, cx.lowering_cx)
+    }
+}
+
+impl<'db> SegmentOutput<'db> for TraitPathHead<'db> {
+    fn resolved(res: PathRes<'db>) -> Self {
+        TraitPathHead::NonTrait(res)
+    }
+
+    fn finish_name_res(
+        db: &'db dyn HirAnalysisDb,
+        res: NameRes<'db>,
+        path: PathId<'db>,
+        cx: SegmentResolveCx<'_, 'db>,
+    ) -> PathResolutionResult<'db, Self> {
+        if let NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) = res.kind
+            && !path.is_self_ty(db)
+        {
+            return Ok(TraitPathHead::Trait {
+                trait_,
+                nameres: res,
+                path,
+            });
+        }
+        resolve_name_res_with_minter(db, &res, path, cx.scope, cx.assumptions, cx.lowering_cx)
+            .map(TraitPathHead::NonTrait)
+    }
+}
+
 /// Resolves the last segment of `path`, given its parent's resolution. Sets
 /// `decided_by_value` when a branch that only the value namespace takes
 /// decides the outcome; otherwise the outcome is the type namespace's too.
@@ -1374,6 +1522,32 @@ fn resolve_segment<'db>(
     decided_by_value: &mut bool,
     assoc_trait_nameable: Option<&mut bool>,
 ) -> PathResolutionResult<'db, PathRes<'db>> {
+    let cx = SegmentResolveCx {
+        scope,
+        assumptions,
+        lowering_cx,
+        resolve_tail_as_value,
+        is_tail,
+    };
+    resolve_segment_inner::<PathRes<'db>>(db, path, parent_res, cx, decided_by_value, assoc_trait_nameable)
+}
+
+#[inline(never)]
+fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    parent_res: Option<PathRes<'db>>,
+    cx: SegmentResolveCx<'_, 'db>,
+    decided_by_value: &mut bool,
+    assoc_trait_nameable: Option<&mut bool>,
+) -> PathResolutionResult<'db, Out> {
+    let SegmentResolveCx {
+        scope,
+        assumptions,
+        lowering_cx,
+        resolve_tail_as_value,
+        is_tail,
+    } = cx;
     if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
@@ -1450,7 +1624,7 @@ fn resolve_segment<'db>(
         };
 
         let qualified_ty = TyId::qualified_ty(db, trait_inst);
-        return Ok(PathRes::Ty(qualified_ty));
+        return Ok(Out::resolved(PathRes::Ty(qualified_ty)));
     }
 
     let Some(ident) = path.ident(db).to_opt() else {
@@ -1473,10 +1647,12 @@ fn resolve_segment<'db>(
             if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
                 // Associated type projection
                 if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
-                    return Ok(PathRes::Ty(match assoc_at_mode_arg(db, assoc_ty, path) {
-                        Some(res) => res?,
-                        None => assoc_ty,
-                    }));
+                    return Ok(Out::resolved(PathRes::Ty(
+                        match assoc_at_mode_arg(db, assoc_ty, path) {
+                            Some(res) => res?,
+                            None => assoc_ty,
+                        },
+                    )));
                 }
 
                 // Associated function on a specific trait instance
@@ -1485,18 +1661,18 @@ fn resolve_segment<'db>(
                     && let Some(&method) = trait_inst.def(db).method_defs(db).get(&ident)
                 {
                     *decided_by_value = true;
-                    return Ok(PathRes::TraitMethod(*trait_inst, method));
+                    return Ok(Out::resolved(PathRes::TraitMethod(*trait_inst, method)));
                 }
 
                 // Associated const on a specific trait instance
                 if resolve_tail_as_value && trait_inst.def(db).const_(db, ident).is_some() {
                     *decided_by_value = true;
                     reject_generic_args(db, path)?;
-                    return Ok(PathRes::TraitConst(
+                    return Ok(Out::resolved(PathRes::TraitConst(
                         trait_inst.self_ty(db),
                         *trait_inst,
                         ident,
-                    ));
+                    )));
                 }
             }
 
@@ -1515,11 +1691,11 @@ fn resolve_segment<'db>(
                 {
                     // Generic arguments belong on the enum (`E<T>::V`).
                     reject_generic_args(db, path)?;
-                    return Ok(PathRes::EnumVariant(ResolvedVariant {
+                    return Ok(Out::resolved(PathRes::EnumVariant(ResolvedVariant {
                         ty,
                         variant: var,
                         path,
-                    }));
+                    })));
                 }
             }
 
@@ -1533,7 +1709,7 @@ fn resolve_segment<'db>(
                 {
                     *decided_by_value = true;
                     reject_generic_args(db, path)?;
-                    return Ok(PathRes::InherentConst(ty, impl_, ident));
+                    return Ok(Out::resolved(PathRes::InherentConst(ty, impl_, ident)));
                 }
 
                 // Probe impls across both the call-site scope and the receiver type's ingot so
@@ -1542,7 +1718,7 @@ fn resolve_segment<'db>(
                     AssocConstSelection::Found(inst) => {
                         *decided_by_value = true;
                         reject_generic_args(db, path)?;
-                        return Ok(PathRes::TraitConst(ty, inst, ident));
+                        return Ok(Out::resolved(PathRes::TraitConst(ty, inst, ident)));
                     }
                     AssocConstSelection::Ambiguous(traits) => {
                         *decided_by_value = true;
@@ -1576,7 +1752,7 @@ fn resolve_segment<'db>(
                 ) {
                     Ok(cand) => {
                         *decided_by_value = true;
-                        return Ok(PathRes::Method(ty, cand));
+                        return Ok(Out::resolved(PathRes::Method(ty, cand)));
                     }
                     Err(MethodSelectionError::NotFound) => {}
                     Err(err) => {
@@ -1626,7 +1802,7 @@ fn resolve_segment<'db>(
 
             if let Some(assoc_ty) = impl_self_assoc {
                 if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path) {
-                    return Ok(PathRes::Ty(res?));
+                    return Ok(Out::resolved(PathRes::Ty(res?)));
                 }
                 let seg_args = lower_generic_arg_list(
                     db,
@@ -1647,7 +1823,7 @@ fn resolve_segment<'db>(
                         path,
                     ));
                 }
-                return Ok(PathRes::Ty(assoc_ty));
+                return Ok(Out::resolved(PathRes::Ty(assoc_ty)));
             }
 
             // Find raw associated types, then dedup by normalized result here.
@@ -1761,7 +1937,7 @@ fn resolve_segment<'db>(
                     if let Some(assoc_trait_nameable) = assoc_trait_nameable {
                         *assoc_trait_nameable = *nameable;
                     }
-                    return Ok(PathRes::Ty(*original_ty));
+                    return Ok(Out::resolved(PathRes::Ty(*original_ty)));
                 }
                 _ => {
                     // Build candidate list from deduped set for diagnostics
@@ -1799,7 +1975,7 @@ fn resolve_segment<'db>(
                 && let Some(&method) = trait_inst.def(db).method_defs(db).get(&ident)
             {
                 *decided_by_value = true;
-                return Ok(PathRes::TraitMethod(trait_inst, method));
+                return Ok(Out::resolved(PathRes::TraitMethod(trait_inst, method)));
             }
         }
         Some(PathRes::Const(..) | PathRes::Mod(_)) | None => {}
@@ -1827,7 +2003,7 @@ fn resolve_segment<'db>(
             res => res?,
         }
     };
-    resolve_name_res_with_minter(db, &res, path, scope, assumptions, lowering_cx)
+    Out::finish_name_res(db, res, path, cx)
 }
 
 enum AssocConstSelection<'db> {

@@ -69,6 +69,8 @@ pub fn ty_has_drop_glue<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool 
         TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_))) => any(ty.generic_args(db)),
         TyData::TyBase(TyBase::Closure(closure)) => any(closure.captures(db)),
         TyData::TyBase(TyBase::Prim(_) | TyBase::Contract(_) | TyBase::Func(_)) => false,
+        // A goal is no value.
+        TyData::TyBase(TyBase::TraitFamily(_)) => false,
         // A value of a shape not yet known may hold anything, as a type
         // parameter may; the other shape constructors are not value types.
         TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier)) => true,

@@ -1949,6 +1949,8 @@ pub enum ImplDiag<'db> {
         primary: DynLazySpan<'db>,
         ty: String,
         is_nominal: bool,
+        /// The type is a trait family or a goal, written in full in `ty`.
+        is_goal: bool,
     },
 
     TypeNotDefinedInTrait {
