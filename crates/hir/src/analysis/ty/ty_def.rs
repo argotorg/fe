@@ -2992,6 +2992,13 @@ where
             self.db
         }
 
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.has_var(self.db) {
+                return;
+            }
+            walk_ty(self, ty);
+        }
+
         fn visit_var(&mut self, var: &TyVar<'db>) {
             self.vars.insert(var.clone());
         }
@@ -3021,6 +3028,13 @@ where
     impl<'db> TyVisitor<'db> for FreeInferenceKeyCollector<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.has_var(self.db) {
+                return;
+            }
+            walk_ty(self, ty);
         }
 
         fn visit_var(&mut self, var: &TyVar<'db>) {

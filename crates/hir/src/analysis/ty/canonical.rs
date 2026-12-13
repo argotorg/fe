@@ -98,45 +98,55 @@ where
         // query vars would collide with (and be conflated into) a live query
         // var whenever another query var was solved during probing.
         let next_key = query_vars.len() as u32;
-        struct QueryVarTys<'db> {
-            db: &'db dyn HirAnalysisDb,
-            tys: IndexSet<TyId<'db>>,
-        }
-        impl<'db> TyVisitor<'db> for QueryVarTys<'db> {
-            fn db(&self) -> &'db dyn HirAnalysisDb {
-                self.db
+        let subst = if query_vars.is_empty() {
+            FxHashMap::default()
+        } else {
+            struct QueryVarTys<'db> {
+                db: &'db dyn HirAnalysisDb,
+                tys: IndexSet<TyId<'db>>,
             }
-            fn visit_ty(&mut self, ty: TyId<'db>) {
-                match ty.data(self.db) {
-                    TyData::TyVar(_) => {
-                        self.tys.insert(ty);
+            impl<'db> TyVisitor<'db> for QueryVarTys<'db> {
+                fn db(&self) -> &'db dyn HirAnalysisDb {
+                    self.db
+                }
+                fn visit_ty(&mut self, ty: TyId<'db>) {
+                    if !ty.has_var(self.db) {
+                        return;
                     }
-                    TyData::ConstTy(cty) if matches!(cty.data(self.db), ConstTyData::TyVar(..)) => {
-                        self.tys.insert(ty);
-                        walk_ty(self, ty);
+                    match ty.data(self.db) {
+                        TyData::TyVar(_) => {
+                            self.tys.insert(ty);
+                        }
+                        TyData::ConstTy(cty)
+                            if matches!(cty.data(self.db), ConstTyData::TyVar(..)) =>
+                        {
+                            self.tys.insert(ty);
+                            walk_ty(self, ty);
+                        }
+                        _ => walk_ty(self, ty),
                     }
-                    _ => walk_ty(self, ty),
                 }
             }
-        }
-        let mut collector = QueryVarTys {
-            db,
-            tys: IndexSet::default(),
-        };
-        self.value.visit_with(&mut collector);
-        let canonical_vars = collector.tys.into_iter().filter_map(|ty| {
-            let probed = ty.fold_with(db, table);
-            let is_var = match probed.data(db) {
-                TyData::TyVar(_) => true,
-                TyData::ConstTy(cty) => matches!(cty.data(db), ConstTyData::TyVar(..)),
-                _ => false,
+            let mut collector = QueryVarTys {
+                db,
+                tys: IndexSet::default(),
             };
-            is_var.then_some((probed, ty))
-        });
-        let mut canonicalizer = Canonicalizer {
-            subst: canonical_vars.collect(),
-            next_key,
+            self.value.visit_with(&mut collector);
+            collector
+                .tys
+                .into_iter()
+                .filter_map(|ty| {
+                    let probed = ty.fold_with(db, table);
+                    let is_var = match probed.data(db) {
+                        TyData::TyVar(_) => true,
+                        TyData::ConstTy(cty) => matches!(cty.data(db), ConstTyData::TyVar(..)),
+                        _ => false,
+                    };
+                    is_var.then_some((probed, ty))
+                })
+                .collect()
         };
+        let mut canonicalizer = Canonicalizer { subst, next_key };
 
         Solution {
             value: solution.fold_with(db, &mut canonicalizer),

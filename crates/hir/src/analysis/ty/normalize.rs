@@ -4,7 +4,7 @@
 //! to concrete types when possible. This happens before type unification to ensure
 //! that types are in their most resolved form.
 
-use crate::core::hir_def::{IdentId, ImplTrait, scope_graph::ScopeId};
+use crate::core::hir_def::{HirIngot, IdentId, ImplTrait, scope_graph::ScopeId};
 use crate::core::semantic::param_env;
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
@@ -491,10 +491,13 @@ impl<'db> TypeNormalizer<'db> {
         let outcome = if self.state.is_some() {
             self.fold_projection_inner(db, ty)
         } else {
+            // Normalization depends only on the originating ingot, not the
+            // enclosing item or block scope.
+            let ingot_scope = self.scope.ingot(db).root_mod(db).scope();
             let query = ProjectionQuery::new(
                 db,
                 ty,
-                self.scope,
+                ingot_scope,
                 self.assumptions,
                 self.resolve_impls,
                 self.mark_divergent,

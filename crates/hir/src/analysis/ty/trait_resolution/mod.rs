@@ -497,7 +497,7 @@ pub(crate) fn normalize_projection_step<'db>(
         trait_ref: assoc.trait_,
         name: assoc.name,
         mode: assoc.mode,
-        scope,
+        scope: scope.ingot(db).root_mod(db).scope(),
         assumptions,
         resolve_impls,
     };
