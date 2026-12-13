@@ -49,6 +49,41 @@ fn ty_check_standalone(db: &mut HirAnalysisTestDb, fixture: &Fixture) {
 }
 
 #[test]
+fn impl_written_const_argument_mismatches() {
+    let mut db = HirAnalysisTestDb::default();
+    let source = include_str!("../../test_files/impl_written_const_argument_mismatches.fe");
+    let name = "impl_written_const_argument_mismatches.fe";
+    let file = db.new_stand_alone(name.into(), source);
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    let expected: Vec<_> = source
+        .match_indices("Provider<true>")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(diags.len(), 3, "{diags:#?}");
+    for (diag, start) in diags.iter().zip(expected) {
+        assert_eq!(diag.error_code.to_string(), "3-0011");
+        assert_eq!(
+            usize::from(diag.primary_span().unwrap().range.start()),
+            start
+        );
+        assert!(diagnostics_contain(
+            std::slice::from_ref(diag),
+            "expected `usize` type here, but `bool` is given",
+        ));
+    }
+
+    // The same positions with a `usize` argument are valid. A separate
+    // database and file name keep the earlier file contents from being reused.
+    let valid = source.replace("Provider<true>", "Provider<1>");
+    let mut valid_db = HirAnalysisTestDb::default();
+    let file = valid_db.new_stand_alone("impl_written_const_argument_valid.fe".into(), &valid);
+    let (top_mod, _) = valid_db.top_mod(file);
+    let diags = diagnostics_for(&valid_db, top_mod);
+    assert!(diags.is_empty(), "{diags:#?}");
+}
+
+#[test]
 fn never_type_is_not_type_applicable() {
     let db = HirAnalysisTestDb::default();
     let never = TyId::never(&db);

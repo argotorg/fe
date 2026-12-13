@@ -1437,8 +1437,7 @@ pub(crate) enum ConstBodyFailure<'db> {
     /// `check_body_requirements`); a named constant's declaration reports
     /// them in any case.
     AtPosition(InvalidCause<'db>),
-    /// Another check owns the failure: a trait impl's conformance check
-    /// reports its mismatched constants.
+    /// The trait impl's associated const value check reports this mismatch.
     Elsewhere,
 }
 
@@ -1454,7 +1453,11 @@ pub(crate) fn const_body_failure<'db>(
         }) => Some((*expected, *given)),
         _ => None,
     }) {
-        if matches!(body.scope().parent_item(db), Some(ItemKind::ImplTrait(_))) {
+        if let Some(ItemKind::ImplTrait(impl_trait)) = body.scope().parent_item(db)
+            && impl_trait
+                .assoc_consts(db)
+                .any(|assoc_const| assoc_const.value_body(db) == Some(body))
+        {
             return ConstBodyFailure::Elsewhere;
         }
         return ConstBodyFailure::AtType(InvalidCause::ConstTyMismatch { expected, given });
