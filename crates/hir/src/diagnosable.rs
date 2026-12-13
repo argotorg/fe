@@ -869,11 +869,14 @@ impl<'db> Trait<'db> {
     /// Diagnostics for duplicate member names declared within this trait.
     pub fn diags_duplicate_members(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         let mut diags = Vec::new();
-        diags_duplicate_names(
-            self.assoc_types(db)
-                .filter_map(|t| t.name(db).map(|n| (n, t.span().name().into()))),
-            &mut diags,
-        );
+        for is_shape in [false, true] {
+            diags_duplicate_names(
+                self.assoc_types(db)
+                    .filter(|t| t.is_shape(db) == is_shape)
+                    .filter_map(|t| t.name(db).map(|n| (n, t.span().name().into()))),
+                &mut diags,
+            );
+        }
         diags_duplicate_names(
             self.assoc_consts(db)
                 .filter_map(|c| c.name(db).map(|n| (n, c.span().name().into())))
@@ -1417,14 +1420,20 @@ impl<'db> ImplTrait<'db> {
     /// `diags_method_conformance`, which accounts for `mut?` dual bodies).
     pub fn diags_duplicate_members(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
         let mut diags = Vec::new();
-        diags_duplicate_names(
-            self.types(db).iter().enumerate().filter_map(|(idx, t)| {
-                t.name
-                    .to_opt()
-                    .map(|n| (n, self.span().associated_type(idx).name().into()))
-            }),
-            &mut diags,
-        );
+        // The result is the second argument in the callable syntax's span.
+        let header_output = self.callable_output_conflicts(db).then(|| {
+            let args = self.span().trait_ref().path().segment(0).generic_args();
+            let result = args.arg(1).into_assoc_type_arg().ty();
+            (ty::closure::out_ident(db), result.into())
+        });
+        for is_shape in [false, true] {
+            let body_types = self.types(db).iter().enumerate().filter_map(|(idx, t)| {
+                let name = t.name.to_opt().filter(|_| t.is_shape == is_shape)?;
+                Some((name, self.span().associated_type(idx).name().into()))
+            });
+            let header = header_output.iter().filter(|_| !is_shape).cloned();
+            diags_duplicate_names(header.chain(body_types), &mut diags);
+        }
         diags_duplicate_names(
             self.assoc_consts(db)
                 .filter_map(|c| c.name(db).map(|n| (n, c.span().name().into()))),

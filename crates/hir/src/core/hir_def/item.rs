@@ -1453,6 +1453,10 @@ pub struct ImplTrait<'db> {
     #[returns(copy)]
     pub(in crate::core) where_clause: WhereClauseId<'db>,
     pub(crate) types: Vec<AssocTyDef<'db>>,
+    /// A written callable result has a second definition in the impl body.
+    #[tracked]
+    #[returns(copy)]
+    pub(crate) callable_output_conflicts: bool,
     pub(in crate::core) consts: Vec<AssocConstDef<'db>>,
     /// The effect rows: `uses E` in a trait, `uses E = ..` in an
     /// implementation.
