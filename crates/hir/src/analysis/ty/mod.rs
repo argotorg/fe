@@ -18,10 +18,9 @@ use smallvec1::SmallVec;
 use trait_def::impls_for_trait_def;
 use trait_resolution::constraint::super_trait_cycle;
 use ty_def::{BorrowKind, InvalidCause, TyData, TyId};
-use ty_lower::{collect_generic_params, lower_hir_ty, lower_type_alias};
+use ty_lower::{lower_hir_ty, lower_type_alias};
 
 use crate::analysis::name_resolution::{PathRes, resolve_path};
-use crate::analysis::semantic::ConstUsePolicy;
 use crate::analysis::{
     HirAnalysisDb, analysis_pass::ModuleAnalysisPass, diagnostics::DiagnosticVoucher,
 };
@@ -690,25 +689,12 @@ impl ModuleAnalysisPass for BodyAnalysisPass {
             // Consts on generic impls have legitimately parametric values
             // (e.g. `256 / BITS`), validated per instantiation; only flag a
             // non-evaluable body, not a type-level result.
-            let policy = if collect_generic_params(db, impl_.into())
-                .params(db)
-                .is_empty()
+            for ty_check::DeclarationEvaluation {
+                body,
+                expected: expected_ty,
+                policy,
+            } in ty_check::inherent_impl_const_bodies(db, impl_)
             {
-                ConstUsePolicy::RequireValue
-            } else {
-                ConstUsePolicy::AllowDependent
-            };
-            for c in impl_.assoc_consts(db) {
-                let (Some(body), Some(expected_ty)) = (c.value_body(db), c.ty(db)) else {
-                    continue;
-                };
-                let expected_ty = if c.hir_ty(db).is_some_and(|hir_ty| {
-                    ty_check::written_type_bounds(db, impl_.into()).is_ill_formed(hir_ty)
-                }) {
-                    TyId::invalid(db, InvalidCause::Other)
-                } else {
-                    expected_ty
-                };
                 let (body_diags, _) = ty_check::check_anon_const_body(db, body, expected_ty);
                 diags.extend(body_diags.iter().map(|diag| diag.to_voucher()));
                 // CTFE-validate the value, but only when it type-checks cleanly

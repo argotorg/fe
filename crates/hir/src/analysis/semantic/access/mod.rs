@@ -54,8 +54,11 @@ use crate::{
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
             drop_glue::{adt_drop_impl, ty_has_drop_glue},
             provider::AddressSpace,
-            ty_check::{BodyOwner, ReturnProjectionStep, written_type_consts},
-            ty_def::{TyData, TyId},
+            ty_check::{
+                BodyOwner, ReturnProjectionStep, declaration_const_evaluations,
+                declaration_evaluation_evidence, written_type_consts,
+            },
+            ty_def::TyData,
         },
     },
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
@@ -428,24 +431,14 @@ fn collect_semantic_access_with_blocked<'db>(
             ItemKind::Func(func) => owners.extend(BodyOwner::func_bodies(db, *func)),
             ItemKind::Const(const_) => owners.push(BodyOwner::Const(*const_)),
             ItemKind::Contract(contract) => owners.extend(contract_bodies(db, *contract)),
-            // A static assertion and the value of an associated constant of
-            // an inherent impl are evaluated where they are declared.
-            ItemKind::StaticAssert(assert_) => owners.push(BodyOwner::AnonConstBody {
-                body: assert_.condition(db),
-                expected: TyId::bool(db),
-            }),
-            ItemKind::Impl(impl_) => owners.extend(impl_.assoc_consts(db).filter_map(|c| {
-                Some(BodyOwner::AnonConstBody {
-                    body: c.value_body(db)?,
-                    expected: c.ty(db)?,
-                })
-            })),
             ItemKind::Mod(_)
             | ItemKind::Struct(_)
             | ItemKind::Enum(_)
             | ItemKind::Trait(_)
+            | ItemKind::Impl(_)
             | ItemKind::ImplTrait(_)
             | ItemKind::TypeAlias(_)
+            | ItemKind::StaticAssert(_)
             | ItemKind::Use(_)
             | ItemKind::TopMod(_)
             | ItemKind::Body(_) => {}
@@ -499,15 +492,30 @@ fn collect_semantic_access_with_blocked<'db>(
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
-    // The constants written in the types that the module's own types and
-    // impls declare are evaluated where they are declared. (A function's, a
-    // constant's and a contract's are judged with their bodies.)
+    // What the checks of the module's own declarations evaluate is judged where
+    // the declaration is: the values of constants, assertions, defaults and
+    // slots (`declaration_const_evaluations`), and the constants written in the
+    // types that its types and impls declare. (A function's body and signature
+    // are judged with the function.)
     if let Some(trust) = &trust {
         for &item in top_mod
             .all_items(db)
             .iter()
             .filter(|item| item.top_mod(db) == top_mod)
         {
+            for evaluation in declaration_const_evaluations(db, item) {
+                diags.extend(
+                    trust
+                        .judge_evidence(
+                            db,
+                            declaration_evaluation_evidence(db, evaluation),
+                            SemanticDiagnosticSpan::Item(item),
+                            &mut seen_untrusted,
+                        )
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
+            }
             if !matches!(
                 item,
                 ItemKind::Struct(_)

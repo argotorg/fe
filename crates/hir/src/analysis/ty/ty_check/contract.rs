@@ -919,6 +919,16 @@ pub(crate) fn contract_field_slot<'db>(
     }
 }
 
+/// The `#[slot(e)]` arguments of `contract`'s fields.
+pub(crate) fn contract_slot_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    contract: Contract<'db>,
+) -> impl Iterator<Item = Body<'db>> + 'db {
+    FieldParent::Contract(contract)
+        .fields(db)
+        .filter_map(|field| field.slot(db))
+}
+
 /// Reports the `#[slot(e)]` arguments of `contract`'s fields that are not
 /// constant `u256`s.
 #[salsa::tracked]
@@ -926,9 +936,7 @@ pub fn check_contract_field_slots<'db>(
     db: &'db dyn HirAnalysisDb,
     contract: Contract<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    FieldParent::Contract(contract)
-        .fields(db)
-        .filter_map(|field| field.slot(db))
+    contract_slot_bodies(db, contract)
         .flat_map(|body| contract_field_slot(db, body).err().unwrap_or_default())
         .collect()
 }

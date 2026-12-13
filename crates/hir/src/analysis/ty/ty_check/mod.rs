@@ -24,7 +24,9 @@ pub use self::contract::{
     check_contract_recv_arm_body, check_contract_recv_block, check_contract_recv_blocks,
     recv_arm_resolution, recv_msg,
 };
-pub(crate) use self::contract::{contract_field_slot, eval_msg_variant_selector};
+pub(crate) use self::contract::{
+    contract_field_slot, contract_slot_bodies, eval_msg_variant_selector,
+};
 pub(crate) use self::env::{func_declared_bounds, func_signature};
 pub use self::path::RecordLike;
 use crate::analysis::name_resolution::{ResolvedVariant, is_scope_visible_from};
@@ -283,11 +285,26 @@ pub fn check_anon_const_body<'db>(
 /// doesn't cascade; consts not declared in the trait fall back to their own
 /// header type. Header-vs-trait conformance itself is reported by the
 /// `ImplTrait` item diagnostics.
-#[salsa::tracked]
-pub fn check_impl_trait_const_bodies<'db>(
+/// The value bodies of an `impl Trait` block's associated consts, each with
+/// the type its declaration checks it against, and how those values are used.
+/// `None` for an implementation whose constants no declaration check
+/// evaluates.
+struct ImplTraitConsts<'db> {
+    generated_origin: Option<&'static str>,
+    policy: ConstUsePolicy,
+    bodies: Vec<ImplTraitConstBody<'db>>,
+}
+
+struct ImplTraitConstBody<'db> {
+    name: String,
+    body: Body<'db>,
+    expected: TyId<'db>,
+}
+
+fn impl_trait_const_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
-) -> Vec<FuncBodyDiag<'db>> {
+) -> Option<ImplTraitConsts<'db>> {
     let generated_origin = match impl_trait.origin(db) {
         crate::span::HirOrigin::Raw(_) => None,
         crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Event(_)) => {
@@ -299,11 +316,9 @@ pub fn check_impl_trait_const_bodies<'db>(
         crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::AbiStruct(_)) => {
             Some("generated `#[abi]` implementation")
         }
-        _ => return Vec::new(),
+        _ => return None,
     };
-    let Some(implementor) = lower_impl_trait(db, impl_trait) else {
-        return Vec::new();
-    };
+    let implementor = lower_impl_trait(db, impl_trait)?;
     let trait_hir = implementor.trait_def(db);
     let trait_args = implementor.trait_(db).args(db);
     let policy = if generated_origin.is_some() {
@@ -313,8 +328,7 @@ pub fn check_impl_trait_const_bodies<'db>(
         // Reached body failures still report under AllowDependent.
         ConstUsePolicy::AllowDependent
     };
-
-    let mut diags = Vec::new();
+    let mut bodies = Vec::new();
     for impl_const in impl_trait.assoc_consts(db) {
         let Some(body) = impl_const.value_body(db) else {
             continue;
@@ -322,7 +336,7 @@ pub fn check_impl_trait_const_bodies<'db>(
         let trait_const = impl_const
             .name(db)
             .and_then(|name| trait_hir.const_(db, name));
-        let expected_ty = if let Some(trait_const) = trait_const {
+        let expected = if let Some(trait_const) = trait_const {
             if trait_const.hir_ty(db).is_some_and(|hir_ty| {
                 written_type_bounds(db, trait_hir.into()).is_ill_formed(hir_ty)
             }) {
@@ -342,31 +356,66 @@ pub fn check_impl_trait_const_bodies<'db>(
         } else {
             continue;
         };
-        let body_diags = &check_anon_const_body(db, body, expected_ty).0;
-        if generated_origin.is_none() {
+        bodies.push(ImplTraitConstBody {
+            name: impl_const.name(db).map_or_else(
+                || "<associated const>".to_string(),
+                |name| name.data(db).clone(),
+            ),
+            body,
+            expected,
+        });
+    }
+    Some(ImplTraitConsts {
+        generated_origin,
+        policy,
+        bodies,
+    })
+}
+
+/// Type-checks the value bodies of an `impl Trait` block's associated consts.
+/// Bodies are checked against the trait's declared type for the const
+/// (instantiated with the impl's trait args) so a wrong impl-side header
+/// doesn't cascade; consts not declared in the trait fall back to their own
+/// header type. Header-vs-trait conformance itself is reported by the
+/// `ImplTrait` item diagnostics.
+#[salsa::tracked]
+pub fn check_impl_trait_const_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let Some(consts) = impl_trait_const_bodies(db, impl_trait) else {
+        return Vec::new();
+    };
+    let mut diags = Vec::new();
+    for impl_const in consts.bodies {
+        let body_diags = &check_anon_const_body(db, impl_const.body, impl_const.expected).0;
+        if consts.generated_origin.is_none() {
             diags.extend(body_diags.iter().cloned());
         }
         if body_diags.is_empty() {
-            let context = generated_origin.map(|origin| ConstDiagContext {
-                const_name: impl_const.name(db).map_or_else(
-                    || "<associated const>".to_string(),
-                    |name| name.data(db).clone(),
-                ),
+            let context = consts.generated_origin.map(|origin| ConstDiagContext {
+                const_name: impl_const.name.clone(),
                 origin: origin.to_string(),
             });
             diags.extend(
-                const_body_ctfe_diags_with_context(db, body, expected_ty, policy, context)
-                    .into_iter()
-                    .filter(|diag| {
-                        // ImplTrait::diags_assoc_const_evaluability owns the
-                        // dedicated cycle diagnostic for these declarations.
-                        !matches!(
-                            diag,
-                            FuncBodyDiag::Ty(TyDiagCollection::Ty(
-                                TyLowerDiag::ConstEvalRecursiveConst(_)
-                            ))
-                        )
-                    }),
+                const_body_ctfe_diags_with_context(
+                    db,
+                    impl_const.body,
+                    impl_const.expected,
+                    consts.policy,
+                    context,
+                )
+                .into_iter()
+                .filter(|diag| {
+                    // ImplTrait::diags_assoc_const_evaluability owns the
+                    // dedicated cycle diagnostic for these declarations.
+                    !matches!(
+                        diag,
+                        FuncBodyDiag::Ty(TyDiagCollection::Ty(
+                            TyLowerDiag::ConstEvalRecursiveConst(_)
+                        ))
+                    )
+                }),
             );
         }
     }
@@ -377,16 +426,23 @@ pub fn check_impl_trait_const_bodies<'db>(
 /// against their declared types. Nothing else checks these: impls that don't
 /// override a default only force its evaluation transitively, and a trait
 /// with no concrete impl never checks it at all.
-#[salsa::tracked]
-pub fn check_trait_const_default_bodies<'db>(
+/// The default value body of a trait's associated const, with the type its
+/// declaration checks it against.
+struct TraitConstDefault<'db> {
+    body: Body<'db>,
+    expected: TyId<'db>,
+    /// The declared type mentions `Self` or a generic parameter.
+    has_param: bool,
+}
+
+fn trait_const_default_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: Trait<'db>,
-) -> Vec<FuncBodyDiag<'db>> {
+) -> Vec<TraitConstDefault<'db>> {
     if !matches!(trait_.origin(db), crate::span::HirOrigin::Raw(_)) {
         return Vec::new();
     }
-
-    let mut diags = Vec::new();
+    let mut defaults = Vec::new();
     for trait_const in trait_.assoc_consts(db) {
         let Some(body) = trait_const.default_body(db) else {
             continue;
@@ -398,7 +454,7 @@ pub fn check_trait_const_default_bodies<'db>(
         if flags.contains(TyFlags::HAS_INVALID) {
             continue;
         }
-        let expected_ty = if trait_const
+        let expected = if trait_const
             .hir_ty(db)
             .is_some_and(|hir_ty| written_type_bounds(db, trait_.into()).is_ill_formed(hir_ty))
         {
@@ -406,8 +462,24 @@ pub fn check_trait_const_default_bodies<'db>(
         } else {
             expected_ty
         };
-        let body_diags = &check_anon_const_body(db, body, expected_ty).0;
-        if flags.contains(TyFlags::HAS_PARAM) {
+        defaults.push(TraitConstDefault {
+            body,
+            expected,
+            has_param: flags.contains(TyFlags::HAS_PARAM),
+        });
+    }
+    defaults
+}
+
+#[salsa::tracked]
+pub fn check_trait_const_default_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let mut diags = Vec::new();
+    for default in trait_const_default_bodies(db, trait_) {
+        let body_diags = &check_anon_const_body(db, default.body, default.expected).0;
+        if default.has_param {
             // A declared type mentioning `Self` or generic params (`const C:
             // T = 1`) types the default per instantiation: impl overrides are
             // checked with the impl's bindings, and an inherited default that
@@ -427,8 +499,8 @@ pub fn check_trait_const_default_bodies<'db>(
         if body_diags.is_empty() {
             diags.extend(const_body_ctfe_diags(
                 db,
-                body,
-                expected_ty,
+                default.body,
+                default.expected,
                 ConstUsePolicy::AllowDependent,
             ));
         }
@@ -1307,26 +1379,214 @@ pub(crate) fn inference_met_lowering_cycle<'db>(
 /// recursive const definition would be an unrecoverable salsa cycle through
 /// body checking instead of converging to a `RecursiveConst` error in the
 /// eval queries.
-#[salsa::tracked]
-pub fn check_const_value<'db>(
+fn const_value_evaluation<'db>(
     db: &'db dyn HirAnalysisDb,
     const_: Const<'db>,
-) -> Vec<FuncBodyDiag<'db>> {
+) -> Option<DeclarationEvaluation<'db>> {
     if !check_const_body(db, const_).0.is_empty() {
-        return Vec::new();
+        return None;
     }
-    let Some(body) = const_.body(db).to_opt() else {
-        return Vec::new();
-    };
+    let body = const_.body(db).to_opt()?;
     if const_.ty(db).has_invalid(db)
         || const_
             .hir_ty(db)
             .is_some_and(|hir_ty| written_type_bounds(db, const_.into()).is_ill_formed(hir_ty))
     {
-        return Vec::new();
+        return None;
     }
+    Some(DeclarationEvaluation {
+        body,
+        expected: const_.ty(db),
+        policy: ConstUsePolicy::RequireValue,
+    })
+}
 
-    const_body_ctfe_diags(db, body, const_.ty(db), ConstUsePolicy::RequireValue)
+#[salsa::tracked]
+pub fn check_const_value<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    const_value_evaluation(db, const_)
+        .map(|evaluation| {
+            const_body_ctfe_diags(db, evaluation.body, evaluation.expected, evaluation.policy)
+        })
+        .unwrap_or_default()
+}
+
+/// A body that the check of a declaration evaluates, with the type it is
+/// checked against and how its value is used.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeclarationEvaluation<'db> {
+    pub(crate) body: Body<'db>,
+    pub(crate) expected: TyId<'db>,
+    pub(crate) policy: ConstUsePolicy,
+}
+
+/// The value bodies of the associated constants of an inherent impl, each
+/// with the type its declaration checks it against, and how they are used: a
+/// generic impl's values are parametric and evaluated per instantiation.
+pub(crate) fn inherent_impl_const_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: crate::hir_def::Impl<'db>,
+) -> Vec<DeclarationEvaluation<'db>> {
+    let policy = if collect_generic_params(db, impl_.into())
+        .params(db)
+        .is_empty()
+    {
+        ConstUsePolicy::RequireValue
+    } else {
+        ConstUsePolicy::AllowDependent
+    };
+    impl_
+        .assoc_consts(db)
+        .filter_map(|c| {
+            let (Some(body), Some(expected)) = (c.value_body(db), c.ty(db)) else {
+                return None;
+            };
+            let expected = if c
+                .hir_ty(db)
+                .is_some_and(|hir_ty| written_type_bounds(db, impl_.into()).is_ill_formed(hir_ty))
+            {
+                TyId::invalid(db, InvalidCause::Other)
+            } else {
+                expected
+            };
+            Some(DeclarationEvaluation {
+                body,
+                expected,
+                policy,
+            })
+        })
+        .collect()
+}
+
+/// The bodies that the check of `item`'s declaration evaluates at compile
+/// time, each with the type it is checked against and how its value is used:
+/// the value of a constant, the condition of a static assertion, the values
+/// of associated constants (the defaults of a trait, the values in impls),
+/// the bodies of generic defaults and of a contract's `#[slot]` arguments.
+/// This is the one list that the diagnostic passes and the unsafe trust check
+/// both read, so what the check evaluates is what is judged.
+pub(crate) fn declaration_const_evaluations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<DeclarationEvaluation<'db>> {
+    let well_typed = |evaluation: &DeclarationEvaluation<'db>| {
+        check_anon_const_body(db, evaluation.body, evaluation.expected)
+            .0
+            .is_empty()
+    };
+    let mut found = Vec::new();
+    match item {
+        ItemKind::Const(const_) => found.extend(const_value_evaluation(db, const_)),
+        ItemKind::StaticAssert(assert_) => {
+            let evaluation = DeclarationEvaluation {
+                body: assert_.condition(db),
+                expected: TyId::bool(db),
+                policy: ConstUsePolicy::RequireValue,
+            };
+            let diags = &check_anon_const_body(db, evaluation.body, evaluation.expected).0;
+            if diags_allow_evaluation(db, diags) {
+                found.push(evaluation);
+            }
+        }
+        ItemKind::Impl(impl_) => found.extend(
+            inherent_impl_const_bodies(db, impl_)
+                .into_iter()
+                .filter(|evaluation| well_typed(evaluation)),
+        ),
+        ItemKind::ImplTrait(impl_trait) => {
+            if let Some(consts) = impl_trait_const_bodies(db, impl_trait) {
+                found.extend(
+                    consts
+                        .bodies
+                        .into_iter()
+                        .map(|c| DeclarationEvaluation {
+                            body: c.body,
+                            expected: c.expected,
+                            policy: consts.policy,
+                        })
+                        .filter(|evaluation| well_typed(evaluation)),
+                );
+            }
+        }
+        ItemKind::Trait(trait_) => found.extend(
+            trait_const_default_bodies(db, trait_)
+                .into_iter()
+                .map(|default| DeclarationEvaluation {
+                    body: default.body,
+                    expected: default.expected,
+                    policy: ConstUsePolicy::AllowDependent,
+                })
+                .filter(|evaluation| well_typed(evaluation)),
+        ),
+        ItemKind::Contract(contract) => found.extend(
+            contract_slot_bodies(db, contract)
+                .map(|body| DeclarationEvaluation {
+                    body,
+                    expected: TyId::u256(db),
+                    policy: ConstUsePolicy::RequireValue,
+                })
+                .filter(|evaluation| well_typed(evaluation)),
+        ),
+        _ => {}
+    }
+    if let Some(owner) = GenericParamOwner::from_item_opt(item) {
+        for view in owner.params(db) {
+            found.extend(
+                check_generic_default_body_types(db, owner, view.idx)
+                    .into_iter()
+                    .filter(|checked| checked.ctfe_ready)
+                    .map(|checked| DeclarationEvaluation {
+                        body: checked.body,
+                        expected: checked.expected,
+                        policy: ConstUsePolicy::AllowDependent,
+                    }),
+            );
+        }
+    }
+    found
+}
+
+/// The evidence of the evaluation that `evaluation`'s declaration check
+/// makes: the evaluation of `const_body_ctfe_diags`, which is cached, so this
+/// reads what the diagnostic pass computed. Only an evaluation that finished
+/// counts.
+pub(crate) fn declaration_evaluation_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    evaluation: DeclarationEvaluation<'db>,
+) -> PackageEvidence<'db> {
+    let owner = BodyOwner::AnonConstBody {
+        body: evaluation.body,
+        expected: evaluation.expected,
+    };
+    match evaluation.policy {
+        ConstUsePolicy::RequireValue => {
+            let evaluated = eval_body_owner_const(db, owner, GenericSubst::none(db));
+            if matches!(evaluated.outcome, EvalOutcome::Ready(_)) {
+                evaluated.evidence
+            } else {
+                PackageEvidence::default()
+            }
+        }
+        ConstUsePolicy::AllowDependent | ConstUsePolicy::OptionalFold => {
+            let key = SemanticInstanceKey::of(
+                db,
+                owner,
+                GenericSubst::none(db),
+                EffectProviderSubst::empty(db),
+                ImplEnv::empty(db, owner.scope()),
+                EvidenceList::none(db),
+            );
+            let request = const_computation_for_instance(db, key, Vec::new());
+            let described = describe_const_computation(db, request, CtfeConfig::default());
+            if matches!(described.outcome, EvalOutcome::Ready(_)) {
+                described.evidence
+            } else {
+                PackageEvidence::default()
+            }
+        }
+    }
 }
 
 /// CTFE-validates an anonymous const body (a top-level `const` initializer or
