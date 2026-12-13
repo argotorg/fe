@@ -282,7 +282,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     mut unify_arg: impl FnMut(&mut TyChecker<'db>, usize, TyId<'db>, &mut TyId<'db>) -> bool,
 ) -> Result<(), CallGenericArgUnifyError<'db>> {
     let db = tc.db;
-    let lowering_cx = LoweringContext::new();
+    let lowering_cx = LoweringContext::new().recording_resolutions();
     let offset = callable.callable_def.offset_to_explicit_params_position(db);
     let explicit_arg_count = callable.generic_args.len() - offset;
     let given = args.data(db);
@@ -308,6 +308,10 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
                 _ => lowered,
             })
             .collect();
+    // The constants written as arguments run when they are evaluated.
+    for written in lowering_cx.recorded_consts() {
+        tc.env.record_path_const(written);
+    }
     let completed_args = match callable.callable_def {
         CallableDef::Func(func) => {
             let param_set = collect_generic_params(db, func.into());

@@ -34,7 +34,7 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
+            PackageEvidence, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
             SemanticInstance, SemanticInstanceKey, contract_init_decode_key,
             core_method_callee_key,
             diagnostics::{
@@ -54,18 +54,20 @@ use crate::{
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
             drop_glue::{adt_drop_impl, ty_has_drop_glue},
             provider::AddressSpace,
-            ty_check::{BodyOwner, ReturnProjectionStep},
+            ty_check::{BodyOwner, ReturnProjectionStep, written_type_consts},
+            ty_def::{TyData, TyId},
         },
     },
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
-pub use self::trust::TrustSite;
-pub(crate) use self::trust::{instance_impl_reliance, unsafe_entry_site};
+use self::trust::is_evaluated;
+pub use self::trust::{TrustSite, UntrustedUnsafeUse};
+pub(crate) use self::trust::{instance_ctfe_evidence, instance_impl_reliance, unsafe_entry_site};
 use self::{
     check::{access_components, drop_components},
     place::Step,
-    trust::{UnsafeTrust, UntrustedUnsafeUse},
+    trust::UnsafeTrust,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
@@ -426,14 +428,24 @@ fn collect_semantic_access_with_blocked<'db>(
             ItemKind::Func(func) => owners.extend(BodyOwner::func_bodies(db, *func)),
             ItemKind::Const(const_) => owners.push(BodyOwner::Const(*const_)),
             ItemKind::Contract(contract) => owners.extend(contract_bodies(db, *contract)),
+            // A static assertion and the value of an associated constant of
+            // an inherent impl are evaluated where they are declared.
+            ItemKind::StaticAssert(assert_) => owners.push(BodyOwner::AnonConstBody {
+                body: assert_.condition(db),
+                expected: TyId::bool(db),
+            }),
+            ItemKind::Impl(impl_) => owners.extend(impl_.assoc_consts(db).filter_map(|c| {
+                Some(BodyOwner::AnonConstBody {
+                    body: c.value_body(db)?,
+                    expected: c.ty(db)?,
+                })
+            })),
             ItemKind::Mod(_)
             | ItemKind::Struct(_)
             | ItemKind::Enum(_)
             | ItemKind::Trait(_)
-            | ItemKind::Impl(_)
             | ItemKind::ImplTrait(_)
             | ItemKind::TypeAlias(_)
-            | ItemKind::StaticAssert(_)
             | ItemKind::Use(_)
             | ItemKind::TopMod(_)
             | ItemKind::Body(_) => {}
@@ -478,6 +490,48 @@ fn collect_semantic_access_with_blocked<'db>(
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
+    // The constants written in the types that the module's own types and
+    // impls declare are evaluated where they are declared. (A function's, a
+    // constant's and a contract's are judged with their bodies.)
+    if let Some(trust) = &trust {
+        for &item in top_mod
+            .all_items(db)
+            .iter()
+            .filter(|item| item.top_mod(db) == top_mod)
+        {
+            if !matches!(
+                item,
+                ItemKind::Struct(_)
+                    | ItemKind::Enum(_)
+                    | ItemKind::TypeAlias(_)
+                    | ItemKind::Trait(_)
+                    | ItemKind::Impl(_)
+                    | ItemKind::ImplTrait(_)
+            ) {
+                continue;
+            }
+            for written in written_type_consts(db, item) {
+                let TyData::ConstTy(const_ty) = written.data(db) else {
+                    continue;
+                };
+                let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
+                if !is_evaluated(db, evaluated.value) {
+                    continue;
+                }
+                diags.extend(
+                    trust
+                        .judge_evidence(
+                            db,
+                            evaluated.evidence,
+                            SemanticDiagnosticSpan::Item(item),
+                            &mut seen_untrusted,
+                        )
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
+            }
+        }
+    }
     while let Some((instance, call)) = pending.pop_front() {
         if !seen.insert(instance) {
             continue;
@@ -500,6 +554,21 @@ fn collect_semantic_access_with_blocked<'db>(
                         }));
                     }
                 }
+            }
+        }
+        // The constants it names run at compile time, wherever its code
+        // runs: what they used is judged here, at the place that names them.
+        if let Some(trust) = &trust {
+            for &(origin, evidence) in instance_ctfe_evidence(db, instance) {
+                let requesting = call
+                    .clone()
+                    .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
+                diags.extend(
+                    trust
+                        .judge_evidence(db, evidence, requesting, &mut seen_untrusted)
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
             }
         }
         match body_check(db, instance) {
@@ -628,8 +697,6 @@ fn contract_bodies<'db>(
 ///   into lanes, its codec's `get` and `set`;
 /// - for each value it drops, the `Drop::drop` of each part of it whose
 ///   type implements `Drop`;
-/// - for each constant it names, the constant's body, which compile-time
-///   evaluation runs;
 /// - for each `panic_with_value` or `panic_unwrap_err` of a concrete
 ///   payload, the function that reverts with it (a generic payload's is
 ///   found in each concrete instance);
@@ -658,20 +725,7 @@ fn generated_callees<'db>(
     let owner = instance.key(db).owner(db);
     let scope = owner.scope();
     let assumptions = instance.assumptions(db);
-    // Admission folds constants, so they are found before it.
-    let mut callees: Vec<_> = instance
-        .body(db)
-        .blocks
-        .iter()
-        .flat_map(|block| &block.stmts)
-        .filter_map(|stmt| match &stmt.kind {
-            SStmtKind::Assign {
-                expr: SExpr::Const(SConst::Ref(constant)),
-                ..
-            } => Some((constant.instance(db), stmt.origin)),
-            _ => None,
-        })
-        .collect();
+    let mut callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> = Vec::new();
     let env = instance.key(db).impl_env(db);
     callees.extend(instance.call_sites(db).iter().filter_map(|(&expr, site)| {
         let callee = site.callee?.key;
@@ -837,4 +891,82 @@ fn generated_callees<'db>(
         }
     }
     callees
+}
+
+/// The unsafe trust of a build for the compile-time evaluations that
+/// prepare a package: one trust for each root that reaches it. The policy
+/// is the walk's (`UnsafeTrust::judge_evidence`); this type only names the
+/// roots.
+pub struct EvaluationTrust<'db>(Vec<UnsafeTrust<'db>>);
+
+impl<'db> EvaluationTrust<'db> {
+    /// The trusts of every trust root of the dependency graph that reaches
+    /// `top_mod`'s ingot, including the ingot itself when it is one.
+    pub fn new(db: &'db dyn HirAnalysisDb, top_mod: TopLevelMod<'db>) -> Self {
+        Self::for_roots(db, top_mod, &[])
+    }
+
+    /// The trusts of the explicit build `roots`, or those `new` finds when
+    /// `roots` is empty.
+    pub fn for_roots(
+        db: &'db dyn HirAnalysisDb,
+        top_mod: TopLevelMod<'db>,
+        roots: &[common::ingot::Ingot<'db>],
+    ) -> Self {
+        let mut trusts = Vec::new();
+        let mut seen = FxHashSet::default();
+        if !roots.is_empty() {
+            for &root in roots {
+                let base = root.base(db);
+                if common::stdlib::is_embedded_builtin(base) || !seen.insert(base.clone()) {
+                    continue;
+                }
+                trusts.push(UnsafeTrust::for_explicit_root(db, root));
+            }
+            return Self(trusts);
+        }
+        let ingot = top_mod.ingot(db);
+        let base = ingot.base(db);
+        if common::stdlib::is_embedded_builtin(base) {
+            return Self(trusts);
+        }
+        let graph = db.dependency_graph();
+        if graph.is_trust_root(db, base) && seen.insert(base.clone()) {
+            trusts.push(UnsafeTrust::for_explicit_root(db, ingot));
+        }
+        let mut pending = VecDeque::from([base.clone()]);
+        let mut visited = FxHashSet::default();
+        visited.insert(base.clone());
+        while let Some(url) = pending.pop_front() {
+            for (dependent, _) in graph.dependents(db, &url) {
+                if !visited.insert(dependent.clone()) {
+                    continue;
+                }
+                if graph.is_trust_root(db, &dependent)
+                    && seen.insert(dependent.clone())
+                    && let Some(root) = db.workspace().containing_ingot(db, dependent.clone())
+                {
+                    trusts.push(UnsafeTrust::for_explicit_root(db, root));
+                }
+                pending.push_back(dependent);
+            }
+        }
+        Self(trusts)
+    }
+
+    /// The unsafe code that `evidence` names which some root does not allow,
+    /// reported for the code at `requesting`: one entry for each root and
+    /// package, and none for a package already in `seen`.
+    pub fn judge_evidence(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        evidence: PackageEvidence<'db>,
+        requesting: SemanticDiagnosticSpan<'db>,
+        seen: &mut FxHashSet<(common::ingot::Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+    ) -> Vec<UntrustedUnsafeUse<'db>> {
+        self.0
+            .iter()
+            .flat_map(|trust| trust.judge_evidence(db, evidence, requesting.clone(), seen))
+            .collect()
+    }
 }

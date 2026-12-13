@@ -492,9 +492,9 @@ fn resolve_recv_path<'db>(
         &mut observe_segment,
         &lowering_cx,
     );
-    requirements
-        .projections
-        .extend(lowering_cx.into_recorded().1);
+    let (_, projections, consts) = lowering_cx.into_recorded();
+    requirements.projections.extend(projections);
+    requirements.consts.extend(consts);
     let invisible = invisible.and_then(|(segment, defined_at)| {
         let ident = segment.ident(db).to_opt()?;
         let span = path_span

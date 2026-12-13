@@ -3,7 +3,8 @@ mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
-    check_declared_type_requirements, written_type_bounds, written_type_trust_goals,
+    check_declared_type_requirements, written_type_bounds, written_type_consts,
+    written_type_trust_goals,
 };
 mod contract;
 mod effect_env;
@@ -122,10 +123,10 @@ use crate::analysis::semantic::SemanticCodeRegionRef;
 use crate::analysis::semantic::{
     BinaryOp, BlockedInfo, ConstDependency, ConstUsePolicy, CtfeConfig, CtfeError,
     EffectProviderSubst, EvalFailure, EvalOutcome, GenericSubst, ImplEnv, Overflow,
-    RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticDiagnosticId,
-    SemanticInstance, SemanticInstanceKey, UnaryOp, const_computation_for_instance,
-    describe_const_computation, eval_body_owner_const, eval_const_instance,
-    reify_runtime_const_for_ty, runtime_size_bytes_with_source,
+    PackageEvidence, RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
+    SemanticDiagnosticId, SemanticInstance, SemanticInstanceKey, UnaryOp,
+    const_computation_for_instance, describe_const_computation, eval_body_owner_const,
+    eval_const_instance, reify_runtime_const_for_ty, runtime_size_bytes_with_source,
 };
 use crate::analysis::ty::ty_def::{ClosureDef, ClosureTy, TyBase, TyData};
 use crate::analysis::ty::{
@@ -1647,6 +1648,9 @@ fn typed_body_for_bodyless_func<'db>(
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
         path_trust_goals: Vec::new(),
+
+        path_consts: Vec::new(),
+        ctfe_evidence: Vec::new(),
     }
     .into()
 }
@@ -4597,7 +4601,9 @@ impl<'db> TyChecker<'db> {
             &mut observe_segment,
             &local_cx,
         );
-        requirements.projections.extend(local_cx.into_recorded().1);
+        let (_, projections, consts) = local_cx.into_recorded();
+        requirements.projections.extend(projections);
+        requirements.consts.extend(consts);
 
         if let Some((path, deriv_span)) = invisible {
             let span = span.clone().segment(path.segment_index(self.db)).ident();
@@ -5112,6 +5118,13 @@ mod typed_body_tables {
         /// Alias bounds and written associated-type projections recorded while
         /// resolving the body's paths, for unsafe-impl reliance checking.
         pub(super) path_trust_goals: Vec<TraitInstId<'db>>,
+        /// The constants written in types in the body's paths, as constant
+        /// types: array lengths and constant arguments, unevaluated.
+        pub(super) path_consts: Vec<TyId<'db>>,
+        /// What the compile-time evaluations made while typing the body
+        /// used, with the place that asked for each, for the unsafe trust
+        /// check. Carries no types, so instantiation leaves it as it is.
+        pub(super) ctfe_evidence: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
     }
 }
 use typed_body_tables::TypedBodyTables;
@@ -5591,6 +5604,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         this.path_trust_goals
             .iter_mut()
             .for_each(|goal| *goal = goal.fold_with(db, folder));
+        this.path_consts
+            .iter_mut()
+            .for_each(|written| *written = written.fold_with(db, folder));
         this.into()
     }
 }
@@ -5658,6 +5674,17 @@ impl<'db> TypedBody<'db> {
 
     pub(crate) fn path_trust_goals(&self) -> &[TraitInstId<'db>] {
         &self.tables.path_trust_goals
+    }
+
+    /// The constants written in types in the body's paths, as constant types.
+    pub(crate) fn path_consts(&self) -> &[TyId<'db>] {
+        &self.tables.path_consts
+    }
+
+    /// The unsafe code that the compile-time evaluations made while typing
+    /// the body used, each with the place that asked for the value.
+    pub(crate) fn ctfe_evidence(&self) -> &[(SemOrigin<'db>, PackageEvidence<'db>)] {
+        &self.tables.ctfe_evidence
     }
 
     pub fn body(&self) -> Option<Body<'db>> {
@@ -7632,6 +7659,9 @@ impl<'db> TypedBody<'db> {
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
             path_trust_goals: Vec::new(),
+
+            path_consts: Vec::new(),
+            ctfe_evidence: Vec::new(),
         }
         .into()
     }

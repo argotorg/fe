@@ -1135,6 +1135,10 @@ pub(crate) struct PathRequirements<'db> {
     /// arguments, so chained alias bounds and alias-wrapped projections stay
     /// visible to reliance checking.
     pub(crate) alias_uses: Vec<(crate::hir_def::TypeAlias<'db>, Vec<TyId<'db>>)>,
+    /// The constants written in the lowered type (array lengths and constant
+    /// arguments), unevaluated. Evaluating them runs the code they name, so
+    /// the unsafe trust check evaluates them where the type is used.
+    pub(crate) consts: Vec<ConstTyId<'db>>,
 }
 
 impl<'db> PathRequirements<'db> {
@@ -1867,6 +1871,85 @@ fn collect_alias_trust_goals<'db>(
     }
 }
 
+/// The constants written in the types of `item` (array lengths and constant
+/// arguments, unevaluated, each as a constant type), excluding generic
+/// parameter defaults, which are only evaluated when not overridden.
+pub(crate) fn written_type_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<TyId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut consts = Vec::new();
+    collect_written_consts(db, item, &mut visited, &mut consts);
+    consts
+}
+
+/// The constants written in `alias`'s declaration, with `args` for its
+/// parameters.
+pub(super) fn alias_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+) -> Vec<TyId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut consts = Vec::new();
+    collect_alias_consts(db, alias, args, &mut visited, &mut consts);
+    consts
+}
+
+fn collect_alias_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TyId<'db>>,
+) {
+    if !visited.insert(alias) {
+        return;
+    }
+    let mut raw = Vec::new();
+    collect_written_consts(db, ItemKind::TypeAlias(alias), visited, &mut raw);
+    visited.remove(&alias);
+    if raw.is_empty() {
+        return;
+    }
+    if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
+        for written in raw {
+            if let Ok(instantiated) = substitute_complete(db, written, &subst) {
+                out.push(instantiated);
+            }
+        }
+    } else if args.is_empty() {
+        out.extend(raw);
+    }
+}
+
+fn collect_written_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TyId<'db>>,
+) {
+    for entry in written_types(db, item) {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        if written.in_default {
+            continue;
+        }
+        out.extend(
+            written
+                .requirements
+                .consts
+                .iter()
+                .map(|&const_ty| TyId::const_ty(db, const_ty)),
+        );
+        for (alias, args) in &written.requirements.alias_uses {
+            collect_alias_consts(db, *alias, args, visited, out);
+        }
+    }
+}
+
 fn collect_written_type_trust_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
@@ -2213,9 +2296,9 @@ fn lower_hir_ty_with_requirements<'db>(
     position: TypePosition,
 ) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
-    let (ty, resolutions, projections) = match hir_ty.data(db) {
+    let (ty, resolutions, projections, consts) = match hir_ty.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
-            let (ty, resolutions, projections) = lower_hir_ty_with_resolutions(
+            let (ty, resolutions, projections, consts) = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,
@@ -2231,32 +2314,26 @@ fn lower_hir_ty_with_requirements<'db>(
                     .rfind(|(resolved, _)| resolved == path);
                 own.into_iter().collect()
             };
-            (ty, resolutions, projections)
+            (ty, resolutions, projections, consts)
         }
-        _ => (
-            match position {
-                TypePosition::Type => lower_hir_ty(db, hir_ty, scope, assumptions),
-                TypePosition::GenericArg => {
-                    lower_hir_ty_with_resolutions(
-                        db,
-                        hir_ty,
-                        scope,
-                        assumptions,
-                        TypePosition::GenericArg,
-                        ConstBodyLowering::Eager,
-                    )
-                    .0
-                }
-            },
-            Vec::new(),
-            Vec::new(),
-        ),
+        _ => {
+            let (ty, _, _, consts) = lower_hir_ty_with_resolutions(
+                db,
+                hir_ty,
+                scope,
+                assumptions,
+                position,
+                ConstBodyLowering::Eager,
+            );
+            (ty, Vec::new(), Vec::new(), consts)
+        }
     };
     let mut requirements = PathRequirements::default();
     for (_, res) in &resolutions {
         requirements.add(db, res);
     }
     requirements.projections = projections;
+    requirements.consts = consts;
     (ty, requirements)
 }
 
@@ -2600,7 +2677,7 @@ fn written_const_args<'db>(
             .into_iter()
             .collect(),
         TypeKind::Path(Partial::Present(path)) if !path_const_bodies(db, *path).is_empty() => {
-            let (_, resolutions, _) = lower_hir_ty_with_resolutions(
+            let (_, resolutions, _, _) = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,

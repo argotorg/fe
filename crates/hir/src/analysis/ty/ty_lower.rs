@@ -112,6 +112,15 @@ fn lower_hir_ty_impl<'db>(
     }
 }
 
+/// A lowered type with what lowering recorded: the path resolutions, the trait
+/// instances that projected associated types, and the constants written in it.
+pub(crate) type LoweredWithRecords<'db> = (
+    TyId<'db>,
+    Vec<(PathId<'db>, PathRes<'db>)>,
+    Vec<TraitInstId<'db>>,
+    Vec<ConstTyId<'db>>,
+);
+
 /// Lowers `ty`, written at `position`, as [`lower_hir_ty`] or
 /// [`lower_hir_ty_deferred`] does, as `const_bodies` says, or as a type
 /// argument is lowered (`lower_type_arg`), and returns every path segment the
@@ -126,11 +135,7 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
     assumptions: PredicateListId<'db>,
     position: TypePosition,
     const_bodies: ConstBodyLowering,
-) -> (
-    TyId<'db>,
-    Vec<(PathId<'db>, PathRes<'db>)>,
-    Vec<TraitInstId<'db>>,
-) {
+) -> LoweredWithRecords<'db> {
     let lowering_cx = LoweringContext::for_const_bodies(const_bodies).recording_resolutions();
     let lowered = match position {
         TypePosition::Type => lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx),
@@ -138,8 +143,8 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
             lower_type_arg(db, Partial::Present(ty), scope, assumptions, &lowering_cx)
         }
     };
-    let (resolutions, projections) = lowering_cx.into_recorded();
-    (lowered, resolutions, projections)
+    let (resolutions, projections, consts) = lowering_cx.into_recorded();
+    (lowered, resolutions, projections, consts)
 }
 
 /// Lowers `ty` with the caller's lowering context, which sets how const
@@ -301,8 +306,10 @@ pub(crate) fn lower_opt_const_body<'db>(
             UnevaluatedConstPolicy::DeferValidation,
         );
     }
-    lower_const_body_path(db, body, scope, assumptions, lowering_cx)
-        .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None))
+    let const_ty = lower_const_body_path(db, body, scope, assumptions, lowering_cx)
+        .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None));
+    lowering_cx.record_const(const_ty);
+    const_ty
 }
 
 /// Whether lowering reads an anonymous constant as the constant, trait
@@ -430,6 +437,7 @@ pub(crate) fn lower_type_position_path<'db>(
         PathRes::Const(const_def, ty) => {
             if let Some(body) = const_def.body(db).to_opt() {
                 let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
+                lowering_cx.record_const(const_ty);
                 TyId::const_ty(db, const_ty)
             } else {
                 TyId::invalid(db, InvalidCause::ParseError)

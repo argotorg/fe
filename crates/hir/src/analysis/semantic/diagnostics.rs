@@ -19,7 +19,7 @@ use crate::{
         },
         ty::ty_check::{BodyOwner, SmirLoweringIssue},
     },
-    hir_def::{Body, ExprId, Partial},
+    hir_def::{Body, ExprId, ItemKind, Partial},
     span::LazySpan,
 };
 
@@ -270,6 +270,7 @@ impl<'db> SemanticDiagnosticSpan<'db> {
                 resolve_local_source_span(db, instance, local)
             }
             Self::HirExpr { body, expr } => expr.span(body).resolve(db),
+            Self::Item(item) => item.span().resolve(db),
         }
     }
 }
@@ -377,6 +378,8 @@ pub enum SemanticDiagnosticSpan<'db> {
         body: Body<'db>,
         expr: ExprId,
     },
+    /// An item, for what its declaration asks the compiler to evaluate.
+    Item(ItemKind<'db>),
 }
 
 #[salsa::interned]

@@ -2018,12 +2018,15 @@ impl<'db> TyChecker<'db> {
         if let Some(const_ref) = self.env.expr_const_ref(expr)
             && let Some(const_ref) =
                 resolve_semantic_const_ref(self.db, const_ref, expected, SemOrigin::Expr(expr))
-            && let EvalOutcome::Ready(value) = eval_const_ref(self.db, const_ref).outcome
+            && let evaluated = eval_const_ref(self.db, const_ref)
+            && let EvalOutcome::Ready(value) = evaluated.outcome
             && let SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
                 ..
             } = value.value(self.db)
         {
+            self.env
+                .record_ctfe_evidence(SemOrigin::Expr(expr), evaluated.evidence);
             let (sign, bytes) = value.to_bytes_be();
             if sign != Sign::Minus {
                 return Some(IntegerId::new(self.db, BigUint::from_bytes_be(&bytes)));
@@ -5294,7 +5297,7 @@ impl<'db> TyChecker<'db> {
 
     fn check_array_rep(
         &mut self,
-        _expr: ExprId,
+        expr: ExprId,
         expr_data: &Expr<'db>,
         expected: TyId<'db>,
     ) -> ExprProp<'db> {
@@ -5335,7 +5338,7 @@ impl<'db> TyChecker<'db> {
                 && let (_, args) = array_ty.decompose_ty_app(self.db)
                 && let Some(len_ty) = args.get(1)
                 && let TyData::ConstTy(const_ty) = len_ty.data(self.db)
-                && !self.array_len_const_is_acceptable(*const_ty)
+                && !self.array_len_const_is_acceptable(expr, *const_ty)
             {
                 requires_known_const = true;
                 self.push_diag(BodyDiag::ConstValueMustBeKnown(len_body.span().into()));
@@ -5365,19 +5368,22 @@ impl<'db> TyChecker<'db> {
     /// unresolved parameter, selection or type when a concrete use forces it.
     /// Holes and inference variables are never supplied, so a length that
     /// mentions one cannot wait.
-    fn array_len_const_is_acceptable(&self, const_ty: ConstTyId<'db>) -> bool {
+    fn array_len_const_is_acceptable(&self, expr: ExprId, const_ty: ConstTyId<'db>) -> bool {
         let len = TyId::const_ty(self.db, const_ty);
-        !len.has_var(self.db)
-            && !matches!(
-                force_const_term_value(
-                    self.db,
-                    const_ty,
-                    CtfeConfig::default(),
-                    SemOrigin::Synthetic
-                )
-                .outcome,
-                EvalOutcome::Failed(_)
-            )
+        if len.has_var(self.db) {
+            return false;
+        }
+        let forced = force_const_term_value(
+            self.db,
+            const_ty,
+            CtfeConfig::default(),
+            SemOrigin::Synthetic,
+        );
+        if matches!(forced.outcome, EvalOutcome::Ready(_)) {
+            self.env
+                .record_ctfe_evidence(SemOrigin::Expr(expr), forced.evidence);
+        }
+        !matches!(forced.outcome, EvalOutcome::Failed(_))
     }
 
     fn check_if(

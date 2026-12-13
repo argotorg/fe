@@ -33,20 +33,25 @@ use crate::{
         HirAnalysisDb,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            SemOrigin, SemanticInstance, SemanticInstanceKey,
-            ctfe::{EvidenceBuilder, PackageEvidence, Reliance, graph_unsafe_impl_ingots},
+            EvalOutcome, SConst, SExpr, SStmtKind, SemOrigin, SemanticInstance,
+            SemanticInstanceKey,
+            ctfe::{
+                EvidenceBuilder, PackageEvidence, Reliance, eval_const_ref,
+                graph_unsafe_impl_ingots, graph_unsafe_ingots,
+            },
             diagnostics::SemanticDiagnosticSpan,
             instantiated_effect_env,
         },
         ty::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
             binder::Binder,
+            const_ty::{ConstTyData, ConstTyId},
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             subst::substitute_complete,
             trait_def::{ImplementorOrigin, TraitInstId},
             trait_resolution::{TraitSolveCx, constraint::collect_constraints},
-            ty_check::{BodyOwner, TypedBody, written_type_trust_goals},
-            ty_def::{TyFlags, TyId},
+            ty_check::{BodyOwner, TypedBody, written_type_consts, written_type_trust_goals},
+            ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
             visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
         },
@@ -58,7 +63,7 @@ use crate::{
 /// The ingots whose unsafe code may run, for a walk from a trust root.
 pub(super) struct UnsafeTrust<'db> {
     trusted: HashSet<Url>,
-    _db: std::marker::PhantomData<&'db ()>,
+    root: Ingot<'db>,
 }
 
 impl<'db> UnsafeTrust<'db> {
@@ -71,10 +76,44 @@ impl<'db> UnsafeTrust<'db> {
             return None;
         }
         let graph = db.dependency_graph();
-        graph.is_trust_root(db, root.base(db)).then(|| Self {
-            trusted: graph.trusted_ingots_for(db, root.base(db)),
-            _db: std::marker::PhantomData,
-        })
+        graph
+            .is_trust_root(db, root.base(db))
+            .then(|| Self::for_explicit_root(db, root))
+    }
+
+    /// The trust for a walk from `root`, whether or not `root` is a trust
+    /// root of the build.
+    pub(super) fn for_explicit_root(db: &'db dyn HirAnalysisDb, root: Ingot<'db>) -> Self {
+        Self {
+            trusted: db.dependency_graph().trusted_ingots_for(db, root.base(db)),
+            root,
+        }
+    }
+
+    /// The unsafe code that `evidence` names, which this trust does not
+    /// allow, for the code at `requesting`. One entry for each package and
+    /// requesting place: `seen` holds those already reported, here and by the
+    /// runtime walk, so a place reports a package once.
+    pub(super) fn judge_evidence(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        evidence: PackageEvidence<'db>,
+        requesting: SemanticDiagnosticSpan<'db>,
+        seen: &mut FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+    ) -> Vec<UntrustedUnsafeUse<'db>> {
+        evidence
+            .entries(db)
+            .iter()
+            .filter(|reliance| !self.allows(db, reliance.author))
+            .filter(|reliance| seen.insert((reliance.author, requesting.clone())))
+            .map(|reliance| UntrustedUnsafeUse {
+                root: self.root,
+                call: requesting.clone(),
+                user: reliance.user,
+                site: reliance.site,
+                author: reliance.author,
+            })
+            .collect()
     }
 
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
@@ -134,6 +173,71 @@ impl<'db> UnsafeTrust<'db> {
             )
             .collect()
     }
+}
+
+/// The unsafe code that the compile-time evaluations `instance` makes use,
+/// each with the place that asks for the value, whoever the checked root is:
+/// - the constants its body names (`SConst::Ref`), which the machine runs
+///   when the value is needed;
+/// - the evaluations of its typing (array lengths, constants in patterns and
+///   in const predicates), recorded on its typed body.
+///
+/// Only an evaluation that finished with a value counts: a failure is already
+/// an error, and a blocked value is judged where it is forced later. An
+/// unexecuted branch of a constant's body contributes nothing.
+#[salsa::tracked(returns(ref))]
+pub(crate) fn instance_ctfe_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+    if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    // Admission folds constants, so they are found before it.
+    for stmt in instance
+        .body(db)
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+    {
+        if let SStmtKind::Assign {
+            expr: SExpr::Const(SConst::Ref(constant)),
+            ..
+        } = &stmt.kind
+        {
+            let evaluated = eval_const_ref(db, *constant);
+            if matches!(evaluated.outcome, EvalOutcome::Ready(_)) && !evaluated.evidence.is_empty()
+            {
+                found.push((stmt.origin, evaluated.evidence));
+            }
+        }
+    }
+    // What its typing evaluated, and the constants written in the types it
+    // uses, which evaluation runs where the types are used.
+    let key = instance.key(db);
+    let typed_body = key.typed_body(db);
+    found.extend(typed_body.ctfe_evidence().iter().copied());
+    let origin = SemOrigin::Body(key.owner(db));
+    for written in written_consts_of(db, key, typed_body) {
+        let TyData::ConstTy(const_ty) = written.data(db) else {
+            continue;
+        };
+        let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
+        if is_evaluated(db, evaluated.value) && !evaluated.evidence.is_empty() {
+            found.push((origin, evaluated.evidence));
+        }
+    }
+    found
+}
+
+/// Whether evaluating a constant finished with a value, rather than leaving
+/// it waiting on a parameter or failing.
+pub(super) fn is_evaluated<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
+    matches!(
+        const_ty.data(db),
+        ConstTyData::Value(..) | ConstTyData::Description(..)
+    )
 }
 
 /// The `unsafe impl`s that `instance` relies on, one for each package that
@@ -310,8 +414,21 @@ fn path_and_written_trust_proofs<'db>(
             proofs.extend(prove(db, solve_cx, goal));
         }
     }
-    let owner = key.owner(db);
     let args = key.subst(db).generic_args(db);
+    let (param_owner, items) = written_sources(db, key.owner(db));
+    for item in items {
+        prove_written_goals(db, solve_cx, item, param_owner, args, &mut proofs);
+    }
+    proofs
+}
+
+/// The items whose written types `owner`'s code uses, with the generic
+/// parameters that the instance's arguments supply: its body, then the item
+/// that declares it.
+fn written_sources<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> (Option<GenericParamOwner<'db>>, Vec<ItemKind<'db>>) {
     let param_owner = match owner {
         BodyOwner::Func(func, _) => Some(GenericParamOwner::Func(func)),
         BodyOwner::AnonConstBody { body, .. } => body
@@ -327,28 +444,75 @@ fn path_and_written_trust_proofs<'db>(
         | BodyOwner::ContractInit { .. }
         | BodyOwner::ContractRecvArm { .. } => None,
     };
+    let mut items = Vec::new();
     if let Some(body) = owner.body(db) {
-        prove_written_goals(
+        items.push(ItemKind::Body(body));
+    }
+    match owner {
+        BodyOwner::Func(func, _) => items.push(ItemKind::Func(func)),
+        BodyOwner::Const(c) => items.push(ItemKind::Const(c)),
+        BodyOwner::ContractInit { contract } | BodyOwner::ContractRecvArm { contract, .. } => {
+            items.push(ItemKind::Contract(contract))
+        }
+        BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+    }
+    (param_owner, items)
+}
+
+/// The constants written in the types that `instance`'s code uses, as
+/// instantiated for it: in its body's paths, its body and declaration, and
+/// the concrete structs and enums it uses.
+fn written_consts_of<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+    typed_body: &TypedBody<'db>,
+) -> Vec<TyId<'db>> {
+    let mut found = typed_body.path_consts().to_vec();
+    let args = key.subst(db).generic_args(db);
+    let (param_owner, items) = written_sources(db, key.owner(db));
+    for item in items {
+        found.extend(instantiate_written(
             db,
-            solve_cx,
-            ItemKind::Body(body),
+            written_type_consts(db, item),
             param_owner,
             args,
-            &mut proofs,
-        );
+        ));
     }
-    let decl_item = match owner {
-        BodyOwner::Func(func, _) => Some(ItemKind::Func(func)),
-        BodyOwner::Const(c) => Some(ItemKind::Const(c)),
-        BodyOwner::ContractInit { contract } | BodyOwner::ContractRecvArm { contract, .. } => {
-            Some(ItemKind::Contract(contract))
-        }
-        BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => None,
-    };
-    if let Some(item) = decl_item {
-        prove_written_goals(db, solve_cx, item, param_owner, args, &mut proofs);
+    let mut seen = FxHashSet::default();
+    let mut adts = Vec::new();
+    collect_concrete_adts(db, typed_body, &mut seen, &mut adts);
+    for (adt, ty) in adts {
+        let item = match adt.adt_ref(db) {
+            AdtRef::Struct(s) => ItemKind::Struct(s),
+            AdtRef::Enum(e) => ItemKind::Enum(e),
+        };
+        found.extend(instantiate_written(
+            db,
+            written_type_consts(db, item),
+            Some(adt.as_generic_param_owner(db)),
+            ty.generic_args(db),
+        ));
     }
-    proofs
+    found
+}
+
+/// `written` with the generic parameters of `param_owner` replaced by `args`.
+fn instantiate_written<'db>(
+    db: &'db dyn HirAnalysisDb,
+    written: Vec<TyId<'db>>,
+    param_owner: Option<GenericParamOwner<'db>>,
+    args: &[TyId<'db>],
+) -> Vec<TyId<'db>> {
+    let subst = param_owner
+        .filter(|_| !args.is_empty())
+        .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
+    written
+        .into_iter()
+        .filter_map(|ty| match &subst {
+            Some(subst) => substitute_complete(db, ty, subst).ok(),
+            None => Some(ty),
+        })
+        .collect()
 }
 
 fn prove_written_goals<'db>(
@@ -481,16 +645,17 @@ fn is_unsafe_impl_member<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>)
 }
 
 /// The unsafe code that running `owner` at all uses, whatever its body does:
-/// the `unsafe impl` of a member of one, or the body of an `unsafe fn`.
+/// the body of an `unsafe fn` or of a member of an `unsafe impl`, which is what
+/// the impl asserts correct. It is reported as its body, as the runtime walk
+/// reports it (`unsafe_site`), so a read of an overridden constant of an
+/// `unsafe impl` reads the same on both routes.
 pub(crate) fn unsafe_entry_site<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
 ) -> Option<TrustSite<'db>> {
-    if let Some(implementation) = unsafe_impl_of_member(db, owner) {
-        return Some(TrustSite::UnsafeImpl(implementation));
-    }
-    matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db))
-        .then_some(TrustSite::Origin(SemOrigin::Body(owner)))
+    (matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db))
+        || is_unsafe_impl_member(db, owner))
+    .then_some(TrustSite::Origin(SemOrigin::Body(owner)))
 }
 
 /// The unsafe code that a call reaches: a place in the body of the called
@@ -504,7 +669,7 @@ pub enum TrustSite<'db> {
 /// A call in the user's code reaches unsafe code in a dependency that no
 /// trusted ingot allows to use it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct UntrustedUnsafeUse<'db> {
+pub struct UntrustedUnsafeUse<'db> {
     /// The trust root whose code makes the call.
     pub root: Ingot<'db>,
     /// The call in the trust root's code.

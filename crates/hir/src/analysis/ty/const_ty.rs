@@ -134,6 +134,10 @@ pub(crate) struct LoweringContext<'db> {
     /// Trait instances selected to project associated types while resolving
     /// paths in this lowering, when `recording_resolutions` is enabled.
     projections: Option<std::cell::RefCell<Vec<TraitInstId<'db>>>>,
+    /// The constants written in the lowered types (unevaluated), when
+    /// `recording_resolutions` is enabled: an array length or a constant
+    /// argument. Evaluating them runs the code they name.
+    consts: Option<std::cell::RefCell<Vec<ConstTyId<'db>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
     recording_paused: std::cell::Cell<bool>,
@@ -157,6 +161,7 @@ impl<'db> LoweringContext<'db> {
             impl_assoc_type: None,
             resolutions: None,
             projections: None,
+            consts: None,
             recording_paused: std::cell::Cell::new(false),
         }
     }
@@ -176,6 +181,7 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn recording_resolutions(mut self) -> Self {
         self.resolutions = Some(Default::default());
         self.projections = Some(Default::default());
+        self.consts = Some(Default::default());
         self
     }
 
@@ -198,6 +204,15 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
+    /// Called by lowering for each constant it writes into a type.
+    pub(crate) fn record_const(&self, const_ty: ConstTyId<'db>) {
+        if let Some(consts) = &self.consts
+            && !self.recording_paused.get()
+        {
+            consts.borrow_mut().push(const_ty);
+        }
+    }
+
     /// Runs `resolve` without recording its resolutions. A path written in
     /// an anonymous constant's body belongs to that body, whose inference
     /// records it, so a type lowering that reads the constant does not.
@@ -214,12 +229,29 @@ impl<'db> LoweringContext<'db> {
             .unwrap_or_default()
     }
 
-    pub(crate) fn into_recorded(self) -> (Vec<(PathId<'db>, PathRes<'db>)>, Vec<TraitInstId<'db>>) {
+    /// The constants recorded so far.
+    pub(crate) fn recorded_consts(&self) -> Vec<ConstTyId<'db>> {
+        self.consts
+            .as_ref()
+            .map(|consts| consts.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn into_recorded(
+        self,
+    ) -> (
+        Vec<(PathId<'db>, PathRes<'db>)>,
+        Vec<TraitInstId<'db>>,
+        Vec<ConstTyId<'db>>,
+    ) {
         (
             self.resolutions
                 .map(std::cell::RefCell::into_inner)
                 .unwrap_or_default(),
             self.projections
+                .map(std::cell::RefCell::into_inner)
+                .unwrap_or_default(),
+            self.consts
                 .map(std::cell::RefCell::into_inner)
                 .unwrap_or_default(),
         )

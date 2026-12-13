@@ -24,6 +24,7 @@ use super::{
     TypedBody, TypedBodyTables, ValuePathRef, callable::EffectProviderSpecialization,
     const_requirements::PathRequirements, stmt::ForLoopPlan, written_type_bounds,
 };
+use crate::analysis::semantic::{PackageEvidence, SemOrigin};
 use crate::analysis::ty::pattern_ir::{
     PatternAnalysisStatus, PatternStore, ValidatedPat, ValidatedPatId,
 };
@@ -259,6 +260,16 @@ pub(crate) struct TyCheckEnv<'db> {
     /// resolving the body's paths, retained on `TypedBody` for unsafe-impl
     /// reliance checking.
     path_trust_goals: Vec<TraitInstId<'db>>,
+
+    /// The constants written in types in the body's paths (array lengths and
+    /// constant arguments, as constant types), whose evaluation runs the code
+    /// they name.
+    path_consts: Vec<TyId<'db>>,
+
+    /// The unsafe code that compile-time evaluations made while typing the
+    /// body used, each with the place that asked for the value, retained on
+    /// `TypedBody` for the unsafe trust check.
+    ctfe_evidence: std::cell::RefCell<Vec<(SemOrigin<'db>, PackageEvidence<'db>)>>,
 }
 
 /// A closure expression's parameters and captured bindings, in the order of
@@ -299,6 +310,26 @@ pub(super) struct ClosureExpectation<'db> {
 }
 
 impl<'db> TyCheckEnv<'db> {
+    /// Records a constant written in a type in the body, unevaluated.
+    pub(super) fn record_path_const(
+        &mut self,
+        const_ty: crate::analysis::ty::const_ty::ConstTyId<'db>,
+    ) {
+        self.path_consts.push(TyId::const_ty(self.db, const_ty));
+    }
+
+    /// Records that evaluating a constant for the code at `origin` used the
+    /// unsafe code in `evidence`.
+    pub(super) fn record_ctfe_evidence(
+        &self,
+        origin: SemOrigin<'db>,
+        evidence: PackageEvidence<'db>,
+    ) {
+        if !evidence.is_empty() {
+            self.ctfe_evidence.borrow_mut().push((origin, evidence));
+        }
+    }
+
     pub(super) fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Result<Self, ()> {
         let Some(body) = owner.body(db) else {
             return Err(());
@@ -386,6 +417,8 @@ impl<'db> TyCheckEnv<'db> {
             path_applications: Vec::new(),
             path_bounds: Vec::new(),
             path_trust_goals: Vec::new(),
+            path_consts: Vec::new(),
+            ctfe_evidence: Default::default(),
         };
 
         env.enter_scope(body.expr(db));
@@ -757,6 +790,7 @@ impl<'db> TyCheckEnv<'db> {
             bounds,
             projections,
             alias_uses,
+            consts,
         } = requirements;
         self.path_applications.extend(
             applications
@@ -765,7 +799,16 @@ impl<'db> TyCheckEnv<'db> {
         );
         self.path_trust_goals.extend(bounds.iter().copied());
         self.path_trust_goals.extend(projections);
+        self.path_consts.extend(
+            consts
+                .into_iter()
+                .map(|const_ty| TyId::const_ty(self.db, const_ty)),
+        );
         for (alias, args) in alias_uses {
+            self.path_consts
+                .extend(super::const_requirements::alias_consts(
+                    self.db, alias, &args,
+                ));
             self.path_trust_goals
                 .extend(super::const_requirements::alias_trust_goals(
                     self.db, alias, &args,
@@ -1781,6 +1824,9 @@ impl<'db> TyCheckEnv<'db> {
         self.path_trust_goals
             .iter_mut()
             .for_each(|goal| *goal = goal.fold_with(self.db, &mut prober));
+        self.path_consts
+            .iter_mut()
+            .for_each(|written| *written = written.fold_with(self.db, &mut prober));
         let mut expr_place = SecondaryMap::new();
         let mut expr_places: PrimaryMap<super::ExprPlaceId, Place<'db>> = PrimaryMap::new();
         for expr in self.body.exprs(self.db).keys() {
@@ -1845,6 +1891,8 @@ impl<'db> TyCheckEnv<'db> {
             expr_places,
             path_applications: self.path_applications,
             path_trust_goals: self.path_trust_goals,
+            path_consts: self.path_consts,
+            ctfe_evidence: self.ctfe_evidence.into_inner(),
         }
         .into()
     }
