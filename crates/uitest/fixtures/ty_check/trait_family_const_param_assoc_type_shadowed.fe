@@ -1,0 +1,18 @@
+// The trait parameter `T` shadows the outer module `T` in `const N: T::Ty`,
+// so the written const expects u8. Both families receive the restriction diagnostic.
+mod T {
+    pub type Ty = bool
+}
+trait HasTy {
+    type Ty
+}
+struct S {}
+impl HasTy for S {
+    type Ty = u8
+}
+trait Foo<T: HasTy<Ty = u8>, const N: T::Ty> {}
+struct Fam<P: * -> Constraint> {}
+
+fn ok_bound<X: Foo<S, 1>>() {}
+fn family_with_bool(_ x: Fam<trait Foo<S, true>>) {}
+fn family_with_u8(_ x: Fam<trait Foo<S, 1>>) {}

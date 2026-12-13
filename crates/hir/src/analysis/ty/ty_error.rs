@@ -29,7 +29,10 @@ use crate::analysis::{
 use super::{
     const_ty::{ConstBodyLowering, ConstTyData, LoweringContext, ty_is_fully_ground},
     diagnostics::{ImplDiag, RevealedBy, TyDiagCollection, TyLowerDiag},
-    family_fault::{FaultSite, family_faults},
+    family_fault::{
+        FaultSite, family_faults, first_invalid_const_param, first_non_plain_const_param,
+        refused_family_params,
+    },
     generic_defaults::tuple_as_shape,
     normalize::normalize_ty,
     shape::{
@@ -693,9 +696,9 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                 let faults =
                     family_faults(db, trait_, path, scope, self.assumptions, self.lowering_cx);
                 for fault in faults {
-                    self.diags.push(
-                        fault.diag(|site| family_fault_span(db, path, path_span.clone(), site)),
-                    );
+                    self.diags.push(fault.diag(|site| {
+                        family_fault_span(db, path, &ty_span, path_span.clone(), site)
+                    }));
                 }
                 Some(trait_)
             }
@@ -722,15 +725,33 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         }
 
         if let Some(trait_) = resolved_trait {
-            let params = trait_.original_params(db);
+            let params = (first_non_plain_const_param(db, trait_).is_none()
+                && first_invalid_const_param(db, trait_).is_none())
+            .then(|| trait_.original_params(db));
+            let refused = params.is_none().then(|| {
+                refused_family_params(db, trait_, path, scope, self.assumptions, self.lowering_cx)
+            });
             let mut slot_idx = 0usize;
             for (arg, arg_span) in path_generic_args(db, path, path_span) {
                 match arg {
                     GenericArg::Infer | GenericArg::Mode(_) => slot_idx += 1,
                     GenericArg::Type(_) | GenericArg::Const(_) => {
-                        let param = params.get(slot_idx).copied();
+                        let param = match params {
+                            Some(params) => params
+                                .get(slot_idx)
+                                .map(|&formal| (formal, formal.const_ty_ty(db))),
+                            None => refused
+                                .as_ref()
+                                .and_then(|params| params.get(slot_idx))
+                                .and_then(Option::as_ref)
+                                .map(|param| (param.formal, param.expected)),
+                        };
                         slot_idx += 1;
-                        if matches!(arg, GenericArg::Const(_)) && param.is_none() {
+                        if matches!(arg, GenericArg::Const(_))
+                            && param.is_none_or(|(formal, expected)| {
+                                formal.is_const_ty(db) && expected.is_none()
+                            })
+                        {
                             self.visit_untyped_const_arg(arg, arg_span, scope);
                         } else {
                             self.check_family_slot_arg(arg, arg_span, scope, param);
@@ -815,7 +836,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         arg: &GenericArg<'db>,
         arg_span: LazyGenericArgSpan<'db>,
         scope: ScopeId<'db>,
-        param: Option<TyId<'db>>,
+        param: Option<(TyId<'db>, Option<TyId<'db>>)>,
     ) {
         let db = self.db;
         let arg_ty = match arg {
@@ -855,11 +876,12 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             _ => return,
         };
 
-        let Some(param) = param else {
+        let Some((formal, expected)) = param else {
             return;
         };
 
-        if let Some(const_ty) = param.const_ty_ty(db) {
+        if formal.is_const_ty(db) {
+            let Some(const_ty) = expected else { return };
             if !(const_ty.is_integral(db)
                 || const_ty.is_bool(db)
                 || const_ty.is_unit_variant_only_enum(db))
@@ -893,7 +915,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             return;
         }
 
-        let expected = param.kind(db).clone();
+        let expected = formal.kind(db).clone();
         let shaped = tuple_as_shape(db, &expected, arg_ty);
         if !expected.does_match(shaped.kind(db)) {
             self.diags.push(
@@ -1160,12 +1182,14 @@ impl<'db> WrittenTyChecker<'_, 'db> {
 fn family_fault_span<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
+    ty_span: &LazyTySpan<'db>,
     path_span: LazyPathSpan<'db>,
     site: FaultSite,
 ) -> DynLazySpan<'db> {
     let seg = path_span.segment(path.segment_index(db));
     let arg_span = |arg: usize| seg.clone().generic_args().arg(arg);
     match site {
+        FaultSite::Family => ty_span.clone().into(),
         FaultSite::Trait => seg.ident().into(),
         FaultSite::Arg(arg) => arg_span(arg).into(),
         FaultSite::BindingName(arg) => arg_span(arg).into_assoc_type_arg().name().into(),

@@ -1,0 +1,362 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_non_plain_const_param_projections.fe
+---
+error[2-0002]: `A` is not found
+    ┌─ trait_family_non_plain_const_param_projections.fe:106:39
+    │
+106 │ trait UnboundParamProj<T, const N: T::A> {}
+    │                                       ^ `A` is not found
+
+error[2-0002]: `A` is not found
+    ┌─ trait_family_non_plain_const_param_projections.fe:109:38
+    │
+109 │ trait SelfUnboundProj<const N: Self::A> {}
+    │                                      ^ `A` is not found
+
+error[2-0002]: `A` is not found
+    ┌─ trait_family_non_plain_const_param_projections.fe:110:31
+    │
+110 │ trait BareSuperAssoc<const N: A>: HasA {}
+    │                               ^ `A` is not found
+
+error[2-0002]: `A` is not found
+    ┌─ trait_family_non_plain_const_param_projections.fe:120:77
+    │
+120 │ trait SumDep<const N: usize = 1, T: H<{ N + 1 }, A = u8> = One, const M: T::A = 2> {}
+    │                                                                             ^ `A` is not found
+
+error[2-0011]: incorrect number of generic arguments for `BareTraitSelf`; expected 1, given 0
+    ┌─ trait_family_non_plain_const_param_projections.fe:111:30
+    │
+111 │ trait BareTraitSelf<const N: BareTraitSelf> {}
+    │                              ^^^^^^^^^^^^^ expected 1 arguments, but 0 were given
+
+error[3-0009]: invalid const parameter type
+   ┌─ trait_family_non_plain_const_param_projections.fe:45:36
+   │
+45 │ trait ConcreteProjMissing<const N: <NoImpl as HasA>::A = 1> {}
+   │                                    ^^^^^^^^^^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+    ┌─ trait_family_non_plain_const_param_projections.fe:107:30
+    │
+107 │ trait SelfSuperProj<const N: Self::A>: HasA {}
+    │                              ^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+    ┌─ trait_family_non_plain_const_param_projections.fe:108:30
+    │
+108 │ trait SelfWhereProj<const N: Self::A> where Self: HasA<A = u8> {}
+    │                              ^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_non_plain_const_param_projections.fe:67:32
+   │
+67 │ trait SelfFamily<const N: <Fam<trait SelfFamily<1>> as HasA>::A = 1> {}
+   │                           -----^^^^^^^^^^^^^^^^^^^-------------
+   │                           │    │
+   │                           │    `SelfFamily` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │                           type of const parameter `N` is declared here
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_non_plain_const_param_projections.fe:83:19
+   │
+83 │     type X = <Fam<trait IndirectFamTr<1>> as HasA>::A
+   │                   ^^^^^^^^^^^^^^^^^^^^^^ `IndirectFamTr` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+84 │ }
+85 │ trait IndirectFamTr<const N: <One as IndFam>::X = 1> {}
+   │                              ------------------ type of const parameter `N` is declared here
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:123:17
+    │
+ 44 │ trait ConcreteProj<const N: <One as HasA>::A = 1> {}
+    │                             ---------------- type of const parameter `N` is declared here
+    ·
+123 │     require<Fam<trait ConcreteProj<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^ `ConcreteProj` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:124:17
+    │
+ 45 │ trait ConcreteProjMissing<const N: <NoImpl as HasA>::A = 1> {}
+    │                                    ------------------- type of const parameter `N` is declared here
+    ·
+124 │     require<Fam<trait ConcreteProjMissing<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ConcreteProjMissing` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:125:17
+    │
+ 46 │ trait ViaProjAlias<const N: ProjAliasChain = 1> {}
+    │                             -------------- type of const parameter `N` is declared here
+    ·
+125 │     require<Fam<trait ViaProjAlias<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^ `ViaProjAlias` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:126:17
+    │
+ 47 │ trait ViaConstProjAlias<const N: ConstProjAlias = 1> {}
+    │                                  -------------- type of const parameter `N` is declared here
+    ·
+126 │     require<Fam<trait ViaConstProjAlias<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^ `ViaConstProjAlias` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:127:17
+    │
+ 50 │ trait ClosedTraitConst<const N: <Arr<<One as K>::V> as HasA>::A = 1> {}
+    │                                 ------------------------------- type of const parameter `N` is declared here
+    ·
+127 │     require<Fam<trait ClosedTraitConst<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^ `ClosedTraitConst` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:128:17
+    │
+ 51 │ trait ClosedShorthandConst<const N: <Arr<One::V> as HasA>::A = 1> {}
+    │                                     ------------------------ type of const parameter `N` is declared here
+    ·
+128 │     require<Fam<trait ClosedShorthandConst<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ClosedShorthandConst` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:129:17
+    │
+ 52 │ trait ClosedBracedConst<const N: <Arr<{ <One as K>::V }> as HasA>::A = 1> {}
+    │                                  ----------------------------------- type of const parameter `N` is declared here
+    ·
+129 │     require<Fam<trait ClosedBracedConst<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^ `ClosedBracedConst` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:130:17
+    │
+ 53 │ trait ClosedMissingConst<const N: <Arr<<NoImpl as K>::V> as HasA>::A = 1> {}
+    │                                   ---------------------------------- type of const parameter `N` is declared here
+    ·
+130 │     require<Fam<trait ClosedMissingConst<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ClosedMissingConst` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:131:17
+    │
+ 56 │ trait ConstExprLit<const N: <Arr<{ 1 + 1 }> as HasA>::A = 1> {}
+    │                             --------------------------- type of const parameter `N` is declared here
+    ·
+131 │     require<Fam<trait ConstExprLit<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^ `ConstExprLit` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:132:17
+    │
+ 57 │ trait ConstExprModConst<const N: <Arr<{ C }> as HasA>::A = 1> {}
+    │                                  ----------------------- type of const parameter `N` is declared here
+    ·
+132 │     require<Fam<trait ConstExprModConst<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^ `ConstExprModConst` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:133:17
+    │
+ 58 │ trait ConstExprFn<const N: <Arr<{ get_v() }> as HasA>::A = 1> {}
+    │                            ----------------------------- type of const parameter `N` is declared here
+    ·
+133 │     require<Fam<trait ConstExprFn<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^ `ConstExprFn` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:134:17
+    │
+ 59 │ trait ConstExprOuterVal<T, const N: <Arr<{ T }> as HasA>::A = 1> {}
+    │                                     ----------------------- type of const parameter `N` is declared here
+    ·
+134 │     require<Fam<trait ConstExprOuterVal<One, 1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ConstExprOuterVal` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:135:17
+    │
+ 60 │   trait ConstExprInnerShadow<T, const N: <Arr<{ const T: usize = 1
+    │ ╭────────────────────────────────────────'
+ 61 │ │ T }> as HasA>::A = 1> {}
+    │ ╰────────────────' type of const parameter `N` is declared here
+    · │
+135 │       require<Fam<trait ConstExprInnerShadow<One, 1>>>()
+    │                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ConstExprInnerShadow` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:136:17
+    │
+ 64 │ trait DirectSelf<const N: <One as DirectSelf<1>>::A = 1> {
+    │                           ------------------------- type of const parameter `N` is declared here
+    ·
+136 │     require<Fam<trait DirectSelf<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^ `DirectSelf` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:137:17
+    │
+ 67 │ trait SelfFamily<const N: <Fam<trait SelfFamily<1>> as HasA>::A = 1> {}
+    │                           ------------------------------------- type of const parameter `N` is declared here
+    ·
+137 │     require<Fam<trait SelfFamily<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^ `SelfFamily` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:138:17
+    │
+ 75 │ trait IndirectTr<const N: <One as IndA>::X = 1> {
+    │                           ---------------- type of const parameter `N` is declared here
+    ·
+138 │     require<Fam<trait IndirectTr<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^ `IndirectTr` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:139:17
+    │
+ 85 │ trait IndirectFamTr<const N: <One as IndFam>::X = 1> {}
+    │                              ------------------ type of const parameter `N` is declared here
+    ·
+139 │     require<Fam<trait IndirectFamTr<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^ `IndirectFamTr` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:140:17
+    │
+ 94 │ trait CycAliasTr<const N: CycProjAlias = 1> {
+    │                           ------------ type of const parameter `N` is declared here
+    ·
+140 │     require<Fam<trait CycAliasTr<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^ `CycAliasTr` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:141:17
+    │
+ 98 │ trait MutA<const N: <One as MutB<1>>::B = 1> {
+    │                     ------------------- type of const parameter `N` is declared here
+    ·
+141 │     require<Fam<trait MutA<1>>>()
+    │                 ^^^^^^^^^^^^^ `MutA` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:142:17
+    │
+106 │ trait UnboundParamProj<T, const N: T::A> {}
+    │                                    ---- type of const parameter `N` is declared here
+    ·
+142 │     require<Fam<trait UnboundParamProj<One, 1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `UnboundParamProj` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:143:17
+    │
+107 │ trait SelfSuperProj<const N: Self::A>: HasA {}
+    │                              ------- type of const parameter `N` is declared here
+    ·
+143 │     require<Fam<trait SelfSuperProj<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^ `SelfSuperProj` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:144:17
+    │
+108 │ trait SelfWhereProj<const N: Self::A> where Self: HasA<A = u8> {}
+    │                              ------- type of const parameter `N` is declared here
+    ·
+144 │     require<Fam<trait SelfWhereProj<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^ `SelfWhereProj` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:145:17
+    │
+109 │ trait SelfUnboundProj<const N: Self::A> {}
+    │                                ------- type of const parameter `N` is declared here
+    ·
+145 │     require<Fam<trait SelfUnboundProj<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^^ `SelfUnboundProj` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:146:17
+    │
+110 │ trait BareSuperAssoc<const N: A>: HasA {}
+    │                               - type of const parameter `N` is declared here
+    ·
+146 │     require<Fam<trait BareSuperAssoc<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^^ `BareSuperAssoc` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:147:17
+    │
+111 │ trait BareTraitSelf<const N: BareTraitSelf> {}
+    │                              ------------- type of const parameter `N` is declared here
+    ·
+147 │     require<Fam<trait BareTraitSelf<1>>>()
+    │                 ^^^^^^^^^^^^^^^^^^^^^^ `BareTraitSelf` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+    ┌─ trait_family_non_plain_const_param_projections.fe:148:17
+    │
+120 │ trait SumDep<const N: usize = 1, T: H<{ N + 1 }, A = u8> = One, const M: T::A = 2> {}
+    │                                                                          ---- type of const parameter `M` is declared here
+    ·
+148 │     require<Fam<trait SumDep>>()
+    │                 ^^^^^^^^^^^^ `SumDep` has const parameter `M` whose type is not a primitive, non-generic struct or enum, or plain type alias
+    │
+    = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)

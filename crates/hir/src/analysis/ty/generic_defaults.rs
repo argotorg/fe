@@ -10,7 +10,7 @@ use super::{
     },
     diagnostics::{TyDiagCollection, TyLowerDiag},
     shape::Shape,
-    subst::substitute_complete,
+    subst::ParameterSubst,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
     ty_check::check_generic_default_body_types,
     ty_def::{
@@ -19,8 +19,8 @@ use super::{
     },
     ty_error::{check_written_ty, emit_invalid_ty_error, first_invalid_ty_cause},
     ty_lower::{
-        CompleteSubst, GenericParamTypeSet, ParamBasis, SourceParamIndex, collect_generic_params,
-        lower_hir_ty_with_minter, param_schema,
+        CompleteSubst, GenericParamTypeSet, ParamBasis, SourceParamIndex, SubstError,
+        collect_generic_params, lower_hir_ty_with_minter, param_schema,
     },
     visitor::{TyVisitable, TyVisitor},
 };
@@ -356,7 +356,7 @@ impl<'db> GenericArgError<'db> {
     }
 }
 
-fn check_argument<'db>(
+pub(crate) fn check_argument<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: TyId<'db>,
     kind: &Kind<'db>,
@@ -378,6 +378,17 @@ fn check_argument<'db>(
         return Err(ArgumentFailure::Forwarded(cause));
     }
     Ok(arg)
+}
+
+pub(crate) fn const_parameter_expectation<'db>(
+    db: &'db dyn HirAnalysisDb,
+    formal: TyId<'db>,
+    subst: ParameterSubst<'_, 'db>,
+) -> Result<Option<TyId<'db>>, SubstError<'db>> {
+    formal
+        .const_ty_ty(db)
+        .map(|expected| subst.apply(db, expected))
+        .transpose()
 }
 
 /// A tuple type given for a shape lists views: `Fn<(A, B)>` takes `ref A` and
@@ -449,14 +460,11 @@ impl<'db> GenericParamTypeSet<'db> {
                 .expect("default prefix must name a source parameter");
             let subst = CompleteSubst::new(domain, db, args.clone())
                 .unwrap_or_else(|error| panic!("invalid default prefix for {owner:?}: {error:?}"));
-            let expected = match formal.data(db) {
-                TyData::ConstTy(ty) => Some(
-                    substitute_complete(db, ty.ty(db), &subst).unwrap_or_else(|error| {
+            let expected =
+                const_parameter_expectation(db, formal, ParameterSubst::Complete(&subst))
+                    .unwrap_or_else(|error| {
                         panic!("invalid const parameter type for {owner:?}: {error:?}")
-                    }),
-                ),
-                _ => None,
-            };
+                    });
             let from_default = source_param_idx >= provided.len();
             let arg = match provided.get(source_param_idx) {
                 Some(&arg) => Some(arg),

@@ -1,0 +1,32 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_const_param_assoc_type_shadowed.fe
+---
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ trait_family_const_param_assoc_type_shadowed.fe:17:43
+   │
+17 │ fn family_with_bool(_ x: Fam<trait Foo<S, true>>) {}
+   │                                           ^^^^ expected `u8` type here, but `bool` is given
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_const_param_assoc_type_shadowed.fe:17:30
+   │
+13 │ trait Foo<T: HasTy<Ty = u8>, const N: T::Ty> {}
+   │                                       ----- type of const parameter `N` is declared here
+   ·
+17 │ fn family_with_bool(_ x: Fam<trait Foo<S, true>>) {}
+   │                              ^^^^^^^^^^^^^^^^^^ `Foo` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_const_param_assoc_type_shadowed.fe:18:28
+   │
+13 │ trait Foo<T: HasTy<Ty = u8>, const N: T::Ty> {}
+   │                                       ----- type of const parameter `N` is declared here
+   ·
+18 │ fn family_with_u8(_ x: Fam<trait Foo<S, 1>>) {}
+   │                            ^^^^^^^^^^^^^^^ `Foo` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)

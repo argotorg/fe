@@ -1,0 +1,149 @@
+// Non-plain const parameter types that involve projections, aliases to
+// projections, const expressions, bare associated types, or trait
+// self-references are uniformly refused with 3-0098 without silent bypasses or
+// internal errors.
+trait K {
+    const V: usize
+}
+
+struct Arr<const N: usize> {}
+
+trait HasA {
+    type A
+}
+
+impl<const N: usize> HasA for Arr<N> {
+    type A = u8
+}
+
+struct One {}
+impl K for One {
+    const V: usize = 1
+}
+impl HasA for One {
+    type A = u8
+}
+
+struct NoImpl {}
+
+const C: usize = 1
+const T: usize = 1
+const fn get_v() -> usize {
+    1
+}
+
+trait Unimplemented {}
+fn require<X: Unimplemented>() {}
+struct Fam<P: * -> Constraint> {}
+
+// Concrete projections (with and without impl) and aliases to projections.
+type ProjAlias = <One as HasA>::A
+type ProjAliasChain = ProjAlias
+type ConstProjAlias = <Arr<<One as K>::V> as HasA>::A
+
+trait ConcreteProj<const N: <One as HasA>::A = 1> {}
+trait ConcreteProjMissing<const N: <NoImpl as HasA>::A = 1> {}
+trait ViaProjAlias<const N: ProjAliasChain = 1> {}
+trait ViaConstProjAlias<const N: ConstProjAlias = 1> {}
+
+// Closed trait-associated-const projections (including shorthand, braced, and missing impl).
+trait ClosedTraitConst<const N: <Arr<<One as K>::V> as HasA>::A = 1> {}
+trait ClosedShorthandConst<const N: <Arr<One::V> as HasA>::A = 1> {}
+trait ClosedBracedConst<const N: <Arr<{ <One as K>::V }> as HasA>::A = 1> {}
+trait ClosedMissingConst<const N: <Arr<<NoImpl as K>::V> as HasA>::A = 1> {}
+
+// Closed const-expression projections and value-shadowed const expressions.
+trait ConstExprLit<const N: <Arr<{ 1 + 1 }> as HasA>::A = 1> {}
+trait ConstExprModConst<const N: <Arr<{ C }> as HasA>::A = 1> {}
+trait ConstExprFn<const N: <Arr<{ get_v() }> as HasA>::A = 1> {}
+trait ConstExprOuterVal<T, const N: <Arr<{ T }> as HasA>::A = 1> {}
+trait ConstExprInnerShadow<T, const N: <Arr<{ const T: usize = 1
+T }> as HasA>::A = 1> {}
+
+// Direct, self-family, indirect-impl, alias-to-cyclic-impl, and mutual trait cycles.
+trait DirectSelf<const N: <One as DirectSelf<1>>::A = 1> {
+    type A
+}
+trait SelfFamily<const N: <Fam<trait SelfFamily<1>> as HasA>::A = 1> {}
+
+trait IndA {
+    type X
+}
+impl IndA for One {
+    type X = <One as IndirectTr<1>>::Y
+}
+trait IndirectTr<const N: <One as IndA>::X = 1> {
+    type Y
+}
+
+trait IndFam {
+    type X
+}
+impl IndFam for One {
+    type X = <Fam<trait IndirectFamTr<1>> as HasA>::A
+}
+trait IndirectFamTr<const N: <One as IndFam>::X = 1> {}
+
+trait CycAliasBase {
+    type A
+}
+impl CycAliasBase for One {
+    type A = <One as CycAliasTr<1>>::X
+}
+type CycProjAlias = <One as CycAliasBase>::A
+trait CycAliasTr<const N: CycProjAlias = 1> {
+    type X
+}
+
+trait MutA<const N: <One as MutB<1>>::B = 1> {
+    type A
+}
+trait MutB<const N: <One as MutA<1>>::A = 1> {
+    type B
+}
+
+// Parameter, Self, supertrait-assoc, and bare-trait forms.
+trait UnboundParamProj<T, const N: T::A> {}
+trait SelfSuperProj<const N: Self::A>: HasA {}
+trait SelfWhereProj<const N: Self::A> where Self: HasA<A = u8> {}
+trait SelfUnboundProj<const N: Self::A> {}
+trait BareSuperAssoc<const N: A>: HasA {}
+trait BareTraitSelf<const N: BareTraitSelf> {}
+
+// Order-sensitive sum bound with dependent const parameter.
+trait H<const M: usize> {
+    type A
+}
+impl H<2> for One {
+    type A = u8
+}
+trait SumDep<const N: usize = 1, T: H<{ N + 1 }, A = u8> = One, const M: T::A = 2> {}
+
+fn check_all() {
+    require<Fam<trait ConcreteProj<1>>>()
+    require<Fam<trait ConcreteProjMissing<1>>>()
+    require<Fam<trait ViaProjAlias<1>>>()
+    require<Fam<trait ViaConstProjAlias<1>>>()
+    require<Fam<trait ClosedTraitConst<1>>>()
+    require<Fam<trait ClosedShorthandConst<1>>>()
+    require<Fam<trait ClosedBracedConst<1>>>()
+    require<Fam<trait ClosedMissingConst<1>>>()
+    require<Fam<trait ConstExprLit<1>>>()
+    require<Fam<trait ConstExprModConst<1>>>()
+    require<Fam<trait ConstExprFn<1>>>()
+    require<Fam<trait ConstExprOuterVal<One, 1>>>()
+    require<Fam<trait ConstExprInnerShadow<One, 1>>>()
+    require<Fam<trait DirectSelf<1>>>()
+    require<Fam<trait SelfFamily<1>>>()
+    require<Fam<trait IndirectTr<1>>>()
+    require<Fam<trait IndirectFamTr<1>>>()
+    require<Fam<trait CycAliasTr<1>>>()
+    require<Fam<trait MutA<1>>>()
+    require<Fam<trait UnboundParamProj<One, 1>>>()
+    require<Fam<trait SelfSuperProj<1>>>()
+    require<Fam<trait SelfWhereProj<1>>>()
+    require<Fam<trait SelfUnboundProj<1>>>()
+    require<Fam<trait BareSuperAssoc<1>>>()
+    require<Fam<trait BareTraitSelf<1>>>()
+    require<Fam<trait SumDep>>()
+}

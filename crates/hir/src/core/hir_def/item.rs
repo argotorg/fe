@@ -1238,7 +1238,7 @@ pub struct TypeAlias<'db> {
     #[returns(copy)]
     pub(in crate::core) generic_params: GenericParamListId<'db>,
     #[returns(copy)]
-    pub(in crate::core) type_ref: Partial<TypeId<'db>>,
+    pub(crate) type_ref: Partial<TypeId<'db>>,
     #[returns(copy)]
     pub top_mod: TopLevelMod<'db>,
 

@@ -2152,6 +2152,54 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 }
             }
 
+            Self::FamilyNonPlainConstParam {
+                span,
+                trait_,
+                param_idx,
+                param,
+            } => {
+                let trait_label = trait_
+                    .name(db)
+                    .to_opt()
+                    .map_or_else(|| "<missing>".to_string(), |name| name.data(db).to_string());
+                let param_label = param.map_or_else(
+                    || "a const parameter".to_string(),
+                    |name| format!("const parameter `{}`", name.data(db)),
+                );
+                let mut sub_diagnostics = vec![SubDiagnostic {
+                    style: LabelStyle::Primary,
+                    message: format!(
+                        "`{trait_label}` has {param_label} whose type is not a primitive, non-generic struct or enum, or plain type alias"
+                    ),
+                    span: span.resolve(db),
+                }];
+                let param_view = GenericParamOwner::Trait(*trait_).param_view(db, *param_idx);
+                let param_span = param_view
+                    .span()
+                    .into_const_param()
+                    .ty()
+                    .resolve(db)
+                    .or_else(|| param_view.span().resolve(db));
+                if param_span.is_some() {
+                    sub_diagnostics.push(SubDiagnostic {
+                        style: LabelStyle::Secondary,
+                        message: format!("type of {param_label} is declared here"),
+                        span: param_span,
+                    });
+                }
+                CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: "a family of a trait whose const parameter type is not a plain type is not supported yet"
+                        .to_string(),
+                    sub_diagnostics,
+                    notes: vec![
+                        "const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)"
+                            .to_string(),
+                    ],
+                    error_code,
+                }
+            }
+
             Self::MaybeMutWithoutResult(span) => CompleteDiagnostic {
                 severity: Severity::Error,
                 message: "a `mut?` function's result needs a `mut?` part".to_string(),

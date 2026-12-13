@@ -1,11 +1,11 @@
 //! Simultaneous generic substitution in a declared parameter domain.
 
 use super::{
-    const_ty::ConstCaptureEnv,
+    const_ty::{ConstCaptureEnv, ConstTyData},
     fold::{TyFoldable, TyFolder},
     trait_resolution::PredicateListId,
-    ty_def::TyId,
-    ty_lower::{CompleteSubst, ParamSchemaId, SubstError},
+    ty_def::{TyData, TyId},
+    ty_lower::{CompleteSubst, ParamDomainId, ParamKey, ParamSchemaId, PartialSubst, SubstError},
 };
 use crate::{
     analysis::{HirAnalysisDb, semantic::SemanticInstanceKey},
@@ -23,13 +23,48 @@ pub(crate) fn substitute_complete<'db, T>(
 where
     T: TyFoldable<'db>,
 {
-    let mut folder = SubstFolder {
-        subst,
-        error: None,
-        in_context: false,
-    };
-    let value = value.fold_with(db, &mut folder);
-    folder.error.map_or(Ok(value), Err)
+    ParameterSubst::Complete(subst).apply(db, value)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ParameterSubst<'a, 'db> {
+    Complete(&'a CompleteSubst<'db>),
+    Written {
+        subst: &'a PartialSubst<'db>,
+        domain: ParamDomainId<'db>,
+    },
+}
+
+impl<'db> ParameterSubst<'_, 'db> {
+    fn domain(self) -> ParamDomainId<'db> {
+        match self {
+            Self::Complete(subst) => subst.domain(),
+            Self::Written { domain, .. } => domain,
+        }
+    }
+
+    fn get(self, db: &'db dyn HirAnalysisDb, key: ParamKey<'db>) -> Option<TyId<'db>> {
+        match self {
+            Self::Complete(subst) => subst.get(db, key),
+            Self::Written { subst, domain } => {
+                domain.position_for(db, key)?;
+                subst.get(db, key)
+            }
+        }
+    }
+
+    pub(crate) fn apply<T>(self, db: &'db dyn HirAnalysisDb, value: T) -> Result<T, SubstError<'db>>
+    where
+        T: TyFoldable<'db>,
+    {
+        let mut folder = SubstFolder {
+            subst: self,
+            error: None,
+            in_context: false,
+        };
+        let value = value.fold_with(db, &mut folder);
+        folder.error.map_or(Ok(value), Err)
+    }
 }
 
 /// Whether `ty` is a non-effect parameter owned by `schema`'s declaration.
@@ -45,7 +80,7 @@ pub(crate) fn is_owned_by_schema<'db>(
 }
 
 struct SubstFolder<'a, 'db> {
-    subst: &'a CompleteSubst<'db>,
+    subst: ParameterSubst<'a, 'db>,
     error: Option<SubstError<'db>>,
     /// Folding what only decides how evaluation finds a constant, where a
     /// parameter without a value is not something the value depends on, and
@@ -65,7 +100,24 @@ impl<'db> SubstFolder<'_, 'db> {
 impl<'db> TyFolder<'db> for SubstFolder<'_, 'db> {
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         let schema = self.subst.domain().schema(db);
-        if let Some(key) = schema.original_key(db, ty) {
+        let key = match self.subst {
+            ParameterSubst::Complete(_) => schema.original_key(db, ty),
+            ParameterSubst::Written { .. } => {
+                let unusable = match ty.data(db) {
+                    TyData::Invalid(_) => true,
+                    TyData::ConstTy(const_ty) => {
+                        matches!(const_ty.data(db), ConstTyData::Invalid(_))
+                    }
+                    _ => false,
+                };
+                if unusable && !self.in_context {
+                    self.error.get_or_insert(SubstError::InvalidOperand(ty));
+                    return ty;
+                }
+                schema.original_key_from_precursor(db, ty)
+            }
+        };
+        if let Some(key) = key {
             if let Some(replacement) = self.subst.get(db, key) {
                 return replacement;
             }
@@ -94,7 +146,32 @@ impl<'db> TyFolder<'db> for SubstFolder<'_, 'db> {
         db: &'db dyn HirAnalysisDb,
         capture: &ConstCaptureEnv<'db>,
     ) -> ConstCaptureEnv<'db> {
-        if let Some(bound) = capture.bind_identity_with(db, self.subst) {
+        let subst = match self.subst {
+            ParameterSubst::Complete(subst) => subst,
+            ParameterSubst::Written { .. } => {
+                return match capture {
+                    ConstCaptureEnv::Identity(plan) => {
+                        match plan.bind_written(db, |key| self.subst.get(db, key)) {
+                            Ok(bound) => bound,
+                            Err(key) => {
+                                if !self.in_context {
+                                    self.error.get_or_insert(SubstError::MissingArgument {
+                                        domain: self.subst.domain(),
+                                        key,
+                                    });
+                                }
+                                capture.clone()
+                            }
+                        }
+                    }
+                    ConstCaptureEnv::Bound(subst) => {
+                        ConstCaptureEnv::Bound(subst.map_values(|ty| self.fold_ty(db, ty)))
+                    }
+                    ConstCaptureEnv::Empty => ConstCaptureEnv::Empty,
+                };
+            }
+        };
+        if let Some(bound) = capture.bind_identity_with(db, subst) {
             return match bound {
                 Ok(bound) => bound,
                 Err(error) => {

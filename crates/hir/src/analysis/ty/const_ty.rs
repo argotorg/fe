@@ -28,7 +28,7 @@ use super::{
     ty_def::{InvalidCause, TyId, TyParam, TyVar, int_literal_fits_prim},
     ty_error::first_invalid_ty_cause,
     ty_lower::{
-        CompleteSubst, ParamBasis, ParamDomainId, SourceParamIndex, SubstError,
+        CompleteSubst, ParamBasis, ParamDomainId, ParamKey, SourceParamIndex, SubstError,
         collect_generic_params, param_schema,
     },
     unify::UnificationTable,
@@ -3191,6 +3191,25 @@ impl<'db> ConstCaptureDomain<'db> {
     /// capture reads without spelling them.
     pub(crate) fn has_formals(self, db: &'db dyn HirAnalysisDb) -> bool {
         self.materialize(db).len(db) != 0
+    }
+
+    pub(crate) fn bind_written(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mut value: impl FnMut(ParamKey<'db>) -> Option<TyId<'db>>,
+    ) -> Result<ConstCaptureEnv<'db>, ParamKey<'db>> {
+        let domain = self.materialize(db);
+        let schema = domain.schema(db);
+        let values = domain
+            .slots(db)
+            .map(|slot| {
+                let key = schema.key_at(db, slot).expect("capture slot has a key");
+                value(key).ok_or(key)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ConstCaptureEnv::Bound(
+            CompleteSubst::new(domain, db, values).expect("complete written capture"),
+        ))
     }
 }
 

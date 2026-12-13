@@ -960,6 +960,237 @@ type L = App<trait PlainDefault<One>, u8>
 }
 
 #[test]
+fn dependent_const_param_refusal_is_order_and_arity_independent() {
+    let prelude = "\
+trait K { const V: usize }
+struct Arr<const X: usize> {}
+trait HasA { type A }
+impl<const X: usize> HasA for Arr<X> { type A = u8 }
+struct One {}
+impl K for One { const V: usize = 1 }
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, S> = Req<P<S>>
+";
+    let tr_decl = "trait Tr<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}\n";
+    let sub_decl = "trait Sub: Tr<One, 1> {}\n";
+    let uses = [
+        "type U = Fam<trait Tr>\n",
+        "type U = Fam<trait Tr<One>>\n",
+        "type U = Fam<trait Tr<One, 1>>\n",
+        "type U = App<trait Tr, u8>\n",
+        "type U = App<trait Tr<One>, u8>\n",
+        "fn f(_ x: Fam<trait Tr<One, 1>>) {}\n",
+        "fn f(_ x: App<trait Tr<One>, u8>) {}\n",
+    ];
+    for use_site in uses {
+        let sub_before = format!("{prelude}{sub_decl}{tr_decl}{use_site}");
+        let sub_after = format!("{prelude}{tr_decl}{sub_decl}{use_site}");
+        for source in [&sub_before, &sub_after] {
+            let faults = primary_span_texts("dep_const_order.fe", source);
+            assert_eq!(faults.len(), 1, "{source}: {faults:?}");
+            assert_eq!(faults[0].0, "3-0098", "{source}: {faults:?}");
+            assert!(faults[0].1.starts_with("trait Tr"), "{source}: {faults:?}");
+        }
+    }
+
+    // Const expressions mentioning another const param or Self are also refused.
+    for extra in [
+        "trait DepM<const M: usize, const N: <Arr<{ M + 1 }> as HasA>::A> {}\ntype U = Fam<trait DepM<1, 2>>\n",
+        "trait DepS<const N: <Arr<{ Self::V }> as HasA>::A>: K {}\ntype U = Fam<trait DepS<1>>\n",
+    ] {
+        let source = format!("{prelude}{extra}");
+        let codes = diagnostic_codes("dep_const_expr.fe", &source);
+        assert_eq!(codes, ["3-0098"], "{source}");
+    }
+}
+
+#[test]
+fn non_plain_const_param_traits_are_refused() {
+    let prelude = "\
+trait K {
+    type V
+    const C: usize
+}
+struct One {}
+impl K for One {
+    type V = u8
+    const C: usize = 1
+}
+struct Arr<const N: usize> {}
+trait HasA { type A }
+impl<const N: usize> HasA for Arr<N> { type A = u8 }
+impl HasA for One { type A = u8 }
+trait Unimplemented {}
+fn require<X: Unimplemented>() {}
+struct Fam<P: * -> Constraint> {}
+";
+
+    // Non-plain const parameter types (projections, aliases to projections,
+    // closed trait-const projections, self-references, mutual cycles, generic
+    // nominals/aliases with defaults) are uniformly refused with 3-0098 and
+    // never silently bypass `Unimplemented` or produce 16-0010.
+    for (name, decl) in [
+        (
+            "closed_proj",
+            "trait Bad<const N: <One as K>::V = 1> {}\nfn f() { require<Fam<trait Bad>>() }",
+        ),
+        (
+            "closed_trait_const_proj",
+            "trait Bad<const N: <Arr<<One as K>::C> as HasA>::A = 1> {}\nfn f() { require<Fam<trait Bad<1>>>() }",
+        ),
+        (
+            "alias_to_proj",
+            "type PA = <One as HasA>::A\ntrait Bad<const N: PA = 1> {}\nfn f() { require<Fam<trait Bad<1>>>() }",
+        ),
+        (
+            "direct_self_ref",
+            "trait Bad<const N: <One as Bad<1>>::A = 1> { type A }\nfn f() { require<Fam<trait Bad<1>>>() }",
+        ),
+        (
+            "self_family_ref",
+            "trait Bad<const N: <Fam<trait Bad<1>> as HasA>::A = 1> {}\nfn f() { require<Fam<trait Bad<1>>>() }",
+        ),
+        (
+            "mutual_traits",
+            "trait Bad<const N: <One as Other<1>>::B = 1> { type A }\ntrait Other<const N: <One as Bad<1>>::A = 1> { type B }\nfn f() { require<Fam<trait Bad<1>>>() }",
+        ),
+        (
+            "generic_alias_default",
+            "type Id<T = <One as Bad<1>>::A> = T\ntrait Bad<const N: Id = 1> { type A }\nfn f() { require<Fam<trait Bad<1>>>() }",
+        ),
+        (
+            "generic_enum_default",
+            "enum GMode<T = u8> { A, B }\ntrait Bad<const N: GMode = GMode::A> {}\nfn f() { require<Fam<trait Bad>>() }",
+        ),
+        (
+            "generic_struct_default",
+            "struct Wrap<T = <One as Bad<1>>::A> {}\ntrait Bad<const N: Wrap = 1> { type A }\nfn f() { require<Fam<trait Bad<1>>>() }",
+        ),
+    ] {
+        let source = format!("{prelude}{decl}\n");
+        let codes = diagnostic_codes(&format!("non_plain_{name}.fe"), &source);
+        assert!(
+            codes.iter().all(|c| c == "3-0098") && !codes.is_empty(),
+            "{name}: expected only 3-0098, got {codes:?}\n{source}"
+        );
+    }
+
+    // Primitive parent segment (`u8::Mode`) is not a plain path.
+    let prim_parent =
+        format!("{prelude}trait Bad<const N: u8::Mode> {{}}\ntype U = Fam<trait Bad<1>>\n");
+    let codes = diagnostic_codes("prim_parent_seg.fe", &prim_parent);
+    assert!(codes.iter().any(|c| c == "3-0098"), "{codes:?}");
+
+    // Empty generic arguments on a module segment must not bypass the plain const parameter check.
+    let mod_empty_non_plain = format!(
+        "{prelude}mod m {{ pub trait Foo<T: super::K<V = u8>, const N: T::V> {{}} }}\nfn f() {{ require<Fam<trait m<>::Foo<One, 1>>>() }}\n"
+    );
+    let codes = diagnostic_codes("mod_empty_non_plain.fe", &mod_empty_non_plain);
+    assert_eq!(codes, ["3-0098"], "{codes:?}");
+
+    // `Trait<args>::Self<args>` must also be refused (`3-0098`).
+    let trait_self_non_plain = format!(
+        "{prelude}trait Foo<T: K<V = u8>, const N: T::V> {{}}\nfn f() {{ require<Fam<trait Foo<One, 1>::Self<One, 1>>>() }}\n"
+    );
+    let codes = diagnostic_codes("trait_self_non_plain.fe", &trait_self_non_plain);
+    assert_eq!(codes, ["3-0098"], "{codes:?}");
+}
+
+#[test]
+fn refused_const_param_trait_self_path_uses_caller_lowering_context() {
+    let prelude = "\
+trait HasTy { type Ty }
+struct S {}
+impl HasTy for S { type Ty = usize }
+trait NonPlain<T: HasTy<Ty = usize>, const N: T::Ty> {}
+trait Marker {}
+struct Fam<P: * -> Constraint> {}
+";
+
+    // A failing const expression in the parent segment of `NonPlain<...>::Self<...>`
+    // must use the caller's lowering context: eager positions report the const
+    // expression error (never silent acceptance and never `16-0010`), matching
+    // the exact family-free trait bound control.
+    for (expr_name, expr, expected_code) in [
+        ("undefined_var", "nope", "8-0012"),
+        ("type_mismatch", "1 + true", "2-0013"),
+    ] {
+        let ctrl_src = format!("{prelude}fn f<X: NonPlain<S, {{ {expr} }}>::Self<S, 1>>() {{}}\n");
+        let ctrl_codes = diagnostic_codes(&format!("nonplain_ctrl_{expr_name}.fe"), &ctrl_src);
+        assert!(
+            ctrl_codes.iter().any(|c| c == expected_code),
+            "control {expr_name}: expected {expected_code}, got {ctrl_codes:?}"
+        );
+        assert!(
+            !ctrl_codes.iter().any(|c| c == "16-0010"),
+            "control {expr_name}: unexpected 16-0010 in {ctrl_codes:?}"
+        );
+
+        let fam = format!("Fam<trait NonPlain<S, {{ {expr} }}>::Self<S, 1>>");
+        for (pos, body) in [
+            ("param", format!("fn f(_ x: {fam}) {{}}")),
+            ("ret", format!("fn f() -> {fam} {{ loop {{}} }}")),
+            ("field", format!("struct Hold {{ x: {fam} }}")),
+            ("alias", format!("type A = {fam}")),
+            (
+                "where_subject",
+                format!("fn f<T>() where ({fam}, T): Marker {{}}"),
+            ),
+            ("body", format!("fn f() {{ let _x: {fam} = loop {{}} }}")),
+        ] {
+            let src = format!("{prelude}{body}\n");
+            let codes = diagnostic_codes(&format!("nonplain_{expr_name}_{pos}.fe"), &src);
+            assert!(
+                codes.iter().any(|c| c == expected_code),
+                "{expr_name} @ {pos}: expected {expected_code}, got {codes:?}"
+            );
+            assert!(
+                !codes.iter().any(|c| c == "16-0010"),
+                "{expr_name} @ {pos}: unexpected 16-0010 in {codes:?}"
+            );
+        }
+
+        // Impl headers match the exact family-free impl-header control: `{ nope }`
+        // reports `8-0012`, while an unused impl header's const-arg type mismatch
+        // matches the family-free control on the main branch.
+        let impl_ctrl_src =
+            format!("{prelude}impl NonPlain<S, {{ {expr} }}>::Self<S, 1> for S {{}}\n");
+        let impl_fam_src = format!("{prelude}impl Marker for {fam} {{}}\n");
+        let impl_ctrl_codes = diagnostic_codes(
+            &format!("nonplain_{expr_name}_impl_ctrl.fe"),
+            &impl_ctrl_src,
+        );
+        let impl_fam_codes =
+            diagnostic_codes(&format!("nonplain_{expr_name}_impl_fam.fe"), &impl_fam_src);
+        assert_eq!(
+            impl_fam_codes, impl_ctrl_codes,
+            "{expr_name} @ impl_header: fam={impl_fam_codes:?} vs ctrl={impl_ctrl_codes:?}"
+        );
+        if expr_name == "undefined_var" {
+            assert!(
+                impl_fam_codes.iter().any(|c| c == "8-0012"),
+                "undefined_var @ impl_header: expected 8-0012, got {impl_fam_codes:?}"
+            );
+        }
+
+        // Deferred position (type parameter default): the default lowers
+        // deferred, so the non-plain const-parameter guard refuses the family
+        // with `3-0098` without evaluating the parent const body prematurely.
+        let def_src = format!("{prelude}struct Wrap<T = {fam}> {{}}\n");
+        let def_codes = diagnostic_codes(&format!("nonplain_{expr_name}_default.fe"), &def_src);
+        assert!(
+            def_codes.iter().any(|c| c == "3-0098"),
+            "{expr_name} @ default: expected 3-0098, got {def_codes:?}"
+        );
+        assert!(
+            !def_codes.iter().any(|c| c == "16-0010"),
+            "{expr_name} @ default: unexpected 16-0010 in {def_codes:?}"
+        );
+    }
+}
+
+#[test]
 fn family_wf_cycles_converge_across_all_wf_tiers() {
     let prelude = "\
 struct Fam<P: * -> Constraint> {}
@@ -2852,6 +3083,16 @@ trait Projection<T> { type Item }
 trait Good {}
 struct Provider {}
 impl<T> Bound<T> for Provider {}
+struct S {}
+trait HasTy { type Ty }
+impl HasTy for S { type Ty = usize }
+trait NonPlain<T: HasTy<Ty = usize>, const N: T::Ty> {}
+trait Known<const N: <S as HasTy>::Ty> {}
+trait Split<T: HasTy<Ty = usize>, const N: T::Ty, const M: usize> {}
+struct Token<T> {}
+enum Choice<T> { A }
+impl<T> HasTy for Token<T> { type Ty = Choice<T> }
+trait Symbolic<T, const N: <Token<T> as HasTy>::Ty> {}
 ";
     let mut failures = Vec::new();
     for (source, expected) in [
@@ -2921,8 +3162,60 @@ impl<T> Bound<T> for Provider {}
             vec!["3-0012"],
         ),
         (
+            "fn f() uses (key: Bound<Fam<trait NonPlain<S, 1>>>) {}",
+            vec!["3-0098"],
+        ),
+        (
             "fn f() {\n    let provider = Provider {}\n    with (Bound<Fam<trait Good>> = provider) {}\n}",
             vec![],
+        ),
+        (
+            "type A = Fam<trait NonPlain<NoSuch, 1>>",
+            vec!["2-0002", "3-0098"],
+        ),
+        (
+            "type A = Fam<trait NonPlain<S, { core::size_of<String<32>>() }>>",
+            vec!["3-0033", "3-0098"],
+        ),
+        (
+            "type A = Fam<trait NonPlain<S, { 1 / 0 }>>",
+            vec!["3-0025", "3-0098"],
+        ),
+        (
+            "type A = Fam<trait Known<{ 1 / 0 }>>",
+            vec!["3-0025", "3-0098"],
+        ),
+        (
+            "type A = Fam<trait Split<S, 1, { 1 / 0 }>>",
+            vec!["3-0025", "3-0098"],
+        ),
+        (
+            "type A = Fam<trait Known<{ unknown_const }>>",
+            vec!["3-0098", "8-0012"],
+        ),
+        (
+            "type A = Fam<trait Symbolic<S, { Choice<S>::A }>>",
+            vec!["3-0098"],
+        ),
+        (
+            "type A = Fam<trait Symbolic<S, { Choice<u256>::A }>>",
+            vec!["3-0011", "3-0098"],
+        ),
+        (
+            "type A = Fam<trait Symbolic<NoSuch, { Choice<u256>::A }>>",
+            vec!["2-0002", "3-0098"],
+        ),
+        (
+            "type A<T> = Fam<trait Symbolic<T, { Choice<T>::A }>>",
+            vec!["3-0098"],
+        ),
+        (
+            "type A<T> = Fam<trait Symbolic<T, { Choice<u256>::A }>>",
+            vec!["3-0011", "3-0098"],
+        ),
+        (
+            "type A = Fam<trait Split<NoSuch, 1, { 1 / 0 }>>",
+            vec!["2-0002", "3-0025", "3-0098"],
         ),
     ] {
         let mut actual =

@@ -6,54 +6,230 @@
 //! written-type check reports every fault where it runs, at the span of the
 //! part that is wrong, through [`FamilyFault::diag`].
 
-use crate::analysis::name_resolution::diagnostics::PathResDiag;
+use crate::analysis::name_resolution::{
+    NameResKind, diagnostics::PathResDiag, resolve_type_path_definition,
+};
 use crate::{
     analysis::{
         HirAnalysisDb,
         ty::{
-            const_ty::LoweringContext,
+            const_ty::{ConstBodyLowering, LoweringContext},
             diagnostics::{ImplDiag, TyDiagCollection, TyLowerDiag},
+            generic_defaults::{check_argument, const_parameter_expectation},
             shape::{lower_shape_list, lower_shape_value},
+            subst::ParameterSubst,
             trait_resolution::PredicateListId,
-            ty_def::{ShapeMode, TyData, TyId},
-            ty_error::maybe_mut_part_positions,
-            ty_lower::super_trait_declaring,
+            ty_def::{InvalidCause, ShapeMode, TyData, TyId},
+            ty_error::{first_invalid_ty_cause, maybe_mut_part_positions},
+            ty_lower::{
+                ParamDomainId, ParamSchemaId, PartialSubst, SourceParamIndex,
+                lower_generic_arg_list, super_trait_declaring,
+            },
         },
     },
     core::semantic::mut_grant,
     hir_def::{
-        GenericArg, GenericParam, GenericParamOwner, IdentId, PathId, Trait, TypeMode,
-        scope_graph::ScopeId,
+        GenericArg, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, PathId, PathKind,
+        Trait, TypeAlias, TypeId, TypeKind, TypeMode, scope_graph::ScopeId,
     },
     visitor::prelude::DynLazySpan,
 };
 
-/// Whether any const parameter of `trait_` has an invalid evaluated type.
-pub(crate) fn has_invalid_const_param<'db>(db: &'db dyn HirAnalysisDb, trait_: Trait<'db>) -> bool {
+/// A const parameter of a trait whose declared type is not plain (or whose
+/// evaluated type is invalid without a declaration diagnostic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub(crate) struct NonPlainConstParam<'db> {
+    pub(crate) param_idx: usize,
+    pub(crate) name: Option<IdentId<'db>>,
+}
+
+/// Whether `hir_ty` written in `scope` is plain: a path with no projections
+/// and no generic arguments on any segment that resolves in the type namespace
+/// to a primitive, a non-generic struct or enum, or a non-generic type alias
+/// whose right-hand side is itself plain.
+fn is_plain_const_param_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    hir_ty: TypeId<'db>,
+    visited_aliases: &mut Vec<TypeAlias<'db>>,
+) -> bool {
+    let TypeKind::Path(Partial::Present(path)) = hir_ty.data(db) else {
+        return false;
+    };
+    if !std::iter::successors(Some(*path), |segment| segment.parent(db)).all(|segment| {
+        matches!(
+            segment.kind(db),
+            PathKind::Ident {
+                ident: Partial::Present(_),
+                generic_args,
+            } if generic_args.is_empty(db)
+        )
+    }) {
+        return false;
+    }
+    match resolve_type_path_definition(db, *path, scope) {
+        Some(NameResKind::Prim(_)) => true,
+        Some(NameResKind::Scope(ScopeId::Item(ItemKind::Struct(struct_)))) => {
+            GenericParamOwner::Struct(struct_)
+                .params(db)
+                .next()
+                .is_none()
+        }
+        Some(NameResKind::Scope(ScopeId::Item(ItemKind::Enum(enum_)))) => {
+            GenericParamOwner::Enum(enum_).params(db).next().is_none()
+        }
+        Some(NameResKind::Scope(ScopeId::Item(ItemKind::TypeAlias(alias)))) => {
+            if GenericParamOwner::TypeAlias(alias)
+                .params(db)
+                .next()
+                .is_some()
+                || visited_aliases.contains(&alias)
+            {
+                return false;
+            }
+            let Some(rhs) = alias.type_ref(db).to_opt() else {
+                return false;
+            };
+            visited_aliases.push(alias);
+            is_plain_const_param_ty(db, alias.scope(), rhs, visited_aliases)
+        }
+        _ => false,
+    }
+}
+
+/// The first const parameter of `trait_` whose declared type is not plain.
+/// Decided purely from the HIR of the trait declaration and type-namespace
+/// name resolution, without evaluating types, constraints, or defaults.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn first_non_plain_const_param<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+) -> Option<NonPlainConstParam<'db>> {
+    let owner = GenericParamOwner::Trait(trait_);
+    let mut visited_aliases = Vec::new();
+    for view in owner.params(db) {
+        let GenericParam::Const(const_param) = view.param else {
+            continue;
+        };
+        let Some(ty) = const_param.ty.to_opt() else {
+            continue;
+        };
+        visited_aliases.clear();
+        if !is_plain_const_param_ty(db, trait_.scope(), ty, &mut visited_aliases) {
+            return Some(NonPlainConstParam {
+                param_idx: view.idx,
+                name: const_param.name.to_opt(),
+            });
+        }
+    }
+    None
+}
+
+pub(crate) struct WrittenFamilyParam<'db> {
+    pub(crate) formal: TyId<'db>,
+    pub(crate) expected: Option<TyId<'db>>,
+}
+
+/// The expectations available in each written slot before forming the family.
+/// Only successfully checked written arguments enter the prefix. The subject
+/// is free, and a failed argument leaves its slot unbound.
+pub(crate) fn refused_family_params<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    path: PathId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Vec<Option<WrittenFamilyParam<'db>>> {
+    let list = path.generic_args(db);
+    let set = trait_.param_set(db);
+    let schema = ParamSchemaId::full(db, trait_.into());
+    let mut prefix = PartialSubst::new(db, ParamDomainId::full(db, schema));
+    let lowered = lower_generic_arg_list(db, list, scope, assumptions, lowering_cx);
+    list.data(db)
+        .iter()
+        .zip(lowered)
+        .filter(|(arg, _)| !matches!(arg, GenericArg::AssocType(_)))
+        .enumerate()
+        .map(|(index, (_, arg))| {
+            let formal = set.param_by_original_idx(db, index)?;
+            if matches!(formal.data(db), TyData::Invalid(_)) {
+                return None;
+            }
+            let index = SourceParamIndex(index);
+            let domain = schema.allowed_default_dependencies(db, index)?;
+            let subst = ParameterSubst::Written {
+                subst: &prefix,
+                domain,
+            };
+            let evaluate = lowering_cx.const_bodies() == ConstBodyLowering::Eager
+                || !arg.preserves_const_arg_metadata(db);
+            let expected = const_parameter_expectation(db, formal, subst);
+            if let Ok(expected) = expected
+                && let Ok(arg) = check_argument(db, arg, formal.kind(db), expected, evaluate)
+            {
+                let key = schema.source_key(db, index).expect("written source slot");
+                prefix
+                    .bind(db, key, arg)
+                    .expect("one argument per source slot");
+            }
+            Some(WrittenFamilyParam {
+                formal,
+                expected: expected.ok().flatten(),
+            })
+        })
+        .collect()
+}
+
+/// The first const parameter of `trait_` whose evaluated type is invalid,
+/// paired with whether that invalidity has no declaration diagnostic of its
+/// own (`Other` or `CycleRecovery` on a syntactically present parameter).
+/// Call only after [`first_non_plain_const_param`] returns `None`.
+pub(crate) fn first_invalid_const_param<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+) -> Option<(NonPlainConstParam<'db>, bool)> {
     let owner = GenericParamOwner::Trait(trait_);
     let evaluated = trait_.original_params(db);
     for view in owner.params(db) {
-        let GenericParam::Const(_) = view.param else {
+        let GenericParam::Const(const_param) = view.param else {
             continue;
         };
         let Some(&param) = evaluated.get(view.idx) else {
             continue;
         };
-        let invalid = match param.data(db) {
-            TyData::Invalid(_) => true,
-            TyData::ConstTy(const_ty) => const_ty.ty(db).has_invalid(db),
-            _ => false,
+        let invalid_ty = match param.data(db) {
+            TyData::Invalid(_) => Some(param),
+            TyData::ConstTy(const_ty) => {
+                let ty = const_ty.ty(db);
+                ty.has_invalid(db).then_some(ty)
+            }
+            _ => None,
         };
-        if invalid {
-            return true;
+        if let Some(ty) = invalid_ty {
+            let has_decl = const_param.name.is_present() && const_param.ty.is_present();
+            let undiagnosed = has_decl
+                && matches!(
+                    first_invalid_ty_cause(db, ty),
+                    Some(InvalidCause::Other | InvalidCause::CycleRecovery)
+                );
+            return Some((
+                NonPlainConstParam {
+                    param_idx: view.idx,
+                    name: const_param.name.to_opt(),
+                },
+                undiagnosed,
+            ));
         }
     }
-    false
+    None
 }
 
 /// A part of the generic arguments of the trait path of a family.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FaultSite {
+    /// The whole written trait family, `trait Name<..>`.
+    Family,
     /// The name of the trait.
     Trait,
     /// Generic argument `arg`.
@@ -72,6 +248,13 @@ pub enum FaultSite {
 /// A fault of a written family.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum FamilyFault<'db> {
+    /// The trait declares a const parameter whose declared type is not plain
+    /// (or whose evaluated type is invalid without a declaration diagnostic).
+    NonPlainConstParam {
+        trait_: Trait<'db>,
+        param_idx: usize,
+        param: Option<IdentId<'db>>,
+    },
     /// `_` written as a trait argument.
     InferArg { arg: usize },
     /// A mode written as a trait argument.
@@ -127,6 +310,17 @@ impl<'db> FamilyFault<'db> {
                 .map_or_else(|| "<missing>".to_string(), |ident| name(&ident))
         };
         match self {
+            Self::NonPlainConstParam { trait_, param, .. } => match param {
+                Some(param) => format!(
+                    "const parameter `{}` of `{}` does not have a plain type",
+                    name(param),
+                    trait_name(trait_),
+                ),
+                None => format!(
+                    "a const parameter of `{}` does not have a plain type",
+                    trait_name(trait_),
+                ),
+            },
             Self::InferArg { .. } => "`_` as an argument of a trait".to_string(),
             Self::ModeArg { .. } => "a mode as an argument of a trait".to_string(),
             Self::ArgNum {
@@ -168,6 +362,17 @@ impl<'db> FamilyFault<'db> {
         mut span: impl FnMut(FaultSite) -> DynLazySpan<'db>,
     ) -> TyDiagCollection<'db> {
         match self.clone() {
+            Self::NonPlainConstParam {
+                trait_,
+                param_idx,
+                param,
+            } => TyLowerDiag::FamilyNonPlainConstParam {
+                span: span(FaultSite::Family),
+                trait_,
+                param_idx,
+                param,
+            }
+            .into(),
             Self::InferArg { arg } => {
                 TyLowerDiag::InferArgOutsideCall(span(FaultSite::Arg(arg))).into()
             }
@@ -246,8 +451,19 @@ pub(crate) fn family_faults<'db>(
     assumptions: PredicateListId<'db>,
     lowering_cx: &LoweringContext<'db>,
 ) -> Vec<FamilyFault<'db>> {
+    let refused = first_non_plain_const_param(db, trait_).or_else(|| {
+        first_invalid_const_param(db, trait_)
+            .and_then(|(param, undiagnosed)| undiagnosed.then_some(param))
+    });
     let args = path.generic_args(db).data(db);
     let mut faults = Vec::new();
+    if let Some(param) = refused {
+        faults.push(FamilyFault::NonPlainConstParam {
+            trait_,
+            param_idx: param.param_idx,
+            param: param.name,
+        });
+    }
 
     // `_` and a mode are no argument of a trait, and count as written.
     let mut written = 0;

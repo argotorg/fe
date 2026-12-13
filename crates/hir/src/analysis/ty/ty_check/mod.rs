@@ -8208,14 +8208,16 @@ impl<'db> TyCheckerFinalizer<'db> {
             if let (const_requirements::WrittenEntry::Type(written), Some((wf, diag))) =
                 (entry, failure)
             {
-                match wf {
-                    WellFormedness::IllFormed { goal, .. } => {
-                        self.written_goals.insert((written.stmt, goal));
+                if !written.in_untyped_const {
+                    match wf {
+                        WellFormedness::IllFormed { goal, .. } => {
+                            self.written_goals.insert((written.stmt, goal));
+                        }
+                        WellFormedness::UnformableGoal(err) => {
+                            self.written_unformable.insert((written.stmt, err));
+                        }
+                        WellFormedness::WellFormed => {}
                     }
-                    WellFormedness::UnformableGoal(err) => {
-                        self.written_unformable.insert((written.stmt, err));
-                    }
-                    WellFormedness::WellFormed => {}
                 }
                 self.diags.push(diag.into());
             }

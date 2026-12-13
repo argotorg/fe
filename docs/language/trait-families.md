@@ -73,7 +73,9 @@ same.
   binding written twice is an error, and so is a binding the trait does not
   declare.
 - A written constant is evaluated first, so `trait Fixed<{ 2 + 2 }>` is `trait
-  Fixed<4>`. The declaration determines the constant's type, just as for a bound.
+  Fixed<4>`. For a trait whose constant parameters have plain types (such as
+  `const N: usize`, `bool`, a non-generic unit enum or a non-generic alias to
+  one), the declaration determines the constant's type, just as for a bound.
 - Nothing is filled in from the defaults of the trait where a family is
   written. With `trait Fixed<const N: usize = 4>`, `trait Fixed` and `trait
   Fixed<4>` are two families, though they give the same goal for every subject.
@@ -358,3 +360,24 @@ trait Next: Parent {}
   `Hold3<Need>` for `struct Hold3<Q: * -> *> { x: Q<N> }` and `struct Need<X:
   B>` is accepted without an implementation of `B`, and a family `Hold<trait
   F>` is accepted in the same way.
+- A family can only be formed from a trait whose constant parameters all have
+  plain declared types: a path with no generic arguments on any segment that
+  resolves in the type namespace to a primitive type, a non-generic struct or
+  enum, or a non-generic type alias whose right-hand side is itself plain. Any
+  other declared constant-parameter type (such as a projection `T::Ty` or
+  `<S as HasTy>::Ty`, a generic enum, struct or alias even with defaults, an alias
+  to a projection, or a non-path type) is refused with 3-0098 at the place the
+  family is written, whether the family is applied or unapplied and whatever
+  arguments it writes. The checker uses the type declared for each const slot
+  when it can derive that type from the declaration and the available written
+  arguments. A slot that needs an unavailable argument or the open subject
+  still has its nested written types checked.
+  Ordinary bounds and implementations can still use these traits.
+  Plain declared types (primitives, non-generic
+  unit enums, module-qualified or `use`-imported paths, non-generic plain
+  aliases, and plain types with parameter-dependent defaults) remain accepted,
+  even when shadowed in the value namespace by an associated constant; an
+  invalid plain constant-parameter type (such as a struct or `String`) reports
+  its ordinary declaration diagnostic (3-0009) and forms no family. This limit
+  is tracked in argotorg/fe#2126 and stays until the compiler computes
+  non-plain constant-parameter types reliably regardless of query order.

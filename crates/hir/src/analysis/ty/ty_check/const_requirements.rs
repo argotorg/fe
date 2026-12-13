@@ -8,9 +8,10 @@ use super::*;
 use crate::analysis::name_resolution::{
     TypePosition,
     method_selection::{MethodCandidate, select_method_candidate},
-    resolve_path_with_minter,
+    resolve_path_with_minter, resolve_valid_trait_path,
 };
 use crate::analysis::ty::canonical::Canonicalized;
+use crate::analysis::ty::family_fault::{first_non_plain_const_param, refused_family_params};
 use crate::analysis::ty::trait_resolution::constraint::collect_constraints;
 use crate::analysis::ty::{
     const_ty::ConstBodyLowering,
@@ -1776,6 +1777,8 @@ pub(super) struct WrittenType<'db> {
     pub(super) scope: ScopeId<'db>,
     /// The statement it is written in, in a body.
     pub(super) stmt: Option<StmtId>,
+    /// The containing checker has no inferred expressions for this body.
+    pub(super) in_untyped_const: bool,
     /// Its lowering, unless the listing lowers nothing (`written_type_sites`).
     lowered: Option<TyId<'db>>,
     /// How the path was positioned when written (`TypePosition::GenericArg`
@@ -1879,6 +1882,7 @@ fn collect_written<'db>(
         default_depth: usize,
         /// The statement being walked, in a body.
         stmt: Option<StmtId>,
+        in_untyped_const: bool,
         /// How deep the walk is inside a written type.
         type_depth: usize,
     }
@@ -1941,7 +1945,7 @@ fn collect_written<'db>(
             let ty_span = ctxt.span();
             let span = ty_span.clone().map(Into::into);
             self.written_type(hir_ty, scope, span, ty_span, TypePosition::Type, |this| {
-                walk_type(this, ctxt, hir_ty)
+                this.walk_written_type(ctxt, hir_ty)
             });
         }
 
@@ -1967,7 +1971,7 @@ fn collect_written<'db>(
                 Some(ty_span.clone().into()),
                 Some(ty_span),
                 TypePosition::GenericArg,
-                |this| walk_type(this, &mut ty_ctxt, hir_ty),
+                |this| this.walk_written_type(&mut ty_ctxt, hir_ty),
             );
         }
 
@@ -2046,6 +2050,60 @@ fn collect_written<'db>(
         }
     }
     impl<'db> Collector<'db> {
+        fn walk_written_type(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+            hir_ty: crate::hir_def::TypeId<'db>,
+        ) {
+            let db = self.db;
+            let scope = ctxt.scope();
+            let Some((path, trait_)) = refused_family_path(
+                db,
+                hir_ty,
+                scope,
+                || assumptions_at(db, scope),
+                &LoweringContext::new(),
+            ) else {
+                return walk_type(self, ctxt, hir_ty);
+            };
+            if let Some(parent) = path.parent(db)
+                && self.lower
+                && self.default_depth == 0
+            {
+                let bodies = trait_ref_const_args(db, parent, scope, assumptions_at(db, scope));
+                if !bodies.is_empty() {
+                    self.entries.push(WrittenEntry::ConstBodies(bodies));
+                }
+            }
+            let params = (self.lower && self.default_depth == 0).then(|| {
+                refused_family_params(
+                    db,
+                    trait_,
+                    path,
+                    scope,
+                    assumptions_at(db, scope),
+                    &LoweringContext::deferred(),
+                )
+            });
+            walk_refused_family(self, ctxt, path, |this, ctxt, slot, body| {
+                if let Some(expected) = params
+                    .as_ref()
+                    .and_then(|params| params.get(slot))
+                    .and_then(Option::as_ref)
+                    .and_then(|param| param.expected)
+                {
+                    this.entries
+                        .push(WrittenEntry::ConstBodies(vec![(body, expected)]));
+                    return;
+                }
+                let stmt = this.stmt.take();
+                let outer = std::mem::replace(&mut this.in_untyped_const, true);
+                walk_body(this, ctxt, body);
+                this.in_untyped_const = outer;
+                this.stmt = stmt;
+            });
+        }
+
         /// Lists a written type at `span`, written at `position`: the
         /// anonymous constants written in it, then the types nested in it,
         /// which `walk_nested` visits, then the type itself.
@@ -2086,6 +2144,7 @@ fn collect_written<'db>(
                     ty_span,
                     scope,
                     stmt: self.stmt,
+                    in_untyped_const: self.in_untyped_const,
                     lowered,
                     position,
                     requirements,
@@ -2103,6 +2162,7 @@ fn collect_written<'db>(
         defaults: FxHashSet::default(),
         default_depth: 0,
         stmt: None,
+        in_untyped_const: false,
         type_depth: 0,
     };
     collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
@@ -2451,6 +2511,42 @@ pub(super) fn written_type_const_args<'db>(
             ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
             hir_ty: crate::hir_def::TypeId<'db>,
         ) {
+            if let Some((path, trait_)) = refused_family_path(
+                self.db,
+                hir_ty,
+                ctxt.scope(),
+                || self.assumptions,
+                &LoweringContext::deferred(),
+            ) {
+                if let Some(parent) = path.parent(self.db) {
+                    self.found.extend(trait_ref_const_args(
+                        self.db,
+                        parent,
+                        ctxt.scope(),
+                        self.assumptions,
+                    ));
+                }
+                let params = refused_family_params(
+                    self.db,
+                    trait_,
+                    path,
+                    ctxt.scope(),
+                    self.assumptions,
+                    &LoweringContext::deferred(),
+                );
+                walk_refused_family(self, ctxt, path, |this, ctxt, slot, body| {
+                    if let Some(expected) = params
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .and_then(|param| param.expected)
+                    {
+                        this.found.push((body, expected));
+                    } else {
+                        crate::visitor::walk_body(this, ctxt, body);
+                    }
+                });
+                return;
+            }
             self.found.extend(written_const_args(
                 self.db,
                 hir_ty,
@@ -2486,6 +2582,68 @@ pub(super) fn written_type_const_args<'db>(
     };
     finder.visit_ty(&mut VisitorCtxt::new(db, scope, span), hir_ty);
     finder.found
+}
+
+/// The path of a trait family whose trait has a const parameter whose
+/// declared type is not plain. Such a family is refused from HIR without
+/// evaluating the trait's parameters or defaults, so const-requirement
+/// collection must not resolve its trait path either.
+fn refused_family_path<'db>(
+    db: &'db dyn HirAnalysisDb,
+    hir_ty: crate::hir_def::TypeId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: impl FnOnce() -> PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Option<(PathId<'db>, crate::hir_def::Trait<'db>)> {
+    let crate::hir_def::TypeKind::TraitFamily(Partial::Present(reference)) = hir_ty.data(db) else {
+        return None;
+    };
+    let path = reference.path(db).to_opt()?;
+    let trait_ = resolve_valid_trait_path(db, path, scope, assumptions(), lowering_cx)?;
+    first_non_plain_const_param(db, trait_).map(|_| (path, trait_))
+}
+
+/// Visits the written slots of a refused reference without checking the
+/// parameter-dependent trait application. Const bodies use their own slot's
+/// declaration when it can supply a type.
+fn walk_refused_family<'db, V: crate::visitor::Visitor<'db>>(
+    visitor: &mut V,
+    ctxt: &mut crate::visitor::VisitorCtxt<'db, crate::span::types::LazyTySpan<'db>>,
+    path: PathId<'db>,
+    mut const_body: impl FnMut(
+        &mut V,
+        &mut crate::visitor::VisitorCtxt<'db, crate::span::item::LazyBodySpan<'db>>,
+        usize,
+        Body<'db>,
+    ),
+) {
+    use crate::visitor::{VisitorCtxt, walk_path};
+    let db = ctxt.db();
+    let Some(span) = ctxt.span() else { return };
+    let span = span.into_trait_family_type().trait_ref().path();
+    let scope = ctxt.scope();
+    if let Some(parent) = path.parent(db) {
+        walk_path(
+            visitor,
+            &mut VisitorCtxt::new(db, scope, span.clone()),
+            parent,
+        );
+    }
+    let args_span = span.segment(path.segment_index(db)).generic_args();
+    let mut slot = 0;
+    for (index, arg) in path.generic_args(db).data(db).iter().enumerate() {
+        if let GenericArg::Const(arg) = arg {
+            if let Some(body) = arg.value.to_opt() {
+                const_body(visitor, &mut VisitorCtxt::with_body(db, body), slot, body);
+            }
+        } else {
+            visitor.visit_generic_arg(
+                &mut VisitorCtxt::new(db, scope, args_span.clone().arg(index)),
+                arg,
+            );
+        }
+        slot += usize::from(!matches!(arg, GenericArg::AssocType(_)));
+    }
 }
 
 /// The anonymous constants passed to the segments of a trait reference's

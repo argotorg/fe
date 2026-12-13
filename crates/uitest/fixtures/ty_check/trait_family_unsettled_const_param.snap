@@ -1,0 +1,15 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_unsettled_const_param.fe
+---
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_unsettled_const_param.fe:26:16
+   │
+17 │ trait Tr<T: K, const N: <Arr<T::V> as HasA>::A> {}
+   │                         ---------------------- type of const parameter `N` is declared here
+   ·
+26 │     value: Fam<trait Tr<One, 300>>,
+   │                ^^^^^^^^^^^^^^^^^^ `Tr` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)

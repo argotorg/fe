@@ -13,7 +13,9 @@ use super::{
         ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext,
         UnevaluatedConstPolicy, const_ty_from_sem_const,
     },
-    family_fault::{family_faults, has_invalid_const_param},
+    family_fault::{
+        FamilyFault, family_faults, first_invalid_const_param, first_non_plain_const_param,
+    },
     generic_defaults::{DefaultApplication, tuple_as_shape},
     normalize::normalize_ty,
     provider::AddressSpace,
@@ -427,6 +429,16 @@ fn lower_trait_family<'db>(
     let Some(trait_) = resolve_valid_trait_path(db, path, scope, assumptions, lowering_cx) else {
         return TyId::invalid(db, InvalidCause::PathResolutionFailed { path });
     };
+    if let Some(param) = first_non_plain_const_param(db, trait_) {
+        return TyId::invalid(
+            db,
+            InvalidCause::Family(Box::new(FamilyFault::NonPlainConstParam {
+                trait_,
+                param_idx: param.param_idx,
+                param: param.name,
+            })),
+        );
+    }
     let parts = lower_trait_ref_parts(db, path, scope, assumptions, trait_, lowering_cx);
     // As for the arguments of any generic type, one that failed to lower fails
     // the family, and the error is reported where it is written.
@@ -447,7 +459,7 @@ fn lower_trait_family<'db>(
     }
     // Never form a family on a trait whose const parameter type is invalid,
     // whatever its cause and regardless of how many arguments are written.
-    if has_invalid_const_param(db, trait_) {
+    if first_invalid_const_param(db, trait_).is_some() {
         return TyId::invalid(db, InvalidCause::Other);
     }
     let TraitRefParts {
@@ -1174,6 +1186,22 @@ impl<'db> ParamSchemaId<'db> {
         self.slot_for(db, key).map(|_| key)
     }
 
+    pub(crate) fn original_key_from_precursor(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+    ) -> Option<ParamKey<'db>> {
+        let param = ty.as_generic_param(db)?;
+        let set = self.param_set(db);
+        let precursor = set.params_precursor(db).get(param.idx)?;
+        let identity = precursor.identity(db, set.scope(db), param.idx, set.offset_to_explicit(db));
+        if identity.as_ref() == Some(param) {
+            self.key_at(db, LoweredSlot(param.idx))
+        } else {
+            None
+        }
+    }
+
     /// The formal for `slot` in declaration coordinates. An associated
     /// method's inherited slots use its parent's formals, since that is how
     /// the parent's declarations refer to them.
@@ -1306,6 +1334,7 @@ pub enum SubstError<'db> {
         schema: ParamSchemaId<'db>,
         occurrence: TyId<'db>,
     },
+    InvalidOperand(TyId<'db>),
 }
 
 #[derive(Debug, Clone)]
@@ -1732,44 +1761,38 @@ impl<'db> TyParamPrecursor<'db> {
         explicit_offset: usize,
         const_ty: impl FnOnce() -> TyId<'db>,
     ) -> TyId<'db> {
-        let Partial::Present(name) = self.name else {
+        let Some(param) = self.identity(db, scope, lowered_idx, explicit_offset) else {
             return TyId::invalid(db, InvalidCause::Other);
         };
-
-        let kind = self.kind.clone().unwrap_or(Kind::Star);
-
-        match self.variant {
-            Variant::TraitSelf => {
-                let param = TyParam::trait_self(db, kind, scope);
-                TyId::new(db, TyData::TyParam(param))
-            }
-            Variant::Normal => {
-                let param = TyParam::normal_param(
-                    name,
-                    lowered_idx,
-                    kind,
-                    scope,
-                    lowered_idx.checked_sub(explicit_offset),
-                );
-                TyId::new(db, TyData::TyParam(param))
-            }
-            Variant::EffectProvider => {
-                let param = TyParam::effect_provider_param(name, lowered_idx, scope);
-                TyId::new(db, TyData::TyParam(param))
-            }
-            Variant::Const(Some(_)) => {
-                let param = TyParam::normal_param(
-                    name,
-                    lowered_idx,
-                    kind,
-                    scope,
-                    lowered_idx.checked_sub(explicit_offset),
-                );
-                let const_ty = ConstTyId::new(db, ConstTyData::TyParam(param, const_ty()));
-                TyId::new(db, TyData::ConstTy(const_ty))
-            }
-            Variant::Const(None) => TyId::invalid(db, InvalidCause::Other),
+        if self.is_const_ty() {
+            let const_ty = ConstTyId::new(db, ConstTyData::TyParam(param, const_ty()));
+            TyId::const_ty(db, const_ty)
+        } else {
+            TyId::new(db, TyData::TyParam(param))
         }
+    }
+
+    fn identity(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        lowered_idx: usize,
+        explicit_offset: usize,
+    ) -> Option<TyParam<'db>> {
+        let name = self.name.to_opt()?;
+        let kind = self.kind.clone().unwrap_or(Kind::Star);
+        Some(match self.variant {
+            Variant::TraitSelf => TyParam::trait_self(db, kind, scope),
+            Variant::Normal | Variant::Const(Some(_)) => TyParam::normal_param(
+                name,
+                lowered_idx,
+                kind,
+                scope,
+                lowered_idx.checked_sub(explicit_offset),
+            ),
+            Variant::EffectProvider => TyParam::effect_provider_param(name, lowered_idx, scope),
+            Variant::Const(None) => return None,
+        })
     }
 
     fn ty_param(

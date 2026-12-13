@@ -1,0 +1,217 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_dependent_const_param_forms.fe
+---
+error[3-0058]: type normalization limit exceeded
+   ┌─ trait_family_dependent_const_param_forms.fe:28:25
+   │
+28 │ trait DepAssoc<const N: A> {
+   │                         ^ the associated types here cannot be resolved within the limit
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:42:26
+   │
+22 │ trait TrDef<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                               ---------------------- type of const parameter `N` is declared here
+   ·
+42 │ type ZeroUnapplied = Fam<trait TrDef>
+   │                          ^^^^^^^^^^^ `TrDef` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:43:25
+   │
+22 │ trait TrDef<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                               ---------------------- type of const parameter `N` is declared here
+   ·
+43 │ type OneUnapplied = Fam<trait TrDef<One>>
+   │                         ^^^^^^^^^^^^^^^^ `TrDef` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:44:25
+   │
+22 │ trait TrDef<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                               ---------------------- type of const parameter `N` is declared here
+   ·
+44 │ type AllUnapplied = Fam<trait TrDef<One, 1>>
+   │                         ^^^^^^^^^^^^^^^^^^^ `TrDef` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:45:24
+   │
+22 │ trait TrDef<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                               ---------------------- type of const parameter `N` is declared here
+   ·
+45 │ type ZeroApplied = App<trait TrDef, u8>
+   │                        ^^^^^^^^^^^ `TrDef` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:46:23
+   │
+22 │ trait TrDef<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                               ---------------------- type of const parameter `N` is declared here
+   ·
+46 │ type OneApplied = App<trait TrDef<One>, u8>
+   │                       ^^^^^^^^^^^^^^^^ `TrDef` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:47:23
+   │
+22 │ trait TrDef<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                               ---------------------- type of const parameter `N` is declared here
+   ·
+47 │ type AllApplied = App<trait TrDef<One, 1>, u8>
+   │                       ^^^^^^^^^^^^^^^^^^^ `TrDef` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:50:29
+   │
+22 │ trait TrDef<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+   │                               ---------------------- type of const parameter `N` is declared here
+   ·
+50 │ struct DefaultParam<X = Fam<trait TrDef<One>>> {}
+   │                             ^^^^^^^^^^^^^^^^ `TrDef` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:51:19
+   │
+24 │ trait TrWhere<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+   │                           ---------------------- type of const parameter `N` is declared here
+   ·
+51 │ fn in_fn(_ x: Fam<trait TrWhere<One, 1>>) {}
+   │                   ^^^^^^^^^^^^^^^^^^^^^ `TrWhere` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:52:25
+   │
+24 │ trait TrWhere<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+   │                           ---------------------- type of const parameter `N` is declared here
+   ·
+52 │ struct InField { x: Fam<trait TrWhere<One, 1>> }
+   │                         ^^^^^^^^^^^^^^^^^^^^^ `TrWhere` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:53:21
+   │
+24 │ trait TrWhere<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+   │                           ---------------------- type of const parameter `N` is declared here
+   ·
+53 │ impl Marker for Fam<trait TrWhere<One, 1>> {}
+   │                     ^^^^^^^^^^^^^^^^^^^^^ `TrWhere` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:54:13
+   │
+24 │ trait TrWhere<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+   │                           ---------------------- type of const parameter `N` is declared here
+   ·
+54 │ impl Derive<trait TrWhere<One, 1>> for One {}
+   │             ^^^^^^^^^^^^^^^^^^^^^ `TrWhere` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:55:29
+   │
+24 │ trait TrWhere<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+   │                           ---------------------- type of const parameter `N` is declared here
+   ·
+55 │ struct InWhere<T> where Fam<trait TrWhere<One, 1>>: Marker {}
+   │                             ^^^^^^^^^^^^^^^^^^^^^ `TrWhere` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:57:17
+   │
+24 │ trait TrWhere<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+   │                           ---------------------- type of const parameter `N` is declared here
+   ·
+57 │     require<Fam<trait TrWhere<One, 1>>>()
+   │                 ^^^^^^^^^^^^^^^^^^^^^ `TrWhere` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:60:17
+   │
+24 │ trait TrWhere<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+   │                           ---------------------- type of const parameter `N` is declared here
+   ·
+60 │     let _x: Fam<trait TrWhere<One, 1>> = Fam {}
+   │                 ^^^^^^^^^^^^^^^^^^^^^ `TrWhere` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:61:23
+   │
+24 │ trait TrWhere<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+   │                           ---------------------- type of const parameter `N` is declared here
+   ·
+61 │     let _c = |_y: Fam<trait TrWhere<One, 1>>| {}
+   │                       ^^^^^^^^^^^^^^^^^^^^^ `TrWhere` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:65:20
+   │
+26 │ trait DepSelf<const N: <Arr<{ Self::V }> as HasA>::A>: K {}
+   │                        ----------------------------- type of const parameter `N` is declared here
+   ·
+65 │ type ViaSelf = Fam<trait DepSelf<1>>
+   │                    ^^^^^^^^^^^^^^^^ `DepSelf` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:66:21
+   │
+27 │ trait DepConst<const M: usize, const N: <Arr<{ M + 1 }> as HasA>::A> {}
+   │                                         --------------------------- type of const parameter `N` is declared here
+   ·
+66 │ type ViaConst = Fam<trait DepConst<1, 2>>
+   │                     ^^^^^^^^^^^^^^^^^^^^ `DepConst` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
+   ┌─ trait_family_dependent_const_param_forms.fe:67:21
+   │
+28 │ trait DepAssoc<const N: A> {
+   │                         - type of const parameter `N` is declared here
+   ·
+67 │ type ViaAssoc = Fam<trait DepAssoc<1>>
+   │                     ^^^^^^^^^^^^^^^^^ `DepAssoc` has const parameter `N` whose type is not a primitive, non-generic struct or enum, or plain type alias
+   │
+   = const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)
+
+error[8-0031]: type annotation is needed
+   ┌─ trait_family_dependent_const_param_forms.fe:60:9
+   │
+60 │     let _x: Fam<trait TrWhere<One, 1>> = Fam {}
+   │         ^^
+   │         │
+   │         type annotation is needed
+   │         consider giving `: Fam<_>` here
