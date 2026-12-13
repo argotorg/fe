@@ -124,7 +124,7 @@ fn lower_hir_ty_impl<'db>(
 pub(crate) type LoweredWithRecords<'db> = (
     TyId<'db>,
     Vec<(PathId<'db>, PathRes<'db>)>,
-    Vec<TraitInstId<'db>>,
+    Vec<super::const_ty::ProjectionGoal<'db>>,
     Vec<(ConstTyId<'db>, Option<TyId<'db>>)>,
 );
 

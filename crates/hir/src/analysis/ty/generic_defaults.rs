@@ -395,9 +395,9 @@ fn carry_default_requirements<'db>(
     lowering_cx: &LoweringContext<'db>,
 ) {
     let (goals, consts) = super::ty_check::default_written_requirements(db, owner, index.0);
-    for goal in goals {
+    for (goal, name) in goals {
         if let Ok(goal) = substitute_complete(db, goal, subst) {
-            lowering_cx.record_projection(goal);
+            lowering_cx.record_projection(goal, name);
         }
     }
     for written in consts {

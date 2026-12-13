@@ -1436,7 +1436,7 @@ fn resolve_segment<'db>(
             if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
                 // Associated type projection
                 if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
-                    lowering_cx.record_projection(*trait_inst);
+                    lowering_cx.record_projection(*trait_inst, Some(ident));
                     return Ok(PathRes::Ty(match assoc_at_mode_arg(db, assoc_ty, path) {
                         Some(res) => res?,
                         None => assoc_ty,
@@ -1705,7 +1705,7 @@ fn resolve_segment<'db>(
                 0 => unreachable!(),
                 1 => {
                     let (_, (inst, original_ty, _)) = dedup.first().unwrap();
-                    lowering_cx.record_projection(*inst);
+                    lowering_cx.record_projection(*inst, Some(ident));
                     return Ok(PathRes::Ty(*original_ty));
                 }
                 _ => {

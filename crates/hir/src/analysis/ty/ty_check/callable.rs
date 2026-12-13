@@ -340,8 +340,8 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
         tc.env.record_path_const(written, expected);
     }
     // A default that an omitted argument applies brings its own goals.
-    for goal in lowering_cx.recorded_projections() {
-        tc.env.record_path_goal(goal);
+    for (goal, name) in lowering_cx.recorded_projections() {
+        tc.env.record_path_goal(goal, name);
     }
 
     for (idx, (completed, current)) in completed_args

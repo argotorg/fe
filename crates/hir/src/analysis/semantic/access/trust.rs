@@ -46,20 +46,24 @@ use crate::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
             binder::Binder,
             const_ty::{ConstTyData, ConstTyId},
+            corelib::resolve_core_trait,
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             subst::substitute_complete,
-            trait_def::{ImplementorOrigin, TraitInstId},
-            trait_resolution::{TraitSolveCx, constraint::collect_constraints},
+            trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
+            trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
             ty_check::{
-                BodyOwner, TypedBody, WrittenConst, body_requirement_evidence,
-                declared_requirement_evidence, written_type_consts, written_type_trust_goals,
+                BodyOwner, TypedBody, WrittenConst, assoc_ty_written_consts,
+                body_requirement_evidence, declared_requirement_evidence, recv_arm_resolution,
+                written_type_consts, written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
             visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
         },
     },
-    hir_def::{BlockKind, Expr, GenericParamOwner, ImplTrait, ItemKind, Partial, TopLevelMod},
+    hir_def::{
+        BlockKind, Expr, GenericParamOwner, IdentId, ImplTrait, ItemKind, Partial, TopLevelMod,
+    },
     span::LazySpan,
 };
 
@@ -635,7 +639,7 @@ fn path_and_written_trust_proofs<'db>(
     typed_body: &TypedBody<'db>,
 ) -> Vec<EvidenceId<'db>> {
     let mut proofs = Vec::new();
-    for &goal in typed_body.path_trust_goals() {
+    for &(goal, _) in typed_body.path_trust_goals() {
         if !collect_flags(db, goal).contains(TyFlags::HAS_INVALID) {
             proofs.extend(prove(db, solve_cx, goal));
         }
@@ -717,6 +721,7 @@ fn written_consts_of<'db>(
             args,
         ));
     }
+    found.extend(projected_assoc_ty_consts(db, key, typed_body));
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
     collect_concrete_adts(db, typed_body, &mut seen, &mut adts);
@@ -731,6 +736,76 @@ fn written_consts_of<'db>(
             Some(adt.as_generic_param_owner(db)),
             ty.generic_args(db),
         ));
+    }
+    found
+}
+
+/// The constants written in the associated types that `instance`'s code
+/// projects: for each written projection `<T as Tr>::A` of its body and of the
+/// items it is written in, the constants of the associated type `A` of the
+/// implementation that answers it, with that implementation's arguments. The
+/// projection is what reads the type; the implementation's other members are
+/// not read. For the arm of a contract's `recv`, the projection is
+/// `<variant as MsgVariant>::Return`, which the check of the arm reads.
+fn projected_assoc_ty_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+    typed_body: &TypedBody<'db>,
+) -> Vec<WrittenConst<'db>> {
+    let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
+    let mut projected: Vec<(TraitInstId<'db>, IdentId<'db>)> = typed_body
+        .path_trust_goals()
+        .iter()
+        .filter_map(|&(goal, name)| Some((goal, name?)))
+        .collect();
+    let args = key.subst(db).generic_args(db);
+    let (param_owner, items) = written_sources(db, key.owner(db));
+    let subst = param_owner
+        .filter(|_| !args.is_empty())
+        .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
+    for item in items {
+        for (goal, name) in written_type_projected(db, item) {
+            let goal = match &subst {
+                Some(subst) => match substitute_complete(db, goal, subst) {
+                    Ok(instantiated) => instantiated,
+                    Err(_) => continue,
+                },
+                None => goal,
+            };
+            projected.push((goal, name));
+        }
+    }
+    if let BodyOwner::ContractRecvArm {
+        contract,
+        recv_idx,
+        arm_idx,
+    } = key.owner(db)
+        && let Some(variant) = recv_arm_resolution(db, contract, recv_idx, arm_idx).variant
+        && let Some(msg_variant) =
+            resolve_core_trait(db, contract.scope(), &["message", "MsgVariant"])
+    {
+        projected.push((
+            TraitInstId::new_simple(db, msg_variant, vec![variant.ty]),
+            IdentId::new(db, "Return".to_string()),
+        ));
+    }
+    let mut found = Vec::new();
+    let mut seen = FxHashSet::default();
+    for (goal, name) in projected {
+        if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !seen.insert((goal, name)) {
+            continue;
+        }
+        let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal) else {
+            continue;
+        };
+        if let ImplementorOrigin::Hir(implementation) = resolved.selected().origin(db) {
+            found.extend(assoc_ty_written_consts(
+                db,
+                implementation,
+                name,
+                resolved.impl_args(db),
+            ));
+        }
     }
     found
 }

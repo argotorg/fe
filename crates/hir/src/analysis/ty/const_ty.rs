@@ -125,11 +125,15 @@ pub(crate) enum ConstBodyLowering {
 /// it when that is known.
 pub(crate) type RecordedConst<'db> = (ConstTyId<'db>, Option<TyId<'db>>);
 
+/// A trait instance that reliance proves, with the associated type it
+/// projected when it is the instance of a written projection.
+pub(crate) type ProjectionGoal<'db> = (TraitInstId<'db>, Option<IdentId<'db>>);
+
 /// What a recording lowering saw: the path resolutions, the trait instances
 /// that projected associated types, and the constants written.
 pub(crate) type RecordedLowering<'db> = (
     Vec<(PathId<'db>, PathRes<'db>)>,
-    Vec<TraitInstId<'db>>,
+    Vec<ProjectionGoal<'db>>,
     Vec<RecordedConst<'db>>,
 );
 
@@ -145,7 +149,7 @@ pub(crate) struct LoweringContext<'db> {
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
     /// Trait instances selected to project associated types while resolving
     /// paths in this lowering, when `recording_resolutions` is enabled.
-    projections: Option<std::cell::RefCell<Vec<TraitInstId<'db>>>>,
+    projections: Option<std::cell::RefCell<Vec<ProjectionGoal<'db>>>>,
     /// The constants written in the lowered types (unevaluated), when
     /// `recording_resolutions` is enabled: an array length or a constant
     /// argument. Evaluating them runs the code they name.
@@ -206,13 +210,14 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
-    /// Called by path resolution when a segment projects an associated type
-    /// through `inst` (either `<T as Tr>::Out` or `T::Out`).
-    pub(crate) fn record_projection(&self, inst: TraitInstId<'db>) {
+    /// Called by path resolution when a segment projects the associated type
+    /// `name` through `inst` (either `<T as Tr>::Out` or `T::Out`), and for a
+    /// trait instance that a written default carries (`None`).
+    pub(crate) fn record_projection(&self, inst: TraitInstId<'db>, name: Option<IdentId<'db>>) {
         if let Some(projections) = &self.projections
             && !self.recording_paused.get()
         {
-            projections.borrow_mut().push(inst);
+            projections.borrow_mut().push((inst, name));
         }
     }
 
@@ -244,7 +249,7 @@ impl<'db> LoweringContext<'db> {
     }
 
     /// The trait instances recorded so far.
-    pub(crate) fn recorded_projections(&self) -> Vec<TraitInstId<'db>> {
+    pub(crate) fn recorded_projections(&self) -> Vec<ProjectionGoal<'db>> {
         self.projections
             .as_ref()
             .map(|projections| projections.borrow().clone())

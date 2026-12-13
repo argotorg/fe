@@ -3,9 +3,9 @@ mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
-    WrittenConst, check_declared_type_requirements, declared_requirement_evidence,
-    default_written_requirements, written_type_bounds, written_type_consts,
-    written_type_trust_goals,
+    WrittenConst, assoc_ty_written_consts, check_declared_type_requirements,
+    declared_requirement_evidence, default_written_requirements, written_type_bounds,
+    written_type_consts, written_type_projected, written_type_trust_goals,
 };
 mod contract;
 mod effect_env;
@@ -5492,7 +5492,7 @@ mod typed_body_tables {
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
         /// Alias bounds and written associated-type projections recorded while
         /// resolving the body's paths, for unsafe-impl reliance checking.
-        pub(super) path_trust_goals: Vec<TraitInstId<'db>>,
+        pub(super) path_trust_goals: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
         /// The constants written in types in the body's paths, as constant
         /// types: array lengths and constant arguments, unevaluated.
         pub(super) path_consts: Vec<WrittenConst<'db>>,
@@ -5978,7 +5978,7 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .for_each(|(_, ty)| *ty = ty.fold_with(db, folder));
         this.path_trust_goals
             .iter_mut()
-            .for_each(|goal| *goal = goal.fold_with(db, folder));
+            .for_each(|goal| goal.0 = goal.0.fold_with(db, folder));
         this.path_consts.iter_mut().for_each(|written| {
             written.const_ty = written.const_ty.fold_with(db, folder);
             written.expected = written
@@ -6050,7 +6050,7 @@ impl<'db> TypedBody<'db> {
         &self.tables.path_applications
     }
 
-    pub(crate) fn path_trust_goals(&self) -> &[TraitInstId<'db>] {
+    pub(crate) fn path_trust_goals(&self) -> &[crate::analysis::ty::const_ty::ProjectionGoal<'db>] {
         &self.tables.path_trust_goals
     }
 

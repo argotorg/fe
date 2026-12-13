@@ -1187,7 +1187,7 @@ pub(crate) struct PathRequirements<'db> {
     /// The trait instances selected to project written associated types
     /// (`<T as Tr>::Out` and `T::Out`), which normalization removes from the
     /// lowered type.
-    pub(crate) projections: Vec<TraitInstId<'db>>,
+    pub(crate) projections: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
     /// Type aliases expanded during path resolution, with their instantiated
     /// arguments, so chained alias bounds and alias-wrapped projections stay
     /// visible to reliance checking.
@@ -1911,7 +1911,75 @@ pub(crate) fn written_type_trust_goals<'db>(
     let mut visited = FxHashSet::default();
     let mut goals = Vec::new();
     collect_written_type_trust_goals(db, item, &mut visited, &mut goals);
+    goals.into_iter().map(|(goal, _)| goal).collect()
+}
+
+/// The written associated-type projections of `item`'s types (excluding
+/// generic parameter defaults): the trait instance and the associated type
+/// each names, as written.
+pub(crate) fn written_type_projected<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<(TraitInstId<'db>, IdentId<'db>)> {
+    let mut visited = FxHashSet::default();
+    let mut goals = Vec::new();
+    collect_written_type_trust_goals(db, item, &mut visited, &mut goals);
     goals
+        .into_iter()
+        .filter_map(|(goal, name)| Some((goal, name?)))
+        .collect()
+}
+
+/// The constants written in the associated type `name` of `impl_trait`, with
+/// the impl's parameters replaced by `args`: what evaluating a projection
+/// that the implementation answers runs.
+pub(crate) fn assoc_ty_written_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: crate::hir_def::ImplTrait<'db>,
+    name: IdentId<'db>,
+    args: &[TyId<'db>],
+) -> Vec<WrittenConst<'db>> {
+    let Some(span) = impl_trait.associated_type_span(db, name) else {
+        return Vec::new();
+    };
+    let span: DynLazySpan<'db> = span.ty().into();
+    let entries = written_types(db, ItemKind::ImplTrait(impl_trait));
+    let Some(top) = entries
+        .iter()
+        .position(|entry| matches!(entry, WrittenEntry::Type(written) if written.span == span))
+    else {
+        return Vec::new();
+    };
+    let WrittenEntry::Type(top_entry) = &entries[top] else {
+        return Vec::new();
+    };
+    let mut consts = Vec::new();
+    let mut visited = FxHashSet::default();
+    for entry in &entries[top_entry.nested_from..=top] {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        consts.extend(
+            written
+                .requirements
+                .consts
+                .iter()
+                .map(|&(const_ty, expected)| WrittenConst {
+                    const_ty: TyId::const_ty(db, const_ty),
+                    expected,
+                }),
+        );
+        for (alias, alias_args) in &written.requirements.alias_uses {
+            collect_alias_consts(db, *alias, alias_args, &mut visited, &mut consts);
+        }
+    }
+    match CompleteSubst::for_owner(db, impl_trait.into(), args.to_vec()) {
+        Ok(subst) if !args.is_empty() => consts
+            .into_iter()
+            .filter_map(|written| written.substituted(db, &subst))
+            .collect(),
+        _ => consts,
+    }
 }
 
 /// Expands the trait bounds and written associated-type projections carried
@@ -1920,7 +1988,7 @@ pub(super) fn alias_trust_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: crate::hir_def::TypeAlias<'db>,
     args: &[TyId<'db>],
-) -> Vec<TraitInstId<'db>> {
+) -> Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>> {
     let mut visited = FxHashSet::default();
     let mut goals = Vec::new();
     collect_alias_trust_goals(db, alias, args, &mut visited, &mut goals);
@@ -1932,7 +2000,7 @@ fn collect_alias_trust_goals<'db>(
     alias: crate::hir_def::TypeAlias<'db>,
     args: &[TyId<'db>],
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
-    out: &mut Vec<TraitInstId<'db>>,
+    out: &mut Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
 ) {
     if !visited.insert(alias) {
         return;
@@ -1944,9 +2012,9 @@ fn collect_alias_trust_goals<'db>(
         return;
     }
     if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
-        for goal in raw {
+        for (goal, name) in raw {
             if let Ok(instantiated) = substitute_complete(db, goal, &subst) {
-                out.push(instantiated);
+                out.push((instantiated, name));
             }
         }
     } else if args.is_empty() {
@@ -1963,7 +2031,10 @@ pub(crate) fn default_written_requirements<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     param_idx: usize,
-) -> (Vec<TraitInstId<'db>>, Vec<WrittenConst<'db>>) {
+) -> (
+    Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
+    Vec<WrittenConst<'db>>,
+) {
     let view = owner.param_view(db, param_idx);
     let crate::hir_def::GenericParam::Type(param) = view.param else {
         return (Vec::new(), Vec::new());
@@ -1988,7 +2059,13 @@ pub(crate) fn default_written_requirements<'db>(
         let WrittenEntry::Type(written) = entry else {
             continue;
         };
-        goals.extend(written.requirements.bounds.iter().copied());
+        goals.extend(
+            written
+                .requirements
+                .bounds
+                .iter()
+                .map(|&bound| (bound, None)),
+        );
         goals.extend(written.requirements.projections.iter().copied());
         consts.extend(
             written
@@ -2133,7 +2210,7 @@ fn collect_written_type_trust_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
-    out: &mut Vec<TraitInstId<'db>>,
+    out: &mut Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
 ) {
     for entry in written_types(db, item) {
         let WrittenEntry::Type(written) = entry else {
@@ -2142,7 +2219,13 @@ fn collect_written_type_trust_goals<'db>(
         if written.in_default {
             continue;
         }
-        out.extend(written.requirements.bounds.iter().copied());
+        out.extend(
+            written
+                .requirements
+                .bounds
+                .iter()
+                .map(|&bound| (bound, None)),
+        );
         out.extend(written.requirements.projections.iter().copied());
         for (alias, args) in &written.requirements.alias_uses {
             collect_alias_trust_goals(db, *alias, args, visited, out);

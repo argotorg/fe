@@ -259,7 +259,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// Alias bounds and written associated-type projections recorded while
     /// resolving the body's paths, retained on `TypedBody` for unsafe-impl
     /// reliance checking.
-    path_trust_goals: Vec<TraitInstId<'db>>,
+    path_trust_goals: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
 
     /// The constants written in types in the body's paths (array lengths and
     /// constant arguments, as constant types), whose evaluation runs the code
@@ -312,8 +312,8 @@ pub(super) struct ClosureExpectation<'db> {
 impl<'db> TyCheckEnv<'db> {
     /// Records a trait goal that reliance proves, from a type the body writes
     /// or a default it applies.
-    pub(super) fn record_path_goal(&mut self, goal: TraitInstId<'db>) {
-        self.path_trust_goals.push(goal);
+    pub(super) fn record_path_goal(&mut self, goal: TraitInstId<'db>, name: Option<IdentId<'db>>) {
+        self.path_trust_goals.push((goal, name));
     }
 
     /// Records a constant written in a type in the body, unevaluated.
@@ -808,7 +808,8 @@ impl<'db> TyCheckEnv<'db> {
                 .into_iter()
                 .map(|application| (site.clone(), application)),
         );
-        self.path_trust_goals.extend(bounds.iter().copied());
+        self.path_trust_goals
+            .extend(bounds.iter().map(|&bound| (bound, None)));
         self.path_trust_goals.extend(projections);
         self.path_consts
             .extend(consts.into_iter().map(|(const_ty, expected)| {
@@ -1836,7 +1837,7 @@ impl<'db> TyCheckEnv<'db> {
             .for_each(|(_, ty)| *ty = ty.fold_with(self.db, &mut prober));
         self.path_trust_goals
             .iter_mut()
-            .for_each(|goal| *goal = goal.fold_with(self.db, &mut prober));
+            .for_each(|goal| goal.0 = goal.0.fold_with(self.db, &mut prober));
         self.path_consts.iter_mut().for_each(|written| {
             written.const_ty = written.const_ty.fold_with(self.db, &mut prober);
             written.expected = written
