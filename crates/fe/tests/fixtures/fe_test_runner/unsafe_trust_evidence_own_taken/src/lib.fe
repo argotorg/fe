@@ -1,0 +1,3 @@
+pub const RESULT: usize = l::pick(true)
+#[test]
+fn reads() { assert!(RESULT == 7) }

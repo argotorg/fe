@@ -1,0 +1,4 @@
+#[test]
+fn safe_reads() { assert!(l::SAFE == 7) }
+#[test]
+fn not_taken() { assert!(l::NOT_TAKEN == 9) }

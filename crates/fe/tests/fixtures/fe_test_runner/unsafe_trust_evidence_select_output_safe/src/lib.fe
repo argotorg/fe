@@ -1,0 +1,5 @@
+pub trait Sel { type Output }
+pub struct Pick<const N: usize> {}
+impl Sel for Pick<7> { type Output = u8 }
+impl Sel for Pick<9> { type Output = u16 }
+pub fn f() -> <Pick<{ l::SAFE }> as Sel>::Output { 0 }

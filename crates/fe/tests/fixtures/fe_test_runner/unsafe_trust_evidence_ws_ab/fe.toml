@@ -1,0 +1,4 @@
+[workspace]
+name = "unsafe_trust_evidence_ws_ab"
+version = "0.1.0"
+members = ["grant_a", "deny_b"]

@@ -1,0 +1,2 @@
+#[test]
+fn read_named() { assert!(l::NAMED == 7) }

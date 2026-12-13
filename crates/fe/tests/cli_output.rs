@@ -5480,6 +5480,152 @@ fn test_cli_check_denies_a_parameter_requirement_once() {
     assert_eq!(count, 0, "no denial with the permission:\n{output}");
 }
 
+/// Copies the directory `from` to `to`, creating it.
+fn copy_directory(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).expect("mkdir");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("dir entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("copy file");
+        }
+    }
+}
+
+/// What `fe check` says of the fixture `unsafe_trust_evidence_<name>`: the
+/// exit code, the output, and the number of trust denials (16-0015).
+fn check_evidence_fixture(name: &str, granted: bool) -> (i32, String, usize) {
+    let fixture = fe_test_runner_fixture_dir(&format!("unsafe_trust_evidence_{name}"));
+    let (dir, _keep) = if granted {
+        // The same program with the application's permission for the leaf.
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path();
+        copy_directory(
+            &fe_test_runner_fixture_dir("unsafe_trust_evidence_vendor"),
+            &root.join("unsafe_trust_evidence_vendor"),
+        );
+        copy_directory(&fixture, &root.join("app"));
+        let manifest = root.join("app/fe.toml");
+        let text = fs::read_to_string(&manifest).expect("manifest");
+        let granted_text = text.replace(
+            "l = { path = \"../unsafe_trust_evidence_vendor/l\" }",
+            "l = { path = \"../unsafe_trust_evidence_vendor/l\", allow_unsafe = true }",
+        );
+        assert_ne!(text, granted_text, "{name}: the manifest names the leaf");
+        fs::write(&manifest, granted_text).expect("write manifest");
+        (root.join("app"), Some(temp))
+    } else {
+        (fixture, None)
+    };
+    let (output, exit_code) = run_fe_main(&["check", dir.to_str().expect("utf-8 path")]);
+    let denials = output.matches("error[16-0015]").count();
+    (exit_code, output, denials)
+}
+
+#[test]
+fn test_cli_check_judges_what_compile_time_evaluation_used() {
+    // How many denials each program gets without the application's
+    // permission for the leaf: `Some(n)` exactly n, `None` at least one;
+    // accepted programs are listed apart. With the permission every program
+    // is accepted.
+    let denied: &[(&str, Option<usize>)] = &[
+        // A constant read in a body, and an inherent associated constant.
+        ("named_read", Some(1)),
+        ("inherent_const_read", None),
+        // Constants written in types and arguments.
+        ("type_level", None),
+        ("typed_let", None),
+        ("const_argument", None),
+        ("struct_field", None),
+        ("type_alias", None),
+        ("const_fn_typed", None),
+        // What a declaration's check evaluates.
+        ("static_assert", None),
+        ("inherent_const", None),
+        ("trait_const_decl", None),
+        ("default_used", None),
+        // A taken branch of an application's own constant is judged once.
+        ("own_taken", Some(1)),
+        // Requirements discharged by evaluating a condition.
+        ("discharge", Some(1)),
+        ("discharge_assoc", None),
+        // A constant that selects an associated type.
+        ("select_output", Some(1)),
+        // A read of a constant through a used implementation.
+        ("trait_const_used", None),
+        // Several places that read the same constant are each denied.
+        ("two_reads", None),
+    ];
+    for &(name, expected) in denied {
+        let (exit_code, output, denials) = check_evidence_fixture(name, false);
+        assert_ne!(exit_code, 0, "{name}: expected a trust denial:\n{output}");
+        match expected {
+            Some(count) => assert_eq!(denials, count, "{name}: denials:\n{output}"),
+            None => assert!(denials >= 1, "{name}: expected a trust denial:\n{output}"),
+        }
+        let (exit_code, output, denials) = check_evidence_fixture(name, true);
+        assert_eq!(exit_code, 0, "{name}: with the permission:\n{output}");
+        assert_eq!(denials, 0, "{name}: with the permission:\n{output}");
+    }
+
+    // Constants that a program reads but whose unsafe code the program does
+    // not run: a safe constant, and a constant whose branch is not taken.
+    for name in ["safe_reads", "own_untaken", "select_output_safe"] {
+        for granted in [false, true] {
+            let (exit_code, output, denials) = check_evidence_fixture(name, granted);
+            assert_eq!(exit_code, 0, "{name}: expected acceptance:\n{output}");
+            assert_eq!(denials, 0, "{name}: no denial:\n{output}");
+        }
+    }
+
+    // A recursive constant is a recursion error and nothing else.
+    for granted in [false, true] {
+        let (exit_code, output, denials) = check_evidence_fixture("recursion", granted);
+        assert_ne!(exit_code, 0, "expected a recursion error:\n{output}");
+        assert_eq!(denials, 0, "recursion is not a trust denial:\n{output}");
+        assert!(
+            output.contains("recursive constant definition"),
+            "unexpected diagnostics:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_cli_check_judges_one_workspace_member_whichever_is_checked_first() {
+    // Member `grant_*` has the permission for the leaf, `deny_*` does not,
+    // and both read the same constant. The answer for each does not depend
+    // on which member the workspace lists first, nor on checking the other.
+    for (workspace, denied, granted) in [
+        ("unsafe_trust_evidence_ws_ab", "deny_b", "grant_a"),
+        ("unsafe_trust_evidence_ws_ba", "deny_a", "grant_b"),
+    ] {
+        let root = fe_test_runner_fixture_dir(workspace);
+        let (output, exit_code) = run_fe_main(&["check", root.to_str().expect("utf-8")]);
+        assert_ne!(exit_code, 0, "{workspace}: expected a denial:\n{output}");
+        assert_eq!(
+            output.matches("error[16-0015]").count(),
+            1,
+            "{workspace}: one denial for the whole workspace:\n{output}"
+        );
+        for (member, count) in [(denied, 1), (granted, 0)] {
+            let path = root.join(member);
+            let (output, exit_code) = run_fe_main(&["check", path.to_str().expect("utf-8")]);
+            assert_eq!(
+                output.matches("error[16-0015]").count(),
+                count,
+                "{workspace}/{member} alone:\n{output}"
+            );
+            assert_eq!(
+                exit_code == 0,
+                count == 0,
+                "{workspace}/{member}:\n{output}"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_cli_check_judges_a_default_where_it_is_applied() {
     let check = |fixture: &str| {
