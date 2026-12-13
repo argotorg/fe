@@ -186,7 +186,7 @@ pub(crate) fn path_arg_diags<'db>(
                             if !diags.is_empty() {
                                 return diags;
                             }
-                            let diags = check_shape_value(
+                            let mut diags = check_shape_value(
                                 db,
                                 ty,
                                 scope,
@@ -194,27 +194,24 @@ pub(crate) fn path_arg_diags<'db>(
                                 assumptions,
                                 lowering_cx,
                             );
-                            if !diags.is_empty() || mode == TypeMode::Mut {
-                                return diags;
+                            if mode != TypeMode::Mut {
+                                let value =
+                                    lower_shape_value(db, ty, scope, assumptions, lowering_cx)
+                                        .at_shape_mode(db, ShapeMode::Ref)
+                                        .as_shape_part(db);
+                                diags.extend(binding.name.to_opt().zip(mut_grant(db, &value)).map(
+                                    |(name, param)| {
+                                        ImplDiag::ShapeGrantsMut {
+                                            primary: span.into(),
+                                            name,
+                                            param,
+                                            bound: true,
+                                        }
+                                        .into()
+                                    },
+                                ));
                             }
-                            let value = lower_shape_value(db, ty, scope, assumptions, lowering_cx)
-                                .at_shape_mode(db, ShapeMode::Ref)
-                                .as_shape_part(db);
-                            binding
-                                .name
-                                .to_opt()
-                                .zip(mut_grant(db, &value))
-                                .map(|(name, param)| {
-                                    ImplDiag::ShapeGrantsMut {
-                                        primary: span.into(),
-                                        name,
-                                        param,
-                                        bound: true,
-                                    }
-                                    .into()
-                                })
-                                .into_iter()
-                                .collect()
+                            diags
                         }
                         (true, None) => {
                             vec![TyLowerDiag::ShapeWithoutMode(span.name().into()).into()]
