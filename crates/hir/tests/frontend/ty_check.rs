@@ -84,6 +84,23 @@ fn impl_written_const_argument_mismatches() {
 }
 
 #[test]
+fn malformed_default_is_diagnosed_at_declaration() {
+    let mut db = HirAnalysisTestDb::default();
+    let source = include_str!("../../test_files/malformed_default_at_declaration.fe");
+    let file = db.new_stand_alone("malformed_default_at_declaration.fe".into(), source);
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    let [diag] = diags.as_slice() else {
+        panic!("expected one diagnostic at the declaration, got {diags:#?}");
+    };
+    assert_eq!(diag.error_code.to_string(), "3-0012");
+    assert_eq!(
+        usize::from(diag.primary_span().unwrap().range.start()),
+        source.find("String<u8>").unwrap(),
+    );
+}
+
+#[test]
 fn never_type_is_not_type_applicable() {
     let db = HirAnalysisTestDb::default();
     let never = TyId::never(&db);
