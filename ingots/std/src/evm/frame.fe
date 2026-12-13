@@ -1,5 +1,5 @@
 //! Typed entry and approval for EIP-8141 frame transactions. The parameter
-//! constants follow EIP-8141 at d44d2fd4 and EIP-7906 at 7188434f.
+//! constants follow EIP-8141 at 2a8d5a46 and EIP-7906 at 7188434f.
 //!
 //! A validation arm declares `FrameEntry`, calls `enter_verify<S>()`, and
 //! provides the returned context with `with (TxView = context)` while checking

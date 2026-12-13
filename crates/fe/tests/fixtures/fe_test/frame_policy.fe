@@ -5,8 +5,8 @@
 use std::evm::{Address, FrameMode}
 use std::evm::frame::{Claim, Grant, LeanSphincs, Msg, SphincsKey, TxView, Verifier, proves}
 
-pub fn owner_signed(_ pk: SphincsKey) -> bool uses (tx: TxView) {
-    proves<LeanSphincs>(key: pk, message: Msg::SigHash)
+pub fn owner_signed(_ key: SphincsKey) -> bool uses (tx: TxView) {
+    proves<LeanSphincs>(key, message: Msg::SigHash)
 }
 
 // A transaction whose signature hash is `hash` and which proves exactly one

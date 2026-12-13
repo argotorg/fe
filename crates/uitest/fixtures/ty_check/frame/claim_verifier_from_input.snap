@@ -10,9 +10,9 @@ error[2-0003]: `verifier` is not visible
  8 │     tx.has_claim(Claim { verifier: from_input, key, message: Msg::SigHash })
    │                          ^^^^^^^^^^^^^^^^^^^^ `verifier` is not visible
    │
-   ┌─ src/evm/frame/claim.fe:19:20
+   ┌─ src/evm/frame/claim.fe:18:20
    │
-19 │ pub struct Claim { verifier: u256, key: u256, message: Msg }
+18 │ pub struct Claim { verifier: u256, key: u256, message: Msg }
    │                    -------- `verifier` is defined here
 
 error[2-0003]: `key` is not visible
@@ -21,9 +21,9 @@ error[2-0003]: `key` is not visible
  8 │     tx.has_claim(Claim { verifier: from_input, key, message: Msg::SigHash })
    │                                                ^^^ `key` is not visible
    │
-   ┌─ src/evm/frame/claim.fe:19:36
+   ┌─ src/evm/frame/claim.fe:18:36
    │
-19 │ pub struct Claim { verifier: u256, key: u256, message: Msg }
+18 │ pub struct Claim { verifier: u256, key: u256, message: Msg }
    │                                    --- `key` is defined here
 
 error[2-0003]: `message` is not visible
@@ -32,7 +32,7 @@ error[2-0003]: `message` is not visible
  8 │     tx.has_claim(Claim { verifier: from_input, key, message: Msg::SigHash })
    │                                                     ^^^^^^^^^^^^^^^^^^^^^ `message` is not visible
    │
-   ┌─ src/evm/frame/claim.fe:19:47
+   ┌─ src/evm/frame/claim.fe:18:47
    │
-19 │ pub struct Claim { verifier: u256, key: u256, message: Msg }
+18 │ pub struct Claim { verifier: u256, key: u256, message: Msg }
    │                                               ------- `message` is defined here

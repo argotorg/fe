@@ -1,7 +1,6 @@
 //! Claims and the standard frame-transaction verifiers.
 
-use super::{Address, LEANSPHINCS_VERIFIER, P256_VERIFIER, SECP256K1_VERIFIER}
-use ingot::evm::crypto::keccak_words
+use super::{Address, LEANSPHINCS_VERIFIER, SECP256K1_VERIFIER}
 
 /// The message a claim is about.
 pub enum Msg {
@@ -34,7 +33,7 @@ impl Claim {
 
 /// A proof scheme with a fixed verifier address.
 pub trait Verifier {
-    /// The scheme's public key.
+    /// The scheme's claim key.
     type Key
     /// The address of the verifier, as a word.
     const ADDRESS: u256
@@ -61,35 +60,12 @@ impl Verifier for Secp256k1 {
     }
 }
 
-/// P-256 signatures: the key is the address `P256Key::from_point` derives.
-pub struct P256 {}
-
-/// A P-256 public key by its address.
-pub struct P256Key { pub addr: Address }
-
-impl Copy for P256Key {}
-
-impl P256Key {
-    /// The key at the point `(qx, qy)`: the low 20 bytes of the hash of the
-    /// two coordinates.
-    pub fn from_point(qx: u256, qy: u256) -> P256Key {
-        P256Key { addr: Address::from_word_truncate(keccak_words([qx, qy])) }
-    }
-}
-
-impl Verifier for P256 {
-    type Key = P256Key
-    const ADDRESS: u256 = P256_VERIFIER
-    const PROOF_LEN: u256 = 128
-    fn key_word(_ key: P256Key) -> u256 {
-        key.addr.word()
-    }
-}
-
-/// leanSPHINCS signatures: the key is the 32-byte public key as a word.
+/// leanSPHINCS signatures: the claim key is `keccak256` of the 36-byte public
+/// key, and a proof is the 36-byte public key followed by the 5,646-byte
+/// signature (5,682 bytes; 21,200 gas).
 pub struct LeanSphincs {}
 
-/// A leanSPHINCS public key as a word.
+/// A leanSPHINCS claim key: `keccak256` of the 36-byte public key.
 pub struct SphincsKey { pub word: u256 }
 
 impl Copy for SphincsKey {}
@@ -97,7 +73,7 @@ impl Copy for SphincsKey {}
 impl Verifier for LeanSphincs {
     type Key = SphincsKey
     const ADDRESS: u256 = LEANSPHINCS_VERIFIER
-    const PROOF_LEN: u256 = 7740
+    const PROOF_LEN: u256 = 5682
     fn key_word(_ key: SphincsKey) -> u256 {
         key.word
     }

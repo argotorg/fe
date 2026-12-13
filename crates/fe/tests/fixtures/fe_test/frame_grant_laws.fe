@@ -1,7 +1,7 @@
 // Laws for grants, verdicts, and claims.
 use std::evm::Address
 use std::evm::frame::{
-    Grant, LeanSphincs, Msg, P256, P256Key, Secp256k1, SphincsKey, Verdict, Verifier,
+    Grant, LeanSphincs, Msg, Secp256k1, SphincsKey, Verdict, Verifier,
     approved_scope, claim_of,
 }
 
@@ -220,7 +220,7 @@ fn claim_of_fields() {
     assert(sphincs.verifier().word() == LeanSphincs::ADDRESS)
     assert(sphincs.key() == key)
     assert(is_sig_hash(sphincs.message()))
-    assert(LeanSphincs::PROOF_LEN == 7740)
+    assert(LeanSphincs::PROOF_LEN == 5682)
 
     let owner = Address::from_word_truncate(0x7e5f4552091a69125d5dfcb7b8c2659029395bdf)
     let secp = claim_of<Secp256k1>(key: owner, message: Msg::Explicit(7))
@@ -229,14 +229,4 @@ fn claim_of_fields() {
     assert(!is_sig_hash(secp.message()))
     assert(explicit_word(secp.message()) == 7)
     assert(Secp256k1::PROOF_LEN == 65)
-
-    let p256 = claim_of<P256>(
-        key: P256Key::from_point(qx: 1, qy: 2),
-        message: Msg::SigHash,
-    )
-    assert(p256.verifier().word() == 0x81a2)
-    assert(
-        p256.key() == P256Key::from_point(qx: 1, qy: 2).addr.word(),
-    )
-    assert(P256::PROOF_LEN == 128)
 }

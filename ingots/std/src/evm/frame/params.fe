@@ -6,7 +6,6 @@ use ingot::evm::ops
 pub const ENTRY_POINT: u256 = 0xaa
 
 pub const SECP256K1_VERIFIER: u256 = 0x81a1
-pub const P256_VERIFIER: u256 = 0x81a2
 pub const LEANSPHINCS_VERIFIER: u256 = 0x81a3
 
 // `TXPARAM` parameters.

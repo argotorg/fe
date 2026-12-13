@@ -1,5 +1,6 @@
-// A wallet with one post-quantum key. Validation approves exactly the scope the
-// frame requested when the owner's leanSPHINCS key signed the transaction's
+// A wallet with one post-quantum claim key (`keccak256` of the 36-byte
+// leanSPHINCS public key). Validation approves exactly the scope the
+// frame requested when that leanSPHINCS key signed the transaction's
 // signature hash; `rotate` replaces the key and runs only when the account
 // calls itself. Validation is the entry `validate()` and also the empty call
 // data of a VERIFY frame, which is the form a VERIFY frame to an account
@@ -53,9 +54,10 @@ msg WalletMsg {
     Rotate { key: Bytes32 },
 }
 
-/// The owner's leanSPHINCS key signed this transaction's signature hash.
-pub fn owner_signed(_ pk: SphincsKey) -> bool uses (tx: TxView) {
-    proves<LeanSphincs>(key: pk, message: Msg::SigHash)
+/// The owner's leanSPHINCS claim key (`keccak256` of the 36-byte public key)
+/// authorized this transaction's signature hash.
+pub fn owner_signed(_ key: SphincsKey) -> bool uses (tx: TxView) {
+    proves<LeanSphincs>(key, message: Msg::SigHash)
 }
 
 fn rotate_key(_ authorization: own SelfCall, _ key: Bytes32, _ stored_key: mut u256) {
@@ -70,18 +72,18 @@ fn approve_owner(_ v: own VerifyFrame<SelfOrSponsored>, _ key: u256) -> ! {
 }
 
 pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
-    mut pk: u256,
+    mut owner_key: u256,
 
-    init(key: u256) uses (mut pk) { pk = key }
+    init(key: u256) uses (mut owner_key) { owner_key = key }
 
     recv WalletMsg {
-        Validate {} uses (pk, entry) {
+        Validate {} uses (owner_key, entry) {
             let v = frame::enter_verify<SelfOrSponsored>()
-            approve_owner(v, pk)
+            approve_owner(v, owner_key)
         }
 
-        Rotate { key } uses (mut pk, ctx) {
-            rotate_key(frame::enter_self(), key, mut pk)
+        Rotate { key } uses (mut owner_key, ctx) {
+            rotate_key(frame::enter_self(), key, mut owner_key)
         }
     }
 
@@ -91,13 +93,13 @@ pub contract PqWallet uses (ctx: Ctx, entry: FrameEntry) {
         /// receives call data shorter than a selector and unknown selectors;
         /// those revert without data.
         #[payable]
-        _ uses (pk, entry) {
+        _ uses (owner_key, entry) {
             if CallData::new().size() != 0 {
                 revert_empty()
             }
             if frame::in_verify_frame() {
                 let v = frame::enter_verify<SelfOrSponsored>()
-                approve_owner(v, pk)
+                approve_owner(v, owner_key)
             }
         }
     }
