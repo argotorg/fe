@@ -25,10 +25,7 @@ use crate::{
             SLocalId, SOperand, SPlace, SStmt, SStmtId, SStmtKind, STerminatorKind, SemConstId,
             SemConstScalar, SemConstValue, SemOrigin, SemanticAccessCheckResult, SemanticBody,
             SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex,
-            access::{
-                TrustSite, body_check, instance_impl_reliance, instance_lowering_evidence,
-                instance_selected_impl_evidence, unsafe_entry_site,
-            },
+            access::{TrustSite, body_check, entry_evidence},
             array_const, bool_const, bytes_const,
             consts::instantiate_const_template,
             enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
@@ -60,8 +57,7 @@ use crate::{
 
 use super::{
     evidence::{
-        Evaluated, EvidenceBuilder, PackageEvidence, Reliance, graph_unsafe_ingots,
-        instance_in_embedded_libraries, unsafe_regions,
+        Evaluated, EvidenceBuilder, PackageEvidence, Reliance, graph_unsafe_ingots, unsafe_regions,
     },
     outcome::{EvalResult, EvalStop, FoldAttempt, FoldMissReason},
     request::VerifiedConstValueId,
@@ -1017,34 +1013,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             && graph_unsafe_ingots(self.db, self.db.dependency_graph()).contains(&author)
     }
 
-    /// Records that `instance` is entered: the unsafe code its owner is, if
-    /// any, and the `unsafe impl`s its evidence relies on.
+    /// Records that `instance` is entered (`entry_evidence`).
     fn record_entered(&mut self, instance: SemanticInstance<'db>) {
-        if instance_in_embedded_libraries(self.db, instance)
-            || graph_unsafe_ingots(self.db, self.db.dependency_graph()).is_empty()
-        {
-            return;
-        }
-        let owner = instance.key(self.db).owner(self.db);
-        let author = owner.scope().ingot(self.db);
-        if self.watches(author)
-            && let Some(site) = unsafe_entry_site(self.db, owner)
-        {
-            self.evidence.push(Reliance {
-                author,
-                user: owner,
-                site,
-            });
-        }
-        let relied = instance_impl_reliance(self.db, instance);
-        self.evidence.union(self.db, relied);
-        // Its typing and its written types evaluated constants too.
-        let lowered = instance_lowering_evidence(self.db, instance);
-        self.evidence.union(self.db, lowered);
-        // The implementations it selects read the constants that their
-        // declarations write.
-        let selected = instance_selected_impl_evidence(self.db, instance);
-        self.evidence.union(self.db, selected);
+        let entered = entry_evidence(self.db, instance);
+        self.evidence.union(self.db, entered);
     }
 
     fn instance_for_key(&mut self, key: SemanticInstanceKey<'db>) -> SemanticInstance<'db> {

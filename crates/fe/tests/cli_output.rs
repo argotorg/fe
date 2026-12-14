@@ -9495,3 +9495,62 @@ fn test_cli_check_reports_the_ordinary_error_of_a_failed_evaluation_with_and_wit
         );
     }
 }
+
+/// A body that extraction inlines into a term runs in no machine, so what
+/// entering it records (the constants its typing and its written types
+/// evaluate, the implementations it selects) is carried by extraction. Each
+/// function of the library `m3` is a pure `const fn` whose typing or selection
+/// runs `u::peek()` (the constant `Hd<{ u::peek() }>`, a header that runs
+/// `u`); it is read in a constant and in a type. Each is refused without the
+/// permission and accepted with it.
+#[test]
+fn test_cli_check_judges_what_an_inlined_body_records_when_it_is_entered() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    write(
+        "m3/fe.toml",
+        "[ingot]\nname = \"m3\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write(
+        "m3/src/lib.fe",
+        "pub const fn k1() -> usize {\n    let _a: [u8; u::peek()] = [0; 4]\n    7\n}\npub const fn k2() -> usize { k2_inner<{ u::peek() }>() }\nconst fn k2_inner<const N: usize>() -> usize { 7 }\npub struct Hd<const N: usize> {}\npub trait Tw { const V: usize }\nimpl Tw for Hd<{ u::peek() }> { const V: usize = 7 }\npub const fn k3() -> usize { <Hd<4> as Tw>::V }\npub const fn k4() -> usize { let _b: Hd<{ u::peek() }> = Hd {}\n 7 }\n",
+    );
+    let mut failures: Vec<String> = Vec::new();
+    for k in ["k1", "k2", "k3", "k4"] {
+        for (shape, lib) in [
+            (
+                "const",
+                format!("const X: usize = m3::{k}()\npub fn f() -> usize {{ X }}\n"),
+            ),
+            (
+                "ty",
+                format!("pub fn f() -> [u8; m3::{k}()] {{ [0; 7] }}\n"),
+            ),
+        ] {
+            for granted in [false, true] {
+                let name = format!("{k}_{shape}{}", if granted { "_yes" } else { "" });
+                let allow = if granted { ", allow_unsafe = true" } else { "" };
+                write(
+                    &format!("{name}/fe.toml"),
+                    &format!(
+                        "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nm3 = {{ path = \"../m3\"{allow} }}\nu = {{ path = \"../u\"{allow} }}\n"
+                    ),
+                );
+                write(&format!("{name}/src/lib.fe"), &lib);
+                let (out, rc) = run_fe_check_bounded(&root.join(&name), 90)
+                    .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+                let refused = rc != 0 && out.contains("error[16-0015]");
+                if refused == granted {
+                    failures.push(format!("{name}: (rc {rc}) refused = {refused}:\n{out}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}

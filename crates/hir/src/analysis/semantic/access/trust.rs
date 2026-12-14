@@ -39,7 +39,7 @@ use crate::{
             ctfe::{
                 CtfeConfig, EvidenceBuilder, PackageEvidence, Reliance, eval_const_ref,
                 force_const_term_value, graph_unsafe_impl_ingots, graph_unsafe_ingots,
-                within_embedded_libraries,
+                instance_in_embedded_libraries, within_embedded_libraries,
             },
             diagnostics::SemanticDiagnosticSpan,
             instantiated_effect_env,
@@ -1526,6 +1526,44 @@ pub(crate) fn unsafe_entry_site<'db>(
     (matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db))
         || is_unsafe_impl_member(db, owner))
     .then_some(TrustSite::Origin(SemOrigin::Body(owner)))
+}
+
+/// Everything that entering `instance` records, whichever route enters it (the
+/// machine, or extraction that inlines the body into a term): the unsafe code
+/// its owner is, the `unsafe impl`s its proofs rely on, the constants its
+/// typing and written types evaluated, and the constants written in the
+/// declarations of the implementations it selects. The one list, so a route
+/// cannot record less than another.
+pub(crate) fn entry_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    // Nothing inside the embedded libraries needs trust, and the graph is not
+    // read for them (`within_embedded_libraries`).
+    if instance_in_embedded_libraries(db, instance) {
+        return PackageEvidence::default();
+    }
+    let watched = graph_unsafe_ingots(db, db.dependency_graph());
+    if watched.is_empty() {
+        return PackageEvidence::default();
+    }
+    let mut used = EvidenceBuilder::default();
+    let owner = instance.key(db).owner(db);
+    let author = owner.scope().ingot(db);
+    if watched.contains(&author)
+        && !common::stdlib::is_embedded_builtin(author.base(db))
+        && let Some(site) = unsafe_entry_site(db, owner)
+    {
+        used.push(Reliance {
+            author,
+            user: owner,
+            site,
+        });
+    }
+    used.union(db, instance_impl_reliance(db, instance));
+    used.union(db, instance_lowering_evidence(db, instance));
+    used.union(db, instance_selected_impl_evidence(db, instance));
+    used.finish(db)
 }
 
 /// The unsafe code that a call reaches: a place in the body of the called

@@ -66,8 +66,7 @@ use crate::{
 use self::trust::declaration_judged;
 pub use self::trust::{TrustSite, UntrustedUnsafeUse};
 pub(crate) use self::trust::{
-    const_selection_reliance, instance_ctfe_evidence, instance_impl_reliance,
-    instance_lowering_evidence, instance_selected_impl_evidence, unsafe_entry_site,
+    const_selection_reliance, entry_evidence, instance_ctfe_evidence, unsafe_entry_site,
 };
 use self::{
     check::{access_components, drop_components},

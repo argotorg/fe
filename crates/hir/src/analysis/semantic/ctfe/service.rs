@@ -13,7 +13,7 @@ use crate::analysis::{
         BinaryOp, EffectProviderSubst, ImplEnv, SConst, SExpr, SLocalId, SStmt, SStmtKind,
         STerminatorKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticBody,
         SemanticInstance, SemanticInstanceKey, SemanticLocalRole, UnaryOp,
-        access::{instance_impl_reliance, unsafe_entry_site},
+        access::{entry_evidence, unsafe_entry_site},
         array_const, bool_const,
         consts::{instantiate_const_template, retype_verified_sem_const},
         enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
@@ -38,8 +38,8 @@ use crate::hir_def::scope_graph::ScopeId;
 
 use super::{
     evidence::{
-        Evaluated, EvidenceBuilder, graph_unsafe_ingots, instance_in_embedded_libraries,
-        unsafe_regions,
+        Evaluated, EvidenceBuilder, PackageEvidence, graph_unsafe_ingots,
+        instance_in_embedded_libraries, unsafe_regions,
     },
     machine::{
         CtfeConfig, CtfeError, execute_resolved_const_computation_with_steps, primitive_error,
@@ -254,7 +254,12 @@ fn describe_const_computation_in_context<'db>(
     config: CtfeConfig,
     cx: &mut ForceContext<'db>,
 ) -> EvalOutcome<'db, ConstDesc<'db>> {
-    let extracted = extract_whole_const_term(db, computation, &config);
+    let extracted = extract_whole_const_term(db, computation, &config).map(|(term, entered)| {
+        // The bodies the term inlines run in no machine: what entering them
+        // records is carried here.
+        cx.evidence.union(db, entered);
+        term
+    });
     if let Some(provenance) = extracted.as_ref()
         && let ConstTyData::Abstract(expr, _) = provenance.term.data(db)
         && let ConstExpr::Invocation(invocation) = expr.data(db)
@@ -323,7 +328,7 @@ fn extract_whole_const_term<'db>(
     db: &'db dyn HirAnalysisDb,
     computation: ConstComputationId<'db>,
     config: &CtfeConfig,
-) -> Option<TermProvenance<'db>> {
+) -> Option<(TermProvenance<'db>, PackageEvidence<'db>)> {
     let ConstEntry::Resolved(key) = computation.entry(db) else {
         return None;
     };
@@ -334,21 +339,25 @@ fn extract_whole_const_term<'db>(
         next_order: 0,
         remaining: config.step_limit.min(256),
         depth_limit: config.recursion_limit.min(64),
+        evidence: EvidenceBuilder::default(),
     };
     let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction)?;
     let mut observed = 0;
     (term.term.ty(db) == computation.result_ty(db)
         && term.preserves_source_order(&mut observed)
         && observed == extraction.next_order)
-        .then_some(term)
+        .then(|| (term, extraction.evidence.finish(db)))
 }
 
 // Extraction is an optional description optimization. A bounded attempt falls
 // back to the original computation; only the executor reports resource faults.
-struct TermExtraction {
+struct TermExtraction<'db> {
     next_order: usize,
     remaining: usize,
     depth_limit: usize,
+    /// What entering the bodies that extraction inlined records: they run in
+    /// no machine, so the term carries it (`entry_evidence`).
+    evidence: EvidenceBuilder<'db>,
 }
 
 fn operation_provenance<'db>(
@@ -356,7 +365,7 @@ fn operation_provenance<'db>(
     origin: SemOrigin<'db>,
     operands: Vec<TermProvenance<'db>>,
     frames: &[TermCallFrame<'db>],
-    extraction: &mut TermExtraction,
+    extraction: &mut TermExtraction<'db>,
 ) -> TermProvenance<'db> {
     let operation_order = extraction.next_order;
     extraction.next_order += 1;
@@ -376,20 +385,42 @@ fn extract_pure_body_term<'db>(
     inputs: &[TermProvenance<'db>],
     stack: &[BodyOwner<'db>],
     frames: &[TermCallFrame<'db>],
-    extraction: &mut TermExtraction,
+    extraction: &mut TermExtraction<'db>,
 ) -> Option<TermProvenance<'db>> {
-    // Execution rejects a non-const function, so a term must not erase it.
+    // An attempt that is abandoned inlines nothing, so it records nothing.
+    let saved = extraction.evidence.clone();
+    let term = extract_inlined_body_term(db, key, inputs, stack, frames, extraction);
+    if term.is_none() {
+        extraction.evidence = saved;
+    }
+    term
+}
+
+fn extract_inlined_body_term<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+    inputs: &[TermProvenance<'db>],
+    stack: &[BodyOwner<'db>],
+    frames: &[TermCallFrame<'db>],
+    extraction: &mut TermExtraction<'db>,
+) -> Option<TermProvenance<'db>> {
+    // Execution rejects a non-const function, so a term must not erase it. A
+    // body that has unsafe statements is never inlined: which of its statements
+    // run is known only to the machine.
     if stack.len() >= extraction.depth_limit
         || stack.contains(&key.owner(db))
         || matches!(key.owner(db), BodyOwner::Func(func, _) if !func.is_const(db))
-        || records_unsafe_use(db, key)
+        || has_unsafe_statements(db, key)
     {
         return None;
     }
     extraction.remaining = extraction.remaining.checked_sub(1)?;
     let mut stack = stack.to_vec();
     stack.push(key.owner(db));
-    let body = SemanticInstance::new(db, key).admitted_body(db).ok()?;
+    let instance = SemanticInstance::new(db, key);
+    let body = instance.admitted_body(db).ok()?;
+    // Inlining records what entering the body would (`entry_evidence`).
+    extraction.evidence.union(db, entry_evidence(db, instance));
     if body.entry_locals.len() != inputs.len() || body.blocks.is_empty() {
         return None;
     }
@@ -472,11 +503,14 @@ fn extract_pure_body_term<'db>(
     (term.term.ty(db) == key.typed_body(db).result_ty()).then_some(term)
 }
 
-/// Whether running `key`'s body records a use of unsafe code (see
-/// `CtfeMachine::record_entered`). A term would erase it, so the machine runs
-/// the body when the term is forced: a refused call becomes an `Invocation`
-/// term, and a refused constant makes extraction give up.
-fn records_unsafe_use<'db>(db: &'db dyn HirAnalysisDb, key: SemanticInstanceKey<'db>) -> bool {
+/// Whether `key`'s body has unsafe statements: it is an unsafe function or
+/// member, or has `unsafe` blocks, in a package whose unsafe code is recorded.
+/// Which of those statements run is known only to the machine, so a call to
+/// such a body becomes an `Invocation` term that the machine runs when it is
+/// forced, and a constant of such a body makes extraction give up. Every other
+/// fact that entering a body records is carried by extraction itself
+/// (`entry_evidence`), so a term contains no statement of an unsafe region.
+fn has_unsafe_statements<'db>(db: &'db dyn HirAnalysisDb, key: SemanticInstanceKey<'db>) -> bool {
     if instance_in_embedded_libraries(db, SemanticInstance::new(db, key)) {
         return false;
     }
@@ -485,12 +519,11 @@ fn records_unsafe_use<'db>(db: &'db dyn HirAnalysisDb, key: SemanticInstanceKey<
         return false;
     }
     let owner = key.owner(db);
-    (watched.contains(&owner.scope().ingot(db))
+    watched.contains(&owner.scope().ingot(db))
         && (unsafe_entry_site(db, owner).is_some()
             || owner
                 .body(db)
-                .is_some_and(|body| unsafe_regions(db, body).is_some())))
-        || !instance_impl_reliance(db, SemanticInstance::new(db, key)).is_empty()
+                .is_some_and(|body| unsafe_regions(db, body).is_some()))
 }
 
 /// The terms a path through a body has defined so far.
@@ -512,7 +545,7 @@ struct BodyTermWalk<'a, 'db> {
     body: &'db SemanticBody<'db>,
     stack: Vec<BodyOwner<'db>>,
     frames: &'a [TermCallFrame<'db>],
-    extraction: &'a mut TermExtraction,
+    extraction: &'a mut TermExtraction<'db>,
     reachable: Vec<bool>,
     post_dominators: Option<Vec<FxHashSet<usize>>>,
 }
