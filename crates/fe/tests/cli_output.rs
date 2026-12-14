@@ -8332,3 +8332,85 @@ fn test_cli_check_ends_on_a_growing_recursive_type_where_unsafe_code_is_in_the_g
         "expected the recursive type error:\n{out}"
     );
 }
+
+/// Reading the checked package's own closed associated constant relies on the
+/// `unsafe impl` that selecting the implementation uses, though the constant's
+/// own body is judged where it is declared. The same reliance is refused when
+/// it is written through a constant or in a type.
+#[test]
+fn test_cli_check_judges_the_implementation_that_a_closed_own_constant_selects() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("t/fe.toml", "[ingot]\nname = \"t\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "t/src/lib.fe",
+        "pub trait Get { const V: usize }\n\
+         pub const fn get<T: Get>() -> usize { T::V }\n\
+         pub unsafe trait Pod {}\n",
+    );
+    write_file(
+        "u2/fe.toml",
+        "[ingot]\nname = \"u2\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\n",
+    );
+    write_file(
+        "u2/src/lib.fe",
+        "pub struct P {}\nunsafe impl t::Pod for P {}\n",
+    );
+    let head = "pub struct W<T> { pub t: T }\n\
+                impl<T: t::Pod> t::Get for W<T> { const V: usize = 4 }\n";
+    // (name, the rest of the program, the place of the denial)
+    for (name, rest, place) in [
+        (
+            "read",
+            "pub fn g() -> usize { <W<u2::P> as t::Get>::V }\n",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "through_a_constant",
+            "const X: usize = t::get<W<u2::P>>()\npub fn h() -> usize { X }\n",
+            "src/lib.fe:",
+        ),
+        (
+            "in_a_type",
+            "pub fn h() -> [u8; <W<u2::P> as t::Get>::V] { [0; 4] }\n",
+            "src/lib.fe:3:",
+        ),
+    ] {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\n\
+                     t = {{ path = \"../t\" }}\n\
+                     u2 = {{ path = \"../u2\"{allow} }}\n"
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), &format!("{head}{rest}"));
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert_eq!(out.matches("error[16-0015]").count(), 1, "{dir}:\n{out}");
+                assert!(
+                    out.contains(place),
+                    "{dir}: expected the denial at {place}:\n{out}"
+                );
+            }
+        }
+    }
+}
