@@ -28,6 +28,7 @@ use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 use url::Url;
 
+use crate::semantic::param_env;
 use crate::{
     analysis::{
         HirAnalysisDb,
@@ -44,11 +45,11 @@ use crate::{
         },
         ty::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
-            binder::Binder,
             const_ty::{ConstTyData, ConstTyId},
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             subst::substitute_complete,
             trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
+            trait_lower::{impl_declaration_obligations, lower_impl_trait},
             trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
             ty_check::{
                 BodyOwner, Members, TypedBody, WrittenConst, body_requirement_evidence,
@@ -404,6 +405,26 @@ pub(crate) fn instance_impl_reliance<'db>(
     let user = instance.key(db).owner(db);
     let mut relied = EvidenceBuilder::default();
     walk_selected_impls(db, instance, |implementation, _, _| {
+        push_unsafe_impls(db, &impl_ingots, user, implementation, &mut relied);
+    });
+    relied.finish(db)
+}
+
+/// Records `implementation`, and the implementations that its obligations
+/// select, when they are `unsafe impl`s of a package that wrote some.
+fn push_unsafe_impls<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_ingots: &FxHashSet<Ingot<'db>>,
+    user: BodyOwner<'db>,
+    implementation: ImplTrait<'db>,
+    relied: &mut EvidenceBuilder<'db>,
+) {
+    let selected = std::iter::once(implementation).chain(
+        impl_obligation_closure(db, implementation)
+            .iter()
+            .map(|&(implementation, _)| implementation),
+    );
+    for implementation in selected {
         let author = implementation.top_mod(db).ingot(db);
         if implementation.is_unsafe(db) && impl_ingots.contains(&author) {
             relied.push(Reliance {
@@ -412,8 +433,55 @@ pub(crate) fn instance_impl_reliance<'db>(
                 site: TrustSite::UnsafeImpl(implementation),
             });
         }
+    }
+}
+
+/// The implementations that proving what `implementation` obliges its trait to
+/// prove selects (`impl_declaration_obligations`), each with the arguments it
+/// is selected with, and those that its own obligations select in turn. The
+/// obligations are proved as the declaration's check proves them, once, with the
+/// parameters of `implementation` abstract: an assumption proves nothing here,
+/// and a use that supplies the parameters is judged by the conditions of its own
+/// proof. The keys are implementations, so the closure is finite, and an
+/// implementation that obliges itself is a cycle on one key.
+#[salsa::tracked(returns(ref), cycle_initial = impl_obligation_closure_cycle_initial)]
+fn impl_obligation_closure<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+) -> Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> {
+    let solve_cx = TraitSolveCx::new(db, implementation.scope())
+        .with_assumptions(param_env(db, implementation.into()));
+    let pending = impl_declaration_obligations(db, implementation)
+        .into_iter()
+        .filter(|(goal, _)| !collect_flags(db, *goal).contains(TyFlags::HAS_INVALID))
+        .filter_map(|(goal, _)| prove(db, solve_cx, goal))
+        .collect();
+    let mut found: Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> = Vec::new();
+    walk_proofs(db, pending, &mut |selected, _, args| {
+        if !found
+            .iter()
+            .any(|(known, known_args)| *known == selected && known_args == args)
+        {
+            found.push((selected, args.to_vec()));
+        }
     });
-    relied.finish(db)
+    let direct: Vec<ImplTrait<'db>> = found.iter().map(|&(selected, _)| selected).collect();
+    for selected in direct {
+        for entry in impl_obligation_closure(db, selected) {
+            if !found.contains(entry) {
+                found.push(entry.clone());
+            }
+        }
+    }
+    found
+}
+
+fn impl_obligation_closure_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _implementation: ImplTrait<'db>,
+) -> Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> {
+    Vec::new()
 }
 
 /// The `unsafe impl`s that selecting the constant `selected` relies on: those
@@ -454,15 +522,8 @@ pub(crate) fn const_selection_reliance<'db>(
         .filter_map(|&goal| prove(db, solve_cx, goal))
         .collect();
     let mut relied = EvidenceBuilder::default();
-    walk_proofs(db, solve_cx, proofs, &mut |implementation, _, _| {
-        let author = implementation.top_mod(db).ingot(db);
-        if implementation.is_unsafe(db) && impl_ingots.contains(&author) {
-            relied.push(Reliance {
-                author,
-                user,
-                site: TrustSite::UnsafeImpl(implementation),
-            });
-        }
+    walk_proofs(db, proofs, &mut |implementation, _, _| {
+        push_unsafe_impls(db, &impl_ingots, user, implementation, &mut relied);
     });
     relied.finish(db)
 }
@@ -485,44 +546,70 @@ fn selected_impl_declaration_entries<'db>(
     let origin = SemOrigin::Body(instance.key(db).owner(db));
     let mut found = Vec::new();
     walk_selected_impls(db, instance, |implementation, trait_inst, args| {
-        // What selecting the implementation reads: its header, with the
-        // arguments it was selected with, and its trait's header and the bounds
-        // of its associated types (proving the trait reads them), with the
-        // trait instance's arguments. The types of a member are read where the
-        // member is used.
-        let hir_trait = trait_inst.def(db);
-        let mut header = instantiate_written(
-            db,
-            written_consts_in(db, ItemKind::ImplTrait(implementation), Members::Header),
-            Some(GenericParamOwner::ImplTrait(implementation)),
-            args,
-        );
-        header.extend(instantiate_written(
-            db,
-            written_consts_in(db, ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
-            Some(GenericParamOwner::Trait(hir_trait)),
-            trait_inst.args(db),
-        ));
-        for written in header {
-            if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
-                let evidence = written_const_evidence(db, *const_ty, written.expected);
-                if !evidence.is_empty() {
-                    found.push((origin, evidence));
-                }
-            }
-        }
-        for (item, members) in [
-            (ItemKind::ImplTrait(implementation), Members::Header),
-            (ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
-        ] {
-            for (_, evidence) in declared_requirement_evidence(db, item, members) {
-                if !evidence.is_empty() {
-                    found.push((origin, evidence));
-                }
-            }
+        impl_declaration_entries(db, origin, implementation, trait_inst, args, &mut found);
+        // What its obligations select is read as they were proved, abstractly.
+        for (selected, selected_args) in impl_obligation_closure(db, implementation) {
+            let Some(implementor) = lower_impl_trait(db, *selected) else {
+                continue;
+            };
+            let declared = implementor.trait_(db);
+            let trait_inst = CompleteSubst::for_owner(
+                db,
+                GenericParamOwner::ImplTrait(*selected),
+                selected_args.clone(),
+            )
+            .ok()
+            .and_then(|subst| substitute_complete(db, declared, &subst).ok())
+            .unwrap_or(declared);
+            impl_declaration_entries(db, origin, *selected, trait_inst, selected_args, &mut found);
         }
     });
     found
+}
+
+/// What selecting `implementation` for `trait_inst` reads: its header, with the
+/// arguments it was selected with, and its trait's header and the bounds of its
+/// associated types (proving the trait reads them), with the trait instance's
+/// arguments. The types of a member are read where the member is used.
+fn impl_declaration_entries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin: SemOrigin<'db>,
+    implementation: ImplTrait<'db>,
+    trait_inst: TraitInstId<'db>,
+    args: &[TyId<'db>],
+    found: &mut Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
+) {
+    let hir_trait = trait_inst.def(db);
+    let mut header = instantiate_written(
+        db,
+        written_consts_in(db, ItemKind::ImplTrait(implementation), Members::Header),
+        Some(GenericParamOwner::ImplTrait(implementation)),
+        args,
+    );
+    header.extend(instantiate_written(
+        db,
+        written_consts_in(db, ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
+        Some(GenericParamOwner::Trait(hir_trait)),
+        trait_inst.args(db),
+    ));
+    for written in header {
+        if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
+            let evidence = written_const_evidence(db, *const_ty, written.expected);
+            if !evidence.is_empty() {
+                found.push((origin, evidence));
+            }
+        }
+    }
+    for (item, members) in [
+        (ItemKind::ImplTrait(implementation), Members::Header),
+        (ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
+    ] {
+        for (_, evidence) in declared_requirement_evidence(db, item, members) {
+            if !evidence.is_empty() {
+                found.push((origin, evidence));
+            }
+        }
+    }
 }
 
 /// Visits each implementation that the proofs behind `instance` select, with
@@ -553,16 +640,16 @@ fn walk_selected_impls<'db>(
     }
     pending.extend(concrete_adt_bound_proofs(db, solve_cx, typed_body));
     pending.extend(path_and_written_trust_proofs(db, solve_cx, key, typed_body));
-    walk_proofs(db, solve_cx, pending, &mut visit);
+    walk_proofs(db, pending, &mut visit);
 }
 
 /// Visits each implementation that the closure of `pending` selects: the
-/// proofs, those of the conditions of each selected implementation, of its
-/// trait's supertraits and of the bounds its trait puts on its associated
-/// types, each read once.
+/// proofs and those of the conditions of each selected implementation, each
+/// read once. What an implementation obliges its trait to prove (its
+/// supertraits and the bounds on its associated types) is read once for each
+/// implementation (`impl_obligation_closure`), not at each instantiation.
 fn walk_proofs<'db>(
     db: &'db dyn HirAnalysisDb,
-    solve_cx: TraitSolveCx<'db>,
     mut pending: Vec<EvidenceId<'db>>,
     visit: &mut impl FnMut(ImplTrait<'db>, TraitInstId<'db>, &[TyId<'db>]),
 ) {
@@ -585,54 +672,8 @@ fn walk_proofs<'db>(
         if let ImplementorOrigin::Hir(implementation) = selected.origin(db) {
             visit(implementation, trait_inst, instantiated.params(db));
         }
-        let mut selected_proofs = conds.clone();
-        selected_proofs.extend(supertrait_bound_proofs(db, solve_cx, trait_inst));
-        selected_proofs.extend(assoc_type_bound_proofs(db, solve_cx, trait_inst));
-        pending.extend(selected_proofs.into_iter().rev());
+        pending.extend(conds.iter().rev());
     }
-}
-
-/// The proofs of the supertrait bounds of `trait_inst`'s trait, instantiated
-/// with `trait_inst`'s arguments.
-fn supertrait_bound_proofs<'db>(
-    db: &'db dyn HirAnalysisDb,
-    solve_cx: TraitSolveCx<'db>,
-    trait_inst: TraitInstId<'db>,
-) -> Vec<EvidenceId<'db>> {
-    trait_inst
-        .def(db)
-        .super_traits(db)
-        .into_iter()
-        .filter_map(|super_trait| {
-            let goal = super_trait.instantiate(db, trait_inst.args(db));
-            prove(db, solve_cx, goal)
-        })
-        .collect()
-}
-
-/// The proofs of the bounds that `trait_inst`'s trait puts on its associated
-/// types, as the implementation `trait_inst` stands for defines them:
-/// `Assoc: PodE` for `trait Tr { type Assoc: PodE }` and an implementation
-/// with `type Assoc = Evil`. Whatever uses the implementation relies on them.
-fn assoc_type_bound_proofs<'db>(
-    db: &'db dyn HirAnalysisDb,
-    solve_cx: TraitSolveCx<'db>,
-    trait_inst: TraitInstId<'db>,
-) -> Vec<EvidenceId<'db>> {
-    let hir_trait = trait_inst.def(db);
-    let formal = TraitInstId::new_simple(db, hir_trait, hir_trait.params(db).to_vec());
-    let mut proofs = Vec::new();
-    for assoc in hir_trait.assoc_types(db) {
-        let Some(name) = assoc.name(db) else {
-            continue;
-        };
-        let projection = TyId::assoc_ty(db, formal.trait_ref(db), name);
-        for bound in projection.assoc_type_bounds(db, assoc) {
-            let goal = Binder::bind(hir_trait.into(), bound).instantiate(db, trait_inst.args(db));
-            proofs.extend(prove(db, solve_cx, goal));
-        }
-    }
-    proofs
 }
 
 /// The proofs of trait bounds declared on concrete struct and enum types that

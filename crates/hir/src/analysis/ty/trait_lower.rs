@@ -343,6 +343,37 @@ fn lower_impl_trait_candidate<'db>(
     ))
 }
 
+/// What a trait impl obliges its implementation to prove, with the parameters
+/// of the impl abstract: the supertraits of its trait and the bounds its trait
+/// puts on its associated types, instantiated with the impl's own trait
+/// arguments. The declaration's check proves each once; the second element names
+/// the associated type a bound is on, and is `None` for a supertrait.
+pub(crate) fn impl_declaration_obligations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> Vec<(TraitInstId<'db>, Option<IdentId<'db>>)> {
+    let Some(implementor) = lower_impl_trait(db, impl_trait) else {
+        return Vec::new();
+    };
+    let trait_inst = implementor.trait_(db);
+    let trait_args = trait_inst.args(db);
+    let mut obligations = Vec::new();
+    for assoc in implementor.assoc_type_views(db) {
+        let Some(name) = assoc.name(db) else { continue };
+        for bound_inst in assoc.bounds(db) {
+            obligations.push((
+                Binder::bind(implementor.trait_def(db).into(), bound_inst)
+                    .instantiate(db, trait_args),
+                Some(name),
+            ));
+        }
+    }
+    for super_trait in implementor.trait_def(db).super_traits(db) {
+        obligations.push((super_trait.instantiate(db, trait_args), None));
+    }
+    obligations
+}
+
 /// Lower only the part of an impl needed to index and select it.
 ///
 /// This phase must stay independent of trait solving. In particular, associated

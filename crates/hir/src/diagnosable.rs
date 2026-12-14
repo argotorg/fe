@@ -41,7 +41,6 @@ use crate::hir_def::{
 use crate::span::DynLazySpan;
 
 use crate::analysis::ty::adt_def::AdtRef;
-use crate::analysis::ty::binder::Binder;
 use crate::analysis::ty::trait_def::{ImplementorId, impls_for_trait_def};
 use crate::semantic::{
     EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
@@ -1854,8 +1853,8 @@ impl<'db> ImplTrait<'db> {
         let Some(implementor) = lower_impl_trait(db, self) else {
             return diags;
         };
-        let trait_args = implementor.trait_(db).args(db);
         let assumptions = param_env(db, self.into());
+        let obligations = ty::trait_lower::impl_declaration_obligations(db, self);
 
         for assoc in implementor.assoc_type_views(db) {
             let Some(name) = assoc.name(db) else { continue };
@@ -1868,9 +1867,10 @@ impl<'db> ImplTrait<'db> {
                 continue;
             }
 
-            for bound_inst in assoc.bounds(db) {
-                let bound_inst = Binder::bind(implementor.trait_def(db).into(), bound_inst)
-                    .instantiate(db, trait_args);
+            for &(bound_inst, _) in obligations
+                .iter()
+                .filter(|(_, bound_name)| *bound_name == Some(name))
+            {
                 use ty::trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable};
                 if let GoalSatisfiability::UnSat(_) = is_goal_satisfiable(
                     db,
@@ -1908,7 +1908,6 @@ impl<'db> ImplTrait<'db> {
             return diags;
         };
         let trait_inst = implementor.trait_(db);
-        let trait_def = implementor.trait_def(db);
 
         let solve_cx = trait_resolution::TraitSolveCx::new(db, self.scope())
             .with_assumptions(param_env(db, self.into()));
@@ -1943,8 +1942,10 @@ impl<'db> ImplTrait<'db> {
         };
 
         let target_ty_span: DynLazySpan<'db> = self.span().ty().into();
-        for super_trait in trait_def.super_traits(db) {
-            let super_trait = super_trait.instantiate(db, trait_inst.args(db));
+        for (super_trait, _) in ty::trait_lower::impl_declaration_obligations(db, self)
+            .into_iter()
+            .filter(|(_, name)| name.is_none())
+        {
             is_satisfied(super_trait, target_ty_span.clone(), &mut diags)
         }
 

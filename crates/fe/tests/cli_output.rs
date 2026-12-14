@@ -7697,3 +7697,218 @@ fn test_cli_check_judges_selection_arithmetic_selectors_and_slots() {
         }
     }
 }
+
+/// `fe check` of `dir`, which must finish within `seconds`; `None` when it does
+/// not (the process is killed).
+fn run_fe_check_bounded(dir: &Path, seconds: u64) -> Option<(String, i32)> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(fe_binary())
+        .args([
+            "check",
+            "--color",
+            "never",
+            dir.to_str().expect("utf-8 path"),
+        ])
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fe check");
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if child.try_wait().expect("poll fe").is_some() {
+            let output = child.wait_with_output().expect("wait for fe");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Some((text, output.status.code().unwrap_or(-1)));
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What an implementation obliges its trait to prove (the supertraits and the
+/// bounds on its associated types) is proved once for each implementation,
+/// with its parameters abstract. A bound whose associated type grows with each
+/// instantiation therefore finishes, and a bound that only an `unsafe impl`
+/// satisfies is still relied on.
+#[test]
+fn test_cli_check_proves_what_an_implementation_obliges_once() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let package = |name: &str, deps: &[&str], src: &str| {
+        let deps: String = deps
+            .iter()
+            .map(|dep| format!("{dep} = {{ path = \"../{dep}\" }}\n"))
+            .collect();
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}"),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+    };
+    package(
+        "base",
+        &[],
+        "pub unsafe trait Pod {}\n\
+         pub trait Chain {\n    type Next: Chain\n    type Bottom: Pod\n}\n",
+    );
+    // A package with an `unsafe impl`, an `unsafe` block and a chain whose
+    // bound grows at each instantiation.
+    package(
+        "u",
+        &["base"],
+        "pub struct Leaf {}\n\
+         unsafe impl base::Pod for Leaf {}\n\
+         pub struct Sup {}\n\
+         unsafe impl base::Pod for Sup {}\n\
+         unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n\
+         pub struct Wrapper<T> { pub t: T }\n\
+         pub trait Next { type N: Next }\n\
+         impl<T> Next for Wrapper<T> { type N = Wrapper<Wrapper<T>> }\n\
+         pub fn need<C: Next>(_ c: C) -> usize { 1 }\n",
+    );
+    // A package whose only unsafe code is an unused `unsafe fn`.
+    package(
+        "w",
+        &[],
+        "unsafe fn raw() -> usize { 4 }\npub fn safe() -> usize { 4 }\n",
+    );
+    package(
+        "m_chain",
+        &["base", "u"],
+        "pub struct Wrapper<T> { pub t: T }\n\
+         impl<T> base::Chain for Wrapper<T> {\n    type Next = Wrapper<Wrapper<T>>\n    type Bottom = u::Leaf\n}\n\
+         pub fn need<C: base::Chain>(_ c: C) -> usize { 1 }\n",
+    );
+    package(
+        "m_bound",
+        &["base", "u"],
+        "pub trait Tr { type A: base::Pod }\n\
+         pub struct S {}\n\
+         impl Tr for S { type A = u::Sup }\n\
+         pub fn needs<T: Tr>() -> usize { 1 }\n",
+    );
+    package(
+        "m_super",
+        &["base", "u"],
+        "pub struct S {}\n\
+         unsafe impl base::Pod for S {}\n\
+         pub trait Tr: base::Pod {}\n\
+         impl Tr for S {}\n\
+         pub fn needs<T: Tr>() -> usize { 1 }\n",
+    );
+    package(
+        "m_where",
+        &["base", "u"],
+        "pub struct W<T> { pub t: T }\n\
+         pub trait Tr { type A }\n\
+         impl<T: base::Pod> Tr for W<T> { type A = T }\n\
+         pub fn needs<T: Tr>() -> usize { 1 }\n",
+    );
+
+    // (name, dependencies, source, packages whose permission it needs)
+    let programs: &[(&str, &[&str], &str, &[&str])] = &[
+        (
+            "chain_in_the_application",
+            &["u"],
+            "pub trait Chain { type Next: Chain }\n\
+             pub struct Wrapper<T> { pub t: T }\n\
+             impl<T> Chain for Wrapper<T> { type Next = Wrapper<Wrapper<T>> }\n\
+             pub fn need<C: Chain>(_ c: C) -> usize { 1 }\n\
+             pub fn f() -> usize { need(Wrapper { t: true }) }\n",
+            &[],
+        ),
+        (
+            "chain_with_an_unused_unsafe_fn",
+            &["w"],
+            "pub trait Chain { type Next: Chain }\n\
+             pub struct Wrapper<T> { pub t: T }\n\
+             impl<T> Chain for Wrapper<T> { type Next = Wrapper<Wrapper<T>> }\n\
+             pub fn need<C: Chain>(_ c: C) -> usize { 1 }\n\
+             pub fn f() -> usize { need(Wrapper { t: true }) }\n",
+            &[],
+        ),
+        (
+            "chain_in_the_dependency",
+            &["u"],
+            "pub fn f() -> usize { u::need(u::Wrapper { t: true }) }\n",
+            &[],
+        ),
+        (
+            "k1_bound_only",
+            &["base", "u", "m_bound"],
+            "pub fn f() -> usize { m_bound::needs<m_bound::S>() }\n",
+            &["u"],
+        ),
+        (
+            "k2_supertrait_only",
+            &["base", "u", "m_super"],
+            "pub fn f() -> usize { m_super::needs<m_super::S>() }\n",
+            &["m_super"],
+        ),
+        (
+            "k3_bound_through_the_where_clause",
+            &["base", "u", "m_where"],
+            "pub fn f() -> usize { m_where::needs<m_where::W<u::Sup>>() }\n",
+            &["u"],
+        ),
+        (
+            "k4_unsafe_impl_at_the_bottom_of_a_chain",
+            &["base", "u", "m_chain"],
+            "pub fn f() -> usize { m_chain::need(m_chain::Wrapper { t: true }) }\n",
+            &["u"],
+        ),
+    ];
+    for (name, deps, src, needs) in programs {
+        for granted in [false, true] {
+            let app = format!("{name}{}", if granted { "_granted" } else { "" });
+            let dependencies: String = deps
+                .iter()
+                .map(|dep| {
+                    if granted && needs.contains(dep) {
+                        format!("{dep} = {{ path = \"../{dep}\", allow_unsafe = true }}\n")
+                    } else {
+                        format!("{dep} = {{ path = \"../{dep}\" }}\n")
+                    }
+                })
+                .collect();
+            write_file(
+                &format!("{app}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{app}\"\nversion = \"0.1.0\"\n[dependencies]\n{dependencies}"
+                ),
+            );
+            write_file(&format!("{app}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&app), 90)
+                .unwrap_or_else(|| panic!("{app}: checking did not finish within 90 s"));
+            if needs.is_empty() || granted {
+                assert_eq!(rc, 0, "{app}: expected acceptance:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{app}: expected a trust error:\n{out}");
+                assert!(
+                    out.contains("which is not allowed to use it")
+                        || out.contains("relies on an `unsafe impl`"),
+                    "{app}: unexpected diagnostics:\n{out}"
+                );
+            }
+        }
+    }
+}
