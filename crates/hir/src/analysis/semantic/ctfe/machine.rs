@@ -7,7 +7,7 @@ use cranelift_entity::EntityRef;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, ToPrimitive, Zero};
 use ruint::aliases::U256;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
 use std::rc::Rc;
 use tiny_keccak::{Hasher, Keccak};
@@ -60,7 +60,8 @@ use crate::{
 
 use super::{
     evidence::{
-        Evaluated, EvidenceBuilder, PackageEvidence, Reliance, graph_unsafe_ingots, unsafe_regions,
+        Evaluated, EvidenceBuilder, PackageEvidence, Reliance, graph_unsafe_ingots,
+        instance_in_embedded_libraries, unsafe_regions,
     },
     outcome::{EvalResult, EvalStop, FoldAttempt, FoldMissReason},
     request::VerifiedConstValueId,
@@ -381,9 +382,6 @@ struct CtfeMachine<'db, 'body> {
     opened_session: Option<usize>,
     /// The unsafe code this evaluation has used so far.
     evidence: EvidenceBuilder<'db>,
-    /// The packages whose unsafe code is recorded (`graph_unsafe_ingots`).
-    /// Empty in the common case, which skips every recording step.
-    watched: &'db FxHashSet<Ingot<'db>>,
 }
 
 struct CtfeFrame<'db, 'body> {
@@ -1002,7 +1000,6 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             const_results: FxHashMap::default(),
             const_stack: Vec::new(),
             evidence: EvidenceBuilder::default(),
-            watched: graph_unsafe_ingots(db, db.dependency_graph()),
         }
     }
 
@@ -1011,15 +1008,26 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Evaluated::new(result.into(), self.evidence.finish(self.db))
     }
 
+    /// Whether the unsafe code of `author` is recorded: a package of the
+    /// dependency graph, other than the embedded libraries, that contains some
+    /// (`graph_unsafe_ingots`). The graph is not read for the embedded
+    /// libraries, so evaluating them stays valid when a user's package changes.
+    fn watches(&self, author: Ingot<'db>) -> bool {
+        !common::stdlib::is_embedded_builtin(author.base(self.db))
+            && graph_unsafe_ingots(self.db, self.db.dependency_graph()).contains(&author)
+    }
+
     /// Records that `instance` is entered: the unsafe code its owner is, if
     /// any, and the `unsafe impl`s its evidence relies on.
     fn record_entered(&mut self, instance: SemanticInstance<'db>) {
-        if self.watched.is_empty() {
+        if instance_in_embedded_libraries(self.db, instance)
+            || graph_unsafe_ingots(self.db, self.db.dependency_graph()).is_empty()
+        {
             return;
         }
         let owner = instance.key(self.db).owner(self.db);
         let author = owner.scope().ingot(self.db);
-        if self.watched.contains(&author)
+        if self.watches(author)
             && let Some(site) = unsafe_entry_site(self.db, owner)
         {
             self.evidence.push(Reliance {
@@ -1471,7 +1479,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             .key(self.db)
             .owner(self.db);
         let author = owner.scope().ingot(self.db);
-        let regions = if self.watched.contains(&author) {
+        let regions = if self.watches(author) {
             owner
                 .body(self.db)
                 .and_then(|body| unsafe_regions(self.db, body).as_ref())

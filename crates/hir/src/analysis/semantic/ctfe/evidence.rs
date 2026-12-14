@@ -15,7 +15,7 @@ use salsa::SalsaValue;
 use crate::{
     analysis::{
         HirAnalysisDb,
-        semantic::{SemOrigin, access::TrustSite},
+        semantic::{SemOrigin, SemanticInstance, access::TrustSite},
         ty::ty_check::BodyOwner,
     },
     hir_def::{BlockKind, Body, Expr, ExprId, HirIngot, ItemKind, Partial, StmtId},
@@ -384,5 +384,121 @@ pub(crate) mod oracle {
             found.sort();
             found
         })
+    }
+}
+
+/// Whether code in `origin`, naming only what `what` holds, sees nothing but
+/// the embedded libraries: `origin` is one of them, and every type, trait and
+/// function that `what` names lies in one. Such code sees only the
+/// implementations of the embedded libraries (the implementations visible to a
+/// trait goal are those of the ingot it is solved in and of the ingots of the
+/// types it names), so no package that needs trust can be relied on by it. The
+/// answer does not read the dependency graph: a build of the embedded libraries
+/// stays valid when a user's package changes. Anything not plainly inside them
+/// (a closure, a constant not yet evaluated) makes the answer `false`.
+pub fn within_embedded_libraries<'db, T>(
+    db: &'db dyn HirAnalysisDb,
+    origin: Ingot<'db>,
+    what: &T,
+) -> bool
+where
+    T: crate::analysis::ty::visitor::TyVisitable<'db> + ?Sized,
+{
+    use crate::analysis::ty::{
+        const_ty::{ConstTyData, ConstTyId},
+        ty_def::{AssocTy, ClosureTy},
+        visitor::{TyVisitor, walk_assoc_ty, walk_const_ty},
+    };
+
+    struct Embedded<'db> {
+        db: &'db dyn HirAnalysisDb,
+        only: bool,
+    }
+    impl<'db> Embedded<'db> {
+        fn ingot(&mut self, ingot: Ingot<'db>) {
+            self.only &= common::stdlib::is_embedded_builtin(ingot.base(self.db));
+        }
+    }
+    impl<'db> TyVisitor<'db> for Embedded<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_adt(&mut self, adt: crate::analysis::ty::adt_def::AdtDef<'db>) {
+            self.ingot(adt.ingot(self.db));
+        }
+        fn visit_contract(&mut self, contract: crate::hir_def::Contract<'db>) {
+            self.ingot(contract.top_mod(self.db).ingot(self.db));
+        }
+        fn visit_func(&mut self, func: crate::hir_def::CallableDef<'db>) {
+            self.ingot(func.ingot(self.db));
+        }
+        fn visit_closure(&mut self, _: ClosureTy<'db>) {
+            self.only = false;
+        }
+        fn visit_assoc_ty(&mut self, assoc_ty: &AssocTy<'db>) {
+            self.ingot(assoc_ty.trait_.def(self.db).top_mod(self.db).ingot(self.db));
+            walk_assoc_ty(self, assoc_ty);
+        }
+        fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+            if matches!(const_ty.data(self.db), ConstTyData::UnEvaluated { .. }) {
+                self.only = false;
+            }
+            walk_const_ty(self, const_ty);
+        }
+    }
+
+    if !common::stdlib::is_embedded_builtin(origin.base(db)) {
+        return false;
+    }
+    let mut embedded = Embedded { db, only: true };
+    what.visit_with(&mut embedded);
+    embedded.only
+}
+
+/// Whether `instance` sees nothing but the embedded libraries
+/// (`within_embedded_libraries`): its owner, and its arguments, effect
+/// providers and impl environment, and the proofs the call supplies, which
+/// select only implementations written there.
+#[salsa::tracked(returns(copy))]
+pub fn instance_in_embedded_libraries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> bool {
+    let key = instance.key(db);
+    key.evidence(db)
+        .entries(db)
+        .iter()
+        .flatten()
+        .all(|&evidence| evidence_in_embedded_libraries(db, evidence))
+        && within_embedded_libraries(db, key.owner(db).scope().ingot(db), &key)
+}
+
+/// Whether the proof `evidence` selects only implementations written in the
+/// embedded libraries (the types it names are visited with the instance).
+fn evidence_in_embedded_libraries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    evidence: crate::analysis::ty::evidence::EvidenceId<'db>,
+) -> bool {
+    use crate::analysis::ty::{evidence::Evidence, trait_def::ImplementorOrigin};
+    match evidence.data(db) {
+        Evidence::Assumption(_) => true,
+        Evidence::Impl {
+            selected, conds, ..
+        } => {
+            (match selected.origin(db) {
+                ImplementorOrigin::Hir(implementation) => common::stdlib::is_embedded_builtin(
+                    implementation.top_mod(db).ingot(db).base(db),
+                ),
+                // A contract's own implementation is a user's.
+                ImplementorOrigin::VirtualContract(_) => false,
+                // A callable's implementation and the structural ones are the
+                // compiler's; the types they name are visited with the key.
+                ImplementorOrigin::Assumption
+                | ImplementorOrigin::Callable
+                | ImplementorOrigin::Structural => true,
+            }) && conds
+                .iter()
+                .all(|&cond| evidence_in_embedded_libraries(db, cond))
+        }
     }
 }

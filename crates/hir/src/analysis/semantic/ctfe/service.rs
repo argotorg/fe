@@ -37,7 +37,10 @@ use crate::hir_def::CompBinOp;
 use crate::hir_def::scope_graph::ScopeId;
 
 use super::{
-    evidence::{Evaluated, EvidenceBuilder, graph_unsafe_ingots, unsafe_regions},
+    evidence::{
+        Evaluated, EvidenceBuilder, graph_unsafe_ingots, instance_in_embedded_libraries,
+        unsafe_regions,
+    },
     machine::{
         CtfeConfig, CtfeError, execute_resolved_const_computation_with_steps, primitive_error,
         sem_const_dependency,
@@ -474,6 +477,9 @@ fn extract_pure_body_term<'db>(
 /// the body when the term is forced: a refused call becomes an `Invocation`
 /// term, and a refused constant makes extraction give up.
 fn records_unsafe_use<'db>(db: &'db dyn HirAnalysisDb, key: SemanticInstanceKey<'db>) -> bool {
+    if instance_in_embedded_libraries(db, SemanticInstance::new(db, key)) {
+        return false;
+    }
     let watched = graph_unsafe_ingots(db, db.dependency_graph());
     if watched.is_empty() {
         return false;

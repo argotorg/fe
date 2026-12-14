@@ -40,6 +40,7 @@ use crate::{
             ctfe::{
                 CtfeConfig, EvidenceBuilder, PackageEvidence, Reliance, eval_const_ref,
                 force_const_term_value, graph_unsafe_impl_ingots, graph_unsafe_ingots,
+                within_embedded_libraries,
             },
             diagnostics::SemanticDiagnosticSpan,
             instantiated_effect_env,
@@ -735,10 +736,6 @@ pub(crate) fn const_selection_reliance<'db>(
     goals: &[TraitInstId<'db>],
     selected: ConstTyId<'db>,
 ) -> PackageEvidence<'db> {
-    let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
-    if impl_ingots.is_empty() && graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
-        return PackageEvidence::default();
-    }
     let ConstTyData::UnEvaluated { body, ty, .. } = selected.data(db) else {
         // A selected constant that is already a value is one of the compiler's
         // own codec constants (`sol_codec_bits`), written in an embedded library.
@@ -751,6 +748,18 @@ pub(crate) fn const_selection_reliance<'db>(
         );
         return PackageEvidence::default();
     };
+    // A selection made wholly inside the embedded libraries sees only their
+    // implementations, and does not read the dependency graph.
+    if common::stdlib::is_embedded_builtin(body.top_mod(db).ingot(db).base(db))
+        && within_embedded_libraries(db, solve_cx.origin_ingot(), &goals)
+        && within_embedded_libraries(db, solve_cx.origin_ingot(), &solve_cx.assumptions())
+    {
+        return PackageEvidence::default();
+    }
+    let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
+    if impl_ingots.is_empty() && graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+        return PackageEvidence::default();
+    }
     let user = BodyOwner::AnonConstBody {
         body: *body,
         expected: ty.unwrap_or_else(|| TyId::unit(db)),

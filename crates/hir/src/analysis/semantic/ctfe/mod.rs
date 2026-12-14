@@ -12,7 +12,7 @@ pub(crate) use canonicalize::{
 };
 pub use evidence::{
     Evaluated, PackageEvidence, Reliance, UnsafeRegions, graph_unsafe_impl_ingots,
-    graph_unsafe_ingots, unsafe_regions,
+    graph_unsafe_ingots, instance_in_embedded_libraries, unsafe_regions, within_embedded_libraries,
 };
 pub(crate) use evidence::{EvidenceBuilder, oracle};
 pub use machine::{
