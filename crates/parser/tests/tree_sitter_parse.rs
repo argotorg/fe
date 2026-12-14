@@ -711,3 +711,119 @@ fn tree_sitter_agrees_on_record_initializer_brace_line() {
         );
     }
 }
+
+/// The same-line rule for a record initializer's `{` holds inside delimiters
+/// and operators as well, where the grammar's automatic semicolon cannot
+/// separate the path from the braces. Each context is written with the brace
+/// on the path's line, on the next line, and on the next line after a comment.
+/// Where the brace may not continue the path, both parsers reject the source:
+/// no later-line layout is read as a record initializer in either of them.
+#[test]
+fn tree_sitter_agrees_on_record_initializer_brace_line_in_nested_contexts() {
+    /// What a parser made of the source: a rejection, or the number of
+    /// record initializers in an accepted tree.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Outcome {
+        Rejected,
+        Records(usize),
+    }
+
+    fn parser_outcome(source: &str) -> Outcome {
+        use fe_parser::{SyntaxKind, SyntaxNode};
+        let (green, errors) = parse_source_file(source, RecoveryMode::Recover);
+        if !errors.is_empty() {
+            return Outcome::Rejected;
+        }
+        Outcome::Records(
+            SyntaxNode::new_root(green)
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+                .count(),
+        )
+    }
+
+    fn tree_sitter_outcome(parser: &mut Parser, source: &str) -> Outcome {
+        fn walk(node: tree_sitter::Node) -> usize {
+            let mut cursor = node.walk();
+            usize::from(node.kind() == "record_expression")
+                + node.children(&mut cursor).map(walk).sum::<usize>()
+        }
+        let tree = parser.parse(source, None).expect("parser returned None");
+        if tree.root_node().has_error() {
+            return Outcome::Rejected;
+        }
+        Outcome::Records(walk(tree.root_node()))
+    }
+
+    // `@` marks the spot between a path and its brace. The last column is
+    // what both parsers make of the source when the brace is on the path's
+    // line: `None` where a record initializer is not allowed (a condition or
+    // a scrutinee).
+    const CONTEXTS: &[(&str, &str, Option<usize>)] = &[
+        ("argument", "consume(Point@{ x: 1 })", Some(1)),
+        ("named_argument", "consume(p: Point@{ x: 1 })", Some(1)),
+        ("parentheses", "let a = (Point@{ x: 1 })", Some(1)),
+        ("array", "let a = [Point@{ x: 1 }]", Some(1)),
+        ("tuple", "let a = (Point@{ x: 1 }, 2)", Some(1)),
+        ("index", "let a = b[Point@{ x: 1 }]", Some(1)),
+        ("match_scrutinee", "match Point@{ x: 1 } { _ => 0 }", None),
+        ("if_condition", "if Point@{ x: 1 } { 0 }", None),
+        ("return_operand", "return Point@{ x: 1 }", Some(1)),
+        ("binary_right_side", "let a = b + Point@{ x: 1 }", Some(1)),
+        (
+            "field_value",
+            "let a = Outer@{ inner: Point@{ x: 1 } }",
+            Some(2),
+        ),
+        (
+            "generic_path_argument",
+            "consume(Point<u8>@{ x: 1 })",
+            Some(1),
+        ),
+        (
+            "generic_path_statement",
+            "let a = Point<u8>@{ x: 1 }",
+            Some(1),
+        ),
+    ];
+    const LATER_LINES: &[(&str, &str)] = &[
+        ("next_line", "\n    "),
+        ("comment_then_next_line", " // note\n    "),
+    ];
+
+    let mut parser = new_parser();
+    let mut rows = Vec::new();
+    let mut failures = Vec::new();
+    for (context, template, same_line_records) in CONTEXTS {
+        let mut layouts = vec![(
+            "same_line",
+            " ",
+            same_line_records.map_or(Outcome::Rejected, Outcome::Records),
+        )];
+        layouts.extend(
+            LATER_LINES
+                .iter()
+                .map(|(layout, separator)| (*layout, *separator, Outcome::Rejected)),
+        );
+        for (layout, separator, expected) in layouts {
+            // Not compared: the compiler's parser never reads a record
+            // initializer as the right operand of a binary operator, whatever
+            // the layout, while the grammar does. Unrelated to the brace line.
+            if *context == "binary_right_side" && layout == "same_line" {
+                continue;
+            }
+            let source = format!("fn f() {{\n    {}\n}}\n", template.replace('@', separator));
+            let from_parser = parser_outcome(&source);
+            let from_grammar = tree_sitter_outcome(&mut parser, &source);
+            let ok = from_parser == expected && from_grammar == expected;
+            rows.push(format!(
+                "{} {context}/{layout}: parser {from_parser:?}, tree-sitter {from_grammar:?}, expected {expected:?}",
+                if ok { "ok      " } else { "MISMATCH" },
+            ));
+            if !ok {
+                failures.push(context.to_string());
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", rows.join("\n"));
+}

@@ -8,6 +8,8 @@ enum TokenType {
   BLOCK_COMMENT_END,
   GENERIC_OPEN,
   COMPARISON_LT,
+  RECORD_BRACE,
+  BLOCK_FOLLOWS,
 };
 
 void *tree_sitter_fe_external_scanner_create(void) { return NULL; }
@@ -368,6 +370,26 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
       return true;
     }
     // Automatic semicolon not needed -- fall through to check other tokens
+  }
+
+  // The `{` of a record expression has to follow its path on the same line,
+  // as in the compiler's parser. Where a statement can end, the automatic
+  // semicolon above has already claimed a brace on a later line; inside
+  // delimiters and operators it cannot, so the brace is checked here. The
+  // marker is zero-width: it only records that the brace is on this line. It
+  // is not produced where a block can follow instead (see BLOCK_FOLLOWS in the
+  // grammar): there the brace opens the block, and the compiler's parser reads
+  // no record initializer in a condition either.
+  if (valid_symbols[RECORD_BRACE] && !valid_symbols[BLOCK_FOLLOWS]) {
+    if (!valid_symbols[AUTOMATIC_SEMICOLON]) lexer->mark_end(lexer);
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r') {
+      skip(lexer);
+    }
+    if (lexer->lookahead == '{') {
+      lexer->result_symbol = RECORD_BRACE;
+      return true;
+    }
   }
 
   // Disambiguate '<': generic open vs comparison less-than.

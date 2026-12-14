@@ -35,6 +35,14 @@ module.exports = grammar({
     $._block_comment_end,
     $._generic_open,
     $._comparison_lt,
+    // Zero-width marker before the `{` of a record expression, emitted only
+    // when the brace is on the same line as what precedes it.
+    $._record_brace,
+    // Never produced by the scanner. Valid exactly where a block or an item body
+    // can follow the expression just read (a condition, a scrutinee, an
+    // iterable, a `where` predicate), so that the scanner can tell that a `{`
+    // there opens that block, not a record body.
+    $._block_follows,
   ],
 
   word: $ => $.identifier,
@@ -276,6 +284,7 @@ module.exports = grammar({
     ),
 
     record_field_def_list: $ => seq(
+      optional($._block_follows),
       '{',
       sepTrailing($._record_field_def_item, ','),
       '}',
@@ -307,6 +316,7 @@ module.exports = grammar({
     ),
 
     variant_def_list: $ => seq(
+      optional($._block_follows),
       '{',
       sepTrailing($.variant_def, ','),
       '}',
@@ -476,6 +486,7 @@ module.exports = grammar({
     )),
 
     trait_item_list: $ => seq(
+      optional($._block_follows),
       '{',
       repeat(choice(
         $.function_definition,
@@ -555,6 +566,7 @@ module.exports = grammar({
     ),
 
     impl_item_list: $ => seq(
+      optional($._block_follows),
       '{',
       repeat(choice($.function_definition, $.impl_const_item)),
       '}',
@@ -1023,6 +1035,7 @@ module.exports = grammar({
     record_expression: $ => prec.dynamic(-1, seq(
       field('type', $.path),
       optional(field('type_arguments', $.generic_arg_list)),
+      $._record_brace,
       field('body', $.record_field_list),
     )),
 
@@ -1204,6 +1217,7 @@ module.exports = grammar({
     ),
 
     match_arm_list: $ => seq(
+      optional($._block_follows),
       '{',
       repeat($.match_arm),
       '}',
@@ -1332,6 +1346,7 @@ module.exports = grammar({
     ),
 
     block: $ => seq(
+      optional($._block_follows),
       '{',
       repeat(choice($._statement, $._item)),
       '}',
