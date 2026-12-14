@@ -9554,3 +9554,197 @@ fn test_cli_check_judges_what_an_inlined_body_records_when_it_is_entered() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
+
+/// A closed call of an ungranted package's unsafe code, put inside a generic
+/// expression or type at each place where the compiler evaluates constants while it
+/// lowers, checks or normalizes types and bodies. The outcome of each program is
+/// recorded as observed: how many denials without the permission (0 where the
+/// compiler does not evaluate the type where it is declared), the same program
+/// accepted with the permission, and the oracle silent about packages that no
+/// check judged.
+#[test]
+fn test_cli_check_judges_a_closed_unsafe_call_at_each_place_that_evaluates_constants() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    // (name, source, denials without the permission)
+    let programs: &[(&str, &str, usize)] = &[
+        (
+            "b1_alias_used",
+            "pub struct W<const N: usize> {}
+pub type A<const N: usize> = W<{ N + u::peek() }>
+pub fn f<const N: usize>(_ x: A<N>) {}
+",
+            0,
+        ),
+        (
+            "b1_arg_in_field",
+            "pub struct W<const N: usize> {}
+pub struct H<const N: usize> { pub w: W<{ N + u::peek() }> }
+",
+            0,
+        ),
+        (
+            "b1_arg_in_impl_header",
+            "pub struct W<const N: usize> {}
+pub trait Tr {}
+impl<const N: usize> Tr for W<{ N + u::peek() }> {}
+",
+            0,
+        ),
+        (
+            "b1_arg_in_let",
+            "pub struct W<const N: usize> {}
+pub fn f<const N: usize>() { let _y: W<{ N + u::peek() }> = W {} }
+",
+            1,
+        ),
+        (
+            "b1_arg_in_sig",
+            "pub struct W<const N: usize> {}
+pub fn f<const N: usize>(_ x: W<{ N + u::peek() }>) {}
+",
+            0,
+        ),
+        (
+            "b1_closed_arg_in_sig",
+            "pub struct W<const N: usize> {}
+pub fn f(_ x: W<{ u::peek() }>) {}
+",
+            1,
+        ),
+        (
+            "b2_const_in_field",
+            "const X: usize = u::peek()
+pub struct B<const N: usize> { pub d: [u8; N + X] }
+",
+            2,
+        ),
+        (
+            "b2_const_in_type",
+            "const X: usize = u::peek()
+pub fn f<const N: usize>() -> usize { let a: [u8; N + X] = [0; N + 4]
+ a.len() }
+",
+            2,
+        ),
+        (
+            "b2_const_read_in_generic",
+            "const X: usize = u::peek()
+pub fn f<const N: usize>() -> usize { N + X }
+",
+            1,
+        ),
+        (
+            "b3_assoc_in_field",
+            "pub trait Tr { const C: usize }
+pub struct S {}
+impl Tr for S { const C: usize = u::peek() }
+pub struct B<const N: usize> { pub d: [u8; N + <S as Tr>::C] }
+",
+            2,
+        ),
+        (
+            "b3_assoc_in_type",
+            "pub trait Tr { const C: usize }
+pub struct S {}
+impl Tr for S { const C: usize = u::peek() }
+pub fn h<const N: usize>() -> usize { let a: [u8; N + <S as Tr>::C] = [0; N + 4]
+ a.len() }
+",
+            2,
+        ),
+        (
+            "b3_inherent_in_type",
+            "pub struct S {}
+impl S { pub const C: usize = u::peek() }
+pub fn h<const N: usize>() -> usize { let a: [u8; N + S::C] = [0; N + 4]
+ a.len() }
+",
+            2,
+        ),
+        (
+            "b4_wf_field_where",
+            "pub struct W<const N: usize> {}
+pub trait Tr {}
+impl<const N: usize> Tr for W<N> {}
+pub struct H<const N: usize> where W<{ N + u::peek() }>: Tr { pub x: u8 }
+",
+            0,
+        ),
+        (
+            "b4_wf_where",
+            "pub struct W<const N: usize> {}
+pub trait Tr {}
+impl<const N: usize> Tr for W<N> {}
+pub fn f<const N: usize>() where W<{ N + u::peek() }>: Tr {}
+",
+            0,
+        ),
+        (
+            "b5_concrete_field",
+            "pub struct C { pub d: [u8; u::peek()] }
+pub fn f(_ c: C) {}
+",
+            1,
+        ),
+        (
+            "b5_concrete_layout",
+            "pub fn f() -> usize { let a: [u8; u::peek()] = [0; 4]
+ a.len() }
+",
+            1,
+        ),
+        (
+            "b6_callee_arg",
+            "pub const fn k<const M: usize>() -> usize { M }
+pub fn g<const N: usize>() -> usize { k<{ N + u::peek() }>() }
+",
+            1,
+        ),
+        (
+            "b6_callee_closed",
+            "pub const fn k<const M: usize>() -> usize { M }
+pub fn g() -> usize { k<{ u::peek() }>() }
+",
+            1,
+        ),
+        (
+            "b7_repack",
+            "pub fn r<const N: usize>(a: [u8; N + u::peek()]) -> [u8; N + 4] { a }
+",
+            1,
+        ),
+        (
+            "b7_repack_let",
+            "pub fn r<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + 4]
+ let b: [u8; N + 4] = a
+ b.len() }
+",
+            1,
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for (name, lib, denials) in programs {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            write_package_using_u(root, &dir, lib, granted);
+            let (out, rc) =
+                run_fe_check_bounded_with_env(&root.join(&dir), 90, &[("FE_TRUST_ORACLE", "1")])
+                    .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            let found = out.matches("error[16-0015]").count();
+            let unjudged = out.matches("trust-oracle: evidence names").count();
+            let expected = if granted { 0 } else { *denials };
+            if found != expected || (rc == 0) != (expected == 0) || unjudged != 0 {
+                failures.push(format!(
+                    "{dir}: expected {expected} denial(s), found {found} (rc {rc}), the oracle named {unjudged} unjudged package(s):\n{out}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
