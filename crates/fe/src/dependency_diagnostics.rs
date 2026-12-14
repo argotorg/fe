@@ -254,6 +254,22 @@ impl<'db> CompilationDiagnostics<'db> {
             };
         }
 
+        // With the trust completeness check on, the package's own check is
+        // finished, with recording on, before its dependencies are checked, and
+        // those run with recording off: a recorded evaluation is then one the
+        // package's own check caused, and none was hidden by a dependency
+        // check that ran first. The order of diagnostics changes under the
+        // check only.
+        let oracle = hir::analysis::trust_oracle_enabled();
+        let mut mir = Some(mir);
+        let early_mir = if oracle {
+            mir.take().map(|run| run())
+        } else {
+            None
+        };
+        if oracle {
+            hir::analysis::set_trust_oracle_recording(false);
+        }
         let dependencies = dependencies();
         if !dependencies.is_empty() {
             return Self {
@@ -263,7 +279,10 @@ impl<'db> CompilationDiagnostics<'db> {
             };
         }
 
-        let mir = mir();
+        let mir = match early_mir {
+            Some(mir) => mir,
+            None => (mir.take().expect("the MIR phase runs once"))(),
+        };
         let roots = roots();
         let builtins = DependencyIssues::collect_reached_builtins(db, &roots, &mir);
         if !builtins.is_empty() {

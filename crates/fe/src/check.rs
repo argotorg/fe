@@ -396,6 +396,7 @@ fn check_ingot_and_dependencies(
         return true;
     }
 
+    hir::analysis::set_trust_oracle_recording(true);
     let diagnostics = CompilationDiagnostics::for_ingot_with_seen(db, ingot, seen);
     let hir_has_errors = diagnostics.hir.has_errors(db);
     let mut has_errors = hir_has_errors;

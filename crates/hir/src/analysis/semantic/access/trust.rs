@@ -46,7 +46,9 @@ use crate::{
         },
         ty::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
-            const_ty::{ConstTyData, ConstTyId, closed_parts_evidence},
+            const_ty::{
+                ConstTyData, ConstTyId, closed_parts_evidence, written_body_closed_parts_evidence,
+            },
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             msg_variant_item_abi_evidence,
             subst::substitute_complete,
@@ -57,8 +59,9 @@ use crate::{
                 BodyOwner, ConstRef, Members, TypedBody, WrittenConst, body_requirement_evidence,
                 contract_slot_bodies, declaration_const_evaluations,
                 declaration_evaluation_evidence, declared_requirement_evidence,
-                msg_variant_hir_impl, recv_arm_resolution, written_const_span, written_consts_in,
-                written_type_consts, written_type_projected, written_type_trust_goals,
+                msg_variant_hir_impl, recv_arm_resolution, where_predicate_bodies,
+                written_const_span, written_consts_in, written_type_consts, written_type_projected,
+                written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -537,6 +540,14 @@ pub(super) fn declaration_judged<'db>(
             SemanticDiagnosticSpan::Item(item)
         };
         found.push((place, declaration_evaluation_evidence(db, evaluation)));
+    }
+    // A condition of the `where` clause that depends on a parameter is checked
+    // where the declaration is used, and what it writes is judged here.
+    for body in where_predicate_bodies(db, item) {
+        found.push((
+            SemanticDiagnosticSpan::Written(body.span().into()),
+            written_body_closed_parts_evidence(db, body, TyId::bool(db)),
+        ));
     }
     // Each written type is judged where it is written.
     for (span, evidence) in declared_requirement_evidence(db, item, Members::All) {
@@ -1041,7 +1052,7 @@ fn concrete_adt_bound_proofs<'db>(
 ) -> Vec<EvidenceId<'db>> {
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
-    collect_concrete_adts(db, typed_body, &mut seen, &mut adts);
+    collect_concrete_adts(db, typed_body, false, &mut seen, &mut adts);
     let mut proofs = Vec::new();
     for (adt, ty) in adts {
         let args = ty.generic_args(db);
@@ -1160,7 +1171,7 @@ fn written_consts_of<'db>(
     }
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
-    collect_concrete_adts(db, typed_body, &mut seen, &mut adts);
+    collect_concrete_adts(db, typed_body, true, &mut seen, &mut adts);
     for (adt, ty) in adts {
         let item = match adt.adt_ref(db) {
             AdtRef::Struct(s) => ItemKind::Struct(s),
@@ -1433,16 +1444,21 @@ fn prove_written_goals<'db>(
     }
 }
 
-/// Collects every concrete struct or enum type referenced in `typed_body` and
-/// recursively in their instantiated fields.
+/// Collects every struct or enum type referenced in `typed_body` with all its
+/// arguments applied, and recursively the types of their instantiated fields.
+/// A type with a generic parameter among its arguments is collected only when
+/// `include_abstract`: the constants a declaration writes are the same for every
+/// argument, so a use with abstract arguments reads them too.
 pub(super) fn collect_concrete_adts<'db>(
     db: &'db dyn HirAnalysisDb,
     typed_body: &TypedBody<'db>,
+    include_abstract: bool,
     seen: &mut FxHashSet<TyId<'db>>,
     found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
 ) {
     struct Collector<'a, 'db> {
         db: &'db dyn HirAnalysisDb,
+        include_abstract: bool,
         seen: &'a mut FxHashSet<TyId<'db>>,
         work: Vec<(AdtDef<'db>, TyId<'db>)>,
     }
@@ -1455,7 +1471,7 @@ pub(super) fn collect_concrete_adts<'db>(
             // `walk_ty` visits curried partial `TyApp` nodes of multi-parameter
             // ADTs (e.g. `Result<E>` inside `Result<E, T>`); only record fully
             // applied concrete ADTs whose arguments match `adt.params`.
-            if !ty.has_param(self.db)
+            if (self.include_abstract || !ty.has_param(self.db))
                 && !ty.has_invalid(self.db)
                 && let Some(adt) = ty.adt_def(self.db)
                 && ty.generic_args(self.db).len() == adt.params(self.db).len()
@@ -1468,6 +1484,7 @@ pub(super) fn collect_concrete_adts<'db>(
     }
     let mut collector = Collector {
         db,
+        include_abstract,
         seen,
         work: Vec::new(),
     };

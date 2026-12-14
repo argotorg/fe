@@ -1515,6 +1515,19 @@ pub(crate) fn inherent_impl_const_bodies<'db>(
         .collect()
 }
 
+/// The bodies of the constant conditions that `item`'s `where` clause writes,
+/// whether or not its check evaluates them: a condition that depends on a
+/// generic parameter is checked where the declaration is used, but what it
+/// writes is written here.
+pub(crate) fn where_predicate_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<Body<'db>> {
+    WhereClauseOwner::from_item_opt(item)
+        .map(|owner| owner.where_clause(db).const_predicates(db).to_vec())
+        .unwrap_or_default()
+}
+
 /// The bodies that the check of `item`'s declaration evaluates at compile
 /// time, each with the type it is checked against and how its value is used:
 /// the value of a constant, the condition of a static assertion, the values

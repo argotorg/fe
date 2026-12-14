@@ -64,3 +64,16 @@ impl<'db, T> Spanned<'db, T> {
         Self { data, span }
     }
 }
+
+/// Whether the trust completeness check is on (`FE_TRUST_ORACLE`).
+pub fn trust_oracle_enabled() -> bool {
+    semantic::ctfe::oracle::enabled()
+}
+
+/// Switches the completeness check's recording. A driver checks the root
+/// package with recording on, then runs the diagnostics of its dependencies
+/// with it off: what is recorded is then exactly what the package's own check
+/// caused.
+pub fn set_trust_oracle_recording(on: bool) {
+    semantic::ctfe::oracle::set_recording(on);
+}

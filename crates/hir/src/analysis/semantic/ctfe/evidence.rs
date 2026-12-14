@@ -419,6 +419,21 @@ pub(crate) mod oracle {
     use crate::analysis::HirAnalysisDb;
 
     thread_local! {
+        static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+
+    /// Whether evidence is being recorded: on while the checked package is
+    /// checked, off while the diagnostics of its dependencies run afterwards,
+    /// so that a recorded evaluation is one the package's own check caused.
+    pub(crate) fn set_recording(on: bool) {
+        RECORDING.with(|recording| recording.set(on));
+    }
+
+    fn recording() -> bool {
+        RECORDING.with(std::cell::Cell::get)
+    }
+
+    thread_local! {
         static PRODUCED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
         static DENIED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
     }
@@ -460,6 +475,9 @@ pub(crate) mod oracle {
         reason: super::Escape,
         location: &'static std::panic::Location<'static>,
     ) {
+        if !recording() {
+            return;
+        }
         thread_local! {
             static SEEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
         }
@@ -503,6 +521,9 @@ pub(crate) mod oracle {
     }
 
     pub(crate) fn record<'db>(db: &'db dyn HirAnalysisDb, author: Ingot<'db>) {
+        if !recording() {
+            return;
+        }
         PRODUCED.with(|produced| {
             produced.borrow_mut().insert(author.base(db).to_string());
         });
