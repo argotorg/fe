@@ -1714,7 +1714,14 @@ fn declaration_evaluation_completed<'db>(
             );
             let request = const_computation_for_instance(db, key, Vec::new());
             let described = describe_const_computation(db, request, CtfeConfig::default());
-            matches!(described.outcome, EvalOutcome::Ready(_)).then_some(described.evidence)
+            // A description that is a term still waits on a parameter of the
+            // declaration; only a value completes the evaluation.
+            matches!(
+                &described.outcome,
+                EvalOutcome::Ready(description)
+                    if matches!(description.repr(), crate::analysis::semantic::ConstRepr::Value(_))
+            )
+            .then_some(described.evidence)
         }
     }
 }
