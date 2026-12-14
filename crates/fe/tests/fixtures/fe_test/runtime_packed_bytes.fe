@@ -284,3 +284,17 @@ fn computed_extents_and_held_reads() {
     assert!(held_reads(word, text) == 98)
     assert!(identity<u256, String<2>>((word, text).as_bytes()) == PAIR)
 }
+
+// Oracle words span four complete chunks and a one-byte tail.
+#[test]
+fn words_over_four_boundaries() {
+    var bytes: [u8; 129] = [0; 129]
+    for i in 0 .. 129 { bytes[i] = (((i * 73 + 11) % 256) as u256).downcast_truncate() }
+    let packed = PackedBytes<129>::from_array(bytes)
+    assert!(packed.word(0) == 5124946267820847167958907734073152298331927079480084732917555353510407608802)
+    assert!(packed.word(1) == 19655711348796532744274520676298978261308907844080240749424076167689293314306)
+    assert!(packed.word(2) == 34186483331518153735014686532735722886299854507323871918688272491210161051938)
+    assert!(packed.word(3) == 48717255314240186101894182690688715244357264347638753753282410851549341350210)
+    assert!(packed.word(4) == 62871485953074027983892058266436012467205186986422025005799235066796582109184)
+    assert!(packed.to_array() == bytes)
+}

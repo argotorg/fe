@@ -2138,18 +2138,18 @@ fn emit_ingot_sonatina_bytecode_with_options(
     Ok(outputs)
 }
 
-/// Compile the tests of `top_mods` whose names contain `filter` into one
-/// object, or `None` when there is no such test.
-pub fn emit_test_suite_sonatina(
-    db: &DriverDataBase,
-    top_mods: &[TopLevelMod<'_>],
-    opt_level: OptLevel,
-    options: SonatinaTestOptions,
-    filter: Option<&str>,
-) -> Result<Option<TestSuiteOutput>, LowerError> {
-    let package = build_test_runtime_package(db, top_mods, filter)?;
+struct TestWrapper<'db> {
+    selector: u32,
+    instance: mir::RuntimeInstance<'db>,
+    metadata: crate::test_output::TestRootMetadata,
+}
+
+fn test_wrappers<'db>(
+    db: &'db DriverDataBase,
+    package: &RuntimePackage<'db>,
+) -> Result<Vec<TestWrapper<'db>>, LowerError> {
     let Some(&object) = package.root_objects(db).first() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let [section] = object.sections(db).as_slice() else {
         return Err(LowerError::Internal(
@@ -2168,12 +2168,70 @@ pub fn emit_test_suite_sonatina(
         .iter()
         .map(|function| (function.instance(db), function.owner(db)))
         .collect();
-    let mut tests = Vec::with_capacity(dispatch.len());
-    for arm in dispatch {
-        let metadata = runtime_test_root_metadata(db, owners[&arm.wrapper])?;
+    dispatch
+        .iter()
+        .map(|arm| {
+            Ok(TestWrapper {
+                selector: arm.selector,
+                instance: arm.wrapper,
+                metadata: runtime_test_root_metadata(db, owners[&arm.wrapper])?,
+            })
+        })
+        .collect()
+}
+
+pub struct SymbolicTestSuite {
+    pub module: Module,
+    pub tests: Vec<(String, FuncRef)>,
+}
+
+pub fn emit_symbolic_test_suite(
+    db: &DriverDataBase,
+    top_mods: &[TopLevelMod<'_>],
+    filter: Option<&str>,
+) -> Result<SymbolicTestSuite, LowerError> {
+    let package = build_test_runtime_package(db, top_mods, filter)?;
+    let wrappers = test_wrappers(db, &package)?;
+    let (module, functions) = lower_runtime::compile_symbolic_suite(db, &package)?;
+    let mut tests = Vec::new();
+    for TestWrapper {
+        instance, metadata, ..
+    } in wrappers
+    {
+        if metadata.expected_revert.is_some() || metadata.evm_only_arg().is_some() {
+            return Err(LowerError::Unsupported(format!(
+                "symbolic test `{}` requires a plain #[test] attribute",
+                metadata.name
+            )));
+        }
+        tests.push((metadata.name, functions[&instance]));
+    }
+    Ok(SymbolicTestSuite { module, tests })
+}
+
+/// Compile the tests of `top_mods` whose names contain `filter` into one
+/// object, or `None` when there is no such test.
+pub fn emit_test_suite_sonatina(
+    db: &DriverDataBase,
+    top_mods: &[TopLevelMod<'_>],
+    opt_level: OptLevel,
+    options: SonatinaTestOptions,
+    filter: Option<&str>,
+) -> Result<Option<TestSuiteOutput>, LowerError> {
+    let package = build_test_runtime_package(db, top_mods, filter)?;
+    let Some(&object) = package.root_objects(db).first() else {
+        return Ok(None);
+    };
+    let wrappers = test_wrappers(db, &package)?;
+    let section = &object.sections(db)[0];
+    let mut tests = Vec::new();
+    for TestWrapper {
+        selector, metadata, ..
+    } in wrappers
+    {
         tests.push(TestMetadata {
             name: metadata.name,
-            selector: arm.selector,
+            selector,
             expected_revert: metadata.expected_revert,
             initial_balance: metadata.initial_balance,
             timestamp: metadata.timestamp,

@@ -1,0 +1,13 @@
+use super::{any, assume}
+
+/// Constrain an index to be within `0..N` for symbolic testing.
+pub fn assume_in_bounds<const N: usize>(_ idx: usize) {
+    assume(idx < (N as usize))
+}
+
+/// Produce a symbolic index `0 <= idx < N`.
+pub fn any_index<const N: usize>() -> usize {
+    let idx: usize = any<usize>()
+    assume_in_bounds<N>(idx)
+    idx
+}

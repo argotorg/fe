@@ -1,0 +1,58 @@
+use core::spec::{any, assume, assert}
+
+// Every admitted shift leaves the high bit of an eight-bit input in the word.
+#[test]
+fn shift_round_trip() {
+    let byte = any<u8>()
+    let shift = any<u256>()
+    assume(shift <= 248)
+    let word = byte as u256
+    assert(((word << shift) >> shift) == word)
+}
+
+#[test]
+fn symbolic_index_is_in_bounds() {
+    let index = std::spec::mem::any_index<4>()
+    assert(index < 4)
+}
+
+// Compose a domain-specific generator from primitives.
+struct Digit { value: u8 }
+
+impl core::spec::Sym for Digit {
+    fn sym() -> Self {
+        let value = any<u8>()
+        assume(value < 10)
+        Digit { value }
+    }
+}
+
+#[test]
+fn generated_digit_fits_in_a_nibble() {
+    let digit = any<Digit>()
+    assert((digit.value & 15) == digit.value)
+}
+
+#[test]
+fn optional_bool_has_a_consistent_tag() {
+    let value = any<core::Option<bool>>()
+    assert(value.is_some() != value.is_none())
+}
+
+#[test]
+fn result_tag_matches_its_predicates() {
+    let result = any<core::Result<u8, bool>>()
+    assert(result.is_ok() != result.is_err())
+}
+
+// Keep the loop finite and let the runner explore every admitted trip count.
+#[test]
+fn count_to_symbolic_limit() {
+    let limit = any<u8>()
+    assume(limit < 5)
+    var count: u8 = 0
+    while count < limit {
+        count += 1
+    }
+    assert(count == limit)
+}

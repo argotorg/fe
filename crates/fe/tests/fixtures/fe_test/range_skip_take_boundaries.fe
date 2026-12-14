@@ -1,0 +1,38 @@
+use core::iter::Collection
+
+fn check_skip(_ offset: usize, _ expected_count: usize, _ expected_sum: usize) {
+    var count: usize = 0
+    var sum: usize = 0
+    for value in (4 .. 6).skip(offset) {
+        count += 1
+        sum += value
+    }
+    assert(count == expected_count)
+    assert(sum == expected_sum)
+}
+
+fn check_take(_ limit: usize, _ expected_count: usize, _ expected_sum: usize) {
+    var count: usize = 0
+    var sum: usize = 0
+    for value in (4 .. 6).take(limit) {
+        count += 1
+        sum += value
+    }
+    assert(count == expected_count)
+    assert(sum == expected_sum)
+}
+
+#[test]
+fn two_item_range_skip_take_boundaries() {
+    check_skip(0, 2, 9)
+    check_skip(1, 1, 5)
+    check_skip(2, 0, 0)
+    check_skip(3, 0, 0)
+    check_skip(usize::max(), 0, 0)
+
+    check_take(0, 0, 0)
+    check_take(1, 1, 4)
+    check_take(2, 2, 9)
+    check_take(3, 2, 9)
+    check_take(usize::max(), 2, 9)
+}

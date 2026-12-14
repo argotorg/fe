@@ -210,6 +210,31 @@ pub(super) fn compile_runtime_package_sonatina(
         .map(|(module, _)| module)
 }
 
+/// Lower the suite with the symbolic host imports. Its test wrappers are
+/// directly callable in the IR, so no EVM dispatch or deployment is needed.
+pub(super) fn compile_symbolic_suite<'db>(
+    db: &'db DriverDataBase,
+    package: &RuntimePackage<'db>,
+) -> Result<(Module, FxHashMap<RuntimeInstance<'db>, FuncRef>), LowerError> {
+    let isa = super::create_evm_isa();
+    let builder = ModuleBuilder::new(fe_module_ctx(&isa));
+    let mut lowerer = ModuleLowerer::new(
+        db,
+        builder,
+        isa.inst_set(),
+        package,
+        &[],
+        &[],
+        NativePanics::Trap,
+        false,
+    )?;
+    lowerer.symbolic_tests = true;
+    lowerer.declare_functions()?;
+    lowerer.lower_const_regions()?;
+    lowerer.lower_bodies()?;
+    Ok(lowerer.finish())
+}
+
 /// Lowers a package holding a single object whose external embeds are
 /// replaced by already compiled code.
 ///
@@ -386,6 +411,7 @@ struct ModuleLowerer<'db, 'a, I: 'static> {
     /// Whether each instruction records the runtime MIR statement it lowers
     /// (its frontend origin). Only trace views read them.
     origins: bool,
+    symbolic_tests: bool,
 }
 
 impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
@@ -479,6 +505,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             adapted: adapters.iter().map(|adapter| adapter.instance).collect(),
             panics,
             origins,
+            symbolic_tests: false,
         })
     }
 
@@ -739,7 +766,14 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             )));
         }
         if function.linkage(self.db) == RuntimeLinkage::External {
-            if self.is_wasm_target() && !WASM_RUNTIME_ROUTINES.contains(&symbol.as_str()) {
+            if matches!(symbol.as_str(), "__fe_spec_word" | "__fe_spec_assume") {
+                if !self.symbolic_tests {
+                    return Err(LowerError::Unsupported(
+                        "core::spec inputs and assumptions require `fe test --engine symbolic`"
+                            .into(),
+                    ));
+                }
+            } else if self.is_wasm_target() && !WASM_RUNTIME_ROUTINES.contains(&symbol.as_str()) {
                 // The host sees `bool` and narrow integers as an `i32` holding
                 // the zero-extended value. The package builder has already
                 // named any other type.

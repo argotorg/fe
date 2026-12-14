@@ -1,0 +1,31 @@
+use core::spec::{any, assert, assume}
+
+#[test]
+fn independent_draws() {
+    let first = any<bool>()
+    let second = any<bool>()
+    assume(first)
+    assert(second)
+}
+
+#[test]
+fn contradictory_assumptions() {
+    let value = any<bool>()
+    assume(value)
+    assume(!value)
+    assert(false)
+}
+
+#[test]
+fn fresh_inputs_in_a_loop() {
+    var previous = false
+    var i: u8 = 0
+    while i < 2 {
+        let current = any<bool>()
+        if i == 1 {
+            assert(current == previous)
+        }
+        previous = current
+        i += 1
+    }
+}

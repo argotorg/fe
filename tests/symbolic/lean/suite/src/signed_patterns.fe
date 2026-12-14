@@ -1,0 +1,16 @@
+use core::spec::{any, assert}
+
+const NEGATIVE: i8 = -3
+
+fn matches_negative(_ byte: i8) -> bool {
+    match byte {
+        NEGATIVE => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn signed_constant_pattern_agrees_with_equality() {
+    let byte = any<i8>()
+    assert(matches_negative(byte) == (byte == NEGATIVE))
+}

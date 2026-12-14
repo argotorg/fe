@@ -220,3 +220,52 @@ fn copying_items_of_other_ingots() {
     }
     assert!(words == 3)
 }
+
+// Range cursors must stop before usize::max() in either direction, including
+// when a driver skips or strides near that boundary.
+#[test]
+fn ranges_near_usize_max() {
+    let start = core::hint::black_box(usize::max() - 3)
+    let end = core::hint::black_box(usize::max())
+    var forward: [usize; 3] = [0; 3]
+    var count: usize = 0
+    for x in start .. end {
+        forward[count] = x
+        count += 1
+    }
+    assert!(count == 3)
+    assert!(forward == [start, start + 1, start + 2])
+
+    var backward: [usize; 3] = [0; 3]
+    count = 0
+    for x in (start .. end).reversed() {
+        backward[count] = x
+        count += 1
+    }
+    assert!(count == 3)
+    assert!(backward == [start + 2, start + 1, start])
+}
+
+#[test]
+fn chained_range_drivers_near_usize_max() {
+    let start = core::hint::black_box(usize::max() - 5)
+    let end = core::hint::black_box(usize::max())
+    var got: [usize; 2] = [0; 2]
+    var count: usize = 0
+    for x in (start .. end).skip(1).step_by(2) {
+        got[count] = x
+        count += 1
+    }
+    assert!(count == 2 && got == [start + 1, start + 3])
+
+    var reverse_count: usize = 0
+    for _ in (end .. end).reversed() {
+        reverse_count += 1
+    }
+    assert!(reverse_count == 0)
+    for x in (0 .. 1).reversed() {
+        assert!(x == 0)
+        reverse_count += 1
+    }
+    assert!(reverse_count == 1)
+}

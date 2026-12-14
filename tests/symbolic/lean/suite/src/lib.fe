@@ -1,0 +1,69 @@
+use core::spec::{any, assert, assume}
+use std::evm::{SolPacked, SolWord}
+
+// The signed storage field occupies exactly its eight low bits.
+#[test]
+fn signed_byte_fits() {
+    let value = any<i8>()
+    assert(value.to_packed() <= 255)
+}
+
+// The neighboring bytes survive even when the packed byte is negative.
+#[test]
+fn signed_byte_preserves_neighbors() {
+    let before = any<u256>()
+    let value = any<i8>()
+    var slot = SolWord { word: before }
+    slot.set(offset: 1, value)
+    assert((slot.word & !0xff00) == (before & !0xff00))
+}
+
+// A separate caller uses the same packing guarantee with a restricted input.
+#[test]
+fn negative_byte_has_sign_bit() {
+    let value = any<i8>()
+    assume(value < 0)
+    assert((value.to_packed() & 128) == 128)
+}
+
+#[test]
+fn packed_i16_fits_its_field() {
+    let value = any<i16>()
+    assert(value.to_packed() <= 0xffff)
+}
+
+#[test]
+fn packed_i32_fits_its_field() {
+    let value = any<i32>()
+    assert(value.to_packed() <= 0xffffffff)
+}
+
+#[test]
+fn packed_i64_fits_its_field() {
+    let value = any<i64>()
+    assert(value.to_packed() <= 0xffffffffffffffff)
+}
+
+#[test]
+fn packed_i128_fits_its_field() {
+    let value = any<i128>()
+    assert(value.to_packed() <= 0xffffffffffffffffffffffffffffffff)
+}
+
+#[test]
+fn signed_custom_width_minus_one_packs_to_three_bytes() {
+    let value = std::abi::sol::Int24 { val: -1 }
+    assert(value.to_packed() == 0xffffff)
+}
+
+// The old set encoding fills the upper 248 bits exactly when the sign bit is set.
+fn set_word_matches(_ value: i8) -> bool {
+    let byte = value.to_packed()
+    let expected = if byte < 128 { byte } else { byte | !255 }
+    value.to_set_word() == expected
+}
+
+#[test]
+fn signed_set_word_extends_the_packed_byte() {
+    assert(set_word_matches(any<i8>()))
+}

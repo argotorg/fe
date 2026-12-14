@@ -4134,6 +4134,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "sol_slot",
     "sol_storage_collections",
     "specialized_adt_array_extent",
+    "ssz_hash_tree",
     "state_only_sum_shapes",
     "state_pointers",
     "staticcall_decode",

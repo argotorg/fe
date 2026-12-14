@@ -1,0 +1,6 @@
+[ingot]
+name = "library_properties"
+version = "0.1.0"
+
+[dependencies]
+layout_properties = { path = "../../layout" }

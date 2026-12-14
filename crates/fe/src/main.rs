@@ -86,6 +86,13 @@ pub enum BuildBackend {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TestEngine {
+    Concrete,
+    /// Check the unoptimized Sonatina IR with an SMT solver.
+    Symbolic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum TestBackend {
     Sonatina,
     #[cfg(feature = "cranelift")]
@@ -443,6 +450,9 @@ pub enum Command {
     },
     /// Run Fe tests in a file or directory.
     Test {
+        /// How to execute the selected tests.
+        #[arg(long, value_enum, default_value = "concrete")]
+        engine: TestEngine,
         /// Execution backend for tests. Defaults to the one for the `target` in
         /// `fe.toml`, or `sonatina`.
         #[arg(long, value_enum)]
@@ -993,6 +1003,7 @@ pub fn run(opts: &Options) {
             run_fmt(path.as_ref(), *check);
         }
         Command::Test {
+            engine,
             backend,
             native_timeout_secs,
             native_output_limit_kib,
@@ -1036,6 +1047,7 @@ pub fn run(opts: &Options) {
             };
             let backend = resolve_test_backend(*backend, &paths, ingot.as_deref());
             match test::run_tests(
+                *engine,
                 &paths,
                 ingot.as_deref(),
                 filter.as_deref(),

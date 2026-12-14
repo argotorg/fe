@@ -1,0 +1,61 @@
+use core::intrinsic::storage_slots
+use std::abi::sol
+
+struct Pair { left: u256, right: u256 }
+
+trait Frame {
+    fn accepts(self, _ payload: usize) -> bool {
+        let bytes: [u8; {
+            core::size_of<Self>() + 1
+        }] = [0; {
+            core::size_of<Self>() + 1
+        }]
+        payload < bytes.len()
+    }
+}
+impl Frame for Pair {}
+
+pub fn frame_property(_ payload: usize) -> bool {
+    let pair = Pair { left: 0, right: 0 }
+    pair.accepts(payload) == (payload <= 64)
+}
+
+fn stride<T>() -> u256 {
+    let slots: [u8; {
+        storage_slots<T>().downcast_unchecked()
+    }] = [0; {
+        storage_slots<T>().downcast_unchecked()
+    }]
+    slots.len() as u256
+}
+
+pub fn stride_property(_ index: u256) -> bool {
+    index.wrapping_mul(stride<Pair>()) == index.wrapping_add(index)
+}
+
+msg LayoutChecks {
+    #[selector = sol("checkFrame(uint256)")]
+    FrameCheck { payload: u256 } -> bool,
+    #[selector = sol("checkStride(uint256)")]
+    StrideCheck { index: u256 } -> bool,
+}
+pub contract LayoutProperties {
+    recv LayoutChecks {
+        FrameCheck { payload } -> bool {
+            frame_property(payload.downcast_unchecked())
+        }
+        StrideCheck { index } -> bool {
+            stride_property(index)
+        }
+    }
+}
+pub contract LayoutExpected {
+    recv LayoutChecks {
+        FrameCheck { .. } -> bool {
+            true
+        }
+        StrideCheck { .. } -> bool {
+            true
+        }
+    }
+}

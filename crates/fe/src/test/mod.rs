@@ -5,6 +5,7 @@
 
 #[cfg(feature = "cranelift")]
 mod native;
+mod symbolic;
 #[cfg(feature = "wasm")]
 mod wasm;
 
@@ -18,7 +19,7 @@ use crate::report::{
 use crate::workspace_ingot::{
     INGOT_REQUIRES_WORKSPACE_ROOT, WorkspaceMemberRef, select_workspace_member_paths,
 };
-use crate::{BuildBackend, TestEmit};
+use crate::{BuildBackend, TestEmit, TestEngine};
 use camino::Utf8PathBuf;
 use codegen::{
     ExpectedRevert, OptLevel, SonatinaTestOptions, TestMetadata, TestSuiteOutput,
@@ -180,6 +181,7 @@ impl fmt::Debug for EvmTestCase {
 #[derive(Debug, Clone)]
 enum CompiledTest {
     Evm(EvmTestCase),
+    Symbolic(symbolic::SymbolicTest),
     #[cfg(feature = "cranelift")]
     Native(native::NativeTestCase),
     #[cfg(feature = "wasm")]
@@ -247,6 +249,7 @@ struct SuitePreparation {
 
 #[derive(Debug)]
 struct WorkerSharedConfig {
+    engine: TestEngine,
     show_logs: bool,
     profile: String,
     opt_level: OptLevel,
@@ -792,6 +795,7 @@ fn displayed_suite_label(suite_key: &str) -> String {
 /// or `Err` on fatal setup errors.
 #[allow(clippy::too_many_arguments)]
 pub fn run_tests(
+    engine: TestEngine,
     paths: &[Utf8PathBuf],
     ingot: Option<&str>,
     filter: Option<&str>,
@@ -811,6 +815,23 @@ pub fn run_tests(
     call_trace: bool,
     use_recovery: bool,
 ) -> Result<bool, String> {
+    if engine == TestEngine::Symbolic {
+        if backend != BuildBackend::Sonatina {
+            return Err("symbolic tests require the Sonatina EVM backend".into());
+        }
+        if show_logs
+            || debug.trace_evm
+            || debug.debug_dir.is_some()
+            || call_trace
+            || !emit.is_empty()
+            || report_out.is_some()
+            || report_dir.is_some()
+        {
+            return Err(
+                "symbolic tests do not produce EVM traces, artifacts or debugging reports".into(),
+            );
+        }
+    }
     if backend.is_native() && (show_logs || debug.trace_evm || call_trace) {
         return Err("native tests do not support EVM logs or tracing options".to_string());
     }
@@ -891,6 +912,7 @@ pub fn run_tests(
 
     let filter = filter.map(str::to_owned);
     let shared = Arc::new(WorkerSharedConfig {
+        engine,
         show_logs,
         profile: profile.to_string(),
         opt_level,
@@ -1559,6 +1581,7 @@ fn prepare_suite_job(
     });
     let prep = if plan.path.is_file() && plan.path.extension() == Some("fe") {
         prepare_tests_single_file(
+            shared.engine,
             &mut db,
             &plan.path,
             &plan.suite,
@@ -1574,6 +1597,7 @@ fn prepare_suite_job(
         )
     } else if plan.path.is_dir() {
         prepare_tests_ingot(
+            shared.engine,
             &mut db,
             &plan.path,
             plan.workspace_url.as_ref(),
@@ -1622,6 +1646,7 @@ fn prepare_suite_job(
 
 fn run_single_test_job(job: SingleTestJob, shared: &WorkerSharedConfig) -> SingleRunResult {
     let outcome = match job.case {
+        CompiledTest::Symbolic(case) => case.run(),
         CompiledTest::Evm(case) => run_evm_test(
             &case,
             shared.show_logs,
@@ -1709,6 +1734,7 @@ fn finalize_suite_state(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_tests_single_file(
+    engine: TestEngine,
     db: &mut DriverDataBase,
     file_path: &Utf8PathBuf,
     suite: &str,
@@ -1831,6 +1857,9 @@ fn prepare_tests_single_file(
         };
     }
 
+    if engine == TestEngine::Symbolic {
+        return symbolic::prepare(db, &[top_mod], suite, suite_key, filter);
+    }
     #[cfg(feature = "cranelift")]
     if backend.is_native() {
         return native::prepare_tests(
@@ -1882,6 +1911,7 @@ fn prepare_tests_single_file(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_tests_ingot(
+    engine: TestEngine,
     db: &mut DriverDataBase,
     dir_path: &Utf8PathBuf,
     workspace_url: Option<&Url>,
@@ -2018,6 +2048,9 @@ fn prepare_tests_ingot(
 
     let mut top_mods = ingot.all_modules(db).to_vec();
     top_mods.sort_by(|left, right| left.name(db).cmp(&right.name(db)));
+    if engine == TestEngine::Symbolic {
+        return symbolic::prepare(db, &top_mods, suite, suite_key, filter);
+    }
     #[cfg(feature = "cranelift")]
     if backend.is_native() {
         return native::prepare_tests(
@@ -2991,6 +3024,7 @@ mod tests {
         .unwrap();
         let cfg = SuiteWorkerConfig {
             shared: Arc::new(WorkerSharedConfig {
+                engine: TestEngine::Concrete,
                 show_logs: false,
                 profile: "test".into(),
                 opt_level: OptLevel::O0,

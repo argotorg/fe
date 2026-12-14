@@ -31,6 +31,15 @@ test: treesitter-generate
 	cargo nextest run --cargo-profile test-release --workspace --all-features --no-fail-fast \
 		--exclude fe-bench
 
+.PHONY: test-symbolic
+test-symbolic:
+	python3 tests/symbolic/check.py
+
+.PHONY: test-lean
+test-lean:
+	python3 tests/symbolic/lean/check.py
+	python3 tests/symbolic/lean/check.py --suite tests/symbolic/lean/search --fresh-memory --proofs tests/symbolic/lean/search/Proofs.lean
+
 .PHONY: check-wasm
 check-wasm:
 	@echo "Checking core crates for wasm32-unknown-unknown..."

@@ -1,0 +1,58 @@
+use std::abi::sol
+use std::evm::effects::assert
+use std::evm::sol_slot::SolWord
+use std::evm::ssz::u64_chunk
+
+msg StdChecks {
+    #[selector = sol("checkSsz(uint64)")]
+    Ssz { value: u64 } -> bool,
+
+    #[selector = sol("checkSolWord(uint256,uint16,uint8)")]
+    PackedField { initial: u256, value: u16, byte_offset: u8 } -> bool,
+}
+
+pub contract StdProperties {
+    recv StdChecks {
+        Ssz { value } -> bool {
+            let word = value as u256
+            // Lay out the wire format one octet at a time.
+            let expected = ((word & 255) << 248)
+                | (((word >> 8) & 255) << 240)
+                | (((word >> 16) & 255) << 232)
+                | (((word >> 24) & 255) << 224)
+                | (((word >> 32) & 255) << 216)
+                | (((word >> 40) & 255) << 208)
+                | (((word >> 48) & 255) << 200)
+                | (((word >> 56) & 255) << 192)
+            assert(u64_chunk(value) == expected)
+            true
+        }
+
+        PackedField { initial, value, byte_offset } -> bool {
+            if byte_offset <= 30 {
+                let offset = byte_offset as u256
+                var packed = SolWord { word: initial }
+                packed.set(offset: offset, value: value)
+                let loaded: u16 = packed.get(offset: offset)
+                assert(loaded == value)
+                let shift = offset * 8
+                // Check the raw field position as well as preservation of all other bits.
+                assert(((packed.word >> shift) & 0xffff) == (value as u256))
+                let field: u256 = 0xffff << shift
+                assert(((packed.word ^ initial) & !field) == 0)
+            }
+            true
+        }
+    }
+}
+
+pub contract StdExpected {
+    recv StdChecks {
+        Ssz { .. } -> bool {
+            true
+        }
+        PackedField { .. } -> bool {
+            true
+        }
+    }
+}

@@ -1,0 +1,27 @@
+--- a/crates/lean-export/src/lib.rs
++++ b/crates/lean-export/src/lib.rs
+@@ -211,6 +211,9 @@
+ /// for, or the errors the compiler reports in its ingot.
+ #[derive(Debug, PartialEq, Eq)]
+ pub struct Unsupported(pub String);
++
++mod symbolic_tests;
++pub use symbolic_tests::export_tests;
+ 
+ /// How a body receives what an access parameter reaches.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -1681,7 +1684,13 @@
+                 let name = func.name(db).to_opt().map(|name| name.data(db).as_str());
+                 let name = name.unwrap_or("fn");
+                 if func.is_extern(db) {
+-                    return Err(Unsupported(format!("extern function `{name}`")));
++                    let hook = match name {
++                        "__fe_spec_word" if lib_func_matches(db, func, "core::spec::__fe_spec_word") => "FeTest.draw",
++                        "__fe_spec_assume" if lib_func_matches(db, func, "core::spec::__fe_spec_assume") => "FeTest.assume",
++                        _ => return Err(Unsupported(format!("extern function `{name}`"))),
++                    };
++                    self.note(hook);
++                    return Ok(hook.into());
+                 }
+                 // The compiler implements these for each contract from where
+                 // its creation code lies in the artifact. The model finds

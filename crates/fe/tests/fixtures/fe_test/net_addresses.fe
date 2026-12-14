@@ -135,3 +135,32 @@ fn socket_addresses_are_map_keys() {
     let v6_bits = IpAddr::V6(Ipv6Addr::from_bits(1))
     assert!(v4_bits != v6_bits && fold_hash(v4_bits) != fold_hash(v6_bits))
 }
+
+// Full-width addresses and their RFC 5952 text, checked against Python ipaddress.
+#[test]
+fn full_width_ipv6_oracle() {
+    let ip_0 = Ipv6Addr::parse("a1ee:7c8a:b8f5:e183:e0d4:09b3:5eb0:5819").unwrap()
+    assert!(ip_0.to_bits() == 215243999983222517886830132744552470553)
+    assert!(format!(ip_0).span() == "a1ee:7c8a:b8f5:e183:e0d4:9b3:5eb0:5819")
+    let ip_1 = Ipv6Addr::parse("b899:fc59:9761:0bce:ceb1:25ac:93ba:3584").unwrap()
+    assert!(ip_1.to_bits() == 245377490909156491280418587586177152388)
+    assert!(format!(ip_1).span() == "b899:fc59:9761:bce:ceb1:25ac:93ba:3584")
+    let ip_2 = Ipv6Addr::parse("5538:bc42:739c:4038:5eb5:5ef3:9fcd:1cd1").unwrap()
+    assert!(ip_2.to_bits() == 113278966623639683828118893225841597649)
+    assert!(format!(ip_2).span() == "5538:bc42:739c:4038:5eb5:5ef3:9fcd:1cd1")
+    let ip_3 = Ipv6Addr::parse("d3ba:a642:3d9c:b7db:7484:ac95:2bcc:f239").unwrap()
+    assert!(ip_3.to_bits() == 281436246454425705508607892446943965753)
+    assert!(format!(ip_3).span() == "d3ba:a642:3d9c:b7db:7484:ac95:2bcc:f239")
+    let ip_4 = Ipv6Addr::parse("61e8:728a:ab31:e3fe:bc7c:3962:8036:14b3").unwrap()
+    assert!(ip_4.to_bits() == 130142051643480413661252801275935200435)
+    assert!(format!(ip_4).span() == "61e8:728a:ab31:e3fe:bc7c:3962:8036:14b3")
+    let ip_5 = Ipv6Addr::parse("5c97:aed8:f720:5973:5aa5:ae9d:8ee3:0467").unwrap()
+    assert!(ip_5.to_bits() == 123076558766887063221433304328656061543)
+    assert!(format!(ip_5).span() == "5c97:aed8:f720:5973:5aa5:ae9d:8ee3:467")
+    let ip_6 = Ipv6Addr::parse("c0ef:3c34:1db1:b035:4ec0:db26:edd2:bea0").unwrap()
+    assert!(ip_6.to_bits() == 256453955213524218517464729707709906592)
+    assert!(format!(ip_6).span() == "c0ef:3c34:1db1:b035:4ec0:db26:edd2:bea0")
+    let ip_7 = Ipv6Addr::parse("367e:6ca2:510f:2364:19e4:21e5:e215:c298").unwrap()
+    assert!(ip_7.to_bits() == 72434744536846953921419031479607214744)
+    assert!(format!(ip_7).span() == "367e:6ca2:510f:2364:19e4:21e5:e215:c298")
+}

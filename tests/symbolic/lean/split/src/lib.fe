@@ -1,0 +1,34 @@
+use core::option::Option
+use core::ptr::{MemBuffer, MemSpan}
+use core::spec::{any, assert, assume}
+use core::text::Pattern
+
+// A pattern longer than the input cannot match. Its length remains symbolic
+// across the split traversal, including the step after the final part.
+struct NeverMatch { width: usize }
+impl Copy for NeverMatch {}
+
+impl Pattern for NeverMatch {
+    fn pattern_len(self) -> usize {
+        self.width
+    }
+    fn pattern_matches_at(self, _ span: MemSpan, offset: usize) -> bool {
+        false
+    }
+    fn pattern_find(self, _ span: MemSpan, from: usize) -> Option<usize> {
+        Option::None
+    }
+}
+
+#[test]
+fn split_never_matching_pattern_yields_one_part() {
+    let width = any<usize>()
+    assume(width > 0)
+    let bytes = MemBuffer::new(1)
+    var parts: usize = 0
+    for part in bytes.span().split(NeverMatch { width }) {
+        assert(part.len() == 1)
+        parts += 1
+    }
+    assert(parts == 1)
+}

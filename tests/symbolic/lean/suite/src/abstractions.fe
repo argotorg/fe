@@ -1,0 +1,88 @@
+use core::fixed::UFixed
+use core::num::{checked_mul_div, checked_mul_div_ceil, full_mul}
+use core::spec::{any, assert}
+use std::evm::{ceil_words, element_location}
+
+// x * (2^256 - 1) = x * 2^256 - x. Every nonzero x borrows from the high limb.
+fn check_max_product(_ x: u256) {
+    let (hi, lo) = full_mul(x, u256::max())
+    assert(hi == if x == 0 { 0 } else { x - 1 })
+    assert(lo == (0 as u256).wrapping_sub(x))
+}
+
+#[test]
+fn full_product_max_word() {
+    check_max_product(any<u256>())
+}
+
+// Unlike (len + 31) / 32, this oracle also works in the last 31 bytes of the domain.
+fn check_word_count(_ len: u256) {
+    assert(ceil_words(len) == len / 32 + ((len % 32 != 0) as u256))
+}
+
+#[test]
+fn word_count_rounds_up() {
+    check_word_count(any<u256>())
+}
+
+// Ten 24-bit fields fit per slot. The final 16 bits are padding, including at wraparound.
+fn check_uint24_location(_ root: u256, _ index: u256) {
+    let here = element_location<u32>(root, index, bits: 24)
+    assert(here.slot.wrapping_sub(root) == index / 10)
+    assert(here.offset == (index % 10) * 24)
+}
+
+#[test]
+fn uint24_array_location() {
+    check_uint24_location(any<u256>(), any<u256>())
+}
+
+// At scale 10^77 the whole representable interval is less than two units.
+fn check_fixed_ceiling(_ raw: u256) {
+    let unit: u256 = 10 ** 77
+    assert(
+        UFixed<77>::from_raw(raw).ceil_int()
+            == if raw == 0 {
+                0
+            } else if raw <= unit { 1 } else { 2 },
+    )
+}
+
+#[test]
+fn fixed_ceiling_at_largest_scale() {
+    check_fixed_ceiling(any<u256>())
+}
+
+fn check_take(_ original: Option<u256>) {
+    var value = original
+    assert(value.take() == original)
+    assert(value.take().is_none())
+}
+
+#[test]
+fn take_moves_the_option_payload_once() {
+    check_take(any<Option<u256>>())
+}
+
+// MAX * x / d exceeds a word for every positive d below x. Zero is invalid too.
+fn check_quotient_overflow(_ x: u256, _ d: u256) {
+    if d < x {
+        assert(checked_mul_div(u256::max(), x, d).is_none())
+        assert(checked_mul_div_ceil(u256::max(), x, d).is_none())
+    }
+}
+
+#[test]
+fn wide_quotient_overflow() {
+    check_quotient_overflow(any<u256>(), any<u256>())
+}
+
+// (MAX - 1)^2 = MAX * (MAX - 2) + 1. Only the rounded-up quotient overflows.
+#[test]
+fn wide_ceiling_overflows_after_fitting_floor() {
+    let max = u256::max()
+    let a = max - 1
+    let d = max - 2
+    assert(checked_mul_div(a, a, d) == Option::Some(max))
+    assert(checked_mul_div_ceil(a, a, d).is_none())
+}
