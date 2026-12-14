@@ -139,16 +139,16 @@ use crate::analysis::ty::{
     },
     registered_root_providers,
     ty_error::{
-        check_written_ty, diag_from_invalid_cause, emit_invalid_ty_error, path_arg_diags,
-        path_generic_arg_diags,
+        WrittenPath, check_written_path, check_written_ty, diag_from_invalid_cause,
+        emit_invalid_ty_error, written_path_diags,
     },
 };
 use crate::analysis::{
     HirAnalysisDb, Spanned,
     name_resolution::{
-        ExpectedPathKind, PathRes, PathResError, PathResErrorKind, diagnostics::PathResDiag,
-        method_selection::MethodSelectionError, resolve_path,
-        resolve_path_with_observer_and_minter, segment_visibility_error,
+        PathRes, PathResError, PathResErrorKind, diagnostics::PathResDiag,
+        method_selection::MethodSelectionError, resolve_path_with_observer_and_minter,
+        segment_visibility_error,
     },
     ty::{
         ty_def::{TyFlags, inference_keys},
@@ -794,9 +794,8 @@ fn predicate_names_a_type<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> b
     )
 }
 
-/// What an effect key that is neither a valid type nor trait key reports. A
-/// key whose path names a type or trait reports the error written in it, at
-/// that error; only a key naming neither is an unresolved effect.
+/// Reports a written error on an invalid effect key, or reports an
+/// unresolved key when its written diagnostics do not explain the failure.
 pub(crate) fn invalid_effect_key_diags<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: EffectParamOwner<'db>,
@@ -806,61 +805,25 @@ pub(crate) fn invalid_effect_key_diags<'db>(
     assumptions: PredicateListId<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
-    let written = match key.data(db) {
-        TypeKind::Path(Partial::Present(path)) => {
-            let path_span = span.clone().into_path_type().path();
-            let arg_diags = || {
-                path_arg_diags(
-                    db,
-                    *path,
-                    path_span.clone(),
-                    scope,
-                    assumptions,
-                    &LoweringContext::new(),
-                )
-            };
-            match resolve_path(db, *path, scope, assumptions, false) {
-                Ok(PathRes::Ty(_) | PathRes::TyAlias(..)) => {
-                    check_written_ty(db, scope, key, span, assumptions, ConstBodyLowering::Eager)
-                }
-                Ok(PathRes::Trait(_)) => arg_diags(),
-                // A fault in the reference's own arguments, such as a const
-                // argument failing evaluation or an ill-kinded associated-type
-                // binding, is reported where it is written.
-                Err(err)
-                    if !matches!(
-                        err.kind,
-                        PathResErrorKind::NotFound { .. }
-                            | PathResErrorKind::TraitGenericArgType { .. }
-                            | PathResErrorKind::AssocArgKindMismatch { .. }
-                    ) =>
-                {
-                    let check_args = matches!(
-                        err.kind,
-                        PathResErrorKind::ArgKindMisMatch { .. }
-                            | PathResErrorKind::ArgNumMismatch { .. }
-                            | PathResErrorKind::ArgTypeMismatch { .. }
-                    );
-                    let mut diags: Vec<_> = err
-                        .into_diag(db, *path, path_span.clone(), ExpectedPathKind::Trait)
-                        .into_iter()
-                        .collect();
-                    if check_args {
-                        diags.extend(arg_diags());
-                    }
-                    diags
-                }
-                Err(_) => arg_diags(),
-                Ok(_) => Vec::new(),
-            }
-        }
-        _ => check_written_ty(db, scope, key, span, assumptions, ConstBodyLowering::Eager),
+    let (written, unresolved) = match key.data(db) {
+        TypeKind::Path(Partial::Present(path)) => check_written_path(
+            db,
+            *path,
+            span.into_path_type().path(),
+            scope,
+            assumptions,
+            WrittenPath::UnresolvedEffectKey,
+        ),
+        _ => (
+            check_written_ty(db, scope, key, span, assumptions, ConstBodyLowering::Eager),
+            false,
+        ),
     };
-    if written.is_empty() {
-        vec![BodyDiag::InvalidEffectKey { owner, key, idx }.into()]
-    } else {
-        written.into_iter().map(FuncBodyDiag::Ty).collect()
+    let mut diags: Vec<_> = written.into_iter().map(FuncBodyDiag::Ty).collect();
+    if unresolved || diags.is_empty() {
+        diags.push(BodyDiag::InvalidEffectKey { owner, key, idx }.into());
     }
+    diags
 }
 
 /// The diagnostic for an effect key that names a trait whose requirements its
@@ -874,8 +837,35 @@ pub(crate) fn effect_key_wf_diag<'db>(
     idx: usize,
     key_ty: HirTyId<'db>,
     key: &ResolvedEffectKey<'db>,
-    solve_cx: TraitSolveCx<'db>,
+    (scope, solve_cx): (ScopeId<'db>, TraitSolveCx<'db>),
+    report: impl FnMut(FuncBodyDiag<'db>),
 ) -> Option<FuncBodyDiag<'db>> {
+    let span = owner.effect_param_ty_span(db, idx);
+    if matches!(
+        key,
+        ResolvedEffectKey::Type(_) | ResolvedEffectKey::Trait(_)
+    ) {
+        let assumptions = solve_cx.assumptions();
+        let diags = match key_ty.data(db) {
+            TypeKind::Path(Partial::Present(path)) => written_path_diags(
+                db,
+                *path,
+                span.clone().into_path_type().path(),
+                scope,
+                assumptions,
+                WrittenPath::EffectKey,
+            ),
+            _ => check_written_ty(
+                db,
+                scope,
+                key_ty,
+                span.clone(),
+                assumptions,
+                ConstBodyLowering::Eager,
+            ),
+        };
+        diags.into_iter().map(FuncBodyDiag::Ty).for_each(report);
+    }
     let ResolvedEffectKey::Trait(schema) = key else {
         return None;
     };
@@ -889,8 +879,7 @@ pub(crate) fn effect_key_wf_diag<'db>(
         ),
         explicit_trait_ty_arg_count(db, key_ty),
     );
-    wf.diag(owner.effect_param_ty_span(db, idx).into(), true)
-        .map(FuncBodyDiag::Ty)
+    wf.diag(span.into(), true).map(FuncBodyDiag::Ty)
 }
 
 fn check_effect_key_at<'db>(
@@ -907,10 +896,13 @@ fn check_effect_key_at<'db>(
         invalid_effect_key_diags(db, owner, idx, key_ty, scope, assumptions)
     } else if owner.key_is_ill_formed(db, key_ty) {
         Vec::new()
-    } else if let Some(diag) = effect_key_wf_diag(db, owner, idx, key_ty, &key, solve_cx) {
-        vec![diag]
     } else {
-        Vec::new()
+        let mut diags = Vec::new();
+        let wf = effect_key_wf_diag(db, owner, idx, key_ty, &key, (scope, solve_cx), |diag| {
+            diags.push(diag);
+        });
+        diags.extend(wf);
+        diags
     }
 }
 
@@ -1990,8 +1982,12 @@ impl<'db> TyChecker<'db> {
                     idx,
                     key_ty,
                     &key,
-                    TraitSolveCx::new(self.db, func.scope())
-                        .with_assumptions(self.env.assumptions()),
+                    (
+                        func.scope(),
+                        TraitSolveCx::new(self.db, func.scope())
+                            .with_assumptions(self.env.assumptions()),
+                    ),
+                    |diag| self.diags.push(diag),
                 )
             {
                 self.push_diag(diag);
@@ -2105,7 +2101,11 @@ impl<'db> TyChecker<'db> {
                     idx,
                     key_ty,
                     &key,
-                    TraitSolveCx::new(self.db, contract.scope()).with_assumptions(assumptions),
+                    (
+                        contract.scope(),
+                        TraitSolveCx::new(self.db, contract.scope()).with_assumptions(assumptions),
+                    ),
+                    |diag| self.diags.push(diag),
                 ) {
                     self.push_diag(diag);
                     continue;
@@ -4609,13 +4609,13 @@ impl<'db> TyChecker<'db> {
             res,
             Ok(PathRes::Func(_) | PathRes::Method(..) | PathRes::TraitMethod(..))
         );
-        let mut arg_diags = path_generic_arg_diags(
+        let mut arg_diags = written_path_diags(
             self.db,
             path,
             span.clone(),
             scope,
             self.env.assumptions(),
-            call,
+            WrittenPath::Arguments { call },
         );
         if arg_diags.is_empty()
             && path.generic_args(self.db).is_given(self.db)

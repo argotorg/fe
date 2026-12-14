@@ -84,7 +84,10 @@ use crate::analysis::ty::{
         BorrowKind, ClosureDef, ClosureTy, MAX_INLINE_STRING_BYTES, PrimTy, TyBase, TyData,
         TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
     },
-    ty_error::{diag_from_invalid_cause, first_invalid_ty_cause, generic_arg_list_diags},
+    ty_error::{
+        WrittenPath, diag_from_invalid_cause, first_invalid_ty_cause, generic_arg_list_diags,
+        written_path_diags,
+    },
     unify::UnificationTable,
 };
 use crate::analysis::{
@@ -567,7 +570,7 @@ impl<'db> TyChecker<'db> {
             Expr::Assign(..) => self.check_assign(expr, expr_data),
             Expr::AugAssign(..) => self.check_aug_assign(expr, expr_data),
             Expr::With(bindings, body) => {
-                self.check_with(bindings, *body, expected, result_discarded)
+                self.check_with(expr, bindings, *body, expected, result_discarded)
             }
         };
         self.env.leave_expr();
@@ -2062,6 +2065,7 @@ impl<'db> TyChecker<'db> {
 
     fn check_with(
         &mut self,
+        expr: ExprId,
         bindings: &[WithBinding<'db>],
         body_expr: ExprId,
         expected: TyId<'db>,
@@ -2071,7 +2075,8 @@ impl<'db> TyChecker<'db> {
         // The keys this `with` provides, each with its binding's span.
         let mut keyed: Vec<(StoredEffectKey<'db>, DynLazySpan<'db>)> = Vec::new();
 
-        for binding in bindings {
+        let params = expr.span(self.body()).into_with_expr().params();
+        for (idx, binding) in bindings.iter().enumerate() {
             let value_prop = self.check_expr_unknown(binding.value);
             // A provider confers authority over its place for the body; it
             // opens no access.
@@ -2093,6 +2098,15 @@ impl<'db> TyChecker<'db> {
             match binding.key_path {
                 Some(key_path) => {
                     if let Some(key_path) = key_path.to_opt() {
+                        let diags = written_path_diags(
+                            self.db,
+                            key_path,
+                            params.clone().param(idx).path(),
+                            self.env.scope(),
+                            self.env.assumptions(),
+                            WrittenPath::EffectKey,
+                        );
+                        self.diags.extend(diags.into_iter().map(FuncBodyDiag::Ty));
                         let folded_provider_ty = self.table.fold_ty(self.db, provided.ty);
                         match self.validate_keyed_with(
                             key_path,

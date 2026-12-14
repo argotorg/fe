@@ -41,7 +41,7 @@ use crate::{
                 const_requirements::PathRequirements, failed_condition_diag,
             },
             ty_def::{PrimTy, TyBase, TyData, TyId},
-            ty_error::{emit_invalid_ty_error, path_generic_arg_diags},
+            ty_error::{WrittenPath, emit_invalid_ty_error, written_path_diags},
         },
     },
     core::semantic::ValidatedFieldLayoutPlan,
@@ -399,13 +399,13 @@ pub fn recv_arm_resolution<'db>(
     // The arm's generic arguments are types written in the arm. An invalid
     // type that none of them reports is reported for the whole path, as a
     // written type is.
-    let arg_diags = path_generic_arg_diags(
+    let arg_diags = written_path_diags(
         db,
         path,
         path_span.clone(),
         contract.scope(),
         PredicateListId::empty_list(db),
-        false,
+        WrittenPath::Arguments { call: false },
     );
     let args_reported = !arg_diags.is_empty();
     diags.extend(arg_diags.into_iter().map(Into::into));
