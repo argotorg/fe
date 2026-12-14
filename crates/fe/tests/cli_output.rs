@@ -5823,14 +5823,16 @@ fn test_cli_test_unsafe_trust_judges_the_initializer_of_every_associated_constan
         output
             .matches("body reaches unsafe code in `dep`, which is not allowed to use it")
             .count(),
-        4,
-        "one error for each initializer:\n{output}"
+        // `FILLED` reads the parameter `N` of its trait: its declaration cannot
+        // complete the evaluation, so it is judged at each use, and nothing here
+        // reads it.
+        3,
+        "one error for each initializer that its declaration completes:\n{output}"
     );
     for line in [
         "const INHERENT: i8 = dep::peek_inherent()",
         "const OVERRIDDEN: i8 = dep::peek_overridden()",
         "const DEFAULT: i8 = dep::peek_default()",
-        "const FILLED: [i8; N] = [dep::peek_param(); N]",
     ] {
         assert!(
             output.contains(line),
