@@ -136,18 +136,18 @@ impl<'db> UnsafeTrust<'db> {
         db: &'db dyn HirAnalysisDb,
         denied: &FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
     ) {
-        let denied: FxHashSet<String> = denied
-            .iter()
-            .map(|(author, _)| author.base(db).to_string())
-            .collect();
-        for url in crate::analysis::semantic::ctfe::oracle::produced() {
+        use crate::analysis::semantic::ctfe::oracle;
+        for (author, _) in denied {
+            oracle::record_denied(author.base(db).to_string());
+        }
+        for url in oracle::produced() {
             let Ok(parsed) = Url::parse(&url) else {
                 continue;
             };
             let allowed = is_embedded_builtin(&parsed)
                 || self.trusted.contains(&parsed)
                 || !db.dependency_graph().contains_url(db, &parsed);
-            if !allowed && !denied.contains(&url) {
+            if !allowed && !oracle::denied(&url) {
                 eprintln!("trust-oracle: evidence names {url}, neither trusted nor denied");
             }
         }

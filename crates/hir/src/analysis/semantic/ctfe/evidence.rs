@@ -337,6 +337,21 @@ pub(crate) mod oracle {
 
     thread_local! {
         static PRODUCED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+        static DENIED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+    }
+
+    /// Notes that a check denied the package at `url`. The record lasts for the
+    /// thread, like `PRODUCED`, so a package denied for one checked package is
+    /// not reported as unjudged for another: the check is exact for one checked
+    /// package, and in a workspace it reports only what no member denied.
+    pub(crate) fn record_denied(url: String) {
+        DENIED.with(|denied| {
+            denied.borrow_mut().insert(url);
+        });
+    }
+
+    pub(crate) fn denied(url: &str) -> bool {
+        DENIED.with(|denied| denied.borrow().contains(url))
     }
 
     pub(crate) fn enabled() -> bool {

@@ -448,12 +448,15 @@ Code that can run when the program runs is judged by the calls written in
 it, whether or not anything calls it. Code that runs only at compile time, such
 as a constant's value, an array length or a generic default, is judged at the
 place that evaluates it, by what its evaluation ran: an unused unsafe path does
-not cost a grant. One present deviation is a known over-refusal: the
-`unsafe impl`s behind a bounded type or a projection written in a function or
-constant that evaluation entered count even when they are written in a branch
-that evaluation does not take (a `const fn` whose untaken branch builds a
-`Boxed<T>` for a `T` that needs an `unsafe impl` of an ungranted package is
-refused, though evaluation never ran it). A constant that
+not cost a grant. One present deviation is a known over-refusal: what an entered function or
+constant writes counts even in a branch that evaluation does not take. That is
+the `unsafe impl`s behind a bounded type or a projection written there, and the
+declarations of the implementation that a read of a trait constant selects (a
+`const fn` whose untaken branch builds a `Boxed<T>` for a `T` that needs an
+`unsafe impl` of an ungranted package, or reads a trait constant of an
+implementation whose trait bounds an associated type by a constant that runs
+unsafe code of an ungranted package, is refused, though evaluation never ran
+it). A constant that
 does not depend on generic parameters is evaluated when its declaration is
 checked, and is judged there even if nothing reads it. A constant that depends
 on generic parameters (an associated constant that reads a parameter of its
