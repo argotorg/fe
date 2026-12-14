@@ -1861,6 +1861,10 @@ pub enum InvalidCause<'db> {
     /// than the normalizer allows.
     TypeNormalizationLimit,
 
+    /// A projection resolved through an impl whose definition of it can't be
+    /// normalized within the limits; reported at the impl.
+    DivergentAssocTy,
+
     // TraitConstraintNotSat(PredicateId),
     ParseError,
 
@@ -2070,6 +2074,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
+            InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
         }
     }
 }
@@ -3011,6 +3016,13 @@ where
             self.db
         }
 
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.has_var(self.db) {
+                return;
+            }
+            walk_ty(self, ty);
+        }
+
         fn visit_var(&mut self, var: &TyVar<'db>) {
             self.vars.insert(var.clone());
         }
@@ -3040,6 +3052,13 @@ where
     impl<'db> TyVisitor<'db> for FreeInferenceKeyCollector<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.has_var(self.db) {
+                return;
+            }
+            walk_ty(self, ty);
         }
 
         fn visit_var(&mut self, var: &TyVar<'db>) {

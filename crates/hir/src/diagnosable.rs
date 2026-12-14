@@ -6,7 +6,7 @@
 //! traversal surface free of diagnostic concerns.
 
 use common::{compilation::Target, ingot::IngotKind};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec1::SmallVec;
 use thin_vec::ThinVec;
 
@@ -21,9 +21,9 @@ use crate::analysis::ty::effects::EffectKeyKind;
 use crate::analysis::ty::generic_defaults::{default_dependencies, type_default_diags};
 use crate::analysis::ty::method_cmp::{ConstraintEntailment, classify_constraint_entailment};
 use crate::analysis::ty::method_table::{MethodProbe, probe_method};
-use crate::analysis::ty::normalize::normalize_ty;
+use crate::analysis::ty::normalize::{impl_assoc_ty_diverges, normalize_ty};
 use crate::analysis::ty::shape::Shape;
-use crate::analysis::ty::trait_lower::lower_impl_trait;
+use crate::analysis::ty::trait_lower::{lower_impl_trait, lower_impl_trait_header};
 use crate::analysis::ty::trait_resolution::{
     TraitSolveCx, constraint::collect_constraints, is_goal_satisfiable,
 };
@@ -2003,6 +2003,23 @@ impl<'db> ImplTrait<'db> {
             .flat_map(|view| view.diags(db))
             .collect()
     }
+
+    pub fn diags_divergent_assoc_types(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<TyDiagCollection<'db>> {
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        for view in self.assoc_types(db) {
+            let Some(name) = view.name(db) else {
+                continue;
+            };
+            if seen.insert(name) && impl_assoc_ty_diverges(db, self, name) {
+                out.push(TyLowerDiag::TypeNormalizationLimit(view.span().ty().into()).into());
+            }
+        }
+        out
+    }
 }
 
 impl<'db> Diagnosable<'db> for ImplAssocTypeView<'db> {
@@ -2673,6 +2690,12 @@ impl<'db> Diagnosable<'db> for ImplTrait<'db> {
             out.extend(self.diags_missing_assoc_consts(db));
             out.extend(self.diags_assoc_consts(db));
             out.extend(self.diags_assoc_const_evaluability(db));
+        } else if lower_impl_trait_header(db, self).is_some() {
+            // Even when header validation fails, a registered impl can still
+            // mark projections as divergent and suppress use-site limit errors;
+            // report any divergent associated types here so the error is never
+            // lost.
+            out.extend(self.diags_divergent_assoc_types(db));
         }
         for pred in WhereClauseOwner::ImplTrait(self).clause(db).predicates(db) {
             out.extend(pred.diags(db));

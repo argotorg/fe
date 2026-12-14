@@ -1837,7 +1837,7 @@ enum AssocConstSelection<'db> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FindAssociatedTypeError {
+enum FindAssociatedTypeError {
     InfiniteBoundRecursion,
 }
 
@@ -2287,16 +2287,6 @@ fn is_enclosing_impl<'db>(
 ) -> bool {
     matches!(implementor.origin(db), ImplementorOrigin::Hir(impl_trait)
         if scope.is_transitive_child_of(db, impl_trait.scope()))
-}
-
-pub(crate) fn find_associated_type<'db>(
-    db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
-    ty: Canonicalized<'db, TyId<'db>>,
-    name: IdentId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Result<SmallVec<(TraitInstId<'db>, TyId<'db>), 4>, FindAssociatedTypeError> {
-    find_associated_type_in_mode(db, scope, ty, name, assumptions, ConstBodyLowering::Eager)
 }
 
 /// The bounds implied by a trait's own `Self: Trait` predicate.
