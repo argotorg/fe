@@ -8241,7 +8241,7 @@ fn test_cli_check_judges_the_header_of_an_implementation_that_evaluation_selects
     );
     write_file(
         "mid/fe.toml",
-        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nl = { path = \"../l\", allow_unsafe = true }\n",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nl = { path = \"../l\" }\n",
     );
     write_file(
         "mid/src/lib.fe",
