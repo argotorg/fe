@@ -34,9 +34,9 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            PackageEvidence, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
-            SemanticInstance, SemanticInstanceKey, contract_init_decode_key,
-            core_method_callee_key,
+            PackageEvidence, SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef,
+            SemanticCodeRegionTarget, SemanticInstance, SemanticInstanceKey,
+            contract_init_decode_key, core_method_callee_key,
             diagnostics::{
                 BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
                 SemanticNormalizationFailure,
@@ -730,6 +730,7 @@ fn collect_semantic_access_with_blocked<'db>(
                         );
                     }
                 }
+                let entry_call = call.clone();
                 let callees: Vec<_> = match call {
                     Some(call) => instance
                         .callees(db)
@@ -775,6 +776,19 @@ fn collect_semantic_access_with_blocked<'db>(
                         (SemanticInstance::new(db, key), Some(call), compile_time)
                     }),
                 );
+                // A constant the body names runs at compile time: its body, and
+                // what it calls, are checked as the body that names it is, and
+                // what they use is judged by the evidence of the evaluation.
+                pending.extend(generated.consts.iter().map(|&(key, origin)| {
+                    let at = match &entry_call {
+                        Some(call) => call.clone(),
+                        None => match origin {
+                            SemOrigin::Synthetic => body_span(owner),
+                            origin => SemanticDiagnosticSpan::Origin { owner, origin },
+                        },
+                    };
+                    (SemanticInstance::new(db, key), Some(at), true)
+                }));
             }
             SemanticAccessCheckResult::Blocked(body) => blocked.push(body.clone()),
             SemanticAccessCheckResult::Err(diag) => {
@@ -848,6 +862,8 @@ fn contract_bodies<'db>(
 #[derive(Default)]
 struct GeneratedCallees<'db> {
     callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
+    /// The constants the body names, which run at compile time.
+    consts: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
     lanes: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
 }
 
@@ -879,6 +895,7 @@ fn generated_callees<'db>(
                 .filter_map(root)
                 .map(|key| (key, SemOrigin::Body(owner)))
                 .collect(),
+            consts: Vec::new(),
             lanes: Vec::new(),
         };
     }
@@ -889,6 +906,22 @@ fn generated_callees<'db>(
     let owner = instance.key(db).owner(db);
     let scope = owner.scope();
     let assumptions = instance.assumptions(db);
+    // Admission folds constants, so the constants the body names are found
+    // before it. They run at compile time, so their bodies are walked for their
+    // ordinary diagnostics but not judged for trust (`compile_time`).
+    let consts: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> = instance
+        .body(db)
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match &stmt.kind {
+            SStmtKind::Assign {
+                expr: SExpr::Const(SConst::Ref(constant)),
+                ..
+            } => Some((constant.instance(db), stmt.origin)),
+            _ => None,
+        })
+        .collect();
     let mut callees: Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)> = Vec::new();
     let mut lanes: Vec<(SemOrigin<'db>, PackageEvidence<'db>)> = Vec::new();
     let env = instance.key(db).impl_env(db);
@@ -1059,7 +1092,11 @@ fn generated_callees<'db>(
             NStatementKind::End { .. } | NStatementKind::CheckIndex { .. } => {}
         }
     }
-    GeneratedCallees { callees, lanes }
+    GeneratedCallees {
+        callees,
+        consts,
+        lanes,
+    }
 }
 
 /// The unsafe trust of a build for the compile-time evaluations that
