@@ -53,7 +53,7 @@ use crate::{
             trait_lower::{impl_declaration_obligations, lower_impl_trait},
             trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
             ty_check::{
-                BodyOwner, Members, TypedBody, WrittenConst, body_requirement_evidence,
+                BodyOwner, ConstRef, Members, TypedBody, WrittenConst, body_requirement_evidence,
                 declaration_completed_evidence, declared_requirement_evidence,
                 msg_variant_hir_impl, recv_arm_resolution, written_const_span, written_consts_in,
                 written_type_consts, written_type_projected, written_type_trust_goals,
@@ -851,6 +851,16 @@ fn walk_selected_impls<'db>(
     }
     pending.extend(concrete_adt_bound_proofs(db, solve_cx, typed_body));
     pending.extend(path_and_written_trust_proofs(db, solve_cx, key, typed_body));
+    // Reading a trait's constant selects an implementation: the checker's proof
+    // of the use's trait goal.
+    pending.extend(
+        typed_body
+            .const_refs()
+            .filter_map(|const_ref| match const_ref {
+                ConstRef::TraitConst { evidence, .. } => evidence,
+                ConstRef::Const(_) | ConstRef::InherentConst(_) => None,
+            }),
+    );
     walk_proofs(db, pending, &mut visit);
 }
 
