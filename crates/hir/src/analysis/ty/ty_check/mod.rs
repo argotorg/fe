@@ -4631,7 +4631,17 @@ impl<'db> TyChecker<'db> {
 
         let res = res?;
         self.env.register_path_requirements(site, requirements);
-        Ok(res.map_over_ty(|ty| self.instantiate_to_term(ty)))
+        Ok(match res {
+            // The receiver of a trait constant is the trait's `Self`, so it is
+            // applied only as far as that `Self` is. A container-kinded trait
+            // takes `Pair`, where an ordinary trait takes `Pair<_>`.
+            PathRes::TraitConst(ty, inst, name) => {
+                let self_kind = inst.def(self.db).self_param(self.db).kind(self.db);
+                let ty = self.table.instantiate_to_kind(ty, self_kind);
+                PathRes::TraitConst(ty, inst, name)
+            }
+            res => res.map_over_ty(|ty| self.instantiate_to_term(ty)),
+        })
     }
 
     fn instantiate_to_term(&mut self, ty: TyId<'db>) -> TyId<'db> {
