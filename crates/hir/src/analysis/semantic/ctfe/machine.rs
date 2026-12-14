@@ -1489,6 +1489,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             let term_origin = block.terminator.origin;
             self.bump(term_origin)?;
+            // A terminator inside an unsafe block (`break`, `continue`, a bare
+            // `return`) runs the block as a statement does.
+            if regions.is_some_and(|regions| regions.contains(term_origin)) {
+                self.evidence.push(Reliance {
+                    author,
+                    user: owner,
+                    site: TrustSite::Origin(term_origin),
+                });
+            }
             match block.terminator.kind {
                 STerminatorKind::Goto(bb) => self.frames[frame_idx].current = bb.index(),
                 STerminatorKind::Branch {
