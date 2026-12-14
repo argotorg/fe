@@ -550,3 +550,14 @@ impl SolPacked for Timestamp {
     fn to_packed(own self) -> u256 { self.secs }
     fn from_packed(_ bits: u256) -> Self { Timestamp { secs: bits } }
 }
+
+#[test(sym)]
+fn timestamp_advances_by_elapsed_hours() {
+    let start = core::spec::any<u64>() as u256
+    let count = core::spec::any<u32>() as u256
+    let origin = Timestamp::from_seconds(start)
+    let later = origin + hours(count)
+    let elapsed = later - origin
+    core::spec::assert(elapsed.as_seconds() == count * 3600)
+    core::spec::assert(later.as_seconds() == start + elapsed.as_seconds())
+}

@@ -412,3 +412,37 @@ pub trait BitXorAssign<T = Self> {
 pub trait Drop {
     fn drop(own self)
 }
+
+#[test(sym)]
+fn tuple_equality_checks_each_coordinate() {
+    let a = ingot::spec::any<u256>()
+    let b = ingot::spec::any<u256>()
+    let c = ingot::spec::any<u256>()
+    let x = ingot::spec::any<u256>()
+    let y = ingot::spec::any<u256>()
+    let z = ingot::spec::any<u256>()
+    ingot::spec::assert(((a, b, c) == (x, y, z)) == (a == x && b == y && c == z))
+}
+
+#[test(sym)]
+fn six_tuple_equality_matches_packed_bytes() {
+    // Six symbolic bytes occupy disjoint lanes of a u64, so packed-word
+    // equality is an independent oracle for the six-coordinate tuple Eq impl.
+    let a = ingot::spec::any<u8>()
+    let b = ingot::spec::any<u8>()
+    let c = ingot::spec::any<u8>()
+    let d = ingot::spec::any<u8>()
+    let e = ingot::spec::any<u8>()
+    let f = ingot::spec::any<u8>()
+    let x = ingot::spec::any<u8>()
+    let y = ingot::spec::any<u8>()
+    let z = ingot::spec::any<u8>()
+    let u = ingot::spec::any<u8>()
+    let v = ingot::spec::any<u8>()
+    let w = ingot::spec::any<u8>()
+    let left = ((a as u64) << 40) | ((b as u64) << 32) | ((c as u64) << 24)
+        | ((d as u64) << 16) | ((e as u64) << 8) | (f as u64)
+    let right = ((x as u64) << 40) | ((y as u64) << 32) | ((z as u64) << 24)
+        | ((u as u64) << 16) | ((v as u64) << 8) | (w as u64)
+    ingot::spec::assert(((a, b, c, d, e, f) == (x, y, z, u, v, w)) == (left == right))
+}

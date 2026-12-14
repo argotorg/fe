@@ -12,6 +12,7 @@ sp1 = ["cranelift", "codegen/sp1", "dep:sonatina-sp1"]
 wasm = ["codegen/wasm", "dep:sha2"]
 
 [dependencies]
+num-bigint.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 driver.workspace = true
@@ -64,7 +65,6 @@ axum = { version = "0.8", optional = true }
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
-num-bigint.workspace = true
 dir-test.workspace = true
 test-utils.workspace = true
 semantic-indexing.workspace = true

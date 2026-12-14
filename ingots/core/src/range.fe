@@ -195,3 +195,30 @@ impl Bidirectional for Range<Unknown, Unknown> {
         c.wrapping_sub(1)
     }
 }
+
+#[test(sym, lean)]
+fn dynamic_last_and_predecessor_membership() {
+    let lo = ingot::spec::any<usize>()
+    let hi = ingot::spec::any<usize>()
+    let range = Range<Unknown, Unknown> { start: lo, end: hi }
+
+    ingot::spec::assert(range.has(range.last()) == (lo < hi))
+    ingot::spec::assert(!range.has(range.prev(range.start())))
+    ingot::spec::assert(!range.has(range.next(range.last())))
+}
+
+#[test(sym)]
+fn reversed_dynamic_range_stops_before_start() {
+    let lo = ingot::spec::any<usize>()
+    let hi = ingot::spec::any<usize>()
+    let range = Range<Unknown, Unknown> { start: lo, end: hi }
+    let driver = range.reversed()
+    let last = driver.start(range)
+    ingot::spec::assert(last == hi.wrapping_sub(1))
+    ingot::spec::assert(driver.has(range, last) == (lo < hi))
+    if lo < hi {
+        let prior = driver.next(range, last)
+        ingot::spec::assert(prior == hi.wrapping_sub(2))
+        ingot::spec::assert(driver.has(range, prior) == (hi - lo > 1))
+    }
+}

@@ -1,0 +1,75 @@
+use core::num::IntDowncast
+use core::ptr::{self, MemBuffer, MemSpan}
+
+// The temporary array makes the expected copy a snapshot, independent of
+// whether the source and destination ranges overlap in either direction.
+#[test]
+fn interleaved_alias_copies_resize_and_unaligned_writes() {
+    var buffer = MemBuffer::with_capacity(192)
+    buffer.resize(96)
+    var expected: [u8; 192] = [0; 192]
+    var length: usize = 96
+    var draw: usize = 11
+    for i in 0 .. 96 {
+        let byte: u8 = ((i * 79 + 7) % 256).downcast_unchecked()
+        buffer[i] = byte
+        expected[i] = byte
+    }
+
+    for step in 0 .. 120 {
+        draw = (draw * 53 + 17) % 1009
+        if step % 4 == 0 {
+            let target = 32 + draw % 120
+            buffer.resize(target)
+            if target > length {
+                for i in length .. target {
+                    expected[i] = 0
+                }
+            }
+            length = target
+        } else if step % 4 == 1 {
+            let offset = draw % 159
+            let word: u16 = (draw * 43 % 65536).downcast_unchecked()
+            buffer.write_be<u16>(offset: offset, value: word)
+            if offset > length {
+                for i in length .. offset {
+                    expected[i] = 0
+                }
+            }
+            expected[offset] = (word >> 8).downcast_unchecked()
+            expected[offset + 1] = (word & 0xff).downcast_unchecked()
+            if offset + 2 > length {
+                length = offset + 2
+            }
+        } else {
+            let source = draw % length
+            let count = (draw / 7) % (length - source + 1)
+            let dest = (draw / 13) % (161 - count)
+            var snapshot: [u8; 160] = [0; 160]
+            for i in 0 .. count {
+                snapshot[i] = expected[source + i]
+            }
+            let alias = unsafe {
+                MemSpan::from_raw_parts(ptr: ptr::offset_bytes(buffer.ptr(), source), len: count)
+            }
+            buffer.copy_from(dest_offset: dest, source: alias)
+            if count > 0 {
+                if dest > length {
+                    for i in length .. dest {
+                        expected[i] = 0
+                    }
+                }
+                for i in 0 .. count {
+                    expected[dest + i] = snapshot[i]
+                }
+                if dest + count > length {
+                    length = dest + count
+                }
+            }
+        }
+        assert!(buffer.len() == length)
+        for i in 0 .. length {
+            assert!(buffer[i] == expected[i])
+        }
+    }
+}

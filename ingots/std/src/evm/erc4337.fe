@@ -272,6 +272,30 @@ impl ValidationData {
     }
 }
 
+/// All bits of the address and both 48-bit time fields contribute at their
+/// specified positions; unpack also applies the no-expiry zero convention.
+#[test(sym)]
+fn validation_data_symbolic_bit_layout() {
+    let address_bits = core::spec::any<u256>() & ADDRESS_MASK
+    let after_bits = core::spec::any<u64>() & 0xffffffffffff
+    let until_bits = core::spec::any<u64>() & 0xffffffffffff
+    let data = ValidationData {
+        aggregator: Address { inner: address_bits },
+        valid_after: after_bits,
+        valid_until: until_bits,
+    }
+
+    let packed = data.pack()
+    let expected = address_bits | ((until_bits as u256) << 160) | ((after_bits as u256) << 208)
+    core::spec::assert(packed == expected)
+
+    let unpacked = ValidationData::unpack(packed)
+    core::spec::assert(unpacked.aggregator.inner == address_bits)
+    core::spec::assert(unpacked.valid_after == after_bits)
+    let expected_until = if until_bits == 0 { 0xffffffffffff } else { until_bits }
+    core::spec::assert(unpacked.valid_until == expected_until)
+}
+
 /// `SIG_VALIDATION_SUCCESS` or `SIG_VALIDATION_FAILED` packed with a time
 /// range, like OpenZeppelin's `ERC4337Utils.packValidationData(bool, ...)`.
 pub fn pack_validation_data(sig_success: bool, valid_after: u64, valid_until: u64) -> u256 {

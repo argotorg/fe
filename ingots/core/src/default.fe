@@ -75,3 +75,9 @@ impl<T0, T1, T2, T3, T4, T5> Default for (T0, T1, T2, T3, T4, T5)
         (T0::default(), T1::default(), T2::default(), T3::default(), T4::default(), T5::default())
     }
 }
+
+#[test(sym)]
+fn tuple_default_has_each_component_default() {
+    let pair: (u8, bool) = Default::default()
+    ingot::spec::assert(pair.0 == 0 && !pair.1)
+}

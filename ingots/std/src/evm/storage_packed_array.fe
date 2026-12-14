@@ -1,6 +1,7 @@
+use core::num::IntDowncast
 use core::option::Option
 
-use super::effects::{RawStorage, storage_at}
+use super::effects::{Evm, RawStorage, storage_at}
 use super::storage_map::StorageMap
 
 const U256_MASK: u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
@@ -74,6 +75,26 @@ impl<const BITS: u256> StoragePackedArray<BITS>
     /// Mask covering the low `BITS` bits of a lane.
     const LANE_MASK: u256 = (1 << BITS) - 1
 
+    // LANES_PER_SLOT is a power of two for every valid BITS.
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    fn lane_bit_pos(_ i: u256) -> u256 {
+        (i & (Self::LANES_PER_SLOT - 1)) * BITS
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    fn read_lane(_ word: u256, _ i: u256) -> u256 {
+        (word >> Self::lane_bit_pos(i)) & Self::LANE_MASK
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    fn write_lane(_ word: u256, _ i: u256, _ value: u256) -> u256 {
+        let lane_mask_shifted: u256 = Self::LANE_MASK << Self::lane_bit_pos(i)
+        (word & (U256_MASK ^ lane_mask_shifted)) | ((value & Self::LANE_MASK) << Self::lane_bit_pos(i))
+    }
+
     /// The array whose slot is `slot`, such as a Solidity
     /// `mapping(uint256 => uint256)` of packed words at a known slot.
     ///
@@ -88,8 +109,7 @@ impl<const BITS: u256> StoragePackedArray<BITS>
     #[arithmetic(unchecked)]
     #[inline(always)]
     pub fn get(self, _ i: u256) -> u256 {
-        let bit_pos: u256 = (i % Self::LANES_PER_SLOT) * BITS
-        (self.words[i / Self::LANES_PER_SLOT] >> bit_pos) & Self::LANE_MASK
+        Self::read_lane(self.words[i / Self::LANES_PER_SLOT], i)
     }
 
     /// Overwrite the lane at index `i` with `value`. Bits above `BITS` in
@@ -97,10 +117,8 @@ impl<const BITS: u256> StoragePackedArray<BITS>
     #[arithmetic(unchecked)]
     #[inline(always)]
     pub fn set(mut self, i: u256, value: u256) {
-        let bit_pos: u256 = (i % Self::LANES_PER_SLOT) * BITS
-        let lane_mask_shifted: u256 = Self::LANE_MASK << bit_pos
         let word = mut self.words[i / Self::LANES_PER_SLOT]
-        word = (word & (U256_MASK ^ lane_mask_shifted)) | ((value & Self::LANE_MASK) << bit_pos)
+        word = Self::write_lane(word, i, value)
     }
 
     /// Linear search in `[start, end)` for the first lane equal to `needle`.
@@ -123,5 +141,122 @@ impl<const BITS: u256> StoragePackedArray<BITS>
             }
         }
         Option::None
+    }
+}
+
+/// A symbolic byte lane can be anywhere in either of two consecutive words,
+/// including the last lane of one word and the first lane of the next.
+#[test(sym)]
+fn packed_array_u8_set_get_symbolic_lane() {
+    let index = core::spec::any<u256>()
+    let value = core::spec::any<u256>()
+    let original = core::spec::any<u256>()
+    core::spec::assume(index < 64)
+
+    let updated = StoragePackedArray<8>::write_lane(original, index, value)
+    let selected = StoragePackedArray<8>::read_lane(updated, index)
+    let offset = if index < 32 { index } else { index - 32 }
+    core::spec::assert(StoragePackedArray<8>::read_lane(original, index) == ((original >> (offset * 8)) & 0xff))
+    core::spec::assert(selected == (value & 0xff))
+    core::spec::assert(((updated >> (offset * 8)) & 0xff) == (value & 0xff))
+    core::spec::assert((updated ^ original) & (u256::max() ^ (0xff << (offset * 8))) == 0)
+    core::spec::assert(StoragePackedArray<8>::lane_bit_pos(index) == offset * 8)
+}
+
+/// A 128-bit lane at index 1 is the last lane of one word; index 2 is the
+/// first lane of the next. Both positions must preserve the other half-word.
+#[test(sym)]
+fn packed_array_u128_slot_boundary_preserves_neighbor() {
+    let last_in_word = core::spec::any<bool>()
+    let original = core::spec::any<u256>()
+    let value = core::spec::any<u256>()
+    let index: u256 = if last_in_word { 1 } else { 2 }
+    let shift: u256 = if last_in_word { 128 } else { 0 }
+    let lane_mask: u256 = 0xffffffffffffffffffffffffffffffff
+    let selected_mask = lane_mask << shift
+
+    let updated = StoragePackedArray<128>::write_lane(original, index, value)
+    core::spec::assert(
+        StoragePackedArray<128>::read_lane(updated, index) == (value & lane_mask),
+    )
+    core::spec::assert((updated & !selected_mask) == (original & !selected_mask))
+    core::spec::assert(
+        (updated & selected_mask) == ((value & lane_mask) << shift),
+    )
+}
+
+/// One-bit lanes exercise the farthest possible shift in a word and wrap
+/// from index 255 to index 256 without changing any neighboring bit.
+#[test(sym)]
+fn packed_array_bit_last_and_first_lane() {
+    let last_in_word = core::spec::any<bool>()
+    let original = core::spec::any<u256>()
+    let bit = core::spec::any<bool>()
+    let index: u256 = if last_in_word { 255 } else { 256 }
+    let shift: u256 = if last_in_word { 255 } else { 0 }
+    let selected_mask = (1 as u256) << shift
+    let bit_word: u256 = if bit { 1 } else { 0 }
+
+    let updated = StoragePackedArray<1>::write_lane(original, index, bit_word)
+    core::spec::assert(
+        StoragePackedArray<1>::read_lane(updated, index) == bit_word,
+    )
+    core::spec::assert((updated & !selected_mask) == (original & !selected_mask))
+    core::spec::assert((updated & selected_mask) == (bit_word << shift))
+}
+
+/// Updates span three packed words; a plain array is the value and search oracle.
+#[test]
+fn packed_updates_and_search_match_array_model() uses (evm: mut Evm) {
+    with (RawStorage = evm) {
+        let neighbor = unsafe {
+            mut StoragePackedArray<8>::at(92)
+        }
+        neighbor.set(i: 31, value: 0xa5)
+    }
+    with (RawStorage = evm) {
+        let array = unsafe {
+            mut StoragePackedArray<8>::at(91)
+        }
+        var expected: [u256; 70] = [0; 70]
+        var draw: u256 = 13
+        var step: usize = 0
+        while step < 96 {
+            draw = (draw * 53 + 11) % 4096
+            let index = draw % 70
+            let value = (draw * 7 + step as u256) % 1024
+            array.set(i: index, value: value)
+            expected[index.downcast_unchecked()] = value & 0xff
+            core::assert(array.get(index) == expected[index.downcast_unchecked()])
+            if step % 6 == 0 {
+                for boundary in [31 as usize, 32, 63, 64] {
+                    core::assert(array.get(boundary as u256) == expected[boundary])
+                }
+                let needle = expected[(step * 11) % 70]
+                var first: Option<u256> = Option::None
+                var i: usize = 31
+                while i < 65 {
+                    if expected[i] == needle {
+                        first = Option::Some(i as u256)
+                        break
+                    }
+                    i += 1
+                }
+                core::assert(array.search(needle: needle, start: 31, end: 65) == first)
+            }
+            step += 1
+        }
+        var i: usize = 0
+        while i < 70 {
+            core::assert(array.get(i as u256) == expected[i])
+            i += 1
+        }
+    }
+    with (RawStorage = evm) {
+        let neighbor = unsafe {
+            mut StoragePackedArray<8>::at(92)
+        }
+        core::assert(neighbor.get(31) == 0xa5)
+        core::assert(neighbor.get(32) == 0)
     }
 }

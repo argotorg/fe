@@ -39,3 +39,8 @@ extern {
     /// This is intended for compiler-generated code; the backend replaces this with a literal.
     pub fn contract_field_slot(_ field_idx: u256) -> u256
 }
+
+#[test(sym)]
+fn evm_word_has_thirty_two_memory_bytes() {
+    ingot::spec::assert(size_of<u256>() == 32)
+}

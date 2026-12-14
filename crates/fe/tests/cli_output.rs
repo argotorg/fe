@@ -3933,6 +3933,28 @@ fn test_fe_test(fixture: Fixture<&str>) {
     );
 }
 
+#[test]
+fn test_std_library_concrete_properties() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates directory")
+        .parent()
+        .expect("workspace root");
+    let (output, exit_code) = run_fe_main(&[
+        "test",
+        "--engine",
+        "concrete",
+        "--ingot",
+        "std",
+        root.to_str().expect("workspace path utf8"),
+    ]);
+    assert_eq!(exit_code, 0, "std library tests failed:\n{output}");
+    assert!(
+        output.contains("test result: ok."),
+        "std library tests were not discovered:\n{output}"
+    );
+}
+
 #[cfg(any(feature = "wasm", all(feature = "cranelift", native_host)))]
 /// `fe_test` fixtures that need the EVM: contracts, storage, EVM
 /// instructions or EVM effects. Sorted.
@@ -3943,7 +3965,9 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "abi_decode_field_names",
     "abi_decode_input_len_bound",
     "abi_dynamic_payload",
+    "abi_entry_adversarial",
     "abi_nested_msg_decode_bounds",
+    "abi_nested_record_boundaries",
     "abi_signed_int_boundary",
     "abi_struct",
     "abi_unpadded_dynamic_payload",
@@ -3992,6 +4016,8 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "enum",
     "enum_state_machine",
     "erc1167_clones",
+    "erc1167_delegate_create2",
+    "erc165_response_shapes",
     "erc20",
     "erc20_try_transfer",
     "erc4337",
@@ -4043,8 +4069,10 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "msg_struct_sol_compat",
     "mul_div",
     "multicall",
+    "multicall_token_rollback",
     "mut_self_storage_receiver_regression",
     "mutex_lock_slot_no_transient_collision",
+    "mutex_transient_revert_rollback",
     "nested_index_assignment",
     "never_returning_recv_returns",
     "newtype_casts",
@@ -4076,6 +4104,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "reentrancy_mutex",
     "reentrancy_mutex_storage_map",
     "reentrancy_tstor_ptr",
+    "returndata_live_snapshot",
     "revert_helpers",
     "root_effect_projection_key",
     "runtime_handle_preservation",
@@ -4091,10 +4120,13 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "sol_storage_collections",
     "specialized_adt_array_extent",
     "ssz_hash_tree",
+    "ssz_list_reference",
     "state_only_sum_shapes",
     "state_pointers",
     "staticcall_decode",
+    "storage_bytes_calldata_adversarial",
     "storage_bytes_encode_return",
+    "storage_bytes_returndata_view",
     "storage_bytes_to_memory",
     "storage_collection_loops",
     "storage_effect_projection_nested_slides",

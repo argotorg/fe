@@ -153,6 +153,14 @@ jobs:
         run: >-
           cargo nextest run --cargo-profile test-release --workspace --all-features --no-fail-fast --locked --exclude fe-bench
           -E 'not (package(=fe-language-server) and test(/^mock_client_tests::/))'
+      - name: Check symbolic properties and witness replay
+        if: runner.os == 'Linux'
+        env:
+          FE: ${{ github.workspace }}/target/test-release/fe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y z3
+          python3 tests/symbolic/check.py --ir-only
       - name: Upload build timings
         if: always()
         # Timings are diagnostics; an artifact service outage shouldn't fail the job.

@@ -265,6 +265,58 @@ fn is_canonical_ecrecover_signature(v: u256, r: u256, s: u256) -> bool {
         && s <= SECP256K1_HALF_ORDER
 }
 
+#[test(sym)]
+fn canonical_signature_accepts_exactly_one_s_reflection() {
+    let r = core::spec::any<u256>()
+    let s = core::spec::any<u256>()
+    core::spec::assume(r > 0 && r < SECP256K1_ORDER)
+    core::spec::assume(s > 0 && s < SECP256K1_ORDER)
+
+    // The curve order is odd. The reflection ORDER - s pairs each low-s
+    // signature with a high-s one, so precisely one must be canonical.
+    let reflected = SECP256K1_ORDER - s
+    core::spec::assert(
+        is_canonical_ecrecover_signature(v: 27, r: r, s: s)
+            != is_canonical_ecrecover_signature(v: 27, r: r, s: reflected),
+    )
+}
+
+/// Check all four edges of the canonical v, r, and low-s bounds independently.
+#[test(sym)]
+fn canonical_signature_boundary_matrix() {
+    let v = core::spec::any<u8>() as u256
+    let r_case = core::spec::any<u8>()
+    let s_case = core::spec::any<u8>()
+    let r = if r_case == 0 {
+        0
+    } else if r_case == 1 {
+        1
+    } else if r_case == 2 {
+        SECP256K1_ORDER - 1
+    } else if r_case == 3 {
+        SECP256K1_ORDER
+    } else {
+        u256::max()
+    }
+    let s = if s_case == 0 {
+        0
+    } else if s_case == 1 {
+        1
+    } else if s_case == 2 {
+        SECP256K1_HALF_ORDER
+    } else if s_case == 3 {
+        SECP256K1_HALF_ORDER + 1
+    } else {
+        SECP256K1_ORDER - 1
+    }
+    let valid_r = r_case == 1 || r_case == 2
+    let valid_s = s_case == 1 || s_case == 2
+    let valid_v = v == 27 || v == 28
+    core::spec::assert(
+        is_canonical_ecrecover_signature(v, r, s) == (valid_v && valid_r && valid_s),
+    )
+}
+
 /// Recover signer address from a message hash and ECDSA signature (precompile 0x01).
 /// Returns `Ok(Some(addr))` on successful recovery, `Ok(None)` for invalid
 /// or non-canonical signatures, and `Err` if the precompile call itself fails.

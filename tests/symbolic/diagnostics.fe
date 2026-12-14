@@ -1,0 +1,41 @@
+use core::spec::{any, assert, assume}
+
+#[test]
+fn concrete_smoke() {
+    assert(true)
+}
+
+#[test(sym)]
+fn signed_witness() {
+    let negative = any<i8>()
+    assume(negative == -1)
+    assert(negative >= 0)
+}
+
+#[test(sym)]
+fn contradictory_draw() {
+    let b = any<bool>()
+    assume(b)
+    assume(!b)
+    assert(false)
+}
+
+#[test(sym)]
+fn symbolic_smoke() {
+    let a = any<u8>()
+    assert(a <= 255)
+}
+
+#[test(lean)]
+fn lean_only() {
+    assert(false)
+}
+
+#[test(sym)]
+fn division_by_zero_needs_panic_memory_support() {
+    let numerator = any<u8>()
+    let denominator = any<u8>()
+    assume(denominator == 0)
+    let quotient = numerator / denominator
+    assert(quotient == 0)
+}

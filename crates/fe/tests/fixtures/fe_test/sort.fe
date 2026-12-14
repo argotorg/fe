@@ -4,6 +4,7 @@
 // order of slices and text.
 
 use core::ops::{Drop, Eq, Ord}
+use core::num::IntDowncast
 use core::ptr::{self, MemArray, MemBuffer, MemVec}
 use core::sort::{
     binary_search,
@@ -314,3 +315,68 @@ fn sorting_swaps_without_destroying() {
 }
 
 fn drop_all(_ items: own MemVec<Tracked>) {}
+
+#[test]
+fn sort_preserves_frequency_across_algorithm_boundary() {
+    for n in [0 as usize, 1, 2, 16, 17, 31] {
+        var values = MemVec<u256>::new()
+        var before: [usize; 8] = [0; 8]
+        var i: usize = 0
+        while i < n {
+            let value = ((i * i * 13 + i * 37 + 5) % 8) as u256
+            values.push(value)
+            before[value.downcast_unchecked()] += 1
+            i += 1
+        }
+        sort(mut values)
+        assert!(values.len() == n)
+        assert!(is_sorted(values.as_slice()))
+        var after: [usize; 8] = [0; 8]
+        i = 0
+        while i < n {
+            after[values[i].downcast_unchecked()] += 1
+            i += 1
+        }
+        for bucket in 0 .. 8 {
+            assert!(before[bucket] == after[bucket])
+        }
+    }
+}
+
+struct StableItem { key: u8, order: u8 }
+impl Copy for StableItem {}
+impl Eq for StableItem {
+    fn eq(self, _ other: StableItem) -> bool {
+        self.key == other.key
+    }
+}
+impl Ord for StableItem {
+    fn lt(self, _ other: StableItem) -> bool {
+        self.key < other.key
+    }
+    fn le(self, _ other: StableItem) -> bool {
+        self.key <= other.key
+    }
+    fn gt(self, _ other: StableItem) -> bool {
+        self.key > other.key
+    }
+    fn ge(self, _ other: StableItem) -> bool {
+        self.key >= other.key
+    }
+}
+
+#[test]
+fn insertion_sort_keeps_equal_keys_in_input_order() {
+    var items = [
+        StableItem { key: 2, order: 0 },
+        StableItem { key: 1, order: 1 },
+        StableItem { key: 2, order: 2 },
+        StableItem { key: 1, order: 3 },
+        StableItem { key: 2, order: 4 },
+    ]
+    insertion_sort(mut items)
+    assert!(items[0].order == 1 && items[1].order == 3)
+    assert!(
+        items[2].order == 0 && items[3].order == 2 && items[4].order == 4,
+    )
+}

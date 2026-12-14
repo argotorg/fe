@@ -1,11 +1,40 @@
 # Writing a Lean-backed Fe test
 
-Write the property once as a Fe `#[test]`. The exporter follows the test and
+Write a library property in its Fe module with `#[test(lean)]`. Standalone suites can also use plain `#[test]`. The exporter follows the test and
 the core and std functions it calls, then generates a Lean proposition named
 `FeTests.Goal_<test_name>`. Review and share the Fe test, the proof of that
 proposition, and any reusable lemmas together.
 
-## Set up the tools
+## Prepare a worker environment
+
+On the Linux preparation host, build Fe once and supply the exporter and semantics checkouts described below.
+Use Python 3.11 or newer, the pinned Lean toolchain and GNU cp.
+
+```sh
+cargo build --locked --release -p fe
+python3 -B tests/symbolic/lean/prepare.py /path/to/fe-property-tools --fe target/release/fe
+```
+
+The resulting relocatable directory contains the Fe binary, Z3, the Fe-to-Lean exporter, Lean, leanchecker,
+the compiled EquiVM libraries, and the authoring command. `tools.json` records versions, upstream revisions
+and binary digests. Mount the directory read-only in each compatible Linux environment and prepend its
+`bin` directory to `PATH`. Each worker needs Python 3, the system libraries for those binaries, and a
+writable Fe library workspace. The worker commands use the binaries directly.
+To validate a bundle before handing it to writers, run
+`python3 tests/symbolic/worker_smoke.py /path/to/fe-property-tools` on the preparation host.
+It creates two source-only workspaces. One checks a new std property against an edited core dependency and replays its typed counterexample. The other verifies a new proof and checks that an unverified axiom is rejected. Only Python and the bundle are on the workers’ search path.
+
+From a worker checkout, `fe-property export core concat_keeps_prefix` generates the model and stub.
+The proof belongs in `ingots/core/proofs/string/concat_keeps_prefix/Proofs.lean`.
+`fe-property prove core concat_keeps_prefix` re-exports the current Fe source before checking the theorem.
+Use the qualified name printed by discovery when two modules have properties with the same name.
+The current Fe compiler checks the source ingot before export. The pinned exporter also checks the modules of the functions it translates. The coordinator can replay every marked Lean property with the following command for each ingot.
+
+```sh
+python3 tests/symbolic/lean/check.py --tools /path/to/fe-property-tools --library-proofs --suite ingots/core
+```
+
+## Preparation host dependencies
 
 Use the Rust tools for this checkout, Python 3, Git, tar, patch, GNU cp, and
 Lean 4.35.0 with Lake. Point these variables at local Git checkouts.
@@ -28,55 +57,37 @@ The runner supplies this checkout's `ingots/core` and
 
 ## Add a property
 
-1. Add a parameterless, unit-returning test with a unique ASCII identifier to
-   [the Fe suite](suite/src/lib.fe). Draw inputs with `any<T>()`, state genuine
-   preconditions with `assume`, and call the actual implementation in the assertion.
+1. Put a parameterless, unit-returning Fe function beside its implementation. Draw inputs with
+   `any<T>()`, state preconditions with `assume`, and assert an independent expectation. This
+   property in `ingots/std/src/abi/sol/types.fe` runs under both Z3 and Lean.
 
    ```fe
-   #[test]
-   fn signed_byte_fits() {
-       let value = any<i8>()
-       assert(value.to_packed() <= 255)
+   #[test(sym, lean)]
+   fn bytes3_abi_word_is_left_aligned() {
+       let value = (core::spec::any<u32>() & 0xffffff) as u256
+       let word = FixedBytes<3> { val: value }.word()
+       core::spec::assert(word >> 232 == value)
+       core::spec::assert((word << 24) == 0)
    }
    ```
 
-2. Generate the obligations from the repo root.
+2. Run `fe-property export std bytes3_abi_word_is_left_aligned` inside the workspace.
+   The printed directory contains the generated definitions in `TestModel.lean` and a theorem
+   stub in `Proofs.template.lean`. It also contains `tests.json` with the selected goal.
+3. Write the proof in `ingots/std/proofs/abi/sol/types/bytes3_abi_word_is_left_aligned/Proofs.lean`.
+   Keep its theorem in namespace `Proofs` with the exact Fe function name and exported goal type.
+   This [proof](../../../ingots/std/proofs/abi/sol/types/bytes3_abi_word_is_left_aligned/Proofs.lean)
+   uses EquiVM word lemmas to show that shifting a bounded payload left and back preserves every bit.
+   For properties with assumptions, `FeTest.Valid` requires that every input finishes or discards
+   and that at least one input finishes.
+4. Run `fe-property prove std bytes3_abi_word_is_left_aligned`. This regenerates the model
+   from the Fe source, checks the theorem and its transitive axioms, and runs `leanchecker`.
+   A missing proof, `sorry`, an extra axiom, or an unsupported export exits unsuccessfully.
+   Run `fe-property check std bytes3_abi_word_is_left_aligned` to check the same Fe test with Z3.
 
-   ```sh
-   python3 tests/symbolic/lean/check.py --export-only
-   ```
-
-   In the printed directory, `TestModel.lean` contains the translated definitions
-   and goals. `Proofs.template.lean` contains one theorem stub per test. Copy the
-   **new declaration** into [Proofs.lean](proofs/Proofs.lean) and replace its
-   `sorry` with a proof. Edit the Fe source whenever the assertion needs to change.
-
-3. Reuse existing lemmas. For the example, Lean checks by definitional equality
-   that the Fe body is one signed byte draw followed by a width check. The same
-   theorem handles the other four signed widths.
-
-   ```lean
-   theorem signed_byte_fits : Goal_signed_byte_fits := by
-     change FeTest.Valid (any_i8 >>= checkWidth 8 (UInt256.ofNat 255))
-     exact width_test _ _ _ (by decide) (fun _ => rfl)
-   ```
-
-   For a new family of properties, put facts about words or library operations in
-   a separate module. [Packing.lean](proofs/Packing.lean) shows how to import
-   EquiVM's word lemmas independently of any test ingot. For tests that use
-   `assume`, prove every input finishes or discards, then give one input that
-   actually finishes. The sign-bit test uses the byte `0xff` as its witness.
-
-4. Run the complete check before sharing the change.
-
-   ```sh
-   make test-lean
-   ```
-
-   This regenerates the model from Fe, type-checks a named proof against **every**
-   discovered goal, checks the proofs' transitive axioms, and runs `leanchecker`.
-   A missing proof, `sorry`, an extra axiom, or an unsupported export fails the run.
-   A successful run prints each proved test name. This target is opt-in.
+The opt-in coordinator target `make test-lean` checks the existing standalone suites and discovers
+the marked properties in both library ingots. With `FE_SYMBOLIC_TOOLS` set to a prepared bundle,
+it uses those tools throughout.
 
 The [arithmetic and aggregate tests](suite/src/abstractions.fe) cover 512-bit
 product carries, wide quotient overflow, word counts, 24-bit storage lanes, decimal ceilings at scale
@@ -105,6 +116,15 @@ It checks loop counts and value sums for the empty, single-item, and two-item
 cases. A separate EVM and native fixture checks the corresponding compiled
 paths at O0 and O2.
 
+Two [module-local iterator tests](../../../ingots/core/src/iter.fe) call the
+real `Skip::start` and `StepBy::next` adapters over `0 .. limit`. Their
+[Skip proof](../../../ingots/core/proofs/iter/skip_arbitrary_range_cursor/Proofs.lean)
+and [StepBy proof](../../../ingots/core/proofs/iter/step_by_arbitrary_range_cursor/Proofs.lean)
+show that the resulting cursor is the smaller of the requested step count and
+the range end for arbitrary `usize` words. The StepBy property applies to
+positive strides and nonempty ranges. These proofs cover billion-step inputs
+without running the iterations, but such EVM execution would still consume gas.
+
 The [binary search tests](binary_search/src/lib.fe) use a sorted virtual sequence
 of zeros followed by twos. Its length and the position where the twos begin are
 independent symbolic words. Every index access asserts its bounds. The
@@ -112,6 +132,12 @@ independent symbolic words. Every index access asserts its bounds. The
 insertion position and shrinks on each iteration. This covers empty sequences,
 duplicates, missing keys and maximum-length sequences in the exported model.
 Both complete goals run under `make test-lean`.
+
+The [large loop test](large_loop/src/lib.fe) has no symbolic input. It increments
+a counter one billion times and checks the result. Its [Lean proof](large_loop/Proofs.lean)
+uses induction on the distance to the limit, so checking the exported model does
+not execute each iteration. This demonstrates proof of a long-running test; it
+does not establish that a billion-step EVM transaction fits within gas limits.
 
 The signed-byte set property checks that packed storage returns eight bits while
 the set's value and mapping key retain the original sign-extended word. The Lean

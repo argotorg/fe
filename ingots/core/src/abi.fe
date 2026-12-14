@@ -355,11 +355,27 @@ pub const fn abi_single_root_head_size<T: AbiSize>() -> u256 {
     abi_field_head_size<T>()
 }
 
+// A pure guard shared with the checked decoder path.
+#[inline(always)]
+fn frame_fits(_ pos: u256, _ head_size: u256, _ input_len: u256) -> bool {
+    pos <= input_len && head_size <= input_len - pos
+}
+
+#[test(sym)]
+fn frame_fits_matches_bounded_sum() {
+    // Widen before adding, so the oracle cannot wrap in the u8 domain.
+    let pos = ingot::spec::any<u8>()
+    let head_size = ingot::spec::any<u8>()
+    let input_len = ingot::spec::any<u8>()
+    let oracle = (pos as u16) + (head_size as u16) <= (input_len as u16)
+    ingot::spec::assert(frame_fits(pos as u256, head_size as u256, input_len as u256) == oracle)
+}
+
 // Explicit bounds below make the final addition safe without panic checks.
 #[arithmetic(unchecked)]
 #[inline(always)]
 pub fn checked_frame_end<A: Abi>(_ pos: u256, _ head_size: u256, _ input_len: u256) -> u256 {
-    if pos > input_len || head_size > input_len - pos {
+    if !frame_fits(pos, head_size, input_len) {
         A::decode_error()
     }
     pos + head_size
@@ -724,6 +740,28 @@ fn packed_string_len(_ word: u256) -> u256 {
     let word2 = word4 >> (n2 << 3)
     let n1 = (word2 >> 8 != 0) as u256
     (n16 | n8 | n4 | n2 | n1) + (word != 0) as u256
+}
+
+#[test(sym)]
+fn packed_string_len_tracks_highest_nonzero_byte() {
+    let high_index = ingot::spec::any<u8>()
+    let low_index = ingot::spec::any<u8>()
+    let high_byte = ingot::spec::any<u8>()
+    let low_byte = ingot::spec::any<u8>()
+    ingot::spec::assume(high_index < 32)
+    ingot::spec::assume(low_index <= high_index)
+    ingot::spec::assume(high_byte != 0)
+    let high = (high_byte as u256) << ((high_index as u256) * 8)
+    let low = (low_byte as u256) << ((low_index as u256) * 8)
+    ingot::spec::assert(packed_string_len(high | low) == (high_index as u256) + 1)
+    ingot::spec::assert(packed_string_len(0) == 0)
+}
+
+#[test(sym)]
+fn round_up_words_matches_bit_mask_for_u16() {
+    let length = ingot::spec::any<u16>() as u256
+    let expected = (length + 31) & !((31 as u256))
+    ingot::spec::assert(round_up_words(length) == expected)
 }
 
 fn decode_string_payload_after_head<A: Abi, I: ByteInput, const N: usize>(_ input: I, _ pos: u256, _ data_len: u256) -> String<N> {

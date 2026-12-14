@@ -1,0 +1,115 @@
+use core::ptr::MemBuffer
+use std::evm::{Address, Call, Evm, StorageBytes}
+
+msg RawBlobMsg {
+    #[selector = 0x11223344]
+    StoreLong {},
+    #[selector = 0x55667788]
+    StoreShort {},
+    #[selector = 0x99aabbcc]
+    Word { index: u256 } -> u256,
+    #[selector = 0xddeeff00]
+    Len {} -> u256,
+}
+
+pub contract RawBlob {
+    mut blobs: StorageBytes<u256>,
+
+    recv RawBlobMsg {
+        StoreLong {} uses (mut blobs) {
+            blobs.store_from_calldata(key: 0, data_ptr: 5, len: 70)
+        }
+        StoreShort {} uses (mut blobs) {
+            blobs.store_from_calldata(key: 0, data_ptr: 7, len: 31)
+        }
+        Word { index } -> u256 uses (blobs) {
+            blobs.word_at(key: 0, index: index)
+        }
+        Len {} -> u256 uses (blobs) {
+            blobs.len(key: 0)
+        }
+    }
+}
+
+fn raw_store(_ target: Address, _ input: MemBuffer) uses (evm: mut Evm) {
+    var ret = MemBuffer::empty()
+    let result = evm
+        .raw_call(
+            addr: target,
+            gas: 3000000,
+            value: Wei::zero(),
+            args: input.span(),
+            ret: mut ret,
+        )
+    assert!(result.success())
+}
+
+fn expected_word(_ input: MemBuffer, _ start: usize, _ len: usize, _ index: usize) -> u256 {
+    var word: u256 = 0
+    for b in 0 .. 32 {
+        let position = index * 32 + b
+        let byte: u8 = if position < len {
+            input[start + position]
+        } else {
+            0
+        }
+        word = (word << 8) | byte as u256
+    }
+    word
+}
+
+#[test]
+fn unaligned_calldata_store_and_short_replacement_clear_old_words()
+uses (evm: mut Evm)
+{
+    let target = evm.create2<RawBlob>(value: Wei::zero(), args: (), salt: 0)
+    var long = MemBuffer::new(100)
+    long.write_word(offset: 0, value: 0x11223344 << 224)
+    for i in 4 .. 100 {
+        long[i] = ((i * 89 + 13) % 256).downcast_unchecked()
+    }
+    raw_store(target, long)
+    assert!(
+        evm.call(
+                addr: target,
+                gas: 1000000,
+                value: Wei::zero(),
+                message: RawBlobMsg::Len {},
+            ) == 70,
+    )
+    for i in 0 .. 3 {
+        let actual: u256 = evm
+            .call(
+                addr: target,
+                gas: 1000000,
+                value: Wei::zero(),
+                message: RawBlobMsg::Word { index: i as u256 },
+            )
+        assert!(actual == expected_word(long, 5, 70, i))
+    }
+
+    var short = MemBuffer::new(50)
+    short.write_word(offset: 0, value: 0x55667788 << 224)
+    for i in 4 .. 50 {
+        short[i] = ((i * 43 + 71) % 256).downcast_unchecked()
+    }
+    raw_store(target, short)
+    assert!(
+        evm.call(
+                addr: target,
+                gas: 1000000,
+                value: Wei::zero(),
+                message: RawBlobMsg::Len {},
+            ) == 31,
+    )
+    for i in 0 .. 3 {
+        let actual: u256 = evm
+            .call(
+                addr: target,
+                gas: 1000000,
+                value: Wei::zero(),
+                message: RawBlobMsg::Word { index: i as u256 },
+            )
+        assert!(actual == expected_word(short, 7, 31, i))
+    }
+}

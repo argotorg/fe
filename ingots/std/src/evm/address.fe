@@ -36,11 +36,49 @@ pub fn checksum_address(_ address: Address) -> DynString {
 pub fn parse_address<T: Text>(_ text: T) -> Option<Address> {
     let len = text.text_len()
     let prefixed = len >= 2 && text.text_byte(0) == 48 && text.text_byte(1) == 120
-    if len != (if prefixed { 42 } else { 40 }) {
+    if !valid_address_length(len, prefixed) {
         return Option::None
     }
     match text::parse_hex_uint(text) {
         Option::Some(inner) => Option::Some(Address { inner })
         Option::None => Option::None
+    }
+}
+
+fn valid_address_length(len: usize, prefixed: bool) -> bool {
+    len == (if prefixed { 42 } else { 40 })
+}
+
+#[test(sym)]
+fn address_length_matches_optional_prefix() {
+    let len = core::spec::any<usize>()
+    let first = core::spec::any<u8>()
+    let second = core::spec::any<u8>()
+    let has_prefix = len >= 2 && first == b'0' && second == b'x'
+    let expected = (len == 42 && has_prefix) || (len == 40 && !has_prefix)
+    core::spec::assert(valid_address_length(len, prefixed: has_prefix) == expected)
+}
+
+struct AddressTextProbe { length: usize, first: u8, second: u8 }
+
+impl Copy for AddressTextProbe {}
+
+impl Text for AddressTextProbe {
+    fn text_len(self) -> usize { self.length }
+    fn text_byte(self, _ index: usize) -> u8 {
+        if index == 0 { self.first } else if index == 1 { self.second } else { b'0' }
+    }
+}
+
+#[test(sym)]
+fn parse_address_rejects_all_other_lengths() {
+    let length = core::spec::any<usize>()
+    let first = core::spec::any<u8>()
+    let second = core::spec::any<u8>()
+    core::spec::assume(length != 40 && length != 42)
+    let result = parse_address(AddressTextProbe { length, first, second })
+    match result {
+        Option::Some(_) => core::spec::assert(false),
+        Option::None => {},
     }
 }

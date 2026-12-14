@@ -14,18 +14,22 @@ import check as lean_tests
 def main():
     exporter = os.environ.get("FE_LEAN_EXPORTER")
     semantics = os.environ.get("FE_EQUIVM_PROOFS")
-    if not exporter or not semantics:
+    tools = Path(os.environ["FE_SYMBOLIC_TOOLS"]).resolve() if "FE_SYMBOLIC_TOOLS" in os.environ else None
+    if not tools and (not exporter or not semantics):
         raise SystemExit("Set FE_LEAN_EXPORTER and FE_EQUIVM_PROOFS")
 
     lean_tests.TARGET.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="split-", dir=lean_tests.TARGET))
     print(f"Generated model and proof artifacts: {out}", flush=True)
-    tests = lean_tests.export(Path(exporter).resolve(), HERE, out, fresh_memory=True)
+    if tools:
+        lean_tests.load_tools(tools)
+    binary = tools / "bin/export-fe-test" if tools else lean_tests.build_exporter(Path(exporter).resolve())
+    tests = lean_tests.export(binary, HERE, out, fresh_memory=True, test=None)
     if tests != ["split_never_matching_pattern_yields_one_part"]:
         raise SystemExit(f"Unexpected exported tests: {tests}")
     shutil.copy(HERE.parent / "TestSupport.lean", out)
     shutil.copy(HERE / "StepProof.lean", out)
-    env = lean_tests.lean_environment(Path(semantics).resolve(), out, [])
+    env = lean_tests.verification_environment(tools, out, Path(semantics) if semantics else None)
     (out / "Verified.lean").write_text("""import Lean.Util.CollectAxioms
 import StepProof
 

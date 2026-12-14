@@ -366,11 +366,35 @@ pub fn build_test_runtime_package<'db>(
     top_mods: &[TopLevelMod<'db>],
     filter: Option<&str>,
 ) -> Result<RuntimePackage<'db>, LowerError> {
+    build_evm_test_package(db, top_mods, filter, TestSelection::Concrete)
+}
+
+#[derive(Clone, Copy)]
+enum TestSelection {
+    Concrete,
+    Symbolic { exact: bool },
+}
+
+pub fn build_symbolic_test_runtime_package<'db>(
+    db: &'db dyn MirDb,
+    top_mods: &[TopLevelMod<'db>],
+    filter: Option<&str>,
+    exact: bool,
+) -> Result<RuntimePackage<'db>, LowerError> {
+    build_evm_test_package(db, top_mods, filter, TestSelection::Symbolic { exact })
+}
+
+fn build_evm_test_package<'db>(
+    db: &'db dyn MirDb,
+    top_mods: &[TopLevelMod<'db>],
+    filter: Option<&str>,
+    selection: TestSelection,
+) -> Result<RuntimePackage<'db>, LowerError> {
     require_target(db, Target::Evm)?;
     let &top_mod = top_mods.first().ok_or_else(|| {
         LowerError::Unsupported("test runtime package needs a source module".into())
     })?;
-    let dispatch = collect_test_funcs(db, top_mods, filter)
+    let dispatch = select_test_funcs(db, top_mods, filter, selection)
         .iter()
         .zip(0..)
         .map(|(test, selector)| {
@@ -442,10 +466,31 @@ pub fn collect_test_funcs<'db>(
     top_mods: &[TopLevelMod<'db>],
     filter: Option<&str>,
 ) -> Vec<TestFunc<'db>> {
+    select_test_funcs(db, top_mods, filter, TestSelection::Concrete)
+}
+
+fn select_test_funcs<'db>(
+    db: &'db dyn MirDb,
+    top_mods: &[TopLevelMod<'db>],
+    filter: Option<&str>,
+    selection: TestSelection,
+) -> Vec<TestFunc<'db>> {
+    // Older standalone symbolic suites used plain tests. Once an ingot marks a
+    // property explicitly, its concrete and symbolic suites are disjoint.
+    let marked = matches!(selection, TestSelection::Symbolic { .. })
+        && top_mods.iter().any(|m| {
+            m.all_funcs(db)
+                .iter()
+                .any(|f| f.top_mod(db) == *m && (f.is_symbolic_test(db) || f.is_lean_test(db)))
+        });
     let mut tests = Vec::new();
     for &module in top_mods {
         for &func in module.all_funcs(db) {
-            if func.top_mod(db) != module || !func.is_test(db) {
+            if func.top_mod(db) != module
+                || !func.is_test(db)
+                || (!marked && func.is_lean_test(db))
+                || func.is_symbolic_test(db) != marked
+            {
                 continue;
             }
 
@@ -454,8 +499,18 @@ pub fn collect_test_funcs<'db>(
                 .to_opt()
                 .map(|name| name.data(db).to_string())
                 .unwrap_or_else(|| "<anonymous>".to_string());
+            let name = if marked {
+                func.scope().pretty_path(db).unwrap_or(name)
+            } else {
+                name
+            };
             if let Some(filter) = filter
-                && !name.contains(filter)
+                && !match selection {
+                    TestSelection::Symbolic { exact: true } => {
+                        name == filter || name.rsplit("::").next() == Some(filter)
+                    }
+                    _ => name.contains(filter),
+                }
             {
                 continue;
             }

@@ -101,6 +101,20 @@ impl<const N: usize> Rng for ReplayRng<N> {
     }
 }
 
+/// Two unconstrained words must replay in order across two wraparounds.
+#[test(lean)]
+fn replay_rng_repeats_symbolic_words() {
+    let first = core::spec::any<u256>()
+    let second = core::spec::any<u256>()
+    var rng = ReplayRng::new([first, second])
+
+    core::spec::assert(rng.next() == first)
+    core::spec::assert(rng.next() == second)
+    core::spec::assert(rng.next() == first)
+    core::spec::assert(rng.next() == second)
+    core::spec::assert(rng.next() == first)
+}
+
 /// Shuffles `items` in place with an unbiased Fisher-Yates shuffle.
 pub fn shuffle<T, const N: usize>(_ items: mut [T; N])
 uses (rng: mut Rng) where T: Copy

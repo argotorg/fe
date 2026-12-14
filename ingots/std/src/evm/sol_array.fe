@@ -19,13 +19,16 @@
 //! let first = owners[0]
 //! ```
 use core::abi::{AbiFrame, AbiSize, Encode, store_word}
+use core::keccak
+use core::num::IntDowncast
 use ingot::abi::DynArray
+use ingot::abi::sol::Uint24
 use core::iter::{Bidirectional, Collection}
 use core::marker::{Clearable, Pinned, Storage}
 use core::ops::{LaneCodec, Location, StateIndex, WrappingAdd, WrappingSub, clear_storage}
 use core::ptr
 use ingot::abi::{Sol, StaticAbiElement}
-use super::effects::{RawStorage, revert_error, storage_at}
+use super::effects::{Evm, RawStorage, revert_error, storage_at}
 use super::panic::{PANIC_INDEX_OUT_OF_BOUNDS, PANIC_OUT_OF_MEMORY, PANIC_POP_EMPTY, Panic}
 use super::layout::{array_data_slot, element_location}
 use super::sol_slot::{SolPacked, field_mask}
@@ -208,5 +211,207 @@ impl<T> Bidirectional for SolArray<T> {
 
     fn prev(self, _ c: u256) -> u256 {
         c.wrapping_sub(1)
+    }
+}
+
+/// Updating any byte lane keeps the other 31 bytes intact, including when the
+/// lane index, prior word, and new value are symbolic.
+#[test(sym)]
+fn packed_byte_lane_write_preserves_other_bytes() {
+    let lane = core::spec::any<u8>()
+    let old = core::spec::any<u256>()
+    let value = core::spec::any<u8>()
+    core::spec::assume(lane < 32)
+
+    let offset = (lane as u256) * 8
+    let written = <SolLanes as LaneCodec<u8>>::set(old, offset, value)
+    let outside = u256::max() ^ (0xff << offset)
+    core::spec::assert((written & outside) == (old & outside))
+    core::spec::assert(<SolLanes as LaneCodec<u8>>::get(written, offset) == value)
+}
+
+/// Clearing crosses a packed-word boundary and erases storage before reuse.
+#[test]
+fn clear_packed_array_erases_both_words() uses (evm: mut Evm) {
+    with (RawStorage = evm) {
+        let array = unsafe {
+            mut SolArray<u8>::at(61)
+        }
+        var i: u256 = 0
+        while i < 35 {
+            array.push(0x7d)
+            i += 1
+        }
+        array.clear_at(31)
+        core::assert(
+            array.get(30) == 0x7d && array.get(31) == 0 && array.get(32) == 0x7d,
+        )
+        array.clear()
+        core::assert(array.len() == 0)
+
+        let data = array_data_slot(61)
+        core::assert(super::effects::read_storage_word(data) == 0)
+        core::assert(super::effects::read_storage_word(data + 1) == 0)
+
+        let array = unsafe {
+            mut SolArray<u8>::at(61)
+        }
+        array.push(0x52)
+        core::assert(array.len() == 1 && array.get(0) == 0x52)
+        core::assert(super::effects::read_storage_word(data) == 0x52)
+    }
+}
+
+// A byte-array model checks a long sequence of packed storage operations.
+// Raw word checks catch ghost values that ordinary bounded reads cannot see.
+fn check_bytes(_ array: SolArray<u8>, _ expected: [u8; 96], _ len: usize, _ data: u256)
+uses (storage: RawStorage)
+{
+    core::assert(array.len() == len as u256)
+    var i: usize = 0
+    while i < len {
+        core::assert(array.get(i as u256) == expected[i])
+        i += 1
+    }
+    var word: usize = 0
+    while word < 3 {
+        var oracle: u256 = 0
+        var lane: usize = 0
+        while lane < 32 {
+            oracle |= (expected[word * 32 + lane] as u256) << ((lane * 8) as u256)
+            lane += 1
+        }
+        core::assert(unsafe { storage.sload(data + word as u256) } == oracle)
+        word += 1
+    }
+}
+
+#[test]
+fn packed_byte_array_sequence_checks_words_and_regrowth() uses (evm: mut Evm) {
+    var expected: [u8; 96] = [0; 96]
+    var len: usize = 0
+    let data = keccak(170 as u256)
+    var step: usize = 0
+    while step < 168 {
+        // Repeatedly cross both 32-byte boundaries and alternate
+        // removing/reusing high lanes with edits to low lanes.
+        if step == 92 {
+            with (RawStorage = evm) {
+                unsafe { mut SolArray<u8>::at(170) }.clear()
+            }
+            expected = [0; 96]
+            len = 0
+        } else if len < 66 && (step < 70 || step % 5 <= 2) {
+            let value: u8 = ((step * 73 + 19) % 256).downcast_unchecked()
+            with (RawStorage = evm) {
+                unsafe { mut SolArray<u8>::at(170) }.push(value)
+            }
+            expected[len] = value
+            len += 1
+        } else if len > 0 && step % 5 == 3 {
+            let index = (step * 29 + 31) % len
+            let value: u8 = ((step * 97 + 7) % 256).downcast_unchecked()
+            with (RawStorage = evm) {
+                unsafe { mut SolArray<u8>::at(170) }.set(index: index as u256, value: value)
+            }
+            expected[index] = value
+        } else if len > 0 && step % 7 == 0 {
+            let index = (step * 11 + 63) % len
+            with (RawStorage = evm) {
+                unsafe { mut SolArray<u8>::at(170) }.clear_at(index as u256)
+            }
+            expected[index] = 0
+        } else if len > 0 {
+            with (RawStorage = evm) {
+                unsafe { mut SolArray<u8>::at(170) }.pop()
+            }
+            len -= 1
+            expected[len] = 0
+        }
+        with (RawStorage = evm) {
+            let array = unsafe {
+                SolArray<u8>::at(170)
+            }
+            check_bytes(array, expected, len, data)
+        }
+        step += 1
+    }
+}
+
+// A 24-bit element leaves two unused bytes at the top of each storage word.
+// This checks all ten live lanes, the unused bits, and full slots after
+// mutating, popping, clearing and regrowing across three word boundaries.
+fn check_u24(_ array: SolArray<Uint24>, _ expected: [u32; 40], _ len: usize, _ data: u256)
+uses (storage: RawStorage)
+{
+    core::assert(array.len() == len as u256)
+    var i: usize = 0
+    while i < len {
+        core::assert(array.get(i as u256).val == expected[i])
+        i += 1
+    }
+    var word: usize = 0
+    while word < 4 {
+        var oracle: u256 = 0
+        var lane: usize = 0
+        while lane < 10 {
+            oracle |= (expected[word * 10 + lane] as u256) << ((lane * 24) as u256)
+            lane += 1
+        }
+        core::assert(unsafe { storage.sload(data + word as u256) } == oracle)
+        word += 1
+    }
+}
+
+#[test]
+fn packed_u24_array_sequence_preserves_unused_bits() uses (evm: mut Evm) {
+    var expected: [u32; 40] = [0; 40]
+    var len: usize = 0
+    let data = keccak(171 as u256)
+    var step: usize = 0
+    while step < 100 {
+        if step == 57 {
+            with (RawStorage = evm) {
+                unsafe { mut SolArray<Uint24>::at(171) }.clear()
+            }
+            expected = [0; 40]
+            len = 0
+        } else if len < 35 && (step < 35 || step % 5 < 3) {
+            let value: u32 = ((step * 87211 + 991) % 16777216).downcast_unchecked()
+            with (RawStorage = evm) {
+                unsafe { mut SolArray<Uint24>::at(171) }.push(Uint24 { val: value })
+            }
+            expected[len] = value
+            len += 1
+        } else if len > 0 && step % 5 == 3 {
+            let index = (step * 17 + 9) % len
+            let value: u32 = ((step * 15485863 + 1217) % 16777216).downcast_unchecked()
+            with (RawStorage = evm) {
+                unsafe {
+                    mut SolArray<Uint24>::at(171)
+                }
+                    .set(index: index as u256, value: Uint24 { val: value })
+            }
+            expected[index] = value
+        } else if len > 0 && step % 11 == 0 {
+            let index = (step * 7 + 3) % len
+            with (RawStorage = evm) {
+                unsafe { mut SolArray<Uint24>::at(171) }.clear_at(index as u256)
+            }
+            expected[index] = 0
+        } else if len > 0 {
+            with (RawStorage = evm) {
+                unsafe { mut SolArray<Uint24>::at(171) }.pop()
+            }
+            len -= 1
+            expected[len] = 0
+        }
+        with (RawStorage = evm) {
+            let array = unsafe {
+                SolArray<Uint24>::at(171)
+            }
+            check_u24(array, expected, len, data)
+        }
+        step += 1
     }
 }

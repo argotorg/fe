@@ -1,0 +1,97 @@
+use std::abi::sol
+use ingot::properties
+
+msg LibraryChecks {
+    #[selector = sol("checkReplaceThenTake(uint256,uint256)")]
+    ReplaceThenTake { first: u256, second: u256 } -> bool,
+
+    #[selector = sol(
+        "checkTupleCoordinates(uint256,uint256,uint256,uint256,uint256,uint256)",
+    )]
+    TupleCoordinates { a: u256, b: u256, c: u256, x: u256, y: u256, z: u256 } -> bool,
+
+    #[selector = sol("checkPackedWordBoundary(uint8,uint256)")]
+    PackedWordBoundary { tag: u8, word: u256 } -> bool,
+
+    #[selector = sol("checkUnalignedEndianWrite(uint16,uint8)")]
+    UnalignedEndianWrite { value: u16, guard: u8 } -> bool,
+
+    #[selector = sol("checkPartialAbiPrefix(uint256,uint8)")]
+    PartialAbiPrefix { word: u256, count: u8 } -> bool,
+
+    #[selector = sol("checkThreeByteAbiWord(uint32)")]
+    ThreeByteAbiWord { raw: u32 } -> bool,
+
+    #[selector = sol("checkAddUint24(uint32,uint32)")]
+    AddUint24 { a: u32, b: u32 } -> bool,
+
+    #[selector = sol("checkElapsedHours(uint64,uint32)")]
+    ElapsedHours { start: u64, count: u32 } -> bool,
+
+    #[selector = sol("checkPanicPayload(uint256,uint32,uint8)")]
+    PanicPayload { code: u256, selector: u32, size: u8 } -> bool,
+}
+
+pub contract LibraryProperties {
+    recv LibraryChecks {
+        ReplaceThenTake { first, second } -> bool {
+            properties::replace_then_take(first, second)
+        }
+        TupleCoordinates { a, b, c, x, y, z } -> bool {
+            properties::tuple_coordinates(a, b, c, x, y, z)
+        }
+        PackedWordBoundary { tag, word } -> bool {
+            properties::packed_word_boundary(tag, word)
+        }
+        UnalignedEndianWrite { value, guard } -> bool {
+            properties::unaligned_endian_write(value, guard)
+        }
+        PartialAbiPrefix { word, count } -> bool {
+            properties::partial_abi_prefix(word, count)
+        }
+        ThreeByteAbiWord { raw } -> bool {
+            properties::three_byte_abi_word(raw)
+        }
+        AddUint24 { a, b } -> bool {
+            properties::add_uint24(a, b)
+        }
+        ElapsedHours { start, count } -> bool {
+            properties::elapsed_hours(start, count)
+        }
+        PanicPayload { code, selector, size } -> bool {
+            properties::panic_payload(code, selector, size)
+        }
+    }
+}
+
+pub contract LibraryExpected {
+    recv LibraryChecks {
+        ReplaceThenTake { .. } -> bool {
+            true
+        }
+        TupleCoordinates { .. } -> bool {
+            true
+        }
+        PackedWordBoundary { .. } -> bool {
+            true
+        }
+        UnalignedEndianWrite { .. } -> bool {
+            true
+        }
+        PartialAbiPrefix { .. } -> bool {
+            true
+        }
+        ThreeByteAbiWord { .. } -> bool {
+            true
+        }
+        AddUint24 { .. } -> bool {
+            true
+        }
+        ElapsedHours { .. } -> bool {
+            true
+        }
+        PanicPayload { .. } -> bool {
+            true
+        }
+    }
+}

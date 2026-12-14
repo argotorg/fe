@@ -94,8 +94,33 @@ fn install_report_panic_hook(report: &ReportContext, filename: &str) -> PanicRep
 #[derive(Debug, Clone)]
 pub struct TestResult {
     pub name: String,
-    pub passed: bool,
+    status: TestStatus,
     pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestStatus {
+    Pass,
+    ReplayPass,
+    Fail,
+    Unsupported,
+    Unproven,
+}
+
+impl TestStatus {
+    fn passed(self) -> bool {
+        matches!(self, Self::Pass | Self::ReplayPass)
+    }
+
+    fn stream(self) -> StreamStatusKind {
+        match self {
+            Self::Pass => StreamStatusKind::Pass,
+            Self::ReplayPass => StreamStatusKind::ReplayPass,
+            Self::Fail => StreamStatusKind::Fail,
+            Self::Unsupported => StreamStatusKind::Unsupported,
+            Self::Unproven => StreamStatusKind::Unproven,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -109,7 +134,7 @@ pub(super) struct TestOutcome {
 fn suite_error_result(suite: &str, kind: &str, message: String) -> Vec<TestResult> {
     vec![TestResult {
         name: format!("{suite}::{kind}"),
-        passed: false,
+        status: TestStatus::Fail,
         error_message: Some(message),
     }]
 }
@@ -210,6 +235,9 @@ enum JobOutcome {
 enum StreamStatusKind {
     Compiling,
     Ready,
+    ReplayPass,
+    Unsupported,
+    Unproven,
     Pass,
     Fail,
     Error,
@@ -249,6 +277,8 @@ struct SuitePreparation {
 
 #[derive(Debug)]
 struct WorkerSharedConfig {
+    replay: Option<fe_symbolic::Replay>,
+    exact: bool,
     engine: TestEngine,
     show_logs: bool,
     profile: String,
@@ -544,11 +574,7 @@ impl OutcomeCollectorState {
             JobOutcome::SingleFinished(single) => {
                 let single = *single;
                 let suite_key = single.suite_key;
-                let kind = if single.result.passed {
-                    StreamStatusKind::Pass
-                } else {
-                    StreamStatusKind::Fail
-                };
+                let kind = single.result.status.stream();
                 let elapsed = single.elapsed;
                 let name = single.result.name.clone();
                 let output = single.output;
@@ -796,6 +822,8 @@ fn displayed_suite_label(suite_key: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 pub fn run_tests(
     engine: TestEngine,
+    replay_words: Option<&str>,
+    exact: bool,
     paths: &[Utf8PathBuf],
     ingot: Option<&str>,
     filter: Option<&str>,
@@ -874,6 +902,15 @@ pub fn run_tests(
     }
     let input_paths = expand_workspace_test_paths(expanded_paths, ingot)?;
     let suite_plans = build_suite_plans(input_paths, report_dir)?;
+    let replay = replay_words.map(fe_symbolic::Replay::parse).transpose()?;
+    if replay.is_some()
+        && (engine != TestEngine::Symbolic || suite_plans.len() != 1 || filter.is_none())
+    {
+        return Err("--replay requires one symbolic suite and an exact --filter".into());
+    }
+    if exact && (engine != TestEngine::Symbolic || suite_plans.len() != 1) {
+        return Err("--exact requires one symbolic suite".into());
+    }
     if suite_plans.is_empty() {
         return Ok(false);
     }
@@ -912,6 +949,8 @@ pub fn run_tests(
 
     let filter = filter.map(str::to_owned);
     let shared = Arc::new(WorkerSharedConfig {
+        exact: exact || replay.is_some(),
+        replay,
         engine,
         show_logs,
         profile: profile.to_string(),
@@ -1059,7 +1098,7 @@ pub fn run_tests(
             ..
         } = suite_run;
 
-        let suite_failed = results.iter().any(|r| !r.passed);
+        let suite_failed = results.iter().any(|r| !r.status.passed());
         if results.is_empty() {
             eprintln!("Warning: No tests found in {path}");
         } else {
@@ -1101,8 +1140,11 @@ pub fn run_tests(
         }
     }
 
+    if engine == TestEngine::Symbolic && filter.is_some() && test_results.is_empty() {
+        return Err("no symbolic test matches the filter".into());
+    }
     print_summary(&test_results);
-    Ok(test_results.iter().any(|r| !r.passed))
+    Ok(test_results.iter().any(|r| !r.status.passed()))
 }
 
 fn print_streamed_output(multi: bool, suite_label_width: usize, suite_key: &str, text: &str) {
@@ -1195,6 +1237,9 @@ fn format_streamed_status(kind: StreamStatusKind, elapsed: Option<Duration>) -> 
     let label = match kind {
         StreamStatusKind::Compiling => return "COMPILING".to_string(),
         StreamStatusKind::Ready => "READY",
+        StreamStatusKind::ReplayPass => "REPLAY PASS",
+        StreamStatusKind::Unsupported => "UNSUPPORTED",
+        StreamStatusKind::Unproven => "UNPROVEN",
         StreamStatusKind::Pass => "PASS ",
         StreamStatusKind::Fail => "FAIL ",
         StreamStatusKind::Error => "ERROR",
@@ -1209,10 +1254,10 @@ fn suite_preparation_status(
     expected_singles: usize,
     results: &[TestResult],
 ) -> (StreamStatusKind, String) {
-    if results.iter().any(|result| !result.passed) {
+    if results.iter().any(|result| !result.status.passed()) {
         let message = results
             .iter()
-            .find(|result| !result.passed)
+            .find(|result| !result.status.passed())
             .and_then(|result| result.error_message.as_deref())
             .and_then(|message| message.lines().next())
             .map(str::trim)
@@ -1234,8 +1279,9 @@ fn suite_preparation_status(
 
 fn colorize_streamed_status(kind: StreamStatusKind, status: &str) -> String {
     let colorize = |s: &str| match kind {
-        StreamStatusKind::Pass => format!("{}", s.green()),
+        StreamStatusKind::ReplayPass | StreamStatusKind::Pass => format!("{}", s.green()),
         StreamStatusKind::Fail | StreamStatusKind::Error => format!("{}", s.red()),
+        StreamStatusKind::Unsupported | StreamStatusKind::Unproven => format!("{}", s.yellow()),
         StreamStatusKind::Ready | StreamStatusKind::Compiling => format!("{}", s.blue()),
     };
     if let Some(open) = status.find('[')
@@ -1327,11 +1373,7 @@ fn emit_grouped_suite_outcome(
         let single = run_single_test_job(single_job, cfg.shared.as_ref());
         let _ = outcome_tx.send(JobOutcome::Status {
             suite_key: single.suite_key.clone(),
-            kind: if single.result.passed {
-                StreamStatusKind::Pass
-            } else {
-                StreamStatusKind::Fail
-            },
+            kind: single.result.status.stream(),
             elapsed: Some(single.elapsed),
             message: single.result.name.clone(),
         });
@@ -1582,6 +1624,7 @@ fn prepare_suite_job(
     let prep = if plan.path.is_file() && plan.path.extension() == Some("fe") {
         prepare_tests_single_file(
             shared.engine,
+            shared.exact,
             &mut db,
             &plan.path,
             &plan.suite,
@@ -1598,6 +1641,7 @@ fn prepare_suite_job(
     } else if plan.path.is_dir() {
         prepare_tests_ingot(
             shared.engine,
+            shared.exact,
             &mut db,
             &plan.path,
             plan.workspace_url.as_ref(),
@@ -1627,7 +1671,7 @@ fn prepare_suite_job(
     // Prepared artifacts own their data independently of the retained database.
     databases.store(
         workspace_url
-            .filter(|_| prep.results.iter().all(|result| result.passed))
+            .filter(|_| prep.results.iter().all(|result| result.status.passed()))
             .cloned(),
         db,
     );
@@ -1646,7 +1690,7 @@ fn prepare_suite_job(
 
 fn run_single_test_job(job: SingleTestJob, shared: &WorkerSharedConfig) -> SingleRunResult {
     let outcome = match job.case {
-        CompiledTest::Symbolic(case) => case.run(),
+        CompiledTest::Symbolic(case) => case.run(shared.replay.as_ref()),
         CompiledTest::Evm(case) => run_evm_test(
             &case,
             shared.show_logs,
@@ -1698,7 +1742,8 @@ fn finalize_suite_state(
     if let Some(out) = &state.plan.suite_report_out
         && let Some(staging) = aggregate_suite_staging.take()
     {
-        let should_write = !shared.report_failed_only || state.results.iter().any(|r| !r.passed);
+        let should_write =
+            !shared.report_failed_only || state.results.iter().any(|r| !r.status.passed());
         if should_write {
             write_report_manifest(&staging.root_dir, shared.opt_level, filter, &state.results);
             match tar_gz_dir(&staging.root_dir, out) {
@@ -1735,6 +1780,7 @@ fn finalize_suite_state(
 #[allow(clippy::too_many_arguments)]
 fn prepare_tests_single_file(
     engine: TestEngine,
+    exact: bool,
     db: &mut DriverDataBase,
     file_path: &Utf8PathBuf,
     suite: &str,
@@ -1858,7 +1904,8 @@ fn prepare_tests_single_file(
     }
 
     if engine == TestEngine::Symbolic {
-        return symbolic::prepare(db, &[top_mod], suite, suite_key, filter);
+        let target = symbolic::replay_target(db, file_path, None);
+        return symbolic::prepare(db, &[top_mod], suite, suite_key, target, filter, exact);
     }
     #[cfg(feature = "cranelift")]
     if backend.is_native() {
@@ -1912,6 +1959,7 @@ fn prepare_tests_single_file(
 #[allow(clippy::too_many_arguments)]
 fn prepare_tests_ingot(
     engine: TestEngine,
+    exact: bool,
     db: &mut DriverDataBase,
     dir_path: &Utf8PathBuf,
     workspace_url: Option<&Url>,
@@ -2049,7 +2097,9 @@ fn prepare_tests_ingot(
     let mut top_mods = ingot.all_modules(db).to_vec();
     top_mods.sort_by(|left, right| left.name(db).cmp(&right.name(db)));
     if engine == TestEngine::Symbolic {
-        return symbolic::prepare(db, &top_mods, suite, suite_key, filter);
+        let target =
+            symbolic::replay_target(db, dir_path, workspace_url.map(|root| (root, &ingot_url)));
+        return symbolic::prepare(db, &top_mods, suite, suite_key, target, filter, exact);
     }
     #[cfg(feature = "cranelift")]
     if backend.is_native() {
@@ -2199,7 +2249,7 @@ fn prepare_evm_tests(
                 let _ = writeln!(output, "    {err}");
                 results.push(TestResult {
                     name: test.name,
-                    passed: false,
+                    status: TestStatus::Fail,
                     error_message: Some(err),
                 });
                 continue;
@@ -2263,7 +2313,7 @@ pub(super) fn emit_with_catch_unwind<'db, T>(
 }
 
 fn write_case_output(output: &mut String, outcome: &TestOutcome, show_logs: bool) {
-    if !outcome.result.passed
+    if !outcome.result.status.passed()
         && let Some(ref msg) = outcome.result.error_message
     {
         let _ = writeln!(output, "    {msg}");
@@ -2280,7 +2330,7 @@ fn write_case_output(output: &mut String, outcome: &TestOutcome, show_logs: bool
             for log in &outcome.logs {
                 let _ = writeln!(output, "    log {log}");
             }
-        } else if outcome.result.passed {
+        } else if outcome.result.status.passed() {
             let _ = writeln!(output, "    log (none)");
         } else {
             let _ = writeln!(output, "    log (unavailable for failed tests)");
@@ -2662,7 +2712,7 @@ fn run_evm_test(
         Err(err) => (
             TestResult {
                 name: test.name.clone(),
-                passed: false,
+                status: TestStatus::Fail,
                 error_message: Some(format!(
                     "invalid #[test] argument for test `{}`: {err}",
                     test.name
@@ -2789,11 +2839,11 @@ fn write_report_manifest(
     out.push_str("sonatina_ir: Sonatina reports include pre-opt IR at `artifacts/sonatina_ir.txt` and post-selected-opt-level IR at `artifacts/sonatina_ir_optimized.txt` (with `opt_level: 0`, both represent the same unoptimized module)\n");
     out.push_str("sonatina_tests: a suite's tests share one object, `artifacts/sonatina/initcode.hex`; `artifacts/sonatina/test_selectors.txt` lists the calldata selector that runs each test, and `artifacts/sonatina/observability.json` is written when available\n");
     out.push_str(&format!("tests: {}\n", results.len()));
-    let passed = results.iter().filter(|r| r.passed).count();
+    let passed = results.iter().filter(|r| r.status.passed()).count();
     out.push_str(&format!("passed: {passed}\n"));
     out.push_str(&format!("failed: {}\n", results.len() - passed));
     out.push_str("\nfailures:\n");
-    for r in results.iter().filter(|r| !r.passed) {
+    for r in results.iter().filter(|r| !r.status.passed()) {
         out.push_str(&format!("- {}\n", r.name));
         if let Some(msg) = &r.error_message {
             out.push_str(&format!("  {msg}\n"));
@@ -2864,7 +2914,7 @@ fn execute_test(
         (Ok(logs), None) => (
             TestResult {
                 name: name.to_string(),
-                passed: true,
+                status: TestStatus::Pass,
                 error_message: None,
             },
             logs,
@@ -2874,7 +2924,7 @@ fn execute_test(
         (Err(err), None) => (
             TestResult {
                 name: name.to_string(),
-                passed: false,
+                status: TestStatus::Fail,
                 error_message: Some(format_harness_error(err)),
             },
             Vec::new(),
@@ -2884,7 +2934,7 @@ fn execute_test(
         (Ok(_), Some(_)) => (
             TestResult {
                 name: name.to_string(),
-                passed: false,
+                status: TestStatus::Fail,
                 error_message: Some("Expected test to revert, but it succeeded".to_string()),
             },
             Vec::new(),
@@ -2896,7 +2946,7 @@ fn execute_test(
                 None => (
                     TestResult {
                         name: name.to_string(),
-                        passed: true,
+                        status: TestStatus::Pass,
                         error_message: None,
                     },
                     Vec::new(),
@@ -2905,7 +2955,7 @@ fn execute_test(
                 Some(msg) => (
                     TestResult {
                         name: name.to_string(),
-                        passed: false,
+                        status: TestStatus::Fail,
                         error_message: Some(msg),
                     },
                     Vec::new(),
@@ -2917,7 +2967,7 @@ fn execute_test(
         (Err(err), Some(_)) => (
             TestResult {
                 name: name.to_string(),
-                passed: false,
+                status: TestStatus::Fail,
                 error_message: Some(format!(
                     "Expected test to revert, but it failed with: {}",
                     format_harness_error(err)
@@ -2972,7 +3022,19 @@ fn print_summary(results: &[TestResult]) {
         return;
     }
 
-    let passed = results.iter().filter(|r| r.passed).count();
+    let count = |status| results.iter().filter(|r| r.status == status).count();
+    let unsupported = count(TestStatus::Unsupported);
+    let unproven = count(TestStatus::Unproven);
+    let replayed = count(TestStatus::ReplayPass);
+    if unsupported + unproven + replayed > 0 {
+        println!(
+            "\ntest result: {} passed; {} failed; {unsupported} unsupported; {unproven} unproven; {replayed} replayed successfully",
+            count(TestStatus::Pass),
+            count(TestStatus::Fail)
+        );
+        return;
+    }
+    let passed = results.iter().filter(|r| r.status.passed()).count();
     let failed = results.len() - passed;
 
     println!();
@@ -2994,7 +3056,7 @@ fn print_summary(results: &[TestResult]) {
         // Print failed tests
         println!();
         println!("failures:");
-        for result in results.iter().filter(|r| !r.passed) {
+        for result in results.iter().filter(|r| !r.status.passed()) {
             println!("    {}", result.name);
         }
     }
@@ -3024,6 +3086,8 @@ mod tests {
         .unwrap();
         let cfg = SuiteWorkerConfig {
             shared: Arc::new(WorkerSharedConfig {
+                replay: None,
+                exact: false,
                 engine: TestEngine::Concrete,
                 show_logs: false,
                 profile: "test".into(),

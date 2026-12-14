@@ -27,6 +27,20 @@ pub fn mask_for_bytes(rem: u256) -> u256 {
     0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff << shift
 }
 
+#[test(sym)]
+fn mask_for_bytes_preserves_prefix() {
+    let rem = core::spec::any<u256>()
+    // A partial EVM word has between one and 31 payload bytes.
+    core::spec::assume(rem > 0 && rem < 32)
+
+    let padding = u256::max() >> (rem * 8)
+    let expected = u256::max() ^ padding
+    let actual = mask_for_bytes(rem)
+    core::spec::assert(actual == expected)
+    core::spec::assert(actual & padding == 0)
+    core::spec::assert(actual | padding == u256::max())
+}
+
 /// Zero the right-padding bytes after copying a dynamic byte slice into memory.
 ///
 /// The caller must ensure that `ptr` has room for `len` rounded up to whole
@@ -126,6 +140,87 @@ pub fn emit_bytes_event_view<I: ByteInput>(topic0: u256, view: I) {
 pub struct StorageBytes<K> {
     lengths: StorageMap<K, u256>,
     words: StorageMap<(K, u256), u256>,
+}
+
+// The reference state is a plain byte array. Check both the public view and
+// the backing mapping slots after each replacement, including removed words.
+#[test]
+fn storage_bytes_replacements_preserve_keys_and_clear_old_words()
+uses (evm: mut super::effects::Evm)
+{
+    var source = ptr::MemBuffer::new(129)
+    for i in 0 .. 129 {
+        source[i] = ((i * 73 + 19) % 256).downcast_unchecked()
+    }
+    let lengths: [usize; 20] = [
+        31,
+        32,
+        33,
+        0,
+        64,
+        1,
+        65,
+        30,
+        96,
+        3,
+        95,
+        2,
+        63,
+        32,
+        0,
+        33,
+        64,
+        31,
+        1,
+        0,
+    ]
+    var expected: [u8; 384] = [0; 384]
+    var sizes: [usize; 3] = [0; 3]
+
+    for step in 0 .. 20 {
+        let key_index = step * 7 % 3
+        let key = key_index as u256
+        let len = lengths[step]
+        let start = (step * 11) % (130 - len)
+        let input = unsafe {
+            ptr::MemSpan::from_raw_parts(ptr: ptr::offset_bytes(source.ptr(), start), len: len)
+        }
+        with (super::effects::RawStorage = evm) {
+            let bytes = unsafe {
+                mut StorageBytes<u256>::at(710)
+            }
+            bytes.store_view(key: key, view: input)
+        }
+        sizes[key_index] = len
+        for j in 0 .. 128 {
+            expected[key_index * 128 + j] = if j < len { source[start + j] } else { 0 }
+        }
+        with (super::effects::RawStorage = evm) {
+            let bytes = unsafe {
+                StorageBytes<u256>::at(710)
+            }
+            for k in 0 .. 3 {
+                let logical = sizes[k]
+                core::assert(bytes.len(key: k as u256) == logical as u256)
+                let raw_length = super::layout::mapping_slot(710, k as u256)
+                core::assert(unsafe { evm.sload(raw_length) } == logical as u256)
+                for w in 0 .. 4 {
+                    var oracle: u256 = 0
+                    for b in 0 .. 32 {
+                        oracle = (oracle << 8) | (expected[k * 128 + w * 32 + b] as u256)
+                    }
+                    core::assert(bytes.word_at(key: k as u256, index: w as u256) == oracle)
+                    let raw_word = super::layout::mapping_slot(711, (k as u256, w as u256))
+                    core::assert(unsafe { evm.sload(raw_word) } == oracle)
+                }
+                let out = bytes.to_memory(key: k as u256)
+                core::assert(out.len() == logical)
+                for i in 0 .. logical {
+                    core::assert(out[i] == expected[k * 128 + i])
+                }
+            }
+        }
+    }
 }
 
 impl<K: StorageKey + Copy> StorageBytes<K> {

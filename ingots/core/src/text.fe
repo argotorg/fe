@@ -248,6 +248,23 @@ pub fn parse_hex_uint<T: Text>(_ text: T) -> Option<u256> {
     parse_digits(text, from: if prefixed { 2 } else { 0 }, to: text.text_len(), radix: 16)
 }
 
+#[test(sym)]
+fn hex_digit_value_matches_ascii_nibbles() {
+    // All 256 bytes, including the edges of each accepted ASCII range.
+    let byte = ingot::spec::any<u8>()
+    let word = byte as u256
+    // Fold letter case, then derive the value from the low nibble.
+    let folded = word & 0xdf
+    let expected = if word >= 0x30 && word <= 0x39 {
+        word & 0x0f
+    } else if folded >= 0x41 && folded <= 0x46 {
+        (word & 0x0f) + 9
+    } else {
+        16
+    }
+    ingot::spec::assert(digit_value(byte) == expected)
+}
+
 impl<const D: u256> UFixed<D> {
     /// Parses decimal digits, optionally followed by a `.` and at most `D`
     /// fraction digits: `12`, `0.25` or `007.50`. `None` for any other byte
@@ -695,6 +712,37 @@ fn base58_value(_ byte: u8) -> u8 {
     } else {
         58
     }
+}
+
+#[test(sym)]
+fn base58_alphabet_matches_ascii_ranges() {
+    let index = ingot::spec::any<u8>()
+    ingot::spec::assume(index < 58)
+    let expected = if index < 9 {
+        index + 49
+    } else if index < 17 {
+        index + 56
+    } else if index < 22 {
+        index + 57
+    } else if index < 33 {
+        index + 58
+    } else if index < 44 {
+        index + 64
+    } else {
+        index + 65
+    }
+    let actual = base58_digit(index)
+    ingot::spec::assert(actual == expected)
+    ingot::spec::assert(base58_value(actual) == index)
+}
+
+#[test(sym)]
+fn base58_decoder_rejects_every_non_alphabet_byte() {
+    let byte = ingot::spec::any<u8>()
+    let is_digit = byte >= b'1' && byte <= b'9'
+    let is_upper = byte >= b'A' && byte <= b'Z' && byte != b'I' && byte != b'O'
+    let is_lower = byte >= b'a' && byte <= b'z' && byte != b'l'
+    ingot::spec::assert((base58_value(byte) < 58) == (is_digit || is_upper || is_lower))
 }
 
 /// Concatenate a runtime-length slice of strings with one output allocation.

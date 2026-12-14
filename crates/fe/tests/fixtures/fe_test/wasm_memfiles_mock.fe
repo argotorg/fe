@@ -1,0 +1,52 @@
+// The in-memory Wasm files provider is usable without a Wasm host.
+// Duplicate names resolve to the first insertion, and failed opens do not
+// create sessions or change handle accounting.
+use core::ptr::MemBuffer
+use std::wasm::files::{Files, FileError, close, mock, open, read, read_byte, size}
+
+fn ok<T>(_ result: own Result<FileError, T>) -> T {
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(_) => core::panic(),
+    }
+}
+
+#[test]
+fn duplicate_names_and_session_lifecycle() {
+    var files = mock()
+    files.add("duplicate", "first")
+    files.add("duplicate", "second")
+    files.add("other", "xyz")
+
+    with (Files = files) {
+        match open("") {
+            Result::Err(FileError::BadName) => {},
+            _ => assert!(false),
+        }
+        let first = ok(open("duplicate"))
+        assert!(ok(size(first)) == 5)
+        assert!(ok(read_byte(first, 0)) == b'f')
+        var bytes = MemBuffer::new(6)
+        for i in 0 .. 6 {
+            bytes[i] = 0xee
+        }
+        assert!(ok(read(first, offset: 0, buf: mut bytes.span())) == 5)
+        assert!(bytes.span().head(5) == "first" && bytes[5] == 0xee)
+
+        let other = ok(open("other"))
+        close(first)
+        match open("missing") {
+            Result::Err(FileError::NotFound) => {},
+            _ => assert!(false),
+        }
+        let reopened = ok(open("duplicate"))
+        assert!(ok(size(reopened)) == 5)
+        assert!(ok(read_byte(reopened, 4)) == b't')
+        assert!(ok(read_byte(other, 2)) == b'z')
+        close(other)
+        close(reopened)
+    }
+
+    assert!(files.opened == 3 && files.closed == 3)
+    assert!(files.open_handles() == 0)
+}

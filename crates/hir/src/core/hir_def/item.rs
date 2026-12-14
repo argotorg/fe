@@ -792,6 +792,20 @@ impl<'db> Func<'db> {
         self.attributes(db).has_attr(db, "test")
     }
 
+    /// A property that requires symbolic execution and is skipped by concrete runners.
+    pub fn is_symbolic_test(self, db: &'db dyn HirDb) -> bool {
+        self.attributes(db)
+            .get_attr(db, "test")
+            .is_some_and(|attr| attr.has_arg(db, "sym"))
+    }
+
+    /// A property whose obligation is discharged by the Lean kernel.
+    pub fn is_lean_test(self, db: &'db dyn HirDb) -> bool {
+        self.attributes(db)
+            .get_attr(db, "test")
+            .is_some_and(|attr| attr.has_arg(db, "lean"))
+    }
+
     /// The ingot's executable entry: a `pub fn main` without parameters
     /// directly in the ingot's root module, which a build enters with the
     /// target's root effect. Any other `main` is an ordinary function.

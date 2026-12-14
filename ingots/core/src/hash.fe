@@ -83,6 +83,18 @@ fn limb(_ value: u256, _ index: u256) -> u64 {
     (value >> (index * 64)).downcast_truncate()
 }
 
+#[test(sym)]
+fn limbs_reconstruct_word() {
+    // Every bit of the word is symbolic; the four extracted limbs must
+    // occupy disjoint 64-bit positions and reproduce the original word.
+    let value = ingot::spec::any<u256>()
+    let reconstructed = (limb(value, 0) as u256)
+        | ((limb(value, 1) as u256) << 64)
+        | ((limb(value, 2) as u256) << 128)
+        | ((limb(value, 3) as u256) << 192)
+    ingot::spec::assert(reconstructed == value)
+}
+
 /// The hash `FoldHasher` gives `value`, as a map finds it.
 pub fn fold_hash<T: Hash>(_ value: T) -> u64 {
     var state = FoldHasher::new()

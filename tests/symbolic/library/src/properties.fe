@@ -1,0 +1,86 @@
+use core::abi::prefix
+use core::bytes::AsBytes
+use core::mem::{replace, take}
+use core::ops::WrappingAdd
+use core::ptr::MemBuffer
+use std::abi::sol::{FixedBytes, Uint24}
+use std::evm::returndata::decode_panic
+use std::evm::units::{Timestamp, hours}
+
+pub fn replace_then_take(_ first: u256, _ second: u256) -> bool {
+    var slot = first
+    let displaced = replace(mut slot, second)
+    let removed = take(mut slot)
+    displaced == first && removed == second && slot == 0
+}
+
+// Each coordinate can be the only mismatch.
+pub fn tuple_coordinates(_ a: u256, _ b: u256, _ c: u256, _ x: u256, _ y: u256, _ z: u256) -> bool {
+    ((a, b, c) == (x, y, z)) == (a == x && b == y && c == z)
+}
+
+// Packing one byte before a full word makes the last byte spill into word 1.
+pub fn packed_word_boundary(_ tag: u8, _ word: u256) -> bool {
+    let packed = ([tag], word).as_bytes()
+    packed.word(0) == (((tag as u256) << 248) | (word >> 8))
+        && packed.word(1) == ((word & 255) << 248)
+}
+
+pub fn unaligned_endian_write(_ value: u16, _ guard: u8) -> bool {
+    var bytes = MemBuffer::new(4)
+    bytes.write_be<u8>(offset: 0, value: guard)
+    bytes.write_be<u8>(offset: 3, value: !guard)
+    bytes.write_le<u16>(offset: 1, value)
+    bytes.read_be<u16>(1) == ((value >> 8) | (value << 8))
+        && bytes.read_be<u8>(0) == guard
+        && bytes.read_be<u8>(3) == !guard
+}
+
+// Every prefix length from 0 to 32, including all partially occupied words.
+pub fn partial_abi_prefix(_ word: u256, _ count: u8) -> bool {
+    let len = (count % 33) as usize
+    var buf = MemBuffer::new(32)
+    buf.write_word(offset: 0, value: word)
+    let actual = prefix(input: buf.slice(offset: 0, len))
+    let mask: u256 = if len == 32 {
+        u256::max()
+    } else {
+        !(u256::max() >> ((len as u256) * 8))
+    }
+    actual.len == (len as u256) && actual.word0 == (word & mask)
+}
+
+pub fn three_byte_abi_word(_ raw: u32) -> bool {
+    let value = (raw & 0xffffff) as u256
+    let word = FixedBytes<3> { val: value }.word()
+    word >> 232 == value && (word << 24) == 0
+}
+
+pub fn add_uint24(_ a: u32, _ b: u32) -> bool {
+    let x = a & 0xffffff
+    let y = b & 0xffffff
+    let sum = Uint24 { val: x }.wrapping_add(Uint24 { val: y })
+    sum.val == (x + y) % 0x1000000
+}
+
+pub fn elapsed_hours(_ start: u64, _ count: u32) -> bool {
+    let origin = Timestamp::from_seconds(start as u256)
+    let later = origin + hours(count as u256)
+    let elapsed = later - origin
+    elapsed.as_seconds() == (count as u256) * 3600
+        && later.as_seconds() == (start as u256) + elapsed.as_seconds()
+}
+
+// 35, 36, and 37 bytes distinguish truncation, an exact payload, and trailing data.
+pub fn panic_payload(_ code: u256, _ selector: u32, _ size: u8) -> bool {
+    let len = 35 + ((size % 3) as usize)
+    var buf = MemBuffer::new(37)
+    buf.write_be<u32>(offset: 0, value: selector)
+    buf.write_word(offset: 4, value: code)
+    let result = decode_panic(buf.slice(offset: 0, len))
+    if len >= 36 && selector == 0x4e487b71 {
+        result == Some(code)
+    } else {
+        result.is_none()
+    }
+}

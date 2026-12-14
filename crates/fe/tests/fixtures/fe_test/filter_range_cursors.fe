@@ -1,0 +1,53 @@
+// Check Filter's cursor transitions against a direct scalar oracle.
+use core::iter::{Collection, Driver}
+
+struct Target { value: usize }
+
+impl Fn(usize) -> bool for Target {
+    fn call(self, _ item: usize) -> bool {
+        item == self.value
+    }
+}
+
+#[test]
+fn filter_start_and_next_match_scalar_oracle() {
+    for limit in 0 .. 9 {
+        for target in 0 .. 11 {
+            let base = 0 .. limit
+            let driver = base.filter(Target { value: target })
+            let start = driver.start(base)
+            let expected = if target < limit { target } else { limit }
+            assert!(start == expected)
+            assert!(driver.has(base, start) == (target < limit))
+            if target < limit {
+                assert!(driver.next(base, start) == limit)
+            }
+        }
+    }
+}
+
+struct EitherTarget { first: usize, second: usize }
+
+impl Fn(usize) -> bool for EitherTarget {
+    fn call(self, _ item: usize) -> bool {
+        item == self.first || item == self.second
+    }
+}
+
+#[test]
+fn filter_next_skips_to_later_match_or_end() {
+    for limit in 0 .. 8 {
+        for first in 0 .. 8 {
+            for second in 0 .. 10 {
+                if first < second && first < limit {
+                    let base = 0 .. limit
+                    let driver = base.filter(EitherTarget { first, second })
+                    assert!(driver.start(base) == first)
+                    let expected = if second < limit { second } else { limit }
+                    assert!(driver.next(base, first) == expected)
+                    assert!(driver.has(base, expected) == (second < limit))
+                }
+            }
+        }
+    }
+}

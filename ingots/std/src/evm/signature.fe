@@ -20,6 +20,15 @@ use super::ops
 const ERC1271_MAGIC_WORD: u256 = 0x1626ba7e00000000000000000000000000000000000000000000000000000000
 const LOW_255_BITS: u256 = 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
+// EIP-2098 stores the recovery bit in the first byte of the s word.
+fn compact_v_from_vs(_ vs: u256) -> u256 {
+    (vs >> 255) + 27
+}
+
+fn compact_s_from_vs(_ vs: u256) -> u256 {
+    vs & LOW_255_BITS
+}
+
 fn offset(_ base: *u8, _ bytes: u256) -> *u8 {
     ptr::offset_bytes(base, bytes.downcast_unchecked())
 }
@@ -75,7 +84,17 @@ pub fn parse(_ signature: MemSpan) -> Option<EcdsaSig> {
         let v = signature.byte_at(64) as u256
         return Option::Some(EcdsaSig { v, r, s })
     }
-    Option::Some(EcdsaSig { v: (s >> 255) + 27, r, s: s & LOW_255_BITS })
+    Option::Some(EcdsaSig { v: compact_v_from_vs(s), r, s: compact_s_from_vs(s) })
+}
+
+#[test(sym)]
+fn compact_signature_decodes_symbolic_vs_word() {
+    let vs = core::spec::any<u256>()
+    let top_byte = (vs >> 248) as u8
+    let expected_v = if top_byte >= 128 { 28 } else { 27 }
+    let expected_s = (vs << 1) >> 1
+    core::spec::assert(compact_v_from_vs(vs) == expected_v)
+    core::spec::assert(compact_s_from_vs(vs) == expected_s)
 }
 
 /// `parse` then `EcdsaSig::recover`: the canonical (low `s`) signer of

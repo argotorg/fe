@@ -46,6 +46,18 @@ pub fn domain_separator(
     ])
 }
 
+// Values for the three overlapping word stores in the 66-byte preimage.
+#[inline(always)]
+fn digest_preimage_word(domain_separator: u256, struct_hash: u256, index: u8) -> u256 {
+    if index == 0 {
+        0x1901 << 240
+    } else if index == 1 {
+        domain_separator
+    } else {
+        struct_hash
+    }
+}
+
 /// EIP-712 typed-data digest,
 /// `keccak256(0x19 ++ 0x01 ++ domain_separator ++ struct_hash)`, like
 /// OpenZeppelin's `MessageHashUtils.toTypedDataHash`.
@@ -56,11 +68,38 @@ pub fn digest(domain_separator: u256, struct_hash: u256) -> u256 {
     let buf = unsafe { FixedMemBuffer<66>::alloc_uninit() }
     let p = buf.ptr()
     unsafe {
-        ops::mstore(addr: p, value: 0x1901 << 240)
-        ops::mstore(addr: ptr::offset_bytes(p, 2), value: domain_separator)
-        ops::mstore(addr: ptr::offset_bytes(p, 34), value: struct_hash)
+        ops::mstore(
+            addr: p,
+            value: digest_preimage_word(domain_separator, struct_hash, index: 0),
+        )
+        ops::mstore(
+            addr: ptr::offset_bytes(p, 2),
+            value: digest_preimage_word(domain_separator, struct_hash, index: 1),
+        )
+        ops::mstore(
+            addr: ptr::offset_bytes(p, 34),
+            value: digest_preimage_word(domain_separator, struct_hash, index: 2),
+        )
         ops::keccak256(offset: p, len: 66)
     }
+}
+
+/// The three stores supply exactly the EIP-191 prefix followed by the
+/// complete domain and struct words, for arbitrary hash values.
+#[test(sym, lean)]
+fn digest_preimage_prefix_and_order() {
+    let domain = core::spec::any<u256>()
+    let struct_hash = core::spec::any<u256>()
+    let prefix = digest_preimage_word(domain_separator: domain, struct_hash, index: 0)
+    core::spec::assert(prefix >> 248 == 0x19)
+    core::spec::assert((prefix >> 240) & 0xff == 0x01)
+    core::spec::assert((prefix << 16) == 0)
+    core::spec::assert(
+        digest_preimage_word(domain_separator: domain, struct_hash, index: 1) == domain,
+    )
+    core::spec::assert(
+        digest_preimage_word(domain_separator: domain, struct_hash, index: 2) == struct_hash,
+    )
 }
 
 /// An EIP-712 domain with the separator cached for the chain and contract

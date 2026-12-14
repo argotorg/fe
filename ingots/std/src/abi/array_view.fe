@@ -2,6 +2,7 @@ use core::abi::{
     Abi,
     AbiSize,
     ByteInput,
+    ByteSource,
     BytesView,
     Decode,
     DynString,
@@ -270,4 +271,52 @@ impl<I, U> ArrayView<I, DynArray<U>>
         self.check_index(index)
         decode_array_view_at(self.input, base: self.elems, head_pos: index as u256 * 32)
     }
+}
+
+// A sparse ABI input for the symbolic layout check below. Each read encodes
+// its position and a symbolic payload, making wrong head positions visible.
+struct SymbolicArrayInput {
+    payload: u256,
+}
+
+impl Copy for SymbolicArrayInput {}
+
+impl ByteSource for SymbolicArrayInput {
+    fn size(self) -> u64 { 256 }
+
+    fn word_at(self, _ pos: u256) -> u256 { pos ^ self.payload }
+
+    fn byte_at(self, _ pos: u256) -> u8 { 0 }
+
+    unsafe fn copy_to_memory(self, dest: *u8, src_offset: u256, len: u256) {
+        Sol::decode_error()
+    }
+}
+
+/// For a validated static array, head `index` occupies the `index`-th
+/// 32-byte word after the encoded length, independent of the word payload.
+#[test(sym)]
+fn array_view_symbolic_static_layout() {
+    let tail = core::spec::any<u256>()
+    let count = core::spec::any<usize>()
+    let index = core::spec::any<usize>()
+    let payload = core::spec::any<u256>()
+    // Model a valid, already checked ABI frame in a 256-byte input.
+    // `tail` is the encoded length-word position.
+    core::spec::assume(tail >= 32 && tail <= 128)
+    core::spec::assume(count > 0 && count <= 2)
+    core::spec::assume(index < count)
+
+    let input = SymbolicArrayInput { payload }
+    let view: ArrayView<SymbolicArrayInput, u256> = ArrayView {
+        input,
+        elems: tail + 32,
+        len: count,
+    }
+    let expected_pos = tail + 32 + (index as u256) * 32
+    core::spec::assert(expected_pos + 32 <= input.len())
+    core::spec::assert(view.len() == count)
+    core::spec::assert(view.heads_pos() == tail + 32)
+    core::spec::assert(view.element_pos(index) == expected_pos)
+    core::spec::assert(view.head_word(index) == (expected_pos ^ payload))
 }

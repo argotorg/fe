@@ -9,19 +9,51 @@ use sonatina_ir::{
             AggMake, EnumAssertVariant, EnumExtract, EnumIsVariant, EnumMake, EnumTag, ExtractValue,
         },
         downcast,
-        evm::{EvmInvalid, EvmRevert, EvmStop},
+        evm::{EvmInvalid, EvmRevert, EvmSload, EvmSstore, EvmStop},
     },
     module::FuncRef,
     types::EnumVariantRef,
 };
+
+pub type Trace = Vec<(FuncRef, InstId)>;
+
+#[derive(Clone, Debug)]
+pub struct Replay(Vec<U256>);
+
+impl Replay {
+    pub fn parse(words: &str) -> Result<Self, String> {
+        if words.is_empty() {
+            return Ok(Self(Vec::new()));
+        }
+        words
+            .split(',')
+            .map(|word| {
+                word.strip_prefix("0x")
+                    .filter(|s| {
+                        !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .and_then(|s| U256::from_str_radix(s, 16).ok())
+                    .ok_or_else(|| {
+                        format!("expected a hexadecimal word (0x…) in --replay, got {word:?}")
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self)
+    }
+}
 
 pub enum Outcome {
     Pass,
     Counterexample {
         terminal: String,
         inputs: Vec<(String, String)>,
+        draws: Vec<Trace>,
+        site: Trace,
     },
-    Inconclusive(String),
+    Inconclusive {
+        reason: String,
+        site: Trace,
+    },
 }
 
 #[derive(Clone)]
@@ -141,6 +173,8 @@ impl Frame {
 #[derive(Clone)]
 struct Path {
     query: Query,
+    draws: Vec<Trace>,
+    storage: Vec<(String, String)>,
     frames: Vec<Frame>,
     steps: usize,
 }
@@ -153,13 +187,30 @@ enum Step {
     Failure(String),
 }
 
-pub fn check(module: &Module, entry: FuncRef) -> Outcome {
-    execute(module, entry).unwrap_or_else(Outcome::Inconclusive)
+fn trace(frames: &[Frame]) -> Trace {
+    frames
+        .iter()
+        .filter_map(|frame| {
+            Some((
+                frame.function,
+                *frame.instructions.get(frame.pc.checked_sub(1)?)?,
+            ))
+        })
+        .collect()
 }
 
-fn execute(module: &Module, entry: FuncRef) -> Result<Outcome, String> {
+pub fn check(module: &Module, entry: FuncRef, replay: Option<&Replay>) -> Outcome {
+    execute(module, entry, replay).unwrap_or_else(|reason| Outcome::Inconclusive {
+        reason,
+        site: vec![],
+    })
+}
+
+fn execute(module: &Module, entry: FuncRef, replay: Option<&Replay>) -> Result<Outcome, String> {
     let mut work = vec![Path {
         query: Query::default(),
+        draws: Vec::new(),
+        storage: Vec::new(),
         frames: vec![Frame::new(module, entry, vec![], vec![])?],
         steps: 0,
     }];
@@ -178,7 +229,26 @@ fn execute(module: &Module, entry: FuncRef) -> Result<Outcome, String> {
             let func = path.frames.last().unwrap().function;
             let step = module
                 .func_store
-                .view(func, |f| step(module, f, &mut path))?;
+                .view(func, |f| step(module, f, &mut path, replay));
+            let step = match step {
+                Ok(step) => step,
+                Err(reason) => {
+                    return Ok(Outcome::Inconclusive {
+                        reason,
+                        site: trace(&path.frames),
+                    });
+                }
+            };
+            if matches!(step, Step::Success | Step::Failure(_))
+                && let Some(replay) = replay
+                && replay.0.len() != path.draws.len()
+            {
+                return Err(format!(
+                    "replay consumed {} input words, received {}",
+                    path.draws.len(),
+                    replay.0.len()
+                ));
+            }
             match step {
                 Step::Continue => (),
                 Step::Fork(other) => work.extend(other),
@@ -191,18 +261,30 @@ fn execute(module: &Module, entry: FuncRef) -> Result<Outcome, String> {
                     return Ok(Outcome::Counterexample {
                         terminal,
                         inputs: path.query.witness()?,
+                        draws: path.draws,
+                        site: trace(&path.frames),
                     });
                 }
             }
         }
     }
     if !finished {
-        return Err("assumptions excluded every execution".into());
+        return Err(if replay.is_some() {
+            "replay inputs violate a draw mask or assumption"
+        } else {
+            "assumptions excluded every execution"
+        }
+        .into());
     }
     Ok(Outcome::Pass)
 }
 
-fn step(module: &Module, f: &Function, path: &mut Path) -> Result<Step, String> {
+fn step(
+    module: &Module,
+    f: &Function,
+    path: &mut Path,
+    replay: Option<&Replay>,
+) -> Result<Step, String> {
     let frame = path.frames.last_mut().unwrap();
     let id = *frame
         .instructions
@@ -282,7 +364,19 @@ fn step(module: &Module, f: &Function, path: &mut Path) -> Result<Step, String> 
                     let input = path.query.input(256);
                     path.query
                         .assume(&format!("(= (bvand {input} {}) {input})", mask.word()?));
+                    if let Some(replay) = replay {
+                        let word = replay
+                            .0
+                            .get(path.draws.len())
+                            .ok_or_else(|| format!("missing replay word for {input}"))?;
+                        path.query
+                            .assume(&format!("(= {input} {})", literal(*word, 256)));
+                        if !path.query.feasible()? {
+                            return Ok(Step::Pruned);
+                        }
+                    }
                     frame.bindings.insert(*result, Term::Word(input));
+                    path.draws.push(trace(&path.frames));
                 }
                 ("__fe_spec_assume", [cond], []) => {
                     path.query.assume(&format!("(= {} #b1)", cond.word()?));
@@ -330,6 +424,32 @@ fn step(module: &Module, f: &Function, path: &mut Path) -> Result<Step, String> 
         || downcast::<&Unreachable>(f.inst_set(), inst).is_some()
     {
         return Ok(Step::Failure(inst.as_text().into()));
+    }
+
+    if let Some(store) = downcast::<&EvmSstore>(f.inst_set(), inst) {
+        let key = frame.read(f, *store.key())?.word()?.to_owned();
+        let value = frame.read(f, *store.val())?.word()?.to_owned();
+        path.storage.push((key, value));
+        return Ok(Step::Continue);
+    }
+    if let Some(load) = downcast::<&EvmSload>(f.inst_set(), inst) {
+        let [result] = results else {
+            return Err("storage load result arity".into());
+        };
+        if width(f.dfg.value_ty(*result))? != 256 {
+            return Err("storage load must return a word".into());
+        }
+        let key = frame.read(f, *load.key())?.word()?.to_owned();
+        // Symbolic tests start in a fresh EVM state. Each store then
+        // overrides the previous word at its key, including aliased keys.
+        let mut value = literal(U256::zero(), 256);
+        for (stored_key, stored_value) in &path.storage {
+            value = format!("(ite (= {key} {stored_key}) {stored_value} {value})");
+        }
+        frame
+            .bindings
+            .insert(*result, Term::Word(path.query.define(256, value)));
+        return Ok(Step::Continue);
     }
 
     let get = |v: &ValueId| frame.read(f, *v);
@@ -385,6 +505,57 @@ fn step(module: &Module, f: &Function, path: &mut Path) -> Result<Step, String> 
             format!("(ite (= {wide} ((_ {extend} {bits}) {low})) #b0 #b1)"),
         );
         frame.bindings.insert(*result, Term::Word(low));
+        frame.bindings.insert(*overflow, Term::Word(flag));
+        return Ok(Step::Continue);
+    }
+    // EVM division/remainder return zero for a zero divisor. The checked
+    // forms also report that case so Fe can take its arithmetic failure path.
+    if let InstClassKind::Binary(
+        kind @ (Binary::EvmUdivo | Binary::EvmUmodo | Binary::EvmSdivo | Binary::EvmSmodo),
+    ) = inst.kind()
+    {
+        let operands = inst.collect_values();
+        let [lhs, rhs] = operands.as_slice() else {
+            return Err("checked division arity".into());
+        };
+        let [result, overflow] = results else {
+            return Err("checked division result arity".into());
+        };
+        let bits = width(f.dfg.value_ty(*result))?;
+        let a = get(lhs)?;
+        let b = get(rhs)?;
+        let zero = literal(0.into(), bits);
+        let divisor_is_zero = format!("(= {} {zero})", b.word()?);
+        let op = match kind {
+            Binary::EvmUdivo => "bvudiv",
+            Binary::EvmUmodo => "bvurem",
+            Binary::EvmSdivo => "bvsdiv",
+            Binary::EvmSmodo => "bvsrem",
+            _ => unreachable!(),
+        };
+        let value = path.query.define(
+            bits,
+            format!(
+                "(ite {divisor_is_zero} {zero} ({op} {} {}))",
+                a.word()?,
+                b.word()?
+            ),
+        );
+        let overflow_condition = if kind == Binary::EvmSdivo {
+            let min = format!("(bvshl (_ bv1 {bits}) (_ bv{} {bits}))", bits - 1);
+            let minus_one = format!("(bvnot {zero})");
+            format!(
+                "(or {divisor_is_zero} (and (= {} {min}) (= {} {minus_one})))",
+                a.word()?,
+                b.word()?
+            )
+        } else {
+            divisor_is_zero
+        };
+        let flag = path
+            .query
+            .define(1, format!("(ite {overflow_condition} #b1 #b0)"));
+        frame.bindings.insert(*result, Term::Word(value));
         frame.bindings.insert(*overflow, Term::Word(flag));
         return Ok(Step::Continue);
     }
@@ -477,6 +648,13 @@ fn scalar_expression(
                     "(ite (= {a} {}) #b1 #b0)",
                     literal(0.into(), width(f.dfg.value_ty(operands[0]))?)
                 ),
+                Unary::Clz | Unary::Ctz => {
+                    let source_bits = width(f.dfg.value_ty(operands[0]))?;
+                    if bits != source_bits {
+                        return Err("bit scan result width differs from input".into());
+                    }
+                    zero_count_expression(a, bits, kind == Unary::Clz)
+                }
                 _ => return Err(unsupported()),
             }
         }
@@ -516,6 +694,17 @@ fn scalar_expression(
                 Binary::Sle => ("bvsle", true),
                 Binary::Sgt => ("bvsgt", true),
                 Binary::Sge => ("bvsge", true),
+                Binary::EvmUdiv | Binary::EvmUmod | Binary::EvmSdiv | Binary::EvmSmod => {
+                    let zero = literal(0.into(), bits);
+                    let op = match kind {
+                        Binary::EvmUdiv => "bvudiv",
+                        Binary::EvmUmod => "bvurem",
+                        Binary::EvmSdiv => "bvsdiv",
+                        Binary::EvmSmod => "bvsrem",
+                        _ => unreachable!(),
+                    };
+                    return Ok(format!("(ite (= {b} {zero}) {zero} ({op} {a} {b}))"));
+                }
                 // Sonatina writes the shift amount first. SMT-LIB writes it second.
                 Binary::Shl => return Ok(format!("(bvshl {b} {a})")),
                 Binary::Shr => return Ok(format!("(bvlshr {b} {a})")),
@@ -532,4 +721,23 @@ fn scalar_expression(
         _ => return Err(unsupported()),
     };
     Ok(expr)
+}
+
+fn zero_count_expression(word: &str, bits: u16, leading: bool) -> String {
+    // Each later test wraps the earlier expression. Visit the least
+    // significant bit last for trailing zeros, and the most significant bit
+    // last for leading zeros, so the first set bit in that direction wins.
+    let mut expr = format!("(_ bv{bits} {bits})");
+    for i in 0..bits {
+        let position = if leading { i } else { bits - 1 - i };
+        let count = if leading {
+            bits - 1 - position
+        } else {
+            position
+        };
+        expr = format!(
+            "(ite (= ((_ extract {position} {position}) {word}) #b1) (_ bv{count} {bits}) {expr})"
+        );
+    }
+    expr
 }

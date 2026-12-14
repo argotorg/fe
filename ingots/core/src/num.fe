@@ -928,6 +928,20 @@ pub const fn sign_extend(word: u256, _ mask: u256, _ sign_bit: u256) -> u256 {
     }
 }
 
+#[test(sym)]
+fn sign_extend_u8_matches_integer_oracle() {
+    // A symbolic u8 spans 0..255, with no additional assumptions.
+    let byte = ingot::spec::any<u8>()
+    let word = byte as u256
+    let expected = if word < 128 {
+        word
+    } else {
+        // 2^256 - (256 - word), expressed without overflowing u256.
+        U256_MASK - (255 - word)
+    }
+    ingot::spec::assert(sign_extend(word: word, mask: 0xff, sign_bit: 0x80) == expected)
+}
+
 /// Returns floor(sqrt(x)), i.e. the largest `z` such that `z * z <= x`.
 #[arithmetic(unchecked)]
 pub fn isqrt(_ x: u256) -> u256 {
@@ -2218,3 +2232,112 @@ impl Eq for bool {
     const fn ne(self, _ other: bool) -> bool { __ne_bool(self, other) }
 }
 impl Default for bool { fn default() -> Self { false } }
+
+#[test(sym)]
+fn sign_extend_i128_matches_high_half_oracle() {
+    let bits = ingot::spec::any<u128>() as u256
+    let mask: u256 = 0xffffffffffffffffffffffffffffffff
+    let sign: u256 = 0x80000000000000000000000000000000
+    let expected = if bits & sign == 0 { bits } else { bits | !mask }
+    ingot::spec::assert(sign_extend(word: bits, mask: mask, sign_bit: sign) == expected)
+}
+
+#[test(sym)]
+fn u8_division_remainder_reconstructs_dividend() {
+    let numerator = ingot::spec::any<u8>()
+    let denominator = ingot::spec::any<u8>()
+    ingot::spec::assume(denominator != 0)
+    let quotient = numerator / denominator
+    let remainder = numerator % denominator
+    let reconstructed = (quotient as u16) * (denominator as u16) + (remainder as u16)
+    ingot::spec::assert(reconstructed == numerator as u16)
+    ingot::spec::assert(remainder < denominator)
+}
+
+#[test(sym)]
+fn i8_division_remainder_reconstructs_dividend() {
+    let numerator = ingot::spec::any<i8>()
+    let denominator = ingot::spec::any<i8>()
+    ingot::spec::assume(denominator != 0)
+    ingot::spec::assume(!(numerator == -128 && denominator == -1))
+    let quotient = numerator / denominator
+    let remainder = numerator % denominator
+    let reconstructed = (quotient as i16) * (denominator as i16) + (remainder as i16)
+    ingot::spec::assert(reconstructed == numerator as i16)
+    ingot::spec::assert(remainder == 0 || (remainder < 0) == (numerator < 0))
+}
+
+#[test(sym)]
+fn checked_u8_division_is_none_exactly_for_zero_divisor() {
+    let numerator = ingot::spec::any<u8>()
+    let denominator = ingot::spec::any<u8>()
+    ingot::spec::assert(
+        numerator.checked_div(denominator).is_none() == (denominator == 0),
+    )
+}
+
+#[test(sym)]
+fn checked_i8_division_is_none_exactly_for_zero_or_overflow() {
+    let numerator = ingot::spec::any<i8>()
+    let denominator = ingot::spec::any<i8>()
+    let exceptional = denominator == 0 || (numerator == -128 && denominator == -1)
+    ingot::spec::assert(
+        numerator.checked_div(denominator).is_none() == exceptional,
+    )
+}
+
+#[test(sym)]
+fn checked_i8_remainder_is_none_exactly_for_zero_divisor() {
+    let numerator = ingot::spec::any<i8>()
+    let denominator = ingot::spec::any<i8>()
+    ingot::spec::assert(
+        numerator.checked_rem(denominator).is_none() == (denominator == 0),
+    )
+}
+
+#[test(sym)]
+fn every_u8_leading_and_trailing_zero_count() {
+    let value = ingot::spec::any<u8>()
+    let leading = if value == 0 {
+        8
+    } else if value >= 128 {
+        0
+    } else if value >= 64 {
+        1
+    } else if value >= 32 {
+        2
+    } else if value >= 16 {
+        3
+    } else if value >= 8 {
+        4
+    } else if value >= 4 {
+        5
+    } else if value >= 2 { 6 } else { 7 }
+    let trailing = if value == 0 {
+        8
+    } else if value & 1 != 0 {
+        0
+    } else if value & 2 != 0 {
+        1
+    } else if value & 4 != 0 {
+        2
+    } else if value & 8 != 0 {
+        3
+    } else if value & 16 != 0 {
+        4
+    } else if value & 32 != 0 {
+        5
+    } else if value & 64 != 0 { 6 } else { 7 }
+    ingot::spec::assert(leading_zeros(value) == leading)
+    ingot::spec::assert(trailing_zeros(value) == trailing)
+}
+
+#[test(sym)]
+fn every_one_hot_u256_bit_scan_position() {
+    let index = ingot::spec::any<u8>() as u256
+    let one_hot: u256 = 1 << index
+    ingot::spec::assert(leading_zeros(one_hot) == 255 - index)
+    ingot::spec::assert(trailing_zeros(one_hot) == index)
+    ingot::spec::assert(leading_zeros(0 as u256) == 256)
+    ingot::spec::assert(trailing_zeros(0 as u256) == 256)
+}

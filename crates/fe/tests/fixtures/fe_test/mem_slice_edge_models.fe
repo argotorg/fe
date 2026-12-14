@@ -1,0 +1,76 @@
+// Model typed overlapping slice copies and destruction when only a sub-slice
+// is zeroed. Existing byte-copy tests do not exercise these API paths.
+use core::mem::drop
+use core::ptr::{self, MemArray, MemSlice}
+
+fn initial(_ index: usize) -> u16 {
+    (index * 173 + 29).downcast_truncate()
+}
+
+#[test]
+fn typed_slice_copy_from_matches_snapshot_at_word_edges() {
+    var values = MemArray<u16>::new_zeroed(40)
+    for source in [0 as usize, 1, 15, 16, 17, 30] {
+        for dest in [0 as usize, 1, 15, 16, 17, 30] {
+            for count in [0 as usize, 1, 3, 9] {
+                if source + count <= 40 && dest + count <= 40 {
+                    for i in 0 .. 40 {
+                        values[i] = initial(i)
+                    }
+                    // Both views deliberately alias the same live allocation.
+                    let from = unsafe {
+                        MemSlice<u16>::from_raw_parts(
+                            ptr: ptr::offset(values.ptr(), source),
+                            len: count,
+                        )
+                    }
+                    let into = unsafe {
+                        mut MemSlice<u16>::from_raw_parts(
+                            ptr: ptr::offset(values.ptr(), dest),
+                            len: count,
+                        )
+                    }
+                    into.copy_from(from)
+                    for i in 0 .. 40 {
+                        let prior = if i >= dest && i < dest + count {
+                            source + i - dest
+                        } else {
+                            i
+                        }
+                        assert!(values[i] == initial(prior))
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Tracked { id: usize, drops: *u256 }
+
+impl core::ops::Drop for Tracked {
+    fn drop(own self) {
+        if self.drops as usize != 0 {
+            unsafe {
+                *ptr::offset(self.drops, self.id) += 1
+            }
+        }
+    }
+}
+
+#[test]
+fn zeroing_middle_slice_drops_only_replaced_elements_once() {
+    let counters = MemArray<u256>::new_zeroed(72)
+    let drops = counters.ptr()
+    var values = MemArray::from_fn(70, |i| Tracked { id: i + 1, drops })
+    values.as_slice().slice(offset: 31, len: 3).zero()
+    for i in 0 .. 70 {
+        let expected: u256 = if i >= 31 && i < 34 { 1 } else { 0 }
+        assert!(unsafe { *ptr::offset(drops, i + 1) } == expected)
+        assert!(values[i].id == if i >= 31 && i < 34 { 0 } else { i + 1 })
+    }
+    values[31] = Tracked { id: 71, drops }
+    drop(values)
+    for i in 1 .. 72 {
+        assert!(unsafe { *ptr::offset(drops, i) } == 1)
+    }
+}

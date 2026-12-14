@@ -1,7 +1,7 @@
-use super::effects::{Address, RawStorage, storage_at}
+use super::effects::{Address, Evm, RawStorage, storage_at}
 use super::layout::mapping_slot
 use ingot::evm::ops::mstore
-use core::num::IntWord
+use core::num::{IntDowncast, IntWord}
 use core::ptr
 use core::marker::{Clearable, Pinned, Storage}
 use core::ops::{Location, StateIndex, clear_storage}
@@ -114,8 +114,28 @@ impl StorageKey for i8 {
     }
 
     unsafe fn write_key(ptr: *u8, self) {
-        u256::write_key(ptr: ptr, IntWord::to_word(self))
+        u256::write_key(ptr: ptr, i8_key_word(self))
     }
+}
+
+// The word written for an i8 mapping key, before it is followed by the salt.
+fn i8_key_word(_ key: i8) -> u256 {
+    IntWord::to_word(key)
+}
+
+/// The first word of an int8 mapping preimage sign-extends its symbolic key.
+#[test(sym)]
+fn i8_mapping_key_word_sign_extends() {
+    let key = core::spec::any<i8>()
+    core::spec::assert(key.encoded_len() == 32)
+    let byte: u8 = key.downcast_truncate()
+    let low = byte as u256
+    let expected = if key < 0 {
+        u256::max() - (255 - low)
+    } else {
+        low
+    }
+    core::spec::assert(i8_key_word(key) == expected)
 }
 
 impl StorageKey for i16 {
@@ -366,5 +386,56 @@ where A: StorageKey,
         D::write_key(ptr: ptr::offset_bytes(ptr, (a_len + b_len + c_len).downcast_unchecked()), self.3)
         E::write_key(ptr: ptr::offset_bytes(ptr, (a_len + b_len + c_len + d_len).downcast_unchecked()), self.4)
         F::write_key(ptr: ptr::offset_bytes(ptr, (a_len + b_len + c_len + d_len + e_len).downcast_unchecked()), self.5)
+    }
+}
+
+/// A reference array checks repeated writes and removals through the public
+/// map API while an adjacent map keeps its own values.
+#[test]
+fn u8_key_operations_match_array_model() uses (evm: mut Evm) {
+    with (RawStorage = evm) {
+        let neighbor = unsafe {
+            mut StorageMap<u8, u256>::at(84)
+        }
+        neighbor.set(key: 3, value: 0xfeed)
+    }
+    with (RawStorage = evm) {
+        let map = unsafe {
+            mut StorageMap<u8, u256>::at(83)
+        }
+        var expected: [u256; 8] = [0; 8]
+        var draw: u256 = 17
+        var step: usize = 0
+        while step < 96 {
+            draw = (draw * 73 + 19) % 997
+            let key: u8 = (draw % 8).downcast_unchecked()
+            let index = key as usize
+            if draw % 5 == 0 {
+                map.remove(key)
+                expected[index] = 0
+            } else {
+                let value = (draw * 31 + step as u256) % 65536
+                map.set(key: key, value: value)
+                expected[index] = value
+            }
+            var i: usize = 0
+            while i < 8 {
+                core::assert(map.get(i.downcast_unchecked()) == expected[i])
+                i += 1
+            }
+            step += 1
+        }
+    }
+    with (RawStorage = evm) {
+        let neighbor = unsafe {
+            mut StorageMap<u8, u256>::at(84)
+        }
+        var i: usize = 0
+        while i < 8 {
+            core::assert(
+                neighbor.get(i.downcast_unchecked()) == if i == 3 { 0xfeed } else { 0 },
+            )
+            i += 1
+        }
     }
 }

@@ -79,6 +79,26 @@ pub fn hash_pair_sorted(_ a: u256, _ b: u256) -> u256 {
     }
 }
 
+/// Sorting the children gives the same parent in either argument order.
+#[test(lean)]
+fn hash_pair_sorted_commutes() {
+    let a = core::spec::any<u256>()
+    let b = core::spec::any<u256>()
+    core::spec::assert(hash_pair_sorted(a, b) == hash_pair_sorted(b, a))
+}
+
+/// The pair hash uses the ascending two-word preimage, including equal words.
+#[test(lean)]
+fn hash_pair_sorted_matches_ordered_preimage() {
+    let a = core::spec::any<u256>()
+    let b = core::spec::any<u256>()
+    let low = if a <= b { a } else { b }
+    let high = if a <= b { b } else { a }
+    core::spec::assert(
+        hash_pair_sorted(a, b) == super::crypto::keccak_words([low, high]),
+    )
+}
+
 /// The root implied by `leaf` and a sorted-pair `proof`:
 /// `node = hash_pair_sorted(node, proof[i])` for each node in order,
 /// starting from `leaf`. An empty proof yields `leaf` itself.

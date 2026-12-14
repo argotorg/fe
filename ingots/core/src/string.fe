@@ -130,3 +130,32 @@ impl<const N: usize> Eq<String<N>> for MemBuffer {
         self.span() == other
     }
 }
+
+fn keeps_prefix(_ a: u8, _ b: u8) -> bool {
+    let left = (a as u256) as String<1>
+    let right = (b as u256) as String<1>
+    let clipped = concat<1, 1, 1>(left, right)
+    (clipped as u256) == (if a == 0 { b } else { a } as u256)
+}
+
+#[test(lean)]
+fn concat_keeps_prefix() {
+    ingot::spec::assert(keeps_prefix(ingot::spec::any<u8>(), ingot::spec::any<u8>()))
+}
+
+#[test(lean)]
+fn concat_two_bytes_matches_packed_layout() {
+    let a = ingot::spec::any<u8>()
+    let b = ingot::spec::any<u8>()
+    let left = (a as u256) as String<1>
+    let right = (b as u256) as String<1>
+    let actual = concat<1, 1, 2>(left, right) as u256
+    let expected = if a == 0 {
+        b as u256
+    } else if b == 0 {
+        a as u256
+    } else {
+        ((a as u256) << 8) | (b as u256)
+    }
+    ingot::spec::assert(actual == expected)
+}

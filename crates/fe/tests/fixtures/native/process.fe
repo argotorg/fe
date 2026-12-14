@@ -2,7 +2,7 @@ use core::{MemBuffer, MemVec}
 use std::env::Args
 use std::fs::Fs
 use std::io::{Display, Error, ErrorKind, Stdout}
-use std::process::{Child, Command, Input, Output, Redirect, Spawn}
+use std::process::{Child, Command, Input, Output, Redirect, Spawn, Status}
 use std::time::{Clock, Duration}
 
 // Runs each `std::process` case and prints what it observed. The first
@@ -84,6 +84,14 @@ pub fn main() -> i32 uses (out: mut Stdout, args: Args, fs: Fs, proc: mut Spawn,
         Result::Ok(_) => {}
         Result::Err(error) => failed("wait past deadlines", error),
     }
+    match wait_any_recovers_after_one_child_times_out() {
+        Result::Ok(_) => {},
+        Result::Err(error) => failed("wait_any recovery", error),
+    }
+    match wait_any_handles_closed_input_while_other_streams() {
+        Result::Ok(_) => {},
+        Result::Err(error) => failed("wait_any closed input", error),
+    }
     // A program the child started never stops writing to its pipe.
     let writer_start = clock.instant()
     match proc.output(sh("yes & sleep 5").stdout(Redirect::Capture).stderr(Redirect::Null).timeout(Duration::from_millis(50))) {
@@ -120,6 +128,93 @@ fn wait_past_deadlines() -> Result<Error, ()> uses (out: mut Stdout, proc: mut S
     proc.output(Command::new("sleep").arg("1"))?
     show("exited before the wait", proc.wait(exited))
     show("killed by the wait", proc.wait(running))
+    Result::Ok(())
+}
+
+// A deadline must not lose another child's queued input or captured output.
+// The second child starts reading only after the first child's timeout.
+fn wait_any_recovers_after_one_child_times_out() -> Result<Error, ()>
+uses (proc: mut Spawn)
+{
+    var input = MemBuffer::empty()
+    for i in 0 .. 131072 {
+        input.push((i % 251).downcast_unchecked())
+    }
+    let expected = MemBuffer::from_span(input.span())
+    var running: MemVec<Child> = MemVec::new()
+    running
+        .push(
+            proc.spawn(
+                sh("printf head; sleep 2; printf tail")
+                    .stdout(Redirect::Capture)
+                    .timeout(Duration::from_millis(500)),
+            )?,
+        )
+    running
+        .push(
+            proc.spawn(
+                sh("sleep 1; cat")
+                    .stdin(Input::Bytes(input))
+                    .stdout(Redirect::Capture)
+                    .timeout(Duration::from_secs(3)),
+            )?,
+        )
+    core::assert(proc.wait_any(running.as_slice())? == 0)
+    let timed = proc.wait(running.swap_remove(0))?
+    match timed.status {
+        Status::TimedOut => {},
+        _ => core::assert(false),
+    }
+    core::assert(timed.stdout.span() == "head")
+    core::assert(proc.wait_any(running.as_slice())? == 0)
+    let other = proc.wait(running.swap_remove(0))?
+    core::assert(other.status.success())
+    core::assert(other.stdout.span() == expected.span())
+    Result::Ok(())
+}
+
+// An early exit closes one input pipe while another child echoes a larger
+// input. Waiting for either completion must keep serving the other child.
+fn wait_any_handles_closed_input_while_other_streams() -> Result<Error, ()>
+uses (proc: mut Spawn)
+{
+    var bytes = MemBuffer::empty()
+    for i in 0 .. 131072 {
+        bytes.push((i % 251).downcast_unchecked())
+    }
+    let expected = MemBuffer::from_span(bytes.span())
+    var running: MemVec<Child> = MemVec::new()
+    running
+        .push(
+            proc.spawn(
+                Command::new("true")
+                    .stdin(Input::Bytes(MemBuffer::from_span(bytes.span())))
+                    .timeout(Duration::from_secs(3)),
+            )?,
+        )
+    running
+        .push(
+            proc.spawn(
+                Command::new("cat")
+                    .stdin(Input::Bytes(bytes))
+                    .stdout(Redirect::Capture)
+                    .timeout(Duration::from_secs(3)),
+            )?,
+        )
+    let first_index = proc.wait_any(running.as_slice())?
+    let first = proc.wait(running.swap_remove(first_index))?
+    let second = proc.wait(running.swap_remove(0))?
+    if first_index == 0 {
+        core::assert(first.status.success() && first.stdout.is_empty())
+        core::assert(
+            second.status.success() && second.stdout.span() == expected.span(),
+        )
+    } else {
+        core::assert(
+            first.status.success() && first.stdout.span() == expected.span(),
+        )
+        core::assert(second.status.success() && second.stdout.is_empty())
+    }
     Result::Ok(())
 }
 

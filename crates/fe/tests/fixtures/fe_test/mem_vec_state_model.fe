@@ -1,0 +1,109 @@
+use core::mem::drop
+use core::ptr::{self, MemVec}
+
+struct Tracked { id: usize, drops: *u256 }
+
+impl core::ops::Drop for Tracked {
+    fn drop(own self) {
+        unsafe {
+            *ptr::offset(self.drops, self.id) += 1
+        }
+    }
+}
+
+fn make(id: usize, drops: *u256) -> Tracked {
+    Tracked { id, drops }
+}
+
+fn drop_count(drops: *u256, id: usize) -> u256 {
+    unsafe {
+        *ptr::offset(drops, id)
+    }
+}
+
+// Each operation is mirrored by an array of IDs and a separate count of
+// destroyed values. This checks ordering and ownership after every mutation.
+#[test]
+fn owned_vec_operations_match_array_and_drop_model() {
+    let counts = core::ptr::MemArray<u256>::new_zeroed(128)
+    let drops = counts.ptr()
+    var values = MemVec<Tracked>::with_capacity(1)
+    var expected: [usize; 128] = [0; 128]
+    var alive: [bool; 128] = [false; 128]
+    var len: usize = 0
+    var created: usize = 0
+    var draw: usize = 37
+
+    for step in 0 .. 96 {
+        draw = (draw * 61 + 29) % 997
+        let operation = (draw + step) % 8
+        if operation == 0 || len == 0 {
+            created += 1
+            values.push(make(id: created, drops))
+            expected[len] = created
+            alive[created] = true
+            len += 1
+        } else if operation == 1 {
+            let index = draw % len
+            alive[expected[index]] = false
+            created += 1
+            values.set(index, make(id: created, drops))
+            expected[index] = created
+            alive[created] = true
+        } else if operation == 2 {
+            let index = draw % len
+            created += 1
+            let old = values.replace(index, make(id: created, drops))
+            assert!(old.id == expected[index])
+            alive[expected[index]] = false
+            expected[index] = created
+            alive[created] = true
+            drop(old)
+        } else if operation == 3 {
+            let index = draw % len
+            let old = values.swap_remove(index)
+            assert!(old.id == expected[index])
+            alive[expected[index]] = false
+            expected[index] = expected[len - 1]
+            len -= 1
+            drop(old)
+        } else if operation == 4 {
+            let old = values.pop().unwrap()
+            assert!(old.id == expected[len - 1])
+            alive[expected[len - 1]] = false
+            len -= 1
+            drop(old)
+        } else if operation == 5 {
+            let i = draw % len
+            let j = (draw / 7) % len
+            values.swap(i, j)
+            let old = expected[i]
+            expected[i] = expected[j]
+            expected[j] = old
+        } else if operation == 6 {
+            let target = draw % (len + 1)
+            for i in target .. len {
+                alive[expected[i]] = false
+            }
+            values.truncate(target)
+            len = target
+        } else {
+            let previous_capacity = values.capacity()
+            assert!(values.try_reserve(3))
+            assert!(values.capacity() >= len + 3)
+            assert!(values.capacity() >= previous_capacity)
+        }
+        assert!(values.len() == len)
+        for i in 0 .. len {
+            assert!(values[i].id == expected[i])
+        }
+        for id in 1 .. created + 1 {
+            let expected_drops: u256 = if alive[id] { 0 } else { 1 }
+            assert!(drop_count(drops, id) == expected_drops)
+        }
+    }
+    drop(values)
+    for id in 1 .. created + 1 {
+        assert!(drop_count(drops, id) == 1)
+    }
+}

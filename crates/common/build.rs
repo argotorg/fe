@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-fn hash_tree(path: &Path, hash: &mut DefaultHasher) {
+fn hash_tree(path: &Path, proofs: &Path, hash: &mut DefaultHasher) {
     path.hash(hash);
     if path.is_dir() {
         let mut entries = fs::read_dir(path)
@@ -14,7 +14,9 @@ fn hash_tree(path: &Path, hash: &mut DefaultHasher) {
             .collect::<Vec<_>>();
         entries.sort();
         for entry in entries {
-            hash_tree(&entry, hash);
+            if entry != proofs {
+                hash_tree(&entry, proofs, hash);
+            }
         }
     } else {
         fs::read(path)
@@ -29,7 +31,8 @@ fn main() {
         // Include directory membership: a newly added embedded file is absent
         // from the previous expansion's include_bytes dependency list.
         println!("cargo:rerun-if-changed={directory}");
-        hash_tree(Path::new(directory), &mut hash);
+        let root = Path::new(directory);
+        hash_tree(root, &root.join("proofs"), &mut hash);
     }
     // Make source membership/content an explicit rustc environment dependency
     // as well, so compiler caches cannot reuse an older macro expansion.

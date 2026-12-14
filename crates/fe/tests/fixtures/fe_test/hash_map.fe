@@ -555,3 +555,82 @@ fn agrees_with_a_reference() {
     }
     assert!(seen == len)
 }
+
+#[test]
+fn reserve_compacts_tombstones_without_losing_colliding_keys() {
+    let seed = colliding_seed()
+    var map = HashMap<Colliding, u256>::with_capacity(14)
+    var i: u256 = 0
+    while i < 14 {
+        assert!(map.insert(colliding(i, seed), i + 100).is_none())
+        i += 1
+    }
+    assert!(map.capacity() == 14)
+    i = 0
+    while i < 10 {
+        assert!(map.remove(colliding(i, seed)).is_some())
+        i += 1
+    }
+    assert!(map.len() == 4 && map.capacity() == 4)
+    assert!(map.try_reserve(3))
+    // Seven requested live entries fit the original 16 slots. The reserve
+    // must discard tombstones instead of growing and retain all survivors.
+    assert!(map.capacity() == 14)
+    i = 0
+    while i < 10 {
+        assert!(!map.contains_key(colliding(i, seed)))
+        i += 1
+    }
+    while i < 14 {
+        assert!(map[colliding(i, seed)] == i + 100)
+        i += 1
+    }
+    assert!(!map.try_reserve(usize::max()))
+    assert!(map.len() == 4 && map.capacity() == 14)
+    i = 14
+    while i < 17 {
+        assert!(map.insert(colliding(i, seed), i + 100).is_none())
+        i += 1
+    }
+    assert!(map.len() == 7 && map.capacity() == 14)
+}
+
+#[test]
+fn zero_sized_keys_and_values_survive_updates_and_removal() {
+    var one = HashMap<(), u256>::new()
+    assert!(one.insert((), 17).is_none())
+    match one.insert((), 23) {
+        Option::Some(old) => assert!(old == 17),
+        Option::None => assert!(false),
+    }
+    assert!(one.len() == 1 && one[()] == 23)
+    match one.remove(()) {
+        Option::Some(value) => assert!(value == 23),
+        Option::None => assert!(false),
+    }
+    assert!(one.is_empty())
+
+    var unit_values = HashMap<u8, ()>::new()
+    assert!(unit_values.insert(4, ()).is_none())
+    assert!(unit_values.insert(5, ()).is_none())
+    assert!(unit_values.insert(4, ()).is_some())
+    assert!(unit_values.len() == 2)
+    assert!(unit_values.remove(5).is_some())
+    assert!(
+        unit_values.contains_key(4) && !unit_values.contains_key(5),
+    )
+    unit_values.clear()
+    assert!(unit_values.is_empty())
+}
+
+#[test(should_revert, panic = 0x41)]
+fn with_impossible_capacity_panics_out_of_memory() {
+    let _ = HashMap<u8, u8>::with_capacity(usize::max())
+}
+
+#[test(should_revert, panic = 0x41)]
+fn reserving_impossible_additional_capacity_panics_out_of_memory() {
+    var map = HashMap<u8, u8>::new()
+    map.insert(1, 2)
+    map.reserve(usize::max())
+}

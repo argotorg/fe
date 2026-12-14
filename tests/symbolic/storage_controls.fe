@@ -1,0 +1,17 @@
+use core::spec::{any, assert}
+use std::evm::{Evm, RawStorage}
+
+#[test(sym)]
+fn storage_alias_requires_last_write() uses (evm: mut Evm) {
+    let first_slot = any<u8>() as u256
+    let second_slot = any<u8>() as u256
+    let first_value = any<u8>() as u256
+    let second_value = any<u8>() as u256
+    unsafe {
+        evm.sstore(slot: first_slot, value: first_value)
+    }
+    unsafe {
+        evm.sstore(slot: second_slot, value: second_value)
+    }
+    assert(unsafe { evm.sload(first_slot) } == first_value)
+}

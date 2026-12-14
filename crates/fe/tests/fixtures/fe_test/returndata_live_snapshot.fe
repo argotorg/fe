@@ -1,0 +1,82 @@
+// ReturnData is a live view of the EVM's current return buffer. A Bytes
+// copied from it must retain the earlier payload after another external call.
+use core::ptr::MemBuffer
+use std::evm::{Evm, RawOps, ReturnData}
+
+msg FirstMsg {
+    #[selector = 0x01000001]
+    First,
+}
+
+msg SecondMsg {
+    #[selector = 0x01000002]
+    Second,
+}
+
+pub contract FirstPayload {
+    recv FirstMsg {
+        First {} uses (raw: mut RawOps) {
+            var data = MemBuffer::new(33)
+            for i in 0 .. 33 {
+                data[i] = (i + 1).downcast_truncate()
+            }
+            raw.return_data(data: data.span())
+        }
+    }
+}
+
+pub contract SecondPayload {
+    recv SecondMsg {
+        Second {} uses (raw: mut RawOps) {
+            var data = MemBuffer::new(40)
+            for i in 0 .. 40 {
+                data[i] = (0xa0 + i).downcast_truncate()
+            }
+            raw.return_data(data: data.span())
+        }
+    }
+}
+
+#[test]
+fn held_returndata_view_changes_but_copied_bytes_do_not() uses (evm: mut Evm) {
+    // Deploy first: creation also changes the EVM return buffer.
+    let first = evm.create2<FirstPayload>(value: Wei::zero(), args: (), salt: 1)
+    let second = evm.create2<SecondPayload>(value: Wei::zero(), args: (), salt: 2)
+
+    let live = ReturnData::with_base(5)
+    let whole = ReturnData::new()
+    let first_outcome = evm
+        .try_call(
+            addr: first,
+            gas: 200000,
+            value: Wei::zero(),
+            message: FirstMsg::First {},
+        )
+    assert!(first_outcome.success())
+    assert!(whole.len() == 33 && live.len() == 28)
+    let snapshot = live.to_bytes()
+    assert!(snapshot.len() == 28)
+    for i in 0 .. 28 {
+        assert!(snapshot.byte_at(i) == (i + 6).downcast_truncate())
+    }
+
+    let second_outcome = evm
+        .try_call(
+            addr: second,
+            gas: 200000,
+            value: Wei::zero(),
+            message: SecondMsg::Second {},
+        )
+    assert!(second_outcome.success())
+    assert!(whole.len() == 40 && live.len() == 35)
+    for i in 0 .. 35 {
+        assert!(live.byte_at(i as u256) == (0xa5 + i).downcast_truncate())
+    }
+    // This saved copy still contains the first call's bytes, including its
+    // partial final word, while the same held view reads the second call.
+    assert!(snapshot.len() == 28)
+    for i in 0 .. 28 {
+        assert!(snapshot.byte_at(i) == (i + 6).downcast_truncate())
+    }
+    assert!(live.word_at(32) == (0xc5c6c7 as u256) << 232)
+}

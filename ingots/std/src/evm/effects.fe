@@ -73,6 +73,77 @@ impl Address {
     }
 }
 
+#[test(sym)]
+fn address_truncation_keeps_only_low_160_bits() {
+    let word = core::spec::any<u256>()
+    let address = Address::from_word_truncate(word)
+    core::spec::assert(address.word() == (word & 0xffffffffffffffffffffffffffffffffffffffff))
+    core::spec::assert(address.word() >> 160 == 0)
+}
+
+#[test(sym)]
+fn raw_storage_writes_follow_symbolic_slot_aliases() uses (evm: mut Evm) {
+    let first_slot = core::spec::any<u8>() as u256
+    let second_slot = core::spec::any<u8>() as u256
+    let first_value = core::spec::any<u256>()
+    let second_value = core::spec::any<u256>()
+    with (RawStorage = evm) {
+        unsafe {
+            ops::sstore(slot: first_slot, value: first_value)
+        }
+        unsafe {
+            ops::sstore(slot: second_slot, value: second_value)
+        }
+        let expected = if first_slot == second_slot {
+            second_value
+        } else {
+            first_value
+        }
+        let observed = unsafe {
+            ops::sload(first_slot)
+        }
+        core::spec::assert(observed == expected)
+        core::spec::assert(unsafe { ops::sload(second_slot) } == second_value)
+    }
+}
+
+#[test(sym)]
+fn raw_storage_tracks_branch_local_writes() uses (evm: mut Evm) {
+    let choose_first = core::spec::any<bool>()
+    let slot = core::spec::any<u8>() as u256
+    with (RawStorage = evm) {
+        if choose_first {
+            unsafe {
+                ops::sstore(slot: slot, value: 111)
+            }
+        } else {
+            unsafe {
+                ops::sstore(slot: slot, value: 222)
+            }
+        }
+        let expected = if choose_first { 111 } else { 222 }
+        core::spec::assert(unsafe { ops::sload(slot) } == expected)
+    }
+}
+
+#[test(sym)]
+fn raw_storage_writes_preserve_other_slot() uses (evm: mut Evm) {
+    let changed_slot = core::spec::any<u8>() as u256
+    let other_slot = core::spec::any<u8>() as u256
+    core::spec::assume(changed_slot != other_slot)
+    let initial = core::spec::any<u256>()
+    let value = core::spec::any<u256>()
+    with (RawStorage = evm) {
+        unsafe {
+            ops::sstore(slot: other_slot, value: initial)
+        }
+        unsafe {
+            ops::sstore(slot: changed_slot, value: value)
+        }
+        core::spec::assert(unsafe { ops::sload(other_slot) } == initial)
+    }
+}
+
 impl core::ops::Eq for Address {
     const fn eq(self, _ other: Address) -> bool {
         self.inner == other.inner

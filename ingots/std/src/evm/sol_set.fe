@@ -21,7 +21,7 @@ use core::iter::{Bidirectional, Collection}
 use core::ops::{WrappingAdd, WrappingSub}
 use core::ptr
 use ingot::abi::{Sol, StaticAbiElement}
-use super::effects::{RawStorage, storage_at}
+use super::effects::{Address, Evm, RawStorage, storage_at}
 use super::sol_array::SolArray
 use super::sol_slot::{SolPacked, field_mask}
 use super::storage_map::StorageMap
@@ -31,6 +31,40 @@ use super::storage_map::StorageMap
 pub struct SolEnumerableSet<T> {
     values: SolArray<u256>,
     positions: StorageMap<u256, u256>,
+}
+
+// All three membership operations must use the same canonical mapping key.
+fn set_key<T: SolPacked>(_ value: own T) -> u256 {
+    value.to_set_word()
+}
+
+/// Address keys keep exactly the low 160 bits. Equal symbolic addresses
+/// therefore resolve to the same positions entry.
+#[test(sym)]
+fn address_set_keys_are_canonical() {
+    let x = core::spec::any<u256>()
+    let y = core::spec::any<u256>()
+    let a = Address::from_word_truncate(x)
+    let b = Address::from_word_truncate(y)
+    let mask: u256 = 0xffffffffffffffffffffffffffffffffffffffff
+    core::spec::assert(set_key(a) == (x & mask))
+    core::spec::assert((set_key(a) == set_key(b)) == ((x & mask) == (y & mask)))
+}
+
+/// Solidity's signed set keys occupy the whole word, including the sign
+/// extension above the low byte used for packed storage.
+#[test(sym)]
+fn i8_set_key_keeps_full_signed_word() {
+    let value = core::spec::any<i8>()
+    let byte: u8 = value.downcast_unchecked()
+    let low: u256 = byte as u256
+    let expected = if low < 128 {
+        low
+    } else {
+        // 2^256 - (256 - low), expressed without overflowing u256.
+        u256::max() - (255 - low)
+    }
+    core::spec::assert(set_key(value) == expected)
 }
 
 // A loop visits the elements in the set's internal order, like `get`.
@@ -84,7 +118,7 @@ impl<T: SolPacked> SolEnumerableSet<T> {
 
     /// Whether `value` is in the set.
     pub fn contains(self, _ value: own T) -> bool {
-        self.positions[value.to_set_word()] != 0
+        self.positions[set_key(value)] != 0
     }
 
     /// The element at `index` in the set's internal order, like OZ's `at`.
@@ -123,7 +157,7 @@ impl<T: SolPacked> SolEnumerableSet<T> {
 
     /// Adds `value`; returns false if it was already present.
     pub fn add(mut self, _ value: own T) -> bool {
-        let word = value.to_set_word()
+        let word = set_key(value)
         if self.positions[word] != 0 {
             return false
         }
@@ -135,7 +169,7 @@ impl<T: SolPacked> SolEnumerableSet<T> {
     /// Removes `value` by moving the last element into its place and
     /// popping the array, like OZ; returns false if it was absent.
     pub fn remove(mut self, _ value: own T) -> bool {
-        let word = value.to_set_word()
+        let word = set_key(value)
         let position = self.positions[word]
         if position == 0 {
             return false
@@ -162,5 +196,77 @@ impl<T: SolPacked> SolEnumerableSet<T> {
             i += 1
         }
         self.values.clear()
+    }
+}
+
+/// A small independent array model checks membership and iteration order
+/// through repeated additions, removals, clearing, and reuse.
+/// The fixed sequence includes duplicate adds, present and absent removes,
+/// seven non-last removals, and twelve clears of nonempty sets.
+#[test]
+fn operation_sequence_matches_array_model() uses (evm: mut Evm) {
+    with (RawStorage = evm) {
+        let set = unsafe {
+            mut SolEnumerableSet<u256>::at(73)
+        }
+        var model: [u256; 8] = [0; 8]
+        var model_len: usize = 0
+        var step: usize = 0
+        var draw: u256 = 1
+        while step < 116 {
+            draw = (draw * 5 + 3) % 256
+            let value = draw % 8 + 1
+            let op = (draw / 8) % 7
+            if op == 0 && step > 0 {
+                set.clear()
+                model_len = 0
+            } else {
+                var pos: usize = 0
+                while pos < model_len && model[pos] != value {
+                    pos += 1
+                }
+                let found = pos < model_len
+                if op == 1 || op == 4 || op == 6 {
+                    core::assert(set.add(value) == !found)
+                    if !found {
+                        model[model_len] = value
+                        model_len += 1
+                    }
+                } else {
+                    core::assert(set.remove(value) == found)
+                    if found {
+                        model[pos] = model[model_len - 1]
+                        model_len -= 1
+                    }
+                }
+            }
+            core::assert(set.len() == model_len as u256)
+            var candidate: u256 = 1
+            while candidate <= 8 {
+                var present = false
+                var i: usize = 0
+                while i < model_len {
+                    if model[i] == candidate {
+                        present = true
+                    }
+                    i += 1
+                }
+                core::assert(set.contains(candidate) == present)
+                candidate += 1
+            }
+            var i: usize = 0
+            while i < model_len {
+                core::assert(set.get(i as u256) == model[i])
+                i += 1
+            }
+            step += 1
+        }
+        let values = set.values()
+        core::assert(values.len() == model_len)
+        var i: usize = 0
+        while i < model_len {
+            core::assert(values.get(i) == model[i])
+            i += 1
+        }
     }
 }

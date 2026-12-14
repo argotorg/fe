@@ -60,6 +60,7 @@ pub fn main() -> i32 uses (out: mut Stdout, net: mut Net, clock: Clock, sig: mut
     report("hangup", hangup())
     report("refused", refused())
     report("stale interest", stale_interest())
+    report("slot reuse", slot_reuse())
     report("half close", half_close())
     report("raw source", raw_source())
     println!("done")
@@ -328,6 +329,44 @@ fn stale_interest() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
         as_a = as_a || events.get(i).token() == a
     }
     println!("stale interest: the new source's event: ", as_b, ", as the replaced one's: ", as_a)
+    Result::Ok(())
+}
+
+// Removing a source frees its slot, but the generation in its token must
+// prevent the next source in that slot from being reached through the old one.
+fn slot_reuse() -> Result<Error, ()> uses (net: mut Net) {
+    var poller: Poller<UdpSocket> = Poller::new()?
+    var sender = net.bind_udp(loopback())?
+    let old = poller.add(net.bind_udp(loopback())?, Interest::READABLE)?
+    core::mem::drop(poller.remove(old).unwrap())
+
+    let new_socket = net.bind_udp(loopback())?
+    let new_addr = new_socket.local_addr()?
+    let fresh = poller.add(new_socket, Interest::READABLE)?
+    core::assert(old != fresh)
+    core::assert(poller.get(old).is_none())
+    core::assert(poller.remove(old).is_none())
+    match poller.set_interest(old, Interest::WRITABLE) {
+        Result::Err(error) => match error.kind() {
+            ErrorKind::NotFound => {},
+            _ => core::assert(false),
+        },
+        Result::Ok(_) => core::assert(false),
+    }
+    core::assert(!poller.get(fresh).is_none())
+
+    sender.send_to(format!("reuse").span(), new_addr)?
+    var events = Events::with_capacity(4)
+    let count = poller.wait(mut events, Option::Some(Duration::from_secs(5)))?
+    var saw_fresh = false
+    for i in 0 .. count {
+        let event = events.get(i)
+        core::assert(event.token() != old)
+        if event.token() == fresh && event.is_readable() {
+            saw_fresh = true
+        }
+    }
+    core::assert(saw_fresh)
     Result::Ok(())
 }
 

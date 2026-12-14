@@ -31,8 +31,8 @@ use tempfile::{Builder, TempDir};
 
 use super::{
     CompiledTest, SingleTestJob, SuitePreparation, TestEmitSelection, TestLimits, TestOutcome,
-    TestResult, default_test_emit_dir, revert_mismatch, suite_error_result, test_emit_stem,
-    write_case_status_line, write_test_emit_artifact,
+    TestResult, TestStatus, default_test_emit_dir, revert_mismatch, suite_error_result,
+    test_emit_stem, write_case_status_line, write_test_emit_artifact,
 };
 use crate::{dependency_diagnostics::CompileError, report::panic_payload_to_string};
 
@@ -98,7 +98,11 @@ impl WasmTestCase {
         TestOutcome {
             result: TestResult {
                 name: self.name.clone(),
-                passed: error_message.is_none(),
+                status: if error_message.is_none() {
+                    TestStatus::Pass
+                } else {
+                    TestStatus::Fail
+                },
                 error_message,
             },
             logs: Vec::new(),
@@ -345,7 +349,7 @@ pub(super) fn prepare_tests(
                 let _ = writeln!(output, "    {message}");
                 results.push(TestResult {
                     name: test.name.clone(),
-                    passed: false,
+                    status: TestStatus::Fail,
                     error_message: Some(message),
                 });
                 continue;
@@ -469,7 +473,7 @@ mod tests {
         require_node().expect("these tests need Node.js");
         let started = Instant::now();
         let outcome = run(&module_that_never_ends(), "run", 1);
-        assert!(!outcome.result.passed);
+        assert!(!outcome.result.status.passed());
         assert_eq!(
             outcome.result.error_message.as_deref(),
             Some("wasm test exceeded the time limit of 1 seconds")
@@ -481,7 +485,7 @@ mod tests {
     fn an_export_that_does_not_exist_fails_the_test() {
         require_node().expect("these tests need Node.js");
         let outcome = run(&module_that_never_ends(), "absent", 30);
-        assert!(!outcome.result.passed);
+        assert!(!outcome.result.status.passed());
         let message = outcome.result.error_message.unwrap();
         assert_eq!(
             message,

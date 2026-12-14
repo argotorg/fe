@@ -1,0 +1,14 @@
+use core::spec::{any, assert}
+use core::string::concat
+
+fn keeps_prefix(_ a: u8, _ b: u8) -> bool {
+    let left = (a as u256) as String<1>
+    let right = (b as u256) as String<1>
+    let clipped = concat<1, 1, 1>(left, right)
+    (clipped as u256) == (if a == 0 { b } else { a } as u256)
+}
+
+#[test]
+fn concat_keeps_prefix() {
+    assert(keeps_prefix(any<u8>(), any<u8>()))
+}

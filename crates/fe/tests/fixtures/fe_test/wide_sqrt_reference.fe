@@ -1,0 +1,212 @@
+// Python arbitrary-precision isqrt expected values from generate_wide_sqrt.py.
+use core::fixed::UFixed
+use core::hint::black_box
+
+const CASES_1: [(u256, u256); 22] = [
+    (0x0, 0x0),
+    (0x1, 0x3),
+    (0x2, 0x4),
+    (
+        0x1999999999999999999999999999999999999999999999999999999999999999,
+        0xffffffffffffffffffffffffffffffff,
+    ),
+    (
+        0x199999999999999999999999999999999999999999999999999999999999999a,
+        0x100000000000000000000000000000000,
+    ),
+    (
+        0x199999999999999999999999999999999999999999999999999999999999999b,
+        0x100000000000000000000000000000000,
+    ),
+    (0xffffffffffffffffffffffffffffffff, 0x3298b075b4b6a5240),
+    (0x100000000000000000000000000000000, 0x3298b075b4b6a5240),
+    (0x100000000000000000000000000000001, 0x3298b075b4b6a5240),
+    (0xffffffffffffffffffffffffffffffffffffffffffffffff, 0x3298b075b4b6a524094579061),
+    (0x1000000000000000000000000000000000000000000000000, 0x3298b075b4b6a524094579061),
+    (0x1000000000000000000000000000000000000000000000001, 0x3298b075b4b6a524094579061),
+    (
+        0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe,
+        0x3298b075b4b6a5240945790619b37fd4a,
+    ),
+    (
+        0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,
+        0x3298b075b4b6a5240945790619b37fd4a,
+    ),
+    (
+        0x284a6869e2db9437e6279ef0196fe94848dd59b74ddfcaf0f9efa36f45261837,
+        0x1412917bde7e4d1e1dcbc519583fd90a5,
+    ),
+    (
+        0xa5f9816c9dec91d58a9bc33ea37e32547cb48d35f21d6adba5806089b04c5d4b,
+        0x28bd6f9a71811e366a3b09d16afe8f1c8,
+    ),
+    (
+        0x3b5e672e76df49aabe5266b75dd32c5f217f76ff154fc5420362a313c96f3dba,
+        0x185d9ee53d22d9b04907d6eb4e1b0fe02,
+    ),
+    (
+        0x955482734b75497a605dccf6d1975effeac0b34e7e1585bbda52b02fbdbaa6cb,
+        0x26a4ac5bad479280d66b46234156fee52,
+    ),
+    (
+        0xa8f283126eeef1ea7dc9b949c78133208c8c662b6ef54fac825390e71920c43a,
+        0x291a6b5ff2e909a93b5cef8f6655cf778,
+    ),
+    (
+        0xcb7589f51741e16218470d6993d6e6e84f9f8f4b55076541db1b3029445b3e5e,
+        0x2d1b3ff784e01912ae403670bd007e61e,
+    ),
+    (
+        0x2dbebc92a73e0e69bcefbf5bb87954edc4a14d578f2c800eaa502ad1ec5caf99,
+        0x15635a41ce1c7e19e9360eb847bb05c62,
+    ),
+    (
+        0x24a6b92cea8ea4c520e46692ee8613fba087b3e76053421c57c6e9c610ee7cdc,
+        0x1324ff3c771eb099da1ff5d618e346b22,
+    ),
+]
+
+const CASES_38: [(u256, u256); 22] = [
+    (0x0, 0x0),
+    (0x1, 0x8ac7230489e80000),
+    (0x2, 0xc442f56be9e17158),
+    (0x3671f73b54f1c89565b9ef4d632412884, 0xffffffffffffffffffffffffffffffff),
+    (0x3671f73b54f1c89565b9ef4d632412885, 0x100000000000000000000000000000000),
+    (0x3671f73b54f1c89565b9ef4d632412886, 0x100000000000000000000000000000000),
+    (0xffffffffffffffffffffffffffffffff, 0x8ac7230489e7ffffffffffffffffffff),
+    (0x100000000000000000000000000000000, 0x8ac7230489e800000000000000000000),
+    (0x100000000000000000000000000000001, 0x8ac7230489e800000000000000000000),
+    (
+        0xffffffffffffffffffffffffffffffffffffffffffffffff,
+        0x8ac7230489e7ffffffffffffffffffffffffffff,
+    ),
+    (
+        0x1000000000000000000000000000000000000000000000000,
+        0x8ac7230489e80000000000000000000000000000,
+    ),
+    (
+        0x1000000000000000000000000000000000000000000000001,
+        0x8ac7230489e80000000000000000000000000000,
+    ),
+    (
+        0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe,
+        0x8ac7230489e7ffffffffffffffffffffffffffffffffffff,
+    ),
+    (
+        0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,
+        0x8ac7230489e7ffffffffffffffffffffffffffffffffffff,
+    ),
+    (
+        0xeb00441b1a527e66018c4eb33d2f5697e7a459e696b2a7329ed9cc45d2d9499a,
+        0x84f6de5f291e9da18c816aa967908dc8eb42887e916c21d8,
+    ),
+    (
+        0xffc7717b6c7c0e1968227074294110431ddad5204295da581a2fd17803209c3d,
+        0x8ab7cdc2b37c7d38c58072615302ae7fad88e299e33d5914,
+    ),
+    (
+        0x85963a9e827cc501eb606204b2df7f5c42ba9989c431c8cbc50e365a9c54b225,
+        0x643fdd44cb5de2cab24cb3f9ffb3d45edb29d2586e658715,
+    ),
+    (
+        0x22f83465590f76150998bb7188fcba75e18a02ebc4c2798fa788c143f7b03355,
+        0x334a9ece71eb8f0f74f662fd3ac425e36e49464c67e8f5bd,
+    ),
+    (
+        0x723cab96675abddf6b9c59b5fcb839ceb2aa5bcd44c5054a3fa8fc385a0ba01b,
+        0x5cb481a5ce4a730e2a6198f0052726df7c5f2aac4451d750,
+    ),
+    (
+        0xbf1c5dd3d6f1a3f3d7c8e72e5a3c25da35da98b6329bbc55ca60a9daa91e9316,
+        0x77e81337e0f0391673b1b9b4482af617c8e5c62f1143a487,
+    ),
+    (
+        0x46b97d54fd36648141b95662f0845ffb5cc98b75f00ae2da15b7c0d614a99420,
+        0x48f17c2ec7d1262311bab8b0d6195b0a193b301430a0158f,
+    ),
+    (
+        0x5ec3e3f9f77e739375660d97d2c6bd1e446deda2d4a2638c7ceb8d96474a67b9,
+        0x546f780a8fde77ec4227c6f74a3f8fffcbcb67ac482437df,
+    ),
+]
+
+const CASES_77: [(u256, u256); 20] = [
+    (0x0, 0x0),
+    (0x1, 0xede7409c18d382933ce3f43a577e553b),
+    (0x2, 0x15072349c5f31262a152d00a5923736f0),
+    (0x3, 0x19c0f8708603a3b394677a2f873d837c0),
+    (0xffffffffffffffffffffffffffffffff, 0xede7409c18d382933ce3f43a577e553b7da8ef5501263528),
+    (0x100000000000000000000000000000000, 0xede7409c18d382933ce3f43a577e553bf49c8fa30d8ff672),
+    (0x100000000000000000000000000000001, 0xede7409c18d382933ce3f43a577e553c6b902ff119f9b7bb),
+    (
+        0xffffffffffffffffffffffffffffffffffffffffffffffff,
+        0xede7409c18d382933ce3f43a577e553bf49c8fa30d8ff671d233fe23,
+    ),
+    (
+        0x1000000000000000000000000000000000000000000000000,
+        0xede7409c18d382933ce3f43a577e553bf49c8fa30d8ff67249279e71,
+    ),
+    (
+        0x1000000000000000000000000000000000000000000000001,
+        0xede7409c18d382933ce3f43a577e553bf49c8fa30d8ff672c01b3ebf,
+    ),
+    (
+        0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe,
+        0xede7409c18d382933ce3f43a577e553bf49c8fa30d8ff67249279e71a40b8e2f,
+    ),
+    (
+        0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,
+        0xede7409c18d382933ce3f43a577e553bf49c8fa30d8ff67249279e71a40b8e2f,
+    ),
+    (
+        0x8c13efcc214b2c3ed9746f742d74f8f6b0fd672effe7987373663f9339d6c608,
+        0xaffb166b155a0d6f10f6fc25c1dd097697be76cc60d74bffcc01b3b9a5b582e2,
+    ),
+    (
+        0xe216679eaed728d5df92a73c80b6799c84caaa5c8287739116c9c7ce51436963,
+        0xdf929e7b217e63f28d34fd27ba51d5062504bc745dc8949778433f40206dbbde,
+    ),
+    (
+        0xa8aa2f2f7c5f5dc852132bbe3576f366d47985d6fff0dc32562184e0b2b49bae,
+        0xc11acaaae2c8cb72143af46cb4c1434715ffbd62b5df5243314ef2135c065017,
+    ),
+    (
+        0x8260a6f80c2a6c669cd9a70a3e25266eccb9426b629c33b8630845a854df2fe0,
+        0xa9c7388c63f5442cb3e1c87a1aea90b261365919ecb4b1a4ee68ace7aa87a6f9,
+    ),
+    (
+        0xb09da2eebbed62d9b80e6f8fbfe31930215b4fa1a8c9db073607cd194fce23e5,
+        0xc59a9219c8c519b68872eb1d8593b672ea8c3e093554c9430a0c0c58ecf22823,
+    ),
+    (
+        0xcdd1796eb6955559c38237767dba03f39bd76eca38bcbfa4add6f7493c9bec0f,
+        0xd550c7019c028135cc936d78ceda96915b8b266ca4bc214bb342cdf0903bc53d,
+    ),
+    (
+        0x50d011f9ed9ce06cb831b0d84da3014a444524623e16cb5c9476dd564580df2b,
+        0x85aa76c959e150931b545fb478a06029eec59d8af217538bcd7c70c12ae9dc22,
+    ),
+    (
+        0x5e5a2fb6a83e59ae3e982efe5b8a456c6a50209bba6f2c2e4961777d075b1da7,
+        0x906e065208de8c46d55f28c1414c150edbddaa308cc3f882d8deaa0e8f34e3bb,
+    ),
+]
+
+#[test]
+fn wide_sqrt_reference_vectors() {
+    for (raw, expected) in CASES_1 {
+        assert!(
+            UFixed<1>::from_raw(black_box(raw)).sqrt().raw() == expected,
+        )
+    }
+    for (raw, expected) in CASES_38 {
+        assert!(
+            UFixed<38>::from_raw(black_box(raw)).sqrt().raw() == expected,
+        )
+    }
+    for (raw, expected) in CASES_77 {
+        assert!(
+            UFixed<77>::from_raw(black_box(raw)).sqrt().raw() == expected,
+        )
+    }
+}

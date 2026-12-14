@@ -141,6 +141,17 @@ fn extensions<T: Display>(_ dir: T) -> Result<Error, ()> uses (out: mut Stdout, 
         Result::Ok(_) => core::assert(false),
         Result::Err(error) => println!("read_exact_at eof: ", kind_name(error.kind())),
     }
+    // The short read filled four bytes before reaching EOF. A later write
+    // lets the same positioned read complete without moving the file offset.
+    core::assert(ext[0] == 0 && ext[3] == 0)
+    pos.write_all_at(format!("more").span(), offset: 8)?
+    pos.read_exact_at(ext.span(), offset: 4)?
+    core::assert(ext[0] == 0 && ext[3] == 0 && ext.span().tail(4) == "more")
+    pos.set_len(8)?
+    var sequential = MemBuffer::new(2)
+    pos.read_exact(sequential.span())?
+    core::assert(sequential[0] == 0 && sequential[1] == 0)
+    core::assert(pos.read(sequential.span())? == 0)
     match pos.read_at(ext.span(), offset: u64::max()) {
         Result::Ok(_) => core::assert(false),
         Result::Err(error) => println!("read_at overflow: ", kind_name(error.kind())),

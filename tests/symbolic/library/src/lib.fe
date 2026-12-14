@@ -1,0 +1,58 @@
+use core::spec::{any, assert}
+use ingot::properties
+
+#[test]
+fn replace_then_take() {
+    assert(properties::replace_then_take(any<u256>(), any<u256>()))
+}
+
+#[test]
+fn tuple_coordinates() {
+    assert(
+        properties::tuple_coordinates(
+            any<u256>(),
+            any<u256>(),
+            any<u256>(),
+            any<u256>(),
+            any<u256>(),
+            any<u256>(),
+        ),
+    )
+}
+
+#[test]
+fn packed_word_boundary() {
+    assert(properties::packed_word_boundary(any<u8>(), any<u256>()))
+}
+
+#[test]
+fn unaligned_endian_write() {
+    assert(properties::unaligned_endian_write(any<u16>(), any<u8>()))
+}
+
+#[test]
+fn partial_abi_prefix() {
+    assert(properties::partial_abi_prefix(any<u256>(), any<u8>()))
+}
+
+#[test]
+fn three_byte_abi_word() {
+    assert(properties::three_byte_abi_word(any<u32>()))
+}
+
+#[test]
+fn add_uint24() {
+    assert(properties::add_uint24(any<u32>(), any<u32>()))
+}
+
+#[test]
+fn elapsed_hours() {
+    assert(properties::elapsed_hours(any<u64>(), any<u32>()))
+}
+
+#[test]
+fn panic_payload() {
+    assert(
+        properties::panic_payload(any<u256>(), any<u32>(), any<u8>()),
+    )
+}

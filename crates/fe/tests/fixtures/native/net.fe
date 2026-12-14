@@ -23,6 +23,8 @@ pub fn main() -> i32 uses (out: mut Stdout, net: mut Net) {
     report("udp", udp())
     report("refused", refused())
     report("read timeout", read_timeout())
+    report("partial timeout recovery", partial_timeout_recovery())
+    report("line recovery", line_recovery())
     report("broken pipe", broken_pipe())
     report("nonblocking accept", nonblocking_accept())
     report("nonblocking connect", nonblocking_connect())
@@ -101,6 +103,45 @@ fn read_timeout() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
     failure("read timeout: 1 ns", client.set_write_timeout(Option::Some(Duration::from_nanos(1))))
     server.write_all(format!("x").span())?
     println!("read timeout: then read ", client.read(buf.span())?, " byte")
+    Result::Ok(())
+}
+
+// Length rejection and a socket timeout leave the pending line intact.
+// A later write can complete that line, and the same reader can keep going.
+fn line_recovery() -> Result<Error, ()> uses (net: mut Net) {
+    var listener = net.listen(loopback())?
+    var client = net.connect(listener.local_addr()?)?
+    let (server, _) = listener.accept()?
+    var server = server
+    client.set_read_timeout(Option::Some(Duration::from_millis(20)))?
+    server.write_all(format!("abc").span())?
+    var reader = BufReader::new(client)
+    var line = format!("prefix")
+    match reader.read_line_max(mut line, max: 2) {
+        Result::Err(error) => match error.kind() {
+            ErrorKind::InvalidData => {},
+            _ => core::assert(false),
+        },
+        Result::Ok(_) => core::assert(false),
+    }
+    core::assert(line.span() == "prefix")
+    match reader.read_line_max(mut line, max: 5) {
+        Result::Err(error) => match error.kind() {
+            ErrorKind::TimedOut => {},
+            _ => core::assert(false),
+        },
+        Result::Ok(_) => core::assert(false),
+    }
+    core::assert(line.span() == "prefix")
+    server.write_all(format!("d\nok\n").span())?
+    core::assert(
+        reader.read_line_max(mut line, max: 5)? && line.span() == "prefixabcd",
+    )
+    line.clear()
+    core::assert(reader.read_line(mut line)? && line.span() == "ok")
+    line.clear()
+    server.shutdown(Shutdown::Write)?
+    core::assert(!reader.read_line(mut line)? && line.is_empty())
     Result::Ok(())
 }
 
@@ -251,6 +292,33 @@ fn lookup() -> Result<Error, ()> uses (out: mut Stdout, net: mut Net) {
 
 fn loopback() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+// A timed-out read leaves its received prefix in the destination. The
+// same connection must still deliver the rest of the message afterward.
+fn partial_timeout_recovery() -> Result<Error, ()> uses (net: mut Net) {
+    var listener = net.listen(loopback())?
+    var client = net.connect(listener.local_addr()?)?
+    var server = listener.accept()?.0
+    client.set_read_timeout(Option::Some(Duration::from_millis(20)))?
+    server.write_all(format!("ab").span())?
+    var output = MemBuffer::new(4)
+    for i in 0 .. 4 {
+        output[i] = 0xee
+    }
+    match client.read_exact(output.span()) {
+        Result::Err(error) => match error.kind() {
+            ErrorKind::TimedOut => {},
+            _ => core::assert(false),
+        },
+        Result::Ok(_) => core::assert(false),
+    }
+    core::assert(output[0] == b'a' && output[1] == b'b')
+    core::assert(output[2] == 0xee && output[3] == 0xee)
+    server.write_all(format!("cd").span())?
+    client.read_exact(output.span().tail(2))?
+    core::assert(output.span() == "abcd")
+    Result::Ok(())
 }
 
 fn report<T: Display>(_ label: T, _ result: Result<Error, ()>) uses (out: mut Stdout) {

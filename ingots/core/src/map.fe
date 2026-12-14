@@ -503,6 +503,20 @@ fn full_ctrl(_ hash: u64) -> u8 {
     top | FULL
 }
 
+#[test(sym)]
+fn fingerprint_preserves_each_high_hash_bit() {
+    let hash = ingot::spec::any<u64>()
+    let ctrl = full_ctrl(hash)
+    ingot::spec::assert((ctrl & 0x80) != 0)
+    ingot::spec::assert(((ctrl & 0x01) != 0) == ((hash & ((1 as u64) << 57)) != 0))
+    ingot::spec::assert(((ctrl & 0x02) != 0) == ((hash & ((1 as u64) << 58)) != 0))
+    ingot::spec::assert(((ctrl & 0x04) != 0) == ((hash & ((1 as u64) << 59)) != 0))
+    ingot::spec::assert(((ctrl & 0x08) != 0) == ((hash & ((1 as u64) << 60)) != 0))
+    ingot::spec::assert(((ctrl & 0x10) != 0) == ((hash & ((1 as u64) << 61)) != 0))
+    ingot::spec::assert(((ctrl & 0x20) != 0) == ((hash & ((1 as u64) << 62)) != 0))
+    ingot::spec::assert(((ctrl & 0x40) != 0) == ((hash & ((1 as u64) << 63)) != 0))
+}
+
 // The group a hash selects among `slots` slots, a power of two.
 fn group_start(_ hash: u64, _ slots: usize) -> usize {
     let low: usize = hash.downcast_truncate()

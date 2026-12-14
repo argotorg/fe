@@ -169,6 +169,39 @@ pub fn revert_selector<I: ByteInput>(_ data: I) -> Option<u32> {
     Option::Some((data.word_at(0) >> 224) as u32)
 }
 
+struct SelectorProbe { length: u64, first_word: u256 }
+impl Copy for SelectorProbe {}
+impl ByteSource for SelectorProbe {
+    fn size(self) -> u64 {
+        self.length
+    }
+    fn word_at(self, _ byte_offset: u256) -> u256 {
+        self.first_word
+    }
+    fn byte_at(self, _ byte_offset: u256) -> u8 {
+        0
+    }
+    unsafe fn copy_to_memory(self, dest: *u8, src_offset: u256, len: u256) {}
+}
+
+#[test(sym)]
+fn revert_selector_requires_four_bytes_and_reads_high_word_bits() {
+    let length = core::spec::any<u64>()
+    let word = core::spec::any<u256>()
+    let result = revert_selector(SelectorProbe { length, first_word: word })
+    if length < 4 {
+        match result {
+            Option::None => {},
+            Option::Some(_) => core::spec::assert(false),
+        }
+    } else {
+        match result {
+            Option::Some(selector) => core::spec::assert(selector == (word >> 224) as u32),
+            Option::None => core::spec::assert(false),
+        }
+    }
+}
+
 /// Whether `data` starts with the selector of the custom error `E`.
 ///
 /// Only the selector is compared: unlike `is_error`, the length of the rest

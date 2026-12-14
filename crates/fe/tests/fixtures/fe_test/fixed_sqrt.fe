@@ -1,0 +1,13 @@
+use core::fixed::UFixed
+use core::hint::black_box
+
+#[test]
+fn sqrt_floor_property_over_all_u16_raw_values() {
+    for value in 0 .. 65536 {
+        let raw = black_box(value as u256)
+        let root = UFixed<1>::from_raw(raw).sqrt().raw()
+        let scaled = raw * 10
+        assert!(root * root <= scaled)
+        assert!((root + 1) * (root + 1) > scaled)
+    }
+}

@@ -760,7 +760,7 @@ Runs Fe tests via the test harness (revm-based execution).
 ### Synopsis
 
 ```
-fe test [--engine <concrete|symbolic>] [--backend <sonatina|native|wasm>] [--filter <pattern>] [--jobs <n>] [--grouped] [--show-logs] [--optimize <level>] [--trace-evm] [--trace-evm-keep <n>] [--trace-evm-stack-n <n>] [--debug-dir <dir>] [--report [--report-out <out>]] [--report-dir <dir> [--report-failed-only]] [--call-trace] [path]...
+fe test [--engine <concrete|symbolic>] [--backend <sonatina|native|wasm>] [--filter <pattern>] [--exact] [--replay <hex-words>] [--ingot <name>] [--jobs <n>] [--grouped] [--show-logs] [--optimize <level>] [--trace-evm] [--trace-evm-keep <n>] [--trace-evm-stack-n <n>] [--debug-dir <dir>] [--report [--report-out <out>]] [--report-dir <dir> [--report-failed-only]] [--call-trace] [path]...
 ```
 
 ### Inputs
@@ -782,12 +782,20 @@ fe test [--engine <concrete|symbolic>] [--backend <sonatina|native|wasm>] [--fil
 
 ### Symbolic execution
 
-`fe test --engine symbolic` checks ordinary `#[test]` functions in unoptimized
-Sonatina IR with Z3 on `PATH`. Use `core::spec::any<T>()` for a fresh input,
-`assume(condition)` to restrict inputs and `assert(condition)` for the property.
-A failing execution prints the input values. Unsupported instructions and
-resource limits also make the command exit unsuccessfully. The default engine
-remains concrete. [Examples and exploration limits](tests/symbolic/README.md)
+Place `#[test(sym)]` beside the Fe code under test. Run it with `fe test --engine symbolic`
+and Z3 on `PATH`. The runner checks unoptimized Sonatina IR. Use `core::spec::any<T>()` for a
+fresh input, `assume(condition)` to restrict inputs and `assert(condition)` for the property.
+A standalone suite with only plain `#[test]` functions can also run under the symbolic engine.
+
+```sh
+fe test --engine symbolic --exact --filter timestamp_advances_by_elapsed_hours --ingot std .
+```
+
+A counterexample prints the Fe location, the model's input words and a replay command.
+`--replay` takes hex words in draw order. A successful replay checks only the supplied words.
+Unsupported instructions, exhausted exploration limits and vacuous assumptions each produce a
+diagnostic and an unsuccessful exit. Use `#[test(lean)]` and the prepared `fe-property` command
+for properties checked by the Lean kernel. [Examples, limits and worker setup](tests/symbolic/README.md)
 
 ### Debugging
 

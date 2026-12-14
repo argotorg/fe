@@ -31,6 +31,21 @@ pub fn take<T: Default>(_ dest: mut T) -> T {
     replace(mut dest, T::default())
 }
 
+#[test(lean)]
+fn replace_then_take_preserves_values_and_clears_place() {
+    let old = ingot::spec::any<u256>()
+    let replacement = ingot::spec::any<u256>()
+    var place = old
+
+    let replaced = replace(mut place, replacement)
+    ingot::spec::assert(replaced == old)
+    ingot::spec::assert(place == replacement)
+
+    let taken = take(mut place)
+    ingot::spec::assert(taken == replacement)
+    ingot::spec::assert(place == 0)
+}
+
 /// Destroys `value` here, ending its lifetime before its owner's scope does.
 pub fn drop<T>(_ value: own T) {}
 

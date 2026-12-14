@@ -1,0 +1,119 @@
+// Rebased EVM returndata is a ByteInput for StorageBytes, including a partial
+// last word. Replacing a long value must clear every old backing word.
+use core::ptr::MemBuffer
+use std::evm::{Evm, RawOps, RawStorage, ReturnData, StorageBytes, encode_msg_calldata, layout}
+
+msg PatternMsg {
+    #[selector = 0x75aabbcc]
+    Long,
+    #[selector = 0x38aabbcc]
+    Short,
+}
+
+fn emit_pattern(_ len: usize) -> ! uses (raw: mut RawOps) {
+    var data = MemBuffer::new(len)
+    for i in 0 .. len {
+        data[i] = ((i * 73 + 19) % 256).downcast_unchecked()
+    }
+    raw.return_data(data: data.span())
+}
+
+pub contract PatternSource {
+    recv PatternMsg {
+        Long uses (raw: mut RawOps) {
+            emit_pattern(75)
+        }
+        Short uses (raw: mut RawOps) {
+            emit_pattern(38)
+        }
+    }
+}
+
+// These are independent Python byte-array oracle words for the 70 bytes at
+// offset 5 and the 31 bytes at offset 7, each padded on the right.
+fn oracle_word(_ short: bool, _ index: usize) -> u256 {
+    if short {
+        if index == 0 {
+            0x125ba4ed367fc8115aa3ec357ec71059a2eb347dc60f58a1ea337cc50e57a000
+        } else {
+            0
+        }
+    } else {
+        if index == 0 {
+            0x80c9125ba4ed367fc8115aa3ec357ec71059a2eb347dc60f58a1ea337cc50e57
+        } else if index == 1 {
+            0xa0e9327bc40d569fe8317ac30c559ee73079c20b549de62f78c10a539ce52e77
+        } else {
+            0xc009529be42d0000000000000000000000000000000000000000000000000000
+        }
+    }
+}
+
+fn check_stored(_ short: bool) uses (evm: mut Evm) {
+    let len: usize = if short { 31 } else { 70 }
+    with (RawStorage = evm) {
+        let blobs = unsafe {
+            StorageBytes<u256>::at(710)
+        }
+        assert!(blobs.len(key: 0) == len as u256)
+        assert!(
+            unsafe { evm.sload(layout::mapping_slot(710, 0 as u256)) } == len as u256,
+        )
+        for w in 0 .. 3 {
+            let expected = oracle_word(short, w)
+            assert!(blobs.word_at(key: 0, index: w as u256) == expected)
+            let slot = layout::mapping_slot(711, (0 as u256, w as u256))
+            assert!(unsafe { evm.sload(slot) } == expected)
+        }
+        let out = blobs.to_memory(key: 0)
+        assert!(out.len() == len)
+        for i in 0 .. len {
+            let word = oracle_word(short, i / 32)
+            let shift = (31 - i % 32) * 8
+            assert!(
+                out[i] == ((word >> (shift as u256)) & 0xff).downcast_unchecked(),
+            )
+        }
+    }
+}
+
+#[test]
+fn rebased_returndata_store_clears_old_raw_words() uses (evm: mut Evm) {
+    let source = evm.create2<PatternSource>(value: Wei::zero(), args: (), salt: 711)
+    var ret = MemBuffer::empty()
+    let long_args = encode_msg_calldata(PatternMsg::Long {})
+    let long_call = evm
+        .raw_call(
+            addr: source,
+            gas: 1000000,
+            value: Wei::zero(),
+            args: long_args.span(),
+            ret: mut ret,
+        )
+    assert!(long_call.success() && ReturnData::new().len() == 75)
+    with (RawStorage = evm) {
+        let blobs = unsafe {
+            mut StorageBytes<u256>::at(710)
+        }
+        blobs.store_view(key: 0, view: ReturnData::with_base(5))
+    }
+    check_stored(false)
+
+    let short_args = encode_msg_calldata(PatternMsg::Short {})
+    let short_call = evm
+        .raw_call(
+            addr: source,
+            gas: 1000000,
+            value: Wei::zero(),
+            args: short_args.span(),
+            ret: mut ret,
+        )
+    assert!(short_call.success() && ReturnData::new().len() == 38)
+    with (RawStorage = evm) {
+        let blobs = unsafe {
+            mut StorageBytes<u256>::at(710)
+        }
+        blobs.store_view(key: 0, view: ReturnData::with_base(7))
+    }
+    check_stored(true)
+}

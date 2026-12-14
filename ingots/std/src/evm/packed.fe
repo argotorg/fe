@@ -100,6 +100,12 @@ fn check_room(width: u256, room: u256) {
     }
 }
 
+/// Left-align the low `width` bytes in the word passed to `store_word`.
+#[inline(always)]
+fn packed_word_prefix(_ value: u256, _ width: u256) -> u256 {
+    value << ((32 - width) * 8)
+}
+
 /// Writes the low `width` bytes of `value` big-endian at `dest` with a single
 /// word store (clobbering the following `32 - width` bytes) and returns `width`,
 /// reverting when `width` exceeds `room`.
@@ -108,8 +114,20 @@ fn check_room(width: u256, room: u256) {
 #[inline(always)]
 pub(ingot) unsafe fn write_word_prefix(_ dest: *u8, _ value: u256, _ width: u256, room: u256) -> u256 {
     check_room(width, room)
-    store_word(ptr: dest, value: value << ((32 - width) * 8))
+    store_word(ptr: dest, value: packed_word_prefix(value, width))
     width
+}
+
+/// Every u16 is exactly two packed bytes, in big-endian order at the start
+/// of the word passed to `store_word`.
+#[test(sym)]
+fn packed_u16_word_prefix_exact_bytes() {
+    let value = core::spec::any<u16>()
+    let width = value.packed_width()
+    let actual = packed_word_prefix(value as u256, width)
+    let expected = (((value as u256) >> 8) << 248) | (((value as u256) & 0xff) << 240)
+    core::spec::assert(width == 2)
+    core::spec::assert(actual == expected)
 }
 
 /// Pack a value (typically a tuple) into an exactly-sized fresh buffer.

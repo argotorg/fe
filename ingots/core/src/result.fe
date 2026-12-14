@@ -139,3 +139,18 @@ impl<E> Monad for Result<E> {
         }
     }
 }
+
+#[test(sym, lean)]
+fn unwrap_or_returns_payload_or_default() {
+    let choose_ok = ingot::spec::any<bool>()
+    let payload = ingot::spec::any<u8>()
+    let error = ingot::spec::any<u8>()
+    let default = ingot::spec::any<u8>()
+    let result: Result<u8, u8> = if choose_ok {
+        Result::Ok(payload)
+    } else {
+        Result::Err(error)
+    }
+    let expected = if choose_ok { payload } else { default }
+    ingot::spec::assert(result.unwrap_or(default: default) == expected)
+}

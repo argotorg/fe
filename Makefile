@@ -40,6 +40,10 @@ test-lean:
 	python3 tests/symbolic/lean/check.py
 	python3 tests/symbolic/lean/check.py --suite tests/symbolic/lean/search --fresh-memory --proofs tests/symbolic/lean/search/Proofs.lean
 	python3 tests/symbolic/lean/check.py --suite tests/symbolic/lean/binary_search --proofs tests/symbolic/lean/binary_search/Proofs.lean
+	python3 tests/symbolic/lean/check.py --suite tests/symbolic/lean/large_loop --proofs tests/symbolic/lean/large_loop/Proofs.lean
+	python3 tests/symbolic/lean/check.py --suite tests/symbolic/lean/skip_range --proofs tests/symbolic/lean/skip_range/Proofs.lean
+	python3 tests/symbolic/lean/check.py --suite ingots/core --library-proofs
+	python3 tests/symbolic/lean/check.py --suite ingots/std --library-proofs
 
 .PHONY: check-wasm
 check-wasm:

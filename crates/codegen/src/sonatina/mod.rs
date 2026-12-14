@@ -2180,19 +2180,71 @@ fn test_wrappers<'db>(
         .collect()
 }
 
+#[derive(Debug)]
+pub struct SymbolicSite {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub expression: String,
+    pub binding: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum SymbolicCall {
+    Draw(String),
+    Assert,
+}
+
+pub type SymbolicSites = FxHashMap<(FuncRef, sonatina_ir::InstId), std::sync::Arc<SymbolicSite>>;
+
 pub struct SymbolicTestSuite {
     pub module: Module,
     pub tests: Vec<(String, FuncRef)>,
+    pub sites: SymbolicSites,
+    pub calls: FxHashMap<FuncRef, SymbolicCall>,
 }
 
 pub fn emit_symbolic_test_suite(
     db: &DriverDataBase,
     top_mods: &[TopLevelMod<'_>],
     filter: Option<&str>,
+    exact: bool,
 ) -> Result<SymbolicTestSuite, LowerError> {
-    let package = build_test_runtime_package(db, top_mods, filter)?;
+    let package = mir::build_symbolic_test_runtime_package(db, top_mods, filter, exact)?;
     let wrappers = test_wrappers(db, &package)?;
-    let (module, functions) = lower_runtime::compile_symbolic_suite(db, &package)?;
+    let lower_runtime::LoweredSymbolicSuite {
+        module,
+        functions,
+        sites,
+    } = lower_runtime::compile_symbolic_suite(db, &package)?;
+    let mut calls = FxHashMap::default();
+    for (instance, func_ref) in &functions {
+        let Some(instance) = instance.key(db).semantic(db) else {
+            continue;
+        };
+        let key = instance.key(db);
+        let hir::analysis::ty::ty_check::BodyOwner::Func(func, _) = key.owner(db) else {
+            continue;
+        };
+        let Some(name) = func.name(db).to_opt() else {
+            continue;
+        };
+        use hir::analysis::ty::corelib::lib_func_matches;
+        let hook = match name.data(db).as_str() {
+            "any" if lib_func_matches(db, func, "core::spec::any") => {
+                let Some(ty) = key.subst(db).generic_args(db).first() else {
+                    continue;
+                };
+                if !ty.is_bool(db) && !ty.is_integral(db) {
+                    continue;
+                }
+                SymbolicCall::Draw(ty.pretty_print(db).to_string())
+            }
+            "assert" if lib_func_matches(db, func, "core::spec::assert") => SymbolicCall::Assert,
+            _ => continue,
+        };
+        calls.insert(*func_ref, hook);
+    }
     let mut tests = Vec::new();
     for TestWrapper {
         instance, metadata, ..
@@ -2206,7 +2258,12 @@ pub fn emit_symbolic_test_suite(
         }
         tests.push((metadata.name, functions[&instance]));
     }
-    Ok(SymbolicTestSuite { module, tests })
+    Ok(SymbolicTestSuite {
+        module,
+        tests,
+        sites,
+        calls,
+    })
 }
 
 /// Compile the tests of `top_mods` whose names contain `filter` into one

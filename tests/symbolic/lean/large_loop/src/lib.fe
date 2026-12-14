@@ -1,0 +1,12 @@
+use core::spec::assert
+
+// Induction should establish the result without unrolling the billion steps.
+#[test]
+fn billion_steps_finish() {
+    let limit: usize = 1_000_000_000
+    var count: usize = 0
+    while count < limit {
+        count += 1
+    }
+    assert(count == limit)
+}

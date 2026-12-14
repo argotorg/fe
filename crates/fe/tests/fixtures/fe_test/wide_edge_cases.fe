@@ -1,0 +1,50 @@
+// Wide signed boundaries and saturation complement the generated vectors.
+use core::fixed::{Fixed, UFixed}
+use core::hint::black_box
+
+#[test]
+fn wide_signed_min_exact_result() {
+    let min = Fixed<18>::from_raw(black_box(i256::min()))
+    let one = Fixed<18>::from_raw(black_box(1000000000000000000))
+    assert!((min * one).raw() == i256::min())
+    assert!((min / one).raw() == i256::min())
+}
+
+#[test]
+fn wide_unsigned_saturation_boundaries() {
+    let max = UFixed<18>::from_raw(black_box(u256::max()))
+    let nearly_max = UFixed<18>::from_raw(black_box(u256::max() - 1))
+    let one_raw = UFixed<18>::from_raw(black_box(1))
+    assert!(max.saturating_sub(nearly_max).raw() == 1)
+    assert!(nearly_max.saturating_sub(max).raw() == 0)
+    assert!(max.saturating_sub(one_raw).raw() == u256::max() - 1)
+    assert!(one_raw.saturating_sub(one_raw).raw() == 0)
+}
+
+#[test(should_revert, panic = 0x11)]
+fn wide_signed_positive_overflow() {
+    let max = Fixed<18>::from_raw(black_box(i256::max()))
+    let above_one = Fixed<18>::from_raw(black_box(1000000000000000001))
+    let _ = max * above_one
+}
+
+#[test(should_revert, panic = 0x11)]
+fn wide_signed_negative_mul_overflow() {
+    let min = Fixed<18>::from_raw(black_box(i256::min()))
+    let above_one = Fixed<18>::from_raw(black_box(1000000000000000001))
+    let _ = min * above_one
+}
+
+#[test(should_revert, panic = 0x11)]
+fn wide_signed_negative_div_overflow() {
+    let min = Fixed<18>::from_raw(black_box(i256::min()))
+    let below_one = Fixed<18>::from_raw(black_box(999999999999999999))
+    let _ = min / below_one
+}
+
+#[test(should_revert, panic = 0x11)]
+fn wide_unsigned_rounded_overflow() {
+    let max = UFixed<18>::from_raw(black_box(u256::max()))
+    let above_one = UFixed<18>::from_raw(black_box(1000000000000000001))
+    let _ = max.mul_up(above_one)
+}

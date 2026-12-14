@@ -1,0 +1,42 @@
+use core::ptr::{MemVec, MemBuffer}
+
+#[test]
+fn vec_regrowth_zeros_truncated_elements() {
+    var values = MemVec<u256>::with_capacity(2)
+    values.push(11)
+    values.push(22)
+    assert!(values.try_resize(5))
+    assert!(values.len() == 5)
+    assert!(values[0] == 11 && values[1] == 22)
+    assert!(values[2] == 0 && values[3] == 0 && values[4] == 0)
+    values[4] = 44
+    values.resize(1)
+    assert!(values.len() == 1 && values[0] == 11)
+    values.resize(5)
+    assert!(values[0] == 11)
+    assert!(
+        values[1] == 0 && values[2] == 0 && values[3] == 0 && values[4] == 0,
+    )
+    values.push(55)
+    assert!(values.len() == 6 && values[5] == 55)
+}
+
+#[test]
+fn buffer_failed_try_resize_preserves_bytes_and_extent() {
+    var bytes = MemBuffer::with_capacity(2)
+    bytes.push(0x12)
+    bytes.push(0x34)
+    assert!(!bytes.try_resize(usize::max()))
+    assert!(bytes.len() == 2 && bytes[0] == 0x12 && bytes[1] == 0x34)
+    assert!(bytes.try_resize(5))
+    assert!(
+        bytes.len() == 5 && bytes[2] == 0 && bytes[3] == 0 && bytes[4] == 0,
+    )
+    bytes[4] = 0xaa
+    bytes.truncate(1)
+    bytes.resize(5)
+    assert!(bytes[0] == 0x12)
+    assert!(
+        bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0 && bytes[4] == 0,
+    )
+}

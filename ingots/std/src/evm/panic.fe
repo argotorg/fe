@@ -21,3 +21,9 @@ pub use core::panics::{
     PANIC_OUT_OF_MEMORY,
     PANIC_ZERO_INIT_FUNCTION_POINTER,
 }
+
+#[test(sym)]
+fn panic_from_preserves_code() {
+    let code = core::spec::any<u256>()
+    core::spec::assert(Panic::from(code).code == code)
+}

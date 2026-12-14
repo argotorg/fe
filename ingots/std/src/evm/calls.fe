@@ -31,3 +31,25 @@ pub fn has_min_gas(_ available: u256, _ minimum: u256, _ reserved: u256) -> bool
     let extra = minimum / 63 + if minimum % 63 == 0 { 0 } else { 1 }
     remainder >= extra
 }
+
+#[test(sym)]
+fn gas_admission_matches_wide_budget_oracle() {
+    let available = core::spec::any<u16>() as u256
+    let minimum = core::spec::any<u8>() as u256
+    let reserved = core::spec::any<u8>() as u256
+    let extra = if minimum == 0 {
+        0
+    } else if minimum <= 63 {
+        1
+    } else if minimum <= 126 {
+        2
+    } else if minimum <= 189 {
+        3
+    } else if minimum <= 252 {
+        4
+    } else {
+        5
+    }
+    let required = 40000 + reserved + minimum + extra
+    core::spec::assert(has_min_gas(available, minimum, reserved) == (available >= required))
+}

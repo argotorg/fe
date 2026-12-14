@@ -1,0 +1,119 @@
+use core::{MemBuffer, MemSpan}
+use std::io::{Error, ErrorKind, Read, Write}
+
+// A deterministic source that supplies one to two bytes at a time, then
+// reports WouldBlock once after exactly three bytes have been consumed.
+struct InterruptingReader { bytes: MemBuffer, position: usize, interrupted: bool }
+
+impl InterruptingReader {
+    fn new() -> Self {
+        Self { bytes: format!("abcdefg"), position: 0, interrupted: false }
+    }
+}
+
+impl Read for InterruptingReader {
+    fn read(mut self, _ buf: mut MemSpan) -> Result<Error, usize> {
+        if !self.interrupted && self.position == 3 {
+            self.interrupted = true
+            return Result::Err(Error::new(ErrorKind::WouldBlock))
+        }
+        let remaining = self.bytes.len() - self.position
+        var count = if buf.len() < remaining {
+            buf.len()
+        } else {
+            remaining
+        }
+        if count > 2 { count = 2 }
+        if !self.interrupted && self.position + count > 3 {
+            count = 3 - self.position
+        }
+        buf.head(count).copy_from(self.bytes.slice(offset: self.position, len: count))
+        self.position += count
+        Result::Ok(count)
+    }
+}
+
+struct InterruptingWriter { bytes: MemBuffer, interrupted: bool }
+
+impl InterruptingWriter {
+    fn new() -> Self {
+        Self { bytes: MemBuffer::empty(), interrupted: false }
+    }
+}
+
+impl Write for InterruptingWriter {
+    fn write(mut self, _ bytes: MemSpan) -> Result<Error, usize> {
+        if !self.interrupted && self.bytes.len() == 3 {
+            self.interrupted = true
+            return Result::Err(Error::new(ErrorKind::WouldBlock))
+        }
+        var count = if bytes.len() < 2 { bytes.len() } else { 2 }
+        if !self.interrupted && self.bytes.len() + count > 3 {
+            count = 3 - self.bytes.len()
+        }
+        self.bytes.extend_from(bytes.head(count))
+        Result::Ok(count)
+    }
+}
+
+fn is_would_block<T>(_ result: own Result<Error, T>) -> bool {
+    match result {
+        Result::Err(error) => match error.kind() {
+            ErrorKind::WouldBlock => true,
+            _ => false,
+        },
+        Result::Ok(_) => false,
+    }
+}
+
+#[test]
+fn read_exact_partial_error_leaves_prefix_and_recovers() {
+    var reader = InterruptingReader::new()
+    var output = MemBuffer::new(6)
+    for i in 0 .. 6 {
+        output[i] = 0xee
+    }
+    assert!(is_would_block(reader.read_exact(output.span())))
+    assert!(reader.position == 3 && output.span().head(3) == "abc")
+    assert!(
+        output[3] == 0xee && output[4] == 0xee && output[5] == 0xee,
+    )
+    match reader.read_exact(output.span().tail(3)) {
+        Result::Ok(_) => {},
+        Result::Err(_) => assert!(false),
+    }
+    assert!(output.span() == "abcdef")
+    var last = MemBuffer::new(1)
+    match reader.read_exact(last.span()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => assert!(false),
+    }
+    assert!(last.span() == "g")
+}
+
+#[test]
+fn read_to_end_partial_error_keeps_appended_prefix() {
+    var reader = InterruptingReader::new()
+    var output = format!("prefix")
+    assert!(is_would_block(reader.read_to_end(mut output)))
+    assert!(reader.position == 3 && output.span() == "prefixabc")
+    match reader.read_to_end(mut output) {
+        Result::Ok(count) => assert!(count == 4),
+        Result::Err(_) => assert!(false),
+    }
+    assert!(output.span() == "prefixabcdefg")
+}
+
+#[test]
+fn write_all_partial_error_keeps_committed_prefix() {
+    var writer = InterruptingWriter::new()
+    assert!(
+        is_would_block(writer.write_all(format!("abcdefg").span())),
+    )
+    assert!(writer.bytes.span() == "abc")
+    match writer.write_all(format!("defg").span()) {
+        Result::Ok(_) => {},
+        Result::Err(_) => assert!(false),
+    }
+    assert!(writer.bytes.span() == "abcdefg")
+}

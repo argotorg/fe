@@ -1,0 +1,99 @@
+// CREATE2 in delegated code uses the delegating contract as deployer.
+use core::ptr::MemBuffer
+use std::evm::{Address, Call, Create, Ctx, Evm, clones}
+use std::evm::crypto::keccak256
+
+msg ProxyMsg {
+    #[selector = sol("value()")]
+    Value -> u256,
+}
+
+pub contract Implementation {
+    recv ProxyMsg {
+        Value -> u256 {
+            77
+        }
+    }
+}
+
+msg FactoryMsg {
+    #[selector = 0x12345678]
+    Deploy { implementation: Address, salt: u256 } -> Address,
+}
+
+pub contract FactoryLogic {
+    recv FactoryMsg {
+        Deploy { implementation, salt } -> Address
+        uses (ctx: Ctx, create: mut Create)
+        {
+            let predicted = clones::predict_deterministic_address(
+                implementation,
+                salt,
+                deployer: ctx.address(),
+            )
+            let deployed = clones::clone_deterministic(implementation, salt, value: Wei::zero())
+            assert!(deployed == predicted)
+            deployed
+        }
+    }
+}
+
+msg HostMsg {
+    #[selector = 0x87654321]
+    DelegateDeploy { logic: Address, implementation: Address, salt: u256 } -> Address,
+}
+
+pub contract DelegateHost {
+    recv HostMsg {
+        DelegateDeploy { logic, implementation, salt } -> Address
+        uses (call: mut Call)
+        {
+            call.delegate(
+                addr: logic,
+                gas: 300000,
+                message: FactoryMsg::Deploy { implementation, salt },
+            )
+        }
+    }
+}
+
+// Independently assemble 0xff || deployer[20] || salt[32] || initcode_hash[32].
+// Existing vector tests separately pin the helper's ERC-1167 initcode bytes.
+fn create2_oracle(_ deployer: Address, _ implementation: Address, salt: u256) -> Address {
+    let initcode_hash = keccak256(clones::clone_initcode(implementation).span())
+    var preimage = MemBuffer::new(85)
+    preimage[0] = 0xff
+    preimage.write_word(offset: 1, value: deployer.word() << 96)
+    preimage.write_word(offset: 21, value: salt)
+    preimage.write_word(offset: 53, value: initcode_hash)
+    Address::new(keccak256(preimage.span()) & ((1 << 160) - 1))
+}
+
+#[test]
+fn delegated_clone_uses_host_as_create2_deployer()
+uses (evm: mut Evm, ctx: Ctx)
+{
+    let implementation = evm.create2<Implementation>(value: Wei::zero(), args: (), salt: 1)
+    let logic = evm.create2<FactoryLogic>(value: Wei::zero(), args: (), salt: 2)
+    let host = evm.create2<DelegateHost>(value: Wei::zero(), args: (), salt: 3)
+    let salt = 0x31415926535897932384626433832795
+    let expected = create2_oracle(host, implementation, salt)
+    let wrong_context = create2_oracle(logic, implementation, salt)
+    let actual: Address = evm
+        .call(
+            addr: host,
+            gas: 500000,
+            value: Wei::zero(),
+            message: HostMsg::DelegateDeploy { logic, implementation, salt },
+        )
+    assert!(actual == expected && actual != wrong_context)
+    assert!(ctx.extcodesize(actual) == 45)
+    let value: u256 = evm
+        .call(
+            addr: actual,
+            gas: 100000,
+            value: Wei::zero(),
+            message: ProxyMsg::Value {},
+        )
+    assert!(value == 77)
+}

@@ -620,6 +620,51 @@ impl<T> MemVec<T> {
     }
 }
 
+fn checked_slice_range(_ extent: usize, _ start: usize, _ len: usize) -> Option<(usize, usize)> {
+    if start > extent || len > extent - start {
+        return Option::None
+    }
+    Option::Some((start, len))
+}
+
+#[test(sym)]
+fn try_slice_stays_within_word_boundaries() {
+    let extent = ingot::spec::any<u8>() as usize
+    let start = ingot::spec::any<u8>() as usize
+    let count = ingot::spec::any<u8>() as usize
+    ingot::spec::assume(extent >= 31 && extent <= 65)
+
+    let expected = start <= extent && start + count <= extent
+    match checked_slice_range(extent, start, count) {
+        Option::Some((actual_start, actual_count)) => {
+            ingot::spec::assert(expected)
+            ingot::spec::assert(actual_start == start && actual_count == count)
+        }
+        Option::None => ingot::spec::assert(!expected),
+    }
+}
+
+/// The range check must not accept a wrapped end near the largest index.
+#[test(sym)]
+fn checked_slice_rejects_wrapped_end() {
+    let distance = ingot::spec::any<u8>() as usize
+    let extent = usize::max()
+    let start = extent - distance
+    let valid_len = distance
+    let invalid_len = distance + 1
+
+    match checked_slice_range(extent, start, valid_len) {
+        Option::Some((actual_start, actual_len)) => {
+            ingot::spec::assert(actual_start == start && actual_len == valid_len)
+        }
+        Option::None => ingot::spec::assert(false),
+    }
+    match checked_slice_range(extent, start, invalid_len) {
+        Option::None => {},
+        Option::Some(_) => ingot::spec::assert(false),
+    }
+}
+
 impl<T> MemSlice<T> {
     /// Construct a slice over a raw memory range.
     ///
@@ -665,10 +710,7 @@ impl<T> MemSlice<T> {
     /// The range `start..start + len`, if this slice contains it; pass it to
     /// `slice`.
     pub fn try_slice(self, start: usize, len: usize) -> Option<(usize, usize)> {
-        if start > self.len || len > self.len - start {
-            return Option::None
-        }
-        Option::Some((start, len))
+        checked_slice_range(self.len, start, len)
     }
 
     pub fn slice(mut? self, offset: usize, len: usize) -> mut? Self {

@@ -1,0 +1,132 @@
+// ERC-165 probes must classify the raw STATICCALL response, even when the
+// target does not return an ABI-canonical bool.
+use core::abi::store_word
+use core::ptr::MemBuffer
+use std::abi::{Bytes4, sol}
+use std::evm::{Address, Call, Ctx, Evm, RawOps, erc165}
+
+msg ProbeMsg {
+    #[selector = sol("supportsInterface(bytes4)")]
+    Supports { id: Bytes4 } -> bool,
+}
+
+struct Reply { word: u256, len: usize, mode: u8 }
+
+// mode 0: return the configured bytes for every interface;
+// mode 1: return a noncanonical true word for ERC-165 and the chosen interface,
+//         zero for all others, including the invalid interface;
+// mode 2: revert on every query;
+// mode 3: report whether the received gas is at most the ERC-165 probe cap.
+pub contract ReplyTarget {
+    mut reply: Reply,
+
+    init(word: u256, len: usize, mode: u8)
+    uses (mut reply)
+    {
+        reply.word = word
+        reply.len = len
+        reply.mode = mode
+    }
+
+    recv ProbeMsg {
+        Supports { id } -> bool uses (reply, ctx: Ctx, raw: mut RawOps) {
+            if reply.mode == 2 {
+                revert(0xdeadbeef as u256)
+            }
+            let word = if reply.mode == 1 {
+                if id.val == 0x01ffc9a7 || id.val == 0x12345678 {
+                    2
+                } else {
+                    0
+                }
+            } else if reply.mode == 3 {
+                if ctx.gas() <= 30000 { 1 } else { 0 }
+            } else {
+                reply.word
+            }
+            let alloc = if reply.len < 32 { 32 } else { reply.len }
+            var data = MemBuffer::new(alloc)
+            unsafe {
+                store_word(ptr: data.ptr(), value: word)
+            }
+            unsafe {
+                data.set_len(reply.len)
+            }
+            raw.return_data(data: data.span())
+        }
+    }
+}
+
+fn deploy(word: u256, len: usize, mode: u8, salt: u256) -> Address
+uses (evm: mut Evm)
+{
+    evm.create2<ReplyTarget>(value: Wei::zero(), args: (word, len, mode), salt)
+}
+
+#[test]
+fn unchecked_requires_a_full_word_and_accepts_nonzero_words()
+uses (evm: mut Evm)
+{
+    let empty = deploy(word: 1, len: 0, mode: 0, salt: 1)
+    let short = deploy(word: 1, len: 31, mode: 0, salt: 2)
+    let zero = deploy(word: 0, len: 32, mode: 0, salt: 3)
+    let noncanonical = deploy(word: 2, len: 32, mode: 0, salt: 4)
+    let extended = deploy(word: 2, len: 64, mode: 0, salt: 5)
+    with (Call = evm) {
+        assert(
+            !erc165::supports_interface_unchecked(empty, interface_id: 0x12345678),
+        )
+        assert(
+            !erc165::supports_interface_unchecked(short, interface_id: 0x12345678),
+        )
+        assert(
+            !erc165::supports_interface_unchecked(zero, interface_id: 0x12345678),
+        )
+        assert(
+            erc165::supports_interface_unchecked(noncanonical, interface_id: 0x12345678),
+        )
+        assert(
+            erc165::supports_interface_unchecked(extended, interface_id: 0x12345678),
+        )
+    }
+}
+
+#[test]
+fn invalid_id_and_revert_disqualify_target() uses (evm: mut Evm) {
+    let unconditional = deploy(word: 1, len: 32, mode: 0, salt: 6)
+    let reverts = deploy(word: 0, len: 32, mode: 2, salt: 7)
+    with (Call = evm) {
+        assert(
+            erc165::supports_interface_unchecked(unconditional, interface_id: 0xffffffff),
+        )
+        assert(!erc165::supports_erc165(unconditional))
+        assert(
+            !erc165::supports_interface(unconditional, interface_id: 0x12345678),
+        )
+        assert(
+            !erc165::supports_interface_unchecked(reverts, interface_id: 0x12345678),
+        )
+        assert(!erc165::supports_erc165(reverts))
+        assert(
+            !erc165::supports_interface(reverts, interface_id: 0x12345678),
+        )
+    }
+}
+
+#[test]
+fn noncanonical_compliant_target_and_gas_cap() uses (evm: mut Evm) {
+    let compliant = deploy(word: 0, len: 33, mode: 1, salt: 8)
+    let gas_probe = deploy(word: 0, len: 32, mode: 3, salt: 9)
+    with (Call = evm) {
+        assert(erc165::supports_erc165(compliant))
+        assert(
+            erc165::supports_interface(compliant, interface_id: 0x12345678),
+        )
+        assert(
+            !erc165::supports_interface(compliant, interface_id: 0x87654321),
+        )
+        assert(
+            erc165::supports_interface_unchecked(gas_probe, interface_id: 0x12345678),
+        )
+    }
+}

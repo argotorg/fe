@@ -464,3 +464,58 @@ pub fn saturating_mul_i256(a: i256, b: i256) -> i256 { saturating_mul_signed_imp
 pub fn saturating_add_isize(a: isize, b: isize) -> isize { saturating_add_signed_impl(a, b) }
 pub fn saturating_sub_isize(a: isize, b: isize) -> isize { saturating_sub_signed_impl(a, b) }
 pub fn saturating_mul_isize(a: isize, b: isize) -> isize { saturating_mul_signed_impl(a, b) }
+
+#[test(sym)]
+fn saturating_u8_add_sub_match_wide_oracle() {
+    // Both operands range over every u8, so the checks include overflow and underflow.
+    let a = ingot::spec::any<u8>()
+    let b = ingot::spec::any<u8>()
+    let wide_a = a as u256
+    let wide_b = b as u256
+    let sum = wide_a + wide_b
+    let expected_add = if sum > 255 { 255 } else { sum }
+    let expected_sub = if wide_a < wide_b { 0 } else { wide_a - wide_b }
+    ingot::spec::assert((saturating_add_u8(a, b) as u256) == expected_add)
+    ingot::spec::assert((saturating_sub_u8(a, b) as u256) == expected_sub)
+}
+
+#[test(sym)]
+fn saturating_i8_add_sub_match_wide_oracle() {
+    // Every i8 pair is covered; i16 arithmetic cannot overflow for add or sub.
+    let a = ingot::spec::any<i8>()
+    let b = ingot::spec::any<i8>()
+    let wide_a = a as i16
+    let wide_b = b as i16
+    let sum = wide_a + wide_b
+    let difference = wide_a - wide_b
+    let expected_add = if sum > 127 { 127 } else { if sum < -128 { -128 } else { sum } }
+    let expected_sub = if difference > 127 { 127 } else { if difference < -128 { -128 } else { difference } }
+    ingot::spec::assert((saturating_add_i8(a, b) as i16) == expected_add)
+    ingot::spec::assert((saturating_sub_i8(a, b) as i16) == expected_sub)
+}
+
+#[test(sym)]
+fn saturating_i8_mul_matches_wide_product() {
+    let a = ingot::spec::any<i8>()
+    let b = ingot::spec::any<i8>()
+    let product = (a as i16) * (b as i16)
+    let expected = if product > 127 { 127 } else { if product < -128 { -128 } else { product } }
+    ingot::spec::assert((saturating_mul_i8(a, b) as i16) == expected)
+}
+
+#[test(sym)]
+fn signed_i8_quotient_remainder_obey_truncation() {
+    let a = ingot::spec::any<i8>()
+    let b = ingot::spec::any<i8>()
+    ingot::spec::assume(b != 0)
+    ingot::spec::assume(!(a == -128 && b == -1))
+    let aa = a as i16
+    let bb = b as i16
+    let q = checked_div_i8(a, b) as i16
+    let r = checked_rem_i8(a, b) as i16
+    let abs_b = if bb < 0 { -bb } else { bb }
+    let abs_r = if r < 0 { -r } else { r }
+    ingot::spec::assert(aa == q * bb + r)
+    ingot::spec::assert(abs_r < abs_b)
+    ingot::spec::assert(r == 0 || (r > 0) == (aa > 0))
+}

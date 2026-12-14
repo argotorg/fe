@@ -1,0 +1,140 @@
+// Three nested dynamic tuple elements, including 0-, 31-, and 33-byte tails.
+// The expected word layout is generated independently by
+// generate_abi_nested_record_boundaries.py.
+use core::ptr::{MemBuffer, MemVec}
+use std::abi::{Bytes, DynArray, bytes_from_words_prefix}
+use std::evm::{Address, Call, Evm, encode_msg_calldata}
+
+const AA31: u256 = 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00
+const CC32: u256 = 0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+msg Records {
+    #[selector = 0x11223344]
+    Check { rows: DynArray<(u256, Bytes)> } -> u256,
+}
+
+pub contract RecordsReceiver {
+    recv Records {
+        Check { rows } -> u256 {
+            assert!(rows.len() == 3)
+            let a = rows.get(0)
+            let b = rows.get(1)
+            let c = rows.get(2)
+            assert!(a.0 == 7 && a.1.len() == 0)
+            assert!(b.0 == 8 && b.1.len() == 31)
+            assert!(b.1.byte_at(0) == 0xaa && b.1.byte_at(30) == 0xaa)
+            assert!(c.0 == 9 && c.1.len() == 33)
+            assert!(c.1.byte_at(0) == 0xcc && c.1.byte_at(31) == 0xcc)
+            assert!(c.1.byte_at(32) == 0xdd)
+            7 + 8 * 31 + 9 * 33
+        }
+    }
+}
+
+fn message() -> Records::Check {
+    var rows = MemVec<(u256, Bytes)>::new()
+    rows.push((7, Bytes::empty()))
+    rows.push((8, Bytes::from_word_prefix(word: AA31, len: 31)))
+    rows.push((9, bytes_from_words_prefix<33, 2>([CC32, 0xdd << 248])))
+    Records::Check { rows: DynArray::from_slice(rows.as_slice()) }
+}
+
+fn expected_calldata() -> MemBuffer {
+    var out = MemBuffer::new(548)
+    out.write_word(offset: 0, value: 0x11223344 << 224)
+    // The selector occupies the first four bytes. Word positions below
+    // are from an independent ABI encoder in the adjacent Python file.
+    let words: [u256; 17] = [
+        32,
+        3,
+        96,
+        192,
+        320,
+        7,
+        64,
+        0,
+        8,
+        64,
+        31,
+        AA31,
+        9,
+        64,
+        33,
+        CC32,
+        0xdd << 248,
+    ]
+    for i in 0 .. 17 {
+        out.write_word(offset: 4 + i * 32, value: words[i])
+    }
+    out
+}
+
+fn check_call(_ target: Address, _ data: MemBuffer, _ len: usize, _ should_pass: bool)
+uses (evm: mut Evm)
+{
+    var ret = MemBuffer::with_capacity(32)
+    let result = evm
+        .raw_call(
+            addr: target,
+            gas: 3000000,
+            value: Wei::zero(),
+            args: unsafe {
+                data.span().slice(offset: 0, len: len)
+            },
+            ret: mut ret,
+        )
+    assert!(result.success() == should_pass)
+    if should_pass {
+        assert!(ret.len() == 32 && ret.read_word(0) == 552)
+    }
+}
+
+#[test]
+fn nested_tuple_array_encoding_matches_independent_layout() {
+    let actual = encode_msg_calldata(message())
+    let expected = expected_calldata()
+    assert!(actual.len() == expected.len())
+    for i in 0 .. actual.len() {
+        assert!(actual.span().byte_at(i) == expected.span().byte_at(i))
+    }
+}
+
+#[test]
+fn typed_call_passes() uses (evm: mut Evm) {
+    let target = evm.create2<RecordsReceiver>(value: Wei::zero(), args: (), salt: 8)
+    let value: u256 = evm.call(
+            addr: target,
+            gas: 3000000,
+            value: Wei::zero(),
+            message: message(),
+        )
+    assert!(value == 552)
+}
+
+#[test]
+fn nested_tuple_array_short_boundary_reverts() uses (evm: mut Evm) {
+    let target = evm.create2<RecordsReceiver>(value: Wei::zero(), args: (), salt: 0)
+    check_call(target, expected_calldata(), 516, false)
+}
+
+#[test]
+fn nested_tuple_array_unpadded_boundary_passes() uses (evm: mut Evm) {
+    let target = evm.create2<RecordsReceiver>(value: Wei::zero(), args: (), salt: 1)
+    check_call(target, expected_calldata(), 517, true)
+}
+
+#[test]
+fn nested_tuple_array_padded_boundary_passes() uses (evm: mut Evm) {
+    let target = evm.create2<RecordsReceiver>(value: Wei::zero(), args: (), salt: 2)
+    check_call(target, expected_calldata(), 548, true)
+}
+
+#[test]
+fn nested_tuple_array_corrupted_offsets_revert() uses (evm: mut Evm) {
+    let target = evm.create2<RecordsReceiver>(value: Wei::zero(), args: (), salt: 1)
+    for offset in [0 as u256, 64, 192, u256::max(), u256::max() - 31] {
+        var data = expected_calldata()
+        data.write_word(offset: 4 + 4 * 32, value: offset)
+        check_call(target, data, 548, false)
+    }
+}

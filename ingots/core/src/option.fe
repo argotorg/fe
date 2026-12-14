@@ -141,3 +141,29 @@ impl Monad for Option {
         }
     }
 }
+
+#[test(lean)]
+fn take_returns_original_and_clears_source() {
+    let value = ingot::spec::any<u8>()
+    let choose_some = ingot::spec::any<bool>()
+    // No assumptions: cover every byte and both Option variants.
+    var source = if choose_some { Option::Some(value) } else { Option::None }
+    let taken = source.take()
+
+    if choose_some {
+        match taken {
+            Option::Some(actual) => ingot::spec::assert(actual == value)
+            Option::None => ingot::spec::assert(false)
+        }
+    } else {
+        match taken {
+            Option::Some(_) => ingot::spec::assert(false)
+            Option::None => ()
+        }
+    }
+
+    match source {
+        Option::Some(_) => ingot::spec::assert(false)
+        Option::None => ()
+    }
+}

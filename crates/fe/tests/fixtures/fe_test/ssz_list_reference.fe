@@ -1,0 +1,181 @@
+// Python hashlib reference roots from generate_ssz_list_reference.py.
+use core::num::IntDowncast
+use core::ptr::MemBuffer
+use std::evm::ssz::{self, Merkleize}
+
+#[test]
+fn list_of_bytes32_limit_16_len_0() {
+    let root = (0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0)
+        .merkleize()
+    assert!(
+        ssz::mix_in_length(root: root, len: 0)
+            == 0x792930bbd5baac43bcc798ee49aa8185ef76bb3b44ba62b91d86ae569e4bb535,
+    )
+}
+
+#[test]
+fn list_of_bytes32_limit_16_len_1() {
+    let root = (
+        0x5121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+    )
+        .merkleize()
+    assert!(
+        ssz::mix_in_length(root: root, len: 1)
+            == 0xfb294192272aa1f349d5be5fa10948c3ece991620195ad2805352cdd2baeff35,
+    )
+}
+
+#[test]
+fn list_of_bytes32_limit_16_len_7() {
+    let root = (
+        0x5121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98,
+        0x1623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9,
+        0x2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adba,
+        0x3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97a4b1becb,
+        0x495663707d8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdc,
+        0x5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0ed,
+        0x6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+    )
+        .merkleize()
+    assert!(
+        ssz::mix_in_length(root: root, len: 7)
+            == 0x54f45e41cd77f36381641790b9d83d8f105bf981769b2e38c8ef24c175c567e8,
+    )
+}
+
+#[test]
+fn list_of_bytes32_limit_16_len_8() {
+    let root = (
+        0x5121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98,
+        0x1623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9,
+        0x2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adba,
+        0x3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97a4b1becb,
+        0x495663707d8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdc,
+        0x5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0ed,
+        0x6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe,
+        0x7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f5020f,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+    )
+        .merkleize()
+    assert!(
+        ssz::mix_in_length(root: root, len: 8)
+            == 0x222c69f59bb1f41740b00168e43ec4ab43f2f01ea758c21e8449d691b75ebed1,
+    )
+}
+
+#[test]
+fn list_of_bytes32_limit_16_len_9() {
+    let root = (
+        0x5121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98,
+        0x1623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9,
+        0x2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adba,
+        0x3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97a4b1becb,
+        0x495663707d8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdc,
+        0x5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0ed,
+        0x6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe,
+        0x7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f5020f,
+        0x8d9aa7b4c1cedbe8f5020f1c293643505d6a7784919eabb8c5d2dfecf9061320,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+        0x0,
+    )
+        .merkleize()
+    assert!(
+        ssz::mix_in_length(root: root, len: 9)
+            == 0x592676a688046dce2567af0edf315e54b4a88e95f9eb98782defad284d25a39,
+    )
+}
+
+#[test]
+fn list_of_bytes32_limit_16_len_16() {
+    let root = (
+        0x5121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764717e8b98,
+        0x1623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875828f9ca9,
+        0x2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c798693a0adba,
+        0x3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97a4b1becb,
+        0x495663707d8a97a4b1becbd8e5f2ff0c192633404d5a6774818e9ba8b5c2cfdc,
+        0x5a6774818e9ba8b5c2cfdce9f603101d2a3744515e6b7885929facb9c6d3e0ed,
+        0x6b7885929facb9c6d3e0edfa0714212e3b4855626f7c8996a3b0bdcad7e4f1fe,
+        0x7c8996a3b0bdcad7e4f1fe0b1825323f4c596673808d9aa7b4c1cedbe8f5020f,
+        0x8d9aa7b4c1cedbe8f5020f1c293643505d6a7784919eabb8c5d2dfecf9061320,
+        0x9eabb8c5d2dfecf90613202d3a4754616e7b8895a2afbcc9d6e3f0fd0a172431,
+        0xafbcc9d6e3f0fd0a1724313e4b5865727f8c99a6b3c0cddae7f4010e1b283542,
+        0xc0cddae7f4010e1b2835424f5c697683909daab7c4d1deebf805121f2c394653,
+        0xd1deebf805121f2c394653606d7a8794a1aebbc8d5e2effc091623303d4a5764,
+        0xe2effc091623303d4a5764717e8b98a5b2bfccd9e6f3000d1a2734414e5b6875,
+        0xf3000d1a2734414e5b6875828f9ca9b6c3d0ddeaf704111e2b3845525f6c7986,
+        0x4111e2b3845525f6c798693a0adbac7d4e1eefb0815222f3c495663707d8a97,
+    )
+        .merkleize()
+    assert!(
+        ssz::mix_in_length(root: root, len: 16)
+            == 0xa8c3604c3967e1681324a296e771332b9195deb7824aa58e32776fa51584ad60,
+    )
+}
+
+#[test]
+fn exact_extent_byte_vectors_match_hashlib() {
+    var bytes48 = MemBuffer::new(48)
+    for i in 0 .. 48 {
+        bytes48[i] = ((73 * i + 19) % 256).downcast_unchecked()
+    }
+    assert!(
+        ssz::hash_tree_root<ssz::ByteVector<48>>(bytes48.span(), start: 0, len: 48)
+            == 0x38a8f15f29d29f534b033c471bdf3a0971eeeac0c5bcb1fc089b2ebeb9e6060a,
+    )
+    var bytes96 = MemBuffer::new(96)
+    for i in 0 .. 96 {
+        bytes96[i] = ((73 * i + 19) % 256).downcast_unchecked()
+    }
+    assert!(
+        ssz::hash_tree_root<ssz::ByteVector<96>>(bytes96.span(), start: 0, len: 96)
+            == 0xd16336b1661d9dbd25cca506ba7e71553ba412f170741820c43fd7f6b9ef5c65,
+    )
+}
+
+#[test(should_revert, panic = 0x1)]
+fn byte_vector_48_rejects_wrong_declared_length() {
+    let bytes = MemBuffer::new(48)
+    let _ = ssz::hash_tree_root<ssz::ByteVector<48>>(bytes.span(), start: 0, len: 47)
+}
+
+#[test(should_revert, panic = 0x32)]
+fn byte_vector_96_rejects_short_input_span() {
+    let bytes = MemBuffer::new(95)
+    let _ = ssz::hash_tree_root<ssz::ByteVector<96>>(bytes.span(), start: 0, len: 96)
+}

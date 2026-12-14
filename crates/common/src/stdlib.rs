@@ -174,6 +174,7 @@ fn clear_library(db: &mut dyn InputDb, base_url: &str) {
 
 #[derive(Embed)]
 #[folder = "../../ingots/core"]
+#[exclude = "proofs/**"]
 pub struct Core;
 
 pub trait HasBuiltinCore: InputDb {
@@ -196,6 +197,7 @@ impl<T: InputDb> HasBuiltinCore for T {
 
 #[derive(Embed)]
 #[folder = "../../ingots/std"]
+#[exclude = "proofs/**"]
 pub struct Std;
 
 pub trait HasBuiltinStd: InputDb {

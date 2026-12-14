@@ -6,6 +6,7 @@ use core::abi::{
     AbiDecoder,
     AbiSize,
     ByteInput,
+    Bytes,
     BytesView,
     Decode,
     StringView,
@@ -38,6 +39,84 @@ fn canonical_signed_word(word: u256, mask: u256, sign_bit: u256) -> u256 {
     }
 
     revert_empty()
+}
+
+#[test(sym)]
+fn bool_decoder_accepts_canonical_zero_and_one() {
+    let bit = core::spec::any<bool>()
+    let word = if bit { 1 } else { 0 }
+    core::spec::assert(Sol::decode_bool_word(word) == bit)
+}
+
+#[test]
+fn abi_concrete_dynamic_output_offsets_are_relative_to_base() {
+    var encoded = Bytes::zeroed(100)
+    encoded.span().write_word(offset: 4, value: 32)
+    encoded.span().write_word(offset: 36, value: 3)
+    encoded.span().write_word(offset: 68, value: 0x616263 << 232)
+    let decoded: Bytes = decode_output_at(encoded.span(), base: 4)
+    core::assert(decoded.len() == 3)
+    core::assert(decoded.span().byte_at(0) == 0x61)
+    core::assert(decoded.span().byte_at(1) == 0x62)
+    core::assert(decoded.span().byte_at(2) == 0x63)
+}
+
+#[test(should_revert)]
+fn abi_concrete_dynamic_output_rejects_oob_tail() {
+    var encoded = Bytes::zeroed(64)
+    encoded.span().write_word(offset: 0, value: 32)
+    encoded.span().write_word(offset: 32, value: 33)
+    let decoded: Bytes = decode_output(encoded.span())
+    core::assert(decoded.len() == 33)
+}
+
+#[test]
+fn abi_concrete_tuple_input_reads_both_heads_from_base() {
+    var encoded = Bytes::zeroed(68)
+    encoded.span().write_word(offset: 4, value: 7)
+    encoded.span().write_word(offset: 36, value: 258)
+    let values: (u8, u16) = decode_input_at(encoded.span(), base: 4)
+    core::assert(values.0 == 7)
+    core::assert(values.1 == 258)
+}
+
+#[test]
+fn abi_two_dynamic_fields_may_share_one_tail() {
+    var encoded = Bytes::zeroed(128)
+    encoded.span().write_word(offset: 0, value: 64)
+    encoded.span().write_word(offset: 32, value: 64)
+    encoded.span().write_word(offset: 64, value: 3)
+    encoded.span().write_word(offset: 96, value: 0x616263 << 232)
+    let pair: (Bytes, Bytes) = decode_output(encoded.span())
+    core::assert(pair.0.len() == 3 && pair.1.len() == 3)
+    core::assert(
+        pair.0.span().byte_at(0) == 0x61 && pair.1.span().byte_at(2) == 0x63,
+    )
+}
+
+#[test]
+fn abi_dynamic_fields_follow_their_own_nonmonotone_offsets() {
+    var encoded = Bytes::zeroed(192)
+    encoded.span().write_word(offset: 0, value: 128)
+    encoded.span().write_word(offset: 32, value: 64)
+    encoded.span().write_word(offset: 64, value: 1)
+    encoded.span().write_word(offset: 96, value: 0x42 << 248)
+    encoded.span().write_word(offset: 128, value: 1)
+    encoded.span().write_word(offset: 160, value: 0x41 << 248)
+    let pair: (Bytes, Bytes) = decode_output(encoded.span())
+    core::assert(pair.0.len() == 1 && pair.0.span().byte_at(0) == 0x41)
+    core::assert(pair.1.len() == 1 && pair.1.span().byte_at(0) == 0x42)
+}
+
+#[test(should_revert)]
+fn abi_second_dynamic_tail_cannot_extend_past_input() {
+    var encoded = Bytes::zeroed(160)
+    encoded.span().write_word(offset: 0, value: 64)
+    encoded.span().write_word(offset: 32, value: 128)
+    encoded.span().write_word(offset: 64, value: 1)
+    encoded.span().write_word(offset: 96, value: 0x41 << 248)
+    encoded.span().write_word(offset: 128, value: 1)
+    let _: (Bytes, Bytes) = decode_output(encoded.span())
 }
 
 /// Compute the 4-byte Solidity selector from the fixed-width packed encoding.

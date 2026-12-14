@@ -661,6 +661,15 @@ impl SolWrappingInt for Uint24 {
     fn from_wrapping_word(_ word: u256) -> Self { Uint24 { val: wrapping_unsigned_u32(word: word, bits: 24) } }
 }
 impl SolInt for Uint24 {}
+
+/// A Solidity uint24 keeps exactly the low three bytes of any EVM word.
+#[test(sym)]
+fn uint24_wrapping_word_matches_three_byte_mask() {
+    let word = core::spec::any<u256>()
+    let wrapped = Uint24::from_wrapping_word(word)
+    core::spec::assert((wrapped.val as u256) == (word & 0x00ffffff))
+}
+
 impl SolWrappingInt for Uint40 {
     fn raw_word(self) -> u256 { self.val as u256 }
     fn from_wrapping_word(_ word: u256) -> Self { Uint40 { val: wrapping_unsigned_u64(word: word, bits: 40) } }

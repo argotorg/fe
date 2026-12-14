@@ -1,0 +1,172 @@
+// A failed token helper inside multicall must roll back both the caller's
+// delegatecall writes and the successful external token call's writes.
+use core::abi::Encode
+use core::message::MsgVariant
+use std::abi::{Bytes, DynArray, dyn_array_from}
+use std::evm::{Address, Call, Ctx, Evm, CallOutcome, TokenCall, encode_msg_calldata, erc20}
+use std::evm::multicall::{self, MulticallMsg}
+
+msg TokenMsg {
+    #[selector = sol("transfer(address,uint256)")]
+    Transfer { receiver: Address, amount: u256 } -> bool,
+    #[selector = 0x01020304]
+    Count -> u256,
+}
+
+pub contract GoodToken {
+    mut calls: u256,
+
+    recv TokenMsg {
+        Transfer { receiver, amount } -> bool uses (mut calls) {
+            calls += 1
+            true
+        }
+        Count -> u256 uses (calls) {
+            calls
+        }
+    }
+}
+
+pub contract FalseToken {
+    mut calls: u256,
+
+    recv TokenMsg {
+        Transfer { receiver, amount } -> bool uses (mut calls) {
+            calls += 1
+            false
+        }
+        Count -> u256 uses (calls) {
+            calls
+        }
+    }
+}
+
+msg LedgerMsg {
+    #[selector = 0x11111111]
+    Add { value: u256 } -> u256,
+    #[selector = 0x22222222]
+    Pay { token: Address },
+    #[selector = 0x33333333]
+    Total -> u256,
+    #[selector = 0x44444444]
+    TryPay { token: Address } -> u256,
+}
+
+pub contract Ledger uses (ctx: Ctx, call: mut Call) {
+    mut total: u256,
+
+    recv LedgerMsg {
+        Add { value } -> u256 uses (mut total) {
+            total += value
+            total
+        }
+        Pay { token } uses (mut total, ctx, mut call) {
+            total += 10
+            erc20::safe_transfer(token, receiver: Address::new(7), amount: 5)
+            total += 100
+        }
+        Total -> u256 uses (total) {
+            total
+        }
+        TryPay { token } -> u256 uses (mut total, ctx, mut call) {
+            total += 10
+            let outcome = erc20::try_transfer(token, receiver: Address::new(7), amount: 5)
+            total += 100
+            match outcome {
+                TokenCall::Ok => 0,
+                TokenCall::Reverted => 1,
+                TokenCall::BadReturn => 2,
+                TokenCall::NoCode => 3,
+            }
+        }
+    }
+
+    recv MulticallMsg {
+        Multicall { data } -> DynArray<Bytes> uses (ctx, mut call) {
+            multicall::multicall(data)
+        }
+    }
+}
+
+fn entry<M>(_ message: own M) -> Bytes where M: MsgVariant<Sol> + Encode<Sol> {
+    Bytes::from_payload(source: encode_msg_calldata(message).span())
+}
+
+fn batch(_ target: Address, _ data: own DynArray<Bytes>) -> CallOutcome
+uses (call: mut Call)
+{
+    target.try_call(MulticallMsg::Multicall { data })
+}
+
+#[test]
+fn false_token_rolls_back_both_contracts_and_preserves_error()
+uses (evm: mut Evm)
+{
+    let ledger = evm.create2<Ledger>(value: Wei::zero(), args: (), salt: 1)
+    let token = evm.create2<FalseToken>(value: Wei::zero(), args: (), salt: 2)
+    let data = dyn_array_from(
+        [
+            entry(LedgerMsg::Add { value: 3 }),
+            entry(LedgerMsg::Pay { token }),
+            entry(LedgerMsg::Add { value: 7 }),
+        ],
+    )
+    with (Call = evm) {
+        let outcome = batch(ledger, data)
+        assert!(!outcome.success())
+        // Fe's revert(string) encodes one dynamic ABI string, without a selector.
+        let payload = outcome.returndata()
+        assert!(payload.len() == 96)
+        assert!(payload.word_at(0) == 32)
+        assert!(payload.word_at(32) == 22)
+        assert!(
+            payload.word_at(64) == 0x65726332303a207472616e73666572206661696c6564 << 80,
+        )
+        assert!(ledger.call(LedgerMsg::Total {}) == 0)
+        assert!(token.call(TokenMsg::Count {}) == 0)
+    }
+}
+
+#[test]
+fn successful_token_call_commits_once_in_order() uses (evm: mut Evm) {
+    let ledger = evm.create2<Ledger>(value: Wei::zero(), args: (), salt: 3)
+    let token = evm.create2<GoodToken>(value: Wei::zero(), args: (), salt: 4)
+    let data = dyn_array_from(
+        [
+            entry(LedgerMsg::Add { value: 3 }),
+            entry(LedgerMsg::Pay { token }),
+            entry(LedgerMsg::Add { value: 7 }),
+        ],
+    )
+    with (Call = evm) {
+        let outputs: DynArray<Bytes> = ledger.call(MulticallMsg::Multicall { data })
+        assert!(outputs.len() == 3)
+        assert!(outputs.get(0).word_at(0) == 3)
+        assert!(outputs.get(1).len() == 0)
+        assert!(outputs.get(2).word_at(0) == 120)
+        assert!(ledger.call(LedgerMsg::Total {}) == 120)
+        assert!(token.call(TokenMsg::Count {}) == 1)
+    }
+}
+
+#[test]
+fn nonreverting_bad_return_commits_both_contracts() uses (evm: mut Evm) {
+    let ledger = evm.create2<Ledger>(value: Wei::zero(), args: (), salt: 5)
+    let token = evm.create2<FalseToken>(value: Wei::zero(), args: (), salt: 6)
+    let data = dyn_array_from(
+        [
+            entry(LedgerMsg::Add { value: 3 }),
+            entry(LedgerMsg::TryPay { token }),
+            entry(LedgerMsg::Add { value: 7 }),
+        ],
+    )
+    with (Call = evm) {
+        let outputs: DynArray<Bytes> = ledger.call(MulticallMsg::Multicall { data })
+        assert!(outputs.len() == 3)
+        assert!(outputs.get(0).word_at(0) == 3)
+        assert!(outputs.get(1).word_at(0) == 2)
+        assert!(outputs.get(2).word_at(0) == 120)
+        assert!(ledger.call(LedgerMsg::Total {}) == 120)
+        assert!(token.call(TokenMsg::Count {}) == 1)
+    }
+}

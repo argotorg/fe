@@ -68,3 +68,52 @@ fn leading_zeroes_and_mixed_values() {
         )
     }
 }
+
+#[test]
+fn every_two_byte_decimal_pair() {
+    var input = MemBuffer::new(2)
+    for a in 0 .. 256 {
+        input[0] = black_box(a.downcast_unchecked())
+        for b in 0 .. 256 {
+            input[1] = black_box(b.downcast_unchecked())
+            let parsed = text::parse_uint(input.span())
+            let both_digits = a >= 48 && a <= 57 && b >= 48 && b <= 57
+            if both_digits {
+                assert!(parsed.unwrap() == ((a - 48) * 10 + (b - 48)) as u256)
+            } else {
+                assert!(parsed.is_none())
+            }
+        }
+    }
+}
+
+fn oracle_hex_digit(_ byte: usize) -> usize {
+    if byte >= 48 && byte <= 57 {
+        byte - 48
+    } else if byte >= 65 && byte <= 70 {
+        byte - 65 + 10
+    } else if byte >= 97 && byte <= 102 {
+        byte - 97 + 10
+    } else {
+        16
+    }
+}
+
+#[test]
+fn every_two_byte_hex_pair() {
+    var input = MemBuffer::new(2)
+    for a in 0 .. 256 {
+        input[0] = black_box(a.downcast_unchecked())
+        for b in 0 .. 256 {
+            input[1] = black_box(b.downcast_unchecked())
+            let parsed = text::parse_hex_uint(input.span())
+            let high = oracle_hex_digit(a)
+            let low = oracle_hex_digit(b)
+            if high < 16 && low < 16 {
+                assert!(parsed.unwrap() == (high * 16 + low) as u256)
+            } else {
+                assert!(parsed.is_none())
+            }
+        }
+    }
+}

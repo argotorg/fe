@@ -57,3 +57,14 @@ pub fn element_location<T>(_ first: u256, _ index: u256, bits: u256) -> Location
         Location { slot: first + index * storage_slots<T>(), offset: 0 }
     }
 }
+
+/// A u256 occupies one whole slot. Both inputs are unconstrained, so slot
+/// addition includes wraparound at 2**256, and there is no packed offset.
+#[test(sym)]
+fn element_location_u256_full_slots_wrap() {
+    let first = core::spec::any<u256>()
+    let index = core::spec::any<u256>()
+    let actual = element_location<u256>(first, index, bits: 256)
+    core::spec::assert(actual.slot == first.wrapping_add(index))
+    core::spec::assert(actual.offset == 0)
+}

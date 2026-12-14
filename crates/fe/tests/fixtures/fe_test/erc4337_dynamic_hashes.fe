@@ -1,0 +1,132 @@
+// Independent Python Keccak/ABI vectors for each dynamic bytes field at
+// empty and 31/32/33-byte boundaries, plus a nonempty paymaster data tail.
+// Reproduce constants with generate_erc4337_dynamic_hashes.py.
+use core::ptr::MemBuffer
+use std::abi::{Bytes, Bytes32}
+use std::evm::{Address, erc4337}
+use std::evm::erc4337::PackedUserOperation
+
+const SENDER: u256 = 0x102030405060708090a0b0c0d0e0f10111213141
+const ACCOUNT_GAS: u256 = (0x1122334455667788 << 128) | 0x99aabbccddeeff00
+const GAS_FEES: u256 = (0x3456789abcde << 128) | 0xfedcba987654
+
+fn patterned(_ len: usize, seed: usize, flip_last: bool) -> Bytes {
+    var data = MemBuffer::new(len)
+    for i in 0 .. len {
+        data[i] = ((seed + 17 * i) % 256).downcast_unchecked()
+    }
+    if flip_last {
+        data[len - 1] = data[len - 1] ^ 1
+    }
+    Bytes::from_payload(source: data.span())
+}
+
+fn operation(
+    _ init_len: usize,
+    _ call_len: usize,
+    _ paymaster_len: usize,
+    _ flipped_field: u8,
+) -> PackedUserOperation {
+    PackedUserOperation {
+        sender: Address::new(SENDER),
+        nonce: 0x123456789abcdef,
+        init_code: patterned(init_len, seed: 0x11, flip_last: flipped_field == 1),
+        call_data: patterned(call_len, seed: 0x52, flip_last: flipped_field == 2),
+        account_gas_limits: Bytes32 { val: ACCOUNT_GAS },
+        pre_verification_gas: 0x515253,
+        gas_fees: Bytes32 { val: GAS_FEES },
+        paymaster_and_data: patterned(paymaster_len, seed: 0x93, flip_last: flipped_field == 3),
+        signature: Bytes::empty(),
+    }
+}
+
+fn check_case(
+    _ init_len: usize,
+    _ call_len: usize,
+    _ paymaster_len: usize,
+    _ flipped_field: u8,
+    _ expected_v07: u256,
+    _ expected_v08: u256,
+) {
+    let op = operation(init_len, call_len, paymaster_len, flipped_field)
+    assert!(op.init_code.len() == init_len)
+    assert!(op.call_data.len() == call_len)
+    assert!(op.paymaster_and_data.len() == paymaster_len)
+    if paymaster_len == 54 {
+        assert!(op.paymaster_data().len() == 2)
+    }
+    assert!(
+        op.hash_v07(entry_point: erc4337::ENTRY_POINT_V07, chain_id: 31337) == expected_v07,
+    )
+    assert!(
+        op.hash_v08(entry_point: erc4337::ENTRY_POINT_V08, chain_id: 31337) == expected_v08,
+    )
+}
+
+#[test]
+fn dynamic_byte_hashes_match_independent_vectors() {
+    check_case(
+        0,
+        0,
+        0,
+        0,
+        0x472d1c9bc22b561780edf846f173a7f2f679bcbb386416a50d50f5125f91953a,
+        0xb0fd96e161234f51ca990acaefde340ef25551e13a23fd6e5bd6746234dfed12,
+    )
+    check_case(
+        31,
+        32,
+        33,
+        0,
+        0x4ec887a22d0e87d0bfc219eed84ba297714278762280d194d5a4c841fada990e,
+        0x4271568ae21e1e334e7f08430d70dafb662fa91bf3d53f2f8f209857e9b8993f,
+    )
+    check_case(
+        32,
+        33,
+        31,
+        0,
+        0xbc54cb1155ae781ae93a6ca2aa5cce0bc445c80b3ae3bd2f813c94e2ac782947,
+        0xb7d8797bf530ff00467a7fdbfb7ef7c0d1c0e639cabdc6544d549f39467c9f07,
+    )
+    check_case(
+        33,
+        31,
+        32,
+        0,
+        0x7d5008af561868aa45798c84a1a497ad97b6da8f794f91300a8621c3e454e6bd,
+        0xbf2c82dabe9b5bda86612be0882903763f7a6a2b59b31b5ca5eb4b69c5cd88d7,
+    )
+    check_case(
+        0,
+        0,
+        54,
+        0,
+        0xd4d873ecc79e9a7d50b41703234bc6ad30773072c981c85c65f595a49f7a1161,
+        0x7dc9cd2c26dd1e3806591173885a66a87a4039e13984b65d3ca95b03a7aa5a3c,
+    )
+    check_case(
+        31,
+        32,
+        33,
+        1,
+        0x54f945b5ca7f1f76ec19f39da71f5d5f37f55e907c05eb3f744e9dea55622f79,
+        0x3b4b1cc1b145becc6e5af100209813021c046251e643e48ef092a0795fc83892,
+    )
+    check_case(
+        31,
+        32,
+        33,
+        2,
+        0x42a14826a25605a26e8c7b277d609769e96919331999e843a4e1be6c091fe701,
+        0xca9cedbec32004fabfd42619b71ebf82f13af8dca76e90df4ceb240a2587a06a,
+    )
+    check_case(
+        31,
+        32,
+        33,
+        3,
+        0x3bf34ebc914e0b8420c3b6dea208bbcceb1998a1c081afadb541b7fb824bf029,
+        0x8501373a3c04211bb25558d96e602f3a6e2a11181e3a338a0e5cabcd9cadf8db,
+    )
+}

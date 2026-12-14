@@ -6,6 +6,28 @@ compiler and libraries from the checkout. Set `FE` to the absolute path of
 a prebuilt compiler to test its embedded libraries. This target runs separately
 from `make test`.
 
+## Library test writers
+
+A worker gets its own checkout with `fe.toml` and `ingots/`, plus a shared prepared tool directory on its `PATH`.
+Put the property in the same `.fe` module as the implementation. In core use `ingot::spec`; in std use `core::spec`.
+Use `#[test(sym)]` for the Sonatina/Z3 runner and `#[test(lean)]` for an exported Lean obligation.
+A property marked `#[test(sym, lean)]` can use both. Ordinary concrete runs skip those properties.
+
+```sh
+fe-property check std timestamp_advances_by_elapsed_hours
+fe-property export core concat_keeps_prefix
+fe-property prove core concat_keeps_prefix
+```
+
+`export` prints the path to the generated `TestModel.lean` and proof template.
+Keep the finished theorem in `ingots/<ingot>/proofs/<source module>/<test>/Proofs.lean`.
+For example, the proof for a test in `src/string.fe` lives under `proofs/string/`.
+`prove` regenerates the goal from this worker's current Fe files, checks the proof and its axioms,
+and runs `leanchecker`. A successful replay prints `proved <test>`. Changes to the library and its tests
+take effect on the next run with the same binaries. Generated artifacts go to each checkout's own `target/symbolic-lean/`.
+Assign a different source module to each concurrent writer. Return its source and proof changes, the command and result,
+and any witness or unresolved goal. [Tool preparation and proof authoring](lean/README.md)
+
 ## Fe specification library
 
 Run `fe test --engine symbolic tests/symbolic/spec` with Z3 on `PATH`.
@@ -27,12 +49,18 @@ fn shift_round_trip() {
 Each call to `any` draws a fresh input, including calls in a helper or a loop.
 Implement `Sym` to build a domain type from other symbolic values.
 `std::spec` re-exports the same API. The runner checks the selected functions
-in unoptimized Sonatina IR. A counterexample lists the input bit patterns in
-draw order. An unsupported instruction, an exhausted exploration limit, or
-assumptions that exclude every execution give an inconclusive result and a
-failing exit status. One test can explore up to 256 paths, 32 visits per block
+in unoptimized Sonatina IR. A counterexample shows the failing Fe expression when available, its source location and input bit patterns in draw order. Direct scalar draws also show their Fe type and local binding when available. The printed `--replay` command reruns that exact input sequence. An unsupported instruction reports `UNSUPPORTED`. An exploration limit or assumptions that exclude every execution report `UNPROVEN`. Both exit unsuccessfully. One test can explore up to 256 paths, 32 visits per block
 per call, 32 call frames and 10,000 instructions per path. Z3 gets 30 seconds
 per query.
+
+Raw EVM `sload`/`sstore` operate on a fresh zeroed storage state in symbolic
+tests. The runner tracks writes separately on each execution path and accounts
+for symbolic slot aliases. This models word storage in a single test execution;
+symbolic Keccak-derived keys, external calls, gas and contract deployment remain outside
+the supported effects. A property that needs an arbitrary prior value should
+write a value drawn with `any` before exercising the behavior.
+The negative storage control in `storage_controls.fe` checks that aliased slots
+yield a concrete counterexample and that its input words replay.
 
 The suite also runs the shift property with its bound widened to 249 and
 checks the reported inputs against 256-bit shift arithmetic.
@@ -43,12 +71,27 @@ Run `make test-lean` to export ordinary `#[test]` functions and replay the
 corresponding Lean proofs. The [authoring procedure](lean/README.md) covers
 creating a test, generating its obligation, reusing a lemma, and sharing a proof.
 
+The [fixed-bytes ABI test](../../ingots/std/src/abi/sol/types.fe) runs with both engines.
+Its [Lean proof](../../ingots/std/proofs/abi/sol/types/bytes3_abi_word_is_left_aligned/Proofs.lean)
+shows that every 24-bit payload survives left alignment and that the remaining 232 bits are zero.
+
+The [one-byte string test](../../ingots/core/src/string.fe) checks which byte
+survives concatenation when the output has room for one. Its
+[Lean proof](../../ingots/core/proofs/string/concat_keeps_prefix/Proofs.lean) covers all 65,536 input pairs,
+including either byte being zero. This test uses Lean because HEVM 0.57.0
+cannot execute the Osaka `CLZ` instruction used by string length.
+
 ## EVM library properties
 
 Each entry point checks a property. HEVM compares its
 compiled runtime with a second contract that has the same ABI and returns
 true. An assertion panic, an unexpected revert on valid input, or an
 inconclusive comparison fails the check.
+
+The [library boundary properties](library/src/properties.fe) cover replacement
+and take, tuple equality, packing across two words, unaligned endian writes,
+partial ABI words, Solidity `bytes3` and `uint24`, elapsed hours, and panic
+payload decoding. `make test-symbolic` checks all nine on compiled bytecode.
 
 | Property | Symbolic inputs and expected result |
 | --- | --- |

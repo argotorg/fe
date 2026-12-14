@@ -1,0 +1,65 @@
+// Ownership through an enum-producing branch, loop back-edge and assignment.
+// The separate live-ID array predicts exactly which destructors must have run.
+use core::mem::drop
+use core::ptr::{self, MemArray}
+
+struct Tracked { id: usize, counts: *u256 }
+
+impl core::ops::Drop for Tracked {
+    fn drop(own self) {
+        unsafe {
+            *ptr::offset(self.counts, self.id) += 1
+        }
+    }
+}
+
+enum Bundle {
+    Empty,
+    One(Tracked),
+    Two(Tracked, Tracked),
+}
+
+fn tracked(_ id: usize, _ counts: *u256) -> Tracked {
+    Tracked { id, counts }
+}
+
+#[test]
+fn branch_joined_owned_payloads_drop_once() {
+    let counters = MemArray<u256>::new_zeroed(129)
+    let counts = counters.ptr()
+    var live: [bool; 129] = [false; 129]
+    var created: usize = 0
+    var current = Bundle::Empty
+    for step in 0 .. 64 {
+        for id in 1 .. created + 1 {
+            live[id] = false
+        }
+        let next = if step % 4 == 0 {
+            created += 1
+            live[created] = true
+            Bundle::One(tracked(created, counts))
+        } else if step % 4 == 1 {
+            created += 1
+            let left = created
+            live[left] = true
+            created += 1
+            live[created] = true
+            Bundle::Two(tracked(left, counts), tracked(created, counts))
+        } else if step % 4 == 2 {
+            Bundle::Empty
+        } else {
+            created += 1
+            live[created] = true
+            Bundle::One(tracked(created, counts))
+        }
+        current = next
+        for id in 1 .. created + 1 {
+            let want: u256 = if live[id] { 0 } else { 1 }
+            assert!(unsafe { *ptr::offset(counts, id) } == want)
+        }
+    }
+    drop(current)
+    for id in 1 .. created + 1 {
+        assert!(unsafe { *ptr::offset(counts, id) } == 1)
+    }
+}

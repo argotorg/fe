@@ -166,6 +166,15 @@ pub fn is_sorted_unique<S: Index<usize> + Len>(_ seq: S) -> bool uses S::E
     true
 }
 
+#[test(lean)]
+fn sorted_unique_three_symbolic_bytes() {
+    let a = ingot::spec::any<u8>()
+    let b = ingot::spec::any<u8>()
+    let c = ingot::spec::any<u8>()
+    let seq: [u8; 3] = [a, b, c]
+    ingot::spec::assert(is_sorted_unique(seq) == (a < b && b < c))
+}
+
 /// The index of the first element of the sorted `seq` that is not less
 /// than `needle`, or `seq.len()` if there is none.
 pub fn lower_bound<S: Index<usize> + Len>(_ seq: S, _ needle: S::Output) -> usize uses S::E
@@ -184,6 +193,20 @@ pub fn lower_bound<S: Index<usize> + Len>(_ seq: S, _ needle: S::Output) -> usiz
     low
 }
 
+#[test(lean)]
+fn lower_bound_two_ordered_symbolic_bytes() {
+    let a = ingot::spec::any<u8>()
+    let b = ingot::spec::any<u8>()
+    let needle = ingot::spec::any<u8>()
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    let seq: [u8; 2] = [lo, hi]
+    let expected: usize = if needle <= lo { 0 }
+        else if needle <= hi { 1 }
+        else { 2 }
+    ingot::spec::assert(lower_bound(seq, needle) == expected)
+}
+
 /// The index of an element equal to `needle` in the sorted `seq`, like
 /// Solady's `searchSorted`. With duplicates it is the first one.
 pub fn binary_search<S: Index<usize> + Len>(_ seq: S, _ needle: S::Output) -> Option<usize> uses S::E
@@ -194,6 +217,22 @@ pub fn binary_search<S: Index<usize> + Len>(_ seq: S, _ needle: S::Output) -> Op
         Option::Some(index)
     } else {
         Option::None
+    }
+}
+
+#[test(lean)]
+fn binary_search_three_sorted_symbolic_bytes() {
+    let a = ingot::spec::any<u8>()
+    let b = ingot::spec::any<u8>()
+    let c = ingot::spec::any<u8>()
+    let needle = ingot::spec::any<u8>()
+    if a <= b && b <= c {
+        let seq: [u8; 3] = [a, b, c]
+        let expected: Option<usize> = if needle == a { Option::Some(0) }
+            else if needle == b { Option::Some(1) }
+            else if needle == c { Option::Some(2) }
+            else { Option::None }
+        ingot::spec::assert(binary_search(seq, needle) == expected)
     }
 }
 
@@ -282,4 +321,14 @@ impl<T: Ord> MemVec<T> {
     pub fn sort(mut self) {
         self.as_slice().sort()
     }
+}
+
+#[test(lean)]
+fn reverse_three_symbolic_bytes() {
+    let a = ingot::spec::any<u8>()
+    let b = ingot::spec::any<u8>()
+    let c = ingot::spec::any<u8>()
+    var seq: [u8; 3] = [a, b, c]
+    reverse(mut seq)
+    ingot::spec::assert(seq[0] == c && seq[1] == b && seq[2] == a)
 }

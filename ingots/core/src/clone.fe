@@ -11,3 +11,9 @@ where T: Copy
         self
     }
 }
+
+#[test(sym)]
+fn clone_copy_preserves_value() {
+    let value = ingot::spec::any<u8>()
+    ingot::spec::assert(value.clone() == value)
+}

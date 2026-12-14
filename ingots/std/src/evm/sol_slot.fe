@@ -146,8 +146,7 @@ impl SolWord {
     /// The `T` stored `offset` bytes above the low end of the word. Reverts
     /// if the field does not fit in the word.
     pub fn get<T: SolPacked>(self, offset: u256) -> T {
-        let shift = field_shift(offset, bits: T::BITS)
-        T::from_packed((self.word >> shift) & field_mask(T::BITS))
+        T::from_packed(read_packed_bits(self.word, offset, bits: T::BITS))
     }
 
     /// Replaces the `T` stored `offset` bytes above the low end of the word,
@@ -156,8 +155,47 @@ impl SolWord {
     pub fn set<T: SolPacked>(mut self, offset: u256, value: own T) {
         let shift = field_shift(offset, bits: T::BITS)
         let mask = field_mask(T::BITS) << shift
-        self.word = (self.word & !mask) | ((value.to_packed() << shift) & mask)
+        self.word = write_packed_bits(self.word, shift, mask, value.to_packed())
     }
+}
+
+/// Setting any byte reads back the new value and changes no other byte.
+#[test(sym)]
+fn sol_word_set_get_u8_preserves_other_bytes() {
+    let original = core::spec::any<u256>()
+    let value = core::spec::any<u8>()
+    let offset = core::spec::any<u256>()
+    core::spec::assume(offset < 32)
+
+    let shift = field_shift(offset, bits: 8)
+    let mask = field_mask(8) << shift
+    let packed = write_packed_bits(original, shift, mask, value as u256)
+
+    let byte_bits = (0xff as u256) << (offset * 8)
+    core::spec::assert(read_packed_bits(packed, offset, bits: 8) == value as u256)
+    core::spec::assert(((packed ^ original) & !byte_bits) == 0)
+}
+
+/// A 20-byte address field fits at offset 0 or 12 and leaves the other
+/// 12 bytes intact. This checks the scalar helpers used by SolWord.
+#[test(sym)]
+fn address_field_160_bit_extreme_offsets() {
+    let high = core::spec::any<bool>()
+    let original = core::spec::any<u256>()
+    let raw_address = core::spec::any<u256>()
+    let offset: u256 = if high { 12 } else { 0 }
+    let shift: u256 = if high { 96 } else { 0 }
+    let low160: u256 = 0xffffffffffffffffffffffffffffffffffffffff
+    let mask = low160 << shift
+
+    let actual_shift = field_shift(offset, bits: 160)
+    let actual_mask = field_mask(160) << actual_shift
+    let packed = write_packed_bits(original, actual_shift, actual_mask, raw_address)
+    core::spec::assert(
+        read_packed_bits(packed, offset, bits: 160) == (raw_address & low160),
+    )
+    core::spec::assert((packed & !mask) == (original & !mask))
+    core::spec::assert((packed & mask) == ((raw_address & low160) << shift))
 }
 
 // Solidity `bytes`/`string` storage: a short value (< 32 bytes) lives in the
@@ -272,6 +310,15 @@ fn field_shift(_ offset: u256, bits: u256) -> u256 {
         revert_empty()
     }
     offset * 8
+}
+
+fn read_packed_bits(_ word: u256, _ offset: u256, bits: u256) -> u256 {
+    let shift = field_shift(offset, bits)
+    (word >> shift) & field_mask(bits)
+}
+
+fn write_packed_bits(_ word: u256, _ shift: u256, _ mask: u256, _ value: u256) -> u256 {
+    (word & !mask) | ((value << shift) & mask)
 }
 
 pub(ingot) fn field_mask(_ bits: u256) -> u256 {

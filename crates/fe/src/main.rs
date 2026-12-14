@@ -453,6 +453,12 @@ pub enum Command {
         /// How to execute the selected tests.
         #[arg(long, value_enum, default_value = "concrete")]
         engine: TestEngine,
+        /// Replay one symbolic test with its ordered, comma-separated hexadecimal input words.
+        #[arg(long, value_name = "WORDS", requires = "filter")]
+        replay: Option<String>,
+        /// Match one symbolic test by its full name or unambiguous function name.
+        #[arg(long, requires = "filter")]
+        exact: bool,
         /// Execution backend for tests. Defaults to the one for the `target` in
         /// `fe.toml`, or `sonatina`.
         #[arg(long, value_enum)]
@@ -1004,6 +1010,8 @@ pub fn run(opts: &Options) {
         }
         Command::Test {
             engine,
+            replay,
+            exact,
             backend,
             native_timeout_secs,
             native_output_limit_kib,
@@ -1048,6 +1056,8 @@ pub fn run(opts: &Options) {
             let backend = resolve_test_backend(*backend, &paths, ingot.as_deref());
             match test::run_tests(
                 *engine,
+                replay.as_deref(),
+                *exact,
                 &paths,
                 ingot.as_deref(),
                 filter.as_deref(),

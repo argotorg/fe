@@ -95,17 +95,51 @@ fn header_len(_ len: usize) -> usize {
 // whose payload has `len` bytes.
 fn write_header(_ dest: *u8, offset: u256, len: usize) {
     if len < 56 {
-        unsafe { *dest = (offset + len as u256).downcast_truncate() }
+        unsafe { *dest = header_prefix(offset: offset, len: len, len_len: 0) }
         return
     }
     let len_len = byte_len(len as u256)
-    unsafe { *dest = (offset + 55 + len_len as u256).downcast_truncate() }
+    unsafe { *dest = header_prefix(offset: offset, len: len, len_len: len_len) }
     write_be(ptr::offset_bytes(dest, 1), value: len as u256, len_len)
+}
+
+// First byte of an RLP string or list header. `len_len` is the byte width
+// of a long payload length; short payloads do not use it.
+fn header_prefix(offset: u256, len: usize, len_len: usize) -> u8 {
+    if len < 56 {
+        (offset + len as u256).downcast_truncate()
+    } else {
+        (offset + 55 + len_len as u256).downcast_truncate()
+    }
+}
+
+/// A string prefix carries a short length directly, or the byte width of a
+/// long length. This covers the 55/56 and 255/256 boundaries.
+#[test(sym)]
+fn string_prefix_short_long_symbolic_length() {
+    let len = core::spec::any<u16>()
+    let len_len: usize = if len < 256 { 1 } else { 2 }
+    let prefix = header_prefix(offset: 0x80, len: len as usize, len_len: len_len)
+    if len < 56 {
+        core::spec::assert(prefix == 0x80 + len.downcast_truncate())
+    } else if len < 256 {
+        core::spec::assert(prefix == 0xb8)
+    } else {
+        core::spec::assert(prefix == 0xb9)
+    }
 }
 
 fn byte_len(_ value: u256) -> usize {
     // Round the significant bit count up to bytes; zero needs no payload.
     ((256 - leading_zeros(value) + 7) >> 3).downcast_unchecked()
+}
+
+#[test(sym)]
+fn one_hot_integer_byte_lengths_cover_every_bit_position() {
+    let position = core::spec::any<u8>() as u256
+    let value: u256 = 1 << position
+    core::spec::assert(byte_len(value) == (position / 8 + 1).downcast_unchecked())
+    core::spec::assert(byte_len(0) == 0)
 }
 
 // Writes the low `len` bytes of `value` big-endian.
@@ -254,4 +288,115 @@ fn read_be(_ bytes: MemSpan) -> u256 {
     }
     // word_at pads after the span without reading beyond it.
     bytes.word_at(0) >> ((32 - bytes.len() as u256) * 8)
+}
+
+#[test]
+fn rlp_concrete_list_header_length_boundaries() {
+    let short_item = encode_bytes(Bytes::zeroed(54).span())
+    core::assert(short_item.len() == 55)
+    let short_list = encode_list([short_item])
+    core::assert(short_list.len() == 56)
+    core::assert(short_list.span().byte_at(0) == 0xf7)
+    let short_outer = decode(short_list.span()).unwrap()
+    let short_children = short_outer.items(short_list.span()).unwrap()
+    core::assert(short_children.len() == 1)
+    core::assert(short_children[0].as_bytes(short_list.span()).unwrap().len() == 54)
+
+    let long_item = encode_bytes(Bytes::zeroed(55).span())
+    core::assert(long_item.len() == 56)
+    let long_list = encode_list([long_item])
+    core::assert(long_list.len() == 58)
+    core::assert(long_list.span().byte_at(0) == 0xf8)
+    core::assert(long_list.span().byte_at(1) == 56)
+    let long_outer = decode(long_list.span()).unwrap()
+    let long_children = long_outer.items(long_list.span()).unwrap()
+    core::assert(long_children.len() == 1)
+    core::assert(long_children[0].as_bytes(long_list.span()).unwrap().len() == 55)
+
+    let item_255 = encode_bytes(Bytes::zeroed(253).span())
+    core::assert(item_255.len() == 255)
+    let list_255 = encode_list([item_255])
+    core::assert(list_255.len() == 257)
+    core::assert(list_255.span().byte_at(0) == 0xf8)
+    core::assert(list_255.span().byte_at(1) == 255)
+    let children_255 = decode(list_255.span()).unwrap().items(list_255.span()).unwrap()
+    core::assert(
+        children_255[0].as_bytes(list_255.span()).unwrap().len() == 253,
+    )
+
+    let item_256 = encode_bytes(Bytes::zeroed(254).span())
+    core::assert(item_256.len() == 256)
+    let list_256 = encode_list([item_256])
+    core::assert(list_256.len() == 259)
+    core::assert(list_256.span().byte_at(0) == 0xf9)
+    core::assert(list_256.span().byte_at(1) == 1)
+    core::assert(list_256.span().byte_at(2) == 0)
+    let children_256 = decode(list_256.span()).unwrap().items(list_256.span()).unwrap()
+    core::assert(
+        children_256[0].as_bytes(list_256.span()).unwrap().len() == 254,
+    )
+}
+
+/// Each long-form width rejects a declared payload that cannot fit in the
+/// input. Wider encodings reject a complete 56-byte body with a leading zero.
+#[test]
+fn rlp_long_header_widths_reject_noncanonical_or_truncated_payloads() {
+    for width in 1 .. 9 {
+        for list in [false, true] {
+            var encoded = Bytes::zeroed(1 + width)
+            let offset: usize = if list { 0xf7 } else { 0xb7 }
+            encoded.span().write_be<u8>(offset: 0, value: (offset + width).downcast_unchecked())
+            core::assert(decode(encoded.span()).is_none())
+
+            // A nonzero high length byte declares one byte for width=1,
+            // or at least 256 bytes for wider headers. Neither is valid here.
+            encoded.span().write_be<u8>(offset: 1, value: 1)
+            core::assert(decode(encoded.span()).is_none())
+
+            if width > 1 {
+                // This body is complete, so only the nonminimal length
+                // representation can make decoding fail.
+                var nonminimal = Bytes::zeroed(1 + width + 56)
+                nonminimal
+                    .span()
+                    .write_be<u8>(offset: 0, value: (offset + width).downcast_unchecked())
+                nonminimal.span().write_be<u8>(offset: width, value: 56)
+                core::assert(decode(nonminimal.span()).is_none())
+            }
+        }
+    }
+}
+
+#[test]
+fn rlp_nested_bad_child_after_valid_sibling_is_rejected_at_its_depth() {
+    // The outer list is well framed. Its second child wraps a noncanonical
+    // single-byte string; the valid siblings must not hide that error.
+    let encoded = core::text::decode_hex("c501c2810002").unwrap()
+    let span = encoded.span()
+    let outer = decode(span).unwrap().items(span).unwrap()
+    core::assert(outer.len() == 3)
+    core::assert(outer[0].as_uint(span).unwrap() == 1)
+    core::assert(outer[1].items(span).is_none())
+    core::assert(outer[2].as_uint(span).unwrap() == 2)
+
+    let direct = core::text::decode_hex("c3018100").unwrap()
+    core::assert(
+        decode(direct.span()).unwrap().items(direct.span()).is_none(),
+    )
+}
+
+#[test]
+fn rlp_nested_canonical_list_round_trips() {
+    let encoded = encode_list(
+        [encode_uint(1), encode_list([encode_uint(2)]), encode_uint(3)],
+    )
+    let span = encoded.span()
+    core::assert(span.len() == 5)
+    core::assert(span.byte_at(0) == 0xc4)
+    let outer = decode(span).unwrap().items(span).unwrap()
+    core::assert(outer.len() == 3)
+    core::assert(outer[0].as_uint(span).unwrap() == 1)
+    let middle = outer[1].items(span).unwrap()
+    core::assert(middle.len() == 1 && middle[0].as_uint(span).unwrap() == 2)
+    core::assert(outer[2].as_uint(span).unwrap() == 3)
 }

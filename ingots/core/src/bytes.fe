@@ -76,6 +76,17 @@ impl<const N: usize> Eq for PackedBytes<N> {
     }
 }
 
+#[test(sym)]
+fn word_len_at_word_boundary() {
+    // No assumptions: both selector values are reachable.
+    let selector = ingot::spec::any<u8>() & 1
+    if selector == 0 {
+        ingot::spec::assert(word_len(32) == 1)
+    } else {
+        ingot::spec::assert(word_len(33) == 2)
+    }
+}
+
 /// Appends into one packed destination. Every write checks the remaining capacity.
 /// The cursor only grows; callers cannot obtain mutable references to stored bytes.
 pub struct ByteWriter<const M: usize> { bytes: PackedBytes<M>, len: usize }

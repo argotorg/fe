@@ -1,0 +1,176 @@
+use core::hash::{Hash, Hasher}
+use core::map::HashMap
+use core::mem::drop
+use core::ops::{Drop, Eq}
+use core::ptr::{self, MemBuffer}
+use std::abi::DynString
+
+struct Probe { id: u256, seed: u64 }
+
+impl Hash for Probe {
+    fn hash<H: Hasher>(self, _ state: mut H) {
+        state.write_u64(self.seed)
+    }
+}
+
+struct OwnedKey { id: u256, seed: u64, drops: *u256, payload: MemBuffer }
+
+impl Hash for OwnedKey {
+    fn hash<H: Hasher>(self, _ state: mut H) {
+        state.write_u64(self.seed)
+    }
+}
+
+impl Eq for OwnedKey {
+    fn eq(self, _ other: OwnedKey) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq<Probe> for OwnedKey {
+    fn eq(self, _ other: Probe) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Drop for OwnedKey {
+    fn drop(own self) {
+        unsafe {
+            *self.drops += 1
+        }
+    }
+}
+
+struct OwnedValue { id: u256, drops: *u256, payload: MemBuffer }
+
+impl Drop for OwnedValue {
+    fn drop(own self) {
+        unsafe {
+            *self.drops += 1
+        }
+    }
+}
+
+fn probe(_ id: u256, _ seed: u64) -> Probe {
+    Probe { id, seed }
+}
+
+fn key(_ id: u256, _ seed: u64, _ drops: *u256) -> OwnedKey {
+    OwnedKey { id, seed, drops, payload: MemBuffer::from_span(DynString::span("owned key")) }
+}
+
+fn value(_ id: u256, _ drops: *u256) -> OwnedValue {
+    OwnedValue { id, drops, payload: MemBuffer::from_span(DynString::span("owned value")) }
+}
+
+#[test]
+fn colliding_owned_entries_move_and_drop_exactly_once() {
+    let key_drops = ptr::alloc<u256>()
+    let value_drops = ptr::alloc<u256>()
+    unsafe {
+        *key_drops = 0
+        *value_drops = 0
+    }
+    let seed: u64 = 0
+    var map = HashMap<OwnedKey, OwnedValue>::new()
+    var i: u256 = 0
+    while i < 120 {
+        assert!(
+            map.insert(key(i, seed, key_drops), value(i, value_drops)).is_none(),
+        )
+        i += 1
+    }
+    assert!(map.len() == 120)
+    assert!(unsafe { *key_drops } == 0 && unsafe { *value_drops } == 0)
+
+    i = 0
+    while i < 120 {
+        if i % 3 == 0 {
+            let previous = map.insert(key(i, seed, key_drops), value(i + 1000, value_drops))
+            match previous {
+                Option::Some(old) => {
+                    assert!(old.id == i && old.payload == "owned value")
+                    drop(old)
+                },
+                Option::None => assert!(false),
+            }
+        }
+        i += 1
+    }
+    assert!(map.len() == 120)
+    assert!(
+        unsafe { *key_drops } == 40 && unsafe { *value_drops } == 40,
+    )
+
+    i = 0
+    while i < 120 {
+        if i % 4 == 0 {
+            let removed = map.remove(probe(i, seed))
+            match removed {
+                Option::Some(old) => {
+                    let expected = if i % 3 == 0 { i + 1000 } else { i }
+                    assert!(old.id == expected && old.payload == "owned value")
+                    drop(old)
+                },
+                Option::None => assert!(false),
+            }
+        }
+        i += 1
+    }
+    assert!(map.len() == 90)
+    assert!(
+        unsafe { *key_drops } == 70 && unsafe { *value_drops } == 70,
+    )
+
+    assert!(!map.try_reserve(usize::max()))
+    assert!(map.len() == 90)
+    assert!(
+        unsafe { *key_drops } == 70 && unsafe { *value_drops } == 70,
+    )
+    assert!(map.try_reserve(200))
+    assert!(map.capacity() >= 290)
+    assert!(
+        unsafe { *key_drops } == 70 && unsafe { *value_drops } == 70,
+    )
+    var keys_seen: usize = 0
+    for ref entry_key in map.keys() {
+        assert!(entry_key.payload == "owned key")
+        keys_seen += 1
+    }
+    assert!(keys_seen == 90)
+
+    i = 0
+    while i < 120 {
+        if i % 4 == 0 {
+            assert!(map.get(probe(i, seed)).is_none())
+        } else {
+            let expected = if i % 3 == 0 { i + 1000 } else { i }
+            match map.get(probe(i, seed)) {
+                Option::Some(ref entry) => assert!(
+                    entry.id == expected && entry.payload == "owned value",
+                ),
+                Option::None => assert!(false),
+            }
+        }
+        i += 1
+    }
+    while i < 220 {
+        assert!(
+            map.insert(key(i, seed, key_drops), value(i, value_drops)).is_none(),
+        )
+        i += 1
+    }
+    assert!(map.len() == 190)
+    map.clear()
+    assert!(map.is_empty())
+    assert!(
+        unsafe { *key_drops } == 260 && unsafe { *value_drops } == 260,
+    )
+    assert!(
+        map.insert(key(999, seed, key_drops), value(999, value_drops)).is_none(),
+    )
+    drop(map)
+    assert!(
+        unsafe { *key_drops } == 261 && unsafe { *value_drops } == 261,
+    )
+}

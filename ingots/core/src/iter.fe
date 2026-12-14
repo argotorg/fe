@@ -601,6 +601,59 @@ impl<D: mut? Driver> Driver for StepBy<D> {
     }
 }
 
+#[test(lean)]
+fn take_cursor_stops_at_symbolic_limit() {
+    let limit = ingot::spec::any<u8>() as usize
+    let offset = ingot::spec::any<u8>() as usize
+    let base: [u8; 2] = [0, 0]
+    let driver = base.take(limit)
+
+    let first = driver.start(base)
+    ingot::spec::assert(first.0 == 0 && first.1 == 0)
+    ingot::spec::assert(driver.has(base, (offset, offset)) == (offset < limit && offset < 2))
+    ingot::spec::assert(!driver.has(base, (limit, 0)))
+    ingot::spec::assert(!driver.has(base, (0, 2)))
+}
+
+#[test(lean)]
+fn step_by_next_matches_three_element_cursor_oracle() {
+    // Every stride from 2 to 257 reaches the end from cursor 1.
+    let stride = (ingot::spec::any<u8>() as usize) + 2
+    let base: [u8; 3] = [11, 22, 33]
+    let driver = base.step_by(stride)
+
+    ingot::spec::assert(driver.has(base, 1))
+    let end = driver.next(base, 1)
+    ingot::spec::assert(end == 3)
+    ingot::spec::assert(!driver.has(base, end))
+}
+
+/// Skipping an arbitrary number of steps in a dynamic range stops at its end.
+#[test(lean)]
+fn skip_arbitrary_range_cursor() {
+    let limit = ingot::spec::any<usize>()
+    let count = ingot::spec::any<usize>()
+    let base = 0 .. limit
+    let driver = base.skip(count)
+    let cursor = driver.start(base)
+    let expected = if count < limit { count } else { limit }
+    ingot::spec::assert(cursor == expected)
+}
+
+/// A positive stride from the first cursor stops at the range's end.
+#[test(lean)]
+fn step_by_arbitrary_range_cursor() {
+    let limit = ingot::spec::any<usize>()
+    let stride = ingot::spec::any<usize>()
+    if limit > 0 && stride > 0 {
+        let base = 0 .. limit
+        let driver = base.step_by(stride)
+        let cursor = driver.next(base, 0)
+        let expected = if stride < limit { stride } else { limit }
+        ingot::spec::assert(cursor == expected)
+    }
+}
+
 /// The steps of the inner traversal that `p` holds for.
 pub struct Filter<D, P> {
     inner: D,
@@ -646,6 +699,49 @@ impl<D: mut? Driver, P: Fn(D::Step<ref>) -> bool> Driver for Filter<D, P> {
 
     fn at(self, _ base: mut? D::Base, _ s: D::State) -> D::Step uses (D::Base::E, E) {
         self.inner.at(mut? base, s)
+    }
+}
+
+struct IsRangeTarget { target: usize }
+
+impl Fn(usize) -> bool for IsRangeTarget {
+    fn call(self, _ value: usize) -> bool {
+        value == self.target
+    }
+}
+
+/// The filter scans to its only matching cursor or to the end of any range.
+#[test(lean)]
+fn filter_arbitrary_range_finds_target() {
+    let limit = ingot::spec::any<usize>()
+    let target = ingot::spec::any<usize>()
+    let base = 0 .. limit
+    let driver = base.filter(IsRangeTarget { target })
+    let cursor = driver.start(base)
+    let expected = if target < limit { target } else { limit }
+    ingot::spec::assert(cursor == expected)
+}
+
+struct IsEitherRangeTarget { first: usize, second: usize }
+
+impl Fn(usize) -> bool for IsEitherRangeTarget {
+    fn call(self, _ value: usize) -> bool {
+        value == self.first || value == self.second
+    }
+}
+
+/// From the first match, the next match can be arbitrarily far away.
+#[test(lean)]
+fn filter_next_finds_later_match_or_end() {
+    let limit = ingot::spec::any<usize>()
+    let first = ingot::spec::any<usize>()
+    let second = ingot::spec::any<usize>()
+    if first < second && first < limit {
+        let base = 0 .. limit
+        let driver = base.filter(IsEitherRangeTarget { first, second })
+        let next = driver.next(base, first)
+        let expected = if second < limit { second } else { limit }
+        ingot::spec::assert(next == expected)
     }
 }
 
@@ -731,4 +827,17 @@ impl FromProducer for MemVec {
         }
         out
     }
+}
+
+#[test(lean)]
+fn take_then_enumerate_membership_ignores_outer_index() {
+    let limit = ingot::spec::any<u8>() as usize
+    let outer = ingot::spec::any<u8>() as usize
+    let inner = ingot::spec::any<u8>() as usize
+    let cursor = ingot::spec::any<u8>() as usize
+    let base = 0 .. 3
+    let driver = base.take(limit).enumerate()
+    let state = (outer, (inner, cursor))
+    let expected = inner < limit && cursor < 3
+    ingot::spec::assert(driver.has(base, state) == expected)
 }

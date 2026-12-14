@@ -1,0 +1,100 @@
+// A reverted reentrant frame must restore the caller frame's transient lock.
+use std::evm::{Call, Create, Ctx, Evm, Mutex, TSlot}
+
+msg GuardMsg {
+    #[selector = 0x11000001]
+    CheckRollback -> u256,
+    #[selector = 0x11000002]
+    ClearThenRevert,
+    #[selector = 0x11000003]
+    CheckCommit -> u256,
+    #[selector = 0x11000004]
+    ClearThenReturn,
+}
+
+pub contract Guard {
+    mut guard: Mutex<u256>,
+    mut marker: TSlot<bool>,
+
+    recv GuardMsg {
+        CheckRollback -> u256 uses (mut guard, marker, ctx: Ctx, call: mut Call) {
+            guard.lock()
+            let outcome = call
+                .try_call(
+                    addr: ctx.address(),
+                    gas: 150000,
+                    value: Wei::zero(),
+                    message: GuardMsg::ClearThenRevert {},
+                )
+            assert!(!outcome.success())
+            assert!(outcome.returndata_len() == 32)
+            assert!(outcome.returndata().word_at(0) == 0xdeadbeef << 224)
+
+            // The inner call cleared both transient slots before reverting.
+            // Its writes must be undone, preserving the outer lock.
+            assert!(guard.is_locked())
+            assert!(!marker.value)
+            assert!(!guard.try_lock())
+
+            guard.unlock()
+            assert!(guard.try_lock())
+            guard.value() += 7
+            guard.unlock()
+            guard.peek()
+        }
+
+        ClearThenRevert uses (mut guard, mut marker) {
+            assert!(guard.is_locked())
+            guard.unlock()
+            marker.value = true
+            revert((0xdeadbeef as u256) << 224)
+        }
+
+        CheckCommit -> u256 uses (mut guard, marker, ctx: Ctx, call: mut Call) {
+            guard.lock()
+            let outcome = call
+                .try_call(
+                    addr: ctx.address(),
+                    gas: 150000,
+                    value: Wei::zero(),
+                    message: GuardMsg::ClearThenReturn {},
+                )
+            assert!(outcome.success())
+            // The same writes persist when the inner frame succeeds.
+            assert!(!guard.is_locked())
+            assert!(marker.value)
+            assert!(guard.try_lock())
+            guard.unlock()
+            guard.peek()
+        }
+
+        ClearThenReturn uses (mut guard, mut marker) {
+            assert!(guard.is_locked())
+            guard.unlock()
+            marker.value = true
+        }
+    }
+}
+
+#[test]
+fn reverted_reentrant_frame_restores_outer_lock()
+uses (cr: mut Create, evm: mut Evm)
+{
+    let guard = cr.create2<Guard>(value: Wei::zero(), args: (), salt: 53)
+    let result: u256 = evm
+        .call(
+            addr: guard,
+            gas: 400000,
+            value: Wei::zero(),
+            message: GuardMsg::CheckRollback {},
+        )
+    assert!(result == 7)
+    let committed: u256 = evm
+        .call(
+            addr: guard,
+            gas: 400000,
+            value: Wei::zero(),
+            message: GuardMsg::CheckCommit {},
+        )
+    assert!(committed == 7)
+}

@@ -39,6 +39,21 @@ impl Ipv4Addr {
     }
 }
 
+#[test(sym)]
+fn ipv4_new_packs_all_octets() {
+    let a = core::spec::any<u8>()
+    let b = core::spec::any<u8>()
+    let c = core::spec::any<u8>()
+    let d = core::spec::any<u8>()
+    let bits = Ipv4Addr::new(a, b, c, d).to_bits()
+    let expected = ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32)
+    core::spec::assert(bits == expected)
+    core::spec::assert((bits >> 24) == a as u32)
+    core::spec::assert(((bits >> 16) & 0xff) == b as u32)
+    core::spec::assert(((bits >> 8) & 0xff) == c as u32)
+    core::spec::assert((bits & 0xff) == d as u32)
+}
+
 impl Eq for Ipv4Addr {
     fn eq(self, _ other: Self) -> bool {
         self.bits == other.bits

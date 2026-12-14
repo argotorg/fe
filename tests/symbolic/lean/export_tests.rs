@@ -5,7 +5,14 @@ use super::*;
 pub fn export_tests<'db>(
     db: &'db dyn SpannedHirAnalysisDb,
     tests: &[hir::hir_def::Func<'db>],
-) -> Result<(String, Vec<(String, String)>), Unsupported> {
+) -> Result<
+    (
+        String,
+        Vec<(String, String)>,
+        FxHashSet<hir::hir_def::TopLevelMod<'db>>,
+    ),
+    Unsupported,
+> {
     let root = |func| identity_semantic_instance_key(db, BodyOwner::Func(func, None));
     let first = tests
         .first()
@@ -34,11 +41,23 @@ pub fn export_tests<'db>(
     let mut entries = Vec::new();
     for &test in tests {
         let name = test.name(db).to_opt().unwrap().data(db).to_string();
-        if !ItemKind::from(test)
-            .attrs(db)
-            .is_some_and(|attrs| attrs.has_marker_attr(db, "test"))
-        {
-            return Err(Unsupported(format!("{name}: expected a plain #[test]")));
+        if !ItemKind::from(test).attrs(db).is_some_and(|attrs| {
+            attrs.has_marker_attr(db, "test")
+                || attrs.get_attr(db, "test").is_some_and(|a| {
+                    !a.args.is_empty()
+                        && a.args.iter().all(|arg| {
+                            !arg.has_value
+                                && arg
+                                    .key
+                                    .to_opt()
+                                    .and_then(|p| p.as_ident(db))
+                                    .is_some_and(|k| {
+                                        matches!(k.data(db).as_str(), "lean" | "sym")
+                                    })
+                        })
+                })
+        }) {
+            return Err(Unsupported(format!("{name}: unsupported test attribute")));
         }
         let entry = module.instance(root(test), Carriers::default())?;
         entries.push((name, entry));
@@ -48,6 +67,11 @@ pub fn export_tests<'db>(
             "test requires an unmodeled constant or embedded contract".into(),
         ));
     }
+    let modules = module
+        .names
+        .keys()
+        .map(|(key, _)| key.owner(db).scope().top_mod(db))
+        .collect();
     let mut text = String::from(
         "import TestSupport\nopen Ethereum Ethereum.EVM Fe Fe.EVM\nnamespace FeTests\nset_option linter.unusedVariables false\n",
     );
@@ -76,5 +100,5 @@ pub fn export_tests<'db>(
         }
     }
     text.push_str("\nend FeTests\n");
-    Ok((text, entries))
+    Ok((text, entries, modules))
 }

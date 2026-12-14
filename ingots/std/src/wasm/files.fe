@@ -89,6 +89,13 @@ pub fn reply(_ outcome: own Result<FileError, u32>) -> Reply {
     }
 }
 
+#[test(sym)]
+fn successful_file_reply_carries_full_payload() {
+    let value = core::spec::any<u32>()
+    let encoded = reply(Result::Ok(value))
+    core::spec::assert(encoded.word() == ((value as u64) << 32))
+}
+
 /// An open file. A program cannot make a handle, copy one or use one after
 /// `close` took it. Dropping a handle without closing it leaks it on the host;
 /// the compiler does not yet report that, and the host counts open handles.

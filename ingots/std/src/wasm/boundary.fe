@@ -97,3 +97,12 @@ impl Reply {
         Reply { tag: word.downcast_truncate(), payload: (word >> 32).downcast_truncate() }
     }
 }
+
+#[test(sym)]
+fn reply_word_preserves_both_fields() {
+    let tag = core::spec::any<u32>()
+    let payload = core::spec::any<u32>()
+    let decoded = Reply::from_word(Reply { tag, payload }.word())
+    core::spec::assert(decoded.tag == tag)
+    core::spec::assert(decoded.payload == payload)
+}

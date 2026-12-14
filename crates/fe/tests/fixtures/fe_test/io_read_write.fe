@@ -285,3 +285,37 @@ fn capped_lines_stop_reading_over_the_cap() {
     assert!(failed_with(reader.read_line_max(mut line, max: 10), "invalid data"))
     assert!(reader.inner().reads == reads)
 }
+
+#[test]
+fn capped_line_can_be_drained_then_read_at_a_smaller_length() {
+    var reader = BufReader::new(
+        Trickle::new(format!("abcdef\nok\n"), chunk: 2, stall: 1000000),
+    )
+    var line = format!("prefix")
+    assert!(
+        failed_with(reader.read_line_max(mut line, max: 3), "invalid data"),
+    )
+    assert!(line.span() == "prefix")
+    assert!(ok(reader.read_byte()).unwrap() == b'a')
+    assert!(ok(reader.read_line_max(mut line, max: 5)))
+    assert!(line.span() == "prefixbcdef")
+    assert!(next_line_max(mut reader, max: 2, "ok"))
+}
+
+#[test]
+fn buffered_read_to_end_keeps_prefetched_bytes_across_error() {
+    var reader = BufReader::new(Trickle::new(format!("abc\ndefghi"), chunk: 6, stall: 6))
+    assert!(next_line(mut reader, "abc"))
+    var all = format!("seed")
+    assert!(
+        failed_with(reader.read_to_end(mut all), "operation would block"),
+    )
+    assert!(all.span() == "seedde" && reader.inner().position == 6)
+    assert!(ok(reader.read_to_end(mut all)) == 4)
+    assert!(all.span() == "seeddefghi")
+    assert!(ok(reader.read_byte()).is_none())
+    let reads = reader.inner().reads
+    assert!(
+        ok(reader.read_byte()).is_none() && reader.inner().reads == reads,
+    )
+}

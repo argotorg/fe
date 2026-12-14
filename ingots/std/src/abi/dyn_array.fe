@@ -92,14 +92,7 @@ impl<T> DynArray<T> {
     pub unsafe fn from_abi_tail(data: *u8, len: usize, size: u256) -> Self
         where T: AbiSize
     {
-        let minimum_size = 32 + (len as u256 * abi_field_head_size<T>())
-        if size < 32
-            || size % 32 != 0
-            || size < minimum_size
-            || (!T::IS_DYNAMIC && size != minimum_size)
-            || (len == 0 && size != 32)
-            || load_word(data) != len as u256
-        {
+        if !valid_tail_size<T>(len, size) || load_word(data) != len as u256 {
             core::panic()
         }
         Self::from_validated_abi_tail(data, len, size)
@@ -220,6 +213,43 @@ impl<T> DynArray<T> {
             ptr::dealloc(elements)
             DynArray::from_abi_tail(data, len, size)
         }
+    }
+}
+
+/// The size constraints for a complete ABI array tail, before reading its
+/// length word. Static elements must fill the tail exactly.
+fn valid_tail_size<T: AbiSize>(len: usize, size: u256) -> bool {
+    let minimum_size = 32 + (len as u256 * abi_field_head_size<T>())
+    size >= 32
+        && size & 31 == 0
+        && size >= minimum_size
+        && (T::IS_DYNAMIC || size == minimum_size)
+        && (len != 0 || size == 32)
+}
+
+#[test(sym)]
+fn dynamic_array_tail_allows_aligned_element_tails() {
+    let len = core::spec::any<u8>() as usize
+    let tail_words = core::spec::any<u8>() as u256
+    let minimum = 32 + (len as u256) * 32
+    let size = minimum + tail_words * 32
+    let accepted = valid_tail_size<core::abi::Bytes>(len, size)
+    core::spec::assert(accepted == (len != 0 || tail_words == 0))
+    core::spec::assert(!valid_tail_size<core::abi::Bytes>(len, size: size + 1))
+}
+
+#[test(sym)]
+fn static_word_array_tail_size_matches_length() {
+    let len = core::spec::any<u32>() as usize
+    let size = core::spec::any<u256>()
+
+    let expected = 32 + len as u256 * 32
+    core::spec::assert(valid_tail_size<u256>(len, size) == (size == expected))
+    core::spec::assert(valid_tail_size<u256>(len, size: expected))
+    core::spec::assert(!valid_tail_size<u256>(len, size: expected + 32))
+    if len == 0 {
+        core::spec::assert(valid_tail_size<u256>(len, size: 32))
+        core::spec::assert(!valid_tail_size<u256>(len, size: 64))
     }
 }
 

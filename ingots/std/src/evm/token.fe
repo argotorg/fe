@@ -59,3 +59,18 @@ pub enum ReceiverCheck {
 }
 
 impl Copy for ReceiverCheck {}
+
+#[test(sym)]
+fn token_call_accepts_only_success() {
+    let index = core::spec::any<u8>()
+    let outcome = if index == 0 {
+        TokenCall::Ok
+    } else if index == 1 {
+        TokenCall::Reverted
+    } else if index == 2 {
+        TokenCall::BadReturn
+    } else {
+        TokenCall::NoCode
+    }
+    core::spec::assert(outcome.is_ok() == (index == 0))
+}

@@ -13,8 +13,8 @@ pub use debug::{
 #[cfg(feature = "cranelift")]
 pub use mir::NativeOutputKind;
 pub use sonatina::{
-    LowerError, SonatinaContractBytecode, SonatinaTestOptions, SymbolicTestSuite,
-    compile_runtime_package_sonatina, emit_ingot_sonatina_bytecode,
+    LowerError, SonatinaContractBytecode, SonatinaTestOptions, SymbolicCall, SymbolicSite,
+    SymbolicTestSuite, compile_runtime_package_sonatina, emit_ingot_sonatina_bytecode,
     emit_ingot_sonatina_bytecode_with_observability, emit_ingot_sonatina_ir,
     emit_ingot_sonatina_ir_optimized, emit_module_sonatina_bytecode,
     emit_module_sonatina_bytecode_with_observability, emit_module_sonatina_ir,

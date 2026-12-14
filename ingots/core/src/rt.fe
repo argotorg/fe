@@ -561,3 +561,15 @@ fn div_10(_ n: usize) -> usize {
 fn hex_digit(_ nibble: u8) -> u8 {
     if nibble < 10 { nibble.wrapping_add(48) } else { nibble.wrapping_add(87) }
 }
+
+#[test(sym)]
+fn lowercase_hex_digit_matches_ascii_ranges() {
+    let nibble = super::spec::any<u8>()
+    super::spec::assume(nibble < 16)
+    let digit = hex_digit(nibble)
+    if nibble < 10 {
+        super::spec::assert(digit == nibble + 48)
+    } else {
+        super::spec::assert(digit == nibble + 87)
+    }
+}

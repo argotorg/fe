@@ -212,10 +212,16 @@ pub(super) fn compile_runtime_package_sonatina(
 
 /// Lower the suite with the symbolic host imports. Its test wrappers are
 /// directly callable in the IR, so no EVM dispatch or deployment is needed.
+pub(super) struct LoweredSymbolicSuite<'db> {
+    pub module: Module,
+    pub functions: FxHashMap<RuntimeInstance<'db>, FuncRef>,
+    pub sites: super::SymbolicSites,
+}
+
 pub(super) fn compile_symbolic_suite<'db>(
     db: &'db DriverDataBase,
     package: &RuntimePackage<'db>,
-) -> Result<(Module, FxHashMap<RuntimeInstance<'db>, FuncRef>), LowerError> {
+) -> Result<LoweredSymbolicSuite<'db>, LowerError> {
     let isa = super::create_evm_isa();
     let builder = ModuleBuilder::new(fe_module_ctx(&isa));
     let mut lowerer = ModuleLowerer::new(
@@ -232,7 +238,13 @@ pub(super) fn compile_symbolic_suite<'db>(
     lowerer.declare_functions()?;
     lowerer.lower_const_regions()?;
     lowerer.lower_bodies()?;
-    Ok(lowerer.finish())
+    let sites = mem::take(&mut lowerer.symbolic_sites);
+    let (module, funcs) = lowerer.finish();
+    Ok(LoweredSymbolicSuite {
+        module,
+        functions: funcs,
+        sites,
+    })
 }
 
 /// Lowers a package holding a single object whose external embeds are
@@ -412,6 +424,7 @@ struct ModuleLowerer<'db, 'a, I: 'static> {
     /// (its frontend origin). Only trace views read them.
     origins: bool,
     symbolic_tests: bool,
+    symbolic_sites: super::SymbolicSites,
 }
 
 impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
@@ -506,6 +519,7 @@ impl<'db, 'a, I: LoweringInstSet + 'static> ModuleLowerer<'db, 'a, I> {
             panics,
             origins,
             symbolic_tests: false,
+            symbolic_sites: Default::default(),
         })
     }
 
@@ -1622,6 +1636,7 @@ struct FunctionLowerer<'ctx, 'db, 'a, I: 'static> {
     block_ends_with_payload: bool,
     /// Origin of the runtime statement or terminator currently being lowered.
     current_origin: SemOrigin<'db>,
+    symbolic_bindings: FxHashMap<hir::hir_def::ExprId, String>,
 }
 
 /// A bounds check of a runtime index: `block` ends with the branch to the
@@ -1696,6 +1711,26 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 },
             })
             .collect::<Result<FxHashMap<_, _>, _>>()?;
+        let db = module.db;
+        let mut symbolic_bindings = FxHashMap::default();
+        if module.symbolic_tests
+            && let Some(hir_body) = body
+                .owner
+                .key(db)
+                .semantic(db)
+                .and_then(|s| s.key(db).owner(db).body(db))
+        {
+            for stmt in hir_body.stmts(db).values() {
+                if let Some(hir::hir_def::Stmt::Let(pat, _, Some(init), _)) =
+                    stmt.borrowed().to_opt()
+                    && let Some(hir::hir_def::Pat::Path(path, _)) =
+                        pat.data(db, hir_body).borrowed().to_opt()
+                    && let Some(name) = path.to_opt().and_then(|p| p.as_ident(db))
+                {
+                    symbolic_bindings.insert(*init, name.data(db).to_string());
+                }
+            }
+        }
         Ok(Self {
             module,
             body,
@@ -1717,6 +1752,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
             pending_shared_helpers: Vec::new(),
             block_ends_with_payload: false,
             current_origin: SemOrigin::Synthetic,
+            symbolic_bindings,
         })
     }
 
@@ -1782,6 +1818,9 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                     )
                     .wrap(err)
                 })?;
+                if self.module.symbolic_tests {
+                    self.record_symbolic_sites(watermark);
+                }
                 if self.module.origins {
                     self.attach_origin_to_new_insts(
                         watermark,
@@ -1821,6 +1860,9 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
                 )
                 .wrap(err)
             })?;
+            if self.module.symbolic_tests {
+                self.record_symbolic_sites(watermark);
+            }
             if self.module.origins {
                 self.attach_origin_to_new_insts(
                     watermark,
@@ -1896,7 +1938,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         build: impl FnOnce(&mut Self) -> Result<BlockId, LowerError>,
     ) -> Result<BlockId, LowerError> {
         // A helper's instructions are tracked only to attribute them.
-        if !self.module.origins {
+        if !self.module.origins && !self.module.symbolic_tests {
             return build(self);
         }
         let watermark = self.inst_watermark();
@@ -7235,6 +7277,58 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         Ok(block)
     }
 
+    fn source_span(&self) -> Option<common::diagnostics::Span> {
+        let db = self.module.db;
+        let semantic = self.body.owner.key(db).semantic(db)?;
+        let body = semantic.key(db).owner(db).body(db)?;
+        let span = match self.current_origin {
+            SemOrigin::Expr(expr) => LazyExprSpan::new(body, expr).resolve(db)?,
+            SemOrigin::Stmt(stmt) => LazyStmtSpan::new(body, stmt).resolve(db)?,
+            SemOrigin::Synthetic | SemOrigin::Body(_) | SemOrigin::Pat(_) => return None,
+        };
+        (!matches!(span.kind, SpanKind::NotFound)).then_some(span)
+    }
+
+    fn record_symbolic_sites(&mut self, watermark: usize) {
+        let end = self.fb.func.dfg.num_insts();
+        if watermark == end {
+            return;
+        }
+        let Some(span) = self.source_span() else {
+            return;
+        };
+        let db = self.module.db;
+        let (line, column) = self
+            .module
+            .line_col_for_byte(span.file, span.range.start().into());
+        let text = span.file.text(db);
+        let Some(expression) =
+            text.get(usize::from(span.range.start())..usize::from(span.range.end()))
+        else {
+            return;
+        };
+        let binding = match self.current_origin {
+            SemOrigin::Expr(expr) => self.symbolic_bindings.get(&expr).cloned(),
+            _ => None,
+        };
+        let site = Arc::new(super::SymbolicSite {
+            file: self.module.panic_file_display(span.file),
+            line,
+            column,
+            expression: expression.to_owned(),
+            binding,
+        });
+        let func = self.module.func_map[&self.body.owner];
+        for index in watermark..end {
+            let inst = InstId(index as u32);
+            if !self.shared_helper_insts.contains(&inst) {
+                self.module
+                    .symbolic_sites
+                    .insert((func, inst), site.clone());
+            }
+        }
+    }
+
     fn current_panic_location(&mut self, for_trap: bool) -> Option<PanicLocation> {
         let active = if for_trap {
             self.module.panics.reports_trap_location()
@@ -7244,17 +7338,7 @@ impl<'ctx, 'db, 'a, I: LoweringInstSet + 'static> FunctionLowerer<'ctx, 'db, 'a,
         if !active {
             return None;
         }
-        let db = self.module.db;
-        let semantic = self.body.owner.key(db).semantic(db)?;
-        let body = semantic.key(db).owner(db).body(db)?;
-        let span = match self.current_origin {
-            SemOrigin::Expr(expr) => LazyExprSpan::new(body, expr).resolve(db)?,
-            SemOrigin::Stmt(stmt) => LazyStmtSpan::new(body, stmt).resolve(db)?,
-            SemOrigin::Synthetic | SemOrigin::Body(_) | SemOrigin::Pat(_) => return None,
-        };
-        if matches!(span.kind, SpanKind::NotFound) {
-            return None;
-        }
+        let span = self.source_span()?;
         let (line, col) = self
             .module
             .line_col_for_byte(span.file, span.range.start().into());

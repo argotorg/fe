@@ -100,6 +100,26 @@ pub fn u64_chunk(_ value: u64) -> u256 {
     ((v << 32) | (v >> 32)) << 192
 }
 
+#[test(sym)]
+fn u64_chunk_byte_layout() {
+    // No assumptions: every u64 is included, including zero, max, and
+    // values with eight distinct bytes.
+    let value = core::spec::any<u64>()
+    let bits = value as u256
+    // Independent byte-by-byte reference: SSZ stores the least-significant
+    // input byte first, followed by seven bytes, then 24 zero bytes.
+    let expected =
+        ((bits & 0xff) << 248) |
+        (((bits >> 8) & 0xff) << 240) |
+        (((bits >> 16) & 0xff) << 232) |
+        (((bits >> 24) & 0xff) << 224) |
+        (((bits >> 32) & 0xff) << 216) |
+        (((bits >> 40) & 0xff) << 208) |
+        (((bits >> 48) & 0xff) << 200) |
+        (((bits >> 56) & 0xff) << 192)
+    core::spec::assert(u64_chunk(value) == expected)
+}
+
 /// Serialize a `uint64` as a Solidity-compatible `bytes memory` value.
 ///
 /// Returns 8 little-endian bytes wrapped in the ABI `bytes` layout
@@ -231,6 +251,13 @@ impl Merkleize for (u256,) {
     fn merkleize(self) -> u256 {
         self.0
     }
+}
+
+#[test(sym)]
+fn single_chunk_merkle_root_is_chunk() {
+    // SSZ's one-leaf tree has no parent to hash and needs no padding.
+    let chunk = core::spec::any<u256>()
+    core::spec::assert((chunk,).merkleize() == chunk)
 }
 
 // Arity 2: balanced 2-leaf tree, root = sha256(c0 || c1).

@@ -20,8 +20,8 @@ use crate::{dependency_diagnostics::CompileError, native::link_executable};
 
 use super::{
     CompiledTest, ReportContext, SingleTestJob, SuitePreparation, TestEmitSelection, TestLimits,
-    TestOutcome, TestResult, default_test_emit_dir, emit_with_catch_unwind, revert_mismatch,
-    test_emit_stem, write_test_emit_artifact,
+    TestOutcome, TestResult, TestStatus, default_test_emit_dir, emit_with_catch_unwind,
+    revert_mismatch, test_emit_stem, write_test_emit_artifact,
 };
 
 #[cfg(target_os = "linux")]
@@ -273,7 +273,11 @@ impl NativeTestCase {
         TestOutcome {
             result: TestResult {
                 name: self.name.clone(),
-                passed,
+                status: if passed {
+                    TestStatus::Pass
+                } else {
+                    TestStatus::Fail
+                },
                 error_message,
             },
             logs: Vec::new(),
@@ -287,7 +291,7 @@ impl NativeTestCase {
         TestOutcome {
             result: TestResult {
                 name: self.name.clone(),
-                passed: false,
+                status: TestStatus::Fail,
                 error_message: Some("native tests require Linux or macOS".to_string()),
             },
             logs: Vec::new(),
@@ -502,7 +506,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             output_bytes: 1024,
         });
-        assert!(outcome.result.passed, "{:?}", outcome.result);
+        assert!(outcome.result.status.passed(), "{:?}", outcome.result);
         thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "native test descendant survived cleanup");
     }

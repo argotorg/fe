@@ -59,6 +59,29 @@ impl<const D: u256> Copy for Fixed<D> {}
 impl<const D: u256> Snapshot for UFixed<D> {}
 impl<const D: u256> Snapshot for Fixed<D> {}
 
+#[test(sym)]
+fn saturating_sub_preserves_bounded_decomposition() {
+    // Both raw inputs range independently across every u16 value.
+    let a = ingot::spec::any<u16>() as u256
+    let b = ingot::spec::any<u16>() as u256
+    let difference = UFixed<1>::from_raw(a).saturating_sub(UFixed<1>::from_raw(b)).raw()
+    // min(a, b) + max(a - b, 0) = a in ordinary integer arithmetic.
+    let removed = if a <= b { a } else { b }
+    ingot::spec::assert(difference + removed == a)
+}
+
+#[test(sym)]
+fn rescale_down_and_up_bound_every_u16_raw_value() {
+    let raw = ingot::spec::any<u16>() as u256
+    let value = UFixed<2>::from_raw(raw)
+    let down = value.rescale<1>().raw()
+    let up = value.rescale_up<1>().raw()
+    ingot::spec::assert(down * 10 <= raw)
+    ingot::spec::assert((down + 1) * 10 > raw)
+    ingot::spec::assert(up * 10 >= raw)
+    ingot::spec::assert(up == down || up == down + 1)
+}
+
 impl<const D: u256> UFixed<D> {
     /// `10^D`, the raw value of `1.0`.
     pub const SCALE: u256 = 10 ** D
@@ -527,4 +550,12 @@ impl UFixed<18> {
     pub fn powf(self, _ y: Fixed<18>) -> UFixed<18> {
         Fixed { raw: signed_mul_div(self.ln().raw, y.raw, 1000000000000000000) }.exp()
     }
+}
+
+#[test(sym)]
+fn signed_fixed_abs_preserves_full_magnitude() {
+    let bits = ingot::spec::any<u256>()
+    let signed = i256::from_word(bits)
+    let expected = if bits >> 255 == 0 { bits } else { (0 as u256).wrapping_sub(bits) }
+    ingot::spec::assert(Fixed<0>::from_raw(signed).abs().raw() == expected)
 }

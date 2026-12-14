@@ -666,3 +666,11 @@ fn checked_fixed_bytes(value: u256, len: u256) -> u256 {
     }
     value
 }
+
+#[test(sym, lean)]
+fn bytes3_abi_word_is_left_aligned() {
+    let value = (core::spec::any<u32>() & 0xffffff) as u256
+    let word = FixedBytes<3> { val: value }.word()
+    core::spec::assert(word >> 232 == value)
+    core::spec::assert((word << 24) == 0)
+}

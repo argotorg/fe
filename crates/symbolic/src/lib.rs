@@ -2,4 +2,4 @@
 mod exec;
 mod solver;
 
-pub use exec::{Outcome, check};
+pub use exec::{Outcome, Replay, Trace, check};

@@ -1,0 +1,112 @@
+use core::num::IntDowncast
+use core::ptr::MemBuffer
+use std::text::TextBuilder
+
+// A fixed byte array models the visible extent of a growable buffer after
+// interleaved growth, shrinkage, sparse writes and copies.
+#[test]
+fn buffer_operations_match_byte_array_model() {
+    var buffer = MemBuffer::with_capacity(256)
+    var expected: [u8; 256] = [0; 256]
+    var length: usize = 0
+    var draw: usize = 17
+    var source = MemBuffer::new(7)
+    for step in 0 .. 180 {
+        draw = (draw * 73 + 19) % 1009
+        let operation = (draw + step) % 5
+        if operation == 0 {
+            let byte: u8 = (draw % 256).downcast_unchecked()
+            buffer.push(byte)
+            expected[length] = byte
+            length += 1
+        } else if operation == 1 {
+            let target = draw % 160
+            buffer.resize(target)
+            if target > length {
+                for i in length .. target {
+                    expected[i] = 0
+                }
+            }
+            length = target
+        } else if operation == 2 {
+            let target = draw % (length + 1)
+            buffer.truncate(target)
+            length = target
+        } else if operation == 3 {
+            let dest = (draw * 3) % 150
+            let count = 1 + draw % 6
+            for i in 0 .. 7 {
+                source[i] = ((draw + i * 37) % 256).downcast_unchecked()
+            }
+            buffer.copy_from(
+                    dest_offset: dest,
+                    source: source.slice(offset: 0, len: count),
+                )
+            if dest > length {
+                for i in length .. dest {
+                    expected[i] = 0
+                }
+            }
+            for i in 0 .. count {
+                expected[dest + i] = source[i]
+            }
+            if dest + count > length {
+                length = dest + count
+            }
+        } else {
+            let dest = draw % 150
+            let word: u16 = (draw * 61 % 65536).downcast_unchecked()
+            buffer.write_be<u16>(offset: dest, value: word)
+            if dest > length {
+                for i in length .. dest {
+                    expected[i] = 0
+                }
+            }
+            expected[dest] = (word >> 8).downcast_unchecked()
+            expected[dest + 1] = (word & 0xff).downcast_unchecked()
+            if dest + 2 > length {
+                length = dest + 2
+            }
+        }
+        assert!(buffer.len() == length)
+        for i in 0 .. length {
+            assert!(buffer[i] == expected[i])
+        }
+    }
+}
+
+// The source is rewritten after each append. The final text must retain the
+// bytes that were present at each push, including zero and non-UTF-8 bytes.
+#[test]
+fn text_builder_copies_mixed_fragments_over_repeated_growth() {
+    var source = MemBuffer::new(48)
+    var builder = TextBuilder::with_capacity(1)
+    var expected: [u8; 1024] = [0; 1024]
+    var expected_len: usize = 0
+    var draw: usize = 23
+    for step in 0 .. 80 {
+        draw = (draw * 41 + 31) % 997
+        let offset = (draw * 7) % 32
+        let count = draw % 14
+        for i in 0 .. 48 {
+            source[i] = ((draw + step * 19 + i * 53) % 256).downcast_unchecked()
+        }
+        if step % 7 == 0 {
+            builder = builder.push("")
+        }
+        for i in 0 .. count {
+            expected[expected_len + i] = source[offset + i]
+        }
+        builder = builder.push_bytes(source.slice(offset: offset, len: count))
+        expected_len += count
+        assert!(builder.len() == expected_len)
+        for i in offset .. offset + count {
+            source[i] = 0xff
+        }
+    }
+    let output = builder.finish()
+    assert!(output.len() == expected_len)
+    for i in 0 .. expected_len {
+        assert!(output.span().byte_at(i) == expected[i])
+    }
+}
