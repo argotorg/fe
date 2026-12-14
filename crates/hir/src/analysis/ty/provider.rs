@@ -312,7 +312,7 @@ pub fn state_index_lanes_evaluated<'db>(
     assumptions: PredicateListId<'db>,
     collection_ty: TyId<'db>,
 ) -> StateIndexLanesEvaluated<'db> {
-    let mut evidence = crate::analysis::semantic::EvidenceBuilder::default();
+    let mut evidence = crate::analysis::semantic::EvidenceSink::for_query();
     let lanes = state_index_lanes_into(db, scope, assumptions, collection_ty, &mut evidence);
     StateIndexLanesEvaluated {
         lanes,
@@ -325,7 +325,7 @@ fn state_index_lanes_into<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     collection_ty: TyId<'db>,
-    evidence: &mut crate::analysis::semantic::EvidenceBuilder<'db>,
+    evidence: &mut crate::analysis::semantic::EvidenceSink<'db>,
 ) -> Option<StateIndexLanes<'db>> {
     let state_index = resolve_core_trait(db, scope, &["ops", "StateIndex"])?;
     let inst = TraitInstId::new_simple(db, state_index, vec![collection_ty]);

@@ -39,8 +39,8 @@ use crate::analysis::{
     name_resolution::{PathRes, resolve_path},
     semantic::{
         BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, EvalFailure,
-        EvalOutcome, EvidenceBuilder, GenericSubst, ImplEnv, PackageEvidence, PrimitiveFault,
-        SConst, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstanceKey, UnaryOp,
+        EvalOutcome, EvidenceSink, GenericSubst, ImplEnv, PackageEvidence, PrimitiveFault, SConst,
+        SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstanceKey, UnaryOp,
         VariantIndex, VerifiedConstValueId, const_computation_for_instance,
         describe_const_computation, enum_const, eval_body_owner_const, execute_source_int_binary,
         execute_source_int_unary, force_const_description, force_const_term_value, int_const,
@@ -1757,7 +1757,7 @@ fn eval_int_expr<'db>(
     expr: ExprId,
     expected: Option<TyId<'db>>,
     has_captures: &dyn Fn() -> bool,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Result<BigInt, ConstIntError<'db>> {
     let Partial::Present(data) = expr.data(db, body) else {
         return Err(ConstIntError::NotIntExpr);
@@ -1901,7 +1901,7 @@ pub(super) fn try_eval_const_int_expr<'db>(
     body: Body<'db>,
     expr: ExprId,
     expected_ty: TyId<'db>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<BigInt> {
     eval_int_expr(
         db,
@@ -1929,7 +1929,7 @@ pub(crate) fn evaluate_const_ty<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
 ) -> EvaluatedConstTy<'db> {
-    let mut evidence = EvidenceBuilder::default();
+    let mut evidence = EvidenceSink::for_query();
     let value = evaluate_const_ty_into(db, const_ty, expected_ty, &mut evidence);
     EvaluatedConstTy {
         value,
@@ -1943,7 +1943,7 @@ fn evaluate_const_ty_into<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> ConstTyId<'db> {
     if let ConstTyData::Computation {
         description,
@@ -2803,7 +2803,7 @@ fn trait_const_selected<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
     name: IdentId<'db>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<ConstTyId<'db>> {
     let selected = const_ty_from_trait_const(db, solve_cx, inst, name)?;
     evidence.union(
@@ -2822,7 +2822,7 @@ fn inherent_const_selected<'db>(
     impl_: crate::hir_def::Impl<'db>,
     receiver_ty: TyId<'db>,
     name: IdentId<'db>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<ConstTyId<'db>> {
     let selected = const_ty_from_inherent_const(db, impl_, receiver_ty, name)?;
     let (_, impl_args) = inherent_const_body_and_impl_args(db, impl_, receiver_ty, name)?;
@@ -3156,7 +3156,7 @@ impl<'db> ConstTyId<'db> {
     fn evaluate_into(
         self,
         db: &'db dyn HirAnalysisDb,
-        evidence: &mut EvidenceBuilder<'db>,
+        evidence: &mut EvidenceSink<'db>,
         expected_ty: Option<TyId<'db>>,
     ) -> Self {
         let evaluated = evaluate_const_ty(db, self, expected_ty);

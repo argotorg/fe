@@ -5,7 +5,7 @@ use parser::{
     ast::{self, AttrListOwner as _, prelude::*},
 };
 
-use crate::analysis::semantic::{EvidenceBuilder, PackageEvidence};
+use crate::analysis::semantic::{Escape, EvidenceSink, PackageEvidence};
 use crate::analysis::ty::abi_ty::{
     AbiTypeError, parse_function_signature, semantic_ty_to_abi_desc,
     semantic_ty_to_abi_desc_evaluated, suggested_fe_type_for_sol_type,
@@ -139,7 +139,11 @@ fn field_abi_failures<'db>(
     db: &'db dyn HirAnalysisDb,
     struct_: Struct<'db>,
 ) -> Vec<(usize, TyId<'db>, FieldAbiFailure<'db>)> {
-    field_abi_failures_evaluated(db, struct_, &mut EvidenceBuilder::default())
+    field_abi_failures_evaluated(
+        db,
+        struct_,
+        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+    )
 }
 
 /// `field_abi_failures`, adding to `evidence` the unsafe code that the
@@ -147,7 +151,7 @@ fn field_abi_failures<'db>(
 fn field_abi_failures_evaluated<'db>(
     db: &'db dyn HirAnalysisDb,
     struct_: Struct<'db>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Vec<(usize, TyId<'db>, FieldAbiFailure<'db>)> {
     let (Some(sol_ty), Some(abi_size_trait), Some(encode_trait), Some(decode_trait)) = (
         resolve_lib_type_path(db, struct_.scope(), "std::abi::Sol"),
@@ -216,7 +220,7 @@ pub(crate) fn msg_variant_abi_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     struct_: Struct<'db>,
 ) -> PackageEvidence<'db> {
-    let mut evidence = EvidenceBuilder::default();
+    let mut evidence = EvidenceSink::for_query();
     field_abi_failures_evaluated(db, struct_, &mut evidence);
     evidence.finish(db)
 }

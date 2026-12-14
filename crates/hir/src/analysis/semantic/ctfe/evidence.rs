@@ -154,6 +154,68 @@ impl<'db> EvidenceBuilder<'db> {
     }
 }
 
+/// Why the evidence of an evaluation may be given to no judgment. A closed
+/// list: a call of the evaluator that cannot hand its evidence to a result
+/// names one of these, and each has an invariant and a fixture. An escaped
+/// sink that receives evidence is watched by the oracle: the evaluator that
+/// produced the evidence reported it when it finished, so a program whose
+/// escaped evidence names a package that no check denied shows up as unjudged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Escape {
+    /// The caller is checking a key that another recorded site evaluates in
+    /// full, such as a declaration's constant or a written constant that the
+    /// declaration check judges (`declaration_judged`).
+    SameKeyRecordedElsewhere,
+}
+
+/// Where the evidence of an evaluation is handed: a parameter that every call
+/// of the evaluator must be given, with no default. A query that evaluates
+/// makes one with `for_query`, takes its evidence into its own result and
+/// finishes it; a caller that cannot hand the evidence on names why with
+/// `escape`. Dropping a `for_query` sink that holds evidence without finishing
+/// it is reported by the oracle.
+pub(crate) struct EvidenceSink<'db> {
+    builder: EvidenceBuilder<'db>,
+    escape: Option<Escape>,
+}
+
+impl<'db> EvidenceSink<'db> {
+    /// A sink whose evidence the creating query takes into its result.
+    pub(crate) fn for_query() -> Self {
+        Self {
+            builder: EvidenceBuilder::default(),
+            escape: None,
+        }
+    }
+
+    /// A sink whose evidence goes to no judgment, for the stated reason.
+    pub(crate) fn escape(reason: Escape) -> Self {
+        Self {
+            builder: EvidenceBuilder::default(),
+            escape: Some(reason),
+        }
+    }
+
+    pub(crate) fn union(&mut self, db: &'db dyn HirAnalysisDb, evidence: PackageEvidence<'db>) {
+        self.builder.union(db, evidence);
+    }
+
+    /// The evidence gathered, which ends the sink.
+    pub(crate) fn finish(mut self, db: &'db dyn HirAnalysisDb) -> PackageEvidence<'db> {
+        let evidence = self.builder.finish(db);
+        self.builder.entries.clear();
+        evidence
+    }
+}
+
+impl Drop for EvidenceSink<'_> {
+    fn drop(&mut self) {
+        if self.escape.is_none() && !self.builder.entries.is_empty() && oracle::enabled() {
+            eprintln!("trust-oracle: a sink dropped its evidence without finishing it");
+        }
+    }
+}
+
 /// The packages of the dependency graph, other than the embedded libraries,
 /// that contain any `unsafe` fn, `unsafe impl` or `unsafe` block. When this
 /// is empty no evaluation can use unsafe code of a package that needs trust.

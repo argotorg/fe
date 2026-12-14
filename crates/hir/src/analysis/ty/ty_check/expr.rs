@@ -105,8 +105,8 @@ use crate::analysis::{
     },
     place::resolve_place_field,
     semantic::{
-        BinaryOp, CtfeConfig, EvalOutcome, EvidenceBuilder, Overflow, SemConstScalar,
-        SemConstValue, SemOrigin, UnaryOp, eval_const_ref, force_const_term_value,
+        BinaryOp, CtfeConfig, EvalOutcome, EvidenceSink, Overflow, SemConstScalar, SemConstValue,
+        SemOrigin, UnaryOp, eval_const_ref, force_const_term_value,
         instance::resolve_semantic_const_ref, int_const,
     },
     ty::{
@@ -2038,7 +2038,7 @@ impl<'db> TyChecker<'db> {
                 }
             }
         }
-        let mut evidence = EvidenceBuilder::default();
+        let mut evidence = EvidenceSink::for_query();
         let value = try_eval_const_int_expr(self.db, self.body(), expr, expected, &mut evidence);
         self.env
             .record_ctfe_evidence(SemOrigin::Expr(expr), evidence.finish(self.db));

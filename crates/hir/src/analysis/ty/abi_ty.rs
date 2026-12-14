@@ -12,8 +12,8 @@ use crate::analysis::HirAnalysisDb;
 use salsa::SalsaValue;
 
 use crate::analysis::semantic::{
-    EvalOutcome, EvidenceBuilder, GenericSubst, PackageEvidence, SemConstScalar, SemConstValue,
-    eval_body_owner_const, eval_body_owner_const_with_args, sem_const_ty,
+    Escape, EvalOutcome, EvidenceSink, GenericSubst, PackageEvidence, SemConstScalar,
+    SemConstValue, eval_body_owner_const, eval_body_owner_const_with_args, sem_const_ty,
 };
 use crate::analysis::ty::corelib::{concrete_usize, resolve_lib_trait_path};
 use crate::analysis::ty::evidence::prove;
@@ -131,7 +131,11 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
     db: &'db dyn HirAnalysisDb,
     view: ConcreteTypeView<'db>,
 ) -> Result<AbiTypeDesc, AbiTypeError<'db>> {
-    semantic_ty_to_abi_desc_evaluated(db, view, &mut EvidenceBuilder::default())
+    semantic_ty_to_abi_desc_evaluated(
+        db,
+        view,
+        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+    )
 }
 
 /// `semantic_ty_to_abi_desc_with_source`, adding to `evidence` the unsafe code
@@ -139,7 +143,7 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
 pub(crate) fn semantic_ty_to_abi_desc_evaluated<'db>(
     db: &'db dyn HirAnalysisDb,
     view: ConcreteTypeView<'db>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Result<AbiTypeDesc, AbiTypeError<'db>> {
     let ConcreteTypeView {
         canonical: ty,
@@ -532,7 +536,7 @@ fn declared_sol_compat_abi_type_into<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<String> {
     let declared = declared_sol_compat_abi_type(db, ty, scope);
     evidence.union(db, declared.evidence);
@@ -548,7 +552,7 @@ fn declared_sol_compat_abi_type<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
 ) -> DeclaredSolCompat<'db> {
-    let mut evidence = EvidenceBuilder::default();
+    let mut evidence = EvidenceSink::for_query();
     let name = declared_sol_compat_name(db, ty, scope, &mut evidence);
     DeclaredSolCompat {
         name,
@@ -560,7 +564,7 @@ fn declared_sol_compat_name<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<String> {
     let solve_cx = TraitSolveCx::new(db, scope);
     let sol_compat = resolve_lib_trait_path(db, scope, "std::abi::SolCompat")?;

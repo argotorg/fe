@@ -10,7 +10,7 @@ use crate::analysis::name_resolution::{
     method_selection::{MethodCandidate, select_method_candidate},
     resolve_path_with_minter,
 };
-use crate::analysis::semantic::EvidenceBuilder;
+use crate::analysis::semantic::EvidenceSink;
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::trait_resolution::constraint::collect_constraints;
 use crate::analysis::ty::{
@@ -388,9 +388,9 @@ impl<'db> RequirementCheck<'db> {
         &mut self,
         db: &'db dyn HirAnalysisDb,
         origin: SemOrigin<'db>,
-        used: &mut EvidenceBuilder<'db>,
+        used: &mut EvidenceSink<'db>,
     ) {
-        let evidence = std::mem::take(used).finish(db);
+        let evidence = std::mem::replace(used, EvidenceSink::for_query()).finish(db);
         if !evidence.is_empty() {
             self.evidence.push((origin, evidence));
         }
@@ -691,7 +691,7 @@ struct BodyRequirements<'a, 'db> {
     entered: FxHashSet<TyId<'db>>,
     check: RequirementCheck<'db>,
     /// The evidence gathered for the expression being checked.
-    used: EvidenceBuilder<'db>,
+    used: EvidenceSink<'db>,
     owner: BodyOwner<'db>,
 }
 
@@ -720,7 +720,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             written: written_applications(db, owner),
             entered: FxHashSet::default(),
             check: RequirementCheck::default(),
-            used: EvidenceBuilder::default(),
+            used: EvidenceSink::for_query(),
             owner,
         }
     }
@@ -982,7 +982,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
         } = self;
         let mut reported = written;
         reported.extend(entered);
-        let mut used = EvidenceBuilder::default();
+        let mut used = EvidenceSink::for_query();
         for &CheckedExpr { expr, ty, failed } in exprs {
             let own = if is_function_ty(db, ty) {
                 Some((ty, true))
@@ -1235,7 +1235,7 @@ fn check_path_application<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let declaration = adt_declaration(db, ty)?;
     let arity = collect_generic_params(db, declaration.into())
@@ -1508,7 +1508,7 @@ fn check_entered_header<'db>(
     headers: Vec<TyId<'db>>,
     scope: ScopeId<'db>,
     written: &FxHashSet<TyId<'db>>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let body = typed.body()?;
     let mut carried = vec![expr];
@@ -1565,7 +1565,7 @@ fn check_type_requirements<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
-    evidence: &mut EvidenceBuilder<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
@@ -2772,7 +2772,7 @@ fn written_type_check_query<'db>(
     // The failing application each entry reported, if any.
     let mut reported: Vec<Option<TyId<'db>>> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let mut used = EvidenceBuilder::default();
+        let mut used = EvidenceSink::for_query();
         let mut span = None;
         let member = match entry {
             WrittenEntry::Projection(_) => None,
