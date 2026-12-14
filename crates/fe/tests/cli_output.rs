@@ -8987,10 +8987,13 @@ fn trust_oracle_packages(output: &str) -> std::collections::BTreeSet<String> {
 /// The completeness check is seen to fire: the program of a known hole (the
 /// read of the checked package's own constant, whose implementation selection
 /// relies on an `unsafe impl` of an ungranted package) is refused, and the check
-/// prints nothing. With the test-only switch that makes the walk skip a use
-/// whose declaration judged something, as it did before the walk subtracted, the
-/// same program is accepted and the check prints the ungranted package. A check
-/// never seen to fire proves nothing.
+/// prints nothing. With the switch that leaves the denials of a use whose
+/// declaration judged something out of the record the check compares evidence
+/// with, as if the walk had dropped them, the verdict is the same and the check
+/// prints the ungranted package. The switch changes no verdict, so no
+/// verdict-changing code ships; the cost is that the check is shown to fire on a
+/// missing denial, not on a missing judgment. A check never seen to fire proves
+/// nothing.
 #[test]
 fn test_cli_trust_oracle_fires_on_a_known_hole() {
     let temp = tempdir().expect("tempdir");
@@ -9038,14 +9041,64 @@ fn test_cli_trust_oracle_fires_on_a_known_hole() {
         90,
         &[
             ("FE_TRUST_ORACLE", "1"),
-            ("FE_TRUST_ORACLE_SELFTEST", "skip-judged-use"),
+            ("FE_TRUST_ORACLE_SELFTEST", "hide-use-denials"),
         ],
     )
     .expect("finishes");
-    assert_eq!(rc, 0, "the hole is accepted with the skip:\n{out}");
+    assert_ne!(rc, 0, "the verdict does not change with the switch:\n{out}");
     assert_eq!(
         trust_oracle_packages(&out),
         std::collections::BTreeSet::from(["u2".to_string()]),
         "the check prints the ungranted package:\n{out}"
+    );
+}
+
+/// Two reachable packages can depend on the same package under different
+/// aliases. The suggestion names the alias that the package which allows it
+/// uses, not the first alias in alphabetical order.
+#[test]
+fn test_cli_check_names_the_alias_the_voucher_uses_for_a_transitive_package() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let manifest = |name: &str, deps: &str| {
+        format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}")
+    };
+    write_file("t/fe.toml", &manifest("t", ""));
+    write_file(
+        "t/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file("a/fe.toml", &manifest("a", "alpha = { path = \"../t\" }\n"));
+    write_file("a/src/lib.fe", "pub fn pa() -> usize { alpha::peek() }\n");
+    write_file(
+        "b/fe.toml",
+        &manifest("b", "beta = { path = \"../t\", allow_unsafe = true }\n"),
+    );
+    write_file("b/src/lib.fe", "pub fn pb() -> usize { beta::peek() }\n");
+    write_file(
+        "app/fe.toml",
+        &manifest("app", "a = { path = \"../a\" }\nb = { path = \"../b\" }\n"),
+    );
+    write_file(
+        "app/src/lib.fe",
+        "pub fn f() -> usize { a::pa() + b::pb() }\n",
+    );
+    let (out, rc) = run_fe_check_bounded(&root.join("app"), 90).expect("finishes");
+    assert_ne!(rc, 0, "expected a trust error:\n{out}");
+    assert!(
+        out.contains("`b` allows `beta` to use unsafe code"),
+        "the voucher is named with its own alias:\n{out}"
+    );
+    assert!(
+        !out.contains("`b` allows `alpha`"),
+        "the voucher is not named with another package's alias:\n{out}"
     );
 }

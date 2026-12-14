@@ -668,15 +668,14 @@ fn collect_semantic_access_with_blocked<'db>(
                 // arguments, stays and is reported at the use.
                 let owned = constant_ingot
                     .and_then(|declared| declared.judged_evidence(db, top_mod.ingot(db), evidence));
-                // Self-test of the completeness check: drop a use whose
-                // declaration judged something, as the walk did before the
-                // subtraction, so that the check can be seen to fire on a known
-                // hole. Only with `FE_TRUST_ORACLE_SELFTEST=skip-judged-use`.
-                if owned.is_some()
-                    && crate::analysis::semantic::ctfe::oracle::selftest_skip_judged()
-                {
-                    continue;
-                }
+                // Self-test of the completeness check, which changes no
+                // verdict: with `FE_TRUST_ORACLE_SELFTEST=hide-use-denials`
+                // the denials of a use whose declaration judged something are
+                // reported as usual but left out of the record that the check
+                // compares evidence with, as if the walk had dropped them, so
+                // that the check can be seen to fire.
+                let hide_denials = owned.is_some()
+                    && crate::analysis::semantic::ctfe::oracle::selftest_hide_use_denials();
                 let evidence = match owned {
                     Some(owned) => evidence.without_authors(db, owned),
                     None => evidence,
@@ -692,9 +691,15 @@ fn collect_semantic_access_with_blocked<'db>(
                     .map(SemanticDiagnosticSpan::Written)
                     .or_else(|| call.clone())
                     .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
+                let mut hidden = seen_untrusted.clone();
+                let seen = if hide_denials {
+                    &mut hidden
+                } else {
+                    &mut seen_untrusted
+                };
                 diags.extend(
                     trust
-                        .judge_evidence(db, evidence, requesting, &mut seen_untrusted)
+                        .judge_evidence(db, evidence, requesting, seen)
                         .into_iter()
                         .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
                 );

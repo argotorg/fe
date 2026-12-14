@@ -359,14 +359,15 @@ pub(crate) mod oracle {
         *ON.get_or_init(|| std::env::var_os("FE_TRUST_ORACLE").is_some())
     }
 
-    /// Whether the self-test is on (`FE_TRUST_ORACLE_SELFTEST=skip-judged-use`,
-    /// with the check enabled): the walk skips a use whose declaration judged
-    /// something, as it did before it subtracted.
-    pub(crate) fn selftest_skip_judged() -> bool {
+    /// Whether the self-test is on (`FE_TRUST_ORACLE_SELFTEST=hide-use-denials`,
+    /// with the check enabled): the denials of a use whose declaration judged
+    /// something are left out of the record that the check compares evidence
+    /// with. No verdict changes.
+    pub(crate) fn selftest_hide_use_denials() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             enabled()
-                && std::env::var("FE_TRUST_ORACLE_SELFTEST").is_ok_and(|v| v == "skip-judged-use")
+                && std::env::var("FE_TRUST_ORACLE_SELFTEST").is_ok_and(|v| v == "hide-use-denials")
         })
     }
 

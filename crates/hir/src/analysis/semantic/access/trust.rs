@@ -1626,7 +1626,18 @@ impl UntrustedUnsafeUse<'_> {
             .filter(|(dependent, allows)| {
                 *allows && reachable.contains(dependent) && !trusted.contains(dependent)
             })
-            .map(|(dependent, _)| format!("`{}`", self.dependency_name(db, dependent)))
+            .map(|(dependent, _)| {
+                // The name that this dependent gives the package: two reachable
+                // packages can depend on it under different aliases.
+                let alias = graph
+                    .dependent_aliases(db, ingot.base(db))
+                    .into_iter()
+                    .filter(|(candidate, _)| candidate == dependent)
+                    .map(|(_, alias)| alias.to_string())
+                    .min()
+                    .unwrap_or_else(|| name.to_string());
+                format!("`{}` allows `{alias}`", self.dependency_name(db, dependent))
+            })
             .collect();
         vouchers.sort();
         vouchers.dedup();
@@ -1637,7 +1648,7 @@ impl UntrustedUnsafeUse<'_> {
             )
         } else {
             format!(
-                "{} allows `{name}` to use unsafe code but is not trusted itself; \
+                "{} to use unsafe code but is not trusted itself; \
                  trust it with `allow_unsafe = true` where you depend on it",
                 vouchers.join(", ")
             )
