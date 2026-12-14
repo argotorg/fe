@@ -348,6 +348,48 @@ fn lowering_entries<'db>(
             found.push((origin, evidence, declared_in));
         }
     }
+    // A constant that the body names by path writes its value in its own
+    // declaration. Its closed parts are the same for every argument, so a use
+    // with abstract arguments, which evaluates nothing, reads them too.
+    for const_ref in typed_body.const_refs() {
+        let (item, body, expected) = match const_ref {
+            ConstRef::Const(_) => continue,
+            ConstRef::InherentConst(use_) => {
+                let impl_ = use_.impl_();
+                let Some(constant) = impl_
+                    .assoc_consts(db)
+                    .find(|constant| constant.name(db) == Some(use_.name()))
+                else {
+                    continue;
+                };
+                let (Some(body), Some(expected)) = (constant.value_body(db), constant.ty(db))
+                else {
+                    continue;
+                };
+                (ItemKind::Impl(impl_), body, expected)
+            }
+            ConstRef::TraitConst { .. } => {
+                let Some((body, expected, ..)) = const_ref.trait_const_body(db) else {
+                    continue;
+                };
+                let Some(item @ ItemKind::Trait(_)) = body.scope().parent_item(db) else {
+                    continue;
+                };
+                (item, body, expected)
+            }
+        };
+        let evidence = written_body_closed_parts_evidence(db, body, expected);
+        if !evidence.is_empty() {
+            found.push((
+                origin,
+                evidence,
+                Some(DeclaredIn {
+                    ingot: item.top_mod(db).ingot(db),
+                    judged_with: JudgedWith::Item(item),
+                }),
+            ));
+        }
+    }
     for evidence in reads.evidence {
         if !evidence.is_empty() {
             found.push((origin, evidence, None));
