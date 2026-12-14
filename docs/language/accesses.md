@@ -446,8 +446,11 @@ it is relied on or evaluated, as its `unsafe` blocks do where they run. An
 `unsafe impl` or constant that nothing relies on or evaluates needs no trust.
 Code that can run when the program runs is judged by the calls written in
 it, whether or not anything calls it. Code that runs only at compile time, such
-as a constant's value, an array length or a generic default, is judged by what
-its evaluation actually uses, at the place that evaluates it. A constant that
+as a constant's value, an array length or a generic default, is judged at the
+place that evaluates it, by the unsafe operations its evaluation executed, by the
+`unsafe impl`s behind the bounds of every function or constant it entered, and by
+the `unsafe impl`s behind every bounded type or projection written anywhere in
+those bodies, taken or not. A constant that
 does not depend on generic parameters is evaluated when its declaration is
 checked, and is judged there even if nothing reads it. A constant that depends
 on generic parameters (an associated constant that reads a parameter of its
@@ -456,7 +459,9 @@ function, a generic alias or default) is evaluated at each use that gives the
 parameters values, and is judged there. One that nothing uses is not evaluated
 for the build and is not judged, even if its body calls unsafe code for every
 value of the parameter. A constant of another package is judged at each use in
-the checked package. A branch that evaluation does not take does not count.
+the checked package. A branch that evaluation does not take does not count for the
+unsafe operations it holds, but the bounded types and projections written in it do
+count, as stated above.
 Only the embedded `core` and `std` are
 trusted without `allow_unsafe = true`, and a checked workspace member trusts
 same-workspace dependencies and dependencies reachable through
