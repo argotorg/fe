@@ -821,17 +821,13 @@ pub(super) fn condition_outcome_in<'db>(
 }
 
 /// The outcome of a condition's evaluation, with the evidence of the unsafe
-/// code that the evaluation used, when it finished with a value.
+/// code that the evaluation used, whatever it ended in.
 fn condition_outcome_from<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     evaluated: Evaluated<'db, SemConstId<'db>>,
 ) -> (ConditionOutcome<'db>, PackageEvidence<'db>) {
-    let evidence = if matches!(evaluated.outcome, EvalOutcome::Ready(_)) {
-        evaluated.evidence
-    } else {
-        PackageEvidence::default()
-    };
+    let evidence = evaluated.evidence;
     let outcome = match evaluated.outcome {
         EvalOutcome::Ready(value) => match static_assert_bool_value(db, value) {
             Some(true) => ConditionOutcome::True,
@@ -1658,45 +1654,21 @@ pub(crate) fn declaration_const_evaluations<'db>(
 
 /// The evidence of the evaluation that `evaluation`'s declaration check
 /// makes: the evaluation of `const_body_ctfe_diags`, which is cached, so this
-/// reads what the diagnostic pass computed. Only an evaluation that finished
-/// counts.
+/// reads what the diagnostic pass computed. Whatever the evaluation ends in
+/// (a value, a term that waits on a parameter of the declaration, a block or a
+/// failure), the check ran what it ran, so the evidence is that of the
+/// evaluation as far as it went.
 pub(crate) fn declaration_evaluation_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     evaluation: DeclarationEvaluation<'db>,
 ) -> PackageEvidence<'db> {
-    declaration_evaluation_completed(db, evaluation).unwrap_or_default()
-}
-
-/// The evidence of the declaration check of the constant whose value is
-/// `body`, if that check completes its evaluation: the evaluation finishes with
-/// a value, with no parameter of the declaration blocking it. A constant that
-/// depends on parameters supplied at a use is evaluated, and judged, at each
-/// use, and has none here.
-pub(crate) fn declaration_completed_evidence<'db>(
-    db: &'db dyn HirAnalysisDb,
-    body: Body<'db>,
-) -> Option<PackageEvidence<'db>> {
-    let item = body.scope().parent_item(db)?;
-    declaration_const_evaluations(db, item)
-        .into_iter()
-        .find(|evaluation| evaluation.body == body)
-        .and_then(|evaluation| declaration_evaluation_completed(db, evaluation))
-}
-
-/// The evidence of the evaluation that `evaluation`'s declaration check
-/// makes, when that evaluation finishes with a value.
-fn declaration_evaluation_completed<'db>(
-    db: &'db dyn HirAnalysisDb,
-    evaluation: DeclarationEvaluation<'db>,
-) -> Option<PackageEvidence<'db>> {
     let owner = BodyOwner::AnonConstBody {
         body: evaluation.body,
         expected: evaluation.expected,
     };
     match evaluation.policy {
         ConstUsePolicy::RequireValue => {
-            let evaluated = eval_body_owner_const(db, owner, GenericSubst::none(db));
-            matches!(evaluated.outcome, EvalOutcome::Ready(_)).then_some(evaluated.evidence)
+            eval_body_owner_const(db, owner, GenericSubst::none(db)).evidence
         }
         ConstUsePolicy::AllowDependent | ConstUsePolicy::OptionalFold => {
             let key = SemanticInstanceKey::of(
@@ -1708,15 +1680,7 @@ fn declaration_evaluation_completed<'db>(
                 EvidenceList::none(db),
             );
             let request = const_computation_for_instance(db, key, Vec::new());
-            let described = describe_const_computation(db, request, CtfeConfig::default());
-            // A description that is a term still waits on a parameter of the
-            // declaration; only a value completes the evaluation.
-            matches!(
-                &described.outcome,
-                EvalOutcome::Ready(description)
-                    if matches!(description.repr(), crate::analysis::semantic::ConstRepr::Value(_))
-            )
-            .then_some(described.evidence)
+            describe_const_computation(db, request, CtfeConfig::default()).evidence
         }
     }
 }

@@ -105,9 +105,9 @@ use crate::analysis::{
     },
     place::resolve_place_field,
     semantic::{
-        BinaryOp, CtfeConfig, EvalOutcome, Overflow, SemConstScalar, SemConstValue, SemOrigin,
-        UnaryOp, eval_const_ref, force_const_term_value, instance::resolve_semantic_const_ref,
-        int_const,
+        BinaryOp, CtfeConfig, EvalOutcome, EvidenceBuilder, Overflow, SemConstScalar,
+        SemConstValue, SemOrigin, UnaryOp, eval_const_ref, force_const_term_value,
+        instance::resolve_semantic_const_ref, int_const,
     },
     ty::{
         const_ty::{ConstTyId, const_ty_from_sem_const, try_eval_const_int_expr},
@@ -2021,21 +2021,28 @@ impl<'db> TyChecker<'db> {
         if let Some(const_ref) = self.env.expr_const_ref(expr)
             && let Some(const_ref) =
                 resolve_semantic_const_ref(self.db, const_ref, expected, SemOrigin::Expr(expr))
-            && let evaluated = eval_const_ref(self.db, const_ref)
-            && let EvalOutcome::Ready(value) = evaluated.outcome
-            && let SemConstValue::Scalar {
-                value: SemConstScalar::Int { value },
-                ..
-            } = value.value(self.db)
         {
+            let evaluated = eval_const_ref(self.db, const_ref);
+            // What the evaluation ran counts whatever it ends in.
             self.env
                 .record_ctfe_evidence(SemOrigin::Expr(expr), evaluated.evidence);
-            let (sign, bytes) = value.to_bytes_be();
-            if sign != Sign::Minus {
-                return Some(IntegerId::new(self.db, BigUint::from_bytes_be(&bytes)));
+            if let EvalOutcome::Ready(value) = evaluated.outcome
+                && let SemConstValue::Scalar {
+                    value: SemConstScalar::Int { value },
+                    ..
+                } = value.value(self.db)
+            {
+                let (sign, bytes) = value.to_bytes_be();
+                if sign != Sign::Minus {
+                    return Some(IntegerId::new(self.db, BigUint::from_bytes_be(&bytes)));
+                }
             }
         }
-        let value = try_eval_const_int_expr(self.db, self.body(), expr, expected)?;
+        let mut evidence = EvidenceBuilder::default();
+        let value = try_eval_const_int_expr(self.db, self.body(), expr, expected, &mut evidence);
+        self.env
+            .record_ctfe_evidence(SemOrigin::Expr(expr), evidence.finish(self.db));
+        let value = value?;
         let (sign, bytes) = value.to_bytes_be();
         (sign != Sign::Minus).then(|| IntegerId::new(self.db, BigUint::from_bytes_be(&bytes)))
     }
@@ -5395,10 +5402,10 @@ impl<'db> TyChecker<'db> {
             CtfeConfig::default(),
             SemOrigin::Synthetic,
         );
-        if matches!(forced.outcome, EvalOutcome::Ready(_)) {
-            self.env
-                .record_ctfe_evidence(SemOrigin::Expr(expr), forced.evidence);
-        }
+        // What forcing ran counts whatever it ends in: a length that waits on a
+        // parameter has run the closed calls inside it.
+        self.env
+            .record_ctfe_evidence(SemOrigin::Expr(expr), forced.evidence);
         !matches!(forced.outcome, EvalOutcome::Failed(_))
     }
 

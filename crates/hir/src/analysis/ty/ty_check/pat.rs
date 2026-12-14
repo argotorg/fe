@@ -252,10 +252,8 @@ impl<'db> TyChecker<'db> {
             .map(|cref| {
                 let owner = cref.instance(self.db).owner(self.db);
                 let evaluated = eval_const_ref(self.db, cref);
-                if matches!(evaluated.outcome, EvalOutcome::Ready(_)) {
-                    self.env
-                        .record_ctfe_evidence(SemOrigin::Pat(pat), evaluated.evidence);
-                }
+                self.env
+                    .record_ctfe_evidence(SemOrigin::Pat(pat), evaluated.evidence);
                 (owner, evaluated.outcome)
             }) {
             Some((_, EvalOutcome::Ready(value))) => match value.value(self.db) {

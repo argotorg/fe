@@ -53,27 +53,21 @@ use crate::{
         ty::{
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
             drop_glue::{adt_drop_impl, ty_has_drop_glue},
-            msg_variant_item_abi_evidence,
             provider::AddressSpace,
             ty_check::{
-                BodyOwner, Members, ReturnProjectionStep, contract_selector_evaluations,
-                contract_slot_bodies, declaration_const_evaluations,
-                declaration_evaluation_evidence, declared_requirement_evidence,
-                written_type_consts,
+                BodyOwner, ReturnProjectionStep, contract_selector_evaluations,
+                declaration_const_evaluations, declaration_evaluation_evidence,
             },
-            ty_def::TyData,
         },
     },
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
+use self::trust::declaration_judged;
 pub use self::trust::{TrustSite, UntrustedUnsafeUse};
 pub(crate) use self::trust::{
     const_selection_reliance, instance_ctfe_evidence, instance_impl_reliance,
     instance_lowering_evidence, instance_selected_impl_evidence, unsafe_entry_site,
-};
-use self::trust::{
-    declaration_judges_written_types, written_const_evidence, written_proofs_evidence,
 };
 use self::{
     check::{access_components, drop_components},
@@ -505,96 +499,19 @@ fn collect_semantic_access_with_blocked<'db>(
     let mut warned = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
     // What the checks of the module's own declarations evaluate is judged where
-    // the declaration is: the values of constants, assertions, defaults and
-    // slots (`declaration_const_evaluations`), and the constants written in the
-    // types that its types and impls declare. (A function's body and signature
-    // are judged with the function.)
+    // the declaration is, by the one function that lists it
+    // (`declaration_judged`). (A function's body and signature are judged with
+    // the function.)
     if let Some(trust) = &trust {
         for &item in top_mod
             .all_items(db)
             .iter()
             .filter(|item| item.top_mod(db) == top_mod)
         {
-            let slots: Vec<_> = match item {
-                ItemKind::Contract(contract) => contract_slot_bodies(db, contract).collect(),
-                _ => Vec::new(),
-            };
-            for evaluation in declaration_const_evaluations(db, item) {
-                // A contract's slot is reported where it is written.
-                let place = if slots.contains(&evaluation.body) {
-                    SemanticDiagnosticSpan::Written(evaluation.body.span().into())
-                } else {
-                    SemanticDiagnosticSpan::Item(item)
-                };
+            for (place, evidence) in declaration_judged(db, item) {
                 diags.extend(
                     trust
-                        .judge_evidence(
-                            db,
-                            declaration_evaluation_evidence(db, evaluation),
-                            place,
-                            &mut seen_untrusted,
-                        )
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
-            }
-            // Each written type is judged where it is written.
-            for (span, evidence) in declared_requirement_evidence(db, item, Members::All) {
-                diags.extend(
-                    trust
-                        .judge_evidence(
-                            db,
-                            evidence,
-                            SemanticDiagnosticSpan::Written(span),
-                            &mut seen_untrusted,
-                        )
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
-            }
-            // The check of a `msg` variant evaluates the `SolCompat` types of its
-            // fields.
-            if let Some(evidence) = msg_variant_item_abi_evidence(db, item) {
-                diags.extend(
-                    trust
-                        .judge_evidence(
-                            db,
-                            evidence,
-                            SemanticDiagnosticSpan::Item(item),
-                            &mut seen_untrusted,
-                        )
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
-            }
-            if !declaration_judges_written_types(item) {
-                continue;
-            }
-            // The implementations that the type of a `const` selects, whether
-            // or not its value is read.
-            diags.extend(
-                trust
-                    .judge_evidence(
-                        db,
-                        written_proofs_evidence(db, item),
-                        SemanticDiagnosticSpan::Item(item),
-                        &mut seen_untrusted,
-                    )
-                    .into_iter()
-                    .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-            );
-            for written in written_type_consts(db, item) {
-                let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
-                    continue;
-                };
-                diags.extend(
-                    trust
-                        .judge_evidence(
-                            db,
-                            written_const_evidence(db, *const_ty, written.expected),
-                            SemanticDiagnosticSpan::Item(item),
-                            &mut seen_untrusted,
-                        )
+                        .judge_evidence(db, evidence, place, &mut seen_untrusted)
                         .into_iter()
                         .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
                 );
@@ -670,7 +587,7 @@ fn collect_semantic_access_with_blocked<'db>(
                 // the proofs that select an implementation for the use's own
                 // arguments, stays and is reported at the use.
                 let owned = constant_ingot
-                    .and_then(|declared| declared.judged_evidence(db, top_mod.ingot(db), evidence));
+                    .and_then(|declared| declared.judged_evidence(db, top_mod.ingot(db)));
                 // Self-test of the completeness check, which changes no
                 // verdict: with `FE_TRUST_ORACLE_SELFTEST=hide-use-denials`
                 // the denials of a use whose declaration judged something are

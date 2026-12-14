@@ -1894,21 +1894,22 @@ fn wrap_int<'db>(
     Ok(normalize_int_to_shape(value, bits, signed))
 }
 
+/// The integer value of the expression `expr`, if it has one. The evidence of
+/// what the evaluation ran is added to `evidence` whatever it ends in.
 pub(super) fn try_eval_const_int_expr<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     expr: ExprId,
     expected_ty: TyId<'db>,
+    evidence: &mut EvidenceBuilder<'db>,
 ) -> Option<BigInt> {
-    // The evidence of an evaluation that only asks whether an expression has a
-    // value is not kept: the use of the value gets its own evaluation.
     eval_int_expr(
         db,
         body,
         expr,
         int_ty_shape(db, expected_ty).map(|_| expected_ty),
         &|| false,
-        &mut EvidenceBuilder::default(),
+        evidence,
     )
     .ok()
 }
