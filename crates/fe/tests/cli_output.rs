@@ -8002,3 +8002,100 @@ fn test_cli_check_judges_a_generic_constant_of_the_checked_package_where_it_is_e
         }
     }
 }
+
+/// Two implementations that oblige each other (a cycle) are relied on whichever
+/// of them a program enters from, and in whichever order the members of a
+/// workspace are listed.
+#[test]
+fn test_cli_check_proves_a_cycle_of_obligations_in_either_order() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let package = |name: &str, deps: &str, src: &str| {
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}"),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+    };
+    package("p", "", "pub unsafe trait PodE {}\n");
+    package(
+        "u_impl",
+        "p = { path = \"../p\" }\n",
+        "pub struct Sup {}\nunsafe impl p::PodE for Sup {}\n",
+    );
+    package(
+        "m",
+        "p = { path = \"../p\" }\nu_impl = { path = \"../u_impl\" }\n",
+        "pub trait TA { type X: TB }\n\
+         pub trait TB {\n    type Y: TA\n    type Z: p::PodE\n}\n\
+         pub struct A {}\n\
+         pub struct B {}\n\
+         impl TA for A { type X = B }\n\
+         impl TB for B {\n    type Y = A\n    type Z = u_impl::Sup\n}\n\
+         pub fn needs_a<T: TA>() -> usize { 1 }\n\
+         pub fn needs_b<T: TB>() -> usize { 1 }\n",
+    );
+    let deps = |granted: bool, prefix: &str| {
+        let permission = if granted { ", allow_unsafe = true" } else { "" };
+        format!(
+            "m = {{ path = \"{prefix}m\" }}\nu_impl = {{ path = \"{prefix}u_impl\"{permission} }}\np = {{ path = \"{prefix}p\" }}\n"
+        )
+    };
+    for (name, call) in [
+        ("cyc_a", "m::needs_a<m::A>()"),
+        ("cyc_b", "m::needs_b<m::B>()"),
+    ] {
+        for granted in [false, true] {
+            let app = format!("{name}{}", if granted { "_granted" } else { "" });
+            package(
+                &app,
+                &deps(granted, "../"),
+                &format!("pub fn f() -> usize {{ {call} }}\n"),
+            );
+            let (out, rc) = run_fe_check_bounded(&root.join(&app), 90)
+                .unwrap_or_else(|| panic!("{app}: checking did not finish within 90 s"));
+            let found = out.matches("error[16-0015]").count();
+            if granted {
+                assert_eq!((rc, found), (0, 0), "{app}: expected acceptance:\n{out}");
+            } else {
+                assert_eq!(found, 1, "{app}: expected one denial:\n{out}");
+            }
+        }
+    }
+    for (workspace, members) in [("ws1", ["ma", "mb"]), ("ws2", ["mb", "ma"])] {
+        write_file(
+            &format!("{workspace}/fe.toml"),
+            &format!(
+                "[workspace]\nname = \"{workspace}\"\nversion = \"0.1.0\"\nmembers = [\"{}\", \"{}\"]\n",
+                members[0], members[1]
+            ),
+        );
+        for (member, call) in [("ma", "m::needs_a<m::A>()"), ("mb", "m::needs_b<m::B>()")] {
+            write_file(
+                &format!("{workspace}/{member}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{member}\"\nversion = \"0.1.0\"\n[dependencies]\n{}",
+                    deps(false, "../../")
+                ),
+            );
+            write_file(
+                &format!("{workspace}/{member}/src/lib.fe"),
+                &format!("pub fn f() -> usize {{ {call} }}\n"),
+            );
+        }
+        let (out, _) = run_fe_check_bounded(&root.join(workspace), 90)
+            .unwrap_or_else(|| panic!("{workspace}: checking did not finish within 90 s"));
+        assert_eq!(
+            out.matches("error[16-0015]").count(),
+            2,
+            "{workspace}: each member is refused once:\n{out}"
+        );
+    }
+}

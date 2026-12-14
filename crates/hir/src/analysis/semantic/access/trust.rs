@@ -28,6 +28,7 @@ use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 use url::Url;
 
+use crate::hir_def::HirIngot;
 use crate::semantic::param_env;
 use crate::{
     analysis::{
@@ -566,7 +567,32 @@ fn impl_obligation_closure<'db>(
             }
         }
     }
+    // Which implementation a cycle is entered from decides the order they were
+    // found in; the order that is kept is structural, so the one relied on
+    // first for a package does not depend on the request order.
+    found.sort_by_cached_key(|(selected, _)| implementation_position(db, *selected));
     found
+}
+
+/// Where `implementation` is written: its package, its module in the package
+/// and its place among the module's items.
+fn implementation_position<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+) -> (String, usize, usize) {
+    let top_mod = implementation.top_mod(db);
+    let ingot = top_mod.ingot(db);
+    let module = ingot
+        .all_modules(db)
+        .iter()
+        .position(|candidate| *candidate == top_mod)
+        .unwrap_or(usize::MAX);
+    let item = top_mod
+        .all_items(db)
+        .iter()
+        .position(|candidate| *candidate == ItemKind::ImplTrait(implementation))
+        .unwrap_or(usize::MAX);
+    (ingot.base(db).to_string(), module, item)
 }
 
 fn impl_obligation_closure_cycle_initial<'db>(
