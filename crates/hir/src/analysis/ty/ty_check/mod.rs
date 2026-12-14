@@ -138,8 +138,8 @@ use crate::analysis::ty::{
     closure::{CallableTrait, CallableValue},
     const_ty::{
         CallableInputOrigin, ConstBodyLowering, ConstTyData, ConstTyId, LoweringContext,
-        closed_parts_evidence, const_body_assumptions, invalid_cause_from_eval_failure,
-        origin_expr_for_const_eval_diag, root_ctfe_error,
+        const_body_assumptions, invalid_cause_from_eval_failure, origin_expr_for_const_eval_diag,
+        root_ctfe_error, written_body_closed_parts_evidence,
     },
     normalize::{normalize_ty, normalize_with_trait_evidence},
     pattern_ir::{
@@ -1693,16 +1693,9 @@ pub(crate) fn declaration_evaluation_evidence<'db>(
     // The value is a constant expression the declaration writes: each of its
     // largest parameter-free parts is judged here, whether or not the
     // compiler evaluated it while it checked the declaration.
-    let written = ConstTyId::from_body(db, evaluation.body, Some(evaluation.expected), None);
-    used.union(db, closed_parts_evidence(db, written));
     used.union(
         db,
-        closed_parts_evidence(
-            db,
-            written
-                .evaluate_with_evidence(db, Some(evaluation.expected))
-                .value,
-        ),
+        written_body_closed_parts_evidence(db, evaluation.body, evaluation.expected),
     );
     used.finish(db)
 }

@@ -1077,6 +1077,28 @@ pub(crate) fn closed_parts_evidence<'db>(
     closed.used.finish(db)
 }
 
+/// The unsafe code used by the largest parameter-free parts of the constant
+/// expression that `body` writes (`closed_parts_evidence`), and by evaluating
+/// it as far as its parameters allow. A constant with no parameter is
+/// evaluated whole by the declaration's own check, so it has none here: an
+/// evaluation made only to find its parts would run what the check does not.
+pub(crate) fn written_body_closed_parts_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expected: TyId<'db>,
+) -> PackageEvidence<'db> {
+    let written = ConstTyId::from_body(db, body, Some(expected), None);
+    if const_ty_is_fully_ground(db, written) {
+        return PackageEvidence::default();
+    }
+    let evaluated = written.evaluate_with_evidence(db, Some(expected));
+    let mut used = EvidenceSink::for_query();
+    used.union(db, evaluated.evidence);
+    used.union(db, closed_parts_evidence(db, written));
+    used.union(db, closed_parts_evidence(db, evaluated.value));
+    used.finish(db)
+}
+
 fn const_ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
     match const_ty.data(db) {
         ConstTyData::TyVar(..) | ConstTyData::TyParam(..) => false,
