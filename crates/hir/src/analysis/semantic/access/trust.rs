@@ -46,7 +46,7 @@ use crate::{
         },
         ty::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
-            const_ty::{ConstTyData, ConstTyId},
+            const_ty::{ConstTyData, ConstTyId, closed_parts_evidence},
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             msg_variant_item_abi_evidence,
             subst::substitute_complete,
@@ -411,6 +411,10 @@ pub(super) fn written_const_evidence<'db>(
     let evaluated = const_ty.evaluate_with_evidence(db, expected);
     let mut used = EvidenceBuilder::default();
     used.union(db, evaluated.evidence);
+    // The largest parameter-free parts of what is written run too, whether or
+    // not the compiler computed them while it simplified types.
+    used.union(db, closed_parts_evidence(db, const_ty));
+    used.union(db, closed_parts_evidence(db, evaluated.value));
     if matches!(
         evaluated.value.data(db),
         ConstTyData::Computation { .. } | ConstTyData::Abstract(..)

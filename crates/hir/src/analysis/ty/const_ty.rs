@@ -1019,6 +1019,64 @@ pub(crate) fn evaluate_type_level_const_ty<'db>(
     concrete.unwrap_or(evaluated)
 }
 
+/// The unsafe code used by the largest parameter-free parts of `const_ty`,
+/// each evaluated whole: a part with no parameter and no variable has a value
+/// whether or not the expression around it waits on a parameter. In
+/// `N + u::peek()` the call `u::peek()` is such a part; the written constant
+/// is judged for what it denotes, not for what the compiler happened to
+/// compute while it simplified types. Whatever an evaluation ends in, its
+/// evidence counts.
+pub(crate) fn closed_parts_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+) -> PackageEvidence<'db> {
+    use super::visitor::{TyVisitor, walk_const_ty};
+
+    struct Closed<'db> {
+        db: &'db dyn HirAnalysisDb,
+        used: EvidenceSink<'db>,
+    }
+    impl<'db> TyVisitor<'db> for Closed<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_const_ty(&mut self, part: &ConstTyId<'db>) {
+            let db = self.db;
+            let largest = matches!(
+                part.data(db),
+                ConstTyData::Abstract(..)
+                    | ConstTyData::Computation { .. }
+                    | ConstTyData::UnEvaluated { .. }
+            ) && const_ty_is_fully_ground(db, *part);
+            if !largest {
+                walk_const_ty(self, part);
+                return;
+            }
+            let evaluated = part.evaluate_with_evidence(db, Some(part.ty(db)));
+            self.used.union(db, evaluated.evidence);
+            if matches!(
+                evaluated.value.data(db),
+                ConstTyData::Abstract(..) | ConstTyData::Computation { .. }
+            ) {
+                let forced = force_const_term_value(
+                    db,
+                    evaluated.value,
+                    CtfeConfig::default(),
+                    SemOrigin::Synthetic,
+                );
+                self.used.union(db, forced.evidence);
+            }
+        }
+    }
+
+    let mut closed = Closed {
+        db,
+        used: EvidenceSink::for_query(),
+    };
+    walk_const_ty(&mut closed, &const_ty);
+    closed.used.finish(db)
+}
+
 fn const_ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
     match const_ty.data(db) {
         ConstTyData::TyVar(..) | ConstTyData::TyParam(..) => false,

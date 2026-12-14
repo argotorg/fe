@@ -127,9 +127,9 @@ use super::{
 use crate::analysis::semantic::SemanticCodeRegionRef;
 use crate::analysis::semantic::{
     BinaryOp, BlockedInfo, ConstDependency, ConstUsePolicy, CtfeConfig, CtfeError,
-    EffectProviderSubst, EvalFailure, EvalOutcome, Evaluated, GenericSubst, ImplEnv, Overflow,
-    PackageEvidence, RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
-    SemanticDiagnosticId, SemanticInstance, SemanticInstanceKey, UnaryOp,
+    EffectProviderSubst, EvalFailure, EvalOutcome, Evaluated, EvidenceSink, GenericSubst, ImplEnv,
+    Overflow, PackageEvidence, RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue,
+    SemOrigin, SemanticDiagnosticId, SemanticInstance, SemanticInstanceKey, UnaryOp,
     const_computation_for_instance, describe_const_computation, eval_body_owner_const,
     eval_const_instance, reify_runtime_const_for_ty, runtime_size_bytes_with_source,
 };
@@ -138,8 +138,8 @@ use crate::analysis::ty::{
     closure::{CallableTrait, CallableValue},
     const_ty::{
         CallableInputOrigin, ConstBodyLowering, ConstTyData, ConstTyId, LoweringContext,
-        const_body_assumptions, invalid_cause_from_eval_failure, origin_expr_for_const_eval_diag,
-        root_ctfe_error,
+        closed_parts_evidence, const_body_assumptions, invalid_cause_from_eval_failure,
+        origin_expr_for_const_eval_diag, root_ctfe_error,
     },
     normalize::{normalize_ty, normalize_with_trait_evidence},
     pattern_ir::{
@@ -1666,9 +1666,13 @@ pub(crate) fn declaration_evaluation_evidence<'db>(
         body: evaluation.body,
         expected: evaluation.expected,
     };
+    let mut used = EvidenceSink::for_query();
     match evaluation.policy {
         ConstUsePolicy::RequireValue => {
-            eval_body_owner_const(db, owner, GenericSubst::none(db)).evidence
+            used.union(
+                db,
+                eval_body_owner_const(db, owner, GenericSubst::none(db)).evidence,
+            );
         }
         ConstUsePolicy::AllowDependent | ConstUsePolicy::OptionalFold => {
             let key = SemanticInstanceKey::of(
@@ -1680,9 +1684,27 @@ pub(crate) fn declaration_evaluation_evidence<'db>(
                 EvidenceList::none(db),
             );
             let request = const_computation_for_instance(db, key, Vec::new());
-            describe_const_computation(db, request, CtfeConfig::default()).evidence
+            used.union(
+                db,
+                describe_const_computation(db, request, CtfeConfig::default()).evidence,
+            );
         }
     }
+    // The value is a constant expression the declaration writes: each of its
+    // largest parameter-free parts is judged here, whether or not the
+    // compiler evaluated it while it checked the declaration.
+    let written = ConstTyId::from_body(db, evaluation.body, Some(evaluation.expected), None);
+    used.union(db, closed_parts_evidence(db, written));
+    used.union(
+        db,
+        closed_parts_evidence(
+            db,
+            written
+                .evaluate_with_evidence(db, Some(evaluation.expected))
+                .value,
+        ),
+    );
+    used.finish(db)
 }
 
 /// CTFE-validates an anonymous const body (a top-level `const` initializer or
