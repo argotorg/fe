@@ -297,3 +297,47 @@ fn trailing_comment_stays_on_its_list_element_line() {
         format_str(&formatted, &config).expect("reformat should succeed"),
     );
 }
+
+/// The parser reads a record initializer's `{` only when it is on the path's
+/// line, so the formatter must keep it there, however long the path or the
+/// field list is.
+#[test]
+fn record_initializer_brace_stays_on_the_paths_line() {
+    let config = Config::default();
+    let sources = [
+        "fn f() {\n    let p = Point {\n        x: 1,\n        y: 2,\n    }\n}\n",
+        "fn f() {\n    let p = some_module::another_module::VeryLongStructNameForTheFormatter { first_field: 1, second_field: 2, third_field: 3 }\n}\n",
+        "fn f() {\n    let p = Wrapper<VeryLongTypeNameNumberOne, VeryLongTypeNameNumberTwo, VeryLongTypeNameNumberThree, VeryLongTypeNameNumberFour> { a: 1 }\n}\n",
+    ];
+    for source in sources {
+        let formatted = format_str(source, &config).expect("format should succeed");
+        let (green, errors) = parse_source_file(&formatted, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{errors:#?}\n{formatted}");
+        let syntax = SyntaxNode::new_root(green);
+        let records: Vec<_> = syntax
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+            .collect();
+        assert_eq!(records.len(), 1, "{formatted}");
+        assert_eq!(
+            formatted,
+            format_str(&formatted, &config).expect("reformat should succeed"),
+            "formatting is not stable",
+        );
+    }
+}
+
+#[test]
+fn record_initializer_brace_on_a_later_line_is_not_reformatted_as_one() {
+    let config = Config::default();
+    for source in [
+        "fn f() {\n    let p = Point\n    { x: 1, y: 2 }\n}\n",
+        "fn f() {\n    let p = Point // note\n    { x: 1 }\n}\n",
+    ] {
+        let result = format_str(source, &config);
+        assert!(
+            result.is_err(),
+            "the brace is a block, not a record initializer: {result:?}",
+        );
+    }
+}
