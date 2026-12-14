@@ -3905,6 +3905,24 @@ pub fn ingot_growing_cycles<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
 ) -> GrowingCycles<'db> {
+    let adts: Vec<_> = ingot
+        .all_modules(db)
+        .iter()
+        .flat_map(|top_mod| top_mod.scope_graph(db).items_dfs())
+        .filter_map(AdtRef::try_from_item)
+        .map(|adt| lower_adt(db, adt))
+        .collect();
+    growing_cycles_from(db, adts)
+}
+
+/// The growing recursive cycles among the ADTs that `roots` reach through
+/// their field types, and the ADTs among `roots` that have a parameter in one.
+/// Only the ADTs reachable from `roots` are lowered, so a root's answer reads
+/// nothing of the rest of its package.
+fn growing_cycles_from<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adts: Vec<AdtDef<'db>>,
+) -> GrowingCycles<'db> {
     let mut sink = EvidenceSink::for_query();
     struct Edge<'db> {
         from: usize,
@@ -3913,13 +3931,6 @@ pub fn ingot_growing_cycles<'db>(
         member: Option<AdtCycleMember<'db>>,
     }
 
-    let adts: Vec<_> = ingot
-        .all_modules(db)
-        .iter()
-        .flat_map(|top_mod| top_mod.scope_graph(db).items_dfs())
-        .filter_map(AdtRef::try_from_item)
-        .map(|adt| lower_adt(db, adt))
-        .collect();
     let mut fields = IndexMap::default();
     let mut params: IndexSet<TyId<'db>> = IndexSet::default();
     // Postorder over the binary type DAG; cache the head and application
@@ -4229,7 +4240,28 @@ pub struct GrowingCycles<'db> {
 /// reach infinitely many distinct types through their fields.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    ingot_growing_cycles(db, adt.ingot(db)).adts.contains(&adt)
+    adt_growing_cycles(db, adt).adts.contains(&adt)
+}
+
+/// The growth analysis of the ADTs that `adt` reaches through its fields. Whether
+/// `adt` grows depends on those ADTs only: a parameter lies in a component of the
+/// flow graph that its own field types, and the fields of the ADTs they name,
+/// build. The rest of the package is not lowered.
+#[salsa::tracked(cycle_initial = adt_growing_cycles_cycle_initial)]
+fn adt_growing_cycles<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> GrowingCycles<'db> {
+    growing_cycles_from(db, vec![adt])
+}
+
+fn adt_growing_cycles_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: AdtDef<'db>,
+) -> GrowingCycles<'db> {
+    GrowingCycles {
+        cycles: IndexMap::default(),
+        adts: IndexSet::default(),
+        evidence: PackageEvidence::default(),
+    }
 }
 
 /// Calls `f` on `ty` and on each type a value of `ty` holds in place: not
