@@ -296,10 +296,22 @@ impl DependencyGraph {
         }
 
         if let Some(workspace_root) = root_workspace {
-            for name in ["core", "std"] {
+            let unique = |name: &str| {
                 let registered =
                     self.workspace_members_by_name(db, workspace_root, &SmolStr::new(name));
-                if let [member] = registered.as_slice() {
+                match registered.as_slice() {
+                    [member] => Some(member.clone()),
+                    _ => None,
+                }
+            };
+            // `core` is not given `std`, as the embedded one is not: a grant
+            // that `std` makes is no grant to `core`.
+            let root_is_core = unique("core").is_some_and(|core| core.url == *root);
+            for name in ["core", "std"] {
+                if name == "std" && root_is_core {
+                    continue;
+                }
+                if let Some(member) = unique(name) {
                     if let Some(&idx) = node_map.get(&member.url) {
                         pending.push(idx);
                     } else {
@@ -599,5 +611,55 @@ mod tests {
         let sib_trusted = graph.trusted_ingots_for(&db, &sib);
         assert!(sib_trusted.contains(&sib));
         assert!(sib_trusted.contains(&ext));
+    }
+
+    #[test]
+    fn a_workspace_std_grants_nothing_to_the_workspace_core() {
+        let mut db = TestDatabase::default();
+        let graph = DependencyGraph::default(&db);
+        let ws = Url::parse("file:///ws/").unwrap();
+        let ext = Url::parse("file:///ext/u/").unwrap();
+        let member = |name: &str| WorkspaceMemberRecord {
+            name: name.into(),
+            version: None,
+            path: camino::Utf8PathBuf::from(name),
+            url: ws.join(&format!("{name}/")).unwrap(),
+        };
+        let (core, std, app) = (member("core"), member("std"), member("app"));
+        for record in [&core, &std, &app] {
+            graph.register_workspace_member(&mut db, &ws, record.clone());
+        }
+        graph.register_root_ingot(&mut db, &ws);
+        // `std` vouches for `u`; `core` and `app` use it without a grant.
+        graph.add_dependency(
+            &mut db,
+            &std.url,
+            &ext,
+            "u".into(),
+            DependencyArguments {
+                allow_unsafe: true,
+                ..Default::default()
+            },
+        );
+        for user in [&core, &app] {
+            graph.add_dependency(
+                &mut db,
+                &user.url,
+                &ext,
+                "u".into(),
+                DependencyArguments::default(),
+            );
+        }
+
+        // `core` has no `std`, so `std`'s grant is none for it, as when `core`
+        // is checked on its own.
+        let core_trusted = graph.trusted_ingots_for(&db, &core.url);
+        assert!(core_trusted.contains(&core.url));
+        assert!(!core_trusted.contains(&ext));
+        // Every other member has `std`, and its grant stands.
+        let app_trusted = graph.trusted_ingots_for(&db, &app.url);
+        assert!(app_trusted.contains(&std.url) && app_trusted.contains(&ext));
+        let std_trusted = graph.trusted_ingots_for(&db, &std.url);
+        assert!(std_trusted.contains(&core.url) && std_trusted.contains(&ext));
     }
 }
