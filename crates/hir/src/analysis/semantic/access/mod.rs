@@ -500,6 +500,9 @@ fn collect_semantic_access_with_blocked<'db>(
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
     let mut seen_contracts = FxHashSet::default();
+    // An instance reached both as run-time code and as compile-time code is
+    // walked in each state for trust, but its ordinary warnings are reported once.
+    let mut warned = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
     // What the checks of the module's own declarations evaluate is judged where
     // the declaration is: the values of constants, assertions, defaults and
@@ -704,7 +707,7 @@ fn collect_semantic_access_with_blocked<'db>(
         }
         match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { warnings, .. } => {
-                if own.contains(&instance) {
+                if own.contains(&instance) && warned.insert(instance) {
                     diags.extend(
                         warnings
                             .iter()
