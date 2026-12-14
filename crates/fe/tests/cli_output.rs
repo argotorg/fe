@@ -8591,6 +8591,23 @@ fn test_cli_check_judges_what_a_use_selects_and_the_type_of_a_const() {
             "uu",
             "src/lib.fe:1:",
         ),
+        // The model's rows: the type of a const that nothing reads, and the
+        // type of an inherent constant, are each reported once, at the
+        // declaration, not again at the read.
+        (
+            "const_type_unsafe_length_unread",
+            "const X: [u8; u::peek()] = [0; 4]\n",
+            "u",
+            "src/lib.fe:1:1",
+        ),
+        (
+            "inherent_constant_type",
+            "pub struct S {}\n\
+             impl S { pub const C: [u8; u::peek()] = [0; 4] }\n\
+             pub fn g() -> [u8; 4] { S::C }\n",
+            "u",
+            "src/lib.fe:2:1",
+        ),
     ];
     for &(name, src, relied, place) in cases {
         for granted in [false, true] {
@@ -8677,6 +8694,88 @@ fn test_cli_check_judges_a_constant_in_the_bound_of_a_selected_traits_associated
         (
             "direct_read",
             "pub fn f() -> usize { <ab::S as ab::Tr>::V }\n",
+        ),
+    ];
+    for &(name, src) in cases {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &manifest(
+                    &dir,
+                    &format!(
+                        "ab = {{ path = \"../ab\", allow_unsafe = true }}\n\
+                         u = {{ path = \"../u\"{allow} }}\n"
+                    ),
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert_eq!(out.matches("error[16-0015]").count(), 1, "{dir}:\n{out}");
+                assert!(
+                    out.contains("unsafe code in `u`"),
+                    "{dir}: expected the denial to name `u`:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+/// The constants written in the bounds of a selected trait's associated types
+/// are read by every read of a constant through the selected implementation:
+/// through a constant that is evaluated, and in a type. Each is refused once,
+/// naming `u`. Both are accepted today (open: the specification's answer on
+/// what evaluation may read while it is lowering).
+#[test]
+fn test_cli_check_judges_the_bound_of_a_selected_traits_associated_type_where_evaluation_reads_it()
+{
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let manifest = |name: &str, deps: &str| {
+        format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}")
+    };
+    write_file("u/fe.toml", &manifest("u", ""));
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file("ab/fe.toml", &manifest("ab", "u = { path = \"../u\" }\n"));
+    write_file(
+        "ab/src/lib.fe",
+        "pub trait Bound<const N: usize> {}\n\
+         pub trait Tr { type A: Bound<{ u::peek() }>\n const V: usize }\n\
+         pub struct S {}\n\
+         pub struct T {}\n\
+         impl Bound<4> for T {}\n\
+         impl Tr for S { type A = T\n const V: usize = 7 }\n\
+         pub const fn g() -> usize { <S as Tr>::V }\n",
+    );
+    let cases: &[(&str, &str)] = &[
+        (
+            "through_a_constant",
+            "pub const X: usize = ab::g()\npub fn f() -> usize { X }\n",
+        ),
+        (
+            "in_a_type",
+            "pub fn f() -> [u8; <ab::S as ab::Tr>::V] { [0; 7] }\n",
         ),
     ];
     for &(name, src) in cases {
