@@ -50,7 +50,7 @@ use crate::analysis::{
         },
         trait_resolution::{
             GoalSatisfiability, PredicateListId, TraitSolveCx,
-            candidates::{key_admits, self_key_of_base},
+            candidates::{key_admits, self_key_of_base, shape_admits},
             constraint::collect_constraints,
             is_goal_satisfiable,
         },
@@ -2108,6 +2108,10 @@ fn inherent_impl_self_types_unify<'db>(
     ) else {
         return false;
     };
+    // Self types that cannot fit do not overlap, whatever constants they compute.
+    if !shape_admits(db, a_ty, b_ty, true) {
+        return false;
+    }
     let mut table = UnificationTable::new(db);
     let instantiate = |table: &mut UnificationTable<'db>, impl_: Impl<'db>, ty: TyId<'db>| {
         let args = table.instantiate_with_fresh_vars(

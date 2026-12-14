@@ -15,7 +15,9 @@ use super::{
     provider::{AddressSpace, is_state_pin, pinned_space},
     trait_def::{ImplementorOrigin, impls_for_trait_def},
     trait_resolution::{
-        GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
+        GoalSatisfiability, PredicateListId, TraitSolveCx,
+        candidates::{Pattern, admit},
+        constraint::collect_constraints,
         is_goal_satisfiable,
     },
     ty_def::{InvalidCause, PrimTy, TyBase, TyData, TyId},
@@ -92,8 +94,20 @@ pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
             {
                 return false;
             }
+            // An implementation whose header cannot fit `ty` does not pin it,
+            // and its constants are not read.
+            let Some(candidate) = admit(
+                db,
+                &Pattern::SelfTy {
+                    ty,
+                    trait_: Some(pinned),
+                },
+                *implementor,
+            ) else {
+                return false;
+            };
             let mut table = UnificationTable::new(db);
-            let instance = table.instantiate_with_fresh_vars(*implementor);
+            let instance = candidate.instantiate(&mut table);
             let ty = table.instantiate_with_fresh_vars(ty);
             table.unify(instance.self_ty(db), ty).is_ok()
                 && instance.constraints(db).list(db).iter().all(|constraint| {

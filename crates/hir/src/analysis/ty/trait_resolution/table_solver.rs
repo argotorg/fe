@@ -17,6 +17,7 @@ use tablesolve::{
     solve_with_options,
 };
 
+use super::candidates::{Pattern, admit};
 use super::{
     CanonicalSolverGoal, EitherNormalizeAnswer, EitherSide, GoalSatisfiability, NormalizeAnswer,
     NormalizeQuery, NormalizeSource, PredicateListId, ProjectionStep, SolverGoal,
@@ -109,53 +110,11 @@ fn is_normalizable_assoc<'db>(db: &'db dyn HirAnalysisDb, assoc: &AssocTy<'db>) 
     !(assoc.mode.is_none() && assoc.is_shape(db))
 }
 
-fn is_shape_eval_head<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+pub(super) fn is_shape_eval_head<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
     matches!(
         ty.decompose_ty_app(db).0.data(db),
         TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier))
     )
-}
-
-/// Whether the impl `header` can match the `goal`, checked before the header
-/// is instantiated and normalized.
-fn impl_header_may_match<'db>(
-    db: &'db dyn HirAnalysisDb,
-    header: ImplementorId<'db>,
-    goal: TraitInstId<'db>,
-) -> bool {
-    fn may_unify<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'db>) -> bool {
-        match (header.data(db), goal.data(db)) {
-            (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
-                may_unify(db, *header_abs, *goal_abs) && may_unify(db, *header_arg, *goal_arg)
-            }
-            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
-                header == goal
-            }
-            // Concrete impl headers cannot unify with a rigid type parameter
-            // in the goal, except shape evaluations whose reduction can yield
-            // a parameter or variable.
-            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
-                if !is_shape_eval_head(db, header)
-                    && (!param.is_trait_self()
-                        || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
-            {
-                false
-            }
-            _ => true,
-        }
-    }
-
-    let inst = header.trait_(db);
-    inst.args(db)
-        .iter()
-        .chain(inst.assoc_type_bindings(db).values())
-        .chain(header.types(db).values())
-        .any(|ty| ty.has_invalid(db))
-        || inst
-            .args(db)
-            .iter()
-            .zip(goal.args(db))
-            .all(|(&header, &goal)| may_unify(db, header, goal))
 }
 
 /// Lightweight structural pre-normalization for use inside `tablesolve`.
@@ -2689,7 +2648,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         .iter()
                         .copied()
                         .filter(|&impl_| {
-                            impl_header_may_match(self.db, impl_, structural_goal)
+                            admit(self.db, &Pattern::Trait(structural_goal), impl_).is_some()
                                 && (!goal_is_mut || impl_.gives_mut(self.db))
                         })
                         .map(Clause::Implementor),
@@ -2807,7 +2766,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     let matching_impls: Vec<_> = implementors
                         .iter()
                         .copied()
-                        .filter(|&impl_| impl_header_may_match(self.db, impl_, trait_inst))
+                        .filter(|&impl_| {
+                            admit(self.db, &Pattern::Trait(trait_inst), impl_).is_some()
+                        })
                         .collect();
                     let sole_impl_candidate = matching_impls.len() == 1 && !has_non_impl_clauses;
                     clauses.extend(

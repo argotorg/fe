@@ -3162,6 +3162,37 @@ impl<'db> ConstTyId<'db> {
         const_ty_from_sem_const(db, int_const(db, ty, value))
     }
 
+    /// The value of this constant when it is a plain integer literal: an
+    /// evaluated integer, or a body that is only an integer literal (as the
+    /// deferred lowering of an implementation header leaves `9`). Nothing is
+    /// evaluated or lowered; any other constant has no literal value.
+    pub(crate) fn literal_int(self, db: &'db dyn HirAnalysisDb) -> Option<BigInt> {
+        if let Some(value) = self.integer_value(db) {
+            return Some(value);
+        }
+        let ConstTyData::UnEvaluated { body, .. } = self.data(db) else {
+            return None;
+        };
+        let mut expr = body.expr(db);
+        loop {
+            match expr.data(db, *body) {
+                Partial::Present(Expr::Block(stmts, _)) => {
+                    let [stmt] = stmts.as_slice() else {
+                        return None;
+                    };
+                    let Partial::Present(Stmt::Expr(inner)) = stmt.data(db, *body) else {
+                        return None;
+                    };
+                    expr = *inner;
+                }
+                Partial::Present(Expr::Lit(LitKind::Int(value))) => {
+                    return Some(BigInt::from(value.data(db).clone()));
+                }
+                _ => return None,
+            }
+        }
+    }
+
     pub fn integer_value(self, db: &'db dyn HirAnalysisDb) -> Option<BigInt> {
         let value = match self.data(db) {
             ConstTyData::Value(value) => value.value(),

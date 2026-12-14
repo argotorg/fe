@@ -30,8 +30,10 @@ use super::{
     shape::Shape,
     trait_lower::collect_implementor_methods,
     trait_resolution::{
-        TraitSolveCx, constraint::collect_candidate_constraints, is_goal_satisfiable,
-        normalize_trait_inst_preserving_validity,
+        TraitSolveCx,
+        candidates::{Pattern, admit},
+        constraint::collect_candidate_constraints,
+        is_goal_satisfiable, normalize_trait_inst_preserving_validity,
     },
     ty_def::{BorrowKind, ShapeMode, TyBase, TyData, TyId},
     ty_lower::{CompleteSubst, ParamBasis, ParamDomainId, ParamKey, PartialSubst, param_schema},
@@ -81,24 +83,6 @@ fn impls_for_trait_def_cycle_initial<'db>(
     _trait_def: Trait<'db>,
 ) -> Vec<ImplementorId<'db>> {
     Vec::new()
-}
-
-/// Different nominal heads cannot unify after freshening or saturation.
-/// Keep error types and unknown heads for the full unification check.
-fn impl_self_ty_may_match<'db>(
-    db: &'db dyn HirAnalysisDb,
-    impl_ty: TyId<'db>,
-    ty: TyId<'db>,
-) -> bool {
-    if impl_ty.has_invalid(db) {
-        return true;
-    }
-    let impl_base = impl_ty.base_ty(db);
-    let ty_base = ty.base_ty(db);
-    match (impl_base.data(db), ty_base.data(db)) {
-        (TyData::TyBase(_), TyData::TyBase(_)) => impl_base == ty_base,
-        _ => true,
-    }
 }
 
 /// Returns implementors for `trait_def` whose self type can apply to `ty`.
@@ -710,14 +694,18 @@ fn impls_matching<'db>(
         raw_impls.extend(contract_virtual_impls(db, ingot).iter().copied());
     }
 
+    let pattern = Pattern::SelfTy {
+        ty,
+        trait_: trait_def,
+    };
     raw_impls
         .into_iter()
         .filter(|impl_| {
-            if !impl_self_ty_may_match(db, impl_.self_ty(db), ty) {
+            let Some(candidate) = admit(db, &pattern, *impl_) else {
                 return false;
-            }
+            };
             let snapshot = table.snapshot();
-            let inst = table.instantiate_with_fresh_vars(*impl_);
+            let inst = candidate.instantiate(table);
             let matches = header_unifies(db, table, inst, ty) && applies(table, inst);
             table.rollback_to(snapshot);
             matches
@@ -1195,9 +1183,17 @@ pub(crate) fn does_impl_trait_conflict<'db>(
     a: ImplementorId<'db>,
     b: ImplementorId<'db>,
 ) -> bool {
+    // Implementations whose headers cannot fit do not overlap, whatever the
+    // constants they compute.
+    let Some(b) = admit(db, &Pattern::Overlap(a), b) else {
+        return false;
+    };
+    let Some(a) = admit(db, &Pattern::Overlap(b.implementor()), a) else {
+        return false;
+    };
     let mut table = UnificationTable::new(db);
-    let a = table.instantiate_with_fresh_vars(a);
-    let b = table.instantiate_with_fresh_vars(b);
+    let a = a.instantiate(&mut table);
+    let b = b.instantiate(&mut table);
 
     if table.unify(a, b).is_err() {
         return false;
