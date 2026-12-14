@@ -1,0 +1,2 @@
+let p = Point // note
+{ x: 1 }
