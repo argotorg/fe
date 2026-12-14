@@ -54,9 +54,9 @@ use crate::{
             trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
             ty_check::{
                 BodyOwner, Members, TypedBody, WrittenConst, body_requirement_evidence,
-                declaration_completes, declared_requirement_evidence, msg_variant_hir_impl,
-                recv_arm_resolution, written_const_span, written_consts_in, written_type_consts,
-                written_type_projected, written_type_trust_goals,
+                declaration_completed_evidence, declared_requirement_evidence,
+                msg_variant_hir_impl, recv_arm_resolution, written_const_span, written_consts_in,
+                written_type_consts, written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -454,25 +454,38 @@ impl<'db> DeclaredIn<'db> {
         }
     }
 
-    /// Whether the check of the package `root`, which declares this, has
-    /// judged the evidence already.
-    pub(super) fn judged_by(self, db: &'db dyn HirAnalysisDb, root: Ingot<'db>) -> bool {
-        self.ingot == root
-            && match self.completes {
-                Completion::Always => true,
-                Completion::Never => false,
-                Completion::ConstBody(body) => declaration_completes(db, body),
-                Completion::WrittenConst {
-                    const_ty,
-                    expected,
-                    with_item,
-                    ..
-                } => {
-                    with_item
-                        && matches!(const_ty.data(db), TyData::ConstTy(const_ty)
-                            if written_const_completed(db, *const_ty, expected).is_some())
+    /// The evidence that the check of the package `root`, which declares this,
+    /// has judged: `None` when the declaration is in another package or its
+    /// own check does not judge it. `entry` is the evidence of the use, which a
+    /// declaration that is always judged has judged whole.
+    pub(super) fn judged_evidence(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        root: Ingot<'db>,
+        entry: PackageEvidence<'db>,
+    ) -> Option<PackageEvidence<'db>> {
+        if self.ingot != root {
+            return None;
+        }
+        match self.completes {
+            Completion::Always => Some(entry),
+            Completion::Never => None,
+            Completion::ConstBody(body) => declaration_completed_evidence(db, body),
+            Completion::WrittenConst {
+                const_ty,
+                expected,
+                with_item,
+                ..
+            } => {
+                if !with_item {
+                    return None;
                 }
+                let TyData::ConstTy(const_ty) = const_ty.data(db) else {
+                    return None;
+                };
+                written_const_completed(db, *const_ty, expected)
             }
+        }
     }
 }
 

@@ -653,8 +653,11 @@ fn collect_semantic_access_with_blocked<'db>(
             for &(origin, evidence, constant_ingot) in instance_ctfe_evidence(db, instance) {
                 // What the checked package's own declarations complete is judged
                 // where it is declared.
-                if constant_ingot.is_some_and(|declared| declared.judged_by(db, top_mod.ingot(db)))
-                {
+                if constant_ingot.is_some_and(|declared| {
+                    declared
+                        .judged_evidence(db, top_mod.ingot(db), evidence)
+                        .is_some()
+                }) {
                     continue;
                 }
                 // A constant that the checked package wrote is reported where it

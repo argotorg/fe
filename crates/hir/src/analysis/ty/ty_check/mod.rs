@@ -1675,18 +1675,20 @@ pub(crate) fn declaration_evaluation_evidence<'db>(
     declaration_evaluation_completed(db, evaluation).unwrap_or_default()
 }
 
-/// Whether the declaration check of the constant whose value is `body`
-/// completes its evaluation: the evaluation finishes with a value, with no
-/// parameter of the declaration blocking it. A constant that depends on
-/// parameters supplied at a use is evaluated, and judged, at each use.
-pub(crate) fn declaration_completes<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> bool {
-    let Some(item) = body.scope().parent_item(db) else {
-        return false;
-    };
+/// The evidence of the declaration check of the constant whose value is
+/// `body`, if that check completes its evaluation: the evaluation finishes with
+/// a value, with no parameter of the declaration blocking it. A constant that
+/// depends on parameters supplied at a use is evaluated, and judged, at each
+/// use, and has none here.
+pub(crate) fn declaration_completed_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+) -> Option<PackageEvidence<'db>> {
+    let item = body.scope().parent_item(db)?;
     declaration_const_evaluations(db, item)
         .into_iter()
         .find(|evaluation| evaluation.body == body)
-        .is_some_and(|evaluation| declaration_evaluation_completed(db, evaluation).is_some())
+        .and_then(|evaluation| declaration_evaluation_completed(db, evaluation))
 }
 
 /// The evidence of the evaluation that `evaluation`'s declaration check
