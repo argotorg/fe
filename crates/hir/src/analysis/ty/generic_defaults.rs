@@ -12,7 +12,7 @@ use super::{
     shape::Shape,
     subst::substitute_complete,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
-    ty_check::check_generic_default_body_types,
+    ty_check::{WrittenSource, check_generic_default_body_types},
     ty_def::{BorrowKind, InvalidCause, Kind, PrimTy, TyBase, TyData, TyId, TyParam},
     ty_error::{check_written_ty, emit_invalid_ty_error, first_invalid_ty_cause},
     ty_lower::{
@@ -479,7 +479,12 @@ impl<'db> GenericParamTypeSet<'db> {
                 if let Some(lowering_cx) = application.lowering_cx()
                     && let TyData::ConstTy(const_ty) = arg.data(db)
                 {
-                    lowering_cx.record_const(*const_ty, expected, None);
+                    // A default that the use applies belongs to the declaration
+                    // that wrote it where that declaration evaluates it itself.
+                    let source = from_default
+                        .then(|| const_default_source(db, owner, index))
+                        .flatten();
+                    lowering_cx.record_const(*const_ty, expected, source);
                 }
                 // An omitted argument takes the default, which brings what the
                 // default writes: the bounds, projections and constants the
@@ -511,6 +516,25 @@ impl<'db> GenericParamTypeSet<'db> {
         }
         Ok(args.split_off(offset))
     }
+}
+
+/// The declaration of the constant default of the parameter `index` of `owner`,
+/// uninstantiated: what the declaration's own check evaluates.
+fn const_default_source<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
+) -> Option<WrittenSource<'db>> {
+    let default = generic_default(db, owner, index.0);
+    let Ok(Some(GenericDefault::Const { value, expected })) = default.as_ref() else {
+        return None;
+    };
+    let expected = expected.instantiate_identity();
+    Some(WrittenSource {
+        item: ItemKind::from(owner),
+        const_ty: TyId::const_ty(db, ConstTyId::from_body(db, *value, Some(expected), None)),
+        expected: Some(expected),
+    })
 }
 
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution

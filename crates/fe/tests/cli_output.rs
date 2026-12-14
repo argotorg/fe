@@ -5547,7 +5547,9 @@ fn test_cli_check_judges_what_compile_time_evaluation_used() {
         ("static_assert", None),
         ("inherent_const", None),
         ("trait_const_decl", None),
-        ("default_used", None),
+        // A default that the checked package wrote and its check evaluates is
+        // judged where it is declared, not again at each use that applies it.
+        ("default_used", Some(1)),
         // A taken branch of an application's own constant is judged once.
         ("own_taken", Some(1)),
         // Requirements discharged by evaluating a condition.
@@ -8151,5 +8153,68 @@ fn test_cli_check_reports_a_written_constant_where_it_is_written() {
             out.contains(place),
             "{name}: expected the denial at {place}:\n{out}"
         );
+    }
+}
+
+/// A default that a use applies is judged where the checked package declares
+/// it when the declaration's own check evaluates it, and at each use when the
+/// value depends on arguments the use supplies.
+#[test]
+fn test_cli_check_judges_a_default_where_it_is_evaluated() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    // (name, source, denials, the location of the first denial)
+    for (name, src, place) in [
+        (
+            "closed",
+            "pub struct E<const N: usize = u::peek()> {}\npub fn f(_ e: E) {}\n",
+            "src/lib.fe:1:1",
+        ),
+        (
+            "reads_earlier",
+            "pub struct D<const A: usize, const B: usize = { A + u::peek() }> {}\npub fn f(_ d: D<1>) {}\n",
+            "src/lib.fe:2:",
+        ),
+    ] {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\"{allow} }}\n"
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert_eq!(out.matches("error[16-0015]").count(), 1, "{dir}:\n{out}");
+                assert!(
+                    out.contains(place),
+                    "{dir}: expected the denial at {place}:\n{out}"
+                );
+            }
+        }
     }
 }
