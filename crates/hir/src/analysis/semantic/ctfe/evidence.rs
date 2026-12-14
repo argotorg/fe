@@ -211,7 +211,15 @@ impl<'db> EvidenceSink<'db> {
             && !evidence.is_empty()
             && oracle::enabled()
         {
-            oracle::report_escaped(reason, location);
+            oracle::report_escaped(
+                reason,
+                location,
+                evidence
+                    .entries(db)
+                    .iter()
+                    .map(|reliance| reliance.author.base(db).to_string())
+                    .collect(),
+            );
         }
         self.builder.union(db, evidence);
     }
@@ -419,6 +427,13 @@ pub(crate) mod oracle {
     use crate::analysis::HirAnalysisDb;
 
     thread_local! {
+        /// The escapes that received evidence, with the packages it names: printed
+        /// at the end of the root's check for the packages that the root neither
+        /// trusts nor denies (`UnsafeTrust::report_unjudged`).
+        static ESCAPES: RefCell<Vec<(String, Vec<String>)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    thread_local! {
         static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
@@ -474,6 +489,7 @@ pub(crate) mod oracle {
     pub(crate) fn report_escaped(
         reason: super::Escape,
         location: &'static std::panic::Location<'static>,
+        authors: Vec<String>,
     ) {
         if !recording() {
             return;
@@ -482,16 +498,20 @@ pub(crate) mod oracle {
             static SEEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
         }
         thread_local! {
-            static TAKEN: RefCell<rustc_hash::FxHashMap<String, u32>> = RefCell::new(Default::default());
+            static TAKEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
         }
-        // A site is looked at a few times only: the chain above it is the point.
-        let site = format!("{}:{}", location.file(), location.line());
-        if TAKEN.with(|taken| {
-            let mut taken = taken.borrow_mut();
-            let count = taken.entry(site).or_insert(0);
-            *count += 1;
-            *count > 25
-        }) {
+        // A site with the same packages is looked at once: the chain above it is
+        // the point, and a different package at the same site is looked at again.
+        let mut named = authors.clone();
+        named.sort();
+        named.dedup();
+        let key = format!(
+            "{}:{} {}",
+            location.file(),
+            location.line(),
+            named.join(" ")
+        );
+        if !TAKEN.with(|taken| taken.borrow_mut().insert(key)) {
             return;
         }
         // The tracked queries above the escaped sink name where its evidence
@@ -516,7 +536,7 @@ pub(crate) mod oracle {
             queries.join(" > ")
         );
         if SEEN.with(|seen| seen.borrow_mut().insert(report.clone())) {
-            eprintln!("{report}");
+            ESCAPES.with(|escapes| escapes.borrow_mut().push((report, authors)));
         }
     }
 
@@ -527,6 +547,11 @@ pub(crate) mod oracle {
         PRODUCED.with(|produced| {
             produced.borrow_mut().insert(author.base(db).to_string());
         });
+    }
+
+    /// The escapes that received evidence, with the packages it names.
+    pub(crate) fn escapes() -> Vec<(String, Vec<String>)> {
+        ESCAPES.with(|escapes| escapes.borrow().clone())
     }
 
     /// The packages (by location) that evidence has named so far.

@@ -155,6 +155,22 @@ impl<'db> UnsafeTrust<'db> {
                 eprintln!("trust-oracle: evidence names {url}, neither trusted nor denied");
             }
         }
+        // An escape that received evidence is reported when the evidence names
+        // a package that is neither trusted nor denied, as for the lines above:
+        // evidence of a trusted or denied package owes nothing.
+        for (report, authors) in oracle::escapes() {
+            let owed = authors.iter().any(|url| {
+                Url::parse(url).is_ok_and(|parsed| {
+                    !(is_embedded_builtin(&parsed)
+                        || self.trusted.contains(&parsed)
+                        || !db.dependency_graph().contains_url(db, &parsed))
+                        && !oracle::denied(url)
+                })
+            });
+            if owed {
+                eprintln!("{report}");
+            }
+        }
     }
 
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
