@@ -321,12 +321,13 @@ impl<'db> TyCheckEnv<'db> {
         &mut self,
         const_ty: crate::analysis::ty::const_ty::ConstTyId<'db>,
         expected: Option<TyId<'db>>,
+        source: Option<super::const_requirements::WrittenSource<'db>>,
     ) {
         self.path_consts
             .push(super::const_requirements::WrittenConst {
                 const_ty: TyId::const_ty(self.db, const_ty),
                 expected,
-                source: None,
+                source,
             });
     }
 
@@ -813,11 +814,11 @@ impl<'db> TyCheckEnv<'db> {
             .extend(bounds.iter().map(|&bound| (bound, None)));
         self.path_trust_goals.extend(projections);
         self.path_consts
-            .extend(consts.into_iter().map(|(const_ty, expected)| {
+            .extend(consts.into_iter().map(|(const_ty, expected, source)| {
                 super::const_requirements::WrittenConst {
                     const_ty: TyId::const_ty(self.db, const_ty),
                     expected,
-                    source: None,
+                    source,
                 }
             }));
         for (alias, args) in alias_uses {

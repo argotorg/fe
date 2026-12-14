@@ -123,7 +123,11 @@ pub(crate) enum ConstBodyLowering {
 
 /// A constant written in a type, unevaluated, with the type its position gives
 /// it when that is known.
-pub(crate) type RecordedConst<'db> = (ConstTyId<'db>, Option<TyId<'db>>);
+pub(crate) type RecordedConst<'db> = (
+    ConstTyId<'db>,
+    Option<TyId<'db>>,
+    Option<crate::analysis::ty::ty_check::WrittenSource<'db>>,
+);
 
 /// A trait instance that reliance proves, with the associated type it
 /// projected when it is the instance of a written projection.
@@ -224,11 +228,16 @@ impl<'db> LoweringContext<'db> {
     /// Called by lowering for each constant it writes into a type, with the
     /// type its position gives it when that is known: the constant has no
     /// type of its own, and evaluating it needs one.
-    pub(crate) fn record_const(&self, const_ty: ConstTyId<'db>, expected: Option<TyId<'db>>) {
+    pub(crate) fn record_const(
+        &self,
+        const_ty: ConstTyId<'db>,
+        expected: Option<TyId<'db>>,
+        source: Option<crate::analysis::ty::ty_check::WrittenSource<'db>>,
+    ) {
         if let Some(consts) = &self.consts
             && !self.recording_paused.get()
         {
-            consts.borrow_mut().push((const_ty, expected));
+            consts.borrow_mut().push((const_ty, expected, source));
         }
     }
 

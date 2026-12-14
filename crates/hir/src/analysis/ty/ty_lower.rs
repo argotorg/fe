@@ -104,6 +104,7 @@ fn lower_hir_ty_impl<'db>(
                 array
                     .applicable_ty(db)
                     .and_then(|applicable| applicable.const_ty),
+                None,
             );
             TyId::app(db, array, len_ty)
         }
@@ -125,7 +126,7 @@ pub(crate) type LoweredWithRecords<'db> = (
     TyId<'db>,
     Vec<(PathId<'db>, PathRes<'db>)>,
     Vec<super::const_ty::ProjectionGoal<'db>>,
-    Vec<(ConstTyId<'db>, Option<TyId<'db>>)>,
+    Vec<super::const_ty::RecordedConst<'db>>,
 );
 
 /// Lowers `ty`, written at `position`, as [`lower_hir_ty`] or
@@ -315,7 +316,7 @@ pub(crate) fn lower_opt_const_body<'db>(
     }
     let const_ty = lower_const_body_path(db, body, scope, assumptions, lowering_cx)
         .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None));
-    lowering_cx.record_const(const_ty, None);
+    lowering_cx.record_const(const_ty, None, None);
     const_ty
 }
 
@@ -444,7 +445,7 @@ pub(crate) fn lower_type_position_path<'db>(
         PathRes::Const(const_def, ty) => {
             if let Some(body) = const_def.body(db).to_opt() {
                 let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
-                lowering_cx.record_const(const_ty, None);
+                lowering_cx.record_const(const_ty, None, None);
                 TyId::const_ty(db, const_ty)
             } else {
                 TyId::invalid(db, InvalidCause::ParseError)

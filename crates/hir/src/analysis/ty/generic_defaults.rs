@@ -404,7 +404,7 @@ fn carry_default_requirements<'db>(
         if let Some(written) = written.substituted(db, subst)
             && let TyData::ConstTy(const_ty) = written.const_ty.data(db)
         {
-            lowering_cx.record_const(*const_ty, written.expected);
+            lowering_cx.record_const(*const_ty, written.expected, written.source);
         }
     }
 }
@@ -479,7 +479,7 @@ impl<'db> GenericParamTypeSet<'db> {
                 if let Some(lowering_cx) = application.lowering_cx()
                     && let TyData::ConstTy(const_ty) = arg.data(db)
                 {
-                    lowering_cx.record_const(*const_ty, expected);
+                    lowering_cx.record_const(*const_ty, expected, None);
                 }
                 // An omitted argument takes the default, which brings what the
                 // default writes: the bounds, projections and constants the

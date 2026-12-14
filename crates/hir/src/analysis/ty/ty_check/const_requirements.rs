@@ -1196,7 +1196,7 @@ pub(crate) struct PathRequirements<'db> {
     /// The constants written in the lowered type (array lengths and constant
     /// arguments), unevaluated. Evaluating them runs the code they name, so
     /// the unsafe trust check evaluates them where the type is used.
-    pub(crate) consts: Vec<(ConstTyId<'db>, Option<TyId<'db>>)>,
+    pub(crate) consts: Vec<crate::analysis::ty::const_ty::RecordedConst<'db>>,
 }
 
 impl<'db> PathRequirements<'db> {
@@ -2063,10 +2063,17 @@ pub(crate) fn default_written_requirements<'db>(
                 .requirements
                 .consts
                 .iter()
-                .map(|&(const_ty, expected)| WrittenConst {
-                    const_ty: TyId::const_ty(db, const_ty),
-                    expected,
-                    source: None,
+                .map(|&(const_ty, expected, source)| {
+                    let const_ty = TyId::const_ty(db, const_ty);
+                    WrittenConst {
+                        const_ty,
+                        expected,
+                        source: source.or(Some(WrittenSource {
+                            item: ItemKind::from(owner),
+                            const_ty,
+                            expected,
+                        })),
+                    }
                 }),
         );
         for (alias, args) in &written.requirements.alias_uses {
@@ -2089,7 +2096,7 @@ pub(crate) struct WrittenConst<'db> {
 }
 
 /// Where a written constant is declared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub(crate) struct WrittenSource<'db> {
     pub(crate) item: ItemKind<'db>,
     pub(crate) const_ty: TyId<'db>,
@@ -2139,7 +2146,9 @@ pub(crate) fn written_const_span<'db>(
                     .requirements
                     .consts
                     .iter()
-                    .any(|&(written_const, _)| TyId::const_ty(db, written_const) == const_ty) =>
+                    .any(|&(written_const, _, _)| {
+                        TyId::const_ty(db, written_const) == const_ty
+                    }) =>
             {
                 Some(written.span.clone())
             }
@@ -2253,16 +2262,16 @@ fn collect_written_consts<'db>(
                 .requirements
                 .consts
                 .iter()
-                .map(|&(const_ty, expected)| {
+                .map(|&(const_ty, expected, source)| {
                     let const_ty = TyId::const_ty(db, const_ty);
                     WrittenConst {
                         const_ty,
                         expected,
-                        source: Some(WrittenSource {
+                        source: source.or(Some(WrittenSource {
                             item,
                             const_ty,
                             expected,
-                        }),
+                        })),
                     }
                 }),
         );
