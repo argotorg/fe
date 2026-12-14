@@ -1,0 +1,5 @@
+[ingot]
+name = "st"
+version = "0.1.0"
+[dependencies]
+u = { path = "../u" }

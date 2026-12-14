@@ -1,0 +1,6 @@
+[ingot]
+name = "p6r_self_bound_runtime"
+version = "0.1.0"
+[dependencies]
+sb = { path = "../sb", allow_unsafe = true }
+u = { path = "../u" }

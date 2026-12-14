@@ -1,0 +1,2 @@
+pub const X: usize = gr::start()
+pub fn f() -> usize { X }

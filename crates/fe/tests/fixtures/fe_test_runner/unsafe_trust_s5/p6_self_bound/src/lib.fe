@@ -1,0 +1,2 @@
+pub const X: usize = sb::g()
+pub fn f() -> usize { X }

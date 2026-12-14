@@ -569,7 +569,7 @@ pub(super) fn written_proofs_evidence<'db>(
         return PackageEvidence::default();
     };
     let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
-    if impl_ingots.is_empty() {
+    if impl_ingots.is_empty() && graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
         return PackageEvidence::default();
     }
     let solve_cx = TraitSolveCx::new(db, item.scope());
@@ -577,8 +577,9 @@ pub(super) fn written_proofs_evidence<'db>(
     prove_written_goals(db, solve_cx, item, Members::All, None, &[], &mut proofs);
     let user = BodyOwner::Const(constant);
     let mut relied = EvidenceBuilder::default();
-    walk_proofs(db, proofs, &mut |implementation, _, _| {
+    walk_proofs(db, proofs, &mut |implementation, _, args| {
         push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
+        relied.union(db, selection_evidence(db, implementation, args));
     });
     relied.finish(db)
 }
@@ -735,7 +736,7 @@ pub(crate) fn const_selection_reliance<'db>(
     selected: ConstTyId<'db>,
 ) -> PackageEvidence<'db> {
     let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
-    if impl_ingots.is_empty() {
+    if impl_ingots.is_empty() && graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
         return PackageEvidence::default();
     }
     let ConstTyData::UnEvaluated { body, ty, .. } = selected.data(db) else {
@@ -759,19 +760,20 @@ pub(crate) fn const_selection_reliance<'db>(
         .filter_map(|&goal| prove(db, solve_cx, goal))
         .collect();
     let mut relied = EvidenceBuilder::default();
-    walk_proofs(db, proofs, &mut |implementation, _, _| {
+    walk_proofs(db, proofs, &mut |implementation, _, args| {
         push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
+        // Selecting it reads the constants its declarations write.
+        relied.union(db, selection_evidence(db, implementation, args));
     });
     relied.finish(db)
 }
 
 /// The evaluations made by the constants written in the declarations of the
-/// implementations that `instance`'s proofs select (the header and associated
-/// types of the impl, and the trait's own): selecting an implementation reads
-/// them. This is read by the walk only. Evaluation does not add it when it
-/// enters an instance: lowering these types evaluates constants itself, so
-/// asking for them from inside an evaluation would make the evaluation wait on
-/// its own lowering.
+/// implementations that `instance`'s proofs select (`selection_evidence`):
+/// selecting an implementation reads them. The walk reads this for the
+/// instances it visits, and evaluation for the instances it enters
+/// (`instance_selected_impl_evidence`), so a read through an implementation
+/// has the same evidence on every route.
 fn selected_impl_declaration_entries<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
@@ -782,59 +784,100 @@ fn selected_impl_declaration_entries<'db>(
     }
     let origin = SemOrigin::Body(instance.key(db).owner(db));
     let mut found = Vec::new();
-    walk_selected_impls(db, instance, true, |implementation, trait_inst, args| {
-        impl_declaration_entries(db, origin, implementation, trait_inst, args, &mut found);
-        // What its obligations select is read as they were proved, abstractly.
-        for (selected, selected_args) in impl_obligation_closure(db, implementation) {
-            let Some(implementor) = lower_impl_trait(db, *selected) else {
-                continue;
-            };
-            let declared = implementor.trait_(db);
-            let trait_inst = CompleteSubst::for_owner(
-                db,
-                GenericParamOwner::ImplTrait(*selected),
-                selected_args.clone(),
-            )
-            .ok()
-            .and_then(|subst| substitute_complete(db, declared, &subst).ok())
-            .unwrap_or(declared);
-            impl_declaration_entries(db, origin, *selected, trait_inst, selected_args, &mut found);
+    walk_selected_impls(db, instance, true, |implementation, _, args| {
+        let evidence = selection_evidence(db, implementation, args);
+        if !evidence.is_empty() {
+            found.push((origin, evidence));
         }
     });
     found
 }
 
-/// What selecting `implementation` for `trait_inst` reads: its header, with the
-/// arguments it was selected with, and its trait's header and the bounds of its
-/// associated types (proving the trait reads them), with the trait instance's
-/// arguments. The types of a member are read where the member is used.
-fn impl_declaration_entries<'db>(
+/// The unsafe code used by the declarations of the implementations that the
+/// proofs of `instance` select, for an evaluation that enters it. Evaluating
+/// them can reach the instance again; the cycle starts from nothing.
+#[salsa::tracked(returns(copy), cycle_initial = instance_lowering_evidence_cycle_initial)]
+pub(crate) fn instance_selected_impl_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
-    origin: SemOrigin<'db>,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    let mut used = EvidenceBuilder::default();
+    for (_, evidence) in selected_impl_declaration_entries(db, instance) {
+        used.union(db, evidence);
+    }
+    used.finish(db)
+}
+
+/// What selecting `implementation` with `args` reads in declarations: its
+/// header, and what the implementations that it obliges its trait to prove
+/// select read in the same way. The implementations are finite, so the set is
+/// (`impl_obligation_closure`).
+fn selection_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
     implementation: ImplTrait<'db>,
-    trait_inst: TraitInstId<'db>,
     args: &[TyId<'db>],
-    found: &mut Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
-) {
-    let hir_trait = trait_inst.def(db);
-    let mut header = instantiate_written(
+) -> PackageEvidence<'db> {
+    let mut used = EvidenceBuilder::default();
+    used.union(db, selection_declaration_evidence(db, implementation, args));
+    for (selected, selected_args) in impl_obligation_closure(db, implementation) {
+        used.union(
+            db,
+            selection_declaration_evidence(db, *selected, selected_args),
+        );
+    }
+    used.finish(db)
+}
+
+/// What selecting `implementation` for the arguments `args` reads: the
+/// constants of its header, with the arguments it was selected with (the
+/// solver evaluated exactly these when it selected it, so they are cached),
+/// and `impl_bound_evidence`.
+fn selection_declaration_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+    args: &[TyId<'db>],
+) -> PackageEvidence<'db> {
+    let mut used = EvidenceBuilder::default();
+    for written in instantiate_written(
         db,
         written_consts_in(db, ItemKind::ImplTrait(implementation), Members::Header),
         Some(GenericParamOwner::ImplTrait(implementation)),
         args,
-    );
-    header.extend(instantiate_written(
+    ) {
+        if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
+            used.union(db, written_const_evidence(db, *const_ty, written.expected));
+        }
+    }
+    used.union(db, impl_bound_evidence(db, implementation));
+    used.finish(db)
+}
+
+/// What the declaration of `implementation` makes selecting it read, as the
+/// declaration's own check evaluated it: the constants of its trait's header
+/// and of the bounds on its associated types, instantiated with the
+/// implementation's declared trait reference (its parameters abstract), and
+/// what the requirements of its header and of its trait's header and bounds
+/// evaluate. Keyed by the implementation, so it creates no keys of its own; an
+/// evaluation that reaches it again is a cycle that starts from nothing.
+#[salsa::tracked(returns(copy), cycle_initial = impl_bound_evidence_cycle_initial)]
+fn impl_bound_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+) -> PackageEvidence<'db> {
+    let Some(implementor) = lower_impl_trait(db, implementation) else {
+        return PackageEvidence::default();
+    };
+    let declared = implementor.trait_(db);
+    let hir_trait = declared.def(db);
+    let mut used = EvidenceBuilder::default();
+    for written in instantiate_written(
         db,
         written_consts_in(db, ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
         Some(GenericParamOwner::Trait(hir_trait)),
-        trait_inst.args(db),
-    ));
-    for written in header {
+        declared.args(db),
+    ) {
         if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
-            let evidence = written_const_evidence(db, *const_ty, written.expected);
-            if !evidence.is_empty() {
-                found.push((origin, evidence));
-            }
+            used.union(db, written_const_evidence(db, *const_ty, written.expected));
         }
     }
     for (item, members) in [
@@ -842,11 +885,18 @@ fn impl_declaration_entries<'db>(
         (ItemKind::Trait(hir_trait), Members::HeaderAndBounds),
     ] {
         for (_, evidence) in declared_requirement_evidence(db, item, members) {
-            if !evidence.is_empty() {
-                found.push((origin, evidence));
-            }
+            used.union(db, evidence);
         }
     }
+    used.finish(db)
+}
+
+fn impl_bound_evidence_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _implementation: ImplTrait<'db>,
+) -> PackageEvidence<'db> {
+    PackageEvidence::default()
 }
 
 /// Visits each implementation that the proofs behind `instance` select, with

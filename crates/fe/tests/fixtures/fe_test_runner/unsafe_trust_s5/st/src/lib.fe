@@ -1,0 +1,6 @@
+pub trait Tr { type A
+ const V: usize }
+pub struct S {}
+impl Tr for S { type A = [u8; <S as Tr>::V]
+ const V: usize = u::peek() }
+pub const fn len<X: Tr>() -> usize { X::V }

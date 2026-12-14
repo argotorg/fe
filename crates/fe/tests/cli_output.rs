@@ -8812,3 +8812,73 @@ fn test_cli_check_judges_the_bound_of_a_selected_traits_associated_type_where_ev
         }
     }
 }
+
+/// What selecting an implementation reads in the declarations of the
+/// implementation (the constants in the bounds its trait puts on associated
+/// types, and in its header) is judged the same on every route, and reading it
+/// cannot make checking run away: a cycle of implementations that read each
+/// other, a bound constant that grows the type at each level, and a header
+/// constant that selects its own implementation. Each program is refused once,
+/// accepted, or ends in the ordinary errors, within a few seconds; the refused
+/// ones are accepted when the package is granted.
+#[test]
+fn test_cli_check_reads_the_declarations_of_selected_implementations_without_running_away() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    copy_directory(&fe_test_runner_fixture_dir("unsafe_trust_s5"), root);
+    // (program, the package its refusal names, the place of the refusal)
+    let refused: &[(&str, &str, &str)] = &[
+        ("p2_mutual", "u", "src/lib.fe:1:1"),
+        ("p3_self_type", "u", "src/lib.fe:1:1"),
+        ("p4_growing", "gr", "src/lib.fe:1:1"),
+        ("p6_self_bound", "u", "src/lib.fe:1:1"),
+        ("p6r_self_bound_runtime", "u", "src/lib.fe:1:"),
+    ];
+    for &(name, package, place) in refused {
+        let started = std::time::Instant::now();
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 60)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 60 s"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{name}: checking took {:?}",
+            started.elapsed()
+        );
+        assert_ne!(rc, 0, "{name}: expected a trust error:\n{out}");
+        assert_eq!(out.matches("error[16-0015]").count(), 1, "{name}:\n{out}");
+        assert!(
+            out.contains(&format!("unsafe code in `{package}`")),
+            "{name}: expected the denial to name `{package}`:\n{out}"
+        );
+        assert!(
+            out.contains(place),
+            "{name}: expected the denial at {place}:\n{out}"
+        );
+        // The same program with the package granted.
+        let twin = format!("{name}_yes");
+        copy_directory(&root.join(name), &root.join(&twin));
+        let manifest = root.join(&twin).join("fe.toml");
+        let text = fs::read_to_string(&manifest).expect("manifest");
+        let granted = text.replace(
+            &format!("{package} = {{ path = \"../{package}\" }}"),
+            &format!("{package} = {{ path = \"../{package}\", allow_unsafe = true }}"),
+        );
+        assert_ne!(text, granted, "{twin}: the manifest names `{package}`");
+        fs::write(&manifest, granted).expect("write manifest");
+        let (out, rc) = run_fe_check_bounded(&root.join(&twin), 60)
+            .unwrap_or_else(|| panic!("{twin}: checking did not finish within 60 s"));
+        assert_eq!(rc, 0, "{twin}: with the permission:\n{out}");
+    }
+    // No unsafe code is used: accepted.
+    let (out, rc) = run_fe_check_bounded(&root.join("p1_header_self"), 60)
+        .unwrap_or_else(|| panic!("p1_header_self: checking did not finish within 60 s"));
+    assert_eq!(rc, 0, "p1_header_self:\n{out}");
+    // The ordinary errors of main, and no trust denial.
+    let (out, rc) = run_fe_check_bounded(&root.join("p5_header_growing"), 60)
+        .unwrap_or_else(|| panic!("p5_header_growing: checking did not finish within 60 s"));
+    assert_ne!(rc, 0, "p5_header_growing:\n{out}");
+    assert!(
+        out.contains("error[3-0023]") && out.contains("error[6-0003]"),
+        "p5_header_growing: expected the two ordinary errors:\n{out}"
+    );
+    assert!(!out.contains("error[16-0015]"), "p5_header_growing:\n{out}");
+}

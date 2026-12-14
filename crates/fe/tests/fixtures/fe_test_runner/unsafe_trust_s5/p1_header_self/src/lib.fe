@@ -1,0 +1,7 @@
+pub trait Tr<const N: usize> { const V: usize }
+pub struct S {}
+const fn need<T: Tr<4>>() -> usize { 4 }
+const fn k() -> usize { need<S>() }
+impl Tr<{ k() }> for S { const V: usize = 7 }
+pub const X: usize = k()
+pub fn f() -> usize { X }

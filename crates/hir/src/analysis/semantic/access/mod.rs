@@ -70,7 +70,7 @@ use crate::{
 pub use self::trust::{TrustSite, UntrustedUnsafeUse};
 pub(crate) use self::trust::{
     const_selection_reliance, instance_ctfe_evidence, instance_impl_reliance,
-    instance_lowering_evidence, unsafe_entry_site,
+    instance_lowering_evidence, instance_selected_impl_evidence, unsafe_entry_site,
 };
 use self::trust::{
     declaration_judges_written_types, written_const_evidence, written_proofs_evidence,
