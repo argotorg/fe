@@ -447,10 +447,13 @@ it is relied on or evaluated, as its `unsafe` blocks do where they run. An
 Code that can run when the program runs is judged by the calls written in
 it, whether or not anything calls it. Code that runs only at compile time, such
 as a constant's value, an array length or a generic default, is judged at the
-place that evaluates it, by the unsafe operations its evaluation executed, by the
-`unsafe impl`s behind the bounds of every function or constant it entered, and by
-the `unsafe impl`s behind every bounded type or projection written anywhere in
-those bodies, taken or not. A constant that
+place that evaluates it, by what its evaluation ran: an unused unsafe path does
+not cost a grant. One present deviation is a known over-refusal: the
+`unsafe impl`s behind a bounded type or a projection written in a function or
+constant that evaluation entered count even when they are written in a branch
+that evaluation does not take (a `const fn` whose untaken branch builds a
+`Boxed<T>` for a `T` that needs an `unsafe impl` of an ungranted package is
+refused, though evaluation never ran it). A constant that
 does not depend on generic parameters is evaluated when its declaration is
 checked, and is judged there even if nothing reads it. A constant that depends
 on generic parameters (an associated constant that reads a parameter of its
@@ -459,10 +462,7 @@ function, a generic alias or default) is evaluated at each use that gives the
 parameters values, and is judged there. One that nothing uses is not evaluated
 for the build and is not judged, even if its body calls unsafe code for every
 value of the parameter. A constant of another package is judged at each use in
-the checked package. A branch that evaluation does not take does not count for the
-unsafe operations it holds, but the bounded types and projections written in it do
-count, as stated above.
-Only the embedded `core` and `std` are
+the checked package. Only the embedded `core` and `std` are
 trusted without `allow_unsafe = true`, and a checked workspace member trusts
 same-workspace dependencies and dependencies reachable through
 `allow_unsafe = true` from itself, not an unrelated sibling's
