@@ -463,16 +463,42 @@ pub(crate) mod oracle {
         thread_local! {
             static SEEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
         }
-        let fresh = SEEN.with(|seen| {
-            seen.borrow_mut()
-                .insert(format!("{}:{}", location.file(), location.line()))
-        });
-        if fresh {
-            eprintln!(
-                "trust-oracle: evidence escaped ({reason:?}) at {}:{}",
-                location.file(),
-                location.line()
-            );
+        thread_local! {
+            static TAKEN: RefCell<rustc_hash::FxHashMap<String, u32>> = RefCell::new(Default::default());
+        }
+        // A site is looked at a few times only: the chain above it is the point.
+        let site = format!("{}:{}", location.file(), location.line());
+        if TAKEN.with(|taken| {
+            let mut taken = taken.borrow_mut();
+            let count = taken.entry(site).or_insert(0);
+            *count += 1;
+            *count > 25
+        }) {
+            return;
+        }
+        // The tracked queries above the escaped sink name where its evidence
+        // would have to be carried to.
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        let mut queries: Vec<&str> = Vec::new();
+        for line in backtrace.lines() {
+            if let Some(end) = line.find("_Configuration_") {
+                let name = line[..end]
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() && queries.last() != Some(&name) {
+                    queries.push(name);
+                }
+            }
+        }
+        let report = format!(
+            "trust-oracle: evidence escaped ({reason:?}) at {}:{} via {}",
+            location.file(),
+            location.line(),
+            queries.join(" > ")
+        );
+        if SEEN.with(|seen| seen.borrow_mut().insert(report.clone())) {
+            eprintln!("{report}");
         }
     }
 
