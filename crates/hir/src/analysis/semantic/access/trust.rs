@@ -616,7 +616,7 @@ pub(crate) fn instance_impl_reliance<'db>(
     }
     let user = instance.key(db).owner(db);
     let mut relied = EvidenceBuilder::default();
-    walk_selected_impls(db, instance, |implementation, _, _| {
+    walk_selected_impls(db, instance, false, |implementation, _, _| {
         push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
     });
     relied.finish(db)
@@ -782,7 +782,7 @@ fn selected_impl_declaration_entries<'db>(
     }
     let origin = SemOrigin::Body(instance.key(db).owner(db));
     let mut found = Vec::new();
-    walk_selected_impls(db, instance, |implementation, trait_inst, args| {
+    walk_selected_impls(db, instance, true, |implementation, trait_inst, args| {
         impl_declaration_entries(db, origin, implementation, trait_inst, args, &mut found);
         // What its obligations select is read as they were proved, abstractly.
         for (selected, selected_args) in impl_obligation_closure(db, implementation) {
@@ -855,6 +855,7 @@ fn impl_declaration_entries<'db>(
 fn walk_selected_impls<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
+    with_const_reads: bool,
     mut visit: impl FnMut(ImplTrait<'db>, TraitInstId<'db>, &[TyId<'db>]),
 ) {
     let key = instance.key(db);
@@ -878,15 +879,20 @@ fn walk_selected_impls<'db>(
     pending.extend(concrete_adt_bound_proofs(db, solve_cx, typed_body));
     pending.extend(path_and_written_trust_proofs(db, solve_cx, key, typed_body));
     // Reading a trait's constant selects an implementation: the checker's proof
-    // of the use's trait goal.
-    pending.extend(
-        typed_body
-            .const_refs()
-            .filter_map(|const_ref| match const_ref {
-                ConstRef::TraitConst { evidence, .. } => evidence,
-                ConstRef::Const(_) | ConstRef::InherentConst(_) => None,
-            }),
-    );
+    // of the use's trait goal. The declarations of the implementations read
+    // that way are read here; the `unsafe impl`s behind such a read are found
+    // where the constant is evaluated (`eval_const_ref`), so they are not
+    // listed again for the instance.
+    if with_const_reads {
+        pending.extend(
+            typed_body
+                .const_refs()
+                .filter_map(|const_ref| match const_ref {
+                    ConstRef::TraitConst { evidence, .. } => evidence,
+                    ConstRef::Const(_) | ConstRef::InherentConst(_) => None,
+                }),
+        );
+    }
     walk_proofs(db, pending, &mut visit);
 }
 
