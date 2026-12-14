@@ -443,7 +443,15 @@ overridden generic defaults in dependencies are not judged by this check
 (pre-existing eager checking of dependency modules during dependency diagnostic
 collection is outside this rule). So it needs `allow_unsafe = true` where
 it is relied on or evaluated, as its `unsafe` blocks do where they run. An
-`unsafe impl` or constant that nothing relies on or evaluates needs no trust. Only the embedded `core` and `std` are
+`unsafe impl` or constant that nothing relies on or evaluates needs no trust.
+The place that evaluates a constant with all its inputs known is where the
+unsafe code it runs is judged. A constant of the checked package is judged at
+its declaration when the declaration's own check completes the evaluation, and
+otherwise at each use that gives its parameters values. A generic associated
+constant that reads a parameter of its impl or trait, or a trait default that
+reads `Self`, is judged at each use. One that nothing reads is not evaluated
+for the build and is not judged, even if its body calls unsafe code for every
+value of the parameter. Only the embedded `core` and `std` are
 trusted without `allow_unsafe = true`, and a checked workspace member trusts
 same-workspace dependencies and dependencies reachable through
 `allow_unsafe = true` from itself, not an unrelated sibling's
