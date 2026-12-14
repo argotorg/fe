@@ -264,6 +264,7 @@ impl<'db> SemanticLocalRole<'db> {
 pub struct SBlock<'db> {
     pub stmts: Vec<SStmt<'db>>,
     pub terminator: STerminator<'db>,
+    pub unroll_hint: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]

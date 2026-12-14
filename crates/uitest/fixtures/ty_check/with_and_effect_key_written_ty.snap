@@ -1,0 +1,228 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/with_and_effect_key_written_ty.fe
+---
+error[2-0003]: `Priv` is not visible
+   ┌─ with_and_effect_key_written_ty.fe:26:19
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+26 │     with (hidden::Priv = x) {}
+   │                   ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ with_and_effect_key_written_ty.fe:31:19
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+31 │     with (hidden::Priv = x) {}
+   │                   ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ with_and_effect_key_written_ty.fe:38:23
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+38 │     with (Box<hidden::Priv> = b) {}
+   │                       ^^^^ `Priv` is not visible
+
+error[2-0003]: `PrivTr` is not visible
+   ┌─ with_and_effect_key_written_ty.fe:43:19
+   │
+ 3 │     trait PrivTr {}
+   │           ------ `PrivTr` is defined here
+   ·
+43 │     with (hidden::PrivTr = s) {}
+   │                   ^^^^^^ `PrivTr` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ with_and_effect_key_written_ty.fe:57:41
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+57 │ fn uses_private_type() uses (e: hidden::Priv) {}
+   │                                         ^^^^ `Priv` is not visible
+
+error[2-0003]: `PrivTr` is not visible
+   ┌─ with_and_effect_key_written_ty.fe:58:42
+   │
+ 3 │     trait PrivTr {}
+   │           ------ `PrivTr` is defined here
+   ·
+58 │ fn uses_private_trait() uses (e: hidden::PrivTr) {}
+   │                                          ^^^^^^ `PrivTr` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ with_and_effect_key_written_ty.fe:59:53
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+59 │ fn uses_tuple_with_private_type() uses (e: (hidden::Priv, u8)) {}
+   │                                                     ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ with_and_effect_key_written_ty.fe:63:46
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+63 │ contract ContractPrivEffect uses (e: hidden::Priv) {
+   │                                              ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ with_and_effect_key_written_ty.fe:73:26
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+73 │     uses E = (a: hidden::Priv,)
+   │                          ^^^^ `Priv` is not visible
+
+error[2-0012]: invalid type argument kind for `KindEffect`
+    ┌─ with_and_effect_key_written_ty.fe:108:49
+    │
+108 │ fn invalid_positional_and_associated() uses (e: KindEffect<String, Out = String>) {}
+    │                                                 ^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `KindEffect`
+    ┌─ with_and_effect_key_written_ty.fe:109:39
+    │
+109 │ fn invalid_positional_only() uses (e: KindEffect<String, Out = Box>) {}
+    │                                       ^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[2-0012]: invalid type argument kind for `TwoKindArgs`
+    ┌─ with_and_effect_key_written_ty.fe:111:43
+    │
+111 │ fn two_invalid_positional_args() uses (e: TwoKindArgs<String, u8>) {}
+    │                                           ^^^^^^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ with_and_effect_key_written_ty.fe:108:74
+    │
+108 │ fn invalid_positional_and_associated() uses (e: KindEffect<String, Out = String>) {}
+    │                                                                          ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+    ┌─ with_and_effect_key_written_ty.fe:110:61
+    │
+110 │ fn invalid_associated_only() uses (e: KindEffect<Box, Out = String>) {}
+    │                                                             ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ with_and_effect_key_written_ty.fe:21:15
+   │
+21 │     with (Box<String<32>> = x) {}
+   │               ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ with_and_effect_key_written_ty.fe:48:19
+   │
+48 │     with (MyTrait<String<32>> = s) {}
+   │                   ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ with_and_effect_key_written_ty.fe:53:29
+   │
+53 │     with (MyTrait<u8, Out = String<32>> = s) {}
+   │                             ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ with_and_effect_key_written_ty.fe:60:41
+   │
+60 │ fn uses_invalid_type_arg() uses (e: Box<String<32>>) {}
+   │                                         ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ with_and_effect_key_written_ty.fe:61:46
+   │
+61 │ fn uses_invalid_trait_arg() uses (e: MyTrait<String<32>>) {}
+   │                                              ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ with_and_effect_key_written_ty.fe:97:19
+   │
+97 │     with (Missing<String<32>> = value) {}
+   │                   ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ with_and_effect_key_written_ty.fe:100:54
+    │
+100 │ fn unresolved_uses_key_argument() uses (key: Missing<String<32>>) {}
+    │                                                      ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[8-0051]: unresolved effect
+   ┌─ with_and_effect_key_written_ty.fe:93:37
+   │
+93 │ fn unresolved_uses_key() uses (key: Missing) {}
+   │                                     ^^^^^^^ cannot resolve `Missing` as a type or trait
+   │
+   = consider defining a type or trait named `Missing`
+   = or bind the effect value with `uses (name: Type)`
+
+error[8-0075]: keyed effect binding `hidden::PrivTr` requires `S` to implement `PrivTr`
+   ┌─ with_and_effect_key_written_ty.fe:43:28
+   │
+43 │     with (hidden::PrivTr = s) {}
+   │                            ^ `S` does not implement `PrivTr` for effect `hidden::PrivTr`
+
+error[8-0075]: keyed effect binding `MyTrait<String<32> >` requires `S` to implement `MyTrait<_>`
+   ┌─ with_and_effect_key_written_ty.fe:48:33
+   │
+48 │     with (MyTrait<String<32>> = s) {}
+   │                                 ^ `S` does not implement `MyTrait<_>` for effect `MyTrait<String<32> >`
+
+error[8-0075]: keyed effect binding `MyTrait<u8, Out = String<32> >` requires `S` to implement `MyTrait<u8, Out = invalid(StringTooLarge { max: 31, given: 32 })>`
+   ┌─ with_and_effect_key_written_ty.fe:53:43
+   │
+53 │     with (MyTrait<u8, Out = String<32>> = s) {}
+   │                                           ^ `S` does not implement `MyTrait<u8, Out = invalid(StringTooLarge { max: 31, given: 32 })>` for effect `MyTrait<u8, Out = String<32> >`
+
+error[8-0076]: keyed effect binding `hidden::Priv` requires a provider compatible with `with_and_effect_key_written_ty::hidden::Priv`, but `u8` is given
+   ┌─ with_and_effect_key_written_ty.fe:31:26
+   │
+31 │     with (hidden::Priv = x) {}
+   │                          ^ `u8` is not compatible with keyed effect `hidden::Priv`
+
+error[8-0076]: keyed effect binding `Box<hidden::Priv>` requires a provider compatible with `with_and_effect_key_written_ty::Box<with_and_effect_key_written_ty::hidden::Priv>`, but `with_and_effect_key_written_ty::Box<u8>` is given
+   ┌─ with_and_effect_key_written_ty.fe:38:31
+   │
+38 │     with (Box<hidden::Priv> = b) {}
+   │                               ^ `with_and_effect_key_written_ty::Box<u8>` is not compatible with keyed effect `Box<hidden::Priv>`
+
+error[8-0076]: keyed effect binding `Box` requires a provider compatible with `with_and_effect_key_written_ty::Box<_>`, but `with_and_effect_key_written_ty::Box<u8>` is given
+   ┌─ with_and_effect_key_written_ty.fe:82:17
+   │
+82 │     with (Box = b) {}
+   │                 ^ `with_and_effect_key_written_ty::Box<u8>` is not compatible with keyed effect `Box`
+
+error[8-0076]: keyed effect binding `Missing` requires a provider compatible with `invalid(Other)`, but `with_and_effect_key_written_ty::Box<u8>` is given
+   ┌─ with_and_effect_key_written_ty.fe:90:21
+   │
+90 │     with (Missing = value) {}
+   │                     ^^^^^ `with_and_effect_key_written_ty::Box<u8>` is not compatible with keyed effect `Missing`
+
+error[8-0076]: keyed effect binding `Missing<String<32> >` requires a provider compatible with `invalid(Other)`, but `with_and_effect_key_written_ty::Box<u8>` is given
+   ┌─ with_and_effect_key_written_ty.fe:97:33
+   │
+97 │     with (Missing<String<32>> = value) {}
+   │                                 ^^^^^ `with_and_effect_key_written_ty::Box<u8>` is not compatible with keyed effect `Missing<String<32> >`

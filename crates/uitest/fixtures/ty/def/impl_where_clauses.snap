@@ -1,0 +1,107 @@
+---
+source: crates/uitest/tests/ty.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty/def/impl_where_clauses.fe
+---
+error[2-0002]: `UnknownTrait` is not found
+   ┌─ impl_where_clauses.fe:41:8
+   │
+41 │     T: UnknownTrait,
+   │        ^^^^^^^^^^^^ `UnknownTrait` is not found
+
+error[2-0002]: `UnknownTrait` is not found
+   ┌─ impl_where_clauses.fe:46:8
+   │
+46 │     T: UnknownTrait,
+   │        ^^^^^^^^^^^^ `UnknownTrait` is not found
+
+error[2-0002]: `NoSuchType` is not found
+   ┌─ impl_where_clauses.fe:51:5
+   │
+51 │     NoSuchType: Marker,
+   │     ^^^^^^^^^^ `NoSuchType` is not found
+
+error[2-0002]: `UnknownSelf` is not found
+   ┌─ impl_where_clauses.fe:55:25
+   │
+55 │ impl<P: * -> *> Tr3 for UnknownSelf
+   │                         ^^^^^^^^^^^ `UnknownSelf` is not found
+
+error[2-0002]: `UnknownTrait` is not found
+   ┌─ impl_where_clauses.fe:58:8
+   │
+58 │     P: UnknownTrait,
+   │        ^^^^^^^^^^^^ `UnknownTrait` is not found
+
+error[2-0002]: `UnknownTraitHeader` is not found
+   ┌─ impl_where_clauses.fe:61:17
+   │
+61 │ impl<P: * -> *> UnknownTraitHeader for Holder<P>
+   │                 ^^^^^^^^^^^^^^^^^^ `UnknownTraitHeader` is not found
+
+error[3-0005]: duplicate type bound is not allowed.
+   ┌─ impl_where_clauses.fe:30:8
+   │
+30 │     P: *,
+   │        ^ `P` is already declared with `(* -> *)` kind, but found `*` kind here
+
+error[3-0005]: duplicate type bound is not allowed.
+   ┌─ impl_where_clauses.fe:35:8
+   │
+35 │     P: *,
+   │        ^ `P` is already declared with `(* -> *)` kind, but found `*` kind here
+
+error[3-0005]: duplicate type bound is not allowed.
+   ┌─ impl_where_clauses.fe:57:8
+   │
+57 │     P: *,
+   │        ^ `P` is already declared with `(* -> *)` kind, but found `*` kind here
+
+error[3-0005]: duplicate type bound is not allowed.
+   ┌─ impl_where_clauses.fe:63:8
+   │
+63 │     P: *,
+   │        ^ `P` is already declared with `(* -> *)` kind, but found `*` kind here
+
+error[3-0005]: duplicate type bound is not allowed.
+   ┌─ impl_where_clauses.fe:89:10
+   │
+89 │     u32: * -> *,
+   │          ^^^^^^ `u32` is already declared with `*` kind, but found `(* -> *)` kind here
+
+error[3-0005]: duplicate type bound is not allowed.
+   ┌─ impl_where_clauses.fe:94:16
+   │
+94 │     (u32, u8): * -> *,
+   │                ^^^^^^ `(u32, u8)` is already declared with `*` kind, but found `(* -> *)` kind here
+
+error[3-0005]: duplicate type bound is not allowed.
+    ┌─ impl_where_clauses.fe:111:13
+    │
+111 │     T::Out: * -> *,
+    │             ^^^^^^ `T::Out` is already declared with `*` kind, but found `(* -> *)` kind here
+
+error[3-0084]: an associated shape needs a mode here
+    ┌─ impl_where_clauses.fe:122:8
+    │
+122 │     D: Fn(D::Step) -> bool,
+    │        ^^^^^^^^^^^^^^^^^^^ write `<ref>` or `<mut>` after it, as in `D::Step<ref>`; only a `mut?` item's own signature names one without
+
+error[6-0002]: given trait argument kind mismatch
+   ┌─ impl_where_clauses.fe:99:10
+   │
+99 │     u32: Hkt,
+   │          ^^^ expected `(* -> *)` kind, but `u32` has `*` kind
+
+error[6-0002]: given trait argument kind mismatch
+    ┌─ impl_where_clauses.fe:116:8
+    │
+116 │     T: Hkt,
+    │        ^^^ expected `(* -> *)` kind, but `T` has `*` kind
+
+error[6-0006]: trait bound for const type is not allowed
+    ┌─ impl_where_clauses.fe:105:5
+    │
+105 │     N: Marker,
+    │     ^ `const N: usize` is a const type

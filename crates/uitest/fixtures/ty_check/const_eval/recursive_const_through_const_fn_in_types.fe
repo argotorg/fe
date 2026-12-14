@@ -1,0 +1,18 @@
+// A type that names a constant recursing through a const fn reports the
+// recursion as it reports any fault of the const fn, besides the constant's
+// own error.
+const fn field_len() -> usize {
+    FIELD_LEN + 1
+}
+
+const FIELD_LEN: usize = field_len()
+
+struct Buf { data: [u8; FIELD_LEN] }
+
+const fn default_len() -> usize {
+    DEFAULT_LEN + 1
+}
+
+const DEFAULT_LEN: usize = default_len()
+
+struct Defaulted<const K: usize = DEFAULT_LEN> {}

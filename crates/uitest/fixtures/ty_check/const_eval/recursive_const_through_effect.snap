@@ -1,0 +1,23 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/recursive_const_through_effect.fe
+---
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_effect.fe:21:5
+   │
+17 │     s.size() + WITH_EFFECT
+   │                ----------- this constant requires its own value
+   ·
+21 │     with_effect()
+   │     ^^^^^^^^^^^^^ while evaluating this
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_effect.fe:37:5
+   │
+28 │         THROUGH_PROVIDER + 1
+   │         ---------------- this constant requires its own value
+   ·
+37 │     provided()
+   │     ^^^^^^^^^^ while evaluating this

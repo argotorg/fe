@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/while_cond_call.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 func private %lt_ten(v0.i64) -> i1 {
     block0:

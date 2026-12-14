@@ -78,7 +78,7 @@ pub(super) fn compare_impl_method<'db>(
         return;
     }
 
-    if !compare_generic_param_kind(db, impl_m, trait_m, sink) {
+    if !compare_generic_param_kind(db, impl_m, trait_m, trait_inst, sink) {
         return;
     }
 
@@ -236,30 +236,124 @@ fn compare_generic_param_num<'db>(
     }
 }
 
-/// Checks if the generic parameter kinds are the same.
+fn param_slot_kind<'db>(
+    db: &'db dyn HirAnalysisDb,
+    param: TyId<'db>,
+    const_ty: Option<TyId<'db>>,
+) -> Kind<'db> {
+    if let Some(const_ty) = const_ty {
+        Kind::const_abs((!const_ty.has_invalid(db)).then_some(const_ty), Kind::Star)
+    } else if param.has_invalid(db) {
+        // A parameter that is already invalid (e.g. a parse-errored const param
+        // missing its type annotation) has been reported; it matches any slot.
+        Kind::Any
+    } else {
+        Kind::abs(param.kind(db).clone(), Kind::Star)
+    }
+}
+
+/// Checks if the generic parameter kinds (including const vs type slots and
+/// const parameter types) are the same.
 /// Returns `false` if the comparison fails.
 fn compare_generic_param_kind<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_m: CallableDef<'db>,
     trait_m: CallableDef<'db>,
+    trait_inst: TraitInstId<'db>,
     sink: &mut Vec<TyDiagCollection<'db>>,
 ) -> bool {
-    let mut err = false;
-    for (idx, (&trait_m_param, &impl_m_param)) in trait_m
-        .explicit_params(db)
+    let trait_explicit = trait_m.explicit_params(db);
+    let impl_explicit = impl_m.explicit_params(db);
+    let has_const_param = trait_explicit
         .iter()
-        .zip(impl_m.explicit_params(db))
-        .enumerate()
-    {
-        let trait_m_kind = trait_m_param.kind(db);
-        let impl_m_kind = impl_m_param.kind(db);
+        .chain(impl_explicit.iter())
+        .any(|param| param.const_ty_ty(db).is_some());
 
-        if !trait_m_kind.does_match(impl_m_kind) {
+    let mut const_cmp_ctx = has_const_param.then(|| {
+        let mut partial_subst = trait_inst_param_subst(db, trait_m, trait_inst);
+        for (&trait_param, &impl_param) in trait_explicit.iter().zip(impl_explicit.iter()) {
+            if trait_param.const_ty_ty(db).is_none()
+                && impl_param.const_ty_ty(db).is_none()
+                && trait_param.kind(db).does_match(impl_param.kind(db))
+            {
+                insert_param_mapping(db, &mut partial_subst, trait_param, impl_param);
+            }
+        }
+
+        let initial_subst = partial_subst.residualize(db);
+        let evidence = PredicateListId::new(db, vec![trait_inst]);
+        let impl_assumptions =
+            collect_func_def_constraints(db, impl_m, true).instantiate_identity();
+        let trait_assumptions = instantiate_trait_method_template(
+            db,
+            collect_func_def_constraints(db, trait_m, true),
+            &initial_subst,
+        );
+        let compare_assumptions = impl_assumptions
+            .merge(db, trait_assumptions)
+            .extend_all_bounds(db);
+        (partial_subst, evidence, compare_assumptions)
+    });
+
+    let scope = impl_m.scope();
+    let mut err = false;
+    for (idx, (&trait_m_param, &impl_m_param)) in
+        trait_explicit.iter().zip(impl_explicit.iter()).enumerate()
+    {
+        let (expected_const_ty, given_const_ty) =
+            if let Some((partial_subst, evidence, compare_assumptions)) = const_cmp_ctx.as_mut() {
+                let normalize_const_ty = |ty, normalize_trait_self| {
+                    let substituted = normalize_from_assumptions(db, ty, scope, *evidence);
+                    let normalized = normalize_ty(db, substituted, scope, *compare_assumptions);
+                    normalize_compare_assoc_consts(
+                        db,
+                        normalized,
+                        scope,
+                        *compare_assumptions,
+                        trait_inst,
+                        normalize_trait_self,
+                    )
+                };
+                let expected = trait_m_param.const_ty_ty(db).map(|const_ty| {
+                    if const_ty.has_invalid(db) {
+                        return const_ty;
+                    }
+                    let subst = partial_subst.residualize(db);
+                    let substituted = instantiate_trait_method_template(
+                        db,
+                        Binder::bind(trait_m.generic_owner(), const_ty),
+                        &subst,
+                    );
+                    normalize_const_ty(substituted, true)
+                });
+                let given = impl_m_param.const_ty_ty(db).map(|const_ty| {
+                    if const_ty.has_invalid(db) {
+                        return const_ty;
+                    }
+                    normalize_const_ty(const_ty, false)
+                });
+                (expected, given)
+            } else {
+                (None, None)
+            };
+
+        let trait_slot = param_slot_kind(db, trait_m_param, expected_const_ty);
+        let impl_slot = param_slot_kind(db, impl_m_param, given_const_ty);
+
+        if trait_slot.does_match(&impl_slot) {
+            if expected_const_ty.is_some()
+                && let Some((partial_subst, _, _)) = const_cmp_ctx.as_mut()
+            {
+                insert_param_mapping(db, partial_subst, trait_m_param, impl_m_param);
+            }
+        } else {
             sink.push(
                 ImplDiag::MethodTypeParamKindMismatch {
                     trait_m,
                     impl_m,
                     param_idx: idx,
+                    expected_const_ty,
+                    given_const_ty,
                 }
                 .into(),
             );
@@ -495,15 +589,11 @@ fn insert_param_mapping<'db>(
         .expect("method parameter correspondence must agree");
 }
 
-/// The trait method's params as the impl method's, the pairs of their
-/// effects at the methods' modes, and whether every effect of either method
-/// has its pair.
-pub(crate) fn trait_to_impl_param_subst<'db>(
+fn trait_inst_param_subst<'db>(
     db: &'db dyn HirAnalysisDb,
-    (impl_m, impl_mode): (CallableDef<'db>, Option<BorrowKind>),
-    (trait_m, trait_mode): (CallableDef<'db>, Option<BorrowKind>),
+    trait_m: CallableDef<'db>,
     trait_inst: TraitInstId<'db>,
-) -> (PartialSubst<'db>, Vec<(usize, usize)>, bool) {
+) -> PartialSubst<'db> {
     let schema = ParamSchemaId::callable(db, trait_m);
     let mut out = PartialSubst::new(db, ParamDomainId::full(db, schema));
 
@@ -523,6 +613,20 @@ pub(crate) fn trait_to_impl_param_subst<'db>(
             insert_param_mapping(db, &mut out, trait_param, arg);
         }
     }
+
+    out
+}
+
+/// The trait method's params as the impl method's, the pairs of their
+/// effects at the methods' modes, and whether every effect of either method
+/// has its pair.
+pub(crate) fn trait_to_impl_param_subst<'db>(
+    db: &'db dyn HirAnalysisDb,
+    (impl_m, impl_mode): (CallableDef<'db>, Option<BorrowKind>),
+    (trait_m, trait_mode): (CallableDef<'db>, Option<BorrowKind>),
+    trait_inst: TraitInstId<'db>,
+) -> (PartialSubst<'db>, Vec<(usize, usize)>, bool) {
+    let mut out = trait_inst_param_subst(db, trait_m, trait_inst);
 
     // Map explicit method generics by identity.
     for (&trait_param, &impl_param) in trait_m
@@ -1263,5 +1367,146 @@ fn compare_constraints<'db>(
             .into(),
         );
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use camino::Utf8PathBuf;
+
+    use crate::test_db::{HirAnalysisTestDb, format_diagnostics};
+
+    #[test]
+    fn compare_const_param_substitutes_trait_args() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("method_cmp_const_subst.fe"),
+            r#"
+enum GenColor<X> {
+    Red,
+    Blue,
+}
+struct One {}
+type ColorOne = GenColor<One>
+
+trait HasA {
+    type A
+}
+impl HasA for One {
+    type A = ColorOne
+}
+trait TrGen<T: HasA<A = GenColor<T>>> {
+    fn m<const C: T::A>() -> u8
+}
+struct S1 {}
+impl<T: HasA<A = GenColor<T>>> TrGen<T> for S1 {
+    fn m<const C: T::A>() -> u8 {
+        1
+    }
+}
+struct S2 {}
+impl TrGen<One> for S2 {
+    fn m<const C: ColorOne>() -> u8 {
+        2
+    }
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+    }
+
+    #[test]
+    fn compare_const_param_reports_substituted_mismatch() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("method_cmp_const_mismatch.fe"),
+            r#"
+enum GenColor<X> {
+    Red,
+    Blue,
+}
+struct One {}
+type ColorOne = GenColor<One>
+
+trait HasA {
+    type A
+}
+impl HasA for One {
+    type A = ColorOne
+}
+trait TrGen<T: HasA<A = GenColor<T>>> {
+    fn m<const C: T::A>() -> u8
+}
+struct S {}
+impl TrGen<One> for S {
+    fn m<const C: u8>() -> u8 {
+        1
+    }
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(top_mod);
+        let rendered = format_diagnostics(&db, &diags);
+        assert!(
+            rendered.contains("expected a const parameter of type `GenColor<One>`, but a const parameter of type `u8` is given"),
+            "unexpected diagnostics:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn compare_invalid_const_param_type_still_rejects_type_slot() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("method_cmp_invalid_const_slot.fe"),
+            r#"
+struct S {}
+trait TrType {
+    fn m<T>() -> u8
+}
+impl TrType for S {
+    fn m<const N: Missing>() -> u8 {
+        1
+    }
+}
+trait TrConst {
+    fn m<const N: Missing>() -> u8
+}
+impl TrConst for S {
+    fn m<T>() -> u8 {
+        1
+    }
+}
+trait TrConstSame {
+    fn m<const N: Missing>() -> u8
+}
+impl TrConstSame for S {
+    fn m<const N: usize>() -> u8 {
+        1
+    }
+}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let diags = db.run_on_top_mod(top_mod);
+        let rendered = format_diagnostics(&db, &diags);
+        assert!(
+            rendered
+                .contains("expected a type parameter of `*` kind, but a const parameter is given"),
+            "missing type-vs-invalid-const mismatch:\n{rendered}"
+        );
+        assert!(
+            rendered
+                .contains("expected a const parameter, but a type parameter of `*` kind is given"),
+            "missing invalid-const-vs-type mismatch:\n{rendered}"
+        );
+        assert_eq!(
+            rendered
+                .matches("method type parameter kind mismatch")
+                .count(),
+            2,
+            "invalid const vs valid const should not produce a third kind mismatch:\n{rendered}"
+        );
     }
 }

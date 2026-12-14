@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/match_tuple_binding.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {i8, i8};
 type @layout_1 = {@layout_0, i8};

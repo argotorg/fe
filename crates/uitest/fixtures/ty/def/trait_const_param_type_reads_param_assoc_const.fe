@@ -1,0 +1,25 @@
+// Looking up the const parameter type reads an associated constant of the
+// trait's own type parameter. This declaration should produce no diagnostic.
+trait K {
+    const V: usize
+}
+
+struct Arr<const X: usize> {}
+
+trait HasA {
+    type A
+}
+
+impl<const X: usize> HasA for Arr<X> {
+    type A = u8
+}
+
+trait Tr<T: K, const N: <Arr<T::V> as HasA>::A> {}
+
+struct One {}
+
+impl K for One {
+    const V: usize = 1
+}
+
+struct Use<X: Tr<One, 1>> {}

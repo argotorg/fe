@@ -137,7 +137,7 @@ impl<'db> TyChecker<'db> {
 
         let span = stmt.span(self.env.body()).into_let_stmt();
 
-        let ascription = ascription.map(|ty| self.lower_ty(ty, span.clone().ty(), true));
+        let ascription = ascription.map(|ty| self.lower_ty(ty, span.clone().ty()));
 
         if let Some(expr) = expr {
             let prop = if let Some(ascription) = ascription {
@@ -192,7 +192,8 @@ impl<'db> TyChecker<'db> {
             } else {
                 prop
             };
-            self.check_pat(*pat, prop.ty);
+            let pat_ty = self.scrutinee_pat_ty(*expr, prop.ty, &[*pat]);
+            self.check_pat(*pat, pat_ty);
             if let Some((site, idx)) = param {
                 self.check_param_bindings(*pat, site, idx);
             }
@@ -227,14 +228,6 @@ impl<'db> TyChecker<'db> {
             }
         } else {
             let ascription = ascription.unwrap_or_else(|| self.fresh_ty());
-            if let Some(diag) = ascription.emit_wf_diag(
-                self.db,
-                TraitSolveCx::new(self.db, self.env.scope()),
-                self.env.assumptions(),
-                span.ty().into(),
-            ) {
-                self.push_diag(diag);
-            }
             self.check_pat(*pat, ascription);
         }
         self.env.flush_pending_bindings();
@@ -447,7 +440,12 @@ impl<'db> TyChecker<'db> {
         let base = (*base, prop.ty);
         // The pattern chooses the traversal: a read one, unless it binds an
         // access of the step `mut`, which opens the base mutably.
-        let mut plan = self.plan_for_loop(base, false);
+        // The result of a method on an open literal has no type to iterate yet.
+        let mut plan = if self.refuse_waiting_literal(prop.ty, base.0.span(self.body()).into()) {
+            None
+        } else {
+            self.plan_for_loop(base, false)
+        };
         if let Some(read) = &plan {
             let items: Vec<_> = self
                 .access_pats(*pat, &read.shape)
@@ -928,11 +926,17 @@ impl<'db> TyChecker<'db> {
             (None, None, TyId::unit(self.db), false)
         };
 
+        // Both sides may contain projections (or bound type variables pointing
+        // to projections), which `equate_ty` already normalizes for the tail
+        // expression.
+        let returned_ty_norm = self.normalize_ty(returned_ty);
+        let expected = self.expected.fold_with(self.db, &mut self.table);
+        let expected = self.normalize_ty(expected);
         let ret_ty_ok = !had_child_err
-            && !returned_ty.has_invalid(self.db)
-            && self.table.unify(returned_ty, self.expected).is_ok();
+            && !returned_ty_norm.has_invalid(self.db)
+            && self.table.unify(returned_ty_norm, expected).is_ok();
 
-        if !had_child_err && !returned_ty.has_invalid(self.db) && !ret_ty_ok {
+        if !had_child_err && !returned_ty_norm.has_invalid(self.db) && !ret_ty_ok {
             let func = self.env.func();
             let span = stmt.span(self.env.body());
             let diag = BodyDiag::ReturnedTypeMismatch {

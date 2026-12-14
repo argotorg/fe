@@ -19,6 +19,7 @@ fn casts(p: *u256, s: StorPtr<u256>, t: TStorPtr<u256>) {
 pub contract C {
     // A memory address is meaningless after the transaction.
     mut memory: *u256,
+    mut code: core::ptr::CodePtr<u256>,
     mut slot: StorPtr<u256>,
 }
 
@@ -30,11 +31,27 @@ fn calldata(c: core::ptr::CalldataPtr<u256>) -> u256 {
     }
 }
 
+// Code is read-only.
+fn code(c: core::ptr::CodePtr<u256>) -> u256 {
+    unsafe {
+        *c = 1
+        *c
+    }
+}
+
 fn set() uses (value: mut u256) {
     value = 1
 }
 
 fn provide_calldata(c: core::ptr::CalldataPtr<u256>) {
+    unsafe {
+        with (mut *c) {
+            set()
+        }
+    }
+}
+
+fn provide_code(c: core::ptr::CodePtr<u256>) {
     unsafe {
         with (mut *c) {
             set()

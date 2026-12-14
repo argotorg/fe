@@ -34,7 +34,7 @@ use super::{
     TestResult, default_test_emit_dir, revert_mismatch, suite_error_result, test_emit_stem,
     write_case_status_line, write_test_emit_artifact,
 };
-use crate::report::panic_payload_to_string;
+use crate::{dependency_diagnostics::CompileError, report::panic_payload_to_string};
 
 /// The host, the same file that `examples/wasm/README.md` describes.
 const HOST_MJS: &str = include_str!("../../../../examples/wasm/host.mjs");
@@ -322,18 +322,25 @@ pub(super) fn prepare_tests(
     while let Some(group) = groups.pop_front() {
         let started = Instant::now();
         let built = catch_unwind(AssertUnwindSafe(|| {
-            emit_test_wasm(db, group, opt_level, emit.ir).map_err(|err| reason(&err.to_string()))
+            emit_test_wasm(db, group, opt_level, emit.ir).map_err(|err| match err.diagnostic() {
+                Some(_) => CompileError::Lowering(err),
+                None => CompileError::Other(reason(&err.to_string())),
+            })
         }))
         .unwrap_or_else(|payload| {
-            Err(format!(
+            Err(CompileError::Other(format!(
                 "the WebAssembly backend panicked: {}",
                 panic_payload_to_string(payload.as_ref())
-            ))
+            )))
         });
         let module = match (built, group) {
             (Ok(module), _) => module,
             (Err(err), [test]) => {
-                let message = format!("cannot build `{}` for WebAssembly: {err}", test.name);
+                let message = err.format(
+                    db,
+                    top_mods[0].ingot(db),
+                    &format!("cannot build `{}` for WebAssembly", test.name),
+                );
                 write_case_status_line(output, false, started.elapsed(), &test.name);
                 let _ = writeln!(output, "    {message}");
                 results.push(TestResult {

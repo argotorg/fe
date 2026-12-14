@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/function_call.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 func private %add_one(v0.i64) -> i64 {
     block0:

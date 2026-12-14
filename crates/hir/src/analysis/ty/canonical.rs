@@ -6,9 +6,10 @@ use super::{
     fold::{TyFoldable, TyFolder},
     ty_def::{TyData, TyFlags, TyId, TyVar},
     unify::{InferenceKey, UnificationStore, UnificationTableBase},
-    visitor::{TyVisitable, collect_flags},
+    visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
 };
 use crate::analysis::{HirAnalysisDb, ty::ty_def::collect_variables};
+use common::indexmap::IndexSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct Canonical<T> {
@@ -97,19 +98,55 @@ where
         // query vars would collide with (and be conflated into) a live query
         // var whenever another query var was solved during probing.
         let next_key = query_vars.len() as u32;
-        let canonical_vars = query_vars.into_iter().filter_map(|var| {
-            let ty = TyId::ty_var(db, var.sort, var.kind, var.key);
-            let probed = ty.fold_with(db, table);
-            if probed.is_ty_var(db) {
-                Some((probed, ty))
-            } else {
-                None
+        let subst = if query_vars.is_empty() {
+            FxHashMap::default()
+        } else {
+            struct QueryVarTys<'db> {
+                db: &'db dyn HirAnalysisDb,
+                tys: IndexSet<TyId<'db>>,
             }
-        });
-        let mut canonicalizer = Canonicalizer {
-            subst: canonical_vars.collect(),
-            next_key,
+            impl<'db> TyVisitor<'db> for QueryVarTys<'db> {
+                fn db(&self) -> &'db dyn HirAnalysisDb {
+                    self.db
+                }
+                fn visit_ty(&mut self, ty: TyId<'db>) {
+                    if !ty.has_var(self.db) {
+                        return;
+                    }
+                    match ty.data(self.db) {
+                        TyData::TyVar(_) => {
+                            self.tys.insert(ty);
+                        }
+                        TyData::ConstTy(cty)
+                            if matches!(cty.data(self.db), ConstTyData::TyVar(..)) =>
+                        {
+                            self.tys.insert(ty);
+                            walk_ty(self, ty);
+                        }
+                        _ => walk_ty(self, ty),
+                    }
+                }
+            }
+            let mut collector = QueryVarTys {
+                db,
+                tys: IndexSet::default(),
+            };
+            self.value.visit_with(&mut collector);
+            collector
+                .tys
+                .into_iter()
+                .filter_map(|ty| {
+                    let probed = ty.fold_with(db, table);
+                    let is_var = match probed.data(db) {
+                        TyData::TyVar(_) => true,
+                        TyData::ConstTy(cty) => matches!(cty.data(db), ConstTyData::TyVar(..)),
+                        _ => false,
+                    };
+                    is_var.then_some((probed, ty))
+                })
+                .collect()
         };
+        let mut canonicalizer = Canonicalizer { subst, next_key };
 
         Solution {
             value: solution.fold_with(db, &mut canonicalizer),
@@ -350,7 +387,7 @@ mod tests {
             &db,
             TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))),
             TyVarSort::General,
-            table.new_key(&Kind::Star, TyVarSort::General),
+            table.new_key(&Kind::Const, TyVarSort::General),
         );
         let array = TyId::app_structural(&db, TyId::array(&db, elem), len);
         let closed = TyId::array_with_len(&db, TyId::u256(&db), 8);

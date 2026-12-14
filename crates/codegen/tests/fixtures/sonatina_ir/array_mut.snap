@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/array_mut.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 func private %array_mut(v0.i8) -> [i8; 4] {
     block0:

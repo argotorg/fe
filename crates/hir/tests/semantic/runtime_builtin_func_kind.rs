@@ -27,6 +27,10 @@ fn classifies_core_and_std_runtime_builtins() {
         .expect("failed to resolve core::ptr::try_realloc_raw");
     let ptr_eq = resolve_lib_func_path(&db, func.scope(), "core::ptr::addr_eq")
         .expect("failed to resolve core::ptr::addr_eq");
+    let bytes_ptr = resolve_lib_func_path(&db, func.scope(), "core::ptr::bytes_ptr")
+        .expect("failed to resolve core::ptr::bytes_ptr");
+    let bytes_mut_ptr = resolve_lib_func_path(&db, func.scope(), "core::ptr::bytes_mut_ptr")
+        .expect("failed to resolve core::ptr::bytes_mut_ptr");
     let copy_mem = resolve_lib_func_path(&db, func.scope(), "core::ptr::copy_mem")
         .expect("failed to resolve core::ptr::copy_mem");
     let mload = resolve_lib_func_path(&db, func.scope(), "std::evm::ops::mload")
@@ -63,6 +67,14 @@ fn classifies_core_and_std_runtime_builtins() {
     assert_eq!(
         runtime_builtin_func_kind(&db, ptr_eq),
         Some(RuntimeBuiltinFuncKind::PtrEq)
+    );
+    assert_eq!(
+        runtime_builtin_func_kind(&db, bytes_ptr),
+        Some(RuntimeBuiltinFuncKind::BytesPtr)
+    );
+    assert_eq!(
+        runtime_builtin_func_kind(&db, bytes_mut_ptr),
+        Some(RuntimeBuiltinFuncKind::BytesMutPtr)
     );
     assert_eq!(
         runtime_builtin_func_kind(&db, copy_mem),

@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/const_nested_u8_array.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 global private const [[i8; 2]; 2] $const_region_0 = [[1, 2], [3, 4]];
 global private const [i8; 2] $const_region_1 = [3, 4];

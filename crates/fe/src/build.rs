@@ -32,9 +32,11 @@ use sonatina_sp1::{Sp1Runtime, Sp1Toolchain};
 use tiny_keccak::{Hasher, Keccak};
 use url::Url;
 
+#[cfg(any(feature = "sp1", feature = "wasm"))]
+use crate::dependency_diagnostics::CompileError;
 use crate::{
     BuildBackend, BuildEmit,
-    dependency_diagnostics::{CompilationDiagnostics, DependencyIssues},
+    dependency_diagnostics::{CompilationDiagnostics, DependencyIssues, emit_lowering_error},
     report::{
         ReportStaging, copy_input_into_report, create_dir_all_utf8, create_report_staging_root,
         enable_panic_report, normalize_report_out_path, tar_gz_dir, write_report_meta,
@@ -1399,7 +1401,7 @@ fn build_ingot(
     let contract_names = match collect_ingot_contract_names(db, ingot) {
         Ok(names) => names,
         Err(err) => {
-            eprintln!("Error: Failed to analyze contracts: {err}");
+            emit_lowering_error(db, ingot, "Failed to analyze contracts", &err.into());
             return BuildSummary { had_errors: true };
         }
     };
@@ -1472,7 +1474,7 @@ fn build_ingot(
             let ir = match ir {
                 Ok(ir) => ir,
                 Err(err) => {
-                    eprintln!("Error: Failed to compile Sonatina IR: {err}");
+                    emit_lowering_error(db, ingot, "Failed to compile Sonatina IR", &err);
                     return BuildSummary { had_errors: true };
                 }
             };
@@ -1501,7 +1503,7 @@ fn build_ingot(
             let bytecode = match bytecode {
                 Ok(bytecode) => bytecode,
                 Err(err) => {
-                    eprintln!("Error: Failed to compile Sonatina bytecode: {err}");
+                    emit_lowering_error(db, ingot, "Failed to compile Sonatina bytecode", &err);
                     return BuildSummary { had_errors: true };
                 }
             };
@@ -1574,7 +1576,7 @@ fn build_top_mod(
             report_dir.map(Utf8PathBuf::as_path),
         );
         if let Err(err) = &result {
-            eprintln!("Error: Failed to compile SP1 output: {err}");
+            err.emit(db, top_mod.ingot(db), "Failed to compile SP1 output");
         }
         return BuildSummary {
             had_errors: result.is_err(),
@@ -1594,7 +1596,11 @@ fn build_top_mod(
             report_dir.map(Utf8PathBuf::as_path),
         );
         if let Err(err) = &result {
-            eprintln!("Error: Failed to compile WebAssembly output: {err}");
+            err.emit(
+                db,
+                top_mod.ingot(db),
+                "Failed to compile WebAssembly output",
+            );
         }
         return BuildSummary {
             had_errors: result.is_err(),
@@ -1607,7 +1613,8 @@ fn build_top_mod(
     let contract_names = match collect_contract_names(db, top_mod) {
         Ok(names) => names,
         Err(err) => {
-            eprintln!("Error: Failed to analyze contracts: {err}");
+            let context = "Failed to analyze contracts";
+            emit_lowering_error(db, top_mod.ingot(db), context, &err.into());
             return BuildSummary { had_errors: true };
         }
     };
@@ -1643,7 +1650,8 @@ fn build_top_mod(
             ) {
                 Ok(ir) => ir,
                 Err(err) => {
-                    eprintln!("Error: Failed to compile Sonatina IR: {err}");
+                    let context = "Failed to compile Sonatina IR";
+                    emit_lowering_error(db, top_mod.ingot(db), context, &err);
                     return BuildSummary { had_errors: true };
                 }
             };
@@ -1665,7 +1673,8 @@ fn build_top_mod(
             let bytecode = match bytecode {
                 Ok(bytecode) => bytecode,
                 Err(err) => {
-                    eprintln!("Error: Failed to compile Sonatina bytecode: {err}");
+                    let context = "Failed to compile Sonatina bytecode";
+                    emit_lowering_error(db, top_mod.ingot(db), context, &err);
                     return BuildSummary { had_errors: true };
                 }
             };
@@ -1741,7 +1750,8 @@ fn build_native_top_mod(
     ) {
         Ok(artifacts) => artifacts,
         Err(err) => {
-            eprintln!("Error: Failed to compile native output: {err}");
+            let context = "Failed to compile native output";
+            emit_lowering_error(db, top_mod.ingot(db), context, &err);
             return BuildSummary { had_errors: true };
         }
     };
@@ -1774,7 +1784,7 @@ fn build_sp1_top_mod(
     out_dir: &Utf8Path,
     ir_file_stem: &str,
     report_dir: Option<&Utf8Path>,
-) -> Result<(), String> {
+) -> Result<(), CompileError> {
     // Locate the toolchain before compiling, and write nothing unless linking succeeds.
     let toolchain = emit
         .elf
@@ -1791,8 +1801,7 @@ fn build_sp1_top_mod(
             ir: emit.ir,
             object: emit.elf,
         },
-    )
-    .map_err(|err| err.to_string())?;
+    )?;
     let elf = toolchain
         .map(|toolchain| {
             let cache = cache_dir("sp1-runtime")
@@ -1830,7 +1839,7 @@ fn build_wasm_top_mod(
     out_dir: &Utf8Path,
     ir_file_stem: &str,
     report_dir: Option<&Utf8Path>,
-) -> Result<(), String> {
+) -> Result<(), CompileError> {
     let artifacts = codegen::emit_module_wasm_artifacts(
         db,
         top_mod,
@@ -1840,8 +1849,7 @@ fn build_wasm_top_mod(
             wasm: emit.wasm,
         },
         stack_size,
-    )
-    .map_err(|err| err.to_string())?;
+    )?;
     // Nothing is written unless compilation succeeded.
     ensure_output_dirs(emit, out_dir, out_dir)?;
     if let Some(ir) = artifacts.ir {
@@ -1880,8 +1888,8 @@ fn build_wasm_top_mod(
 fn collect_contract_names(
     db: &DriverDataBase,
     top_mod: TopLevelMod<'_>,
-) -> Result<Vec<String>, String> {
-    let package = build_runtime_package(db, top_mod).map_err(|err| err.to_string())?;
+) -> Result<Vec<String>, mir::LowerError> {
+    let package = build_runtime_package(db, top_mod)?;
     let mut names: Vec<_> = package
         .root_objects(db)
         .iter()
@@ -1895,14 +1903,12 @@ fn collect_contract_names(
 fn collect_ingot_contract_names(
     db: &DriverDataBase,
     ingot: hir::Ingot<'_>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, mir::LowerError> {
     let mut names = BTreeSet::new();
     for &top_mod in ingot.all_modules(db) {
         // Library/re-export modules contribute nothing deployable; only contracts
         // (and the root module's `main`) yield artifacts.
-        let Some(package) =
-            mir::build_ingot_module_runtime_package(db, top_mod).map_err(|err| err.to_string())?
-        else {
+        let Some(package) = mir::build_ingot_module_runtime_package(db, top_mod)? else {
             continue;
         };
         for object in package.root_objects(db) {

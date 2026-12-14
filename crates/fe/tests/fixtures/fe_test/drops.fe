@@ -601,3 +601,105 @@ fn associated_type_fields_are_destroyed() {
     }
     assert(count(counter) == 1)
 }
+
+struct Ordered {
+    id: usize,
+    log: *MemVec<usize>,
+}
+
+impl Drop for Ordered {
+    fn drop(own self) {
+        unsafe { (*self.log).push(self.id) }
+    }
+}
+
+struct NestedArray {
+    items: [Counted; 3],
+}
+
+#[test]
+fn array_drop_loop_destroys_in_order_and_handles_nested_and_partial_moves() {
+    let c = counter()
+    {
+        let _arr = [
+            Counted { counter: c }, Counted { counter: c }, Counted { counter: c }, Counted { counter: c },
+            Counted { counter: c }, Counted { counter: c }, Counted { counter: c }, Counted { counter: c },
+            Counted { counter: c }, Counted { counter: c }, Counted { counter: c }, Counted { counter: c },
+            Counted { counter: c }, Counted { counter: c }, Counted { counter: c }, Counted { counter: c },
+        ]
+    }
+    assert(count(c) == 16)
+
+    // Value (rvalue) array drop.
+    {
+        let _ = [
+            Counted { counter: c }, Counted { counter: c }, Counted { counter: c }, Counted { counter: c },
+            Counted { counter: c }, Counted { counter: c }, Counted { counter: c }, Counted { counter: c },
+            Counted { counter: c }, Counted { counter: c }, Counted { counter: c }, Counted { counter: c },
+            Counted { counter: c }, Counted { counter: c }, Counted { counter: c }, Counted { counter: c },
+        ]
+    }
+    assert(count(c) == 32)
+
+    // Option<Counted> array drop.
+    {
+        let _opts = [
+            Option::Some(Counted { counter: c }), Option::None,
+            Option::Some(Counted { counter: c }), Option::None,
+            Option::Some(Counted { counter: c }), Option::None,
+            Option::Some(Counted { counter: c }), Option::None,
+            Option::Some(Counted { counter: c }), Option::None,
+            Option::Some(Counted { counter: c }), Option::None,
+            Option::Some(Counted { counter: c }), Option::None,
+            Option::Some(Counted { counter: c }), Option::None,
+        ]
+    }
+    assert(count(c) == 40)
+
+    // Zero-length and plain arrays.
+    {
+        let _empty: [Counted; 0] = []
+        let _plain: [u64; 16] = [0; 16]
+        assert(!core::mem::needs_drop<[u64; 16]>())
+    }
+    assert(count(c) == 40)
+
+    // Partial move from array.
+    {
+        var arr = [Counted { counter: c }, Counted { counter: c }, Counted { counter: c }]
+        consume(arr[1])
+        assert(count(c) == 41)
+    }
+    assert(count(c) == 43)
+
+    // Nested arrays inside structs.
+    {
+        let _nested = [
+            NestedArray { items: [Counted { counter: c }, Counted { counter: c }, Counted { counter: c }] },
+            NestedArray { items: [Counted { counter: c }, Counted { counter: c }, Counted { counter: c }] },
+            NestedArray { items: [Counted { counter: c }, Counted { counter: c }, Counted { counter: c }] },
+            NestedArray { items: [Counted { counter: c }, Counted { counter: c }, Counted { counter: c }] },
+        ]
+    }
+    assert(count(c) == 55)
+
+    // Drop order is 0..16.
+    let log = ptr::alloc<MemVec<usize>>()
+    unsafe { *log = MemVec::new() }
+    {
+        let _ordered = [
+            Ordered { id: 0, log }, Ordered { id: 1, log }, Ordered { id: 2, log }, Ordered { id: 3, log },
+            Ordered { id: 4, log }, Ordered { id: 5, log }, Ordered { id: 6, log }, Ordered { id: 7, log },
+            Ordered { id: 8, log }, Ordered { id: 9, log }, Ordered { id: 10, log }, Ordered { id: 11, log },
+            Ordered { id: 12, log }, Ordered { id: 13, log }, Ordered { id: 14, log }, Ordered { id: 15, log },
+        ]
+    }
+    unsafe {
+        assert((*log).len() == 16)
+        for i in 0..16 {
+            assert((*log)[i] == i)
+        }
+        ptr::drop_in_place(log)
+        ptr::dealloc(log)
+    }
+}

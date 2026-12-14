@@ -30,7 +30,7 @@ use super::{
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        NameResKind, PathRes, PathResError, PathResErrorKind,
+        NameResKind, PathRes, PathResError, PathResErrorKind, resolve_trait_path_definition,
         resolve_trait_path_with_observer_and_minter, resolve_type_path_definition,
     },
     ty::ty_def::{Kind, TyData},
@@ -174,6 +174,23 @@ pub(crate) fn complete_selected_impl<'db>(
     }
 }
 
+pub(crate) fn assoc_ty_mismatch_expected_kind<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_def: Trait<'db>,
+    name: IdentId<'db>,
+    ty: TyId<'db>,
+) -> Option<Kind<'db>> {
+    if ty.has_invalid(db) {
+        return None;
+    }
+    let decl = trait_def.assoc_ty(db, name)?;
+    if decl.is_shape() {
+        return None;
+    }
+    let expected = super::ty_lower::lower_kind_in_bounds(&decl.bounds).unwrap_or(Kind::Star);
+    (!ty.kind(db).does_match(&expected)).then_some(expected)
+}
+
 /// Re-lowers one associated-type binding after candidate enumeration has
 /// finished. This is deliberately narrower than completing the whole impl:
 /// normalizing one projection must not validate unrelated impl headers or
@@ -187,6 +204,9 @@ pub(crate) fn complete_impl_assoc_ty<'db>(
         return implementor.assoc_ty(db, name).map(|_| implementor);
     };
     let ty = lower_checked_impl_assoc_ty(db, impl_trait, name)?;
+    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
+        return None;
+    }
     Some(with_impl_assoc_ty(db, implementor, name, ty))
 }
 
@@ -222,6 +242,9 @@ pub(crate) fn complete_candidate_impl_assoc_ty<'db>(
         return implementor.assoc_ty(db, name).map(|_| implementor);
     };
     let ty = lower_candidate_impl_assoc_ty(db, impl_trait, name)?;
+    if assoc_ty_mismatch_expected_kind(db, implementor.trait_def(db), name, ty).is_some() {
+        return None;
+    }
     Some(with_impl_assoc_ty(db, implementor, name, ty))
 }
 
@@ -457,6 +480,14 @@ pub(crate) fn lower_trait_ref_with_minter<'db>(
         lowering_cx,
     ) {
         Ok(PathRes::Trait(t)) => {
+            let expected = t.def(db).self_param(db).kind(db);
+            if !expected.does_match(self_ty.kind(db)) {
+                return Err(TraitRefLowerError::SelfKindMismatch {
+                    expected: expected.clone(),
+                    actual: self_ty,
+                });
+            }
+
             // Instantiates the use site's trait `Self` as `owner_self`.
             struct OwnerSelf<'db>(TyId<'db>);
             impl<'db> TyFolder<'db> for OwnerSelf<'db> {
@@ -503,7 +534,20 @@ pub(crate) fn lower_trait_ref_with_minter<'db>(
             ))
         }
         Ok(res) => Err(TraitRefLowerError::InvalidDomain(res)),
-        Err(e) => Err(TraitRefLowerError::PathResError(e)),
+        Err(e) => {
+            if matches!(e.kind, PathResErrorKind::AssocArgKindMismatch { .. })
+                && let Some(trait_def) = resolve_trait_path_definition(db, path, scope)
+            {
+                let expected = trait_def.self_param(db).kind(db);
+                if !expected.does_match(self_ty.kind(db)) {
+                    return Err(TraitRefLowerError::SelfKindMismatch {
+                        expected: expected.clone(),
+                        actual: self_ty,
+                    });
+                }
+            }
+            Err(TraitRefLowerError::PathResError(e))
+        }
     }
 }
 
@@ -526,7 +570,11 @@ pub(crate) enum TraitArgError<'db> {
     },
     ArgKindMisMatch {
         // TODO: add index, improve diag display
-        expected: Kind,
+        expected: Kind<'db>,
+        given: TyId<'db>,
+    },
+    AssocArgKindMismatch {
+        expected: Kind<'db>,
         given: TyId<'db>,
     },
     ArgTypeMismatch {
@@ -551,6 +599,9 @@ impl<'db> From<TraitArgError<'db>> for PathResErrorKind<'db> {
             }
             TraitArgError::ArgKindMisMatch { expected, given } => {
                 PathResErrorKind::ArgKindMisMatch { expected, given }
+            }
+            TraitArgError::AssocArgKindMismatch { expected, given } => {
+                PathResErrorKind::AssocArgKindMismatch { expected, given }
             }
             TraitArgError::ArgTypeMismatch { expected, given } => {
                 PathResErrorKind::ArgTypeMismatch { expected, given }
@@ -581,6 +632,7 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     let lowered = lower_generic_arg_list(db, generic_args, scope, assumptions, lowering_cx);
     let mut provided_explicit = Vec::new();
     let mut assoc_bindings = IndexMap::new();
+    let mut assoc_kind_err = None;
     for (arg, lowered) in generic_args.data(db).iter().zip(lowered) {
         match arg {
             GenericArg::Type(_) | GenericArg::Const(_) => provided_explicit.push(lowered),
@@ -589,14 +641,20 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
             GenericArg::Mode(_) | GenericArg::Infer => return Err(TraitArgError::Ignored),
             GenericArg::AssocType(AssocTypeGenericArg { name, mode, ty }) => {
                 if let (Some(name), Some(ty)) = (name.to_opt(), ty.to_opt()) {
+                    let is_shape =
+                        mode.is_some() || t.assoc_ty(db, name).is_some_and(|decl| decl.is_shape());
                     // An associated shape is bound to a shape, at a mode.
-                    let ty = if mode.is_some()
-                        || t.assoc_ty(db, name).is_some_and(|decl| decl.is_shape())
-                    {
+                    let ty = if is_shape {
                         lower_shape_value(db, ty, scope, assumptions, lowering_cx)
                     } else {
                         lower_hir_ty_with_minter(db, ty, scope, assumptions, lowering_cx)
                     };
+                    if !is_shape
+                        && assoc_kind_err.is_none()
+                        && let Some(expected) = assoc_ty_mismatch_expected_kind(db, t, name, ty)
+                    {
+                        assoc_kind_err = Some((expected, ty));
+                    }
                     let mode = mode.map(|mode| match mode {
                         TypeMode::Mut => ShapeMode::Mut,
                         _ => ShapeMode::Ref,
@@ -611,6 +669,9 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     }
 
     let args = complete_trait_args(db, t, t.self_param(db), &provided_explicit, lowering_cx)?;
+    if let Some((expected, given)) = assoc_kind_err {
+        return Err(TraitArgError::AssocArgKindMismatch { expected, given });
+    }
     Ok(TraitInstId::new(
         db,
         t,
@@ -810,6 +871,10 @@ fn takes_mut_body<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>, trait_m: Fun
 pub(crate) enum TraitRefLowerError<'db> {
     PathResError(PathResError<'db>),
     InvalidDomain(PathRes<'db>),
+    SelfKindMismatch {
+        expected: Kind<'db>,
+        actual: TyId<'db>,
+    },
     Cycle,
     UnsafeLocalBoundBlanketImpl,
     /// Error is expected to be reported elsewhere.
@@ -844,5 +909,117 @@ mod tests {
         );
 
         assert_eq!(result, Err(TraitRefLowerError::Cycle));
+    }
+
+    #[test]
+    fn ill_kinded_assoc_binding_fails_trait_ref_lowering() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("assoc_binding_kind.fe"),
+            r#"
+trait Fft {
+    type Out: * -> *
+}
+trait Plain {
+    type Out
+}
+fn bad_str<T: Fft<Out = String>>() {}
+fn bad_u8<T: Fft<Out = u8>>() {}
+fn bad_const<const N: usize, T: Plain<Out = N>>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        for name in ["bad_str", "bad_u8", "bad_const"] {
+            let func = crate::test_db::find_func(&db, top_mod, name);
+            let owner = crate::core::hir_def::GenericParamOwner::Func(func);
+            let params = crate::analysis::ty::ty_lower::collect_generic_params(&db, owner);
+            let (param_idx, hir_param) = owner
+                .params(&db)
+                .enumerate()
+                .find_map(|(idx, view)| match view.param {
+                    crate::core::hir_def::GenericParam::Type(tp) => Some((idx, tp)),
+                    _ => None,
+                })
+                .expect("type param");
+            let self_ty = params.param_by_original_idx(&db, param_idx).unwrap();
+            let trait_ref = hir_param
+                .bounds
+                .iter()
+                .find_map(|b| match *b {
+                    crate::core::hir_def::TypeBound::Trait(tr, _) => Some(tr),
+                    _ => None,
+                })
+                .expect("trait bound");
+            let err = lower_trait_ref(
+                &db,
+                self_ty,
+                trait_ref,
+                func.scope(),
+                PredicateListId::empty_list(&db),
+                None,
+            )
+            .expect_err("ill-kinded associated-type binding must fail trait-ref lowering");
+            assert!(
+                matches!(
+                    err,
+                    TraitRefLowerError::PathResError(PathResError {
+                        kind: PathResErrorKind::AssocArgKindMismatch { .. },
+                        ..
+                    })
+                ),
+                "{name} expected AssocArgKindMismatch, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_kind_mismatch_preserved_alongside_assoc_arg_kind_mismatch() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("self_and_assoc_kind_mismatch.fe"),
+            r#"
+trait HktFft where Self: * -> * {
+    type Out: * -> *
+}
+fn non_const_both<T: HktFft<Out = u8>>() {}
+fn const_both<T: HktFft<Out = String>>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        for name in ["non_const_both", "const_both"] {
+            let func = crate::test_db::find_func(&db, top_mod, name);
+            let owner = crate::core::hir_def::GenericParamOwner::Func(func);
+            let params = crate::analysis::ty::ty_lower::collect_generic_params(&db, owner);
+            let (param_idx, hir_param) = owner
+                .params(&db)
+                .enumerate()
+                .find_map(|(idx, view)| match view.param {
+                    crate::core::hir_def::GenericParam::Type(tp) => Some((idx, tp)),
+                    _ => None,
+                })
+                .expect("type param");
+            let self_ty = params.param_by_original_idx(&db, param_idx).unwrap();
+            let trait_ref = hir_param
+                .bounds
+                .iter()
+                .find_map(|b| match *b {
+                    crate::core::hir_def::TypeBound::Trait(tr, _) => Some(tr),
+                    _ => None,
+                })
+                .expect("trait bound");
+            let err = lower_trait_ref(
+                &db,
+                self_ty,
+                trait_ref,
+                func.scope(),
+                PredicateListId::empty_list(&db),
+                None,
+            )
+            .expect_err("expected SelfKindMismatch");
+            assert!(
+                matches!(err, TraitRefLowerError::SelfKindMismatch { .. }),
+                "{name} expected SelfKindMismatch, got {err:?}"
+            );
+        }
     }
 }

@@ -13,6 +13,7 @@ use super::sys
 
 extern {
     fn clock_gettime(_ clock: i32, _ time: *u8) -> i32
+    fn nanosleep(_ req: *u8, _ rem: *u8) -> i32
 }
 
 const CLOCK_REALTIME: i32 = 0
@@ -26,6 +27,9 @@ pub trait Clock: HostCapabilitySeal {
     /// The time since the Unix epoch by the wall clock, which can jump when
     /// the host's time is set.
     fn now(self) -> Duration
+    /// Sleeps for at least `duration`. Signals that interrupt the sleep do
+    /// not cut it short.
+    fn sleep(self, _ duration: Duration)
 }
 
 impl Clock for Host {
@@ -35,6 +39,26 @@ impl Clock for Host {
 
     fn now(self) -> Duration {
         Duration { nanos: read_clock(CLOCK_REALTIME) }
+    }
+
+    fn sleep(self, _ duration: Duration) {
+        let nanos = duration.as_nanos()
+        if nanos == 0 {
+            return
+        }
+        // Two `struct timespec`s (16 bytes each); swap pointers on `EINTR`
+        // to resume with the remaining time without copying.
+        var buf = MemBuffer::new(32)
+        buf.write_le<u64>(offset: 0, value: nanos / NANOS_PER_SEC)
+        buf.write_le<u64>(offset: 8, value: nanos % NANOS_PER_SEC)
+        var req_ptr = buf.ptr()
+        var rem_ptr = core::ptr::offset_bytes(buf.ptr(), 16)
+        while unsafe { nanosleep(req_ptr, rem_ptr) } != 0 {
+            assert!(sys::errno() == sys::EINTR, "failed sleeping")
+            let next = rem_ptr
+            rem_ptr = req_ptr
+            req_ptr = next
+        }
     }
 }
 

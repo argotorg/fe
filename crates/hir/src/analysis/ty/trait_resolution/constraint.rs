@@ -90,7 +90,11 @@ pub(crate) fn ty_constraints<'db>(
     // Generalize unbound type parameters.
     for &arg in params.iter().skip(args.len()) {
         let key = InferenceKey(args.len() as u32, Default::default());
-        let ty_var = TyId::ty_var(db, TyVarSort::General, arg.kind(db).clone(), key);
+        let ty_var = if let Some(const_ty) = arg.const_ty_ty(db) {
+            TyId::const_ty_var(db, const_ty, TyVarSort::General, key)
+        } else {
+            TyId::ty_var(db, TyVarSort::General, arg.kind(db).clone(), key)
+        };
         args.push(ty_var);
     }
 
@@ -500,7 +504,7 @@ pub(crate) fn resolve_assoc_item_path<'db>(
     let self_ty = match path.parent(db) {
         None => own?.self_ty(db),
         Some(parent) => match resolve_path(db, parent, scope, assumptions, false).ok()? {
-            PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => ty,
+            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => ty,
             _ => return None,
         },
     };

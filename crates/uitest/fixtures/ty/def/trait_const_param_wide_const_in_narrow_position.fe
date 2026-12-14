@@ -1,0 +1,19 @@
+// A `u256` constant written where a `u8` is expected is reported as a type
+// mismatch, not wrapped to a `u8`, in a trait whose own const parameter is
+// typed by its associated type.
+const BIG: u256 = 300
+
+trait Tr<const N: <One as Tr<1>>::Item> {
+    type Item
+}
+
+struct One {}
+
+struct Arr<const M: u8> {}
+
+trait Check<const N: <One as Tr<1>>::Item> {
+    fn f() -> Arr<{ BIG + 1 }> {
+        let a: Arr<45> = Arr {}
+        a
+    }
+}

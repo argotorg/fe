@@ -185,6 +185,7 @@ fn canonicalize_block<'db>(
     SBlock {
         stmts,
         terminator: block.terminator.clone(),
+        unroll_hint: block.unroll_hint,
     }
 }
 

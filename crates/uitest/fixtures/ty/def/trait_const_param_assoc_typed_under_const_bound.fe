@@ -1,0 +1,17 @@
+// A const parameter typed by an associated type of an earlier parameter, under
+// a bound that writes a const expression over a parameter, and a struct that
+// names the trait. The parameter's type is read while the trait's parameters
+// and requirements ask for each other.
+trait H<const K: usize> {
+    type A
+}
+
+struct One {}
+
+impl H<2> for One {
+    type A = u8
+}
+
+trait Sum<const N: usize, T: H<{ N + 1 }, A = u8>, const M: T::A> {}
+
+struct S<X: Sum<1, One, 2>> {}

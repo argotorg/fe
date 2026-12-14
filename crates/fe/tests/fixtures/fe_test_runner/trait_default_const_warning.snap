@@ -1,0 +1,20 @@
+---
+source: crates/fe/tests/cli_output.rs
+expression: output
+input_file: tests/fixtures/fe_test_runner/trait_default_const_warning.fe
+---
+=== STDOUT ===
+warning[8-0121]: `var` copies a `mut` access
+   ┌─ trait_default_const_warning.fe:15:13
+   │
+15 │         let var x = b.get_mut()
+   │             ^^^^^ this binds a copy of the `u8`, so writes to it do not reach its place
+   │
+   = bind it with `let` to write through the access, or call the read projection to copy
+
+
+PASS  [<time>] warning_default
+
+test result: ok. 1 passed; 0 failed
+
+=== EXIT CODE: 0 ===

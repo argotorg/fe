@@ -1,0 +1,16 @@
+// Evaluating `f<1>()` checks `f<1>`'s body, whose types evaluate `f<1>()`
+// again. The check of `f<1>` settles, and its move conflict is reported.
+struct Token { id: usize }
+const fn take(_ t: own Token) {}
+
+const fn f<const N: usize>() -> usize {
+    let t = Token { id: 1 }
+    take(t)
+    take(t)
+    if false {
+        let _a: [u8; f<N>()] = [0]
+    }
+    1
+}
+
+pub const X: usize = f<1>()

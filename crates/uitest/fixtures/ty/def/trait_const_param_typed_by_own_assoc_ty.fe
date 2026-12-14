@@ -1,0 +1,24 @@
+// A const parameter typed by an associated type of its own trait. The type
+// names the trait's own instance, which holds the parameter, so the
+// parameter's type contains itself. Each such parameter is reported once,
+// and an impl of such a trait adds no further error.
+trait Bare<const N: A> {
+    type A
+}
+
+trait Explicit<const N: Self::A> {
+    type A
+}
+
+trait Two<const N: Self::A, const M: Self::B> {
+    type A
+    type B
+}
+
+trait Implemented<const N: A> {
+    type A
+}
+
+impl Implemented<0> for u8 {
+    type A = u8
+}

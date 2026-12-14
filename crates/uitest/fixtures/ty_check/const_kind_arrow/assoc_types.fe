@@ -1,0 +1,30 @@
+struct Vec2<const N: usize, const M: usize> {}
+
+trait Fft {
+    type Out: * -> *
+}
+
+struct StrX {}
+impl Fft for StrX {
+    type Out = String
+}
+
+struct VecX {}
+impl Fft for VecX {
+    type Out = Vec2<4>
+}
+
+fn f_bound<T: Fft<Out = String>>(_ x: own T::Out<u8>) {}
+
+struct HolderB<T: Fft<Out = String>> {
+    f: T::Out<u8>,
+}
+
+trait FftDef {
+    type Out: * -> * = String
+}
+
+struct S {}
+impl FftDef for S {}
+
+fn f_const_app<T: FftDef<Out = String>>(_ x: own T::Out<16>) {}

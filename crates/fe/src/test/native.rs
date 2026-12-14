@@ -16,7 +16,7 @@ use driver::DriverDataBase;
 use hir::hir_def::TopLevelMod;
 use tempfile::{Builder, TempDir};
 
-use crate::native::link_executable;
+use crate::{dependency_diagnostics::CompileError, native::link_executable};
 
 use super::{
     CompiledTest, ReportContext, SingleTestJob, SuitePreparation, TestEmitSelection, TestLimits,
@@ -312,12 +312,15 @@ pub(super) fn prepare_tests(
 ) -> SuitePreparation {
     let mut artifact_output = String::new();
     let prepared = emit_with_catch_unwind(
-        || -> Result<Vec<SingleTestJob>, String> {
+        db,
+        top_mods[0].ingot(db),
+        || -> Result<Vec<SingleTestJob>, CompileError> {
             if Platform::host().is_none() {
                 return Err(format!(
                     "native test execution requires one of these hosts: {}",
                     Platform::supported_hosts()
-                ));
+                )
+                .into());
             }
             let out_dir = (!emit.is_empty())
                 .then(|| default_test_emit_dir(source_path))
@@ -329,8 +332,7 @@ pub(super) fn prepare_tests(
                 filter,
                 emit.ir || report.is_some(),
                 emit.rmir || report.is_some(),
-            )
-            .map_err(|err| err.to_string())?
+            )?
             else {
                 return Ok(Vec::new());
             };

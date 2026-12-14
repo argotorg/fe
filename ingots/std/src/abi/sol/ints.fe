@@ -1664,11 +1664,12 @@ impl<T: SolWordRepr + SolInt> TopicValue for T {
 impl<T: SolWordRepr + SolWrappingInt + SolInt> SolPacked for T {
     const BITS: u256 = T::BITS
     fn to_packed(own self) -> u256 {
-        self.canonical_word()
+        self.canonical_word() & (FULL_WORD_MASK >> (256 - T::BITS))
     }
     fn from_packed(_ bits: u256) -> Self {
         T::from_wrapping_word(bits)
     }
+    fn to_set_word(own self) -> u256 { self.canonical_word() }
 }
 
 impl<T: SolInt> SolValueType for T {}

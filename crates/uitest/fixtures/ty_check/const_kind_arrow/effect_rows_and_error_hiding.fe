@@ -1,0 +1,169 @@
+enum Opt<T> {
+    None,
+    Some(T),
+}
+
+trait Fft {
+    type Out: * -> *
+}
+
+trait Tr<F: * -> *> {}
+
+trait TwoAssoc {
+    type A: * -> *
+    type B: * -> *
+}
+
+trait TrWithParam<F: * -> *> {
+    type Out: * -> *
+}
+
+trait HktFft
+    where Self: * -> *
+{
+    type Out: * -> *
+}
+
+struct S {}
+impl Fft for S {
+    type Out = Opt
+}
+
+struct SN<const N: usize> {}
+
+// B1: impl effect rows on traits with default methods and unused rows.
+trait RunnerDefaultStr {
+    uses E
+    fn run_str(self) -> u8 uses E {
+        5
+    }
+}
+impl RunnerDefaultStr for S {
+    uses E = (e: Fft<Out = String>)
+}
+fn call_default_str(s: S) -> u8 {
+    with (s) { s.run_str() }
+}
+
+trait RunnerDefaultU8 {
+    uses E
+    fn run_u8(self) -> u8 uses E {
+        5
+    }
+}
+impl RunnerDefaultU8 for S {
+    uses E = (e: Fft<Out = u8>)
+}
+fn call_default_u8(s: S) -> u8 {
+    with (s) { s.run_u8() }
+}
+
+trait RunnerDefaultConst {
+    uses E
+    fn run_const(self) -> u8 uses E {
+        5
+    }
+}
+impl<const N: usize> RunnerDefaultConst for SN<N> {
+    uses E = (e: N)
+}
+fn call_default_const(s: SN<4>) -> u8 {
+    s.run_const()
+}
+
+trait RunnerDefaultExplicit {
+    uses E
+    fn run_explicit(self) -> u8 uses E {
+        5
+    }
+}
+impl RunnerDefaultExplicit for S {
+    uses E = (e: Tr<String>)
+}
+fn call_default_explicit(s: S) -> u8 {
+    s.run_explicit()
+}
+
+trait RunnerUnused {
+    uses E
+}
+impl RunnerUnused for S {
+    uses E = (e: Fft<Out = String>)
+}
+
+// B1: bodyless trait methods and extern functions.
+trait BodylessBadStr {
+    fn m() -> u8 uses (e: Fft<Out = String>)
+}
+fn call_bodyless_str<T: BodylessBadStr>() -> u8 {
+    T::m()
+}
+
+trait BodylessBadU8 {
+    fn m() -> u8 uses (e: Fft<Out = u8>)
+}
+fn call_bodyless_u8<T: BodylessBadU8>() -> u8 {
+    T::m()
+}
+
+trait BodylessConstN {
+    fn m<const N: usize>() -> u8 uses (e: N)
+}
+fn call_bodyless_const<T: BodylessConstN>() -> u8 {
+    T::m<4>()
+}
+
+trait BodylessExplicitStr {
+    fn m() -> u8 uses (e: Tr<String>)
+}
+fn call_bodyless_explicit<T: BodylessExplicitStr>() -> u8 {
+    T::m()
+}
+
+extern {
+    fn ext_bad_str() -> u8 uses (e: Fft<Out = String>)
+    fn ext_bad_u8() -> u8 uses (e: Fft<Out = u8>)
+}
+fn call_extern_u8() -> u8 {
+    unsafe { ext_bad_u8() }
+}
+
+// T-Shadow: enclosing trait shadowed by an associated type of the same name.
+trait ShadowU8 {
+    type Out: * -> *
+    type ShadowU8: ShadowU8<Out = u8>
+}
+impl ShadowU8 for S {
+    type Out = Opt
+    type ShadowU8 = S
+}
+
+trait ShadowStr {
+    type Out: * -> *
+    type ShadowStr: ShadowStr<Out = String>
+}
+
+// NB1: multiple ill-kinded bindings in effect keys report each at its own span.
+fn uses_two_bad() uses (e: TwoAssoc<A = String, B = u8>) {}
+fn uses_bad_and_dup() uses (e: TwoAssoc<A = String, A = Opt>) {}
+fn uses_arg_and_assoc() uses (e: TrWithParam<String, Out = String>) {}
+
+contract BadMultiContract uses (e: TwoAssoc<A = String, B = u8>) {
+    init() uses (e: TwoAssoc<A = String, B = u8>) {}
+}
+
+trait RunnerMulti {
+    uses E
+    fn run(self) -> u8 uses E {
+        1
+    }
+}
+impl RunnerMulti for S {
+    uses E = (e: TwoAssoc<A = String, B = u8>)
+}
+
+// NB2: Self kind mismatch stays reported alongside an ill-kinded assoc binding.
+fn non_const_both<T: HktFft<Out = u8>>() {}
+fn const_both<T: HktFft<Out = String>>() {}
+impl HktFft<Out = u8> for u8 {}
+impl HktFft<Out = String> for u8 {}

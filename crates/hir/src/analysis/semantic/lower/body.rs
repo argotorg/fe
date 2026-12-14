@@ -1,3 +1,5 @@
+use std::{collections::BTreeMap, mem};
+
 use cranelift_entity::EntityRef;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
@@ -48,7 +50,7 @@ use crate::{
 use super::{
     drops::DropScope,
     effects::{WithBindingSource, provisional_owner_effect_bindings},
-    elaborate::elaborate_ends,
+    elaborate::{Hold, elaborate_ends},
     local_facts::{initial_snapshot_source, ordinary_direct_value_role},
     pattern::PatternSource,
 };
@@ -83,7 +85,7 @@ pub(crate) fn lower_to_smir_with_call_sites<'a, 'db>(
     instance: SemanticInstance<'db>,
     template_owner: BodyOwner<'db>,
     typed_body: &'db TypedBody<'db>,
-    call_sites: &'a [Option<CallSiteLowering<'db>>],
+    call_sites: &'a BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &'a [Option<ForLoopCallSites<'db>>],
     binding_role_mode: BindingRoleMode,
 ) -> SemanticBody<'db> {
@@ -143,6 +145,7 @@ pub(crate) fn lower_to_smir_with_call_sites<'a, 'db>(
                     origin: SemOrigin::Body(template_owner),
                     kind: STerminatorKind::Return(None),
                 },
+                unroll_hint: None,
             }],
             unsafe_splits: Vec::new(),
         };
@@ -170,8 +173,9 @@ pub(crate) fn lower_to_smir_with_call_sites<'a, 'db>(
         let result = (cx.expr_ty(root) != TyId::unit(db)).then(|| SOperand::expr(result, root));
         cx.exit(SemOrigin::Body(template_owner), result);
     }
+    let holds = std::mem::take(&mut cx.holds);
     let mut body = cx.finish();
-    elaborate_ends(db, &mut body);
+    elaborate_ends(db, &mut body, &holds);
     body
 }
 
@@ -193,6 +197,39 @@ fn owner_effect_bindings_for_mode<'db>(
     }
 }
 
+/// The bindings a body of `owner` receives at entry, in order: its inputs, a
+/// recv arm's fields and its effects.
+pub(crate) fn entry_bindings<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    owner: BodyOwner<'db>,
+    typed_body: &TypedBody<'db>,
+    binding_role_mode: BindingRoleMode,
+) -> Vec<LocalBinding<'db>> {
+    let mut bindings = typed_body.input_bindings().to_vec();
+    if let BodyOwner::ContractRecvArm {
+        contract,
+        recv_idx,
+        arm_idx,
+    } = owner
+    {
+        let recv = crate::semantic::RecvView::new(db, contract, recv_idx);
+        let arm = crate::semantic::RecvArmView::new(db, recv, arm_idx);
+        bindings.extend(
+            arm.arg_bindings(db)
+                .iter()
+                .filter_map(|binding| typed_body.pat_binding(binding.pat)),
+        );
+    }
+    bindings.extend(owner_effect_bindings_for_mode(
+        db,
+        instance,
+        owner,
+        binding_role_mode,
+    ));
+    bindings
+}
+
 /// What a `for` loop holds of a base (`lower_loop_base`).
 enum LoopBase<'db> {
     Value(SValueId),
@@ -205,7 +242,7 @@ pub(super) struct SmirLowerCtxt<'a, 'db> {
     pub(super) template_owner: BodyOwner<'db>,
     pub(super) typed_body: &'db TypedBody<'db>,
     pub(super) body: Body<'db>,
-    pub(super) call_sites: &'a [Option<CallSiteLowering<'db>>],
+    pub(super) call_sites: &'a BTreeMap<ExprId, CallSiteLowering<'db>>,
     pub(super) for_loop_call_sites: &'a [Option<ForLoopCallSites<'db>>],
     pub(super) binding_role_mode: BindingRoleMode,
     pub(super) assumptions: crate::analysis::ty::trait_resolution::PredicateListId<'db>,
@@ -227,10 +264,12 @@ pub(super) struct SmirLowerCtxt<'a, 'db> {
     /// Receivers of projection calls in an assignment target or a receiver,
     /// prepared before the value or the arguments (`prepare_place_root`).
     prepared_receivers: FxHashMap<ExprId, Receiver<'db>>,
-    /// How many yield sites enclose the expression being lowered.
-    pub(super) yield_depth: u32,
-    /// The slide of the `yield` statement being lowered.
-    slide: Option<SBlockId>,
+    /// The tuples and variant constructors a projection yields whose
+    /// elements are being lowered, innermost last.
+    compounds: Vec<Compound>,
+    /// The slide of the `yield` statement being lowered, and how many scopes
+    /// enclose the statement.
+    slide: Option<(SBlockId, usize)>,
     /// The components of each unsafe split lowered so far.
     unsafe_splits: Vec<Vec<SValueId>>,
     /// The scopes enclosing the code being lowered, innermost last, with the
@@ -239,16 +278,31 @@ pub(super) struct SmirLowerCtxt<'a, 'db> {
     /// The scope each temporary was allocated in, by local.
     pub(super) temp_scopes: Vec<Option<u32>>,
     pub(super) next_drop_scope: u32,
+    /// The uses that hold accesses open to the exits of scopes holding them.
+    pub(super) holds: Vec<Hold>,
 }
 
 pub(super) struct BlockState<'db> {
     pub(super) stmts: Vec<SStmt<'db>>,
     pub(super) terminator: Option<STerminator<'db>>,
+    pub(super) unroll_hint: Option<bool>,
+    reach: BlockReach,
+}
+
+/// Whether lowering has reached a block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockReach {
+    /// No edge lowered so far leads here.
+    Unreached,
+    /// The entry, or a terminator lowered so far, leads here.
+    Reached,
+    /// Entered unreached, and closed as dead code.
+    Dead,
 }
 
 struct SmirLowerInputs<'a, 'db> {
     body: Body<'db>,
-    call_sites: &'a [Option<CallSiteLowering<'db>>],
+    call_sites: &'a BTreeMap<ExprId, CallSiteLowering<'db>>,
     for_loop_call_sites: &'a [Option<ForLoopCallSites<'db>>],
     binding_role_mode: BindingRoleMode,
 }
@@ -271,6 +325,17 @@ pub(super) enum Receiver<'db> {
     /// `e?` on a sum shape in the receiver chain, by `e` prepared: `e` opens
     /// after the arguments, and its payload is taken, or the body exits, then.
     Try(Box<Receiver<'db>>),
+}
+
+/// A tuple or variant constructor a projection yields, with the values of
+/// the elements its path has taken so far.
+#[derive(Clone)]
+struct Compound {
+    expr: ExprId,
+    elems: Vec<ExprId>,
+    /// The variant a constructor builds.
+    variant: Option<u16>,
+    values: Vec<SOperand>,
 }
 
 #[derive(Clone, Copy)]
@@ -335,12 +400,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             loop_stack: Vec::new(),
             loop_bases: FxHashMap::default(),
             prepared_receivers: FxHashMap::default(),
-            yield_depth: 0,
+            compounds: Vec::new(),
             slide: None,
             unsafe_splits: Vec::new(),
             drop_scopes: Vec::new(),
             temp_scopes: Vec::new(),
             next_drop_scope: 0,
+            holds: Vec::new(),
         };
         cx.collect_binding_locals();
         cx.current = cx.new_block();
@@ -358,6 +424,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     origin: SemOrigin::Body(self.template_owner),
                     kind: STerminatorKind::Return(None),
                 }),
+                unroll_hint: block.unroll_hint,
             })
             .collect();
 
@@ -372,24 +439,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     }
 
     fn collect_binding_locals(&mut self) {
-        for &binding in self.typed_body.input_bindings() {
-            self.alloc_entry_binding_local(binding);
-        }
-        if let BodyOwner::ContractRecvArm {
-            contract,
-            recv_idx,
-            arm_idx,
-        } = self.template_owner
-        {
-            let recv = crate::semantic::RecvView::new(self.db, contract, recv_idx);
-            let arm = crate::semantic::RecvArmView::new(self.db, recv, arm_idx);
-            for binding in arm.arg_bindings(self.db) {
-                if let Some(binding) = self.typed_body.pat_binding(binding.pat) {
-                    self.alloc_entry_binding_local(binding);
-                }
-            }
-        }
-        for binding in self.owner_effect_bindings() {
+        for binding in entry_bindings(
+            self.db,
+            self.instance,
+            self.template_owner,
+            self.typed_body,
+            self.binding_role_mode,
+        ) {
             self.alloc_entry_binding_local(binding);
         }
         if let BodyOwner::Closure { def, .. } = self.template_owner
@@ -402,12 +458,6 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 place.push_field(FieldIndex(idx as u16));
                 self.capture_places
                     .insert(capture.binding, (place, capture.ty));
-            }
-        }
-
-        for (pat, _) in self.body.pats(self.db).iter() {
-            if let Some(binding) = self.typed_body.pat_binding(pat) {
-                self.alloc_binding_local(binding);
             }
         }
     }
@@ -543,15 +593,6 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         }
     }
 
-    fn owner_effect_bindings(&self) -> Vec<LocalBinding<'db>> {
-        owner_effect_bindings_for_mode(
-            self.db,
-            self.instance,
-            self.template_owner,
-            self.binding_role_mode,
-        )
-    }
-
     fn binding_role(&self, binding: LocalBinding<'db>) -> SemanticLocalRole<'db> {
         match self.binding_role_mode {
             BindingRoleMode::Final => self.instance.binding_role(self.db, binding),
@@ -570,12 +611,42 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         self.blocks.push(BlockState {
             stmts: Vec::new(),
             terminator: None,
+            unroll_hint: None,
+            reach: if self.blocks.is_empty() {
+                BlockReach::Reached
+            } else {
+                BlockReach::Unreached
+            },
         });
         id
     }
 
+    /// Continues lowering in `block`. A block no edge leads to, such as the
+    /// arms of an `if` whose condition ended its block, is dead: it is closed
+    /// as unreachable, so nothing is lowered into it, as nothing is after a
+    /// statement that ends its block.
+    ///
+    /// The caller installs the terminator that leads to a live block before
+    /// entering it, or calls [`Self::mark_reached`] when that edge comes
+    /// after. An edge to a block already closed as dead panics: it would
+    /// have dropped live code.
     pub(super) fn switch_to(&mut self, block: SBlockId) {
         self.current = block;
+        if self.blocks[block.index()].reach == BlockReach::Unreached {
+            self.blocks[block.index()].reach = BlockReach::Dead;
+            self.set_synthetic_terminator(block, STerminatorKind::Unreachable);
+        }
+    }
+
+    /// Records that an edge leads to `block`, for an edge lowered after the
+    /// block is entered.
+    pub(super) fn mark_reached(&mut self, block: SBlockId) {
+        let reach = &mut self.blocks[block.index()].reach;
+        assert!(
+            *reach != BlockReach::Dead,
+            "an edge leads to {block:?}, which lowering entered unreached and closed as dead"
+        );
+        *reach = BlockReach::Reached;
     }
 
     pub(super) fn is_terminated(&self, block: SBlockId) -> bool {
@@ -604,6 +675,19 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         kind: STerminatorKind<'db>,
     ) {
         if self.blocks[block.index()].terminator.is_none() {
+            for successor in kind.successors() {
+                self.mark_reached(successor);
+            }
+            // A path that ends execution leaves no scope, so what the
+            // scopes hold stays open through its end.
+            if matches!(
+                kind,
+                STerminatorKind::Unreachable | STerminatorKind::Fail(_)
+            ) && self.blocks[block.index()].reach != BlockReach::Dead
+            {
+                let position = self.blocks[block.index()].stmts.len();
+                self.hold_scopes(self.drop_scopes.len(), block, position);
+            }
             self.blocks[block.index()].terminator = Some(STerminator { origin, kind });
         }
     }
@@ -757,7 +841,8 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// being lowered, or else returns.
     /// Every scope ends on the path, and the value leaves with it. A
     /// projection's frame outlives its yield: its scopes end where its
-    /// session resumes and returns.
+    /// session resumes, those of a `yield` statement's operand before the
+    /// slide, and every one before it returns.
     fn exit(&mut self, origin: SemOrigin<'db>, value: Option<SOperand>) {
         let Some(value) = value.filter(|_| self.instance.is_projection(self.db)) else {
             self.destroy_scopes_from(0, value.map(|value| value.value));
@@ -770,14 +855,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             origin,
             STerminatorKind::Yield { value, resume },
         );
-        self.current = resume;
-        match self.slide {
-            Some(slide) => self.set_terminator(resume, origin, STerminatorKind::Goto(slide)),
-            None => {
-                self.destroy_scopes_from(0, None);
-                self.set_terminator(resume, origin, STerminatorKind::Return(None));
-            }
-        }
+        self.switch_to(resume);
+        let (depth, kind) = match self.slide {
+            Some((slide, depth)) => (depth, STerminatorKind::Goto(slide)),
+            None => (0, STerminatorKind::Return(None)),
+        };
+        self.destroy_scopes_from(depth, None);
+        self.set_terminator(resume, origin, kind);
     }
 
     pub(super) fn set_synthetic_terminator(&mut self, block: SBlockId, kind: STerminatorKind<'db>) {
@@ -788,22 +872,31 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// carry their grants. A leaf yielding an access to a value is lowered
     /// as that value, of its own type: the grant of the frame temporary
     /// holding it is typed by the shape (`lower_yield_leaf`). A call that
-    /// never returns yields nothing, and joins the other leaves' grants.
+    /// never returns yields nothing, and joins the other leaves' grants. A
+    /// `!` expression typed as its context's type is lowered as the `!` it
+    /// is (`lower_expr`).
     pub(super) fn expr_ty(&self, expr: ExprId) -> TyId<'db> {
         match self.typed_body.yield_shape(expr) {
             Some(Shape::Access(..)) if self.is_yield_leaf(expr) && !self.never_returns(expr) => {
                 self.typed_body.expr_ty(self.db, expr)
             }
             Some(shape) => shape.carrier_ty(self.db),
+            None if self.typed_body.is_never_coerced(expr) => TyId::never(self.db),
             None => self.typed_body.expr_ty(self.db, expr),
         }
     }
 
     /// Whether `expr` calls something that never returns.
     fn never_returns(&self, expr: ExprId) -> bool {
-        self.typed_body
-            .callable_expr(expr)
-            .is_some_and(|callable| callable.ret_ty(self.db).is_never(self.db))
+        self.typed_body.callable_expr(expr).is_some_and(|callable| {
+            normalize_ty(
+                self.db,
+                callable.ret_ty(self.db),
+                self.body.scope(),
+                self.assumptions,
+            )
+            .is_never(self.db)
+        })
     }
 
     /// Whether the yield site `expr` yields itself, rather than through the
@@ -1044,15 +1137,23 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         // every scope.
         self.push_drop_scope(false);
         let error = (kind == SumKind::Result).then(|| {
-            SOperand::synthetic(self.emit_expr_with_origin(
+            let error_ty = sum_ty.generic_args(self.db)[0];
+            let error = self.emit_expr_with_origin(
                 origin,
-                sum_ty.generic_args(self.db)[0],
+                error_ty,
                 SExpr::ExtractEnumField {
                     value: SOperand::synthetic(value),
                     variant: VariantIndex(failure),
                     field: FieldIndex(0),
                 },
-            ))
+            );
+            // An error of type `!` ends the path that would carry it out.
+            if normalize_ty(self.db, error_ty, self.body.scope(), self.assumptions)
+                .is_never(self.db)
+            {
+                self.set_synthetic_terminator(self.current, STerminatorKind::Unreachable);
+            }
+            SOperand::synthetic(error)
         });
         let exit_ty = self.instance.normalized_result_ty(self.db);
         let exit = self.emit_expr_with_origin(
@@ -1115,8 +1216,25 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 SExpr::Forward(SOperand::expr(local, expr)),
             );
         }
-        let place = self.try_lower_place(expr).unwrap_or_else(|| {
-            let value = self.lower_expr_inner(expr);
+        let place = self.try_lower_place(expr);
+        self.grant_yield(expr, &shape, kind, place, |this| {
+            this.lower_expr_inner(expr)
+        })
+    }
+
+    /// The `kind` grant `shape` names of `place`, or else of a frame
+    /// temporary holding `value`, what `expr` evaluates to.
+    fn grant_yield(
+        &mut self,
+        expr: ExprId,
+        shape: &Shape<'db>,
+        kind: BorrowKind,
+        place: Option<SPlace<'db>>,
+        value: impl FnOnce(&mut Self) -> SValueId,
+    ) -> SValueId {
+        let origin = SemOrigin::Expr(expr);
+        let place = place.unwrap_or_else(|| {
+            let value = value(self);
             let mutability = match kind {
                 BorrowKind::Mut => Mutability::Mutable,
                 BorrowKind::Ref => Mutability::Immutable,
@@ -1142,32 +1260,105 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         )
     }
 
+    /// Yields the `()` that `expr`, a yield site with no yield site inside,
+    /// leaves at its end: a block ending in a statement, or the path past an
+    /// `if` without `else`. Its shape is an access to `()`, an owned `()`
+    /// being no yield site, so it grants a frame temporary holding `()`, as
+    /// a value leaf does.
+    fn yield_unit(&mut self, expr: ExprId) {
+        let shape = self
+            .typed_body
+            .yield_shape(expr)
+            .expect("a yield site has a shape");
+        let Shape::Access(kind, _) = *shape else {
+            unreachable!("a yield site of `()` is an access to it")
+        };
+        let value = self.grant_yield(expr, shape, kind, None, Self::unit_value);
+        self.yield_value(expr, value);
+    }
+
     /// Lowers `expr`. A projection's yield site yields on its own path, so
-    /// each path's grant has its own resume point.
+    /// each path's grant has its own resume point. A tuple or variant
+    /// constructor yielded takes its elements in order on each path: an
+    /// element an access comes out of is a yield site, and one that branches
+    /// continues the constructor in each branch.
     pub(super) fn lower_expr(&mut self, expr: ExprId) -> SValueId {
         let yield_leaf = self
             .typed_body
             .yield_shape(expr)
             .filter(|_| self.is_yield_leaf(expr));
-        let value = match yield_leaf {
-            Some(shape) => {
-                self.yield_depth += 1;
-                let value = self.lower_yield_leaf(expr, shape.clone());
-                self.yield_depth -= 1;
-                value
+        if let Some(shape) = yield_leaf
+            && self.typed_body.expr_prop(self.db, expr).shape.is_none()
+            && let Some((elems, variant)) = match (shape, expr.data(self.db, self.body)) {
+                (Shape::Tuple(_), Partial::Present(Expr::Tuple(elems))) => {
+                    Some((elems.clone(), None))
+                }
+                (Shape::Sum { variant, .. }, Partial::Present(Expr::Call(_, args)))
+                    if args.len() == 1
+                        && constructed_variant(
+                            self.typed_body.value_path_ref(expr),
+                            self.typed_body.callable_expr(expr),
+                        ) == Some(*variant) =>
+                {
+                    Some((args.iter().map(|arg| arg.expr).collect(), Some(*variant)))
+                }
+                _ => None,
             }
+        {
+            self.continue_compound(Compound {
+                expr,
+                elems,
+                variant,
+                values: Vec::new(),
+            });
+            debug_assert!(
+                self.is_terminated(self.current),
+                "a compound yield ends each of its paths"
+            );
+            return self.alloc_temp(self.expr_ty(expr));
+        }
+        // A `!` expression typed as its context's type ends its block where it
+        // would produce its value, which no path defines. A place of type `!`
+        // is not read: lowering it evaluates what locates it.
+        if yield_leaf.is_none() && self.typed_body.is_never_coerced(expr) {
+            if self.try_lower_place(expr).is_none() {
+                self.lower_expr_inner(expr);
+            }
+            self.set_synthetic_terminator(self.current, STerminatorKind::Unreachable);
+            return self.alloc_temp(self.typed_body.expr_ty(self.db, expr));
+        }
+        let value = match yield_leaf {
+            Some(shape) => self.lower_yield_leaf(expr, shape.clone()),
             None => self.lower_expr_inner(expr),
         };
-        if self.expr_ty(expr).is_never(self.db) && !self.is_terminated(self.current) {
+        let expr_ty = normalize_ty(
+            self.db,
+            self.expr_ty(expr),
+            self.body.scope(),
+            self.assumptions,
+        );
+        if expr_ty.is_never(self.db) && !self.is_terminated(self.current) {
             self.set_synthetic_terminator(self.current, STerminatorKind::Unreachable);
         }
-        if let Some(shape) = yield_leaf
-            && self.yield_depth == 0
-            && !self.is_terminated(self.current)
-        {
+        if yield_leaf.is_some() && !self.is_terminated(self.current) {
+            self.yield_value(expr, value);
+        }
+        value
+    }
+
+    /// Ends the path at `expr`, a yield site of value `value`. An element of
+    /// a compound being lowered passes it to the compound, which takes its
+    /// next element on the path or, with all of them, ends the path with its
+    /// own value; any other site exits with it.
+    fn yield_value(&mut self, expr: ExprId, value: SValueId) {
+        let Some(compound) = self.compounds.pop() else {
             let origin = SemOrigin::Expr(expr);
             let operand = SOperand::expr(value, expr);
-            match shape {
+            match self
+                .typed_body
+                .yield_shape(expr)
+                .expect("a yield site has a shape")
+            {
                 // A sum shape's empty variant skips the `yield` statement's
                 // slide: a variant constructor builds it or not, and any other
                 // site is tested, as `?` tests its operand.
@@ -1186,8 +1377,52 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 }
                 _ => self.exit(origin, Some(operand)),
             }
+            return;
+        };
+        let mut next = compound.clone();
+        let value = self.take_operand(expr, value);
+        next.values.push(SOperand::expr(value, expr));
+        // The elements after it are lowered again on each path, as new code:
+        // what a lowering defines, the locals of the bindings declared in it
+        // among them, is its own, while what the path defined before is
+        // shared, as after a branch.
+        let bindings = self.binding_locals.clone();
+        self.continue_compound(next);
+        self.binding_locals = bindings;
+        self.compounds.push(compound);
+    }
+
+    /// Lowers the elements of `compound` its path has not taken, in order:
+    /// an owned one as an ordinary value, on this path; the next yield site
+    /// ends the path, passing its value to `compound`. With every element,
+    /// builds the compound's value and yields it.
+    fn continue_compound(&mut self, mut compound: Compound) {
+        while let Some(&elem) = compound.elems.get(compound.values.len()) {
+            if self.typed_body.yield_shape(elem).is_some() {
+                self.compounds.push(compound);
+                self.lower_expr(elem);
+                self.compounds.pop();
+                return;
+            }
+            let value = self.lower_expr(elem);
+            if self.is_terminated(self.current) {
+                return;
+            }
+            let value = self.take_operand(elem, value);
+            compound.values.push(SOperand::expr(value, elem));
         }
-        value
+        let ty = self.expr_ty(compound.expr);
+        let fields = compound.values.into_boxed_slice();
+        let built = match compound.variant {
+            Some(variant) => SExpr::EnumMake {
+                enum_ty: ty,
+                variant: VariantIndex(variant),
+                fields,
+            },
+            None => SExpr::AggregateMake { ty, fields },
+        };
+        let built = self.emit_expr_with_origin(SemOrigin::Expr(compound.expr), ty, built);
+        self.yield_value(compound.expr, built);
     }
 
     fn lower_expr_inner(&mut self, expr: ExprId) -> SValueId {
@@ -1452,7 +1687,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 }
                 self.unit_value()
             }
-            Expr::Block(stmts, _) => self.lower_block_expr(stmts),
+            Expr::Block(stmts, _) => self.lower_block_expr(expr, stmts),
             Expr::If(cond, then_expr, else_expr) => {
                 self.lower_if_expr(expr, *cond, *then_expr, *else_expr)
             }
@@ -2001,8 +2236,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             });
         let call_site = self
             .call_sites
-            .get(expr.index())
-            .and_then(|site| site.as_ref())
+            .get(&expr)
             .unwrap_or_else(|| panic!("`unwrap` on a sum shape has no panic callee: {expr:?}"));
         let callee = call_site
             .callee
@@ -2129,8 +2363,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     fn emit_call(&mut self, expr: ExprId, ty: TyId<'db>, mut args: Vec<SOperand>) -> SValueId {
         let call_site = self
             .call_sites
-            .get(expr.index())
-            .and_then(|site| site.as_ref())
+            .get(&expr)
             .unwrap_or_else(|| panic!("call lowering plan missing semantic callee for {expr:?}"));
         let callee = call_site
             .callee
@@ -2578,12 +2811,10 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 Ok(Some(size)) => Some(BigInt::from(size)),
                 Ok(None) | Err(_) => None,
             },
-            ConstIntrinsicKind::StorageSlots if ty.has_param(self.db) || ty.has_var(self.db) => {
-                None
-            }
-            ConstIntrinsicKind::StorageSlots => {
-                storage_slot_span(self.db, ty).ok().map(BigInt::from)
-            }
+            ConstIntrinsicKind::StorageSlots => storage_slot_span(self.db, ty)
+                .ok()
+                .flatten()
+                .map(BigInt::from),
         };
         let Some(size) = size else {
             let caller = self.instance.key(self.db);
@@ -2631,10 +2862,14 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     }
 
     /// A block's scope holds its bindings and its tail's temporaries; its
-    /// value passes to the enclosing scope.
-    fn lower_block_expr(&mut self, stmts: &[StmtId]) -> SValueId {
+    /// value passes to the enclosing scope. A yield site whose tail does not
+    /// yield, a block ending in a statement, yields `()` within its scope.
+    fn lower_block_expr(&mut self, expr: ExprId, stmts: &[StmtId]) -> SValueId {
         self.push_drop_scope(true);
         let value = self.lower_block_stmts(stmts);
+        if self.typed_body.yield_shape(expr).is_some() && !self.is_terminated(self.current) {
+            self.yield_unit(expr);
+        }
         self.pop_drop_scope(Some(value));
         value
     }
@@ -2710,7 +2945,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             }
             Stmt::While(cond, body_expr) => self.lower_loop(Some(*cond), *body_expr),
             Stmt::Loop(body_expr) => self.lower_loop(None, *body_expr),
-            Stmt::For(pat, _, body_expr, _) => self.lower_for(stmt, *pat, *body_expr),
+            Stmt::For(pat, _, body_expr, unroll) => self.lower_for(stmt, *pat, *body_expr, *unroll),
             Stmt::Continue => {
                 let is_reachable = !self.is_terminated(self.current);
                 let scope = self.loop_stack.last_mut().expect("continue outside loop");
@@ -2727,7 +2962,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 self.destroy_scopes_from(drop_depth, None);
                 self.set_terminator(self.current, origin, STerminatorKind::Goto(break_bb));
             }
+            // A `return` ends the body wherever it is written: in a `yield`
+            // statement's operand no slide follows its yield either, and in
+            // a compound yield, such as `Option::Some({ .. })`, its value
+            // yields on its own.
             Stmt::Return(expr) => {
+                let slide = self.slide.take();
+                let compounds = mem::take(&mut self.compounds);
                 let value = expr.map(|expr| self.lower_expr_operand(expr));
                 if !self.is_terminated(self.current) {
                     self.exit(
@@ -2737,13 +2978,21 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                         }),
                     );
                 }
+                self.compounds = compounds;
+                self.slide = slide;
             }
+            // The operand's scope holds its temporaries, and the bindings of
+            // an access block in it, until the session resumes.
             Stmt::Yield(expr) => {
                 let slide = self.new_block();
-                let outer = self.slide.replace(slide);
+                let outer = self.slide.replace((slide, self.drop_scopes.len()));
+                let compounds = mem::take(&mut self.compounds);
+                self.push_drop_scope(true);
                 let _ = self.lower_expr(*expr);
+                self.pop_drop_scope(None);
+                self.compounds = compounds;
                 self.slide = outer;
-                self.current = slide;
+                self.switch_to(slide);
             }
             Stmt::Expr(expr) => {
                 let _ = self.lower_expr(*expr);
@@ -2785,9 +3034,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         let scope = self.loop_stack.pop().expect("loop scope");
 
         self.switch_to(exit_bb);
+        // Nothing reaches the exit of a loop no `break` leaves, which
+        // `switch_to` closed as dead. The loop never leaves the scopes around
+        // it, which hold what they hold through it.
         if cond.is_none() && !scope.has_reachable_break {
-            // Nothing reaches the exit. Close it like a dead `if`/`match` join.
-            self.set_synthetic_terminator(exit_bb, STerminatorKind::Goto(exit_bb));
+            self.hold_scopes(drop_depth, cond_bb, 0);
         }
     }
 
@@ -2847,7 +3098,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// test the state again: a body over copied items may change the base,
     /// and `produce` the producer, so `next` accepts a state that may name no
     /// element by now, and the header tests what it returns.
-    fn lower_for(&mut self, stmt: StmtId, pat: PatId, body_expr: ExprId) {
+    fn lower_for(
+        &mut self,
+        stmt: StmtId,
+        pat: PatId,
+        body_expr: ExprId,
+        unroll_hint: Option<bool>,
+    ) {
         let sites = self
             .for_loop_call_sites
             .get(stmt.index())
@@ -2920,6 +3177,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         let shape = &plan.shape;
         let state = self.alloc_temp(plan.state_ty);
         let header_bb = self.new_block();
+        self.blocks[header_bb.index()].unroll_hint = unroll_hint;
         let body_bb = self.new_block();
         let latch_bb = self.new_block();
         let exit_bb = self.new_block();
@@ -2989,6 +3247,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             // Close it like a dead `if`/`match` join.
             self.set_synthetic_terminator(latch_bb, STerminatorKind::Goto(latch_bb));
         }
+        self.loop_bases.remove(&base_expr);
         self.switch_to(exit_bb);
     }
 
@@ -3028,6 +3287,13 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         self.switch_to(else_bb);
         self.push_drop_scope(false);
         let else_value = else_expr.map(|expr| (expr, self.lower_expr(expr)));
+        // A yield site without `else` yields `()` on the path past it.
+        if else_expr.is_none()
+            && self.typed_body.yield_shape(expr).is_some()
+            && !self.is_terminated(self.current)
+        {
+            self.yield_unit(expr);
+        }
         let else_falls = !self.is_terminated(self.current);
         if else_falls {
             let else_value = match else_value {

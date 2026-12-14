@@ -1,0 +1,64 @@
+use core::functional::Fn
+
+trait Plain {
+    type Out
+}
+
+struct S<const N: usize> {}
+
+impl<const N: usize> Plain for S<N> {
+    type Out = N
+}
+
+fn bound_const<const N: usize, T: Plain<Out = N>>() {}
+
+trait PlainDef<const N: usize> {
+    type Out = N
+}
+
+trait Tag {
+    fn v() -> u8
+}
+
+impl<const N: usize> Tag for N {
+    fn v() -> u8 {
+        1
+    }
+}
+
+fn eff_const<const N: usize>() uses (e: N) {}
+
+fn qual_const<const N: usize>() -> u8 {
+    <N as Tag>::v()
+}
+
+fn body_const<const N: usize>(x: u8) {
+    let _a: N = 1
+    let _b = x as N
+    let _c: (N, u8) = (1, x)
+}
+
+impl<const N: usize> S<N> {
+    const C_N: N = 1
+}
+
+trait ConstHeader<const N: usize> {
+    const D_N: N
+}
+
+enum Opt<T> {
+    None,
+    Some(T),
+}
+
+fn prod_const_bare<const N: usize>(_ (a, b): (N, own u8)) -> u8 {
+    b
+}
+fn prod_const_moded<const N: usize>(_ (a, b): (own N, u8)) -> u8 {
+    b
+}
+
+fn fn_prod_const<const N: usize, F: Fn(N, own u8) -> u8>(_ f: F) {}
+fn fn_prod_const_moded<const N: usize, F: Fn(own N, u8) -> u8>(_ f: F) {}
+fn fn_prod_str<F: Fn(String, own u8) -> u8>(_ f: F) {}
+fn fn_prod_opt<F: Fn(Opt, own u8) -> u8>(_ f: F) {}

@@ -1,0 +1,32 @@
+trait Gate {}
+impl Gate for u8 {}
+
+struct Pair<T: Gate, U> {
+    t: T,
+    u: U,
+}
+
+struct P<T, U: Gate> {
+    t: T,
+    u: U,
+}
+
+struct S {}
+
+trait Family {
+    type F: * -> *
+}
+
+trait Uses<F: * -> *> {}
+
+type Bad = Pair<bool>
+type Ok = Pair<u8>
+type UnsuppliedBound = P<u8>
+
+impl Family for S {
+    type F = Pair<bool>
+}
+
+impl Uses<Pair<bool>> for S {}
+
+fn f<T: Uses<Pair<bool>>>() {}

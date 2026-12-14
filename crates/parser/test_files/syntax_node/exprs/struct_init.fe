@@ -1,3 +1,8 @@
 Struct {x, y}
 Struct {x: 1 + 2}
 Empty {}
+Point {x : n}
+Point {
+    x : 1,
+    y: 2,
+}

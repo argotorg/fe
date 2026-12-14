@@ -43,12 +43,16 @@ fn generate_codegen_string(
 ) -> Result<String, String> {
     match kind {
         CodegenKind::Mir => {
-            let package = build_runtime_package(db, top_mod)
-                .map_err(|e| format!("runtime package lowering: {e}"))?;
+            let package = build_runtime_package(db, top_mod).map_err(|e| {
+                format!(
+                    "runtime package lowering: {}",
+                    codegen::LowerError::from(e).format(db)
+                )
+            })?;
             Ok(format!("{package:#?}"))
         }
         CodegenKind::SonatinaIr => codegen::emit_module_sonatina_ir(db, top_mod)
-            .map_err(|e| format!("Sonatina IR emit: {e}")),
+            .map_err(|e| format!("Sonatina IR emit: {}", e.format(db))),
     }
 }
 

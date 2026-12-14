@@ -1,7 +1,5 @@
 //! This module contains the type definitions for the Fe type system.
 
-use std::fmt;
-
 use crate::{
     hir_def::{
         Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, PathId, Struct,
@@ -20,7 +18,7 @@ use common::{
 use num_bigint::{BigInt, BigUint};
 use num_traits::ToPrimitive;
 use ruint::aliases::U256;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 use smallvec::SmallVec;
 
@@ -28,15 +26,15 @@ use super::{
     adt_def::{AdtDef, Pin, instantiate_adt_field_shape},
     const_ty::{
         ConstCaptureEnv, ConstTyData, ConstTyId, TypePrintMode, UnevaluatedConstPolicy,
-        const_ty_from_sem_const,
+        const_ty_from_sem_const, demand_concrete_array_length,
     },
-    diagnostics::{TraitConstraintDiag, TyDiagCollection},
+    diagnostics::TyDiagCollection,
     effects::{place_effect_provider_param_index_map, rows::RowComponent},
     fold::{TyFoldable, TyFolder},
     normalize::normalize_ty,
     shape::Shape,
     trait_def::{TraitInstId, TraitRefId},
-    trait_resolution::{PredicateListId, WellFormedness},
+    trait_resolution::PredicateListId,
     ty_lower::collect_generic_params,
     unify::{InferenceKey, UnificationTable},
     visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty},
@@ -44,13 +42,8 @@ use super::{
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::PathRes,
-    semantic::int_const,
-    ty::{
-        adt_def::AdtRef,
-        provider::AddressSpace,
-        trait_resolution::{TraitSolveCx, check_ty_wf},
-        ty_error::emit_invalid_ty_error,
-    },
+    semantic::{SemanticDiagnosticId, int_const},
+    ty::{adt_def::AdtRef, provider::AddressSpace, ty_error::emit_invalid_ty_error},
 };
 use crate::hir_def::CallableDef;
 
@@ -66,7 +59,7 @@ pub struct TyId<'db> {
 impl<'db> TyId<'db> {
     /// Returns the kind of the type.
     #[salsa::tracked]
-    pub fn kind(self, db: &'db dyn HirAnalysisDb) -> Kind {
+    pub fn kind(self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         self.data(db).kind(db)
     }
 
@@ -641,6 +634,30 @@ impl<'db> TyId<'db> {
         matches!(self.base_ty(db).data(db), TyData::TyBase(TyBase::Func(_)))
     }
 
+    /// Whether this type or any type nested inside it is a function item type.
+    pub fn contains_func(self, db: &'db dyn HirAnalysisDb) -> bool {
+        struct Finder<'db> {
+            db: &'db dyn HirAnalysisDb,
+            found: bool,
+        }
+        impl<'db> TyVisitor<'db> for Finder<'db> {
+            fn db(&self) -> &'db dyn HirAnalysisDb {
+                self.db
+            }
+
+            fn visit_ty(&mut self, ty: TyId<'db>) {
+                if ty.is_func(self.db) {
+                    self.found = true;
+                } else if !self.found {
+                    walk_ty(self, ty);
+                }
+            }
+        }
+        let mut finder = Finder { db, found: false };
+        self.visit_with(&mut finder);
+        finder.found
+    }
+
     pub fn closure(db: &'db dyn HirAnalysisDb, closure: ClosureTy<'db>) -> Self {
         Self::new(db, TyData::TyBase(TyBase::Closure(closure)))
     }
@@ -756,6 +773,62 @@ impl<'db> TyId<'db> {
         }
 
         inner(db, self, &mut FxHashSet::default())
+    }
+
+    /// Returns `true` if no runtime value of this type can exist.
+    ///
+    /// This uses literal/evaluated array lengths only, never triggering CTFE.
+    /// It normalizes associated field types in the ADT's own scope, which runs
+    /// the trait solver, and the solver asks it of a `Clearable` goal's type;
+    /// a query that reaches itself that way starts from "inhabited", the
+    /// answer a recursive type gets. Post-typecheck queries with concrete
+    /// layouts and scope assumptions should use [`Self::is_uninhabited_in`].
+    #[salsa::tracked(returns(copy), cycle_initial = is_uninhabited_cycle_initial)]
+    pub fn is_uninhabited(self, db: &'db dyn HirAnalysisDb) -> bool {
+        ty_is_uninhabited_impl(db, self, None, PredicateListId::empty_list(db), false)
+    }
+
+    /// Returns `true` if `variant_idx` of this enum type has at least one
+    /// uninhabited field (symbolic array lengths only).
+    pub fn is_enum_variant_uninhabited(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        variant_idx: usize,
+    ) -> bool {
+        ty_is_enum_variant_uninhabited_impl(
+            db,
+            self,
+            variant_idx,
+            None,
+            PredicateListId::empty_list(db),
+            false,
+        )
+    }
+
+    /// Returns `true` if no runtime value of this type can exist in `(scope, assumptions)`,
+    /// normalizing associated types and reducing concrete array lengths. Like
+    /// [`Self::is_uninhabited`], a query that reaches itself starts from
+    /// "inhabited".
+    #[salsa::tracked(returns(copy), cycle_initial = is_uninhabited_in_cycle_initial)]
+    pub fn is_uninhabited_in(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        scope: Option<ScopeId<'db>>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        ty_is_uninhabited_impl(db, self, scope, assumptions, true)
+    }
+
+    /// Returns `true` if `variant_idx` of this enum type has at least one
+    /// uninhabited field in `(scope, assumptions)`.
+    pub fn is_enum_variant_uninhabited_in(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        variant_idx: usize,
+        scope: Option<ScopeId<'db>>,
+        assumptions: PredicateListId<'db>,
+    ) -> bool {
+        ty_is_enum_variant_uninhabited_impl(db, self, variant_idx, scope, assumptions, true)
     }
 
     pub fn is_string(self, db: &dyn HirAnalysisDb) -> bool {
@@ -924,34 +997,10 @@ impl<'db> TyId<'db> {
         emit_invalid_ty_error(db, self, span)
     }
 
-    pub(super) fn emit_wf_diag(
-        self,
-        db: &'db dyn HirAnalysisDb,
-        solve_cx: TraitSolveCx<'db>,
-        assumptions: PredicateListId<'db>,
-        span: DynLazySpan<'db>,
-    ) -> Option<TyDiagCollection<'db>> {
-        if let WellFormedness::IllFormed { goal, subgoal } =
-            check_ty_wf(db, solve_cx.with_assumptions(assumptions), self)
-        {
-            Some(
-                TraitConstraintDiag::TraitBoundNotSat {
-                    span,
-                    primary_goal: goal,
-                    unsat_subgoal: subgoal,
-                    required_by: None,
-                }
-                .into(),
-            )
-        } else {
-            None
-        }
-    }
-
     pub(super) fn ty_var(
         db: &'db dyn HirAnalysisDb,
         sort: TyVarSort,
-        kind: Kind,
+        kind: Kind<'db>,
         key: InferenceKey<'db>,
     ) -> Self {
         Self::new(db, TyData::TyVar(TyVar { sort, kind, key }))
@@ -965,7 +1014,7 @@ impl<'db> TyId<'db> {
     ) -> Self {
         let ty_var = TyVar {
             sort,
-            kind: ty.kind(db).clone(),
+            kind: Kind::Const,
             key,
         };
 
@@ -1192,62 +1241,25 @@ impl<'db> TyId<'db> {
 
     /// Returns the property of the type that can be applied to the `self`.
     pub fn applicable_ty(self, db: &'db dyn HirAnalysisDb) -> Option<ApplicableTyProp<'db>> {
-        let (base, args) = self.decompose_ty_app(db);
-        if let TyData::TyBase(TyBase::Adt(adt_def)) = base.data(db) {
-            let params = adt_def.params(db);
-            if let Some(expected) = params.get(args.len()).copied() {
-                return Some(ApplicableTyProp {
-                    kind: expected.kind(db).clone(),
-                    const_ty: expected.const_ty_ty(db),
-                });
-            }
-
-            return None;
-        }
-
-        let applicable_kind = match self.kind(db) {
-            Kind::Star | Kind::Shape => return None,
-            Kind::Abs(inner) => inner.0.clone(),
-            Kind::Any => Kind::Any,
-        };
-
-        let TyData::TyBase(base) = base.data(db) else {
-            return Some(ApplicableTyProp {
-                kind: applicable_kind,
+        match self.kind(db) {
+            Kind::Star | Kind::Shape | Kind::Const => None,
+            Kind::Abs(inner) => Some(ApplicableTyProp {
+                kind: inner.0.clone(),
                 const_ty: None,
-            });
-        };
-
-        let const_ty = match base {
-            TyBase::Func(func_def) => {
-                let params = func_def.params(db);
-                let param = params.get(args.len()).copied();
-                param.and_then(|ty| ty.const_ty_ty(db))
-            }
-
-            TyBase::Prim(PrimTy::Array) => {
-                if args.len() == 1 {
-                    Some(TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))))
-                } else {
-                    None
-                }
-            }
-
-            TyBase::Prim(PrimTy::String) => {
-                if args.is_empty() {
-                    Some(TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))))
-                } else {
-                    None
-                }
-            }
-
-            _ => None,
-        };
-
-        Some(ApplicableTyProp {
-            kind: applicable_kind,
-            const_ty,
-        })
+            }),
+            Kind::ConstAbs(inner) => Some(ApplicableTyProp {
+                kind: Kind::Const,
+                const_ty: Some(
+                    inner
+                        .0
+                        .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other)),
+                ),
+            }),
+            Kind::Any => Some(ApplicableTyProp {
+                kind: Kind::Any,
+                const_ty: None,
+            }),
+        }
     }
 
     /// Returns the number of fields for tuple types and structs
@@ -1306,10 +1318,206 @@ fn ty_field_types<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Vec<TyId<'d
     }
 }
 
+fn is_uninhabited_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: TyId<'db>,
+) -> bool {
+    false
+}
+
+fn is_uninhabited_in_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: TyId<'db>,
+    _: Option<ScopeId<'db>>,
+    _: PredicateListId<'db>,
+) -> bool {
+    false
+}
+
+fn ty_is_uninhabited_impl<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: Option<ScopeId<'db>>,
+    assumptions: PredicateListId<'db>,
+    eval_const_len: bool,
+) -> bool {
+    UninhabitedCx::new(db, scope, assumptions, eval_const_len)
+        .ty(ty, 0)
+        .0
+}
+
+fn ty_is_enum_variant_uninhabited_impl<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    variant_idx: usize,
+    scope: Option<ScopeId<'db>>,
+    assumptions: PredicateListId<'db>,
+    eval_const_len: bool,
+) -> bool {
+    let mut cx = UninhabitedCx::new(db, scope, assumptions, eval_const_len);
+    let ty = cx.normalize(ty, scope);
+    if let Some(adt_def) = ty.adt_def(db)
+        && matches!(adt_def.adt_ref(db), AdtRef::Enum(_))
+        && ty.generic_args(db).len() == adt_def.params(db).len()
+        && variant_idx < adt_def.fields(db).len()
+    {
+        cx.variant(adt_def, ty.generic_args(db), variant_idx, 0).0
+    } else {
+        false
+    }
+}
+
+/// The search behind [`TyId::is_uninhabited_in`]. A type reached again
+/// while it is being searched, or below the depth cap, counts as inhabited,
+/// so a recursive type is inhabited and an uninhabited answer never depends
+/// on a cut-off; an inhabited answer that does is not memoized.
+struct UninhabitedCx<'db> {
+    db: &'db dyn HirAnalysisDb,
+    scope: Option<ScopeId<'db>>,
+    assumptions: PredicateListId<'db>,
+    eval_const_len: bool,
+    memo: FxHashMap<TyId<'db>, bool>,
+    visiting: FxHashSet<TyId<'db>>,
+}
+
+impl<'db> UninhabitedCx<'db> {
+    const MAX_DEPTH: usize = 128;
+
+    fn new(
+        db: &'db dyn HirAnalysisDb,
+        scope: Option<ScopeId<'db>>,
+        assumptions: PredicateListId<'db>,
+        eval_const_len: bool,
+    ) -> Self {
+        Self {
+            db,
+            scope,
+            assumptions,
+            eval_const_len,
+            memo: FxHashMap::default(),
+            visiting: FxHashSet::default(),
+        }
+    }
+
+    fn normalize(&self, ty: TyId<'db>, scope: Option<ScopeId<'db>>) -> TyId<'db> {
+        match scope {
+            Some(scope) if ty.has_projection(self.db) => {
+                normalize_ty(self.db, ty, scope, self.assumptions)
+            }
+            _ => ty,
+        }
+    }
+
+    /// Whether `ty` is uninhabited, and whether an inhabited answer depends
+    /// on a cycle or the depth cap.
+    fn ty(&mut self, ty: TyId<'db>, depth: usize) -> (bool, bool) {
+        let ty = self.normalize(ty, self.scope);
+        if let Some(&cached) = self.memo.get(&ty) {
+            return (cached, false);
+        }
+        if depth > Self::MAX_DEPTH || !self.visiting.insert(ty) {
+            return (false, true);
+        }
+        let db = self.db;
+        let depth = depth + 1;
+        let (uninhabited, cut) = 'parts: {
+            if ty.is_never(db) {
+                break 'parts (true, false);
+            }
+            if let Some((_, target)) = ty.as_capability(db) {
+                break 'parts self.ty(target, depth);
+            }
+            if ty.is_tuple(db) || ty.as_closure(db).is_some() {
+                break 'parts self.any(ty.field_types(db), depth);
+            }
+            if ty.is_array(db) {
+                let (_, args) = ty.decompose_ty_app(db);
+                let len = if self.eval_const_len {
+                    args.get(1).and_then(|&len_ty| {
+                        demand_concrete_array_length(db, len_ty, len_ty)
+                            .ok()
+                            .flatten()
+                            .and_then(|len| len.to_usize())
+                    })
+                } else {
+                    ty.array_len(db)
+                };
+                break 'parts match args.first() {
+                    Some(&elem) if len.is_some_and(|len| len > 0) => self.ty(elem, depth),
+                    _ => (false, false),
+                };
+            }
+            let Some(adt_def) = ty.adt_def(db) else {
+                break 'parts (false, false);
+            };
+            let args = ty.generic_args(db);
+            if args.len() != adt_def.params(db).len() {
+                break 'parts (false, false);
+            }
+            if matches!(adt_def.adt_ref(db), AdtRef::Struct(_)) {
+                break 'parts self.variant(adt_def, args, 0, depth);
+            }
+            let variants = adt_def.fields(db);
+            if variants.iter().any(|fields| fields.num_types() == 0) {
+                break 'parts (false, false);
+            }
+            let mut cut = false;
+            for (variant_idx, _) in variants.iter().enumerate() {
+                let (uninhabited, variant_cut) = self.variant(adt_def, args, variant_idx, depth);
+                cut |= variant_cut;
+                if !uninhabited {
+                    break 'parts (false, cut);
+                }
+            }
+            (true, false)
+        };
+        self.visiting.remove(&ty);
+        if uninhabited || !cut {
+            self.memo.insert(ty, uninhabited);
+        }
+        (uninhabited, cut)
+    }
+
+    /// Whether some field of `variant_idx` (the fields of a struct) is
+    /// uninhabited.
+    fn variant(
+        &mut self,
+        adt_def: AdtDef<'db>,
+        args: &[TyId<'db>],
+        variant_idx: usize,
+        depth: usize,
+    ) -> (bool, bool) {
+        let field_scope = Some(self.scope.unwrap_or_else(|| adt_def.scope(self.db)));
+        let fields: Vec<_> = (0..adt_def.fields(self.db)[variant_idx].num_types())
+            .map(|field_idx| {
+                self.normalize(
+                    instantiate_adt_field_shape(self.db, adt_def, variant_idx, field_idx, args),
+                    field_scope,
+                )
+            })
+            .collect();
+        self.any(fields, depth)
+    }
+
+    fn any(&mut self, tys: Vec<TyId<'db>>, depth: usize) -> (bool, bool) {
+        let mut cut = false;
+        for ty in tys {
+            let (uninhabited, ty_cut) = self.ty(ty, depth);
+            if uninhabited {
+                return (true, false);
+            }
+            cut |= ty_cut;
+        }
+        (false, cut)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ApplicableTyProp<'db> {
     /// A kind of the applicable type.
-    pub kind: Kind,
+    pub kind: Kind<'db>,
     /// An expected type of const type if the applicable type is a const type.
     pub const_ty: Option<TyId<'db>>,
 }
@@ -1395,6 +1603,58 @@ impl<'db> ClosureTy<'db> {
     }
 }
 
+/// The aborting call that stopped a constant evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ConstAbort<'db> {
+    /// `core::panic()`.
+    Panic,
+    /// `core::panic_code(code)`.
+    PanicCode(U256),
+    /// `core::panic_with_value(value)`, by the value's type.
+    PanicWithValue(TyId<'db>),
+    /// `core::todo()`.
+    Todo,
+    /// `std::evm::revert_empty()`.
+    RevertEmpty,
+}
+
+impl<'db> ConstAbort<'db> {
+    pub(crate) fn headline(self) -> &'static str {
+        match self {
+            Self::RevertEmpty => "revert in const context",
+            Self::Panic | Self::PanicCode(_) | Self::PanicWithValue(_) | Self::Todo => {
+                "panic in const context"
+            }
+        }
+    }
+
+    /// What the aborting call does, as a diagnostic label.
+    pub(crate) fn label(self, db: &'db dyn HirAnalysisDb) -> String {
+        match self {
+            Self::Panic => "panics here".into(),
+            Self::PanicCode(code) => format!("panics with code {code:#x}"),
+            Self::PanicWithValue(ty) => {
+                format!("panics with a value of type `{}`", ty.pretty_print(db))
+            }
+            Self::Todo => "reaches `todo()`".into(),
+            Self::RevertEmpty => "reverts here".into(),
+        }
+    }
+
+    /// What a constant evaluation that stopped here did.
+    pub(crate) fn reason(self, db: &'db dyn HirAnalysisDb) -> String {
+        match self {
+            Self::Panic => "panicked".into(),
+            Self::PanicCode(code) => format!("panicked with code {code:#x}"),
+            Self::PanicWithValue(ty) => {
+                format!("panicked with a value of type `{}`", ty.pretty_print(db))
+            }
+            Self::Todo => "reached `todo()`".into(),
+            Self::RevertEmpty => "reverted".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum InvalidCause<'db> {
     /// Type is not fully applied where it is required.
@@ -1422,7 +1682,7 @@ pub enum InvalidCause<'db> {
 
     /// Kind mismatch between two types.
     KindMismatch {
-        expected: Option<Kind>,
+        expected: Option<Kind<'db>>,
         given: TyId<'db>,
     },
 
@@ -1439,6 +1699,11 @@ pub enum InvalidCause<'db> {
     InvalidConstParamTy,
 
     RecursiveConstParamTy,
+
+    /// Marks a const parameter type that is still unknown during cycle recovery.
+    /// Lowered types can carry this marker in their assumptions. The marker
+    /// itself emits no diagnostic.
+    CycleRecovery,
 
     /// The given type doesn't match the expected const type.
     ConstTyMismatch {
@@ -1488,11 +1753,11 @@ pub enum InvalidCause<'db> {
         message: Option<String>,
     },
 
-    /// `core::panic_code(code)` was reached in const evaluation.
-    ConstEvalPanicked {
+    /// An aborting call was reached in const evaluation.
+    ConstEvalAborted {
         body: Body<'db>,
         expr: ExprId,
-        code: U256,
+        abort: ConstAbort<'db>,
     },
 
     ConstEvalNonConstCall {
@@ -1577,6 +1842,14 @@ pub enum InvalidCause<'db> {
         expr: ExprId,
     },
 
+    /// Evaluation reached a body that fails its semantic analysis, which
+    /// `diagnostic` reports.
+    ConstEvalBodyCheck {
+        body: Body<'db>,
+        expr: ExprId,
+        diagnostic: SemanticDiagnosticId<'db>,
+    },
+
     /// Lowering this type re-entered itself (a `lower_hir_ty` salsa cycle
     /// that converged without resolving). Most cyclic shapes are caught by
     /// dedicated checks (alias cycles, recursive types, cyclic trait
@@ -1587,6 +1860,10 @@ pub enum InvalidCause<'db> {
     /// Normalizing this type needed more nested projections, or larger ones,
     /// than the normalizer allows.
     TypeNormalizationLimit,
+
+    /// A projection resolved through an impl whose definition of it can't be
+    /// normalized within the limits; reported at the impl.
+    DivergentAssocTy,
 
     // TraitConstraintNotSat(PredicateId),
     ParseError,
@@ -1620,8 +1897,8 @@ impl<'db> InvalidCause<'db> {
                 *expr,
                 "assertion failed in const context".to_string(),
             )),
-            InvalidCause::ConstEvalPanicked { body, expr, .. } => {
-                Some((*body, *expr, "panic in const context".to_string()))
+            InvalidCause::ConstEvalAborted { body, expr, abort } => {
+                Some((*body, *expr, abort.headline().to_string()))
             }
             InvalidCause::ConstEvalNonConstCall { body, expr } => Some((
                 *body,
@@ -1700,6 +1977,11 @@ impl<'db> InvalidCause<'db> {
             InvalidCause::ConstEvalRecursiveConst { body, expr } => {
                 Some((*body, *expr, "recursive constant definition".to_string()))
             }
+            InvalidCause::ConstEvalBodyCheck { body, expr, .. } => Some((
+                *body,
+                *expr,
+                "evaluated body fails its analysis".to_string(),
+            )),
             _ => None,
         }
     }
@@ -1710,7 +1992,7 @@ impl InvalidCause<'_> {
         match self {
             InvalidCause::KindMismatch { expected, given } => format!(
                 "KindMismatch {{ expected: {:?}, given: {} }}",
-                expected.clone().map(|k| format!("{k}")),
+                expected.as_ref().map(|k| k.pretty_print(db)),
                 given.pretty_print(db)
             ),
             InvalidCause::ConstTyMismatch { expected, given } => format!(
@@ -1754,6 +2036,7 @@ impl InvalidCause<'_> {
             | InvalidCause::TooManyGenericArgs { .. }
             | InvalidCause::InvalidConstParamTy
             | InvalidCause::RecursiveConstParamTy
+            | InvalidCause::CycleRecovery
             | InvalidCause::ParseError
             | InvalidCause::Other => format!("{self:?}"),
 
@@ -1780,14 +2063,18 @@ impl InvalidCause<'_> {
             InvalidCause::IntLiteralOutOfRange { ty, .. } => {
                 format!("IntLiteralOutOfRange({})", ty.pretty_print(db))
             }
-            InvalidCause::ConstEvalPanicked { code, .. } => format!("ConstEvalPanicked({code:#x})"),
+            InvalidCause::ConstEvalAborted { abort, .. } => {
+                format!("ConstEvalAborted({})", abort.reason(db))
+            }
             InvalidCause::ConstEvalStepLimitExceeded { .. } => "ConstEvalStepLimitExceeded".into(),
             InvalidCause::ConstEvalRecursionLimitExceeded { .. } => {
                 "ConstEvalRecursionLimitExceeded".into()
             }
             InvalidCause::ConstEvalRecursiveConst { .. } => "ConstEvalRecursiveConst".into(),
+            InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
+            InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
         }
     }
 }
@@ -1799,15 +2086,21 @@ fn string_capacity_from_const_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> Option
     const_ty.integer_value(db)?.to_usize()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Kind {
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum Kind<'db> {
     /// Represents star kind, i.e., `*` kind.
     Star,
 
-    /// Represents higher kinded types.
+    /// Represents higher kinded types taking a type argument.
     /// e.g.,
     /// `* -> *`, `(* -> *) -> *` or `* -> (* -> *) -> *`
-    Abs(Box<(Kind, Kind)>),
+    Abs(Box<(Kind<'db>, Kind<'db>)>),
+
+    /// Represents a constructor taking a compile-time constant argument of the
+    /// given normalized type (`None` when the const parameter's own type is
+    /// invalid).
+    /// e.g., `const usize -> *` or `* -> const usize -> *`.
+    ConstAbs(Box<(Option<TyId<'db>>, Kind<'db>)>),
 
     /// `Any` kind is set to the type iff the type is `Invalid`.
     Any,
@@ -1816,39 +2109,134 @@ pub enum Kind {
     /// a list of parameter shapes, each `own T`, `ref T`, `mut T` or a
     /// product of them. Never the kind of a value.
     Shape,
+
+    /// Internal kind of a compile-time constant value or const parameter
+    /// (e.g. `4` or `const N: usize`). Never matches `*`, `shape`, or any
+    /// arrow kind, so type-only positions reject const values automatically.
+    Const,
 }
 
-impl Kind {
-    fn abs(lhs: Kind, rhs: Kind) -> Self {
+fn find_const_where_type_expected<'db>(
+    expected: &Kind<'db>,
+    actual: &Kind<'db>,
+) -> Option<Option<TyId<'db>>> {
+    match (expected, actual) {
+        (Kind::Abs(_), Kind::ConstAbs(act)) => Some(act.0),
+        (Kind::Abs(exp), Kind::Abs(act)) if exp.0.does_match(&act.0) => {
+            find_const_where_type_expected(&exp.1, &act.1)
+        }
+        _ => None,
+    }
+}
+
+impl<'db> Kind<'db> {
+    pub(crate) fn abs(lhs: Kind<'db>, rhs: Kind<'db>) -> Self {
         Kind::Abs(Box::new((lhs, rhs)))
+    }
+
+    pub(crate) fn const_abs(const_ty: Option<TyId<'db>>, rhs: Kind<'db>) -> Self {
+        Kind::ConstAbs(Box::new((const_ty, rhs)))
     }
 
     pub fn does_match(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Star, Self::Star) | (Self::Shape, Self::Shape) => true,
+            (Self::Star, Self::Star) | (Self::Shape, Self::Shape) | (Self::Const, Self::Const) => {
+                true
+            }
             (Self::Abs(a), Self::Abs(b)) => a.0.does_match(&b.0) && a.1.does_match(&b.1),
+            (Self::ConstAbs(a), Self::ConstAbs(b)) => {
+                (a.0.is_none() || b.0.is_none() || a.0 == b.0) && a.1.does_match(&b.1)
+            }
             (Self::Any, _) => true,
             (_, Self::Any) => true,
             _ => false,
         }
     }
-}
 
-impl fmt::Display for Kind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn contains_const_abs(&self) -> bool {
         match self {
-            Self::Star => write!(f, "*"),
-            Self::Abs(inner) => write!(f, "({} -> {})", inner.0, inner.1),
-            Self::Any => write!(f, "Any"),
-            Self::Shape => write!(f, "shape"),
+            Self::Star | Self::Any | Self::Shape | Self::Const => false,
+            Self::Abs(inner) => inner.0.contains_const_abs() || inner.1.contains_const_abs(),
+            Self::ConstAbs(_) => true,
         }
+    }
+
+    fn pretty_print_const_arrow(&self, db: &dyn HirAnalysisDb, wrap_arrow: bool) -> String {
+        match self {
+            Self::Star => "*".to_string(),
+            Self::Shape => "shape".to_string(),
+            Self::Const => "const".to_string(),
+            Self::Any => "_".to_string(),
+            Self::Abs(inner) => {
+                let lhs = inner.0.pretty_print_const_arrow(db, true);
+                let rhs = inner.1.pretty_print_const_arrow(db, false);
+                if wrap_arrow {
+                    format!("({lhs} -> {rhs})")
+                } else {
+                    format!("{lhs} -> {rhs}")
+                }
+            }
+            Self::ConstAbs(inner) => {
+                let ty = match inner.0 {
+                    Some(ty) => ty.pretty_print(db).to_string(),
+                    None => "_".to_string(),
+                };
+                let rhs = inner.1.pretty_print_const_arrow(db, false);
+                if wrap_arrow {
+                    format!("(const {ty} -> {rhs})")
+                } else {
+                    format!("const {ty} -> {rhs}")
+                }
+            }
+        }
+    }
+
+    pub fn pretty_print(&self, db: &dyn HirAnalysisDb) -> String {
+        if self.contains_const_abs() {
+            return self.pretty_print_const_arrow(db, false);
+        }
+        match self {
+            Self::Star => "*".to_string(),
+            Self::Abs(inner) => format!(
+                "({} -> {})",
+                inner.0.pretty_print(db),
+                inner.1.pretty_print(db)
+            ),
+            Self::ConstAbs(_) => unreachable!("handled above"),
+            Self::Any => "Any".to_string(),
+            Self::Shape => "shape".to_string(),
+            Self::Const => "const".to_string(),
+        }
+    }
+
+    /// Plain-language explanation when `actual` takes a const argument where
+    /// `self` expects a type.
+    pub fn const_slot_mismatch_detail(
+        &self,
+        db: &dyn HirAnalysisDb,
+        actual: &Kind<'db>,
+        subject: Option<&str>,
+    ) -> Option<String> {
+        let const_ty = find_const_where_type_expected(self, actual)?;
+        let prefix = match subject {
+            Some(name) => format!("`{name}` "),
+            None => String::new(),
+        };
+        let detail = match const_ty {
+            Some(ty) => format!(
+                "{prefix}takes a const of type `{}` where a type is expected",
+                ty.pretty_print(db)
+            ),
+            None => format!("{prefix}takes a const where a type is expected"),
+        };
+        Some(detail)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct TyVar<'db> {
     pub sort: TyVarSort,
-    pub kind: Kind,
+    pub kind: Kind<'db>,
     pub(super) key: InferenceKey<'db>,
 }
 
@@ -2035,7 +2423,7 @@ pub struct TyParam<'db> {
     pub idx: usize,
     /// Source declaration index, independent of the source/full lowering basis.
     pub(super) declared_index: Option<usize>,
-    pub kind: Kind,
+    pub kind: Kind<'db>,
     variant: Variant,
     pub owner: ScopeId<'db>,
 }
@@ -2097,7 +2485,7 @@ impl<'db> TyParam<'db> {
     pub(super) fn normal_param(
         name: IdentId<'db>,
         idx: usize,
-        kind: Kind,
+        kind: Kind<'db>,
         scope: ScopeId<'db>,
         declared_index: Option<usize>,
     ) -> Self {
@@ -2111,7 +2499,7 @@ impl<'db> TyParam<'db> {
         }
     }
 
-    pub fn trait_self(db: &'db dyn HirAnalysisDb, kind: Kind, scope: ScopeId<'db>) -> Self {
+    pub fn trait_self(db: &'db dyn HirAnalysisDb, kind: Kind<'db>, scope: ScopeId<'db>) -> Self {
         Self {
             name: IdentId::make_self_ty(db),
             idx: 0,
@@ -2163,7 +2551,12 @@ impl<'db> TyParam<'db> {
         }
     }
 
-    pub fn implicit_param(name: IdentId<'db>, idx: usize, kind: Kind, scope: ScopeId<'db>) -> Self {
+    pub fn implicit_param(
+        name: IdentId<'db>,
+        idx: usize,
+        kind: Kind<'db>,
+        scope: ScopeId<'db>,
+    ) -> Self {
         Self {
             name,
             idx,
@@ -2252,7 +2645,7 @@ pub enum ShapeCon {
 }
 
 impl ShapeCon {
-    fn kind(self) -> Kind {
+    fn kind<'db>(self) -> Kind<'db> {
         match self {
             Self::Owned | Self::Access(_) | Self::MaybeMut => Kind::abs(Kind::Star, Kind::Shape),
             Self::Value | Self::Carrier => Kind::abs(Kind::Shape, Kind::Star),
@@ -2505,12 +2898,12 @@ pub fn int_literal_fits_prim(target: Target, prim: PrimTy, value: &BigUint, nega
     })
 }
 
-pub(super) trait HasKind {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind;
+pub(super) trait HasKind<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db>;
 }
 
-impl HasKind for TyData<'_> {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind {
+impl<'db> HasKind<'db> for TyData<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         match self {
             TyData::TyVar(ty_var) => ty_var.kind(db),
             TyData::TyParam(ty_param) => ty_param.kind.clone(),
@@ -2526,10 +2919,14 @@ impl HasKind for TyData<'_> {
                 // `TyId::app` method handles the kind mismatch, so we don't need to verify it again
                 // here.
                 Kind::Abs(inner) => inner.1.clone(),
+                Kind::ConstAbs(inner) => inner.1.clone(),
                 _ => Kind::Any,
             },
 
-            TyData::ConstTy(const_ty) => const_ty.ty(db).kind(db).clone(),
+            TyData::ConstTy(const_ty) => match const_ty.data(db) {
+                ConstTyData::Invalid(_) => Kind::Any,
+                _ => Kind::Const,
+            },
 
             TyData::Never => Kind::Star,
 
@@ -2538,14 +2935,14 @@ impl HasKind for TyData<'_> {
     }
 }
 
-impl HasKind for TyVar<'_> {
-    fn kind(&self, _db: &dyn HirAnalysisDb) -> Kind {
+impl<'db> HasKind<'db> for TyVar<'db> {
+    fn kind(&self, _db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         self.kind.clone()
     }
 }
 
-impl HasKind for TyBase<'_> {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind {
+impl<'db> HasKind<'db> for TyBase<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         match self {
             TyBase::Prim(prim) => prim.kind(db),
             TyBase::Adt(adt) => adt.kind(db),
@@ -2557,38 +2954,48 @@ impl HasKind for TyBase<'_> {
     }
 }
 
-impl HasKind for PrimTy {
-    fn kind(&self, _: &dyn HirAnalysisDb) -> Kind {
+impl<'db> HasKind<'db> for PrimTy {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
         match self {
-            Self::Array => (0..2).fold(Kind::Star, |acc, _| Kind::abs(Kind::Star, acc)),
+            Self::Array => {
+                let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+                Kind::abs(Kind::Star, Kind::const_abs(Some(usize_ty), Kind::Star))
+            }
             Self::Tuple(n) => (0..*n).fold(Kind::Star, |acc, _| Kind::abs(Kind::Star, acc)),
             Self::Ptr(_) => Kind::abs(Kind::Star, Kind::Star),
-            Self::String => Kind::abs(Kind::Star, Kind::Star),
+            Self::String => {
+                let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+                Kind::const_abs(Some(usize_ty), Kind::Star)
+            }
             Self::View | Self::BorrowMut | Self::BorrowRef => Kind::abs(Kind::Star, Kind::Star),
             _ => Kind::Star,
         }
     }
 }
 
-impl HasKind for AdtDef<'_> {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind {
-        let mut kind = Kind::Star;
-        for param in self.params(db).iter().rev() {
-            kind = Kind::abs(param.kind(db).clone(), kind);
-        }
+fn kind_from_params<'db>(db: &'db dyn HirAnalysisDb, params: &[TyId<'db>]) -> Kind<'db> {
+    let mut kind = Kind::Star;
+    for param in params.iter().rev() {
+        kind = if let Some(const_ty) = param.const_ty_ty(db) {
+            let const_ty = (!const_ty.has_invalid(db)).then_some(const_ty);
+            Kind::const_abs(const_ty, kind)
+        } else {
+            Kind::abs(param.kind(db).clone(), kind)
+        };
+    }
 
-        kind
+    kind
+}
+
+impl<'db> HasKind<'db> for AdtDef<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
+        kind_from_params(db, self.params(db))
     }
 }
 
-impl HasKind for CallableDef<'_> {
-    fn kind(&self, db: &dyn HirAnalysisDb) -> Kind {
-        let mut kind = Kind::Star;
-        for param in self.params(db).iter().rev() {
-            kind = Kind::abs(param.kind(db).clone(), kind);
-        }
-
-        kind
+impl<'db> HasKind<'db> for CallableDef<'db> {
+    fn kind(&self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
+        kind_from_params(db, self.params(db))
     }
 }
 
@@ -2607,6 +3014,13 @@ where
     impl<'db> TyVisitor<'db> for TyVarCollector<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.has_var(self.db) {
+                return;
+            }
+            walk_ty(self, ty);
         }
 
         fn visit_var(&mut self, var: &TyVar<'db>) {
@@ -2638,6 +3052,13 @@ where
     impl<'db> TyVisitor<'db> for FreeInferenceKeyCollector<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.has_var(self.db) {
+                return;
+            }
+            walk_ty(self, ty);
         }
 
         fn visit_var(&mut self, var: &TyVar<'db>) {
@@ -2900,5 +3321,111 @@ mod tests {
             Some(Vec::new())
         );
         assert_eq!(u256.as_params_shape(&db), None);
+    }
+
+    #[test]
+    fn const_abs_matching_and_printing() {
+        let db = HirAnalysisTestDb::default();
+        let usize_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+        let bool_ty = TyId::bool(&db);
+
+        let ty_arrow = Kind::abs(Kind::Star, Kind::Star);
+        let const_usize = Kind::const_abs(Some(usize_ty), Kind::Star);
+        let const_bool = Kind::const_abs(Some(bool_ty), Kind::Star);
+        let const_unknown = Kind::const_abs(None, Kind::Star);
+        let fixed_kind = Kind::const_abs(Some(usize_ty), Kind::abs(Kind::Star, Kind::Star));
+        let array_kind = Kind::abs(Kind::Star, Kind::const_abs(Some(usize_ty), Kind::Star));
+        let higher_const = Kind::abs(const_usize.clone(), Kind::Star);
+
+        assert!(!ty_arrow.does_match(&const_usize));
+        assert!(!const_usize.does_match(&ty_arrow));
+        assert!(!ty_arrow.does_match(&const_unknown));
+        assert!(const_usize.does_match(&const_usize));
+        assert!(!const_usize.does_match(&const_bool));
+        assert!(const_usize.does_match(&const_unknown));
+        assert!(const_unknown.does_match(&const_bool));
+        assert!(Kind::Any.does_match(&const_usize));
+        assert!(const_usize.does_match(&Kind::Any));
+
+        assert_eq!(ty_arrow.pretty_print(&db), "(* -> *)");
+        assert_eq!(const_usize.pretty_print(&db), "const usize -> *");
+        assert_eq!(const_bool.pretty_print(&db), "const bool -> *");
+        assert_eq!(const_unknown.pretty_print(&db), "const _ -> *");
+        assert_eq!(fixed_kind.pretty_print(&db), "const usize -> * -> *");
+        assert_eq!(array_kind.pretty_print(&db), "* -> const usize -> *");
+        assert_eq!(higher_const.pretty_print(&db), "(const usize -> *) -> *");
+
+        assert!(!Kind::Star.does_match(&Kind::Const));
+        assert!(!Kind::Const.does_match(&Kind::Star));
+        assert!(Kind::Const.does_match(&Kind::Const));
+        assert!(Kind::Any.does_match(&Kind::Const));
+        assert!(Kind::Const.does_match(&Kind::Any));
+
+        assert_eq!(
+            ty_arrow.const_slot_mismatch_detail(&db, &const_usize, Some("String")),
+            Some("`String` takes a const of type `usize` where a type is expected".to_string())
+        );
+        assert_eq!(
+            Kind::abs(Kind::Star, Kind::abs(Kind::Star, Kind::Star)).const_slot_mismatch_detail(
+                &db,
+                &array_kind,
+                Some("Buf")
+            ),
+            Some("`Buf` takes a const of type `usize` where a type is expected".to_string())
+        );
+        // Contravariant higher-order mismatches do not misstate the polarity.
+        assert_eq!(
+            Kind::abs(ty_arrow.clone(), Kind::Star).const_slot_mismatch_detail(
+                &db,
+                &higher_const,
+                Some("Higher")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn builtin_constructor_kinds_and_applicable_ty() {
+        let db = HirAnalysisTestDb::default();
+        let usize_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+        let u8_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U8)));
+
+        let string = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::String)));
+        assert_eq!(string.kind(&db).pretty_print(&db), "const usize -> *");
+        assert_eq!(
+            string.applicable_ty(&db),
+            Some(ApplicableTyProp {
+                kind: Kind::Const,
+                const_ty: Some(usize_ty),
+            })
+        );
+
+        let array_ctor = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Array)));
+        assert_eq!(
+            array_ctor.kind(&db).pretty_print(&db),
+            "* -> const usize -> *"
+        );
+        assert_eq!(
+            array_ctor.applicable_ty(&db),
+            Some(ApplicableTyProp {
+                kind: Kind::Star,
+                const_ty: None,
+            })
+        );
+
+        let array_u8 = TyId::array(&db, u8_ty);
+        assert_eq!(array_u8.kind(&db).pretty_print(&db), "const usize -> *");
+        assert_eq!(
+            array_u8.applicable_ty(&db),
+            Some(ApplicableTyProp {
+                kind: Kind::Const,
+                const_ty: Some(usize_ty),
+            })
+        );
+
+        let four = TyId::const_ty(&db, ConstTyId::integer(&db, usize_ty, 4usize.into()));
+        assert_eq!(four.kind(&db), &Kind::Const);
+        assert!(!four.is_star_kind(&db));
+        assert_eq!(four.applicable_ty(&db), None);
     }
 }

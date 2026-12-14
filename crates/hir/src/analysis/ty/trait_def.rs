@@ -3,12 +3,13 @@
 use crate::{
     analysis::ty::{
         method_cmp::{compare_impl_method, method_param_correspondence},
+        normalize::normalize_ty,
         trait_lower::{
             ImplSelfKey, collect_trait_impls, complete_impl_trait, complete_selected_impl,
             lower_impl_trait_header,
         },
         trait_resolution::{GoalSatisfiability, PredicateListId, Selection},
-        ty_check::BodyOwner,
+        ty_check::{BodyOwner, diag_depends_on_param_instantiation, infer_body},
     },
     hir_def::{
         Body, Contract, Func, GenericParamOwner, HirIngot, IdentId, ImplTrait, ModeMarker, Trait,
@@ -57,7 +58,7 @@ pub(crate) fn ingot_trait_env<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>
 /// Lowering `type Space = Inner<P>::Space` proves the bounds of `Inner`'s
 /// impl, `P: Pinned`, which looks up this trait's impls again. Consumers lower
 /// the associated types they read, one binding at a time.
-#[salsa::tracked]
+#[salsa::tracked(cycle_initial = impls_for_trait_def_cycle_initial)]
 pub(crate) fn impls_for_trait_def<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
@@ -71,6 +72,15 @@ pub(crate) fn impls_for_trait_def<'db>(
     }
 
     out
+}
+
+fn impls_for_trait_def_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _ingot: Ingot<'db>,
+    _trait_def: Trait<'db>,
+) -> Vec<ImplementorId<'db>> {
+    Vec::new()
 }
 
 /// Different nominal heads cannot unify after freshening or saturation.
@@ -107,34 +117,17 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
-
-    if ty.has_invalid(db) || ty.base_ty(db).is_never(db) {
-        return vec![];
-    }
-
-    let env = ingot_trait_env(db, ingot);
-    let mut implementors = env.impls_for_trait(db, trait_def);
-
-    if is_std_evm_contract_trait_def(db, trait_def) && ty.as_contract(db).is_some() {
-        implementors.extend(contract_virtual_impls(db, ingot).iter().copied());
-    }
-
-    implementors
-        .into_iter()
-        .filter(|implementor| {
-            if !impl_self_ty_may_match(db, implementor.self_ty(db), ty) {
-                return false;
-            }
-            let snapshot = table.snapshot();
-            let instantiated = table.instantiate_with_fresh_vars(*implementor);
-            let impl_ty = table.instantiate_to_term(instantiated.self_ty(db));
-            let ty = table.instantiate_to_term(ty);
-            let unifies = table.unify(impl_ty, ty).is_ok();
-            table.rollback_to(snapshot);
-            unifies
-        })
-        .map(|implementor| complete_impl_trait(db, implementor))
-        .collect()
+    impls_matching(
+        db,
+        ingot,
+        &mut table,
+        ty,
+        ImplHeader::Trait(trait_def),
+        |_, _| true,
+    )
+    .into_iter()
+    .map(|implementor| complete_impl_trait(db, implementor))
+    .collect()
 }
 
 /// Returns all implementors for the given trait inst, searching across a
@@ -144,7 +137,7 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
 /// the caller's current module ingot and can miss impls that live in either:
 /// - the trait's ingot, or
 /// - the implementor type's ingot.
-#[salsa::tracked]
+#[salsa::tracked(cycle_initial = impls_for_trait_in_ingots_cycle_initial)]
 pub(crate) fn impls_for_trait_in_ingots<'db>(
     db: &'db dyn HirAnalysisDb,
     primary: Ingot<'db>,
@@ -163,6 +156,16 @@ pub(crate) fn impls_for_trait_in_ingots<'db>(
         );
     }
     dedup.into_iter().collect()
+}
+
+fn impls_for_trait_in_ingots_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _primary: Ingot<'db>,
+    _secondary: Option<Ingot<'db>>,
+    _trait_: Canonical<TraitInstId<'db>>,
+) -> Vec<ImplementorId<'db>> {
+    Vec::new()
 }
 
 fn is_std_evm_contract_trait_def<'db>(db: &'db dyn HirAnalysisDb, trait_def: Trait<'db>) -> bool {
@@ -477,7 +480,7 @@ enum ImplSelection<'db> {
 }
 
 /// Call sites and method checks select the same implementations repeatedly.
-#[salsa::tracked(returns(copy))]
+#[salsa::tracked(returns(copy), cycle_initial = resolve_trait_impl_instance_cycle_initial)]
 fn resolve_trait_impl_instance_query<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
@@ -497,6 +500,19 @@ fn resolve_trait_impl_instance_query<'db>(
         Selection::Ambiguous(_) => ImplSelection::Ambiguous,
         Selection::NotFound => ImplSelection::NotFound,
     }
+}
+
+/// A selection that needs itself does not hold. Normalizing a goal under the
+/// selection can name a constant of the impl being selected, such as
+/// `T: Gate<Foo<T>::N>` while selecting `Foo<T>: Size`; that constant has no
+/// value until the selection holds without it.
+fn resolve_trait_impl_instance_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _solve_cx: TraitSolveCx<'db>,
+    _inst: TraitInstId<'db>,
+) -> ImplSelection<'db> {
+    ImplSelection::NotFound
 }
 
 /// A selected method retains the proof origin and the nominal trait reference.
@@ -637,37 +653,51 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
-    impls_with_constraint_mode(db, ingot, &mut table, ty, None, assumptions, false)
+    let solve_cx = TraitSolveCx::new(db, ingot.root_mod(db).scope()).with_assumptions(assumptions);
+    impls_matching(
+        db,
+        ingot,
+        &mut table,
+        ty,
+        ImplHeader::SelfTy,
+        |table, inst| {
+            inst.constraints(db).list(db).iter().all(|&constraint| {
+                matches!(
+                    is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, table)),
+                    GoalSatisfiability::Satisfied(_)
+                )
+            })
+        },
+    )
 }
 
-/// Returns implementors of `inst`'s trait that can apply to `inst` and whose
-/// constraints, under `inst`'s arguments, are not known to be unsatisfied.
-pub(crate) fn impls_for_trait_inst_with_possible_constraints<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
-    inst: Canonical<TraitInstId<'db>>,
-    assumptions: PredicateListId<'db>,
-) -> Vec<ImplementorId<'db>> {
-    let mut table = UnificationTable::new(db);
-    let inst = inst.extract_identity(&mut table);
-    let ty = inst.self_ty(db);
-    impls_with_constraint_mode(db, ingot, &mut table, ty, Some(inst), assumptions, true)
+/// What the header of an impl must match besides its self type.
+#[derive(Clone, Copy)]
+enum ImplHeader<'db> {
+    /// Any trait.
+    SelfTy,
+    /// This trait, with any arguments.
+    Trait(Trait<'db>),
 }
 
-fn impls_with_constraint_mode<'db>(
+/// The implementors in `ingot` whose header matches `ty` and `header`, and
+/// that `applies` accepts, given each instantiated in `table`. Every impl
+/// lookup by header is this one: nothing is proved unless `applies` proves it.
+fn impls_matching<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
     table: &mut UnificationTable<'db>,
     ty: TyId<'db>,
-    trait_inst: Option<TraitInstId<'db>>,
-    assumptions: PredicateListId<'db>,
-    allow_needs_confirmation: bool,
+    header: ImplHeader<'db>,
+    mut applies: impl FnMut(&mut UnificationTable<'db>, ImplementorId<'db>) -> bool,
 ) -> Vec<ImplementorId<'db>> {
-    let solve_cx = TraitSolveCx::new(db, ingot.root_mod(db).scope()).with_assumptions(assumptions);
     if ty.has_invalid(db) || ty.base_ty(db).is_never(db) {
         return vec![];
     }
-    let trait_def = trait_inst.map(|inst| inst.def(db));
+    let trait_def = match header {
+        ImplHeader::SelfTy => None,
+        ImplHeader::Trait(trait_def) => Some(trait_def),
+    };
     let env = ingot_trait_env(db, ingot);
     let mut raw_impls = match trait_def {
         Some(trait_def) => env.impls_for_trait(db, trait_def),
@@ -687,51 +717,24 @@ fn impls_with_constraint_mode<'db>(
                 return false;
             }
             let snapshot = table.snapshot();
-
             let inst = table.instantiate_with_fresh_vars(*impl_);
-            let impl_ty = table.instantiate_to_term(inst.self_ty(db));
-            let ty_term = table.instantiate_to_term(ty);
-            // The constraints are checked under the target's arguments too:
-            // `impl<T, R: Read<T>> Read<T> for Buf<R>` needs its `T`.
-            let unifies =
-                table.unify(impl_ty, ty_term).is_ok()
-                    && trait_inst.is_none_or(|target| {
-                        inst.trait_(db).args(db).iter().zip(target.args(db)).all(
-                            |(&impl_arg, &arg)| {
-                                let arg = table.instantiate_to_term(arg);
-                                table.unify(impl_arg, arg).is_ok()
-                            },
-                        )
-                    });
-
-            if unifies {
-                let impl_constraints = inst.constraints(db);
-                if impl_constraints.is_empty(db) {
-                    table.rollback_to(snapshot);
-                    return true;
-                }
-
-                for &constraint in impl_constraints.list(db) {
-                    let constraint = constraint.fold_with(db, table);
-                    let satisfiability = is_goal_satisfiable(db, solve_cx, constraint);
-                    let constraint_holds =
-                        matches!(satisfiability, GoalSatisfiability::Satisfied(_))
-                            || (allow_needs_confirmation
-                                && matches!(
-                                    satisfiability,
-                                    GoalSatisfiability::NeedsConfirmation { .. }
-                                ));
-                    if !constraint_holds {
-                        table.rollback_to(snapshot);
-                        return false;
-                    }
-                }
-            }
-
+            let matches = header_unifies(db, table, inst, ty) && applies(table, inst);
             table.rollback_to(snapshot);
-            unifies
+            matches
         })
         .collect()
+}
+
+/// Unifies the header of `inst`, an instantiated implementor, with `ty`.
+fn header_unifies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    table: &mut UnificationTable<'db>,
+    inst: ImplementorId<'db>,
+    ty: TyId<'db>,
+) -> bool {
+    let impl_ty = table.instantiate_to_term(inst.self_ty(db));
+    let ty = table.instantiate_to_term(ty);
+    table.unify(impl_ty, ty).is_ok()
 }
 
 /// Returns all implementors for the given `ty`.
@@ -743,31 +746,8 @@ pub(crate) fn impls_for_ty<'db>(
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
-
-    if ty.has_invalid(db) || ty.base_ty(db).is_never(db) {
-        return vec![];
-    }
-    let env = ingot_trait_env(db, ingot);
-    let mut raw_impls = env.impls_for_self_key(db, ty.base_ty(db));
-
-    if ty.as_contract(db).is_some() {
-        raw_impls.extend(contract_virtual_impls(db, ingot).iter().copied());
-    }
-
-    raw_impls
+    impls_matching(db, ingot, &mut table, ty, ImplHeader::SelfTy, |_, _| true)
         .into_iter()
-        .filter(|impl_| {
-            let snapshot = table.snapshot();
-
-            let inst = table.instantiate_with_fresh_vars(*impl_);
-            let impl_ty = table.instantiate_to_term(inst.self_ty(db));
-            let ty_term = table.instantiate_to_term(ty);
-            let is_ok = table.unify(impl_ty, ty_term).is_ok();
-
-            table.rollback_to(snapshot);
-
-            is_ok
-        })
         .map(|implementor| complete_impl_trait(db, implementor))
         .collect()
 }
@@ -775,6 +755,15 @@ pub(crate) fn impls_for_ty<'db>(
 /// Returns the selected body, its declared template type, and the checked
 /// substitution over the body's owner. Explicit impl bodies use impl
 /// arguments; inherited defaults use trait arguments.
+///
+/// An inherited default is inferred as the trait checks it, against its
+/// declared type over the trait's parameters, when that check passes. Its
+/// declaration check defers a mismatch with a parameter (`const D: Self::X =
+/// 1`: an integer is no `Self::X`) to each selection. Such a default is
+/// inferred against the declared type as the selection, normalized in its
+/// context, gives it, if that names no parameter and no inference variable:
+/// `u256` where `X = u256`. The body's own types stay over the trait's
+/// parameters, and the substitution instantiates them once.
 pub fn assoc_const_body_template_for_trait_inst<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
@@ -786,11 +775,12 @@ pub fn assoc_const_body_template_for_trait_inst<'db>(
         Selection::Ambiguous(_ambiguous) => return None,
         Selection::NotFound => return None,
     };
-    selected_assoc_const_body_template(db, resolved, const_name)
+    selected_assoc_const_body_template(db, solve_cx, resolved, const_name)
 }
 
 pub(crate) fn selected_assoc_const_body_template<'db>(
     db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
     resolved: ResolvedImplInstance<'db>,
     const_name: IdentId<'db>,
 ) -> Option<(Body<'db>, TyId<'db>, CompleteSubst<'db>)> {
@@ -820,9 +810,34 @@ pub(crate) fn selected_assoc_const_body_template<'db>(
         let inst = resolved.trait_inst();
         let trait_ = inst.def(db);
         let constant = trait_.const_(db, const_name)?;
+        let body = constant.default_body(db)?;
+        let declared = constant.ty(db)?;
+        let owner = BodyOwner::AnonConstBody {
+            body,
+            expected: declared,
+        };
+        let ty = if !(declared.has_param(db) || declared.has_projection(db))
+            || !infer_body(db, owner)
+                .0
+                .iter()
+                .any(|diag| diag_depends_on_param_instantiation(db, diag))
+        {
+            declared
+        } else {
+            let selected = normalize_ty(
+                db,
+                constant.ty_binder(db)?.instantiate(db, inst.args(db)),
+                solve_cx.normalization_scope_for_trait_inst(db, inst),
+                solve_cx.assumptions(),
+            );
+            if selected.has_param(db) || selected.has_var(db) {
+                return None;
+            }
+            selected
+        };
         Some((
-            constant.default_body(db)?,
-            constant.ty(db)?,
+            body,
+            ty,
             CompleteSubst::for_owner(db, trait_.into(), inst.args(db).to_vec()).ok()?,
         ))
     })

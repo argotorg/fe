@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/effect_ptr_calldata_domain.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 func private %calldata_ptr(v0.i256) -> i256 {
     block0:

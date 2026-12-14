@@ -48,6 +48,47 @@ pub(super) fn reified_const_ref_value_for_ty<'db>(
         .expect("runtime constant reification was validated before lowering")
 }
 
+const LARGE_ZERO_AGGREGATE_MIN_LEAVES: usize = 128;
+
+fn sem_const_is_zero_and_count<'db>(
+    db: &'db dyn hir::analysis::HirAnalysisDb,
+    value: SemConstId<'db>,
+) -> Option<usize> {
+    match value.value(db) {
+        SemConstValue::Unit => Some(1),
+        SemConstValue::Scalar { value, .. } => match value {
+            SemConstScalar::Bool(b) => (!*b).then_some(1),
+            SemConstScalar::Int { value } => {
+                (value.sign() == num_bigint::Sign::NoSign).then_some(1)
+            }
+            SemConstScalar::Bytes(bytes) => bytes.iter().all(|b| *b == 0).then_some(bytes.len()),
+        },
+        SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => {
+            let mut total = 0usize;
+            for elem in elems {
+                total = total.saturating_add(sem_const_is_zero_and_count(db, *elem)?);
+            }
+            Some(total)
+        }
+        SemConstValue::Struct { fields, .. } => {
+            let mut total = 0usize;
+            for field in fields {
+                total = total.saturating_add(sem_const_is_zero_and_count(db, *field)?);
+            }
+            Some(total)
+        }
+        SemConstValue::Description(_) | SemConstValue::Enum { .. } => None,
+    }
+}
+
+pub(super) fn sem_const_is_large_zero_aggregate<'db>(
+    db: &'db dyn hir::analysis::HirAnalysisDb,
+    value: SemConstId<'db>,
+) -> bool {
+    sem_const_is_zero_and_count(db, value)
+        .is_some_and(|count| count >= LARGE_ZERO_AGGREGATE_MIN_LEAVES)
+}
+
 pub(super) fn runtime_const_value_class<'db>(
     db: &'db dyn MirDb,
     env: RuntimeTypeEnv<'db>,
@@ -58,7 +99,7 @@ pub(super) fn runtime_const_value_class<'db>(
     if ty == TyId::unit(db) {
         return None;
     }
-    allow_const_ref_storage
+    (allow_const_ref_storage && !sem_const_is_large_zero_aggregate(db, value))
         .then(|| aggregate_const_ref_class(db, env, value))
         .flatten()
         .or_else(|| top_level_class_for_ty_in_env(db, env, ty, AddressSpace::Memory))

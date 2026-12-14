@@ -1,0 +1,164 @@
+enum Color {
+    Red,
+    Blue,
+}
+
+enum Opt<T> {
+    None,
+    Some(T),
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+struct Fixed<const N: usize, T> {
+    x: T,
+}
+
+struct BoolBox<const B: bool> {}
+struct ColorBox<const C: Color> {}
+struct FixedU8<const N: u8> {}
+struct DefConst<T, const N: usize = 4> {
+    data: [T; N],
+}
+struct AllDefConst<const N: usize = 4> {}
+
+struct Wrap<T> {
+    v: T,
+}
+struct Hk1<P: * -> *> {
+    v: P<u8>,
+}
+struct Hk2<P: * -> * -> *> {
+    v: P<u8, u16>,
+}
+struct Higher<H: (* -> *) -> *> {
+    x: H<Opt>,
+}
+struct Wrapper<P: * -> *, A> {
+    v: P<A>,
+}
+struct DefFixed<P: * -> * = Fixed<4>> {
+    v: P<u8>,
+}
+
+trait HasA {
+    type A
+}
+struct One {}
+impl HasA for One {
+    type A = u8
+}
+struct Dep<T: HasA<A = u8>, const N: T::A> {}
+
+trait Fun where Self: * -> * {
+    fn id<A>(_ x: own Self<A>) -> Self<A>
+}
+impl Fun for Opt {
+    fn id<A>(_ x: own Opt<A>) -> Opt<A> {
+        x
+    }
+}
+impl Fun for Pair<u8> {
+    fn id<A>(_ x: own Pair<u8, A>) -> Pair<u8, A> {
+        x
+    }
+}
+impl Fun for Fixed<4> {
+    fn id<A>(_ x: own Fixed<4, A>) -> Fixed<4, A> {
+        x
+    }
+}
+
+trait Fft {
+    type Out: * -> *
+}
+struct OptX {}
+struct FixX {}
+impl Fft for OptX {
+    type Out = Opt
+}
+impl Fft for FixX {
+    type Out = Fixed<4>
+}
+
+type Str = String
+type ConstAl<const N: usize> = String<N>
+type S8 = ConstAl<8>
+type Fix4 = Fixed<4>
+
+type Ok1 = Hk1<Opt>
+type Ok2 = Hk1<Pair<u8>>
+type Ok3 = Hk1<Fixed<4>>
+type Ok4 = Hk1<Fix4>
+type Ok5 = Hk2<Pair>
+type Ok6 = Higher<Hk1>
+type Ok7 = DefFixed
+type Ok8 = BoolBox<true>
+type Ok9 = ColorBox<Color::Red>
+type Ok10 = FixedU8<255>
+type Ok11 = DefConst<u8>
+type Ok12 = DefConst<u8, 8>
+type Ok13 = AllDefConst
+type Ok14 = Dep<One, 7>
+type Ok15 = String<31>
+type Ok16 = [u8; 4]
+
+fn extract1<P: * -> *, A>(_ x: Wrap<P<A>>) -> A {
+    loop {}
+}
+fn extract2<P: * -> * -> *, A, B>(_ x: Wrap<P<A, B>>) -> B {
+    loop {}
+}
+fn get_a<P: * -> *, A>(_ w: own Wrapper<P, A>) -> A {
+    loop {}
+}
+
+fn check_controls(
+    o: Wrap<Opt<u8>>,
+    p: Wrap<Pair<u8, u16>>,
+    f: Wrap<Fixed<4, u8>>,
+    x: u8,
+) -> (u8, u16, u8, u8) {
+    let a = extract1(o)
+    let b = extract2(p)
+    let c = extract1(f)
+    let w = Wrapper { v: Opt::Some(x) }
+    let d = get_a(w)
+    (a, b, c, d)
+}
+
+enum GenColor<X> {
+    Red,
+    Blue,
+}
+
+type ColorOne = GenColor<One>
+
+trait HasGenA {
+    type A
+}
+
+impl HasGenA for One {
+    type A = ColorOne
+}
+
+trait TrGen<T: HasGenA<A = GenColor<T>>> {
+    fn m<const C: T::A>() -> u8
+}
+
+struct GenS1 {}
+impl<T: HasGenA<A = GenColor<T>>> TrGen<T> for GenS1 {
+    fn m<const C: T::A>() -> u8 {
+        1
+    }
+}
+
+struct GenS2 {}
+impl TrGen<One> for GenS2 {
+    fn m<const C: ColorOne>() -> u8 {
+        2
+    }
+}

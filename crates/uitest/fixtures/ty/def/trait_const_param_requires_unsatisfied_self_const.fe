@@ -1,0 +1,11 @@
+// The requirement `[u8; Self::V]: K` is not proven for a type parameter `X`,
+// whatever implementations of `K` exist for particular arrays, so the bound
+// `T<1>` on `S` is reported as unsatisfied. It used to abort the compiler with
+// a `WrongBasis` panic.
+trait K {
+    const V: usize
+}
+
+trait T<const N: usize>: K where [u8; Self::V]: K {}
+
+struct S<X: T<1>> {}

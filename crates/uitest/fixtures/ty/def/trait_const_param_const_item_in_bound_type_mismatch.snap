@@ -1,0 +1,64 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/trait_const_param_const_item_in_bound_type_mismatch.fe
+---
+error[2-0002]: `A` is not found
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:12:52
+   │
+12 │ trait OnTrait<T: H<{ C + 1 }, A = u8>, const M: T::A> {}
+   │                                                    ^ `A` is not found
+
+error[2-0002]: `A` is not found
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:14:54
+   │
+14 │ struct OnStruct<T: H<{ C + 1 }, A = u8>, const M: T::A> {}
+   │                                                      ^ `A` is not found
+
+error[2-0002]: `A` is not found
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:16:50
+   │
+16 │ enum OnEnum<T: H<{ C + 1 }, A = u8>, const M: T::A> {
+   │                                                  ^ `A` is not found
+
+error[2-0002]: `A` is not found
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:20:47
+   │
+20 │ fn on_fn<T: H<{ C + 1 }, A = u8>, const M: T::A>() {}
+   │                                               ^ `A` is not found
+
+error[2-0002]: `A` is not found
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:22:51
+   │
+22 │ type OnAlias<T: H<{ C + 1 }, A = u8>, const M: T::A> = T
+   │                                                   ^ `A` is not found
+
+error[2-0013]: const type mismatch for `H`
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:12:18
+   │
+12 │ trait OnTrait<T: H<{ C + 1 }, A = u8>, const M: T::A> {}
+   │                  ^ expected `usize`, given `u8`
+
+error[2-0013]: const type mismatch for `H`
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:14:20
+   │
+14 │ struct OnStruct<T: H<{ C + 1 }, A = u8>, const M: T::A> {}
+   │                    ^ expected `usize`, given `u8`
+
+error[2-0013]: const type mismatch for `H`
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:16:16
+   │
+16 │ enum OnEnum<T: H<{ C + 1 }, A = u8>, const M: T::A> {
+   │                ^ expected `usize`, given `u8`
+
+error[2-0013]: const type mismatch for `H`
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:20:13
+   │
+20 │ fn on_fn<T: H<{ C + 1 }, A = u8>, const M: T::A>() {}
+   │             ^ expected `usize`, given `u8`
+
+error[2-0013]: const type mismatch for `H`
+   ┌─ trait_const_param_const_item_in_bound_type_mismatch.fe:22:17
+   │
+22 │ type OnAlias<T: H<{ C + 1 }, A = u8>, const M: T::A> = T
+   │                 ^ expected `usize`, given `u8`

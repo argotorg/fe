@@ -1,0 +1,86 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/recursive_const_through_const_fn.fe
+---
+error[3-0073]: recursive constant definition
+  ┌─ recursive_const_through_const_fn.fe:8:23
+  │
+5 │     DIRECT + 1
+  │     ------ this constant requires its own value
+  ·
+8 │ const DIRECT: usize = plus_one()
+  │                       ^^^^^^^^^^ while evaluating this
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_const_fn.fe:14:24
+   │
+11 │     GENERIC + 1
+   │     ------- this constant requires its own value
+   ·
+14 │ const GENERIC: usize = generic<u8>()
+   │                        ^^^^^^^^^^^^^ while evaluating this
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_const_fn.fe:20:27
+   │
+17 │     K + WITH_PARAM
+   │         ---------- this constant requires its own value
+   ·
+20 │ const WITH_PARAM: usize = with_param<1>()
+   │                           ^^^^^^^^^^^^^^^ while evaluating this
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_const_fn.fe:30:28
+   │
+27 │     THROUGH_TWO
+   │     ----------- this constant requires its own value
+   ·
+30 │ const THROUGH_TWO: usize = outer()
+   │                            ^^^^^^^ while evaluating this
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_const_fn.fe:36:22
+   │
+33 │     if b { TAKEN } else { 1 }
+   │            ----- this constant requires its own value
+   ·
+36 │ const TAKEN: usize = taken(true)
+   │                      ^^^^^^^^^^^ while evaluating this
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_const_fn.fe:45:26
+   │
+45 │     const ASSOC: usize = Methods::assoc()
+   │                          ^^^^^^^^^^^^^^^^ while evaluating this
+   ·
+48 │         Methods::ASSOC + 1
+   │         -------------- this constant requires its own value
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_const_fn.fe:52:23
+   │
+42 │         METHOD + 1
+   │         ------ this constant requires its own value
+   ·
+52 │ const METHOD: usize = Methods::method()
+   │                       ^^^^^^^^^^^^^^^^^ while evaluating this
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_const_fn.fe:62:21
+   │
+55 │     PONG + 1
+   │     ---- this constant requires its own value
+   ·
+62 │ const PING: usize = ping()
+   │                     ^^^^^^ while evaluating this
+
+error[3-0073]: recursive constant definition
+   ┌─ recursive_const_through_const_fn.fe:63:21
+   │
+59 │     PING + 1
+   │     ---- this constant requires its own value
+   ·
+63 │ const PONG: usize = pong()
+   │                     ^^^^^^ while evaluating this

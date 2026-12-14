@@ -1,0 +1,1 @@
+Associated type bounds in traits now reject conflicting written kind bounds (`3-0005`), trait bounds whose `Self` kind disagrees with the associated type's kind (`6-0002`), and trait bounds naming an associated `shape` without a mode (`3-0084`), matching generic type parameters and `where` clauses.

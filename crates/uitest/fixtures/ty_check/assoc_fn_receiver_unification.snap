@@ -1,0 +1,28 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/assoc_fn_receiver_unification.fe
+---
+error[8-0000]: type mismatch
+   ┌─ assoc_fn_receiver_unification.fe:47:5
+   │
+47 │     Wrap<T>::tag()
+   │     ^^^^^^^^^^^^^^ expected `u8`, but `U` is given
+
+error[8-0000]: type mismatch
+   ┌─ assoc_fn_receiver_unification.fe:61:5
+   │
+61 │     w.method()
+   │     ^^^^^^^^^^ expected `u8`, but `U` is given
+
+error[8-0000]: type mismatch
+   ┌─ assoc_fn_receiver_unification.fe:75:5
+   │
+75 │     Wrap<T>::get_a()
+   │     ^^^^^^^^^^^^^^^^ expected `u8`, but `U` is given
+
+error[8-0000]: type mismatch
+   ┌─ assoc_fn_receiver_unification.fe:91:19
+   │
+91 │     let _r: u16 = x.method()
+   │                   ^^^^^^^^^^ expected `u16`, but `T` is given

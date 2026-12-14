@@ -15,7 +15,7 @@ use crate::{
                 ConstCanonEnv, ConstCanonMode, canonicalize_ty_for_mode,
                 inherent_const_body_and_impl_args, inherent_const_decl_ty,
             },
-            corelib::resolve_core_trait,
+            corelib::{resolve_core_trait, resolve_lib_func_path, resolve_lib_type_path},
             effects::{
                 place_effect_provider_param_index_map,
                 rows::{RowExpansion, RowKey, RowPath, expand_rows},
@@ -24,6 +24,7 @@ use crate::{
             fold::{TyFoldable, TyFolder},
             method_cmp::{normalize_compare_assoc_consts, normalize_predicate_for_comparison},
             normalize::normalize_ty,
+            provider::registered_root_providers,
             shape::Shape,
             trait_def::{ImplementorOrigin, MethodArgMapError, ResolvedImplInstance, TraitInstId},
             trait_resolution::{
@@ -39,11 +40,12 @@ use crate::{
         },
     },
     core::semantic::{
-        EffectEnvView, EffectRequirement, EffectRequirementKey, ProviderBinding,
+        EffectEnvView, EffectRequirement, EffectRequirementKey, ProviderBinding, RecvArmView,
         effect_resolutions_for_site,
     },
     hir_def::{
-        CallableDef, Const, Func, GenericParamOwner, HirIngot, IdentId, scope_graph::ScopeId,
+        CallableDef, Const, Contract, Func, GenericParamOwner, HirIngot, IdentId,
+        scope_graph::ScopeId,
     },
     span::DynLazySpan,
 };
@@ -502,6 +504,147 @@ pub fn core_method_callee_key<'db>(
         .unwrap_or_else(|| panic!("{trait_path:?} declares {name}"));
     let trait_inst = TraitInstId::new_simple(db, trait_def, args);
     generated_callee_key(db, scope, assumptions, func, Some(trait_inst), &[])
+}
+
+/// Why the compiler cannot make a call the source does not spell out.
+#[derive(Clone, Debug)]
+pub enum GeneratedCallError<'db> {
+    /// A `core` or `std` item the call needs is missing, by its path.
+    MissingItem(&'static str),
+    /// The trait has no method of this name.
+    MissingMethod(&'static str),
+    /// A contract's recv arm has no root provider to reach its host through.
+    NoRootProvider(Contract<'db>),
+    /// The callee cannot be instantiated for the call.
+    Callee {
+        func: Func<'db>,
+        error: Box<MethodArgMapError<'db>>,
+    },
+}
+
+/// The instance a compiler-generated call of `inst`'s `method`, with its own
+/// generic arguments `own_args`, reaches from `scope`, where nothing is
+/// assumed, as at a contract's entry.
+pub fn trait_method_callee_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    inst: TraitInstId<'db>,
+    method: &'static str,
+    own_args: &[TyId<'db>],
+) -> Result<SemanticInstanceKey<'db>, GeneratedCallError<'db>> {
+    let func = inst
+        .def(db)
+        .method_defs(db)
+        .get(&IdentId::new(db, method.to_string()))
+        .copied()
+        .ok_or(GeneratedCallError::MissingMethod(method))?;
+    generated_callee_key(
+        db,
+        scope,
+        PredicateListId::empty_list(db),
+        func,
+        Some(inst),
+        own_args,
+    )
+    .map_err(|error| GeneratedCallError::Callee {
+        func,
+        error: Box::new(error),
+    })
+}
+
+/// The type at `path` in `core` or `std`.
+fn lib_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    path: &'static str,
+) -> Result<TyId<'db>, GeneratedCallError<'db>> {
+    resolve_lib_type_path(db, scope, path).ok_or(GeneratedCallError::MissingItem(path))
+}
+
+/// The `Decode::decode_from_bounded` a contract's init decodes its arguments
+/// with, from the init code's tail via `std::evm::CodeArgs`; `None` for an
+/// init without arguments.
+pub fn contract_init_decode_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    contract: Contract<'db>,
+) -> Result<Option<SemanticInstanceKey<'db>>, GeneratedCallError<'db>> {
+    let args = contract.init_args_ty(db);
+    if args == TyId::unit(db) {
+        return Ok(None);
+    }
+    let scope = contract.scope();
+    let decode = resolve_core_trait(db, scope, &["abi", "Decode"])
+        .ok_or(GeneratedCallError::MissingItem("core::abi::Decode"))?;
+    let inst = TraitInstId::new_simple(db, decode, vec![args, lib_ty(db, scope, "std::abi::Sol")?]);
+    let input = lib_ty(db, scope, "std::evm::CodeArgs")?;
+    trait_method_callee_key(db, scope, inst, "decode_from_bounded", &[input]).map(Some)
+}
+
+/// The type a contract's recv `arm` reaches its host through: its first
+/// registered root provider.
+pub fn recv_arm_host_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arm: RecvArmView<'db>,
+) -> Result<TyId<'db>, GeneratedCallError<'db>> {
+    let contract = arm.contract(db);
+    let site = EffectParamSite::ContractRecvArm {
+        contract,
+        recv_idx: arm.recv(db).recv_idx(db),
+        arm_idx: arm.arm_idx(db),
+    };
+    registered_root_providers(db, site)
+        .first()
+        .map(|registration| registration.provider_ty)
+        .ok_or(GeneratedCallError::NoRootProvider(contract))
+}
+
+/// The `ContractHost::return_value` a contract's recv `arm` returns its
+/// result through, which encodes it; `None` for an arm without a result.
+pub fn recv_arm_return_value_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arm: RecvArmView<'db>,
+) -> Result<Option<SemanticInstanceKey<'db>>, GeneratedCallError<'db>> {
+    let scope = arm.contract(db).scope();
+    let abi = lib_ty(db, scope, "std::abi::Sol")?;
+    let Some(ret_ty) = arm.abi_info(db, abi).ret_ty else {
+        return Ok(None);
+    };
+    let host = resolve_core_trait(db, scope, &["contracts", "ContractHost"]).ok_or(
+        GeneratedCallError::MissingItem("core::contracts::ContractHost"),
+    )?;
+    let inst = TraitInstId::new_simple(db, host, vec![recv_arm_host_ty(db, arm)?]);
+    trait_method_callee_key(db, scope, inst, "return_value", &[abi, ret_ty]).map(Some)
+}
+
+/// The `core::contracts::decode_runtime_args` a contract's recv `arm`
+/// decodes its message's fields with, which runs the message's
+/// `Decode::decode_payload`; `None` for an arm without arguments.
+pub fn recv_arm_decode_args_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arm: RecvArmView<'db>,
+) -> Result<Option<SemanticInstanceKey<'db>>, GeneratedCallError<'db>> {
+    let scope = arm.contract(db).scope();
+    let abi = lib_ty(db, scope, "std::abi::Sol")?;
+    let args = arm.abi_info(db, abi).args_ty;
+    if args == TyId::unit(db) {
+        return Ok(None);
+    }
+    let path = "core::contracts::decode_runtime_args";
+    let func =
+        resolve_lib_func_path(db, scope, path).ok_or(GeneratedCallError::MissingItem(path))?;
+    generated_callee_key(
+        db,
+        scope,
+        PredicateListId::empty_list(db),
+        func,
+        None,
+        &[recv_arm_host_ty(db, arm)?, abi, args],
+    )
+    .map(Some)
+    .map_err(|error| GeneratedCallError::Callee {
+        func,
+        error: Box::new(error),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

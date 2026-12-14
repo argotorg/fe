@@ -129,7 +129,12 @@ pub fn compile_fe_sonatina_bytecode(
             OptLevel::O2,
             Some(&contract_name_owned),
         )
-        .map_err(|err| format!("fe/sonatina emit error for {name_owned}: {err}"))?;
+        .map_err(|err| {
+            format!(
+                "fe/sonatina emit error for {name_owned}: {}",
+                err.format(db)
+            )
+        })?;
         map.remove(&contract_name_owned)
             .map(|bc| FeSonatinaBytecode {
                 deploy: bc.deploy,

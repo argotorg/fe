@@ -1,0 +1,1 @@
+Trait reference lowering now checks that `Self` matches the trait's declared `Self` kind, preventing compiler panics on ill-kinded qualified paths, bounds, and `impl` headers and reporting `2-0012` or `6-0002` instead.

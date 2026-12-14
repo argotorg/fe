@@ -13,7 +13,7 @@ use super::{
         ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext,
         UnevaluatedConstPolicy, const_ty_from_sem_const,
     },
-    generic_defaults::DefaultApplication,
+    generic_defaults::{DefaultApplication, GenericArgError},
     normalize::normalize_ty,
     provider::AddressSpace,
     shape::lower_shape_list,
@@ -25,6 +25,7 @@ use super::{
         },
     },
     ty_def::{InvalidCause, Kind, TyData, TyId, TyParam},
+    visitor::TyVisitor,
 };
 use crate::analysis::name_resolution::{
     NameDomain, NameResKind, PathRes, TypePosition, path_resolver::PathResolutionResult,
@@ -82,6 +83,9 @@ fn lower_hir_ty_impl<'db>(
             let tuple = TyId::tuple(db, len);
             elems.iter().enumerate().fold(tuple, |acc, (idx, &elem)| {
                 let elem_ty = lower_child(elem, idx);
+                if elem_ty.is_const_ty(db) {
+                    return TyId::invalid(db, InvalidCause::NormalTypeExpected { given: elem_ty });
+                }
                 if !elem_ty.is_star_kind(db) {
                     return TyId::invalid(db, InvalidCause::NotFullyApplied);
                 }
@@ -109,21 +113,28 @@ fn lower_hir_ty_impl<'db>(
     }
 }
 
-/// Lowers `ty` as [`lower_hir_ty`] or [`lower_hir_ty_deferred`] does, as
-/// `const_bodies` says, and returns every path segment the lowering resolved,
-/// with its resolution: the segments of the paths written in `ty`, including
-/// generic arguments and qualified types, at every prefix. Aliases and
-/// associated types are lowered by their own queries, so the paths written in
-/// their declarations are not included.
+/// Lowers `ty`, written at `position`, as [`lower_hir_ty`] or
+/// [`lower_hir_ty_deferred`] does, as `const_bodies` says, or as a type
+/// argument is lowered (`lower_type_arg`), and returns every path segment the
+/// lowering resolved, with its resolution: the segments of the paths written
+/// in `ty`, including generic arguments and qualified types, at every prefix.
+/// Aliases and associated types are lowered by their own queries, so the paths
+/// written in their declarations are not included.
 pub(crate) fn lower_hir_ty_with_resolutions<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    position: TypePosition,
     const_bodies: ConstBodyLowering,
 ) -> (TyId<'db>, Vec<(PathId<'db>, PathRes<'db>)>) {
     let lowering_cx = LoweringContext::for_const_bodies(const_bodies).recording_resolutions();
-    let lowered = lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx);
+    let lowered = match position {
+        TypePosition::Type => lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx),
+        TypePosition::GenericArg => {
+            lower_type_arg(db, Partial::Present(ty), scope, assumptions, &lowering_cx)
+        }
+    };
     (lowered, lowering_cx.into_resolutions())
 }
 
@@ -354,7 +365,7 @@ pub(crate) fn lower_const_body_path<'db>(
                     ConstTyId::invalid(db, InvalidCause::Other)
                 }
             }
-            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty)) => match ty.data(db) {
+            Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => match ty.data(db) {
                 TyData::ConstTy(const_ty) => *const_ty,
                 _ => return None,
             },
@@ -411,7 +422,7 @@ pub(crate) fn lower_type_position_path<'db>(
         lowering_cx,
     )?;
     Ok(match res {
-        PathRes::Ty(ty) | PathRes::TyAlias(_, ty) | PathRes::Func(ty) => ty,
+        PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) | PathRes::Func(ty) => ty,
         PathRes::Const(const_def, ty) => {
             if let Some(body) = const_def.body(db).to_opt() {
                 let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
@@ -780,9 +791,16 @@ fn evaluate_params_precursor_cycle_initial<'db>(
     _: salsa::Id,
     set: GenericParamTypeSet<'db>,
 ) -> Vec<TyId<'db>> {
+    // Preserve parameter identities so substitutions can match their slots.
+    // A const parameter keeps its slot while its declared type is unknown.
     set.params_precursor(db)
         .iter()
-        .map(|_| TyId::invalid(db, InvalidCause::Other))
+        .enumerate()
+        .map(|(i, p)| {
+            p.evaluate_with(db, set.scope(db), i, set.offset_to_explicit(db), || {
+                TyId::invalid(db, InvalidCause::CycleRecovery)
+            })
+        })
         .collect()
 }
 
@@ -804,12 +822,18 @@ impl<'db> TyAlias<'db> {
         self.param_set.params(db)
     }
 
+    /// Instantiates the alias with `args` and the defaults of the parameters
+    /// after them. `missing` gives the argument of each parameter left
+    /// without one, if it can; otherwise the alias is unbound. Returns the
+    /// type and, unless it is invalid for want of them, the arguments of all
+    /// the alias's parameters, which its parameters' bounds are stated on.
     pub(crate) fn instantiate(
         &self,
         db: &'db dyn HirAnalysisDb,
         args: &[TyId<'db>],
         lowering_cx: &LoweringContext<'db>,
-    ) -> TyId<'db> {
+        mut missing: impl FnMut(TyId<'db>) -> Option<TyId<'db>>,
+    ) -> (TyId<'db>, Option<Vec<TyId<'db>>>) {
         let expected = self.param_set.explicit_param_count(db);
         debug_assert!(
             args.len() <= expected,
@@ -823,20 +847,20 @@ impl<'db> TyAlias<'db> {
                 args,
                 DefaultApplication::StructuralMetadata(lowering_cx),
             )
-            .map_err(|error| error.cause)
-            .and_then(|args| {
-                if args.len() < expected {
-                    Err(InvalidCause::UnboundTypeAliasParam {
+            .map_err(GenericArgError::into_application_cause)
+            .and_then(|mut args| {
+                let n_given_args = args.len();
+                for &param in &self.params(db)[n_given_args..expected] {
+                    args.push(missing(param).ok_or(InvalidCause::UnboundTypeAliasParam {
                         alias: self.alias,
-                        n_given_args: args.len(),
-                    })
-                } else {
-                    Ok(args)
+                        n_given_args,
+                    })?);
                 }
+                Ok(args)
             });
         match completed {
-            Ok(args) => self.alias_to.instantiate(db, &args),
-            Err(cause) => TyId::invalid(db, cause),
+            Ok(args) => (self.alias_to.instantiate(db, &args), Some(args)),
+            Err(cause) => (TyId::invalid(db, cause), None),
         }
     }
 }
@@ -851,27 +875,9 @@ pub(crate) fn lower_generic_arg_list<'db>(
     args.data(db)
         .iter()
         .map(|arg| match arg {
-            // Generic args are syntactically ambiguous: `String<N>` may parse `N` as a type
-            // even when `String` expects a const generic arg, so a path is lowered as the
-            // constant it names, if it names one.
-            GenericArg::Type(ty_arg) => match ty_arg.ty.to_opt().map(|ty| (ty, ty.data(db))) {
-                Some((_, HirTyKind::Path(path))) => lower_path_impl(
-                    db,
-                    scope,
-                    *path,
-                    assumptions,
-                    TypePosition::GenericArg,
-                    lowering_cx,
-                ),
-                // A tuple whose parts carry modes or name a shape is a
-                // parameter list, a shape: `Fn<(own A, B)>`.
-                Some((ty, HirTyKind::Tuple(_)))
-                    if let Some(list) = lower_shape_list(db, ty, scope, assumptions) =>
-                {
-                    list
-                }
-                _ => lower_opt_hir_ty_impl(db, ty_arg.ty, scope, assumptions, lowering_cx),
-            },
+            GenericArg::Type(ty_arg) => {
+                lower_type_arg(db, ty_arg.ty, scope, assumptions, lowering_cx)
+            }
             GenericArg::Mode(_) => TyId::invalid(db, InvalidCause::ModeArgNotShape),
             // A call infers `_` itself, and nothing else takes it.
             GenericArg::Infer => TyId::invalid(db, InvalidCause::InferArgOutsideCall),
@@ -884,6 +890,37 @@ pub(crate) fn lower_generic_arg_list<'db>(
             GenericArg::AssocType(_) => TyId::invalid(db, InvalidCause::AssocBindingNotOnTrait),
         })
         .collect()
+}
+
+/// Lowers the type written as a type argument. Generic args are syntactically
+/// ambiguous: `String<N>` may parse `N` as a type even when `String` expects
+/// a const generic arg, so a path is lowered as the constant it names, if it
+/// names one.
+fn lower_type_arg<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: Partial<HirTyId<'db>>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> TyId<'db> {
+    match ty.to_opt().map(|ty| (ty, ty.data(db))) {
+        Some((_, HirTyKind::Path(path))) => lower_path_impl(
+            db,
+            scope,
+            *path,
+            assumptions,
+            TypePosition::GenericArg,
+            lowering_cx,
+        ),
+        // A tuple whose parts carry modes or name a shape is a parameter
+        // list, a shape: `Fn<(own A, B)>`.
+        Some((ty, HirTyKind::Tuple(_)))
+            if let Some(list) = lower_shape_list(db, ty, scope, assumptions, lowering_cx) =>
+        {
+            list
+        }
+        _ => lower_opt_hir_ty_impl(db, ty, scope, assumptions, lowering_cx),
+    }
 }
 
 #[salsa::interned]
@@ -1516,7 +1553,7 @@ impl<'db> GenericParamCollector<'db> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub struct TyParamPrecursor<'db> {
     name: Partial<IdentId<'db>>,
-    kind: Option<Kind>,
+    kind: Option<Kind<'db>>,
     variant: Variant<'db>,
     default_hir_ty: Option<HirTyId<'db>>, // Only used for type params
     default_hir_const: Option<Body<'db>>, // Only used for const params
@@ -1537,6 +1574,21 @@ impl<'db> TyParamPrecursor<'db> {
         scope: ScopeId<'db>,
         lowered_idx: usize,
         explicit_offset: usize,
+    ) -> TyId<'db> {
+        self.evaluate_with(db, scope, lowered_idx, explicit_offset, || {
+            self.declared_const_ty(db, scope)
+                .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other))
+        })
+    }
+
+    /// The parameter, with `const_ty` giving the type of a const parameter.
+    fn evaluate_with(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        scope: ScopeId<'db>,
+        lowered_idx: usize,
+        explicit_offset: usize,
+        const_ty: impl FnOnce() -> TyId<'db>,
     ) -> TyId<'db> {
         let Partial::Present(name) = self.name else {
             return TyId::invalid(db, InvalidCause::Other);
@@ -1571,9 +1623,7 @@ impl<'db> TyParamPrecursor<'db> {
                     scope,
                     lowered_idx.checked_sub(explicit_offset),
                 );
-                let ty = self
-                    .declared_const_ty(db, scope)
-                    .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other));
+                let ty = non_recursive_const_param_ty(db, &param, const_ty());
                 let const_ty = ConstTyId::new(db, ConstTyData::TyParam(param, ty));
                 TyId::new(db, TyData::ConstTy(const_ty))
             }
@@ -1583,7 +1633,7 @@ impl<'db> TyParamPrecursor<'db> {
 
     fn ty_param(
         name: Partial<IdentId<'db>>,
-        kind: Option<Kind>,
+        kind: Option<Kind<'db>>,
         default_hir_ty: Option<HirTyId<'db>>,
     ) -> Self {
         Self {
@@ -1619,7 +1669,7 @@ impl<'db> TyParamPrecursor<'db> {
         }
     }
 
-    fn trait_self(db: &'db dyn HirAnalysisDb, kind: Option<Kind>) -> Self {
+    fn trait_self(db: &'db dyn HirAnalysisDb, kind: Option<Kind<'db>>) -> Self {
         let name = Partial::Present(IdentId::make_self_ty(db));
         Self {
             name,
@@ -1651,7 +1701,47 @@ impl<'db> TyParamPrecursor<'db> {
     }
 }
 
-pub(super) fn lower_kind(kind: &HirKindBound) -> Kind {
+/// `ty` as the declared type of the const parameter `param`, or an error if
+/// it names `param` itself or a const parameter whose type is that error.
+/// Such a type has no finite value: in `trait Tr<const N: Self::A>`, `N` has
+/// the type `<Self as Tr<N>>::A`, in which `N` again has that type, so
+/// evaluating the parameter list would not settle. The error settles it and
+/// is reported at the written type.
+fn non_recursive_const_param_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    param: &TyParam<'db>,
+    ty: TyId<'db>,
+) -> TyId<'db> {
+    struct Recursive<'a, 'db> {
+        db: &'db dyn HirAnalysisDb,
+        param: &'a TyParam<'db>,
+        found: bool,
+    }
+    impl<'db> TyVisitor<'db> for Recursive<'_, 'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_const_param(&mut self, param: &TyParam<'db>, _: TyId<'db>) {
+            self.found |= param == self.param;
+        }
+        fn visit_invalid(&mut self, cause: &InvalidCause<'db>) {
+            self.found |= matches!(cause, InvalidCause::RecursiveConstParamTy);
+        }
+    }
+    let mut visitor = Recursive {
+        db,
+        param,
+        found: false,
+    };
+    visitor.visit_ty(ty);
+    if visitor.found {
+        TyId::invalid(db, InvalidCause::RecursiveConstParamTy)
+    } else {
+        ty
+    }
+}
+
+pub(super) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
     match kind {
         HirKindBound::Mono => Kind::Star,
         HirKindBound::Shape => Kind::Shape,
@@ -1672,7 +1762,7 @@ pub(super) fn lower_kind(kind: &HirKindBound) -> Kind {
 
 /// Helper for extracting a lowered kind from a slice of HIR `TypeBound`s.
 /// Returns the first kind bound if present.
-pub(crate) fn lower_kind_in_bounds<'db>(bounds: &[TypeBound<'db>]) -> Option<Kind> {
+pub(crate) fn lower_kind_in_bounds<'db>(bounds: &[TypeBound<'db>]) -> Option<Kind<'db>> {
     for bound in bounds {
         if let TypeBound::Kind(Partial::Present(k)) = bound {
             return Some(lower_kind(k));

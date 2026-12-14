@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/trait_const_param_requires_unsatisfied_self_const.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_const_param_requires_unsatisfied_self_const.fe:11:13
+   │
+11 │ struct S<X: T<1>> {}
+   │             ^^^^ `[u8; X::V]` doesn't implement `K`

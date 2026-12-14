@@ -1,0 +1,28 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/partial_application_bounds.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ partial_application_bounds.fe:22:12
+   │
+22 │ type Bad = Pair<bool>
+   │            ^^^^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ partial_application_bounds.fe:27:14
+   │
+27 │     type F = Pair<bool>
+   │              ^^^^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ partial_application_bounds.fe:30:11
+   │
+30 │ impl Uses<Pair<bool>> for S {}
+   │           ^^^^^^^^^^ `bool` doesn't implement `Gate`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ partial_application_bounds.fe:32:14
+   │
+32 │ fn f<T: Uses<Pair<bool>>>() {}
+   │              ^^^^^^^^^^ `bool` doesn't implement `Gate`

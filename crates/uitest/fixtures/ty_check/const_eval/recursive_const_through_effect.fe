@@ -1,0 +1,38 @@
+// The same recursion through a const fn with an effect, whose call sites are
+// refined from its provisional body before it is admitted, and through the
+// effect's provider.
+trait Size {
+    const fn size(ref self) -> usize
+}
+
+struct One {}
+
+impl Size for One {
+    const fn size(ref self) -> usize {
+        1
+    }
+}
+
+const fn with_effect() -> usize uses (s: Size) {
+    s.size() + WITH_EFFECT
+}
+
+const WITH_EFFECT: usize = with (Size = One {}) {
+    with_effect()
+}
+
+struct Named {}
+
+impl Size for Named {
+    const fn size(ref self) -> usize {
+        THROUGH_PROVIDER + 1
+    }
+}
+
+const fn provided() -> usize uses (s: Size) {
+    s.size()
+}
+
+const THROUGH_PROVIDER: usize = with (Size = Named {}) {
+    provided()
+}

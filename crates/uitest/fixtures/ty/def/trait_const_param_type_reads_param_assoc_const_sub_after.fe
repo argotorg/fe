@@ -1,0 +1,28 @@
+// A trait whose const parameter is typed by an associated constant of its
+// type parameter, with a supertrait use of it written after it, and a struct
+// that names it. The result does not depend on the order of the items.
+trait K {
+    const V: usize
+}
+
+struct Arr<const X: usize> {}
+
+trait HasA {
+    type A
+}
+
+impl<const X: usize> HasA for Arr<X> {
+    type A = u8
+}
+
+struct One {}
+
+impl K for One {
+    const V: usize = 1
+}
+
+trait Tr<T, const N: <Arr<T::V> as HasA>::A> where T: K {}
+
+trait Sub: Tr<One, 1> {}
+
+struct Use<X: Tr<One, 1>> {}

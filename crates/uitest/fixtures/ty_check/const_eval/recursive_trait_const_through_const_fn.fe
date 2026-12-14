@@ -1,0 +1,14 @@
+// A trait impl constant that recurses through a const fn.
+trait Count {
+    const C: usize
+}
+
+struct S {}
+
+impl Count for S {
+    const C: usize = count()
+}
+
+const fn count() -> usize {
+    S::C + 1
+}

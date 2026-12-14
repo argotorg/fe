@@ -1,0 +1,208 @@
+#![cfg(target_family = "unix")]
+/// Host signal queues on Unix targets.
+///
+/// `Signals` is a capability of the native root effect, `std::native::Host`:
+/// a function that creates a `SignalQueue` declares `uses (sig: mut Signals)`.
+/// A `SignalQueue` blocks (on Linux) or ignores (on macOS) the watched signals
+/// from taking their default actions and queues them on a descriptor that
+/// implements `std::net::Pollable`. Destroying the queue drains pending
+/// signals it owns and restores the prior mask or dispositions; queues
+/// watching disjoint signals may drop in any order, while queues overlapping on
+/// the same signal should drop in LIFO order.
+use core::{MemBuffer, MemSlice, MemVec, Option, Result}
+use core::ops::Eq
+use super::io::{Display, Error}
+use super::native::{Host, HostCapabilitySeal}
+use super::net::Pollable
+use super::sys
+
+/// Receiving host signals on a queue, a capability of `std::native::Host`.
+pub trait Signals: HostCapabilitySeal {
+    /// Blocks/ignores `signals` from taking their default actions and queues
+    /// them on a `SignalQueue` descriptor that is readable while any is
+    /// pending.
+    fn queue<const N: usize>(mut self, _ signals: [Signal; N]) -> Result<Error, SignalQueue>
+    /// As `queue`, for a slice of signals.
+    fn queue_slice(mut self, _ signals: MemSlice<Signal>) -> Result<Error, SignalQueue>
+}
+
+impl Signals for Host {
+    fn queue<const N: usize>(mut self, _ signals: [Signal; N]) -> Result<Error, SignalQueue> {
+        var list = MemVec::with_capacity(N)
+        for signal in signals {
+            list.push(signal)
+        }
+        self.queue_slice(list.as_slice())
+    }
+
+    fn queue_slice(mut self, _ signals: MemSlice<Signal>) -> Result<Error, SignalQueue> {
+        var numbers = MemVec::with_capacity(signals.len())
+        for signal in signals {
+            numbers.push(signal.number())
+        }
+        Result::Ok(
+            SignalQueue { inner: sys::SignalQueue::new(numbers.as_slice())? },
+        )
+    }
+}
+
+/// A Unix signal that `SignalQueue` can watch.
+///
+/// `SIGKILL` and `SIGSTOP` cannot be caught, blocked, or ignored by POSIX.
+/// `SIGCHLD` is intentionally excluded because macOS `SignalQueue` sets
+/// `SIG_IGN` on watched signals, which causes the kernel to auto-reap child
+/// processes and breaks `wait4` in `std::process::Spawn`.
+pub enum Signal {
+    /// Hangup (`SIGHUP`).
+    Hangup,
+    /// Terminal interrupt (`SIGINT`).
+    Interrupt,
+    /// Quit (`SIGQUIT`).
+    Quit,
+    /// User-defined signal 1 (`SIGUSR1`).
+    User1,
+    /// User-defined signal 2 (`SIGUSR2`).
+    User2,
+    /// Alarm clock (`SIGALRM`).
+    Alarm,
+    /// Termination request (`SIGTERM`).
+    Terminate,
+    /// Terminal stop (`SIGTSTP`).
+    Suspend,
+    /// Continue if stopped (`SIGCONT`).
+    Continue,
+    /// Terminal window size changed (`SIGWINCH`).
+    WindowChange,
+}
+
+impl Copy for Signal {}
+
+impl Eq for Signal {
+    fn eq(self, _ other: Self) -> bool {
+        self.number() == other.number()
+    }
+}
+
+impl Display for Signal {
+    fn fmt(self, _ out: mut MemBuffer) {
+        let name: String<8> = match self {
+            Signal::Hangup => "SIGHUP",
+            Signal::Interrupt => "SIGINT",
+            Signal::Quit => "SIGQUIT",
+            Signal::User1 => "SIGUSR1",
+            Signal::User2 => "SIGUSR2",
+            Signal::Alarm => "SIGALRM",
+            Signal::Terminate => "SIGTERM",
+            Signal::Suspend => "SIGTSTP",
+            Signal::Continue => "SIGCONT",
+            Signal::WindowChange => "SIGWINCH",
+        }
+        name.fmt(mut out)
+    }
+}
+
+impl Signal {
+    fn number(self) -> i32 {
+        match self {
+            Signal::Hangup => sys::SIGHUP,
+            Signal::Interrupt => sys::SIGINT,
+            Signal::Quit => sys::SIGQUIT,
+            Signal::User1 => sys::SIGUSR1,
+            Signal::User2 => sys::SIGUSR2,
+            Signal::Alarm => sys::SIGALRM,
+            Signal::Terminate => sys::SIGTERM,
+            Signal::Suspend => sys::SIGTSTP,
+            Signal::Continue => sys::SIGCONT,
+            Signal::WindowChange => sys::SIGWINCH,
+        }
+    }
+
+    fn from_number(_ number: i32) -> Option<Signal> {
+        if number == sys::SIGHUP {
+            Option::Some(Signal::Hangup)
+        } else if number == sys::SIGINT {
+            Option::Some(Signal::Interrupt)
+        } else if number == sys::SIGQUIT {
+            Option::Some(Signal::Quit)
+        } else if number == sys::SIGUSR1 {
+            Option::Some(Signal::User1)
+        } else if number == sys::SIGUSR2 {
+            Option::Some(Signal::User2)
+        } else if number == sys::SIGALRM {
+            Option::Some(Signal::Alarm)
+        } else if number == sys::SIGTERM {
+            Option::Some(Signal::Terminate)
+        } else if number == sys::SIGTSTP {
+            Option::Some(Signal::Suspend)
+        } else if number == sys::SIGCONT {
+            Option::Some(Signal::Continue)
+        } else if number == sys::SIGWINCH {
+            Option::Some(Signal::WindowChange)
+        } else {
+            Option::None
+        }
+    }
+}
+
+/// A queue of watched Unix signals, readable while any watched signal is
+/// pending.
+///
+/// Child processes spawned via `std::process::Spawn` while a `SignalQueue` is
+/// alive inherit the blocked signal mask (on Linux) or `SIG_IGN` dispositions
+/// (on macOS). Multiple `SignalQueue` instances with disjoint signals may be
+/// dropped in any order; instances overlapping on a signal should be dropped
+/// in LIFO order.
+pub struct SignalQueue { inner: sys::SignalQueue }
+
+impl SignalQueue {
+    /// The descriptor of the queue, readable while a watched signal is pending.
+    pub fn as_raw_fd(self) -> i32 {
+        self.inner.fd()
+    }
+
+    /// Takes the next pending signal, or `None` if none is pending.
+    /// Repeated deliveries of the same signal before `next` coalesce to one.
+    pub fn next(mut self) -> Result<Error, Option<Signal>> {
+        while true {
+            match self.inner.next()? {
+                Option::Some(number) => match Signal::from_number(number) {
+                    Option::Some(signal) => {
+                        return Result::Ok(Option::Some(signal))
+                    },
+                    Option::None => {
+                        continue
+                    },
+                },
+                Option::None => {
+                    return Result::Ok(Option::None)
+                },
+            }
+        }
+        Result::Ok(Option::None)
+    }
+
+    /// Drains any pending delivery of `signal` (must be in this queue) and
+    /// restores its default/unblocked action until `hold`. While released,
+    /// `signal` isn't queued. Releasing a released signal does nothing.
+    pub fn release(mut self, _ signal: Signal) -> Result<Error, ()> {
+        self.inner.release(signal.number())
+    }
+
+    /// Queues `signal` again after `release`. Holding a signal that isn't
+    /// released does nothing.
+    pub fn hold(mut self, _ signal: Signal) -> Result<Error, ()> {
+        self.inner.hold(signal.number())
+    }
+
+    /// Drops `signal` from the pending queue if it is waiting. A released
+    /// signal is never waiting, so discarding it does nothing.
+    pub fn discard(mut self, _ signal: Signal) -> Result<Error, ()> {
+        self.inner.discard(signal.number())
+    }
+}
+
+impl Pollable for SignalQueue {
+    fn raw_fd(self) -> i32 {
+        self.as_raw_fd()
+    }
+}

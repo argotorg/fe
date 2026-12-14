@@ -1,5 +1,4 @@
 use std::fs;
-use std::process::Command;
 
 use camino::Utf8PathBuf;
 use common::InputDb;
@@ -8,6 +7,7 @@ use common::file::IngotFileKind;
 use fe_driver::{DriverDataBase, init_ingot, init_workspace};
 use resolver::git::{GitDescription, GitResolver};
 use tempfile::TempDir;
+use test_utils::git::{commit_all, git};
 use url::Url;
 
 fn write_file(path: &Utf8PathBuf, content: &str) {
@@ -15,37 +15,6 @@ fn write_file(path: &Utf8PathBuf, content: &str) {
         fs::create_dir_all(parent.as_std_path()).unwrap();
     }
     fs::write(path.as_std_path(), content).unwrap();
-}
-
-fn git_commit(repo: &Utf8PathBuf, message: &str) -> String {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo.as_std_path())
-        .arg("add")
-        .arg(".")
-        .status()
-        .expect("git add")
-        .success()
-        .then_some(())
-        .expect("git add success");
-    Command::new("git")
-        .arg("-C")
-        .arg(repo.as_std_path())
-        .args(["commit", "-m", message])
-        .status()
-        .expect("git commit")
-        .success()
-        .then_some(())
-        .expect("git commit success");
-
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo.as_std_path())
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("git rev-parse");
-    assert!(output.status.success());
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
 static REMOTE_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -514,33 +483,7 @@ fn resolves_remote_workspace_member_by_name() {
     let member_path = workspace_repo.join("ingots/core");
 
     fs::create_dir_all(workspace_repo.as_std_path()).unwrap();
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .arg("init")
-        .status()
-        .expect("git init")
-        .success()
-        .then_some(())
-        .expect("git init success");
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .args(["config", "user.email", "fe@example.com"])
-        .status()
-        .expect("git config email")
-        .success()
-        .then_some(())
-        .expect("git config email success");
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .args(["config", "user.name", "fe"])
-        .status()
-        .expect("git config name")
-        .success()
-        .then_some(())
-        .expect("git config name success");
+    git(&workspace_repo, &["init"]);
 
     write_file(
         &workspace_repo.join("fe.toml"),
@@ -563,7 +506,7 @@ version = "0.1.0"
     write_file(&member_path.join("src/lib.fe"), "pub fn main() {}\n");
     write_file(&workspace_repo.join("outside.txt"), "outside\n");
 
-    let rev = git_commit(&workspace_repo, "initial");
+    let rev = commit_all(&workspace_repo, "initial");
     let source_url = Url::from_directory_path(workspace_repo.as_std_path())
         .expect("repo url")
         .to_string();
@@ -632,33 +575,7 @@ fn resolves_remote_workspace_member_by_name_in_subdir() {
     let member_path = workspace_root.join("ingots/core");
 
     fs::create_dir_all(workspace_root.as_std_path()).unwrap();
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .arg("init")
-        .status()
-        .expect("git init")
-        .success()
-        .then_some(())
-        .expect("git init success");
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .args(["config", "user.email", "fe@example.com"])
-        .status()
-        .expect("git config email")
-        .success()
-        .then_some(())
-        .expect("git config email success");
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .args(["config", "user.name", "fe"])
-        .status()
-        .expect("git config name")
-        .success()
-        .then_some(())
-        .expect("git config name success");
+    git(&workspace_repo, &["init"]);
 
     write_file(
         &workspace_root.join("fe.toml"),
@@ -681,7 +598,7 @@ version = "0.1.0"
     write_file(&member_path.join("src/lib.fe"), "pub fn main() {}\n");
     write_file(&workspace_repo.join("outside.txt"), "outside\n");
 
-    let rev = git_commit(&workspace_repo, "initial");
+    let rev = commit_all(&workspace_repo, "initial");
     let source_url = Url::from_directory_path(workspace_repo.as_std_path())
         .expect("repo url")
         .to_string();
@@ -755,33 +672,7 @@ fn resolves_remote_workspace_member_by_direct_path_with_workspace_dependencies()
     let util_path = workspace_repo.join("ingots/util");
 
     fs::create_dir_all(workspace_repo.as_std_path()).unwrap();
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .arg("init")
-        .status()
-        .expect("git init")
-        .success()
-        .then_some(())
-        .expect("git init success");
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .args(["config", "user.email", "fe@example.com"])
-        .status()
-        .expect("git config email")
-        .success()
-        .then_some(())
-        .expect("git config email success");
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .args(["config", "user.name", "fe"])
-        .status()
-        .expect("git config name")
-        .success()
-        .then_some(())
-        .expect("git config name success");
+    git(&workspace_repo, &["init"]);
 
     write_file(
         &workspace_repo.join("fe.toml"),
@@ -816,7 +707,7 @@ version = "0.1.0"
     );
     write_file(&util_path.join("src/lib.fe"), "pub fn helper() {}\n");
 
-    let rev = git_commit(&workspace_repo, "initial");
+    let rev = commit_all(&workspace_repo, "initial");
     let source_url = Url::from_directory_path(workspace_repo.as_std_path())
         .expect("repo url")
         .to_string();
@@ -879,33 +770,7 @@ fn resolves_remote_workspace_member_dependency_urls() {
     let member_path = workspace_repo.join("ingots/core");
 
     fs::create_dir_all(workspace_repo.as_std_path()).unwrap();
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .arg("init")
-        .status()
-        .expect("git init")
-        .success()
-        .then_some(())
-        .expect("git init success");
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .args(["config", "user.email", "fe@example.com"])
-        .status()
-        .expect("git config email")
-        .success()
-        .then_some(())
-        .expect("git config email success");
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace_repo.as_std_path())
-        .args(["config", "user.name", "fe"])
-        .status()
-        .expect("git config name")
-        .success()
-        .then_some(())
-        .expect("git config name success");
+    git(&workspace_repo, &["init"]);
 
     write_file(
         &workspace_repo.join("fe.toml"),
@@ -927,7 +792,7 @@ version = "0.1.0"
     );
     write_file(&member_path.join("src/lib.fe"), "pub fn main() {}\n");
 
-    let rev = git_commit(&workspace_repo, "initial");
+    let rev = commit_all(&workspace_repo, "initial");
     let source_url = Url::from_directory_path(workspace_repo.as_std_path())
         .expect("repo url")
         .to_string();

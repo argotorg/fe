@@ -466,7 +466,10 @@ fn extract_single_file(
     }
 
     let extractor = DocExtractor::new(db).with_include_tests(include_tests);
-    Some(extractor.extract_module(top_mod))
+    let mut index = extractor.extract_module(top_mod);
+    let ingot = top_mod.ingot(db);
+    index.link_trait_impls(trait_impl_links_for_ingot(db, ingot).clone());
+    Some(index)
 }
 
 fn extract_workspace(
@@ -1032,4 +1035,93 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
         boundary = offset;
     }
     boundary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_file_doc_links_trait_and_inherent_impls() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let file_path = dir.path().join("standalone.fe");
+        std::fs::write(
+            &file_path,
+            r#"pub trait Show {
+    fn show(self)
+}
+
+pub struct Thing {}
+
+impl Thing {
+    pub fn inherent(self) {}
+}
+
+impl Show for Thing {
+    fn show(self) {}
+}
+
+pub enum Choice {
+    One,
+}
+
+impl Show for Choice {
+    fn show(self) {}
+}
+"#,
+        )
+        .expect("write standalone file");
+
+        let utf8_path = Utf8PathBuf::from_path_buf(file_path).expect("utf8 path");
+        let mut db = DriverDataBase::default();
+        let index = extract_single_file(&mut db, &utf8_path, false).expect("extract doc index");
+
+        let thing = index
+            .items
+            .iter()
+            .find(|item| item.name == "Thing")
+            .expect("Thing item");
+        assert!(
+            thing.trait_impls.iter().any(|imp| imp.trait_name == "Show"),
+            "expected Show impl on Thing, got: {:?}",
+            thing.trait_impls
+        );
+        assert!(
+            thing
+                .trait_impls
+                .iter()
+                .any(|imp| imp.trait_name.is_empty()),
+            "expected inherent impl on Thing, got: {:?}",
+            thing.trait_impls
+        );
+
+        let choice = index
+            .items
+            .iter()
+            .find(|item| item.name == "Choice")
+            .expect("Choice item");
+        assert!(
+            choice
+                .trait_impls
+                .iter()
+                .any(|imp| imp.trait_name == "Show"),
+            "expected Show impl on Choice, got: {:?}",
+            choice.trait_impls
+        );
+
+        let show = index
+            .items
+            .iter()
+            .find(|item| item.name == "Show")
+            .expect("Show trait item");
+        let implementor_names: Vec<&str> = show
+            .implementors
+            .iter()
+            .map(|imp| imp.type_name.as_str())
+            .collect();
+        assert!(
+            implementor_names.contains(&"Thing") && implementor_names.contains(&"Choice"),
+            "expected Thing and Choice as Show implementors, got: {implementor_names:?}"
+        );
+    }
 }

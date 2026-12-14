@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/trait_const_param_default_names_own_item.fe
+---
+error[2-0002]: `C` is not found
+  ┌─ trait_const_param_default_names_own_item.fe:3:66
+  │
+3 │ trait Tr<const N: <One as Tr<1>>::Item, const M: usize = { Self::C }> {
+  │                                                                  ^ `C` is not found

@@ -1,9 +1,12 @@
+use crate::analysis::ty::ty_check::written_type_bounds;
 use crate::analysis::ty::ty_def::{BorrowKind, ClosureDef, ClosureTy, TyId};
 use crate::hir_def::{Expr, ExprId, ItemKind, Partial, params::FuncParamMode};
 use crate::span::{DynLazySpan, types::LazyTySpan};
 use crate::{
     analysis::HirAnalysisDb,
-    hir_def::{Body, Const, Contract, EffectParamListId, Func, scope_graph::ScopeId},
+    hir_def::{
+        Body, Const, Contract, EffectParamListId, Func, ImplTrait, TypeId, scope_graph::ScopeId,
+    },
     span::item::LazyRecvArmSpan,
 };
 use salsa::SalsaValue;
@@ -50,9 +53,27 @@ pub enum EffectParamOwner<'db> {
         recv_idx: u32,
         arm_idx: u32,
     },
+    ImplTraitRow {
+        impl_trait: ImplTrait<'db>,
+        row_idx: u32,
+    },
 }
 
 impl<'db> EffectParamOwner<'db> {
+    /// Whether the effect key `key_ty` written in this owner's effect list has
+    /// a part whose bounds don't hold, which the item's written types report
+    /// (see [`written_type_bounds`]), and which nothing about the key adds to.
+    pub(crate) fn key_is_ill_formed(self, db: &'db dyn HirAnalysisDb, key_ty: TypeId<'db>) -> bool {
+        let item = match self {
+            Self::Func(func) => ItemKind::Func(func),
+            Self::Contract(contract)
+            | Self::ContractInit { contract }
+            | Self::ContractRecvArm { contract, .. } => ItemKind::Contract(contract),
+            Self::ImplTraitRow { impl_trait, .. } => ItemKind::ImplTrait(impl_trait),
+        };
+        written_type_bounds(db, item).is_ill_formed(key_ty)
+    }
+
     pub fn effects(self, db: &'db dyn HirAnalysisDb) -> EffectParamListId<'db> {
         match self {
             EffectParamOwner::Func(func) => func.effects(db),
@@ -68,6 +89,14 @@ impl<'db> EffectParamOwner<'db> {
             } => contract
                 .recv_arm(db, recv_idx as usize, arm_idx as usize)
                 .map_or_else(|| EffectParamListId::new(db, Vec::new()), |arm| arm.effects),
+            EffectParamOwner::ImplTraitRow {
+                impl_trait,
+                row_idx,
+            } => impl_trait
+                .rows(db)
+                .get(row_idx as usize)
+                .and_then(|row| row.effects)
+                .unwrap_or_else(|| EffectParamListId::new(db, Vec::new())),
         }
     }
 
@@ -92,6 +121,15 @@ impl<'db> EffectParamOwner<'db> {
                 .arms()
                 .arm(arm_idx as usize)
                 .effects()
+                .param_idx(idx)
+                .ty(),
+            EffectParamOwner::ImplTraitRow {
+                impl_trait,
+                row_idx,
+            } => impl_trait
+                .span()
+                .item_list()
+                .assoc_row(row_idx as usize)
                 .param_idx(idx)
                 .ty(),
         }

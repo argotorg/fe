@@ -1,0 +1,47 @@
+pub struct Wrap(pub i8)
+
+pub const MIN_I8: i8 = (-128) as i8
+
+pub fn valid_neg_i8() -> i8 {
+    (-128) as i8
+}
+
+pub fn valid_neg_i256() -> i256 {
+    (-1) as i256
+}
+
+pub fn valid_neg_newtype() -> Wrap {
+    (-128) as Wrap
+}
+
+pub fn valid_plus_u8() -> u8 {
+    (+1) as u8
+}
+
+pub fn invalid_neg_u8() -> u8 {
+    (-1) as u8
+}
+
+pub fn invalid_neg_zero_u8() -> u8 {
+    (-0) as u8
+}
+
+pub fn invalid_neg_i8_overflow() -> i8 {
+    (-129) as i8
+}
+
+pub fn invalid_neg_newtype_overflow() -> Wrap {
+    (-129) as Wrap
+}
+
+pub fn invalid_plus_u8_overflow() -> u8 {
+    (+300) as u8
+}
+
+pub fn invalid_neg_bool() -> bool {
+    (-1) as bool
+}
+
+pub fn invalid_neg_string() -> String<4> {
+    (-1) as String<4>
+}

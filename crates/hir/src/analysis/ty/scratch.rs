@@ -10,7 +10,7 @@ use super::{
     trait_def::{ImplementorId, TraitInstId},
     trait_lower::{TraitRefLowerError, lower_trait_ref},
     trait_resolution::PredicateListId,
-    ty_def::{TyData, TyId},
+    ty_def::{Kind, TyData, TyId},
     unify::{Snapshot, Unifiable, UnificationResult, UnificationStore, UnificationTable},
     visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty},
 };
@@ -129,13 +129,6 @@ where
         let raw = value.fold_with(self.db, &mut materializer);
         self.original_to_local = materializer.subst;
         U::brand(raw)
-    }
-
-    pub(crate) fn resolve<U>(&mut self, value: U::Branded<'q>) -> U::Branded<'q>
-    where
-        U: TyFoldable<'db> + ScratchRepr<'db> + private::ScratchOps<'db>,
-    {
-        U::brand(U::unbrand(value).fold_with(self.db, &mut self.table))
     }
 
     pub(crate) fn instantiate_with_fresh_vars<U>(&mut self, value: U) -> U::Branded<'q>
@@ -355,7 +348,7 @@ where
                         db,
                         *const_ty_ty,
                         var.sort,
-                        self.table.new_key(const_ty_ty.kind(db), var.sort),
+                        self.table.new_key(&Kind::Const, var.sort),
                     );
                     self.subst.insert(ty, new_ty);
                     self.reverse_subst.insert(new_ty, ty);
@@ -577,7 +570,7 @@ mod tests {
             &db,
             TyId::u256(&db),
             TyVarSort::General,
-            table.new_key(&Kind::Star, TyVarSort::General),
+            table.new_key(&Kind::Const, TyVarSort::General),
         );
         let original = RepeatedAndConstVars {
             lhs: repeated,

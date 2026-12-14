@@ -8,7 +8,7 @@ mod native;
 #[cfg(feature = "wasm")]
 mod wasm;
 
-use crate::dependency_diagnostics::CompilationDiagnostics;
+use crate::dependency_diagnostics::{CompilationDiagnostics, CompileError, format_lowering_error};
 use crate::report::{
     PanicReportGuard, ReportStaging, copy_input_into_report, create_dir_all_utf8,
     create_report_staging_root, enable_panic_report, is_verifier_error_text,
@@ -308,6 +308,14 @@ impl WorkspaceDatabaseCache {
         }
     }
 
+    fn clear(&mut self) {
+        if let Some((_, db)) = self.cached.take() {
+            self.cleanup
+                .send(db)
+                .expect("database cleanup worker exited");
+        }
+    }
+
     fn store(&mut self, workspace: Option<Url>, db: DriverDataBase) {
         if let Some(workspace) = workspace {
             self.cached = Some((workspace, db));
@@ -350,6 +358,9 @@ struct SingleWorkerChannels {
 #[derive(Debug)]
 struct OutcomeCollectorState {
     suite_runs: Vec<SuiteRunResult>,
+    /// Dropped once the last suite is queued, so suite workers see the queue close
+    /// and release their databases while tests still run.
+    suite_tx: Option<Sender<SuitePlan>>,
     pending_suites: FxHashMap<String, SuiteState>,
     next_suite_idx: usize,
     in_flight_suites: usize,
@@ -361,7 +372,6 @@ struct OutcomeCollectorState {
 
 struct OutcomeContext<'a> {
     suite_plans: &'a [SuitePlan],
-    suite_tx: &'a Sender<SuitePlan>,
     single_tx: &'a Sender<SingleTestJob>,
     shared: &'a WorkerSharedConfig,
     filter: Option<&'a str>,
@@ -372,12 +382,14 @@ struct OutcomeContext<'a> {
 impl OutcomeCollectorState {
     fn new(
         suite_plans: &[SuitePlan],
+        suite_tx: Sender<SuitePlan>,
         grouped: bool,
         multi: bool,
         max_in_flight_suites: usize,
     ) -> Self {
         Self {
             suite_runs: Vec::with_capacity(suite_plans.len()),
+            suite_tx: Some(suite_tx),
             pending_suites: FxHashMap::default(),
             next_suite_idx: 0,
             in_flight_suites: 0,
@@ -397,10 +409,15 @@ impl OutcomeCollectorState {
         {
             return Ok(());
         }
-        ctx.suite_tx
+        self.suite_tx
+            .as_ref()
+            .ok_or("suite queue closed")?
             .send(ctx.suite_plans[self.next_suite_idx].clone())
             .map_err(|err| format!("failed to queue suite job: {err}"))?;
         self.next_suite_idx += 1;
+        if self.next_suite_idx == ctx.suite_plans.len() {
+            self.suite_tx = None;
+        }
         self.in_flight_suites += 1;
         Ok(())
     }
@@ -742,11 +759,13 @@ fn max_in_flight_suites(
     grouped: bool,
     suite_worker_count: usize,
     single_worker_count: usize,
+    suite_count: usize,
 ) -> usize {
     if grouped || single_worker_count == 0 {
         suite_worker_count.max(1)
     } else {
-        suite_worker_count.saturating_add(1)
+        // Compiling workers never wait for earlier suites' tests.
+        suite_count
     }
 }
 
@@ -890,14 +909,23 @@ pub fn run_tests(
         let (suite_tx, suite_rx) = crossbeam_channel::unbounded::<SuitePlan>();
         let (single_tx, single_rx) = crossbeam_channel::unbounded::<SingleTestJob>();
         let (outcome_tx, outcome_rx) = crossbeam_channel::unbounded::<JobOutcome>();
+        // Two compiling workers keep the databases few and let the largest suite
+        // compile beside a small one; every other job slot runs tests.
         let suite_worker_count = if grouped {
             worker_count
         } else {
-            worker_count.saturating_sub(1).max(1).min(suite_plans.len())
+            worker_count
+                .saturating_sub(1)
+                .clamp(1, 2)
+                .min(suite_plans.len())
         };
         let single_worker_count = worker_count.saturating_sub(suite_worker_count);
-        let suite_in_flight_limit =
-            max_in_flight_suites(grouped, suite_worker_count, single_worker_count);
+        let suite_in_flight_limit = max_in_flight_suites(
+            grouped,
+            suite_worker_count,
+            single_worker_count,
+            suite_plans.len(),
+        );
         let suite_worker_cfg = SuiteWorkerConfig {
             shared: Arc::clone(&shared),
             database_cleanup: background_dropper(suite_worker_count)
@@ -969,15 +997,19 @@ pub fn run_tests(
         let result = {
             let ctx = OutcomeContext {
                 suite_plans: &suite_plans,
-                suite_tx: &suite_tx,
                 single_tx: &single_tx,
                 shared: shared.as_ref(),
                 filter: filter.as_deref(),
                 multi,
                 suite_label_width,
             };
-            let mut collector =
-                OutcomeCollectorState::new(&suite_plans, grouped, multi, suite_in_flight_limit);
+            let mut collector = OutcomeCollectorState::new(
+                &suite_plans,
+                suite_tx,
+                grouped,
+                multi,
+                suite_in_flight_limit,
+            );
             let mut result = collector.queue_initial_suites(&ctx, suite_worker_count);
 
             while result.is_ok() && collector.suite_runs.len() < suite_plans.len() {
@@ -990,7 +1022,6 @@ pub fn run_tests(
             result.map(|()| collector.suite_runs)
         };
         drop(single_tx);
-        drop(suite_tx);
         result
     })?;
 
@@ -1357,6 +1388,7 @@ fn suite_worker_loop_parallel(channels: SuiteWorkerChannels, cfg: SuiteWorkerCon
                 continue;
             }
             Err(TryRecvError::Disconnected) => {
+                databases.clear();
                 if cfg.allow_single_steal {
                     drain_pending_single_jobs(&single_rx, &outcome_tx, cfg.shared.as_ref());
                 }
@@ -1398,6 +1430,7 @@ fn suite_worker_loop_parallel(channels: SuiteWorkerChannels, cfg: SuiteWorkerCon
                     if let Ok(plan) = suite {
                         emit_parallel_suite_outcome(plan, &outcome_tx, &cfg, &mut databases);
                     } else {
+                        databases.clear();
                         drain_pending_single_jobs(&single_rx, &outcome_tx, cfg.shared.as_ref());
                         break;
                     }
@@ -1409,6 +1442,7 @@ fn suite_worker_loop_parallel(channels: SuiteWorkerChannels, cfg: SuiteWorkerCon
                     if let Ok(plan) = suite {
                         emit_parallel_suite_outcome(plan, &outcome_tx, &cfg, &mut databases);
                     } else {
+                        databases.clear();
                         drain_pending_single_jobs(&single_rx, &outcome_tx, cfg.shared.as_ref());
                         break;
                     }
@@ -2049,7 +2083,11 @@ fn prepare_evm_tests(
     })) {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
-            let msg = format!("Failed to emit requested test artifacts: {err}");
+            let msg = err.format(
+                db,
+                top_mods[0].ingot(db),
+                "Failed to emit requested test artifacts",
+            );
             let _ = writeln!(output, "{msg}");
             if let Some(report) = report {
                 write_codegen_report_error(report, &msg);
@@ -2076,7 +2114,12 @@ fn prepare_evm_tests(
     }
 
     let compiled = match emit_with_catch_unwind(
-        || emit_test_suite_sonatina(db, top_mods, opt_level, sonatina_options, filter),
+        db,
+        top_mods[0].ingot(db),
+        || {
+            emit_test_suite_sonatina(db, top_mods, opt_level, sonatina_options, filter)
+                .map_err(CompileError::from)
+        },
         "Sonatina",
         suite,
         report,
@@ -2146,13 +2189,16 @@ fn prepare_evm_tests(
     }
 }
 
-/// Emit a test module with panic recovery and report integration.
+/// Emit a test module of `root`'s code with panic recovery and report
+/// integration.
 ///
 /// Wraps `emit_fn` in `catch_unwind`, writes error/panic info into the report
 /// staging directory when present, and returns the output or an early-return
 /// error result vector.
-pub(super) fn emit_with_catch_unwind<T, E: std::fmt::Display>(
-    emit_fn: impl FnOnce() -> Result<T, E>,
+pub(super) fn emit_with_catch_unwind<'db, T>(
+    db: &'db DriverDataBase,
+    root: Ingot<'db>,
+    emit_fn: impl FnOnce() -> Result<T, CompileError>,
     backend_label: &str,
     suite: &str,
     report: Option<&ReportContext>,
@@ -2162,7 +2208,7 @@ pub(super) fn emit_with_catch_unwind<T, E: std::fmt::Display>(
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(emit_fn)) {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(err)) => {
-            let msg = format!("Failed to emit test {backend_label}: {err}");
+            let msg = err.format(db, root, &format!("Failed to emit test {backend_label}"));
             let _ = writeln!(output, "{msg}");
             if let Some(report) = report {
                 write_codegen_report_error(report, &msg);
@@ -2278,11 +2324,10 @@ fn emit_runtime_package_ir(
     db: &DriverDataBase,
     opt_level: OptLevel,
     package: &mir::RuntimePackage<'_>,
-) -> Result<(&'static str, String), String> {
+) -> Result<(&'static str, String), codegen::LowerError> {
     Ok((
         "sona",
-        emit_runtime_package_sonatina_ir_optimized(db, package, opt_level)
-            .map_err(|err| err.to_string())?,
+        emit_runtime_package_sonatina_ir_optimized(db, package, opt_level)?,
     ))
 }
 
@@ -2291,13 +2336,12 @@ fn maybe_write_requested_suite_artifacts(
     top_mods: &[TopLevelMod<'_>],
     request: RequestedSuiteArtifacts<'_>,
     output: &mut String,
-) -> Result<(), String> {
+) -> Result<(), CompileError> {
     if request.emit.is_empty() {
         return Ok(());
     }
 
-    let package =
-        build_test_runtime_package(db, top_mods, request.filter).map_err(|err| err.to_string())?;
+    let package = build_test_runtime_package(db, top_mods, request.filter)?;
     if package.root_objects(db).is_empty() {
         return Ok(());
     }
@@ -2326,6 +2370,7 @@ fn maybe_write_suite_ir(
 
     let artifacts_dir = report.root_dir.join("artifacts");
     let _ = create_dir_all_utf8(&artifacts_dir);
+    let root = top_mod.ingot(db);
 
     match build_runtime_package(db, top_mod) {
         Ok(package) => {
@@ -2334,7 +2379,7 @@ fn maybe_write_suite_ir(
         }
         Err(err) => {
             let path = artifacts_dir.join("runtime_package_error.txt");
-            let _ = std::fs::write(&path, format!("{err}"));
+            let _ = std::fs::write(&path, format_lowering_error(db, root, &err.into()));
         }
     }
 
@@ -2345,7 +2390,7 @@ fn maybe_write_suite_ir(
         }
         Err(err) => {
             let path = artifacts_dir.join("sonatina_ir_error.txt");
-            let _ = std::fs::write(&path, format!("{err}"));
+            let _ = std::fs::write(&path, format_lowering_error(db, root, &err));
         }
     }
 
@@ -2356,7 +2401,7 @@ fn maybe_write_suite_ir(
         }
         Err(err) => {
             let path = artifacts_dir.join("sonatina_ir_optimized_error.txt");
-            let _ = std::fs::write(&path, format!("{err}"));
+            let _ = std::fs::write(&path, format_lowering_error(db, root, &err));
         }
     }
 
@@ -2367,7 +2412,7 @@ fn maybe_write_suite_ir(
         }
         Err(err) => {
             let path = artifacts_dir.join("sonatina_validate_error.txt");
-            let _ = std::fs::write(&path, format!("{err}"));
+            let _ = std::fs::write(&path, format_lowering_error(db, root, &err));
         }
     }
 }

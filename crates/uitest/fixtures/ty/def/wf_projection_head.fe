@@ -1,0 +1,87 @@
+trait Marker {}
+trait Eq<Rhs> {}
+struct Good {}
+impl Marker for Good {}
+impl Eq<Good> for Good {}
+struct Bad {}
+
+struct Need<T: Marker> { t: T }
+struct Req2<A, B: Marker> { a: A, b: B }
+struct Need2<A, B: Eq<A>> { a: A, b: B }
+
+trait Fft { type Out: * -> * }
+struct X {}
+impl Fft for X { type Out = Need }
+struct Y {}
+impl Fft for Y { type Out = Req2<Good> }
+
+trait Fft2 { type Out: * -> * -> * }
+impl Fft2 for X { type Out = Need2 }
+
+type Apply<F: * -> *, A> = F<A>
+type Apply1<F: * -> * -> *, A> = F<A>
+type AlNeed<T: Fft> = Apply<<T as Fft>::Out, Bad>
+type AlNeedUnqual<T: Fft> = Apply<T::Out, Bad>
+
+// Violated bounds on a `*`-kinded type headed by a projection must be reported.
+struct S1 { f: Apply<<X as Fft>::Out, Bad> }
+fn f1(_ x: own Apply<<X as Fft>::Out, Bad>) {}
+struct S2 { f: AlNeed<X> }
+fn f2(_ x: own AlNeed<X>) {}
+struct S2u { f: AlNeedUnqual<X> }
+fn f2u(_ x: own AlNeedUnqual<X>) {}
+struct S3 { f: Apply<<Y as Fft>::Out, Bad> }
+fn f3(_ x: own Apply<<Y as Fft>::Out, Bad>) {}
+struct S4<T = Apply<<X as Fft>::Out, Bad>> { t: T }
+fn f4(_ x: own S4) {}
+enum E1 { V(Apply<<X as Fft>::Out, Bad>) }
+type AlDirect = Apply<<X as Fft>::Out, Bad>
+trait RetTr {
+    fn m() -> Apply<<X as Fft>::Out, Bad>
+}
+struct S_wrap { f: (Apply<<X as Fft>::Out, Bad>, u8) }
+
+// Two-hop 0-arg projection whose impl RHS is well-formed generically and becomes
+// ill-formed only when instantiated with `X`.
+trait WrapTr { type Out }
+struct Wrap<T> { t: T }
+impl<T: Fft> WrapTr for Wrap<T> { type Out = Apply<<T as Fft>::Out, Bad> }
+struct TwoHopS { f: <Wrap<X> as WrapTr>::Out }
+fn two_hop_f(_ x: own <Wrap<X> as WrapTr>::Out) {}
+
+// Valid controls: satisfied bound and partially applied higher-kinded projection.
+struct OkS { f: Apply<<X as Fft>::Out, Good> }
+fn ok_f(_ x: own Apply<<X as Fft>::Out, Good>) {}
+
+struct Delayed<F: * -> *, A> {}
+impl<F: * -> *, A> Delayed<F, A> {
+    fn apply<B: Eq<A>>(self, _ x: own F<B>) {}
+}
+fn use_delayed_gen<U>(_ d: Delayed<Apply1<<X as Fft2>::Out, U>, U>) {}
+fn use_delayed_bad(_ d: Delayed<Apply1<<X as Fft2>::Out, Bad>, Bad>) {}
+
+// Inherited trait default whose projection violates a bound when instantiated:
+// must report `6-0003` at use sites (the empty impl itself reports nothing).
+trait DefTr<T: Fft> { type Out = Apply<<T as Fft>::Out, Bad> }
+struct DefW {}
+impl DefTr<X> for DefW {}
+struct DefS { f: <DefW as DefTr<X>>::Out }
+fn def_f(_ x: own <DefW as DefTr<X>>::Out) {}
+
+// Different bound violation at a use site when the impl RHS fails an earlier bound:
+// the impl reports only `A: M1`; the use site satisfies `M1` and must still report `M2`.
+trait M1 {}
+trait M2 {}
+struct Good1 {}
+impl M1 for Good1 {}
+struct Good2 {}
+struct Bad2 {}
+struct Pair<A> { a: A }
+impl M2 for Pair<Good2> {}
+struct NeedBoth<A: M1, B: M2> { a: A, b: B }
+
+trait DiffTr { type Out }
+struct Wrap2<A, B> { a: A, b: B }
+impl<A, B> DiffTr for Wrap2<A, B> { type Out = NeedBoth<A, Pair<B>> }
+struct DiffUseS { f: <Wrap2<Good1, Bad2> as DiffTr>::Out }
+fn diff_use_f(_ x: own <Wrap2<Good1, Bad2> as DiffTr>::Out) {}

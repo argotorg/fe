@@ -14,7 +14,7 @@ use super::{
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
     ty_check::check_generic_default_body_types,
     ty_def::{BorrowKind, InvalidCause, Kind, PrimTy, TyBase, TyData, TyId, TyParam},
-    ty_error::{collect_hir_ty_diags_deferred, emit_invalid_ty_error, first_invalid_ty_cause},
+    ty_error::{check_written_ty, emit_invalid_ty_error, first_invalid_ty_cause},
     ty_lower::{
         CompleteSubst, GenericParamTypeSet, ParamBasis, SourceParamIndex, collect_generic_params,
         lower_hir_ty_with_minter, param_schema,
@@ -258,12 +258,13 @@ pub(crate) fn type_default_diags<'db>(
             continue;
         }
         let span = view.span().into_type_param().default_ty();
-        let mut errors = collect_hir_ty_diags_deferred(
+        let mut errors = check_written_ty(
             db,
             owner.scope(),
             hir_ty,
             span.clone(),
             default_assumptions(db, owner),
+            ConstBodyLowering::Deferred,
         );
         if errors.is_empty()
             && let Err(error) = generic_default(db, owner, view.idx)
@@ -338,10 +339,23 @@ pub(crate) struct GenericArgError<'db> {
     pub diagnostic_owner: Option<DefaultDiagnosticOwner<'db>>,
 }
 
+impl<'db> GenericArgError<'db> {
+    /// The cause an application of the declaration carries. A failed default
+    /// is diagnosed once, at its declaration, so an application that requests
+    /// it holds an invalid type with no diagnostic of its own.
+    pub(crate) fn into_application_cause(self) -> InvalidCause<'db> {
+        if self.diagnostic_owner.is_some() {
+            InvalidCause::Other
+        } else {
+            self.cause
+        }
+    }
+}
+
 fn check_argument<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: TyId<'db>,
-    kind: &Kind,
+    kind: &Kind<'db>,
     expected: Option<TyId<'db>>,
     evaluate: bool,
 ) -> Result<TyId<'db>, InvalidCause<'db>> {
@@ -433,36 +447,25 @@ impl<'db> GenericParamTypeSet<'db> {
                 _ => None,
             };
             let from_default = source_param_idx >= provided.len();
-            let checked = (from_default && application.checks_default())
-                .then(|| checked_generic_default(db, owner, index).clone())
-                .flatten();
             let arg = match provided.get(source_param_idx) {
-                Some(&arg) => Ok(Some(arg)),
-                None => default_arg(db, owner, index, checked.as_ref(), &subst, application),
-            }
-            .and_then(|arg| {
-                let Some(arg) = arg else {
-                    return Ok(None);
-                };
-                // Explicit eager const arguments must have the same identity
-                // here as after TyId::app; later defaults capture this prefix.
-                // Deferred metadata and omitted defaults stay unevaluated.
-                let evaluate = application.evaluates()
-                    || (!from_default && !arg.preserves_const_arg_metadata(db));
-                check_argument(db, arg, formal.kind(db), expected, evaluate).map(Some)
-            })
-            .map_err(|cause| GenericArgError {
-                index: source_param_idx,
-                from_default,
-                cause,
-                diagnostic_owner: matches!(checked, Some(DefaultValidation::Invalid(_))).then_some(
-                    DefaultDiagnosticOwner {
-                        owner,
-                        param: index,
-                    },
-                ),
-            })?;
+                Some(&arg) => Some(arg),
+                None => default_arg(db, owner, index, &subst, application)?,
+            };
             let Some(arg) = arg else { break };
+            // Explicit eager const arguments must have the same identity
+            // here as after TyId::app; later defaults capture this prefix.
+            // Deferred metadata and omitted defaults stay unevaluated.
+            let evaluate =
+                application.evaluates() || (!from_default && !arg.preserves_const_arg_metadata(db));
+            let arg =
+                check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(|cause| {
+                    GenericArgError {
+                        index: source_param_idx,
+                        from_default,
+                        cause,
+                        diagnostic_owner: None,
+                    }
+                })?;
             args.push(arg);
         }
         Ok(args.split_off(offset))
@@ -470,24 +473,42 @@ impl<'db> GenericParamTypeSet<'db> {
 }
 
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution
-/// of the arguments preceding it. `checked` is the declaration's validation
-/// when the application requires one.
+/// of the arguments preceding it. A failure retrieving the declaration
+/// carries its diagnostic owner into the application.
 fn default_arg<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     index: SourceParamIndex,
-    checked: Option<&DefaultValidation<'db>>,
     subst: &CompleteSubst<'db>,
     application: DefaultApplication<'_, 'db>,
-) -> Result<Option<TyId<'db>>, InvalidCause<'db>> {
-    let default = match checked {
-        Some(DefaultValidation::Checked(template)) => Some(template),
-        Some(DefaultValidation::Invalid(error)) => return Err(error.cause(db).clone()),
-        None => generic_default(db, owner, index.0)
+) -> Result<Option<TyId<'db>>, GenericArgError<'db>> {
+    let default = if application.checks_default() {
+        match checked_generic_default(db, owner, index) {
+            Some(DefaultValidation::Checked(template)) => Ok(Some(template)),
+            Some(DefaultValidation::Invalid(error)) => Err(error),
+            None => Ok(None),
+        }
+    } else {
+        generic_default(db, owner, index.0)
             .as_ref()
-            .map_err(|error| error.cause(db).clone())?
-            .as_ref(),
+            .map(Option::as_ref)
     };
+    let default = default.map_err(|error| {
+        let cause = error.cause(db).clone();
+        // Structural discovery can still be in a cycle involving this
+        // application. That recovery result has no settled declaration owner.
+        let owned =
+            application.checks_default() || !matches!(cause, InvalidCause::TypeLoweringCycle);
+        GenericArgError {
+            index: index.0,
+            from_default: true,
+            cause,
+            diagnostic_owner: owned.then_some(DefaultDiagnosticOwner {
+                owner,
+                param: index,
+            }),
+        }
+    })?;
     Ok(default.map(|default| match default {
         GenericDefault::Type(template) => {
             instantiate_type_default(db, owner, *template, subst, application)
@@ -798,6 +819,39 @@ fn valid<T = u256>() {}
             .unwrap_err();
         assert!(!error.from_default);
         assert_eq!(error.cause, InvalidCause::ParseError);
+    }
+
+    #[test]
+    fn const_slot_defaults_reject_mismatched_arrows_and_keep_valid_partials() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            Utf8PathBuf::from("const_slot_defaults.fe"),
+            r#"
+struct Buf<T, const N: usize> { data: [T; N] }
+struct Fixed<const N: usize, T> { x: T }
+fn bad_str<P: * -> * = String>() {}
+fn bad_buf<P: * -> * = Buf<u8>>() {}
+fn ok_fixed<P: * -> * = Fixed<4>>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        for name in ["bad_str", "bad_buf"] {
+            let func = find_func(&db, top_mod, name);
+            let error = collect_generic_params(&db, func.into())
+                .complete_args(&db, &[], &[], DefaultApplication::Identity)
+                .unwrap_err();
+            assert!(error.from_default, "{name} should fail from default");
+            assert!(
+                matches!(error.cause, InvalidCause::KindMismatch { .. }),
+                "{name} should fail with KindMismatch, got {:?}",
+                error.cause
+            );
+        }
+        let ok_fixed = find_func(&db, top_mod, "ok_fixed");
+        let completed = collect_generic_params(&db, ok_fixed.into())
+            .complete_args(&db, &[], &[], DefaultApplication::Identity)
+            .expect("Fixed<4> has kind * -> *");
+        assert_eq!(completed.len(), 1);
     }
 
     #[test]

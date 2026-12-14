@@ -1,14 +1,28 @@
+use std::env::Args
 use std::io::Stdout
 use std::time::{Clock, Duration}
 
-// Prints the wall clock's seconds, times a 20 ms spin on the monotonic
-// clock, and checks `Duration` and `Instant` arithmetic.
-pub fn main() -> i32 uses (out: mut Stdout, clock: Clock) {
+// Prints the wall clock's seconds, times a 20 ms spin and sleeps on the
+// monotonic clock, and checks `Duration` and `Instant` arithmetic.
+pub fn main() -> i32 uses (out: mut Stdout, args: Args, clock: Clock) {
+    if args.count() > 1 {
+        println!("sleeping")
+        let start = clock.instant()
+        clock.sleep(Duration::from_millis(60))
+        let elapsed = clock.instant().duration_since(start)
+        println!("woke ", elapsed >= Duration::from_millis(60))
+        return 0
+    }
     println!("now ", clock.now().as_secs())
     let start = clock.instant()
     while clock.instant().duration_since(start) < Duration::from_millis(20) {}
     let elapsed = clock.instant().duration_since(start)
     println!("spun 20 ms: ", elapsed >= Duration::from_millis(20))
+    clock.sleep(Duration::from_nanos(0))
+    let sleep_start = clock.instant()
+    clock.sleep(Duration::from_millis(25))
+    let slept = clock.instant().duration_since(sleep_start)
+    println!("slept 25 ms: ", slept >= Duration::from_millis(25))
     println!("since a later reading: ", start.duration_since(clock.instant()).as_nanos())
     let d = Duration::from_secs(2) + Duration::from_millis(500) - Duration::from_micros(250)
     println!(d.as_secs(), " s, ", d.as_millis(), " ms, ", d.as_micros(), " us, ", d.as_nanos(), " ns")

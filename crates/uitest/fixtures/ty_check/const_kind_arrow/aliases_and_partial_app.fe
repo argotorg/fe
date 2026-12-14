@@ -1,0 +1,59 @@
+struct Buf<T, const N: usize> {
+    data: [T; N],
+}
+
+struct Fixed<const N: usize, T> {
+    x: T,
+}
+
+struct Wrap<T> {}
+struct Hk1<P: * -> *> {
+    v: P<u8>,
+}
+struct Hk2<P: * -> * -> *> {}
+struct Apply<P: * -> *> {
+    x: P<u8>,
+}
+
+trait EmptyHkt where Self: * -> * {}
+trait Fun where Self: * -> * {
+    fn id<A>(_ x: own Self<A>) -> Self<A>
+}
+trait Fft {
+    type Out: * -> *
+}
+trait Unimplemented {}
+struct Need<T: Unimplemented> {}
+fn require<X: Unimplemented>(_ x: own X) {}
+
+// Zero-param alias stays valid as a declaration, but inherits `const usize -> *`.
+type Str = String
+type BadStr1 = Hk1<Str>
+type BadStr2 = Apply<Str>
+impl EmptyHkt for Str {}
+
+// Parameterized HKT alias refuses const-slot constructors before instantiation.
+type AlId<F: * -> *> = F<u8>
+type Bypass = Need<AlId<String>>
+
+fn use_al(_ x: own Wrap<AlId<String>>) {
+    require(x)
+}
+
+// Partial application leaving a const slot remaining is refused.
+struct S {}
+type BadBuf1 = Hk1<Buf<u8>>
+type BadBuf2 = Apply<Buf<u8>>
+impl Fft for S {
+    type Out = Buf<u8>
+}
+
+// Partial application filling the const slot (`Fixed<4>`) stays valid (`* -> *`),
+// while unapplied `Fixed` (`const usize -> * -> *`) is refused for `* -> * -> *`.
+type OkPartial = Hk1<Fixed<4>>
+impl Fun for Fixed<4> {
+    fn id<A>(_ x: own Fixed<4, A>) -> Fixed<4, A> {
+        x
+    }
+}
+type BadFull = Hk2<Fixed>

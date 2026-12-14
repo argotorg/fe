@@ -1,0 +1,20 @@
+extern {
+    fn todo() -> !
+}
+
+struct Missing {}
+
+trait Family {
+    type F: * -> *
+}
+
+trait Uses<F: * -> *> {}
+struct Boxed<F: * -> *> {}
+
+fn f<T: Uses<<Missing as Family>::F>>() {}
+
+fn h(_: Boxed<<Missing as Family>::F>) {}
+
+fn in_body() {
+    let _: Boxed<<Missing as Family>::F> = unsafe { todo() }
+}

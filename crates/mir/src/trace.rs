@@ -391,6 +391,7 @@ fn runtime_expr_display(expr: &RExpr<'_>) -> String {
         RExpr::AggregateMake { layout, fields } => {
             format!("aggregate_make {layout:?}, {fields:?}")
         }
+        RExpr::ZeroAggregate { layout } => format!("zero_aggregate {layout:?}"),
         RExpr::Call { callee, args } => format!("call {callee:?}({args:?})"),
         RExpr::EnumMake {
             layout,
@@ -438,11 +439,12 @@ fn runtime_terminator_display(terminator: &RTerminator<'_>) -> String {
         } => format!("match_enum {tag:?}, {enum_layout:?}, {cases:?}, default {default:?}"),
         RTerminator::TerminalCall { callee, args } => format!("tail_call {callee:?}({args:?})"),
         RTerminator::ReturnData { offset, len } => format!("return_data {offset:?}, {len:?}"),
+        RTerminator::ReturnCode { offset, len } => format!("return_code {offset:?}, {len:?}"),
         RTerminator::Revert { offset, len } => format!("revert {offset:?}, {len:?}"),
         RTerminator::RevertEmpty => "revert_empty".to_string(),
         RTerminator::Panic { code } => format!("panic {code:?}"),
         RTerminator::SelfDestruct { beneficiary } => format!("selfdestruct {beneficiary:?}"),
-        RTerminator::Trap => "trap".to_string(),
+        RTerminator::Trap(kind) => format!("trap({})", kind.as_str()),
         RTerminator::Return(value) => format!("return {value:?}"),
         RTerminator::Yield { value, resume } => {
             format!("yield {value:?}, resume bb{}", resume.index())
@@ -571,11 +573,12 @@ fn terminator_edges(from: RBlockId, terminator: &RTerminator<'_>) -> Vec<Runtime
         }],
         RTerminator::TerminalCall { .. }
         | RTerminator::ReturnData { .. }
+        | RTerminator::ReturnCode { .. }
         | RTerminator::Revert { .. }
         | RTerminator::RevertEmpty
         | RTerminator::Panic { .. }
         | RTerminator::SelfDestruct { .. }
-        | RTerminator::Trap
+        | RTerminator::Trap(_)
         | RTerminator::Return(_)
         | RTerminator::Stop => Vec::new(),
     }

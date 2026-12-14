@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/match_enum.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = enum {
     #variant_0,

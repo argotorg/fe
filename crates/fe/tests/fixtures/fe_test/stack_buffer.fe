@@ -1,0 +1,128 @@
+use core::ptr::{MemSpan, StackBuffer}
+
+#[inline(never)]
+fn read_via_ref_helper(_ buf: StackBuffer<64>) -> u64 {
+    buf.span().read_le<u64>(8)
+}
+
+#[inline(never)]
+fn write_via_mut_helper(_ buf: mut StackBuffer<64>, _ value: u64) {
+    let span = mut buf.span()
+    span.write_le<u64>(offset: 8, value)
+}
+
+/// Reads through an immutable view of `buf`, then writes through a `mut` one.
+#[inline(never)]
+fn read_then_write_via_mut_helper(_ buf: mut StackBuffer<64>, _ value: u64) -> u64 {
+    let before = buf.span().read_le<u64>(8)
+    let span = mut buf.span()
+    span.write_le<u64>(offset: 8, value)
+    before
+}
+
+fn forward_span(_ buf: mut? StackBuffer<64>) -> mut? MemSpan {
+    buf.span()
+}
+
+#[test]
+fn stack_buffer_zeroed_reads_and_writes() {
+    var buf = StackBuffer<64>::zeroed()
+    assert!(buf.len() == 64)
+    assert!(!buf.is_empty())
+    assert!(buf.read_le<u64>(0) == 0)
+    assert!(buf.read_word(32) == 0)
+
+    buf.write_le<u64>(offset: 0, value: 0x0102030405060708)
+    buf.write_be<u32>(offset: 16, value: 0xdeadbeef)
+    buf.write_word(offset: 32, value: 0x112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00)
+
+    assert!(buf.read_le<u64>(0) == 0x0102030405060708)
+    assert!(buf.read_be<u64>(0) == 0x0807060504030201)
+    assert!(buf.read_be<u32>(16) == 0xdeadbeef)
+    assert!(buf.read_word(32) == 0x112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00)
+
+    let sub: MemSpan = buf.slice(offset: 16, len: 4)
+    assert!(sub.len() == 4)
+    assert!(sub.read_be<u32>(0) == 0xdeadbeef)
+}
+
+#[test]
+fn stack_buffer_uninit_and_helpers() {
+    var buf = unsafe { StackBuffer<64>::uninit() }
+    write_via_mut_helper(mut buf, 99)
+    assert!(read_via_ref_helper(buf) == 99)
+
+    let span = mut forward_span(mut buf)
+    span.write_le<u64>(offset: 8, value: 123456)
+    assert!(forward_span(buf).read_le<u64>(8) == 123456)
+    assert!(read_via_ref_helper(buf) == 123456)
+}
+
+#[test]
+fn stack_buffer_immutable_let_binding() {
+    let buf = StackBuffer<64>::zeroed()
+    let span = buf.span()
+    assert!(span.len() == 64)
+    assert!(span.read_le<u64>(0) == 0)
+    assert!(read_via_ref_helper(buf) == 0)
+}
+
+#[test]
+fn stack_buffer_writes_after_immutable_reads_land_in_place() {
+    let frozen = StackBuffer<64>::zeroed()
+    assert!(frozen.span().read_le<u64>(8) == 0)
+    assert!(read_via_ref_helper(frozen) == 0)
+    var thawed = frozen
+    assert!(thawed.read_le<u64>(8) == 0)
+    write_via_mut_helper(mut thawed, 0x1122334455667788)
+    assert!(thawed.read_le<u64>(8) == 0x1122334455667788)
+    assert!(read_then_write_via_mut_helper(mut thawed, 0x8877665544332211) == 0x1122334455667788)
+    assert!(thawed.read_le<u64>(8) == 0x8877665544332211)
+    assert!(read_via_ref_helper(thawed) == 0x8877665544332211)
+    let span = mut forward_span(mut thawed)
+    span.write_le<u64>(offset: 8, value: 42)
+    assert!(read_via_ref_helper(thawed) == 42)
+}
+
+#[test]
+fn stack_buffer_zero_length() {
+    var empty = StackBuffer<0>::zeroed()
+    assert!(empty.len() == 0)
+    assert!(empty.is_empty())
+    assert!(empty.span().len() == 0)
+    let mut_span = mut empty.span()
+    assert!(mut_span.is_empty())
+    assert!(empty.slice(offset: 0, len: 0).is_empty())
+}
+
+#[test]
+fn stack_buffer_large_4096() {
+    var large = StackBuffer<4096>::zeroed()
+    assert!(large.len() == 4096)
+    assert!(large.read_le<u64>(0) == 0)
+    assert!(large.read_le<u64>(4088) == 0)
+    large.write_le<u64>(offset: 4088, value: 0xfeedfacecafebeef)
+    assert!(large.read_le<u64>(4088) == 0xfeedfacecafebeef)
+}
+
+struct Wrapper<const N: usize> {
+    buf: StackBuffer<N>,
+}
+
+fn make_buf() -> StackBuffer<32> {
+    var buf = StackBuffer<32>::zeroed()
+    buf.write_le<u32>(offset: 0, value: 0xdeadbeef)
+    buf
+}
+
+#[test]
+fn stack_buffer_in_wrapper_and_rvalue() {
+    var w = Wrapper<32> { buf: StackBuffer<32>::zeroed() }
+    w.buf.write_be<u64>(offset: 8, value: 0x0102030405060708)
+    assert!(w.buf.read_be<u64>(8) == 0x0102030405060708)
+    let span = w.buf.span()
+    assert!(span.read_be<u64>(8) == 0x0102030405060708)
+
+    assert!(make_buf().span().len() == 32)
+    assert!(make_buf().span().read_le<u32>(0) == 0xdeadbeef)
+}

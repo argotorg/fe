@@ -1,0 +1,70 @@
+// Early exits (`return` and `?`) in a function whose declared return type is an
+// associated type compare values with the normalized declared type.
+trait Tr {
+    type Out
+}
+
+struct A {}
+struct B {}
+struct U {}
+struct OptA {}
+
+impl Tr for A {
+    type Out = u32
+}
+
+impl Tr for B {
+    type Out = u32
+}
+
+impl Tr for U {
+    type Out = ()
+}
+
+impl Tr for OptA {
+    type Out = Option<u32>
+}
+
+impl A {
+    fn via_self() -> Self::Out {
+        return 1
+    }
+}
+
+fn via_path() -> <A as Tr>::Out {
+    return 2
+}
+
+fn via_generic<T: Tr<Out = u32>>() -> T::Out {
+    return 3
+}
+
+fn ret_proj_to_proj(_ x: <B as Tr>::Out) -> <A as Tr>::Out {
+    return x
+}
+
+fn bare_ret() -> <U as Tr>::Out {
+    return
+}
+
+fn via_try(_ x: Option<u32>) -> <OptA as Tr>::Out {
+    let v = x?
+    Option::Some(v + 1)
+}
+
+#[test]
+fn test_return_in_associated_type_function() {
+    assert(A::via_self() == 1)
+    assert(via_path() == 2)
+    assert(via_generic<A>() == 3)
+    assert(ret_proj_to_proj(4) == 4)
+    bare_ret()
+    match via_try(Option::Some(5)) {
+        Option::Some(v) => assert(v == 6),
+        Option::None => assert(false),
+    }
+    match via_try(Option::None) {
+        Option::Some(_) => assert(false),
+        Option::None => {}
+    }
+}

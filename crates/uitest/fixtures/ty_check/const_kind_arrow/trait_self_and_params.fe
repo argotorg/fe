@@ -1,0 +1,98 @@
+struct Fixed<const N: usize> {}
+struct Hk<P: * -> *> {}
+struct S {}
+
+trait EmptyHkt where Self: * -> * {}
+impl EmptyHkt for String {}
+impl EmptyHkt for Fixed {}
+
+fn take_empty<P: * -> * + EmptyHkt>() {}
+
+fn call_empty() {
+    take_empty<String>()
+    take_empty<Fixed>()
+}
+
+trait Fun where Self: * -> * {
+    fn id<A>(_ x: own Self<A>) -> Self<A>
+}
+
+impl Fun for String {
+    fn id<A>(_ x: own String<A>) -> String<A> {
+        x
+    }
+}
+
+trait Tr<P: * -> *> {}
+impl Tr<String> for S {}
+fn req_tr<T: Tr<String>>() {}
+
+trait Tag {}
+impl<P: * -> *> Tag for Hk<P> {}
+impl Tag for Hk<String> {}
+
+trait MethodSlots {
+    fn m1<P: * -> *>()
+    fn m2<T>()
+    fn m3<const N: usize>()
+    fn m4<const N: usize>()
+}
+
+impl MethodSlots for S {
+    fn m1<const N: usize>() {}
+    fn m2<const N: usize>() {}
+    fn m3<T>() {}
+    fn m4<const N: bool>() {}
+}
+
+enum GenColor<X> {
+    Red,
+    Blue,
+}
+struct One {}
+trait HasA {
+    type A
+}
+impl HasA for One {
+    type A = GenColor<One>
+}
+trait TrGen<T: HasA<A = GenColor<T>>> {
+    fn m<const C: T::A>()
+}
+impl TrGen<One> for S {
+    fn m<const C: u8>() {}
+}
+
+struct Wrap<T> {
+    t: T,
+}
+
+trait GenericImplConstShape {
+    fn m<const N: u8, shape B>() -> u8
+    fn n<const N: u8>() -> u8
+}
+
+impl<T> GenericImplConstShape for Wrap<T> {
+    fn m<const N: usize, shape B>() -> u8 {
+        1
+    }
+    fn n<const N: usize>() -> u8 {
+        2
+    }
+}
+
+trait GenericImplTwoConsts {
+    fn m<const N: u8, const M: u8>() -> u8
+}
+
+impl<T> GenericImplTwoConsts for Wrap<T> {
+    fn m<const N: usize, const M: u8>() -> u8 {
+        1
+    }
+}
+
+// A const parameter written without a type is reported once, where it is
+// written; the comparison with the trait method adds nothing.
+struct MissingTyUnit {}
+trait MissingTyTr { fn m1<const N: u8>() -> u8 }
+impl MissingTyTr for MissingTyUnit { fn m1<const N>() -> u8 { 1 } }

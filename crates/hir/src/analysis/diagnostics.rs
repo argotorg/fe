@@ -19,13 +19,14 @@ use crate::analysis::{
             TyLowerDiag, VariadicIssue,
         },
         trait_def::TraitInstId,
-        ty_check::{EffectParamOwner, RecordLike},
+        ty_check::{EffectParamOwner, EvaluationStop, RecordLike, RequirementFailure},
         ty_def::{BorrowKind, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
         ty_lower::collect_generic_params,
     },
 };
 use crate::{
     ParserError, SpannedHirDb,
+    core::semantic::ZeroInvalidReason,
     hir_def::{
         AssocTyDecl, CallableDef, FieldIndex, GenericParamOwner, ModeMarker, PathKind, Trait,
         TypeMode, params::FuncParamMode,
@@ -42,6 +43,42 @@ use parser::TextRange;
 use std::cmp::Ordering;
 
 use common::file::File;
+
+fn format_kind_mismatch<'db>(
+    db: &dyn HirAnalysisDb,
+    expected: &Kind<'db>,
+    given: Option<&str>,
+    actual: &Kind<'db>,
+) -> String {
+    if *actual == Kind::Const {
+        return match given {
+            Some(given) => format!(
+                "expected `{}` kind, but `{given}` is a const value where a type is expected",
+                expected.pretty_print(db),
+            ),
+            None => format!(
+                "expected `{}` kind, but a const value is given",
+                expected.pretty_print(db),
+            ),
+        };
+    }
+    let base = match given {
+        Some(given) => format!(
+            "expected `{}` kind, but `{given}` has `{}` kind",
+            expected.pretty_print(db),
+            actual.pretty_print(db),
+        ),
+        None => format!(
+            "expected `{}` kind, but the given type has `{}` kind",
+            expected.pretty_print(db),
+            actual.pretty_print(db),
+        ),
+    };
+    match expected.const_slot_mismatch_detail(db, actual, given) {
+        Some(detail) => format!("{base}: {detail}"),
+        None => base,
+    }
+}
 
 fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId<'db>) -> String {
     match ty.data(db) {
@@ -164,10 +201,9 @@ fn format_type_mismatch_message<'db>(
     format!("expected `{expected_plain}`, but `{given_plain}` is given")
 }
 
-impl crate::analysis::ty::ty_check::RequirementFailure {
+impl RequirementFailure<'_> {
     /// Why the requirement does not hold, as the use's label says it.
     pub(crate) fn message(self) -> &'static str {
-        use crate::analysis::ty::ty_check::EvaluationStop;
         match self {
             Self::False => "condition evaluated to `false`",
             Self::Recursive => "recursive const requirement cannot establish itself",
@@ -182,6 +218,9 @@ impl crate::analysis::ty::ty_check::RequirementFailure {
                 "constant evaluation exceeded its recursion limit"
             }
             Self::Evaluation(EvaluationStop::RecursiveConst) => "recursive constant evaluation",
+            Self::Evaluation(EvaluationStop::BodyCheck(_)) => {
+                "constant evaluation runs a body that fails its analysis"
+            }
             Self::NotEstablished => {
                 "condition could not be established; the predicate must be a well-formed, \
                  evaluable bool"
@@ -269,6 +308,21 @@ fn primary_diag(
         vec![],
         error_code,
     )
+}
+
+/// The label that says where to annotate the string literal a call waits on.
+fn literal_label(
+    db: &dyn SpannedHirAnalysisDb,
+    literal: &Option<DynLazySpan<'_>>,
+) -> Option<SubDiagnostic> {
+    literal.as_ref().map(|literal| {
+        SubDiagnostic::new(
+            LabelStyle::Secondary,
+            "the call waits for the type of this literal; annotate it as `String<N>` or `DynString`"
+                .to_string(),
+            literal.resolve(db),
+        )
+    })
 }
 
 fn cmp_trait_inst_by_name<'db>(
@@ -1345,17 +1399,16 @@ impl DiagnosticVoucher for PathResDiag<'_> {
                 ident,
                 expected,
                 given,
-            } => primary_diag(
-                Severity::Error,
-                format!("invalid type argument kind for `{}`", ident.data(db)),
-                format!(
-                    "expected `{expected}` kind, but `{}` has `{}` kind",
-                    given.pretty_print(db),
-                    given.kind(db)
-                ),
-                span.resolve(db),
-                error_code,
-            ),
+            } => {
+                let given_display = given.pretty_print(db);
+                primary_diag(
+                    Severity::Error,
+                    format!("invalid type argument kind for `{}`", ident.data(db)),
+                    format_kind_mismatch(db, expected, Some(given_display), given.kind(db)),
+                    span.resolve(db),
+                    error_code,
+                )
+            }
 
             Self::ArgTypeMismatch {
                 span,
@@ -2074,12 +2127,8 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     let arg_kind = given.kind(db);
                     debug_assert!(!expected.does_match(arg_kind));
 
-                    format!(
-                        "expected `{}` kind, but `{}` has `{}` kind",
-                        expected,
-                        given.pretty_print(db),
-                        arg_kind
-                    )
+                    let given_display = given.pretty_print(db);
+                    format_kind_mismatch(db, expected, Some(given_display), arg_kind)
                 } else {
                     "too many generic arguments".to_string()
                 };
@@ -2209,12 +2258,19 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
             },
 
             Self::InconsistentKindBound { span, ty, bound } => {
-                let msg = format!(
-                    "`{}` is already declared with `{}` kind, but found `{}` kind here",
-                    ty.pretty_print(db),
-                    ty.kind(db),
-                    bound
+                let ty_display = ty.pretty_print(db);
+                let actual_kind = ty.kind(db);
+                let mut msg = format!(
+                    "`{ty_display}` is already declared with `{}` kind, but found `{}` kind here",
+                    actual_kind.pretty_print(db),
+                    bound.pretty_print(db)
                 );
+                if let Some(detail) =
+                    bound.const_slot_mismatch_detail(db, actual_kind, Some(ty_display))
+                {
+                    msg.push_str(": ");
+                    msg.push_str(&detail);
+                }
 
                 CompleteDiagnostic {
                     severity: Severity::Error,
@@ -2450,9 +2506,19 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
             ),
 
             Self::ContractFieldCallPointer { span, ty, pointer } => {
-                let space = match pointer.as_ptr(db) {
-                    Some((_, AddressSpace::Calldata)) => "calldata",
-                    _ => "memory",
+                let (space, note) = match pointer.as_ptr(db) {
+                    Some((_, AddressSpace::Calldata)) => (
+                        "calldata",
+                        "calldata lasts for one call, so a later one could not follow the pointer",
+                    ),
+                    Some((_, AddressSpace::Code)) => (
+                        "code",
+                        "code pointers depend on the executing bytecode, so a pointer created in init cannot be followed at runtime",
+                    ),
+                    _ => (
+                        "memory",
+                        "memory lasts for one call, so a later one could not follow the pointer",
+                    ),
                 };
                 let label = if ty == pointer {
                     format!("`{}` is a {space} pointer", ty.pretty_print(db))
@@ -2471,9 +2537,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                         message: label,
                         span: span.resolve(db),
                     }],
-                    notes: vec![format!(
-                        "{space} lasts for one call, so a later one could not follow the pointer"
-                    )],
+                    notes: vec![note.to_string()],
                     error_code,
                 }
             }
@@ -2524,12 +2588,31 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             },
 
-            Self::ContractFieldZeroInvalid { span, ty, invalid } => {
+            Self::ContractFieldZeroInvalid {
+                span,
+                ty,
+                invalid,
+                reason,
+            } => {
+                let (reason, note) = match reason {
+                    ZeroInvalidReason::UnsafeFields => (
+                        "has `unsafe` fields",
+                        "state starts zeroed, and the all-zero representation is no value of a type whose `unsafe` fields carry an invariant",
+                    ),
+                    ZeroInvalidReason::Uninhabited => (
+                        "is uninhabited",
+                        "state starts zeroed, and an uninhabited type has no valid values",
+                    ),
+                    ZeroInvalidReason::UninhabitedFirstVariant => (
+                        "has an uninhabited first variant",
+                        "state starts zeroed, and tag 0 selects an uninhabited variant",
+                    ),
+                };
                 let label = if ty == invalid {
-                    format!("`{}` has `unsafe` fields", ty.pretty_print(db))
+                    format!("`{}` {reason}", ty.pretty_print(db))
                 } else {
                     format!(
-                        "`{}` holds `{}`, which has `unsafe` fields",
+                        "`{}` holds `{}`, which {reason}",
                         ty.pretty_print(db),
                         invalid.pretty_print(db)
                     )
@@ -2545,9 +2628,7 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                         message: label,
                         span: span.resolve(db),
                     }],
-                    notes: vec![
-                        "state starts zeroed, and the all-zero representation is no value of a type whose `unsafe` fields carry an invariant".to_string(),
-                    ],
+                    notes: vec![note.to_string()],
                     error_code,
                 }
             }
@@ -2751,10 +2832,10 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             },
 
-            Self::ConstEvalPanicked { span, code } => primary_diag(
+            Self::ConstEvalAborted { span, abort } => primary_diag(
                 Severity::Error,
-                "panic in const context",
-                format!("panics with code {code:#x}"),
+                abort.headline(),
+                abort.label(db),
                 span.resolve(db),
                 error_code,
             ),
@@ -2879,6 +2960,8 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::ConstEvalBodyCheck(diagnostic) => diagnostic.to_complete(db),
+
             Self::TypeLoweringCycle(span) => primary_diag(
                 Severity::Error,
                 "cycle detected while resolving this type",
@@ -2947,9 +3030,9 @@ where
 impl DiagnosticVoucher for BodyDiag<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let error_code = GlobalErrorCode::new(DiagnosticPass::TyCheck, self.local_code());
-        let severity = Severity::Error;
+        let severity = self.severity();
 
-        match self {
+        let mut complete = match self {
             Self::TypeMismatch {
                 span,
                 expected,
@@ -2962,7 +3045,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 error_code,
             ),
             Self::InfiniteOccurrence(span) => primary_diag(
-                Severity::Error,
+                severity,
                 "infinite sized type found",
                 "infinite sized type found",
                 span.resolve(db),
@@ -2974,7 +3057,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 conflicat_with,
                 name,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: format!("duplicate binding `{}` in pattern", name.data(db)),
                 sub_diagnostics: vec![
                     SubDiagnostic {
@@ -2993,7 +3076,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::BindingsInOrPat(span) => primary_diag(
-                Severity::Error,
+                severity,
                 "bindings in `|` patterns are not supported",
                 "split this into separate arms or remove the binding",
                 span.resolve(db),
@@ -3001,7 +3084,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::DuplicatedRestPat(span) => primary_diag(
-                Severity::Error,
+                severity,
                 "duplicate `..` in pattern",
                 "`..` can be used only once",
                 span.resolve(db),
@@ -3009,7 +3092,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::UnexpectedRestPat(span) => primary_diag(
-                Severity::Error,
+                severity,
                 "unexpected `..` in pattern",
                 "`..` is only allowed inside tuple and record patterns",
                 span.resolve(db),
@@ -3032,7 +3115,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "invalid item is given here".to_string(),
                     sub_diagnostics: labels,
                     notes: vec![],
@@ -3064,7 +3147,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "expected unit variant".to_string(),
                     sub_diagnostics: labels,
                     notes: vec![],
@@ -3096,7 +3179,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "expected tuple variant".to_string(),
                     sub_diagnostics: labels,
                     notes: vec![],
@@ -3128,7 +3211,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "expected record variant or struct".to_string(),
                     sub_diagnostics: labels,
                     notes: vec![],
@@ -3141,7 +3224,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 expected,
                 given,
             } => primary_diag(
-                Severity::Error,
+                severity,
                 "field count mismatch",
                 format!("expected {expected} fields here, but {given} given"),
                 primary.resolve(db),
@@ -3153,7 +3236,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 first_use,
                 name,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "duplicated record field binding".to_string(),
                 sub_diagnostics: vec![
                     SubDiagnostic {
@@ -3172,7 +3255,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::RecordFieldNotFound { span, label } => primary_diag(
-                Severity::Error,
+                severity,
                 "specified field not found",
                 format!("field `{}` not found", label.data(db)),
                 span.resolve(db),
@@ -3195,7 +3278,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "explicit label is required".to_string(),
                     sub_diagnostics,
                     notes: vec![],
@@ -3229,7 +3312,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "missing fields in record pattern".to_string(),
                     sub_diagnostics,
                     notes: vec![],
@@ -3240,7 +3323,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             Self::UndefinedVariable(primary, ident, assoc_fn) => {
                 let ident = ident.data(db);
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "undefined variable".to_string(),
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -3267,7 +3350,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             Self::ContractFieldNotInUses { primary, field } => {
                 let field = field.data(db);
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!("contract field `{field}` is not in this handler's `uses`"),
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -3288,7 +3371,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let effect = owner.effects(db).data(db).get(idx);
                 let is_labeled = effect.and_then(|e| e.name).is_some();
                 let is_contract_scoped_uses = match owner {
-                    EffectParamOwner::Contract(_) => false,
+                    EffectParamOwner::Contract(_) | EffectParamOwner::ImplTraitRow { .. } => false,
                     EffectParamOwner::ContractInit { .. } => true,
                     EffectParamOwner::ContractRecvArm { .. } => true,
                     EffectParamOwner::Func(func) => matches!(
@@ -3298,7 +3381,6 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 };
 
                 let message = "unresolved effect".to_string();
-                let severity = Severity::Error;
                 if is_contract_scoped_uses && !is_labeled {
                     CompleteDiagnostic {
                         severity,
@@ -3425,7 +3507,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let key_str = key.pretty_print(db);
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!("missing effect `{key_str}` required by `{func_name}`"),
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -3473,7 +3555,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     row.name(db).map_or("<row>", |name| name.data(db))
                 );
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!("missing effect row `{row}` required by `{func_name}`"),
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -3499,7 +3581,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let key_str = key.pretty_print(db);
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "multiple effect candidates found".to_string(),
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -3544,7 +3626,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 sub_diagnostics.extend(split_demand_label(db, split));
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!(
                         "effect `{key_str}` must be mutable when calling `{func_name}`"
                     ),
@@ -3576,6 +3658,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 key,
                 is_mut,
                 closure,
+                literal,
             } => {
                 let func_name = func
                     .name(db)
@@ -3584,7 +3667,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let mode = if *is_mut { "mut " } else { "" };
                 let key = format!("{mode}{}", key.pretty_print(db));
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!(
                         "`{func_name}` needs `{key}` after its closure's effects are inferred"
                     ),
@@ -3602,7 +3685,10 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                             ),
                             span: closure.resolve(db),
                         },
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(literal_label(db, literal))
+                    .collect(),
                     notes: vec![
                         "annotate the types the call depends on in the closure's body, so that it resolves there"
                             .to_string(),
@@ -3643,7 +3729,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!(
                         "effect `{key_str}` provided to `{func_name}` has type `{given_ty}`, but `{expected_ty}` is required"
                     ),
@@ -3685,7 +3771,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!(
                         "effect provider mismatch for `{key_str}` when calling `{func_name}`"
                     ),
@@ -3727,7 +3813,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!(
                         "effect `{key_str}` supplied to `{func_name}` does not satisfy `{trait_str}`"
                     ),
@@ -3747,7 +3833,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let trait_str = trait_req.pretty_print(db, false);
                 let given_ty = given.pretty_print(db).to_string();
 
-                primary_diag(Severity::Error, format!(
+                primary_diag(severity, format!(
                         "keyed effect binding `{key_str}` requires `{given_ty}` to implement `{trait_str}`"
                     ), format!(
                             "`{given_ty}` does not implement `{trait_str}` for effect `{key_str}`"
@@ -3761,7 +3847,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             } => {
                 let key_str = key.pretty_print(db);
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!("effect `{key_str}` is provided twice in one `with`"),
                     sub_diagnostics: vec![
                         SubDiagnostic {
@@ -3790,7 +3876,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let expected_ty = pretty_print_ty_for_mismatch(db, *expected);
                 let given_ty = pretty_print_ty_for_mismatch(db, *given);
 
-                primary_diag(Severity::Error, format!(
+                primary_diag(severity, format!(
                         "keyed effect binding `{key_str}` requires a provider compatible with `{expected_ty}`, but `{given_ty}` is given",
                     ), format!(
                             "`{given_ty}` is not compatible with keyed effect `{key_str}`",
@@ -3842,7 +3928,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "returned type mismatch".to_string(),
                     sub_diagnostics,
                     notes: vec![],
@@ -3850,12 +3936,39 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
             }
             Self::TypeMustBeKnown(span) => primary_diag(
-                Severity::Error,
+                severity,
                 "type must be known",
                 "type must be known here",
                 span.resolve(db),
                 error_code,
             ),
+
+            Self::StringLiteralTypeNeeded { primary, literal } => {
+                let mut sub_diagnostics = vec![SubDiagnostic::new(
+                    LabelStyle::Primary,
+                    if literal.is_some() {
+                        "the type of this string literal is needed here".to_string()
+                    } else {
+                        "the type of this string literal is needed here; annotate it as `String<N>` or `DynString`"
+                            .to_string()
+                    },
+                    primary.resolve(db),
+                )];
+                if let Some(literal) = literal {
+                    sub_diagnostics.push(SubDiagnostic::new(
+                        LabelStyle::Secondary,
+                        "annotate this literal as `String<N>` or `DynString`".to_string(),
+                        literal.resolve(db),
+                    ));
+                }
+                CompleteDiagnostic::new(
+                    severity,
+                    "type must be known".to_string(),
+                    sub_diagnostics,
+                    vec![],
+                    error_code,
+                )
+            }
 
             Self::TypeSizeOverflow { primary, ty } => primary_diag(
                 severity,
@@ -3890,14 +4003,33 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 reason,
                 inferred,
             } => {
-                let mut diag = const_requirement_diag(
-                    severity,
-                    primary,
-                    predicate,
-                    reason.message(),
-                    error_code,
-                    db,
-                );
+                let mut diag = match reason {
+                    // The body evaluation ran reports its own error, which
+                    // the use reveals.
+                    RequirementFailure::Evaluation(EvaluationStop::BodyCheck(fault)) => {
+                        let mut diag = revealed_const_fault(
+                            db,
+                            &TyLowerDiag::ConstEvalBodyCheck(*fault).into(),
+                            reason.message(),
+                            primary,
+                            error_code,
+                        );
+                        diag.sub_diagnostics.push(SubDiagnostic::new(
+                            LabelStyle::Secondary,
+                            "required by this predicate".to_string(),
+                            predicate.resolve(db),
+                        ));
+                        diag
+                    }
+                    _ => const_requirement_diag(
+                        severity,
+                        primary,
+                        predicate,
+                        reason.message(),
+                        error_code,
+                        db,
+                    ),
+                };
                 if let Some(ty) = inferred {
                     diag.notes.push(format!(
                         "the type `{}` is inferred here",
@@ -3948,7 +4080,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             }
 
             Self::RuntimeParameterInConst { primary, path } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "runtime parameter cannot be used in a type-level const expression".to_string(),
                 sub_diagnostics: vec![SubDiagnostic::new(
                     LabelStyle::Primary,
@@ -4002,6 +4134,14 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 error_code,
             ),
 
+            Self::FieldTypeConstFault { field, fault } => revealed_const_fault(
+                db,
+                fault,
+                "in the type of this field",
+                field,
+                error_code,
+            ),
+
             Self::StaticAssertFailed {
                 primary,
                 comparison,
@@ -4030,24 +4170,17 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 primary,
                 from,
                 to,
-                hint,
+                lossy,
+                note,
             } => {
-                let notes = if let Some(hint) = hint {
-                    // Use the specific hint instead of the generic downcast suggestion.
-                    vec![hint.clone()]
-                } else if from.is_bool(db) || to.is_bool(db) {
-                    vec!["casts involving `bool` are not supported".to_string()]
-                } else {
-                    vec![concat!(
-                        "try using `.downcast()` for checked narrowing/sign changes, ",
-                        "or `.downcast_truncate()` / `.downcast_saturate()` / `.downcast_unchecked()`"
-                    )
-                    .to_string()]
-                };
-
                 CompleteDiagnostic {
-                    severity: Severity::Error,
-                    message: "cast is not provably lossless".to_string(),
+                    severity,
+                    message: if *lossy {
+                        "cast is not provably lossless"
+                    } else {
+                        "invalid cast"
+                    }
+                    .to_string(),
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
                         message: format!(
@@ -4057,7 +4190,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ),
                         span: primary.resolve(db),
                     }],
-                    notes,
+                    notes: vec![note.clone()],
                     error_code,
                 }
             }
@@ -4065,12 +4198,12 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 primary,
                 literal,
                 ty,
-            } => primary_diag(Severity::Error, "integer literal out of range", format!(
+            } => primary_diag(severity, "integer literal out of range", format!(
                         "`{literal}` is not representable in `{}`",
                         ty.pretty_print(db),
                     ), primary.resolve(db), error_code),
             Self::ArrayIndexOutOfBounds { primary, index, len } => primary_diag(
-                Severity::Error,
+                severity,
                 "index out of bounds",
                 format!(
                         "index `{}` is out of bounds for array of length `{len}`",
@@ -4098,7 +4231,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 };
 
                 primary_diag(
-                    Severity::Error,
+                    severity,
                     "invalid field index",
                     message,
                     primary.resolve(db),
@@ -4142,7 +4275,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     vec![]
                 };
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!("`{}` trait is not implemented", trait_path.pretty_print(db)),
                     sub_diagnostics,
                     notes,
@@ -4150,21 +4283,21 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
             }
             Self::BlackBoxNonScalar { primary, ty } => primary_diag(
-                Severity::Error,
+                severity,
                 "`core::hint::black_box` requires a scalar argument",
                 format!("expected an integer or `bool`, but found `{}`", ty.pretty_print(db)),
                 primary.resolve(db),
                 error_code,
             ),
             Self::UnsupportedMacroCall(primary) => primary_diag(
-                Severity::Error,
+                severity,
                 "unsupported macro call",
                 "the macros are `assert!`, `format!`, `write!`, `writeln!`, `print!`, `println!`, `eprint!` and `eprintln!`",
                 primary.resolve(db),
                 error_code,
             ),
             Self::UnsupportedUnaryPlus(primary) => primary_diag(
-                Severity::Error,
+                severity,
                 "unary `+` is not supported",
                 "remove the unary `+`",
                 primary.resolve(db),
@@ -4172,7 +4305,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::BorrowFromNonPlace { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "cannot borrow from this expression",
                 "expected a place expression",
                 primary.resolve(db),
@@ -4208,7 +4341,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 sub_diagnostics.extend(split_demand_label(db, split));
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "mutable borrow requires a mutable place".to_string(),
                     sub_diagnostics,
                     notes,
@@ -4227,7 +4360,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 };
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!("`{kw}` argument must be a place"),
                     sub_diagnostics: [SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -4258,7 +4391,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 };
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "explicit borrow required".to_string(),
                     sub_diagnostics: [SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -4280,14 +4413,17 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
             }
 
-            Self::AccessNotValue { primary } => CompleteDiagnostic {
-                severity: Severity::Error,
+            Self::AccessNotValue { primary, literal } => CompleteDiagnostic {
+                severity,
                 message: "an access is not a value".to_string(),
-                sub_diagnostics: vec![SubDiagnostic {
+                sub_diagnostics: [SubDiagnostic {
                     style: LabelStyle::Primary,
                     message: "this access is used as a value".to_string(),
                     span: primary.resolve(db),
-                }],
+                }]
+                .into_iter()
+                .chain(literal_label(db, literal))
+                .collect(),
                 notes: vec![
                     "bind an access with `let`, pass it to a `mut` or view parameter, or yield it from a projection"
                         .to_string(),
@@ -4296,7 +4432,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::AccessChoiceNeedsProjection { primary } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "a runtime choice between accesses needs a projection".to_string(),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4311,7 +4447,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::UnsafeSplitOperand { primary, callee } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "an unsafe split component is a place or a `#[raw_place]` call"
                     .to_string(),
                 sub_diagnostics: vec![SubDiagnostic {
@@ -4327,7 +4463,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::RefBindingRequired { primary, ty } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "a read access needs a `ref` binding".to_string(),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4345,7 +4481,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::MutBindingRequired { primary, ty } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "a `mut` result needs a `mut` binding".to_string(),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4369,7 +4505,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     ("ref", "remove `ref`: an owned value is bound by value")
                 };
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!("a `{marker}` binding needs a place or an access"),
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -4382,7 +4518,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             }
 
             Self::VarOfAccess { primary } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "`var` binds a value, not an access".to_string(),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4397,7 +4533,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::MaybeMutWithoutMode { primary } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "`mut?` outside a `mut?` function".to_string(),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4415,7 +4551,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 primary,
                 split_reads,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "a `mut` binding needs a mutable place or access".to_string(),
                 sub_diagnostics: [SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4437,7 +4573,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 name,
                 write,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: format!(
                     "{} an `unsafe` field requires an `unsafe` block",
                     if *write { "writing" } else { "initializing" }
@@ -4455,7 +4591,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::VarOfNoValue { primary, ty } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: format!("`{}` has no value for `var` to hold", ty.pretty_print(db)),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4513,7 +4649,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     span: span.resolve(db),
                 }));
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message,
                     sub_diagnostics,
                     notes: vec![note.to_string()],
@@ -4522,7 +4658,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             }
 
             Self::MutAccessCopied { primary, ty } => CompleteDiagnostic {
-                severity: Severity::Warning,
+                severity,
                 message: "`var` copies a `mut` access".to_string(),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4540,7 +4676,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::TupleOfAccesses { primary } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "a tuple does not hold accesses".to_string(),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4555,7 +4691,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::InvalidYield { primary, shape } => primary_diag(
-                Severity::Error,
+                severity,
                 "invalid yield",
                 format!("this does not yield `{shape}`"),
                 primary.resolve(db),
@@ -4563,7 +4699,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::RefutableLetPattern { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "refutable pattern in `let`",
                 "this pattern may not match; handle the other cases with `let … else`",
                 primary.resolve(db),
@@ -4571,7 +4707,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::ProductArgExpected { primary, expected } => primary_diag(
-                Severity::Error,
+                severity,
                 "a product parameter takes a tuple of its parts",
                 format!("pass a part for each of `{}`", expected.pretty_print_product(db)),
                 primary.resolve(db),
@@ -4591,7 +4727,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     "the parameter"
                 };
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "this argument grants a product's parts too weakly".to_string(),
                     sub_diagnostics: [SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -4611,7 +4747,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             }
 
             Self::RefutableParamPattern { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "refutable pattern in a parameter",
                 "this pattern may not match every argument",
                 primary.resolve(db),
@@ -4619,7 +4755,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::RefutableLoopPattern { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "refutable pattern in `for`",
                 "this pattern may not match every step",
                 primary.resolve(db),
@@ -4627,7 +4763,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::RefutableRecvArmPattern { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "refutable pattern in a recv arm",
                 "this pattern may not match every value of its variant",
                 primary.resolve(db),
@@ -4635,7 +4771,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::ConstPatternType { primary, ty } => primary_diag(
-                Severity::Error,
+                severity,
                 "unsupported constant pattern",
                 format!(
                     "a constant pattern must be an integer or `bool`, but this has type `{}`",
@@ -4646,7 +4782,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::GenericConstPattern { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "unsupported constant pattern",
                 "a constant pattern can't depend on generic parameters",
                 primary.resolve(db),
@@ -4654,7 +4790,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::InvalidConstPattern { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "failed to evaluate constant pattern",
                 "this constant's definition is invalid or depends on this pattern",
                 primary.resolve(db),
@@ -4686,7 +4822,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     ),
                 };
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message,
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -4704,7 +4840,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 name,
                 effect,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: if *effect {
                     format!("`{}` is also bound by an effect", name.data(db))
                 } else {
@@ -4727,7 +4863,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::LetElseMustDiverge { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "`let … else` block must diverge",
                 "this block must return, break, continue or revert",
                 primary.resolve(db),
@@ -4735,7 +4871,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::TryOnNonSum { primary, ty } => primary_diag(
-                Severity::Error,
+                severity,
                 "`?` needs an `Option` or a `Result`",
                 format!("this has type `{}`", ty.pretty_print(db)),
                 primary.resolve(db),
@@ -4747,7 +4883,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 operand,
                 ret,
             } => primary_diag(
-                Severity::Error,
+                severity,
                 "`?` cannot return from this function",
                 format!(
                     "`?` on `{}` may exit early, but `{}` cannot carry its `None` or `Err`",
@@ -4763,7 +4899,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 ty,
                 position,
             } => primary_diag(
-                Severity::Error,
+                severity,
                 format!(
                     "this call instantiates its callee at the `#[view]` type `{}`",
                     ty.pretty_print(db)
@@ -4774,7 +4910,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::YieldOutsideProjection { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "`yield` outside a projection",
                 "only a function returning `ref`, `mut` or a yield shape can yield",
                 primary.resolve(db),
@@ -4793,11 +4929,11 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         "bind the shape's components with a tuple or variant pattern",
                     )
                 };
-                primary_diag(Severity::Error, message, label, primary.resolve(db), error_code)
+                primary_diag(severity, message, label, primary.resolve(db), error_code)
             }
 
             Self::ArrayRepeatRequiresCopy { primary, ty } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "array repetition requires `Copy`".to_string(),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4815,7 +4951,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::NonAssignableExpr(primary) => primary_diag(
-                Severity::Error,
+                severity,
                 "not assignable left-hand side of assignment",
                 "cant assign to this expression",
                 primary.resolve(db),
@@ -4866,6 +5002,9 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         MutabilityFix::Calldata => {
                             format!("`{name}` points into calldata, which is read-only")
                         }
+                        MutabilityFix::Code => {
+                            format!("`{name}` points into code, which is read-only")
+                        }
                     };
                     sub_diagnostics.push(SubDiagnostic {
                         style: LabelStyle::Secondary,
@@ -4875,7 +5014,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "left-hand side of assignment is immutable".to_string(),
                     sub_diagnostics,
                     notes: vec![],
@@ -4909,7 +5048,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "immutable contract field is not initialized".to_string(),
                     sub_diagnostics,
                     notes: vec![format!(
@@ -4926,7 +5065,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 field,
                 space,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: format!("{}-backed contract fields are not supported", space.pretty()),
                 sub_diagnostics: vec![SubDiagnostic {
                     style: LabelStyle::Primary,
@@ -4952,7 +5091,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 field,
                 field_span,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "cannot bind immutable contract field as `mut`".to_string(),
                 sub_diagnostics: vec![
                     SubDiagnostic {
@@ -4978,7 +5117,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 effect,
                 effect_span,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "cannot bind immutable contract effect as `mut`".to_string(),
                 sub_diagnostics: vec![
                     SubDiagnostic {
@@ -5003,7 +5142,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let stmt = if *is_break { "break" } else { "continue" };
 
                 primary_diag(
-                    Severity::Error,
+                    severity,
                     format!("`{stmt}` is not allowed outside of a loop"),
                     format!("`{stmt}` is not allowed here"),
                     primary.resolve(db),
@@ -5019,7 +5158,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let trait_name = trait_name.data(db);
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!("`{trait_name}` needs to be implemented for {ty}"),
                     sub_diagnostics: vec![
                         SubDiagnostic {
@@ -5040,7 +5179,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
 
             Self::NotCallable(primary, ty) => {
                 let ty = ty.pretty_print(db);
-                primary_diag(Severity::Error, format!("expected function, found `{ty}`"), format!(
+                primary_diag(severity, format!("expected function, found `{ty}`"), format!(
                             "call expression requires function; `{ty}` is not callable"
                         ), primary.resolve(db), error_code)
             }
@@ -5054,7 +5193,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let field = field.data(db);
                 let receiver = receiver.map_or("…".to_string(), |name| name.data(db).to_string());
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: format!(
                         "no method named `{field}` found for `{}`",
                         receiver_ty.pretty_print(db)
@@ -5077,7 +5216,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 given,
                 expected,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "too many generic arguments".to_string(),
                 sub_diagnostics: vec![
                     SubDiagnostic {
@@ -5107,7 +5246,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 given,
                 expected,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "argument number mismatch".to_string(),
                 sub_diagnostics: vec![
                     SubDiagnostic {
@@ -5126,7 +5265,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             },
 
             Self::OpaqueShapeBound { primary, shape } => primary_diag(
-                Severity::Error,
+                severity,
                 format!("a value of `{}` can only be passed on", shape.pretty_print(db)),
                 "its parts are not known here: return it, or pass it to a parameter of the same shape",
                 primary.resolve(db),
@@ -5138,7 +5277,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 def_span,
                 shape,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: "the callee's parameters are not known".to_string(),
                 sub_diagnostics: vec![
                     SubDiagnostic {
@@ -5163,7 +5302,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 primary,
                 given,
             } => primary_diag(
-                Severity::Error,
+                severity,
                 "`assert!` argument number mismatch",
                 format!("expected 1 or 2 arguments, but {given} given"),
                 primary.resolve(db),
@@ -5171,7 +5310,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::AssertMessageMustBeStringLiteral { primary } => primary_diag(
-                Severity::Error,
+                severity,
                 "`assert!` message must be a string literal",
                 "use a string literal for the revert message",
                 primary.resolve(db),
@@ -5209,7 +5348,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 });
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "argument label mismatch".to_string(),
                     sub_diagnostics,
                     notes: vec![],
@@ -5223,7 +5362,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 func_name,
                 func_ty,
             } => CompleteDiagnostic {
-                severity: Severity::Error,
+                severity,
                 message: format!("`{}` is not a method", func_name.data(db)),
                 sub_diagnostics: vec![
                     SubDiagnostic {
@@ -5277,7 +5416,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "ambiguous method call".to_string(),
                     sub_diagnostics,
                     notes: vec![],
@@ -5362,7 +5501,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "multiple trait candidates found".to_string(),
                     sub_diagnostics,
                     notes: vec![],
@@ -5400,7 +5539,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "ambiguous trait implementation".to_string(),
                     sub_diagnostics,
                     notes: vec![],
@@ -5426,7 +5565,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 }
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "trait is not in the scope".to_string(),
                     sub_diagnostics,
                     notes: vec![],
@@ -5435,7 +5574,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             }
 
             Self::NotValue { primary, given } => primary_diag(
-                Severity::Error,
+                severity,
                 "value is expected",
                 format!(
                         "`{}` cannot be used as a value",
@@ -5449,7 +5588,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
             ),
 
             Self::VariadicArgLabel(primary) => primary_diag(
-                Severity::Error,
+                severity,
                 "a variadic argument takes no label",
                 "no parameter has this label",
                 primary.resolve(db),
@@ -5466,7 +5605,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     "a variadic argument is an `i32`, `u32`, `i64`, `u64`, `isize`, `usize` or a raw pointer"
                 };
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "a variadic argument must be a C integer or a raw pointer".to_string(),
                     sub_diagnostics: vec![SubDiagnostic {
                         style: LabelStyle::Primary,
@@ -5536,7 +5675,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 });
 
                 CompleteDiagnostic {
-                    severity: Severity::Error,
+                    severity,
                     message: "type annotation is needed".to_string(),
                     sub_diagnostics: vec![
                         SubDiagnostic {
@@ -6138,7 +6277,9 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                     error_code,
                 )
             }
-        }
+        };
+        complete.severity = severity;
+        complete
     }
 }
 
@@ -6237,6 +6378,32 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
                     error_code,
                 )
             }
+
+            Self::DuplicateMember {
+                primary,
+                conflict_with,
+                name,
+            } => {
+                let name = name.data(db);
+                CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: format!("duplicate definition of `{name}`"),
+                    sub_diagnostics: vec![
+                        SubDiagnostic {
+                            style: LabelStyle::Primary,
+                            message: format!("`{name}` is defined more than once"),
+                            span: primary.resolve(db),
+                        },
+                        SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message: "conflicts with this definition".to_string(),
+                            span: conflict_with.resolve(db),
+                        },
+                    ],
+                    notes: vec![],
+                    error_code,
+                }
+            }
         }
     }
 }
@@ -6288,9 +6455,7 @@ impl DiagnosticVoucher for TraitConstraintDiag<'_> {
                 primary_diag(
                     severity,
                     "given trait argument kind mismatch",
-                    format!(
-                        "expected `{expected}` kind, but `{ty_display}` has `{actual_kind}` kind",
-                    ),
+                    format_kind_mismatch(db, expected, Some(ty_display), actual_kind),
                     span.resolve(db),
                     error_code,
                 )
@@ -6481,28 +6646,62 @@ impl DiagnosticVoucher for ImplDiag<'_> {
                 trait_m,
                 impl_m,
                 param_idx,
+                expected_const_ty,
+                given_const_ty,
             } => {
-                let message = format!(
-                    "expected `{}` kind, but the given type has `{}` kind",
-                    trait_m.explicit_params(db)[*param_idx].kind(db),
-                    impl_m.explicit_params(db)[*param_idx].kind(db),
-                );
+                let trait_param = trait_m.explicit_params(db)[*param_idx];
+                let impl_param = impl_m.explicit_params(db)[*param_idx];
+                let message = match (*expected_const_ty, *given_const_ty) {
+                    (None, None) => {
+                        format_kind_mismatch(db, trait_param.kind(db), None, impl_param.kind(db))
+                    }
+                    (None, Some(impl_const_ty)) => {
+                        let trait_kind = trait_param.kind(db).pretty_print(db);
+                        if impl_const_ty.has_invalid(db) {
+                            format!(
+                                "expected a type parameter of `{trait_kind}` kind, but a const parameter is given"
+                            )
+                        } else {
+                            format!(
+                                "expected a type parameter of `{trait_kind}` kind, but a const parameter of type `{}` is given",
+                                impl_const_ty.pretty_print(db),
+                            )
+                        }
+                    }
+                    (Some(trait_const_ty), None) => {
+                        let impl_kind = impl_param.kind(db).pretty_print(db);
+                        if trait_const_ty.has_invalid(db) {
+                            format!(
+                                "expected a const parameter, but a type parameter of `{impl_kind}` kind is given"
+                            )
+                        } else {
+                            format!(
+                                "expected a const parameter of type `{}`, but a type parameter of `{impl_kind}` kind is given",
+                                trait_const_ty.pretty_print(db),
+                            )
+                        }
+                    }
+                    (Some(trait_const_ty), Some(impl_const_ty)) => format!(
+                        "expected a const parameter of type `{}`, but a const parameter of type `{}` is given",
+                        trait_const_ty.pretty_print(db),
+                        impl_const_ty.pretty_print(db),
+                    ),
+                };
 
                 // Prefer to highlight the specific generic type parameter that
                 // mismatches, falling back to the whole parameter list if we
                 // cannot resolve it (e.g., for variant constructors).
                 let span = match impl_m {
                     CallableDef::Func(func) => {
-                        // Map from "explicit param index" back to the original
-                        // index in the owner's generic parameter list.
-                        let offset = impl_m.offset_to_explicit_params_position(db);
-                        let original_idx = offset + *param_idx;
                         let owner = GenericParamOwner::Func(*func);
 
-                        owner.params(db).nth(original_idx).map_or_else(
-                            || impl_m.param_list_span().resolve(db),
-                            |p| p.name_span().resolve(db),
-                        )
+                        owner
+                            .params(db)
+                            .nth(*param_idx)
+                            .and_then(|p| {
+                                p.name_span().resolve(db).or_else(|| p.span().resolve(db))
+                            })
+                            .or_else(|| impl_m.param_list_span().resolve(db))
                     }
                     _ => impl_m.param_list_span().resolve(db),
                 };

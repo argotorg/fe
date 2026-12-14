@@ -1,7 +1,12 @@
+use rustc_hash::FxHashSet;
+
 use crate::core::hir_def::{ItemKind, Use, scope_graph::ScopeId};
 
 use crate::analysis::{
     HirAnalysisDb,
+    name_resolution::{
+        EarlyNameQueryId, NameDomain, NameResKind, QueryDirective, resolve_imports, resolve_query,
+    },
     ty::{
         const_ty::ConstTyData,
         ty_def::{TyBase, TyData, TyId},
@@ -112,12 +117,100 @@ pub(crate) fn is_ty_visible_from(db: &dyn HirAnalysisDb, ty: TyId, from_scope: S
                 is_scope_visible_from(db, body.scope(), from_scope)
             }
         },
-        TyData::TyVar(_) | TyData::Never | TyData::Invalid(_) => true,
-        TyData::QualifiedTy(trait_inst) => {
-            is_scope_visible_from(db, trait_inst.def(db).scope(), from_scope)
-        }
+        // A qualified type `<T as Trait>` names no item: its type and trait
+        // are paths of their own, each checked where it is written.
+        TyData::TyVar(_) | TyData::Never | TyData::Invalid(_) | TyData::QualifiedTy(_) => true,
         TyData::TyApp(_, _) => unreachable!(),
     }
+}
+
+/// Return `true` if `scope` can be named by a plain path written in `from_scope`
+/// under Fe's plain-path resolution and segment-visibility rules.
+///
+/// Each re-export candidate is resolved through [`resolve_query`] in the
+/// exporting module so shadowed or ambiguous glob imports are rejected exactly
+/// as they are for a written plain path.
+pub(super) fn is_scope_nameable_by_plain_path(
+    db: &dyn HirAnalysisDb,
+    scope: ScopeId,
+    from_scope: ScopeId,
+) -> bool {
+    let mut visiting = FxHashSet::default();
+    is_scope_nameable_by_plain_path_impl(db, scope, from_scope, &mut visiting)
+}
+
+fn is_scope_nameable_by_plain_path_impl<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    from_scope: ScopeId<'db>,
+    visiting: &mut FxHashSet<ScopeId<'db>>,
+) -> bool {
+    if !is_scope_visible_from(db, scope, from_scope) {
+        return false;
+    }
+    let Some(parent) = scope.parent(db) else {
+        return true;
+    };
+    if !visiting.insert(scope) {
+        return false;
+    }
+    if is_scope_nameable_by_plain_path_impl(db, parent, from_scope, visiting) {
+        visiting.remove(&scope);
+        return true;
+    }
+
+    let target = NameResKind::Scope(scope);
+    let directive = QueryDirective::new().disallow_external().disallow_lex();
+    let scope_ingot = scope.ingot(db);
+    let from_ingot = (from_scope.ingot(db) != scope_ingot).then_some(from_scope.ingot(db));
+    let resolves_here = |import_scope: ScopeId<'db>, ident| {
+        resolve_query(
+            db,
+            EarlyNameQueryId::new(db, ident, import_scope, directive),
+        )
+        .pick(NameDomain::TYPE)
+        .as_ref()
+        .is_ok_and(|res| res.kind == target && res.is_visible(db, from_scope))
+    };
+
+    for ingot in [Some(scope_ingot), from_ingot].into_iter().flatten() {
+        let imports = &resolve_imports(db, ingot).1;
+
+        let named_scopes = imports
+            .named_resolved
+            .iter()
+            .filter_map(|(&import_scope, named)| {
+                named
+                    .iter()
+                    .any(|(&ident, bucket)| {
+                        bucket.iter_ok().any(|res| res.kind == target)
+                            && resolves_here(import_scope, ident)
+                    })
+                    .then_some(import_scope)
+            });
+        let glob_scopes = imports
+            .glob_resolved
+            .iter()
+            .filter_map(|(&import_scope, glob)| {
+                glob.iter()
+                    .any(|(_, map)| {
+                        map.iter().any(|(&ident, list)| {
+                            list.iter().any(|res| res.kind == target)
+                                && resolves_here(import_scope, ident)
+                        })
+                    })
+                    .then_some(import_scope)
+            });
+        for import_scope in named_scopes.chain(glob_scopes) {
+            if is_scope_nameable_by_plain_path_impl(db, import_scope, from_scope, visiting) {
+                visiting.remove(&scope);
+                return true;
+            }
+        }
+    }
+
+    visiting.remove(&scope);
+    false
 }
 
 /// Return `true` if the given `use_` is visible from the `ref_scope`.

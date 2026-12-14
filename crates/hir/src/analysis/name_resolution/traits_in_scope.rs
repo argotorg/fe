@@ -4,10 +4,7 @@ use common::indexmap::IndexSet;
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        NameResKind,
-        items_in_scope::item_scope,
-        path_resolver::{resolve_type_path_definition, shadowed_trait},
-        resolve_imports,
+        items_in_scope::item_scope, path_resolver::resolve_trait_path_definition, resolve_imports,
     },
 };
 
@@ -17,6 +14,27 @@ pub fn available_traits_in_scope<'db>(
     scope: ScopeId<'db>,
 ) -> &'db IndexSet<Trait<'db>> {
     available_traits_in_scope_impl(db, TraitScope::new(db, item_scope(db, scope)))
+}
+
+/// The candidates a method call or `Type::Item` path chooses among: a sole
+/// candidate wherever its trait is, but among several only those `visible`
+/// accepts, the ones whose trait is in scope, so an unrelated trait elsewhere,
+/// even in another ingot, cannot make the selection ambiguous. When several
+/// candidates are found and none is visible, they are all returned as the
+/// error.
+pub(crate) fn visible_candidates<T, P: Fn(&T) -> bool>(
+    mut candidates: Vec<T>,
+    visible: impl FnOnce() -> P,
+) -> Result<Vec<T>, Vec<T>> {
+    if candidates.len() < 2 {
+        return Ok(candidates);
+    }
+    let visible = visible();
+    if !candidates.iter().any(&visible) {
+        return Err(candidates);
+    }
+    candidates.retain(visible);
+    Ok(candidates)
 }
 
 /// The traits whose items a method call or `Type::Item` path in `scope` may
@@ -53,15 +71,7 @@ pub(crate) fn traits_available_for_selection<'db>(
             .flat_map(|pred| pred.bounds(db).map(|bound| bound.trait_ref(db)));
         pending.extend(super_refs.chain(self_bounds).filter_map(|trait_ref| {
             let path = trait_ref.path(db).to_opt()?;
-            let scope = trait_def.scope();
-            let definition = resolve_type_path_definition(db, path, scope)?;
-            match shadowed_trait(db, path, scope, definition).map_or(definition, |outer| outer.kind)
-            {
-                NameResKind::Scope(ScopeId::Item(ItemKind::Trait(super_trait))) => {
-                    Some(super_trait)
-                }
-                NameResKind::Scope(_) | NameResKind::Prim(_) => None,
-            }
+            resolve_trait_path_definition(db, path, trait_def.scope())
         }));
     }
     available

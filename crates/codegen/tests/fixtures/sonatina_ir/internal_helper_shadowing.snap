@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/internal_helper_shadowing.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 type @layout_0 = {i64, i64};
 type @layout_1 = {@layout_0, @layout_0};

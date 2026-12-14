@@ -1,0 +1,126 @@
+// A trait's default constant typed by a trait parameter or associated type
+// is typed as each selection gives that type: through a generic or
+// conditional implementation, a caller's bounds, the trait's own default
+// methods, and a type-level use.
+trait Typed {
+    type X
+    const D: Self::X = 1 / 1
+}
+
+trait Marker {}
+
+trait Helper {
+    type Out
+}
+
+struct M {}
+struct H {}
+struct Wrap<T> {}
+struct Bounded<T> {}
+struct Projected<T> {}
+
+impl Marker for M {}
+
+impl Helper for H {
+    type Out = usize
+}
+
+impl<T> Typed for Wrap<T> {
+    type X = T
+}
+
+impl<T: Marker> Typed for Bounded<T> {
+    type X = usize
+}
+
+impl<T: Helper> Typed for Projected<T> {
+    type X = T::Out
+}
+
+fn generic<T>() -> T {
+    Wrap<T>::D
+}
+
+fn bounded<T: Marker>() -> usize {
+    Bounded<T>::D
+}
+
+fn bounded_len<T: Marker>() -> [u8; Bounded<T>::D] {
+    [7]
+}
+
+fn projected<T: Helper<Out = usize>>() -> usize {
+    Projected<T>::D
+}
+
+fn projected_len<T: Helper<Out = usize>>() -> [u8; Projected<T>::D] {
+    [8]
+}
+
+const WIDE: u32 = Wrap<u32>::D
+
+// A default method selects the trait's default for arguments over the
+// trait's own parameters.
+trait Swap<A, B> {
+    const FIRST: A = 1 + 0
+    fn second() -> B {
+        <Pair<Self> as Swap<B, A>>::FIRST
+    }
+}
+
+struct Pair<T> {}
+
+impl<T, A, B> Swap<A, B> for Pair<T> {}
+
+trait Depth {
+    type X
+    const DEPTH: Self::X = 1
+    fn deeper() -> <Nest<Self> as Depth>::X
+        where Self: Marker
+    {
+        <Nest<Self> as Depth>::DEPTH
+    }
+}
+
+struct Nest<T> {}
+
+impl Depth for M {
+    type X = u8
+}
+
+impl<T: Marker> Depth for Nest<T> {
+    type X = u256
+}
+
+trait Lengths {
+    type X
+    const IF: Self::X = if true { 2 } else { 3 }
+    const LET: Self::X = {
+        let n = 1
+        n
+    }
+}
+
+impl Lengths for M {
+    type X = usize
+}
+
+fn lengths() -> usize {
+    let a: [u8; M::IF] = [0; 2]
+    let b: [u8; M::LET] = [0; 1]
+    a.len() + b.len()
+}
+
+#[test]
+fn defaults_take_the_selected_type() {
+    assert!(generic<u8>() == 1)
+    assert!(bounded<M>() == 1)
+    assert!(bounded_len<M>()[0] == 7)
+    assert!(projected<H>() == 1)
+    assert!(projected_len<H>()[0] == 8)
+    assert!(WIDE == 1)
+    let first: u32 = <Pair<u8> as Swap<u16, u32>>::second()
+    assert!(first == 1)
+    assert!(M::deeper() == 1)
+    assert!(lengths() == 3)
+}

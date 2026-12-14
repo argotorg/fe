@@ -5,7 +5,10 @@ use thin_vec::ThinVec;
 
 use crate::analysis::{
     HirAnalysisDb,
-    name_resolution::{is_scope_visible_from, traits_in_scope::traits_available_for_selection},
+    name_resolution::{
+        is_scope_visible_from,
+        traits_in_scope::{traits_available_for_selection, visible_candidates},
+    },
     ty::{
         canonical::{Canonical, Canonicalized, Solution},
         closure::{CallableTrait, callable_insts},
@@ -514,34 +517,21 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             .map(|cand| (cand, self.check_trait_cand(cand)))
             .collect();
         let checked = self.prune_inapplicable_trait_checks(checked);
-
-        if checked.len() == 1 {
-            return Self::finalize_sole_check(checked[0].1);
-        }
-
-        let available_traits = self.available_traits();
-        let visible: Vec<_> = checked
-            .iter()
-            .copied()
-            .filter(|(cand, _)| {
-                self.filter == TraitFilter::CallableTraits
-                    || available_traits.contains(&cand.trait_def(self.db))
-            })
-            .collect();
-
-        match visible.len() {
-            0 => {
-                if checked.is_empty() {
-                    Err(MethodSelectionError::NotFound)
-                } else {
-                    // Suggests trait imports.
-                    let traits = checked
+        let visible = match visible_candidates(checked, || self.trait_visible()) {
+            Ok(visible) => visible,
+            // Suggests trait imports.
+            Err(invisible) => {
+                return Err(MethodSelectionError::InvisibleTraitMethod(
+                    invisible
                         .iter()
                         .map(|(cand, _)| cand.trait_def(self.db))
-                        .collect();
-                    Err(MethodSelectionError::InvisibleTraitMethod(traits))
-                }
+                        .collect(),
+                ));
             }
+        };
+
+        match visible.len() {
+            0 => Err(MethodSelectionError::NotFound),
 
             1 => Self::finalize_sole_check(visible[0].1),
 
@@ -852,21 +842,15 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
         let mut table = UnificationTable::new(self.db);
         // Seed the table with receiver's canonical variables so that subsequent
         // canonicalization can safely probe them.
-        let _ = self.receiver.canonical().extract_identity(&mut table);
+        let receiver_ty = self.receiver.canonical().extract_identity(&mut table);
 
-        // If the receiver is a type parameter (e.g. `D` in `fn f<D: Trait>(d: D)`),
-        // prefer preserving any trait arguments coming from bounds rather than
-        // introducing fresh inference vars. Otherwise, unconstrained trait args
-        // can trigger spurious "type annotation needed" diagnostics on method calls
-        // whose signatures don't mention those args (e.g. `AbiDecoder<A>::read_word`).
-        let receiver_is_ty_param = receiver_is_ty_param_like(self.db, self.receiver.original());
-
+        // `inst` comes from an in-scope assumption (or an intrinsic callable
+        // shape), so its `TyParam`s are rigid outer parameters of the enclosing
+        // scope rather than universally quantified impl parameters. Preserve
+        // them across all receiver forms, and unify `self_ty` against
+        // `receiver_ty` so any inference variables in `receiver_ty` (such as
+        // `Option::None`) bind to the assumption's `Self` type.
         let query = CanonicalGoalQuery::new(self.db, inst, self.assumptions);
-        let inst = if receiver_is_ty_param {
-            inst
-        } else {
-            table.instantiate_with_fresh_vars(inst)
-        };
 
         match is_goal_query_satisfiable(
             self.db,
@@ -874,16 +858,13 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             &query,
         ) {
             GoalSatisfiability::Satisfied(solution) => {
-                // Map back the solution to the current context.
+                // Map back the solution to the current context without erasing
+                // rigid outer type parameters.
                 let solution = query.extract_solution(&mut table, solution).inst;
-                // Replace TyParams in the solved instance with fresh inference vars so
-                // downstream unification can bind them (e.g., T = u32). For receiver type
-                // parameters, keep the bound's args intact.
-                let solution = if receiver_is_ty_param {
-                    solution
-                } else {
-                    table.instantiate_with_fresh_vars(solution)
-                };
+                let sol_self_ty = table.instantiate_to_term(solution.self_ty(self.db));
+                let receiver_term = table.instantiate_to_term(receiver_ty);
+                let _ = table.unify(sol_self_ty, receiver_term);
+                let solution = solution.fold_with(self.db, &mut table);
 
                 MethodCandidate::TraitMethod(TraitMethodCand::new(
                     self.receiver
@@ -895,6 +876,11 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
             GoalSatisfiability::NeedsConfirmation { .. }
             | GoalSatisfiability::ContainsInvalid
             | GoalSatisfiability::UnSat(_) => {
+                let inst_self_ty = table.instantiate_to_term(inst.self_ty(self.db));
+                let receiver_term = table.instantiate_to_term(receiver_ty);
+                let _ = table.unify(inst_self_ty, receiver_term);
+                let inst = inst.fold_with(self.db, &mut table);
+
                 MethodCandidate::NeedsConfirmation(TraitMethodCand::new(
                     self.receiver
                         .canonicalize_solution(self.db, &mut table, inst),
@@ -906,6 +892,16 @@ impl<'db, 'a> MethodSelector<'db, 'a> {
 
     fn is_inherent_method_visible(&self, def: CallableDef) -> bool {
         is_scope_visible_from(self.db, def.scope(), self.scope)
+    }
+
+    /// Which trait candidates count among several: those of a trait in
+    /// scope, or every one when only callable traits are asked for.
+    fn trait_visible(
+        &self,
+    ) -> impl Fn(&(AssembledTraitMethodCand<'db>, TraitCandidateCheck<'db>)) -> bool {
+        let available = self.available_traits();
+        let callable = self.filter == TraitFilter::CallableTraits;
+        move |(cand, _)| callable || available.contains(&cand.trait_def(self.db))
     }
 
     fn available_traits(&self) -> IndexSet<Trait<'db>> {
@@ -988,7 +984,7 @@ fn test_it() {
         )
         .unwrap()
         {
-            PathRes::Ty(ty) | PathRes::TyAlias(_, ty) => ty,
+            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => ty,
             res => panic!("expected Address to resolve to a type, got {res:?}"),
         };
         let storage_key = match resolve_path(

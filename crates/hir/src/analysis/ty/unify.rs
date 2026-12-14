@@ -13,8 +13,8 @@ use super::{
     fold::{TyFoldable, TyFolder},
     trait_def::{ImplementorId, TraitInstId, TraitRefId},
     ty_def::{
-        ApplicableTyProp, ClosureTy, Kind, MAX_INLINE_STRING_BYTES, TyBase, TyData, TyId, TyVar,
-        TyVarSort, inference_keys,
+        ApplicableTyProp, ClosureTy, Kind, MAX_INLINE_STRING_BYTES, StringFallback, TyBase, TyData,
+        TyId, TyVar, TyVarSort, inference_keys,
     },
 };
 use crate::analysis::{
@@ -123,12 +123,12 @@ where
     /// refer to `unify`[Self::unify] if you need to roll back the table
     /// automatically when unification fails.
     fn unify_ty(&mut self, ty1: TyId<'db>, ty2: TyId<'db>) -> UnificationResult {
+        let ty1 = ty1.fold_with(self.db, self);
+        let ty2 = ty2.fold_with(self.db, self);
+
         if !ty1.kind(self.db).does_match(ty2.kind(self.db)) {
             return Err(UnificationError::TypeMismatch);
         }
-
-        let ty1 = ty1.fold_with(self.db, self);
-        let ty2 = ty2.fold_with(self.db, self);
 
         match (ty1.data(self.db), ty2.data(self.db)) {
             (TyData::TyVar(_), TyData::TyVar(_)) => self.unify_var_var(ty1, ty2),
@@ -447,7 +447,7 @@ where
         }
     }
 
-    pub fn new_var(&mut self, sort: TyVarSort, kind: &Kind) -> TyId<'db> {
+    pub fn new_var(&mut self, sort: TyVarSort, kind: &Kind<'db>) -> TyId<'db> {
         let key = self.new_key(kind, sort);
         TyId::ty_var(self.db, sort, kind.clone(), key)
     }
@@ -462,7 +462,7 @@ where
 
             TyData::ConstTy(const_ty) => {
                 if let ConstTyData::TyParam(_, ty) = const_ty.data(self.db) {
-                    let key = self.new_key(ty.kind(self.db), TyVarSort::General);
+                    let key = self.new_key(&Kind::Const, TyVarSort::General);
                     TyId::const_ty_var(self.db, *ty, TyVarSort::General, key)
                 } else {
                     panic!()
@@ -499,6 +499,23 @@ where
         )
     }
 
+    /// Like `instantiate_to_term`, but stops applying `ty` once it has `kind`.
+    /// A type that is already as applied as `kind` asks for is left as it is.
+    pub fn instantiate_to_kind(&mut self, mut ty: TyId<'db>, kind: &Kind) -> TyId<'db> {
+        if ty.has_invalid(self.db) {
+            return ty;
+        }
+
+        while ty.kind(self.db) != kind
+            && let Some(prop) = ty.applicable_ty(self.db)
+        {
+            let arg = self.new_var_for(prop);
+            ty = TyId::app(self.db, ty, arg);
+        }
+
+        ty
+    }
+
     pub fn instantiate_to_term(&mut self, mut ty: TyId<'db>) -> TyId<'db> {
         if ty.has_invalid(self.db) {
             return ty;
@@ -521,7 +538,7 @@ where
         )
     }
 
-    pub fn new_key(&mut self, kind: &Kind, sort: TyVarSort) -> InferenceKey<'db> {
+    pub fn new_key(&mut self, kind: &Kind<'db>, sort: TyVarSort) -> InferenceKey<'db> {
         self.table
             .new_key(InferenceValue::Unbound(kind.clone(), sort))
     }
@@ -733,7 +750,7 @@ pub struct InferenceKey<'db>(pub(super) u32, pub(super) PhantomData<&'db ()>);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InferenceValue<'db> {
     Bound(TyId<'db>),
-    Unbound(Kind, TyVarSort),
+    Unbound(Kind<'db>, TyVarSort),
 }
 
 impl<'db> UnifyKey for InferenceKey<'db> {
@@ -759,6 +776,35 @@ impl UnifyValue for InferenceValue<'_> {
         match (v1, v2) {
             (InferenceValue::Unbound(k1, sort1), InferenceValue::Unbound(k2, sort2)) => {
                 assert!(k1.does_match(k2));
+                // Two string literals merge to one that holds both: the longer
+                // length, and a `DynString` fallback if either has it. A literal
+                // can be a `DynString` by default with a short length (one that
+                // begins with a zero byte), so the order of the sorts alone
+                // does not give this.
+                if let (
+                    TyVarSort::String {
+                        min_len: len1,
+                        fallback: fallback1,
+                    },
+                    TyVarSort::String {
+                        min_len: len2,
+                        fallback: fallback2,
+                    },
+                ) = (sort1, sort2)
+                {
+                    let fallback = if *fallback1 == StringFallback::Dynamic
+                        || *fallback2 == StringFallback::Dynamic
+                    {
+                        StringFallback::Dynamic
+                    } else {
+                        StringFallback::Fixed
+                    };
+                    let sort = TyVarSort::String {
+                        min_len: *len1.max(len2),
+                        fallback,
+                    };
+                    return Ok(InferenceValue::Unbound(k1.clone(), sort));
+                }
                 if sort1 < sort2 {
                     Ok(InferenceValue::Unbound(k2.clone(), *sort2))
                 } else {
@@ -1021,7 +1067,7 @@ mod tests {
             &db,
             TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize))),
             TyVarSort::General,
-            table.new_key(&Kind::Star, TyVarSort::General),
+            table.new_key(&Kind::Const, TyVarSort::General),
         );
         let array = TyId::app_structural(&db, TyId::array(&db, elem), len);
         let closed = TyId::array_with_len(&db, TyId::u256(&db), 8);
@@ -1076,5 +1122,43 @@ mod tests {
         table.unify(first, expected).unwrap();
         assert_eq!(first.fold_with(&db, &mut table), expected);
         assert_eq!(second.fold_with(&db, &mut table), second);
+    }
+
+    #[test]
+    fn keep_const_and_type_universes_apart() {
+        let db = HirAnalysisTestDb::default();
+        let mut table = UnificationTable::new(&db);
+
+        let usize_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+        let four = TyId::const_ty(&db, ConstTyId::integer(&db, usize_ty, 4usize.into()));
+        let const_var = TyId::const_ty_var(
+            &db,
+            usize_ty,
+            TyVarSort::General,
+            table.new_key(&Kind::Const, TyVarSort::General),
+        );
+        let ty_var = table.new_var(TyVarSort::General, &Kind::Star);
+
+        // Normal type variables and constants never unify.
+        assert!(table.unify(ty_var, four).is_err());
+        assert!(table.unify(four, ty_var).is_err());
+        assert!(table.unify(ty_var, const_var).is_err());
+        assert!(table.unify(const_var, ty_var).is_err());
+        assert!(table.unify(const_var, TyId::u256(&db)).is_err());
+        assert!(table.unify(const_var, TyId::never(&db)).is_err());
+
+        // Const variables still unify with constants of matching type.
+        assert!(table.unify(const_var, four).is_ok());
+
+        // HKT type-constructor variables (* -> *) never unify with const-slot
+        // constructors (const usize -> *) such as String or [T; _].
+        let hkt1 = table.new_var(TyVarSort::General, &Kind::abs(Kind::Star, Kind::Star));
+        let arg = table.new_var(TyVarSort::General, &Kind::Star);
+        let applied = TyId::app_structural(&db, hkt1, arg);
+        let string4 = TyId::string_with_len(&db, 4);
+        assert!(table.unify(applied, string4).is_err());
+
+        let array4 = TyId::array_with_len(&db, TyId::u256(&db), 4);
+        assert!(table.unify(applied, array4).is_err());
     }
 }

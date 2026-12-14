@@ -66,13 +66,19 @@ fn native_modules_keep_only_the_runtime_functions_they_call() {
             "native_runtime_unused.fe",
             "pub fn main() -> i32 {\n    0\n}\n",
             &[][..],
-            &["declare external", "%report_"][..],
+            &[
+                "declare external",
+                "%report_",
+                "__fe_native_symtab",
+                "__fe_native_frame_pointer",
+                "__fe_panic_",
+            ][..],
         ),
         (
             "native_runtime_panics.fe",
             "use std::env::Args\npub fn main() -> i32 uses (args: Args) {\n    let argc: i32 = args.count().downcast_truncate()\n    argc + 1\n}\n",
             &["%report_panic(", "declare external %write("][..],
-            &["%dealloc(", "%free(", "__fe_revert"][..],
+            &["%malloc(", "%dealloc(", "%free(", "__fe_revert"][..],
         ),
     ] {
         let ir = with_top_mod_for_source(name, source, |db, top_mod| {
@@ -532,9 +538,34 @@ pub fn main() -> i32 {
     // A vector holds a pointer, and an element's address steps from it.
     assert!(ir.contains(" = {*i8, i64, i64};"), "{ir}");
     assert!(ir.contains(" = gep "), "{ir}");
-    // Only constants, such as null, become pointers from integers.
-    for line in ir.lines().filter(|line| line.contains("int_to_ptr")) {
-        assert!(!line.contains("int_to_ptr v"), "{line}\n{ir}");
+    // Only constants (such as null or `sym_addr` global symbols) become
+    // pointers from integers in user/memory-allocation functions; raw frame-pointer
+    // backtrace walking lives solely in `core::rt` panic reporting.
+    let mut in_backtrace_fn = false;
+    let mut sym_addr_vals = std::collections::HashSet::new();
+    for line in ir.lines() {
+        if let Some(sig) = line.strip_prefix("func ") {
+            sym_addr_vals.clear();
+            in_backtrace_fn = sig.contains("%report_")
+                || sig.contains("%enter_panic_guard(")
+                || sig.contains("push_backtrace(")
+                || sig.contains("%__fe_panic_");
+            continue;
+        }
+        if in_backtrace_fn {
+            continue;
+        }
+        if line.contains(" = sym_addr ")
+            && let Some((lhs, _)) = line.trim().split_once('.')
+        {
+            sym_addr_vals.insert(lhs.to_string());
+        }
+        if let Some((_, rhs)) = line.split_once("int_to_ptr ") {
+            let operand = rhs.split_whitespace().next().unwrap_or("");
+            if operand.starts_with('v') && !sym_addr_vals.contains(operand) {
+                panic!("unexpected integer-to-pointer cast `{line}`:\n{ir}");
+            }
+        }
     }
 }
 
@@ -695,5 +726,511 @@ fn native_exports_reject_symbols_and_values_c_cannot_share() {
             .expect_err("an export C cannot share should be rejected")
             .to_string();
         assert!(message.contains(error), "{source}\n{message}");
+    }
+}
+
+#[test]
+fn native_stack_buffer_uses_stack_alloca_without_heap_alloc_and_compact_zero_init() {
+    let source = r#"
+use core::ptr::StackBuffer
+
+#[inline(never)]
+fn use_144() -> u64 {
+    var buf = StackBuffer<144>::zeroed()
+    buf.write_le<u64>(offset: 0, value: 42)
+    buf.span().read_le<u64>(0)
+}
+
+#[inline(never)]
+fn use_4096() -> u64 {
+    var big = StackBuffer<4096>::zeroed()
+    big.write_le<u64>(offset: 4088, value: 99)
+    big.read_le<u64>(4088)
+}
+
+#[inline(never)]
+fn use_zero() -> usize {
+    var empty = StackBuffer<0>::zeroed()
+    let span = mut empty.span()
+    span.len()
+}
+
+pub fn main() -> i32 {
+    if use_144() == 42 && use_4096() == 99 && use_zero() == 0 { 0 } else { 1 }
+}
+"#;
+    let ir_o0 = with_top_mod_for_source("stack_buffer_o0.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("O0 native IR should emit");
+    let ir_o2 = with_top_mod_for_source("stack_buffer_o2.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O2)
+    })
+    .expect("O2 native IR should emit");
+
+    for (label, ir) in [("O0", &ir_o0), ("O2", &ir_o2)] {
+        assert!(
+            !ir.contains("mem_alloc_dynamic"),
+            "{label}: unexpected dynamic heap alloc:\n{ir}"
+        );
+        assert!(
+            !ir.contains("%alloc_raw") && !ir.contains("%dealloc_raw"),
+            "{label}: unexpected raw allocator call:\n{ir}"
+        );
+    }
+    // At -O2, constant-offset bounds checks fold away so `report_panic` and any
+    // call to `malloc` / `free` are completely eliminated.
+    assert!(
+        !ir_o2.contains("call %malloc"),
+        "O2: unexpected malloc call:\n{ir_o2}"
+    );
+    assert!(
+        !ir_o2.contains("call %free"),
+        "O2: unexpected free call:\n{ir_o2}"
+    );
+    assert!(
+        !ir_o2.contains("%report_panic"),
+        "O2: unexpected report_panic:\n{ir_o2}"
+    );
+
+    assert!(
+        ir_o2.contains("obj.alloc @layout_")
+            || ir_o2.contains("alloca [i8; 144]")
+            || ir_o2.contains("obj.alloc [i8; 144]"),
+        "expected stack allocation for StackBuffer<144> in O2 IR:\n{ir_o2}"
+    );
+    assert!(
+        !ir_o0.contains("agg_make [i8; 4096]")
+            && !ir_o0.contains("global private const [i8; 4096]")
+            && !ir_o2.contains("global private const [i8; 4096]"),
+        "StackBuffer<4096>::zeroed() should not emit a 4096-operand agg_make or 4KiB zero const global:\n{ir_o0}"
+    );
+    let store_count_o0 = ir_o0.matches("obj.store ").count();
+    assert!(
+        store_count_o0 < 64,
+        "StackBuffer<4096>::zeroed() emitted {store_count_o0} obj.store instructions:\n{ir_o0}"
+    );
+
+    // A minimal StackBuffer<144> function without bounds-checked helpers has no
+    // `%malloc` or `%free` declarations at all, even at -O2.
+    let raw_source = r#"
+use core::ptr::StackBuffer
+
+pub fn main() -> i32 {
+    var buf = StackBuffer<144>::zeroed()
+    let span = mut buf.span()
+    unsafe {
+        let p = span.ptr()
+        *p = 42
+        if *p == 42 { 0 } else { 1 }
+    }
+}
+"#;
+    let raw_ir_o2 = with_top_mod_for_source("stack_buffer_raw_o2.fe", raw_source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O2)
+    })
+    .expect("O2 raw StackBuffer IR should emit");
+    assert!(
+        !raw_ir_o2.contains("%malloc") && !raw_ir_o2.contains("%free"),
+        "raw StackBuffer<144> should not declare or call malloc/free:\n{raw_ir_o2}"
+    );
+    assert!(
+        raw_ir_o2.contains("obj.alloc @layout_") && raw_ir_o2.contains("obj.materialize.stack"),
+        "raw StackBuffer<144> should materialize a stack object:\n{raw_ir_o2}"
+    );
+}
+
+#[test]
+fn native_stack_buffer_spans_take_the_address_at_their_access_mode() {
+    let source = r#"
+use core::ptr::StackBuffer
+
+#[inline(never)]
+fn read_then_write(_ buf: mut StackBuffer<64>, _ value: u64) -> u64 {
+    let before = buf.span().read_le<u64>(8)
+    let span = mut buf.span()
+    span.write_le<u64>(offset: 8, value)
+    before
+}
+
+pub fn main() -> i32 {
+    let frozen = StackBuffer<64>::zeroed()
+    if frozen.span().read_le<u64>(8) != 0 {
+        return 1
+    }
+    var thawed = frozen
+    let _ = read_then_write(mut thawed, 7)
+    if thawed.read_le<u64>(8) == 7 { 0 } else { 2 }
+}
+"#;
+    with_top_mod_for_source("stack_buffer_modes.fe", source, |db, top_mod| {
+        let package = build_native_package(db, top_mod, NativeOutputKind::Executable)
+            .expect("StackBuffer spans should lower");
+        let text = format_runtime_package(db, &package);
+        assert!(
+            text.contains("bytes_mut_ptr "),
+            "a `mut` span should take its address with `bytes_mut_ptr`:\n{text}"
+        );
+        assert!(
+            text.contains("bytes_ptr "),
+            "a `ref` span should take its address with `bytes_ptr`:\n{text}"
+        );
+    });
+}
+
+#[test]
+fn native_abort_splits_shared_panic_blocks_by_location_while_evm_shares_one() {
+    let native_source = r#"
+use std::env::Args
+
+fn two_overflows(_ x: u8) -> u8 {
+    let a = x + 1
+    a + 2
+}
+
+pub fn main() -> i32 uses (args: Args) {
+    let x: u8 = args.count().downcast_truncate()
+    two_overflows(x) as i32
+}
+"#;
+    let native_ir = with_top_mod_for_source("two_overflows.fe", native_source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("native IR should lower");
+    let helper_section = native_ir
+        .split("func private %two_overflows(")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfunc ").next())
+        .expect("missing two_overflows in IR");
+    assert_eq!(
+        helper_section.matches("call %report_panic ").count(),
+        2,
+        "native Abort should split panic blocks per source location:\n{helper_section}"
+    );
+
+    let evm_source = r#"
+msg CounterMsg {
+    #[selector = 1]
+    Bump { x: u8 } -> u8,
+}
+
+pub contract Counter {
+    recv CounterMsg {
+        Bump { x } -> u8 {
+            let a = x + 1
+            a + 2
+        }
+    }
+}
+"#;
+    let mut db = DriverDataBase::default();
+    db.compilation_settings()
+        .set_target(&mut db)
+        .to(Target::Evm);
+    let url = Url::parse("file:///two_overflows_evm.fe").unwrap();
+    let file = db
+        .workspace()
+        .touch(&mut db, url, Some(evm_source.to_string()));
+    let top_mod = db.top_mod(file);
+    let evm_ir = fe_codegen::emit_module_sonatina_ir(&db, top_mod).expect("EVM IR should lower");
+    let evm_helper = evm_ir
+        .split("func private %__Counter_recv_0_0(")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfunc ").next())
+        .expect("missing __Counter_recv_0_0 in EVM IR");
+    assert_eq!(
+        evm_helper.matches("evm_revert 0.i256 36.i256").count(),
+        1,
+        "EVM should still share one panic block for identical code in a function:\n{evm_helper}"
+    );
+}
+
+#[test]
+fn native_assert_with_message_uses_rodata_without_malloc() {
+    let source = r#"
+use std::env::Args
+
+pub fn main() -> i32 uses (args: Args) {
+    assert!(args.count() > 0, "impossible")
+    0
+}
+"#;
+    let ir = with_top_mod_for_source("const_assert.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("native assert should lower");
+    assert!(!ir.contains("%malloc("), "unexpected malloc in IR:\n{ir}");
+    assert!(
+        ir.contains("%report_revert("),
+        "missing report_revert:\n{ir}"
+    );
+}
+
+#[test]
+fn native_o2_folded_panic_drops_panic_state_globals() {
+    let source = r#"
+pub fn main() -> i32 {
+    let x: i32 = 1
+    let y = x + 2
+    if y != 3 {
+        core::panic()
+    }
+    0
+}
+"#;
+    let ir = with_top_mod_for_source("folded_panic_o2.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O2)
+    })
+    .expect("native O2 folded panic fixture should lower");
+    for dropped in ["__fe_panic_", "%report_", "__fe_native_symtab"] {
+        assert!(
+            !ir.contains(dropped),
+            "O2 folded panic unexpectedly kept `{dropped}`:\n{ir}"
+        );
+    }
+}
+
+#[test]
+fn native_empty_owners_omit_free_at_o2() {
+    let source = r#"
+use core::{Box, FixedMemBuffer, HashMap, MemArray, MemBuffer, MemVec}
+
+#[unsafe(export)]
+pub fn empty_vec() {
+    let _v: MemVec<u64> = MemVec::new()
+}
+
+#[unsafe(export)]
+pub fn empty_buffer() {
+    let _b = MemBuffer::empty()
+}
+
+#[unsafe(export)]
+pub fn empty_map() {
+    let _m: HashMap<u64, u64> = HashMap::new()
+}
+
+#[unsafe(export)]
+pub fn empty_array() {
+    let _a: MemArray<u64> = MemArray::new_zeroed(0)
+}
+
+#[unsafe(export)]
+pub fn empty_fixed() {
+    let _f = FixedMemBuffer<0>::alloc()
+}
+
+#[unsafe(export)]
+pub fn empty_box_zst() {
+    let _x = Box::new(())
+}
+
+pub fn main() -> i32 {
+    empty_vec()
+    empty_buffer()
+    empty_map()
+    empty_array()
+    empty_fixed()
+    empty_box_zst()
+    0
+}
+"#;
+    let ir = with_top_mod_for_source("native_empty_owners.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O2)
+    })
+    .expect("empty owners should compile at -O2");
+
+    assert!(
+        !ir.contains("declare external %free"),
+        "optimized empty-owner module must not declare free:\n{ir}"
+    );
+    assert!(
+        !ir.contains("call %free"),
+        "optimized empty-owner module must not call free:\n{ir}"
+    );
+}
+
+#[test]
+fn native_box_u256_drop_skips_pointee_load() {
+    let source = r#"
+use core::Box
+
+#[unsafe(export)]
+pub fn make_and_drop(_ x: u64) {
+    let _b = Box::new(x as u256)
+}
+
+pub fn main() -> i32 {
+    make_and_drop(42)
+    0
+}
+"#;
+    let ir = with_top_mod_for_source("native_box_u256_drop.fe", source, |db, top_mod| {
+        fe_codegen::emit_module_native_ir(db, top_mod, OptLevel::O0)
+    })
+    .expect("Box<u256> drop should compile");
+
+    let drop_fn = ir
+        .split("\nfunc ")
+        .find(|section| section.contains("Box") && section.contains("drop("))
+        .unwrap_or_else(|| panic!("missing Box<u256>::drop in IR:\n{ir}"));
+    assert!(
+        !drop_fn.contains("mload") && !drop_fn.contains("obj.load"),
+        "Box<u256>::drop must not load pointee value before dealloc:\n{drop_fn}"
+    );
+}
+
+#[test]
+fn native_array_drop_glue_uses_loop_for_len_ge_2() {
+    let source = r#"
+use core::Option
+use core::ops::Drop
+use core::ptr
+
+struct DropBox {
+    ptr: *u64,
+}
+
+impl Drop for DropBox {
+    fn drop(own self) {
+        unsafe { *self.ptr += 1 }
+    }
+}
+
+struct ZstDrop {}
+
+impl Drop for ZstDrop {
+    fn drop(own self) {}
+}
+
+struct Nested {
+    items: [DropBox; 3],
+}
+
+pub fn drop_place(_ p: *u64) {
+    let _arr = [
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+    ]
+}
+
+fn consume(_ b: own DropBox) {}
+
+pub fn drop_value(_ p: *u64) {
+    let _ = [
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+        DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p },
+    ]
+}
+
+pub fn drop_options(_ p: *u64) {
+    let _arr = [
+        Option::Some(DropBox { ptr: p }), Option::None, Option::Some(DropBox { ptr: p }), Option::None,
+        Option::Some(DropBox { ptr: p }), Option::None, Option::Some(DropBox { ptr: p }), Option::None,
+        Option::Some(DropBox { ptr: p }), Option::None, Option::Some(DropBox { ptr: p }), Option::None,
+        Option::Some(DropBox { ptr: p }), Option::None, Option::Some(DropBox { ptr: p }), Option::None,
+    ]
+}
+
+pub fn drop_partial_move(_ p: *u64) {
+    var arr = [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }]
+    consume(arr[1])
+}
+
+pub fn drop_empty(_ p: *u64) {
+    let _arr: [DropBox; 0] = []
+}
+
+pub fn drop_plain() {
+    let _arr: [u64; 16] = [0; 16]
+}
+
+pub fn drop_zst() {
+    let _arr = [ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}, ZstDrop {}]
+}
+
+pub fn drop_nested(_ p: *u64) {
+    let _arr = [
+        Nested { items: [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }] },
+        Nested { items: [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }] },
+        Nested { items: [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }] },
+        Nested { items: [DropBox { ptr: p }, DropBox { ptr: p }, DropBox { ptr: p }] },
+    ]
+}
+
+pub fn main() -> i32 {
+    let count = ptr::alloc<u64>()
+    unsafe { *count = 0 }
+    drop_place(count)
+    drop_value(count)
+    drop_options(count)
+    drop_partial_move(count)
+    drop_empty(count)
+    drop_plain()
+    drop_zst()
+    drop_nested(count)
+    0
+}
+"#;
+    let formatted = with_top_mod_for_source("native_array_drop_loop.fe", source, |db, top_mod| {
+        let package = build_native_package(db, top_mod, NativeOutputKind::Executable)
+            .expect("MIR should build");
+        format_runtime_package(db, &package)
+    });
+
+    let mir_body = |fn_name: &str| -> &str {
+        let needle = format!("\n    {fn_name} (");
+        let start = formatted
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {fn_name} in MIR:\n{formatted}"))
+            + 1;
+        let rest = &formatted[start..];
+        let end = rest
+            .find("\n      }\n")
+            .map(|i| i + "\n      }\n".len())
+            .unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    for fn_name in [
+        "drop_place",
+        "drop_value",
+        "drop_options",
+        "drop_zst",
+        "drop_nested",
+    ] {
+        let body = mir_body(fn_name);
+        let drop_calls = body
+            .lines()
+            .filter(|line| line.contains("call ") && line.contains("drop"))
+            .count();
+        assert_eq!(
+            drop_calls, 1,
+            "{fn_name} should emit a single drop call inside a loop, not unrolled:\n{body}"
+        );
+    }
+
+    let empty_body = mir_body("drop_empty");
+    assert!(
+        !empty_body.contains("call "),
+        "zero-length array should not emit drop calls:\n{empty_body}"
+    );
+
+    let plain_body = mir_body("drop_plain");
+    assert!(
+        !plain_body.contains("call "),
+        "plain [u64; 16] should not emit drop calls:\n{plain_body}"
+    );
+
+    // Also verify Sonatina IR compiles cleanly at O0 and O2.
+    for level in [OptLevel::O0, OptLevel::O2] {
+        with_top_mod_for_source("native_array_drop_loop.fe", source, |db, top_mod| {
+            fe_codegen::emit_module_native_ir(db, top_mod, level)
+        })
+        .unwrap_or_else(|err| panic!("native IR at {level:?} failed: {err}"));
     }
 }

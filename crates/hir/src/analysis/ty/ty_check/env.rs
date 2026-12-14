@@ -14,6 +14,7 @@ use cranelift_entity::{PrimaryMap, SecondaryMap};
 use num_bigint::BigInt;
 use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
+use std::collections::BTreeMap;
 use thin_vec::ThinVec;
 
 use super::effect_env as keyed_effect_env;
@@ -21,7 +22,7 @@ use super::owner::BodyOwner;
 use super::{
     BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, SemanticExprLowering, SumShapeOp, TyChecker,
     TypedBody, TypedBodyTables, ValuePathRef, callable::EffectProviderSpecialization,
-    stmt::ForLoopPlan,
+    const_requirements::PathRequirements, stmt::ForLoopPlan, written_type_bounds,
 };
 use crate::analysis::ty::pattern_ir::{
     PatternAnalysisStatus, PatternStore, ValidatedPat, ValidatedPatId,
@@ -148,7 +149,7 @@ pub(crate) struct TyCheckEnv<'db> {
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
-    semantic_expr_lowering: SecondaryMap<ExprId, Option<SemanticExprLowering<'db>>>,
+    semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
     record_init_lowering: SecondaryMap<ExprId, Option<super::RecordInitLowering<'db>>>,
     closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
     resolved_field_index: SecondaryMap<ExprId, Option<u16>>,
@@ -223,6 +224,8 @@ pub(crate) struct TyCheckEnv<'db> {
     /// Index expressions naming an entry of a collection whose elements are
     /// places (`core::ops::StateIndex`).
     place_entries: FxHashSet<ExprId>,
+    /// The expressions of type `!` typed as their context's type.
+    never_coercions: FxHashSet<ExprId>,
     /// The tuples that are unsafe splits (`check_unsafe_split`).
     unsafe_splits: FxHashSet<ExprId>,
     /// The tuples passed to product parameters, a part each.
@@ -245,6 +248,12 @@ pub(crate) struct TyCheckEnv<'db> {
     /// passed through, each with the span of the expression or pattern whose
     /// path it is.
     path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+
+    /// The bounds of the alias parameters that resolving the body's paths
+    /// passed through, on their arguments, each with the span of the
+    /// expression or pattern whose path it is. They are checked once
+    /// inference has found the arguments it supplies.
+    path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
 }
 
 /// A closure expression's parameters and captured bindings, in the order of
@@ -323,7 +332,7 @@ impl<'db> TyCheckEnv<'db> {
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             callables: SecondaryMap::new(),
-            semantic_expr_lowering: SecondaryMap::new(),
+            semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),
             resolved_field_index: SecondaryMap::new(),
@@ -360,6 +369,7 @@ impl<'db> TyCheckEnv<'db> {
             matched_places: FxHashSet::default(),
             inspected_places: FxHashSet::default(),
             place_entries: FxHashSet::default(),
+            never_coercions: FxHashSet::default(),
             unsafe_splits: FxHashSet::default(),
             product_args: FxHashSet::default(),
             value_calls: FxHashSet::default(),
@@ -369,6 +379,7 @@ impl<'db> TyCheckEnv<'db> {
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
             path_applications: Vec::new(),
+            path_bounds: Vec::new(),
         };
 
         env.enter_scope(body.expr(db));
@@ -708,7 +719,7 @@ impl<'db> TyCheckEnv<'db> {
             callable.set_mode(mode);
         }
         if let Some(SemanticExprLowering::Call { callable }) =
-            &mut self.semantic_expr_lowering[expr]
+            self.semantic_expr_lowering.get_mut(&expr)
         {
             callable.set_mode(mode);
         }
@@ -730,16 +741,26 @@ impl<'db> TyCheckEnv<'db> {
         }
     }
 
-    pub(super) fn register_path_applications(
+    pub(super) fn register_path_requirements(
         &mut self,
         site: DynLazySpan<'db>,
-        applications: impl IntoIterator<Item = TyId<'db>>,
+        requirements: PathRequirements<'db>,
     ) {
+        let PathRequirements {
+            applications,
+            bounds,
+        } = requirements;
         self.path_applications.extend(
             applications
                 .into_iter()
                 .map(|application| (site.clone(), application)),
         );
+        self.path_bounds
+            .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
+    }
+
+    pub(super) fn take_path_bounds(&mut self) -> Vec<(DynLazySpan<'db>, TraitInstId<'db>)> {
+        std::mem::take(&mut self.path_bounds)
     }
 
     pub(super) fn register_for_loop_plan(&mut self, stmt: StmtId, plan: ForLoopPlan<'db>) {
@@ -754,8 +775,8 @@ impl<'db> TyCheckEnv<'db> {
 
     /// The `Option` or `Result` method `expr` calls on a sum shape.
     pub(super) fn sum_shape_op(&self, expr: ExprId) -> Option<SumShapeOp> {
-        match self.semantic_expr_lowering[expr] {
-            Some(SemanticExprLowering::SumShape { op, .. }) => Some(op),
+        match self.semantic_expr_lowering.get(&expr) {
+            Some(&SemanticExprLowering::SumShape { op, .. }) => Some(op),
             _ => None,
         }
     }
@@ -769,10 +790,7 @@ impl<'db> TyCheckEnv<'db> {
         expr: ExprId,
         lowering: SemanticExprLowering<'db>,
     ) {
-        if self.semantic_expr_lowering[expr]
-            .replace(lowering)
-            .is_some()
-        {
+        if self.semantic_expr_lowering.insert(expr, lowering).is_some() {
             panic!("semantic expr lowering is already registered for the given expr")
         }
     }
@@ -881,7 +899,11 @@ impl<'db> TyCheckEnv<'db> {
             }
             BodyOwner::Const(const_) => {
                 let ty = const_.ty(self.db);
-                if ty.is_star_kind(self.db) {
+                if ty.is_star_kind(self.db)
+                    && !const_.hir_ty(self.db).is_some_and(|hir_ty| {
+                        written_type_bounds(self.db, const_.into()).is_ill_formed(hir_ty)
+                    })
+                {
                     ty
                 } else {
                     TyId::invalid(self.db, InvalidCause::Other)
@@ -989,6 +1011,16 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(super) fn record_place_entry(&mut self, expr: ExprId) {
         self.place_entries.insert(expr);
+    }
+
+    /// Records whether `expr`, of type `!`, is typed as its context's type;
+    /// a new check of `expr` starts without.
+    pub(super) fn set_never_coercion(&mut self, expr: ExprId, coerced: bool) {
+        if coerced {
+            self.never_coercions.insert(expr);
+        } else {
+            self.never_coercions.remove(&expr);
+        }
     }
 
     pub(super) fn register_builtin_op(&mut self, expr: ExprId, op: BuiltinOp) {
@@ -1541,6 +1573,28 @@ impl<'db> TyCheckEnv<'db> {
         self.deferred.push(DeferredTask::Method(pending))
     }
 
+    /// The goals of the trait obligations that still wait.
+    pub(super) fn pending_obligation_goals(&self) -> Vec<TraitInstId<'db>> {
+        self.deferred
+            .iter()
+            .filter_map(|task| match task {
+                DeferredTask::Obligation(obligation) => Some(obligation.goal),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The retained type equalities that still wait.
+    pub(super) fn pending_type_equalities(&self) -> Vec<TypeEquality<'db>> {
+        self.deferred
+            .iter()
+            .filter_map(|task| match task {
+                DeferredTask::TypeEquality(equality) => Some(equality.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(super) fn register_pending_effects(&mut self, pending: PendingEffects<'db>) {
         self.deferred.push(DeferredTask::Effects(pending))
     }
@@ -1567,7 +1621,7 @@ impl<'db> TyCheckEnv<'db> {
         if let Some(callable) = &mut self.callables[expr] {
             *callable.effect_providers_mut() = providers.to_vec();
         }
-        if let Some(lowering) = &mut self.semantic_expr_lowering[expr] {
+        if let Some(lowering) = self.semantic_expr_lowering.get_mut(&expr) {
             *lowering.callable_mut().effect_providers_mut() = providers.to_vec();
         }
     }
@@ -1596,6 +1650,12 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(super) fn register_pending_negation(&mut self, pending: PendingNegation) {
         self.deferred.push(DeferredTask::Negation(pending))
+    }
+
+    pub(super) fn take_pending_negation(&mut self, expr: ExprId) {
+        self.deferred.retain(
+            |task| !matches!(task, DeferredTask::Negation(pending) if pending.expr == expr),
+        );
     }
 
     pub(super) fn register_type_equality(&mut self, equality: TypeEquality<'db>) {
@@ -1662,7 +1722,6 @@ impl<'db> TyCheckEnv<'db> {
 
         self.semantic_expr_lowering
             .values_mut()
-            .flatten()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(self.db, &mut prober));
         self.record_init_lowering
             .values_mut()
@@ -1679,7 +1738,6 @@ impl<'db> TyCheckEnv<'db> {
         for callable in self
             .semantic_expr_lowering
             .values_mut()
-            .flatten()
             .flat_map(SemanticExprLowering::callables_mut)
         {
             callable.record_evidence(self.db, solve_cx);
@@ -1738,6 +1796,7 @@ impl<'db> TyCheckEnv<'db> {
             expr_ty: self.expr_ty,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
+            never_coercions: self.never_coercions,
             unsafe_splits: self.unsafe_splits,
             product_args: self.product_args,
             value_calls: self.value_calls,
@@ -2608,6 +2667,21 @@ impl<'db, 'a> Prober<'db, 'a> {
     }
 }
 
+/// The type a string literal of `min_len` bytes takes when nothing else decides
+/// it: its inline `String`, or a `DynString` if its fallback says so.
+pub(super) fn string_literal_default_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    min_len: usize,
+    fallback: StringFallback,
+) -> TyId<'db> {
+    match fallback {
+        StringFallback::Dynamic => resolve_lib_type_path(db, scope, "core::abi::DynString")
+            .unwrap_or_else(|| TyId::string_with_len(db, min_len)),
+        StringFallback::Fixed => TyId::string_with_len(db, min_len),
+    }
+}
+
 impl<'db> TyFolder<'db> for Prober<'db, '_> {
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
         let ty = self.table.fold_ty(db, ty);
@@ -2629,13 +2703,7 @@ impl<'db> TyFolder<'db> for Prober<'db, '_> {
 
         // String type variable fallback.
         if let TyVarSort::String { min_len, fallback } = var.sort {
-            match fallback {
-                StringFallback::Dynamic => {
-                    resolve_lib_type_path(db, self.scope, "core::abi::DynString")
-                        .unwrap_or_else(|| TyId::string_with_len(db, min_len))
-                }
-                StringFallback::Fixed => TyId::string_with_len(db, min_len),
-            }
+            string_literal_default_ty(db, self.scope, min_len, fallback)
         } else {
             ty.super_fold_with(db, self)
         }
@@ -2680,6 +2748,9 @@ pub(super) struct PendingMethodCandidate<'db> {
     pub inst: TraitInstId<'db>,
     pub method: Func<'db>,
     pub needs_confirmation: bool,
+    /// Its `Self` is an open string literal: it fits only a type that
+    /// implements the trait.
+    pub literal_self: bool,
 }
 
 /// `-inner`, at `expr`, on an integer whose type is not yet known.

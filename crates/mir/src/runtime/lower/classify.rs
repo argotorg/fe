@@ -37,8 +37,8 @@ use crate::{
         field_path_lane, place_reference_class, project_field_class, project_index_class, ref_lane,
     },
     runtime::{
-        BorrowAccess, Layout, LayoutId, RefKind, RefView, RuntimeBoundarySpec, RuntimeCarrier,
-        RuntimeClass, RuntimeCodeRegion, RuntimeCodeRegionKey, RuntimeParamPlan, SaturatingBinOp,
+        BorrowAccess, Layout, LayoutId, OverflowBinOp, RefKind, RefView, RuntimeBoundarySpec,
+        RuntimeCarrier, RuntimeClass, RuntimeCodeRegion, RuntimeCodeRegionKey, RuntimeParamPlan,
         ScalarClass, ScalarRepr, ScalarRole, StorageLaneView,
     },
 };
@@ -72,8 +72,8 @@ use super::{
     type_info::{
         RuntimeTypeEnv, deref_transport_class_in_env, provider_class_for_target_in_env,
         runtime_array_len, runtime_interface_ty_in_env, runtime_repr_ty_in_env,
-        runtime_zero_sized_transport_ty, runtime_zero_sized_ty, scalar_class_for_ty_in_env,
-        stored_class_for_ty_in_env, top_level_class_for_ty_in_env,
+        runtime_uninhabited_ty, runtime_zero_sized_transport_ty, runtime_zero_sized_ty,
+        scalar_class_for_ty_in_env, stored_class_for_ty_in_env, top_level_class_for_ty_in_env,
     },
 };
 
@@ -1747,6 +1747,9 @@ pub(crate) fn runtime_zero_sized_effect_value_is_inert<'db>(
     scope: Option<hir::hir_def::scope_graph::ScopeId<'db>>,
     assumptions: PredicateListId<'db>,
 ) -> bool {
+    if runtime_uninhabited_ty(db, ty, scope, assumptions) {
+        return true;
+    }
     let ty = runtime_repr_ty_in_env(db, RuntimeTypeEnv::new(scope, assumptions), ty);
     if let Some((_, inner)) = ty.as_borrow(db) {
         return runtime_zero_sized_effect_value_is_inert(db, inner, scope, assumptions);
@@ -2181,6 +2184,9 @@ pub(crate) fn desired_runtime_param_plan<'db>(
     let env = RuntimeTypeEnv::for_semantic(db, semantic);
     let scope = env.scope;
     let assumptions = env.assumptions;
+    if runtime_uninhabited_ty(db, binding_ty, scope, assumptions) {
+        return RuntimeParamPlan::Erased;
+    }
     if let Some(class) =
         runtime_class_for_explicit_root_provider_param(db, env, binding, binding_ty)
     {
@@ -2301,7 +2307,8 @@ fn desired_read_only_view_param_plan<'db>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GenericNumericIntrinsicKind {
     Bitcast,
-    Saturating(SaturatingBinOp),
+    Saturating(OverflowBinOp),
+    Overflowing(OverflowBinOp),
     CheckedBinary(ArithBinOp),
     CheckedNeg,
 }
@@ -2651,9 +2658,12 @@ fn is_runtime_intrinsic_name(name: &str) -> bool {
 pub(super) fn generic_numeric_intrinsic_kind(name: &str) -> Option<GenericNumericIntrinsicKind> {
     Some(match name {
         "__bitcast" => GenericNumericIntrinsicKind::Bitcast,
-        "__saturating_add" => GenericNumericIntrinsicKind::Saturating(SaturatingBinOp::Add),
-        "__saturating_sub" => GenericNumericIntrinsicKind::Saturating(SaturatingBinOp::Sub),
-        "__saturating_mul" => GenericNumericIntrinsicKind::Saturating(SaturatingBinOp::Mul),
+        "__saturating_add" => GenericNumericIntrinsicKind::Saturating(OverflowBinOp::Add),
+        "__saturating_sub" => GenericNumericIntrinsicKind::Saturating(OverflowBinOp::Sub),
+        "__saturating_mul" => GenericNumericIntrinsicKind::Saturating(OverflowBinOp::Mul),
+        "__overflowing_add" => GenericNumericIntrinsicKind::Overflowing(OverflowBinOp::Add),
+        "__overflowing_sub" => GenericNumericIntrinsicKind::Overflowing(OverflowBinOp::Sub),
+        "__overflowing_mul" => GenericNumericIntrinsicKind::Overflowing(OverflowBinOp::Mul),
         "__checked_add" => GenericNumericIntrinsicKind::CheckedBinary(ArithBinOp::Add),
         "__checked_sub" => GenericNumericIntrinsicKind::CheckedBinary(ArithBinOp::Sub),
         "__checked_mul" => GenericNumericIntrinsicKind::CheckedBinary(ArithBinOp::Mul),
@@ -2752,6 +2762,9 @@ pub(crate) fn default_return_class<'db>(
     let typed_body = semantic.key(db).typed_body(db);
     let env = RuntimeTypeEnv::for_semantic(db, semantic);
     let result_ty = semantic_return_ty(db, semantic);
+    if runtime_uninhabited_ty(db, result_ty, env.scope, env.assumptions) {
+        return None;
+    }
     let return_borrow_provider = result_ty
         .as_borrow(db)
         .and(typed_body.return_borrow_provider());
@@ -2774,6 +2787,9 @@ pub(crate) fn desired_runtime_return_plan<'db>(
     let typed_body = semantic.key(db).typed_body(db);
     let env = RuntimeTypeEnv::for_semantic(db, semantic);
     let ty = semantic_return_ty(db, semantic);
+    if runtime_uninhabited_ty(db, ty, env.scope, env.assumptions) {
+        return RuntimeVisibleReturnPlan::Erased;
+    }
     let return_borrow_provider = ty.as_borrow(db).and(typed_body.return_borrow_provider());
     let default_space = return_borrow_provider.unwrap_or(AddressSpace::Memory);
     if return_borrow_provider.is_some() {

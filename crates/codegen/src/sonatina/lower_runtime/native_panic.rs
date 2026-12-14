@@ -43,6 +43,16 @@ impl NativePanics {
         matches!(self, Self::HostRevert | Self::HostRevertOrTrap)
     }
 
+    /// Whether panics and reverts pass `file:line:col` source locations.
+    pub(super) fn reports_location(self) -> bool {
+        matches!(self, Self::Abort)
+    }
+
+    /// Whether traps pass `file:line:col` source locations to `report_trap`.
+    pub(super) fn reports_trap_location(self) -> bool {
+        matches!(self, Self::Abort | Self::HostRevert)
+    }
+
     /// The `core::rt` function that ends native code at `panic`, or `None`
     /// when the module traps.
     pub(super) fn function(self, panic: NativePanic) -> Option<NativeRuntimeFunc> {

@@ -4,6 +4,7 @@ expression: output
 input_file: crates/codegen/tests/fixtures/range_bounds.fe
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 
 func inline(always) private %has(v0.i256) -> i1 {
     block0:
