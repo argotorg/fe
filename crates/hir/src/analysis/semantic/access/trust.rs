@@ -55,7 +55,7 @@ use crate::{
             ty_check::{
                 BodyOwner, Members, TypedBody, WrittenConst, body_requirement_evidence,
                 declaration_completes, declared_requirement_evidence, msg_variant_hir_impl,
-                recv_arm_resolution, written_consts_in, written_type_consts,
+                recv_arm_resolution, written_const_span, written_consts_in, written_type_consts,
                 written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
@@ -67,7 +67,7 @@ use crate::{
         BlockKind, Body, Expr, GenericParamOwner, IdentId, ImplTrait, ItemKind, Partial,
         TopLevelMod,
     },
-    span::LazySpan,
+    span::{DynLazySpan, LazySpan},
     visitor::ItemMember,
 };
 
@@ -306,13 +306,15 @@ fn lowering_entries<'db>(
         if !evidence.is_empty() {
             // The package that wrote it judges a closed constant of its own
             // declaration where it is declared.
-            let declared_in = written
-                .source
-                .filter(|source| judged_with_declaration(source.item))
-                .map(|source| DeclaredIn {
-                    ingot: source.item.top_mod(db).ingot(db),
-                    completes: Completion::WrittenConst(source.const_ty, source.expected),
-                });
+            let declared_in = written.source.map(|source| DeclaredIn {
+                ingot: source.item.top_mod(db).ingot(db),
+                completes: Completion::WrittenConst {
+                    item: source.item,
+                    const_ty: source.const_ty,
+                    expected: source.expected,
+                    with_item: judged_with_declaration(source.item),
+                },
+            });
             found.push((origin, evidence, declared_in));
         }
     }
@@ -430,11 +432,28 @@ pub(crate) enum Completion<'db> {
     Never,
     /// The declaration check evaluates this constant body.
     ConstBody(Body<'db>),
-    /// The declaration's written constant, uninstantiated.
-    WrittenConst(TyId<'db>, Option<TyId<'db>>),
+    /// The declaration's written constant, uninstantiated; `with_item` says
+    /// whether the item's own check judges the constants it writes.
+    WrittenConst {
+        item: ItemKind<'db>,
+        const_ty: TyId<'db>,
+        expected: Option<TyId<'db>>,
+        with_item: bool,
+    },
 }
 
 impl<'db> DeclaredIn<'db> {
+    /// Where the checked package that declares it wrote the constant, if it
+    /// is a written constant.
+    pub(super) fn written_span(self, db: &'db dyn HirAnalysisDb) -> Option<DynLazySpan<'db>> {
+        match self.completes {
+            Completion::WrittenConst { item, const_ty, .. } => {
+                written_const_span(db, item, const_ty)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the check of the package `root`, which declares this, has
     /// judged the evidence already.
     pub(super) fn judged_by(self, db: &'db dyn HirAnalysisDb, root: Ingot<'db>) -> bool {
@@ -443,9 +462,15 @@ impl<'db> DeclaredIn<'db> {
                 Completion::Always => true,
                 Completion::Never => false,
                 Completion::ConstBody(body) => declaration_completes(db, body),
-                Completion::WrittenConst(const_ty, expected) => {
-                    matches!(const_ty.data(db), TyData::ConstTy(const_ty)
-                        if written_const_completed(db, *const_ty, expected).is_some())
+                Completion::WrittenConst {
+                    const_ty,
+                    expected,
+                    with_item,
+                    ..
+                } => {
+                    with_item
+                        && matches!(const_ty.data(db), TyData::ConstTy(const_ty)
+                            if written_const_completed(db, *const_ty, expected).is_some())
                 }
             }
     }

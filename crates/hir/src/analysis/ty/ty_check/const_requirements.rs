@@ -2124,6 +2124,34 @@ pub(crate) fn written_type_consts<'db>(
     written_consts_in(db, item, Members::All)
 }
 
+/// Where the constant `const_ty` is written in `item`: the written type that
+/// carries it, or the anonymous constant itself.
+pub(crate) fn written_const_span<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    const_ty: TyId<'db>,
+) -> Option<DynLazySpan<'db>> {
+    written_types(db, item)
+        .iter()
+        .find_map(|entry| match entry {
+            WrittenEntry::Type(written)
+                if written
+                    .requirements
+                    .consts
+                    .iter()
+                    .any(|&(written_const, _)| TyId::const_ty(db, written_const) == const_ty) =>
+            {
+                Some(written.span.clone())
+            }
+            WrittenEntry::ConstBodies(bodies, _) => bodies.iter().find_map(|&(body, expected)| {
+                (TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None))
+                    == const_ty)
+                    .then(|| body.span().into())
+            }),
+            _ => None,
+        })
+}
+
 /// The constants written in the types of `item` that `members` selects.
 pub(crate) fn written_consts_in<'db>(
     db: &'db dyn HirAnalysisDb,

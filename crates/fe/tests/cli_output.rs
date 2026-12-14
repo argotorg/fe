@@ -8101,3 +8101,55 @@ fn test_cli_check_proves_a_cycle_of_obligations_in_either_order() {
         );
     }
 }
+
+/// A constant that the checked package wrote is reported where it wrote it:
+/// the length in a return type, and the value of a contract's slot.
+#[test]
+fn test_cli_check_reports_a_written_constant_where_it_is_written() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n\
+         unsafe const fn raw256() -> u256 { 9 }\n\
+         pub const fn peek256() -> u256 { unsafe { raw256() } }\n",
+    );
+    // (name, source, the location the denial points at)
+    for (name, src, place) in [
+        (
+            "return_length",
+            "pub fn f() -> [u8; u::peek()] { [0; 4] }\n",
+            "src/lib.fe:1:15",
+        ),
+        (
+            "slot",
+            "pub contract C {\n    #[slot(u::peek256())]\n    mut x: u256,\n    init() {}\n}\n",
+            "src/lib.fe:2:",
+        ),
+    ] {
+        write_file(
+            &format!("{name}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\" }}\n"
+            ),
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        assert_ne!(rc, 0, "{name}: expected a trust error:\n{out}");
+        assert_eq!(out.matches("error[16-0015]").count(), 1, "{name}:\n{out}");
+        assert!(
+            out.contains(place),
+            "{name}: expected the denial at {place}:\n{out}"
+        );
+    }
+}

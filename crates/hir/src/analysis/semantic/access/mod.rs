@@ -57,8 +57,9 @@ use crate::{
             provider::AddressSpace,
             ty_check::{
                 BodyOwner, Members, ReturnProjectionStep, contract_selector_evaluations,
-                declaration_const_evaluations, declaration_evaluation_evidence,
-                declared_requirement_evidence, written_type_consts,
+                contract_slot_bodies, declaration_const_evaluations,
+                declaration_evaluation_evidence, declared_requirement_evidence,
+                written_type_consts,
             },
             ty_def::TyData,
         },
@@ -509,13 +510,23 @@ fn collect_semantic_access_with_blocked<'db>(
             .iter()
             .filter(|item| item.top_mod(db) == top_mod)
         {
+            let slots: Vec<_> = match item {
+                ItemKind::Contract(contract) => contract_slot_bodies(db, contract).collect(),
+                _ => Vec::new(),
+            };
             for evaluation in declaration_const_evaluations(db, item) {
+                // A contract's slot is reported where it is written.
+                let place = if slots.contains(&evaluation.body) {
+                    SemanticDiagnosticSpan::Written(evaluation.body.span().into())
+                } else {
+                    SemanticDiagnosticSpan::Item(item)
+                };
                 diags.extend(
                     trust
                         .judge_evidence(
                             db,
                             declaration_evaluation_evidence(db, evaluation),
-                            SemanticDiagnosticSpan::Item(item),
+                            place,
                             &mut seen_untrusted,
                         )
                         .into_iter()
@@ -646,8 +657,13 @@ fn collect_semantic_access_with_blocked<'db>(
                 {
                     continue;
                 }
-                let requesting = call
-                    .clone()
+                // A constant that the checked package wrote is reported where it
+                // wrote it; the place must be in the requesting package.
+                let requesting = constant_ingot
+                    .filter(|declared| declared.ingot == top_mod.ingot(db))
+                    .and_then(|declared| declared.written_span(db))
+                    .map(SemanticDiagnosticSpan::Written)
+                    .or_else(|| call.clone())
                     .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
                 diags.extend(
                     trust
