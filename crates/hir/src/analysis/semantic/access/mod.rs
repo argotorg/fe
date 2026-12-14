@@ -691,12 +691,9 @@ fn collect_semantic_access_with_blocked<'db>(
                     .map(SemanticDiagnosticSpan::Written)
                     .or_else(|| call.clone())
                     .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
-                let mut hidden = seen_untrusted.clone();
-                let seen = if hide_denials {
-                    &mut hidden
-                } else {
-                    &mut seen_untrusted
-                };
+                // Only the self-test copies the denials.
+                let mut hidden = hide_denials.then(|| seen_untrusted.clone());
+                let seen = hidden.as_mut().unwrap_or(&mut seen_untrusted);
                 diags.extend(
                     trust
                         .judge_evidence(db, evidence, requesting, seen)
