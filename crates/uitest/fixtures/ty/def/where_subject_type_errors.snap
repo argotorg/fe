@@ -448,6 +448,24 @@ error[3-0094]: `_` is only allowed as a call's generic argument
 388 │     Box<_>: Marker,
     │         ^ `_` stands for a whole generic argument of a call, as in `f<_, u8>(x)`
 
+error[6-0003]: trait bound is not satisfied
+   ┌─ where_subject_type_errors.fe:34:9
+   │
+34 │     Box<<BoxN<32> as hidden::PrivTrait>::Out>: Marker,
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BoxN<32>` doesn't implement `PrivTrait`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ where_subject_type_errors.fe:40:6
+   │
+40 │     (NeedM<hidden::Priv>, T): Marker,
+   │      ^^^^^^^^^^^^^^^^^^^ `Priv` doesn't implement `Marker`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ where_subject_type_errors.fe:108:5
+    │
+108 │     <T as hidden::PrivTrait>::Out: Marker,
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `T` doesn't implement `PrivTrait`
+
 error[6-0005]: trait bound for concrete type is not allowed
    ┌─ where_subject_type_errors.fe:72:5
    │
