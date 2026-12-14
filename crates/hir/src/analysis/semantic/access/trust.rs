@@ -127,6 +127,32 @@ impl<'db> UnsafeTrust<'db> {
             .collect()
     }
 
+    /// The completeness check (`FE_TRUST_ORACLE`): prints, to the error
+    /// stream, each package whose unsafe code evidence named while this root was
+    /// checked, that is neither trusted nor in `denied`. It over-reports
+    /// (dependencies are checked eagerly), so each line is triaged by hand.
+    pub(super) fn report_unjudged(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        denied: &FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+    ) {
+        let denied: FxHashSet<String> = denied
+            .iter()
+            .map(|(author, _)| author.base(db).to_string())
+            .collect();
+        for url in crate::analysis::semantic::ctfe::oracle::produced() {
+            let Ok(parsed) = Url::parse(&url) else {
+                continue;
+            };
+            let allowed = is_embedded_builtin(&parsed)
+                || self.trusted.contains(&parsed)
+                || !db.dependency_graph().contains_url(db, &parsed);
+            if !allowed && !denied.contains(&url) {
+                eprintln!("trust-oracle: evidence names {url}, neither trusted nor denied");
+            }
+        }
+    }
+
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
         // A package is not `core` or `std` because its manifest says so: the
         // embedded libraries and the checked root's trusted dependencies are

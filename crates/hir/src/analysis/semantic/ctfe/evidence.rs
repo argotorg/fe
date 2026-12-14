@@ -141,6 +141,11 @@ impl<'db> EvidenceBuilder<'db> {
         if self.entries.is_empty() {
             PackageEvidence::default()
         } else {
+            if oracle::enabled() {
+                for reliance in &self.entries {
+                    oracle::record(db, reliance.author);
+                }
+            }
             PackageEvidence(Some(EvidenceSet::new(
                 db,
                 self.entries.clone().into_boxed_slice(),
@@ -314,5 +319,43 @@ impl<'db> Visitor<'db> for UnsafeRegionCollector<'db> {
         if unsafe_block {
             self.depth -= 1;
         }
+    }
+}
+
+/// A completeness check of the walk for test builds, run by setting
+/// `FE_TRUST_ORACLE`: the packages whose unsafe code any evidence produced while
+/// a package is checked names, so that the walk can report those that are
+/// neither trusted nor denied (`UnsafeTrust::report_unjudged`). It reads
+/// nothing a verdict uses and changes no result.
+pub(crate) mod oracle {
+    use std::{cell::RefCell, sync::OnceLock};
+
+    use common::ingot::Ingot;
+    use rustc_hash::FxHashSet;
+
+    use crate::analysis::HirAnalysisDb;
+
+    thread_local! {
+        static PRODUCED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+    }
+
+    pub(crate) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FE_TRUST_ORACLE").is_some())
+    }
+
+    pub(crate) fn record<'db>(db: &'db dyn HirAnalysisDb, author: Ingot<'db>) {
+        PRODUCED.with(|produced| {
+            produced.borrow_mut().insert(author.base(db).to_string());
+        });
+    }
+
+    /// The packages (by location) that evidence has named so far.
+    pub(crate) fn produced() -> Vec<String> {
+        PRODUCED.with(|produced| {
+            let mut found: Vec<String> = produced.borrow().iter().cloned().collect();
+            found.sort();
+            found
+        })
     }
 }

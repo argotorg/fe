@@ -770,6 +770,11 @@ fn collect_semantic_access_with_blocked<'db>(
             }
         }
     }
+    if crate::analysis::semantic::ctfe::oracle::enabled()
+        && let Some(trust) = &trust
+    {
+        trust.report_unjudged(db, &seen_untrusted);
+    }
     diags
 }
 
