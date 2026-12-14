@@ -59,6 +59,23 @@ impl<'db> PackageEvidence<'db> {
             None => &[],
         }
     }
+
+    /// The evidence of the authors that `other` does not name: what remains of
+    /// a use's evidence once the authors that a declaration already answered
+    /// for are taken out.
+    pub(crate) fn without_authors(self, db: &'db dyn HirAnalysisDb, other: Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return self;
+        }
+        let owned = other.entries(db);
+        let mut remaining = EvidenceBuilder::default();
+        for &reliance in self.entries(db) {
+            if !owned.iter().any(|entry| entry.author == reliance.author) {
+                remaining.push(reliance);
+            }
+        }
+        remaining.finish(db)
+    }
 }
 
 /// A value computed at compile time, with the evidence of the unsafe code
