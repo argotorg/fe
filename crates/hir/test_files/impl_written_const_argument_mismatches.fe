@@ -1,0 +1,9 @@
+trait Family {}
+trait HasProvider<P> {}
+trait Requirement<P> {}
+struct Provider<const N: usize> {}
+struct Subject<T> { value: T }
+
+impl Family for Provider<true> {}
+impl HasProvider<Provider<true>> for Subject<u8> {}
+impl<T> Family for Subject<T> where T: Requirement<Provider<true>> {}

@@ -186,7 +186,7 @@ pub(crate) fn path_arg_diags<'db>(
                             if !diags.is_empty() {
                                 return diags;
                             }
-                            let diags = check_shape_value(
+                            let mut diags = check_shape_value(
                                 db,
                                 ty,
                                 scope,
@@ -194,27 +194,24 @@ pub(crate) fn path_arg_diags<'db>(
                                 assumptions,
                                 lowering_cx,
                             );
-                            if !diags.is_empty() || mode == TypeMode::Mut {
-                                return diags;
+                            if mode != TypeMode::Mut {
+                                let value =
+                                    lower_shape_value(db, ty, scope, assumptions, lowering_cx)
+                                        .at_shape_mode(db, ShapeMode::Ref)
+                                        .as_shape_part(db);
+                                diags.extend(binding.name.to_opt().zip(mut_grant(db, &value)).map(
+                                    |(name, param)| {
+                                        ImplDiag::ShapeGrantsMut {
+                                            primary: span.into(),
+                                            name,
+                                            param,
+                                            bound: true,
+                                        }
+                                        .into()
+                                    },
+                                ));
                             }
-                            let value = lower_shape_value(db, ty, scope, assumptions, lowering_cx)
-                                .at_shape_mode(db, ShapeMode::Ref)
-                                .as_shape_part(db);
-                            binding
-                                .name
-                                .to_opt()
-                                .zip(mut_grant(db, &value))
-                                .map(|(name, param)| {
-                                    ImplDiag::ShapeGrantsMut {
-                                        primary: span.into(),
-                                        name,
-                                        param,
-                                        bound: true,
-                                    }
-                                    .into()
-                                })
-                                .into_iter()
-                                .collect()
+                            diags
                         }
                         (true, None) => {
                             vec![TyLowerDiag::ShapeWithoutMode(span.name().into()).into()]
@@ -367,6 +364,15 @@ pub(crate) fn check_written_ty<'db>(
         assumptions,
         &LoweringContext::for_const_bodies(const_bodies),
     )
+}
+
+/// Whether `diags` from `check_written_ty` contains any error other than
+/// visibility (`PathResDiag::Invisible`). A visibility error leaves the denoted
+/// type usable for subsequent checks; any other written-type error does not.
+pub(crate) fn has_non_visibility_written_ty_error(diags: &[TyDiagCollection<'_>]) -> bool {
+    diags
+        .iter()
+        .any(|diag| !matches!(diag, TyDiagCollection::PathRes(PathResDiag::Invisible(..))))
 }
 
 pub(crate) fn check_written_ty_with_cx<'db>(
@@ -651,7 +657,7 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
         if !ty.is_const_ty(self.db) {
             walk_type(self, ctxt, hir_ty);
         }
-        if self.diags.len() > errors_before {
+        if has_non_visibility_written_ty_error(&self.diags[errors_before..]) {
             return;
         }
 
@@ -681,8 +687,10 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
             }
         }
 
-        // A type is checked further only when nothing inside it was reported.
-        if ty.has_invalid(self.db) || self.diags.len() > errors_before {
+        // A type is checked further only when nothing inside it failed beyond visibility.
+        if ty.has_invalid(self.db)
+            || has_non_visibility_written_ty_error(&self.diags[errors_before..])
+        {
             return;
         }
         if ty.has_projection(self.db)

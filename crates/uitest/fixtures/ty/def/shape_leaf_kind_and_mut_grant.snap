@@ -1,0 +1,108 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/shape_leaf_kind_and_mut_grant.fe
+---
+error[3-0000]: expected `*` kind in this context
+   ┌─ shape_leaf_kind_and_mut_grant.fe:12:46
+   │
+12 │ pub fn mut_bare_ctor<T: HasShape<Step<mut> = Opt>>() {}
+   │                                              ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ shape_leaf_kind_and_mut_grant.fe:13:49
+   │
+13 │ pub fn mut_ref_ctor<T: HasShape<Step<mut> = ref Opt>>() {}
+   │                                                 ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ shape_leaf_kind_and_mut_grant.fe:14:49
+   │
+14 │ pub fn ref_ref_ctor<T: HasShape<Step<ref> = ref Opt>>() {}
+   │                                                 ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ shape_leaf_kind_and_mut_grant.fe:15:46
+   │
+15 │ pub fn ref_bare_ctor<T: HasShape<Step<ref> = Opt>>() {}
+   │                                              ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ shape_leaf_kind_and_mut_grant.fe:26:68
+   │
+26 │ pub fn ref_tuple_mut_and_ctor<T: HasShape<Step<ref> = (mut u8, ref Opt)>>() {}
+   │                                                                    ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ shape_leaf_kind_and_mut_grant.fe:32:18
+   │
+32 │     shape Step = Opt
+   │                  ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ shape_leaf_kind_and_mut_grant.fe:37:22
+   │
+37 │     shape Step = ref Opt
+   │                      ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ shape_leaf_kind_and_mut_grant.fe:46:18
+   │
+46 │     shape Step = Opt
+   │                  ^^^ expected `*` kind here
+
+error[3-0013]: expected a normal type
+   ┌─ shape_leaf_kind_and_mut_grant.fe:19:66
+   │
+19 │ pub fn ref_ref_const<const N: usize, T: HasShape<Step<ref> = ref N>>() {}
+   │                                                                  ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ shape_leaf_kind_and_mut_grant.fe:20:63
+   │
+20 │ pub fn ref_bare_const<const N: usize, T: HasShape<Step<ref> = N>>() {}
+   │                                                               ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ shape_leaf_kind_and_mut_grant.fe:21:66
+   │
+21 │ pub fn mut_ref_const<const N: usize, T: HasShape<Step<mut> = ref N>>() {}
+   │                                                                  ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ shape_leaf_kind_and_mut_grant.fe:22:63
+   │
+22 │ pub fn mut_bare_const<const N: usize, T: HasShape<Step<mut> = N>>() {}
+   │                                                               ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0013]: expected a normal type
+   ┌─ shape_leaf_kind_and_mut_grant.fe:42:22
+   │
+42 │     shape Step = ref N
+   │                      ^ expected a normal type here, but `const N: usize` is given
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ shape_leaf_kind_and_mut_grant.fe:27:73
+   │
+27 │ pub fn ref_tuple_mut_and_oversized<T: HasShape<Step<ref> = (mut u8, ref String<32>)>>() {}
+   │                                                                         ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[6-0039]: `Step` grants `mut` where it is named at `ref`
+   ┌─ shape_leaf_kind_and_mut_grant.fe:26:55
+   │
+26 │ pub fn ref_tuple_mut_and_ctor<T: HasShape<Step<ref> = (mut u8, ref Opt)>>() {}
+   │                                                       ^^^^^^^^^^^^^^^^^ a shape's accesses are at most its mode: bind `Step<mut>` for a `mut` access
+
+error[6-0039]: `Step` grants `mut` where it is named at `ref`
+   ┌─ shape_leaf_kind_and_mut_grant.fe:27:60
+   │
+27 │ pub fn ref_tuple_mut_and_oversized<T: HasShape<Step<ref> = (mut u8, ref String<32>)>>() {}
+   │                                                            ^^^^^^^^^^^^^^^^^^^^^^^^ a shape's accesses are at most its mode: bind `Step<mut>` for a `mut` access
+
+error[6-0039]: `Step` grants `mut` where it is named at `ref`
+   ┌─ shape_leaf_kind_and_mut_grant.fe:54:62
+   │
+54 │ pub fn real_ref_shape_param<shape S, T: HasShape<Step<ref> = S>>() {}
+   │                                                              ^ `S` is a shape parameter, whose accesses may be `mut` at any mode
