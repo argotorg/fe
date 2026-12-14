@@ -1,0 +1,14 @@
+// A const parameter typed by an associated type of its own trait: evaluating
+// the trait's parameters needs the type, and the type names the parameters.
+trait DepAssoc<const N: A> {
+    type A
+}
+
+trait Dep2<const N: Self::A, const M: Self::B> {
+    type A
+    type B
+}
+
+impl DepAssoc<0> for u8 {
+    type A = u8
+}

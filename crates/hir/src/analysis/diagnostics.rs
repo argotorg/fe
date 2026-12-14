@@ -6378,6 +6378,32 @@ impl DiagnosticVoucher for TraitLowerDiag<'_> {
                     error_code,
                 )
             }
+
+            Self::DuplicateMember {
+                primary,
+                conflict_with,
+                name,
+            } => {
+                let name = name.data(db);
+                CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: format!("duplicate definition of `{name}`"),
+                    sub_diagnostics: vec![
+                        SubDiagnostic {
+                            style: LabelStyle::Primary,
+                            message: format!("`{name}` is defined more than once"),
+                            span: primary.resolve(db),
+                        },
+                        SubDiagnostic {
+                            style: LabelStyle::Secondary,
+                            message: "conflicts with this definition".to_string(),
+                            span: conflict_with.resolve(db),
+                        },
+                    ],
+                    notes: vec![],
+                    error_code,
+                }
+            }
         }
     }
 }

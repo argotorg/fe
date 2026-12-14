@@ -7,6 +7,7 @@ mod name_resolver;
 pub mod path_resolver;
 pub(crate) mod traits_in_scope;
 mod visibility_checker;
+use visibility_checker::is_scope_nameable_by_plain_path;
 pub use visibility_checker::is_scope_visible_from;
 
 use crate::core::hir_def::TopLevelMod;
@@ -17,14 +18,13 @@ pub use name_resolver::{
     EarlyNameQueryId, NameDerivation, NameDomain, NameRes, NameResBucket, NameResKind,
     NameResolutionError, QueryDirective,
 };
-pub(crate) use path_resolver::{FindAssociatedTypeError, find_associated_type};
 pub use path_resolver::{
     PathRes, PathResError, PathResErrorKind, ResolvedVariant, resolve_ident_to_bucket, resolve_path,
 };
 pub(crate) use path_resolver::{
     TypePosition, resolve_name_res_with_minter, resolve_path_with_minter,
     resolve_path_with_observer_and_minter, resolve_trait_path_with_observer_and_minter,
-    resolve_type_position_path_with_minter, trait_arg_path_diag,
+    resolve_type_position_path_with_minter, segment_visibility_error, trait_arg_path_diag,
 };
 pub(crate) use path_resolver::{
     earliest_conflicting_inherent_const_impl, shadowed_inherent_fn_for_const,

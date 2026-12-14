@@ -612,6 +612,7 @@ fn lower_sol_compat_impl<'db>(
             builder.empty_generic_params(),
             where_clause,
             types,
+            false,
             vec![sol_type],
             vec![],
             false,

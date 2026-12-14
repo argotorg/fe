@@ -634,6 +634,30 @@ impl<'db> TyId<'db> {
         matches!(self.base_ty(db).data(db), TyData::TyBase(TyBase::Func(_)))
     }
 
+    /// Whether this type or any type nested inside it is a function item type.
+    pub fn contains_func(self, db: &'db dyn HirAnalysisDb) -> bool {
+        struct Finder<'db> {
+            db: &'db dyn HirAnalysisDb,
+            found: bool,
+        }
+        impl<'db> TyVisitor<'db> for Finder<'db> {
+            fn db(&self) -> &'db dyn HirAnalysisDb {
+                self.db
+            }
+
+            fn visit_ty(&mut self, ty: TyId<'db>) {
+                if ty.is_func(self.db) {
+                    self.found = true;
+                } else if !self.found {
+                    walk_ty(self, ty);
+                }
+            }
+        }
+        let mut finder = Finder { db, found: false };
+        self.visit_with(&mut finder);
+        finder.found
+    }
+
     pub fn closure(db: &'db dyn HirAnalysisDb, closure: ClosureTy<'db>) -> Self {
         Self::new(db, TyData::TyBase(TyBase::Closure(closure)))
     }
@@ -1837,6 +1861,10 @@ pub enum InvalidCause<'db> {
     /// than the normalizer allows.
     TypeNormalizationLimit,
 
+    /// A projection resolved through an impl whose definition of it can't be
+    /// normalized within the limits; reported at the impl.
+    DivergentAssocTy,
+
     // TraitConstraintNotSat(PredicateId),
     ParseError,
 
@@ -2046,6 +2074,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
+            InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
         }
     }
 }
@@ -2987,6 +3016,13 @@ where
             self.db
         }
 
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.has_var(self.db) {
+                return;
+            }
+            walk_ty(self, ty);
+        }
+
         fn visit_var(&mut self, var: &TyVar<'db>) {
             self.vars.insert(var.clone());
         }
@@ -3016,6 +3052,13 @@ where
     impl<'db> TyVisitor<'db> for FreeInferenceKeyCollector<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.has_var(self.db) {
+                return;
+            }
+            walk_ty(self, ty);
         }
 
         fn visit_var(&mut self, var: &TyVar<'db>) {

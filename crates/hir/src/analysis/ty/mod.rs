@@ -763,7 +763,11 @@ impl ModuleAnalysisPass for ContractAnalysisPass {
                     idx,
                     key_ty,
                     &key,
-                    TraitSolveCx::new(db, contract.scope()).with_assumptions(assumptions),
+                    (
+                        contract.scope(),
+                        TraitSolveCx::new(db, contract.scope()).with_assumptions(assumptions),
+                    ),
+                    |diag| diags.push(diag.to_voucher()),
                 ) {
                     diags.push(diag.to_voucher());
                     continue;

@@ -1,0 +1,139 @@
+struct A {}
+struct B {}
+
+trait DupType {
+    type Out
+    type Out
+}
+
+trait DupTypeAndShape {
+    type Out
+    shape Out
+}
+
+trait DupShape {
+    shape Out
+    shape Out
+}
+
+trait DupConst {
+    const N: u8
+    const N: u8
+}
+
+trait DupFn {
+    fn f(self)
+    fn f(self)
+}
+
+trait DupConstAndFn {
+    const X: u8
+    fn X(self)
+}
+
+trait DupUses {
+    uses E
+    uses E
+}
+
+trait TripleType {
+    type Out
+    type Out
+    type Out
+}
+
+trait SingleType {
+    type Out
+}
+
+trait SingleShape {
+    shape Out
+}
+
+trait SingleConst {
+    const N: u8
+}
+
+trait SingleUses {
+    uses E
+}
+
+struct S {}
+
+impl SingleType for S {
+    type Out = u8
+    type Out = u16
+}
+
+impl SingleShape for S {
+    shape Out = (u8,)
+    shape Out = (u16,)
+}
+
+impl SingleConst for S {
+    const N: u8 = 1
+    const N: u8 = 2
+}
+
+impl SingleUses for S {
+    uses E = (A)
+    uses E = (B)
+}
+
+// Valid control: distinct namespaces in one trait (`type`, `const`, `uses`).
+trait DistinctNamespaces {
+    type X
+    const X: u8
+    uses X
+}
+
+// Valid control: dual-body implementation for a `mut?` trait method.
+trait MaybeMutTrait {
+    fn poke(mut? self) -> mut? u8
+}
+
+struct DualBody {
+    value: u8,
+}
+
+impl MaybeMutTrait for DualBody {
+    fn poke(self) -> ref u8 { ref self.value }
+    fn poke(mut self) -> mut u8 { mut self.value }
+}
+
+use core::functional::Fn
+
+struct ConflictingResult {}
+impl Fn(own u256) -> u256 for ConflictingResult {
+    type Out = bool
+    fn call(self, _ n: own u256) -> bool { n > 7 }
+}
+
+struct MatchingResult {}
+impl Fn(own u256) -> u256 for MatchingResult {
+    type Out = u256
+    fn call(self, _ n: own u256) -> u256 { n + 1 }
+}
+
+struct OmittedResult {}
+impl Fn(own u256) for OmittedResult {
+    type Out = bool
+    fn call(self, _ n: own u256) -> bool { n > 7 }
+}
+
+struct InferredResult {}
+impl Fn(own u256) -> _ for InferredResult {
+    type Out = bool
+    fn call(self, _ n: own u256) -> bool { n > 7 }
+}
+
+struct HeaderResult {}
+impl Fn(own u256) -> bool for HeaderResult {
+    fn call(self, _ n: own u256) -> bool { n > 7 }
+}
+
+struct IdenticalDefinitions {}
+impl SingleType for IdenticalDefinitions {
+    type Out = u256
+    type Out = u256
+}

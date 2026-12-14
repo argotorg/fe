@@ -339,6 +339,19 @@ pub(crate) struct GenericArgError<'db> {
     pub diagnostic_owner: Option<DefaultDiagnosticOwner<'db>>,
 }
 
+impl<'db> GenericArgError<'db> {
+    /// The cause an application of the declaration carries. A failed default
+    /// is diagnosed once, at its declaration, so an application that requests
+    /// it holds an invalid type with no diagnostic of its own.
+    pub(crate) fn into_application_cause(self) -> InvalidCause<'db> {
+        if self.diagnostic_owner.is_some() {
+            InvalidCause::Other
+        } else {
+            self.cause
+        }
+    }
+}
+
 fn check_argument<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: TyId<'db>,
@@ -461,57 +474,46 @@ impl<'db> GenericParamTypeSet<'db> {
                 _ => None,
             };
             let from_default = source_param_idx >= provided.len();
-            let checked = (from_default && application.checks_default())
-                .then(|| checked_generic_default(db, owner, index).clone())
-                .flatten();
             let arg = match provided.get(source_param_idx) {
-                Some(&arg) => Ok(Some(arg)),
-                None => default_arg(db, owner, index, checked.as_ref(), &subst, application),
-            }
-            .and_then(|arg| {
-                let Some(arg) = arg else {
-                    return Ok(None);
-                };
-                // A constant argument, or a default that the use instantiates, is
-                // evaluated where the use is, as the parameter's type says, so it
-                // is a written constant of the use. An overridden default is never
-                // instantiated, so never recorded.
-                if let Some(lowering_cx) = application.lowering_cx()
-                    && let TyData::ConstTy(const_ty) = arg.data(db)
-                {
-                    // A default that the use applies belongs to the declaration
-                    // that wrote it where that declaration evaluates it itself.
-                    let source = from_default
-                        .then(|| const_default_source(db, owner, index))
-                        .flatten();
-                    lowering_cx.record_const(*const_ty, expected, source);
-                }
-                // An omitted argument takes the default, which brings what the
-                // default writes: the bounds, projections and constants the
-                // lowered default no longer holds (an alias's bounds, a
-                // constant already evaluated). They hold of the use.
-                if from_default && let Some(lowering_cx) = application.lowering_cx() {
-                    carry_default_requirements(db, owner, index, &subst, lowering_cx);
-                }
-                // Explicit eager const arguments must have the same identity
-                // here as after TyId::app; later defaults capture this prefix.
-                // Deferred metadata and omitted defaults stay unevaluated.
-                let evaluate = application.evaluates()
-                    || (!from_default && !arg.preserves_const_arg_metadata(db));
-                check_argument(db, arg, formal.kind(db), expected, evaluate).map(Some)
-            })
-            .map_err(|cause| GenericArgError {
-                index: source_param_idx,
-                from_default,
-                cause,
-                diagnostic_owner: matches!(checked, Some(DefaultValidation::Invalid(_))).then_some(
-                    DefaultDiagnosticOwner {
-                        owner,
-                        param: index,
-                    },
-                ),
-            })?;
+                Some(&arg) => Some(arg),
+                None => default_arg(db, owner, index, &subst, application)?,
+            };
             let Some(arg) = arg else { break };
+            // A constant argument, or a default that the use instantiates, is
+            // evaluated where the use is, as the parameter's type says, so it
+            // is a written constant of the use. An overridden default is never
+            // instantiated, so never recorded.
+            if let Some(lowering_cx) = application.lowering_cx()
+                && let TyData::ConstTy(const_ty) = arg.data(db)
+            {
+                // A default that the use applies belongs to the declaration
+                // that wrote it where that declaration evaluates it itself.
+                let source = from_default
+                    .then(|| const_default_source(db, owner, index))
+                    .flatten();
+                lowering_cx.record_const(*const_ty, expected, source);
+            }
+            // An omitted argument takes the default, which brings what the
+            // default writes: the bounds, projections and constants the
+            // lowered default no longer holds (an alias's bounds, a
+            // constant already evaluated). They hold of the use.
+            if from_default && let Some(lowering_cx) = application.lowering_cx() {
+                carry_default_requirements(db, owner, index, &subst, lowering_cx);
+            }
+            // Explicit eager const arguments must have the same identity
+            // here as after TyId::app; later defaults capture this prefix.
+            // Deferred metadata and omitted defaults stay unevaluated.
+            let evaluate =
+                application.evaluates() || (!from_default && !arg.preserves_const_arg_metadata(db));
+            let arg =
+                check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(|cause| {
+                    GenericArgError {
+                        index: source_param_idx,
+                        from_default,
+                        cause,
+                        diagnostic_owner: None,
+                    }
+                })?;
             args.push(arg);
         }
         Ok(args.split_off(offset))
@@ -538,24 +540,42 @@ fn const_default_source<'db>(
 }
 
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution
-/// of the arguments preceding it. `checked` is the declaration's validation
-/// when the application requires one.
+/// of the arguments preceding it. A failure retrieving the declaration
+/// carries its diagnostic owner into the application.
 fn default_arg<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     index: SourceParamIndex,
-    checked: Option<&DefaultValidation<'db>>,
     subst: &CompleteSubst<'db>,
     application: DefaultApplication<'_, 'db>,
-) -> Result<Option<TyId<'db>>, InvalidCause<'db>> {
-    let default = match checked {
-        Some(DefaultValidation::Checked(template)) => Some(template),
-        Some(DefaultValidation::Invalid(error)) => return Err(error.cause(db).clone()),
-        None => generic_default(db, owner, index.0)
+) -> Result<Option<TyId<'db>>, GenericArgError<'db>> {
+    let default = if application.checks_default() {
+        match checked_generic_default(db, owner, index) {
+            Some(DefaultValidation::Checked(template)) => Ok(Some(template)),
+            Some(DefaultValidation::Invalid(error)) => Err(error),
+            None => Ok(None),
+        }
+    } else {
+        generic_default(db, owner, index.0)
             .as_ref()
-            .map_err(|error| error.cause(db).clone())?
-            .as_ref(),
+            .map(Option::as_ref)
     };
+    let default = default.map_err(|error| {
+        let cause = error.cause(db).clone();
+        // Structural discovery can still be in a cycle involving this
+        // application. That recovery result has no settled declaration owner.
+        let owned =
+            application.checks_default() || !matches!(cause, InvalidCause::TypeLoweringCycle);
+        GenericArgError {
+            index: index.0,
+            from_default: true,
+            cause,
+            diagnostic_owner: owned.then_some(DefaultDiagnosticOwner {
+                owner,
+                param: index,
+            }),
+        }
+    })?;
     Ok(default.map(|default| match default {
         GenericDefault::Type(template) => {
             instantiate_type_default(db, owner, *template, subst, application)

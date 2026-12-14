@@ -1,0 +1,40 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/written_type_visibility.fe
+---
+error[2-0003]: `Out` is not visible
+   ┌─ written_type_visibility.fe:99:41
+   │
+20 │         struct InnerPriv {}
+   │                --------- `Out` is defined here
+   ·
+99 │ fn bad_unexported(_ x: m::HiddenHolder::Out) {}
+   │                                         ^^^ `Out` is not visible
+
+error[2-0003]: `Out` is not visible
+    ┌─ written_type_visibility.fe:100:31
+    │
+  8 │     struct Priv {}
+    │            ---- `Out` is defined here
+    ·
+100 │ fn bad_sealed(_ x: m::Sealed::Out) {}
+    │                               ^^^ `Out` is not visible
+
+error[2-0003]: `Out` is not visible
+    ┌─ written_type_visibility.fe:101:44
+    │
+ 20 │         struct InnerPriv {}
+    │                --------- `Out` is defined here
+    ·
+101 │ type BadUnexportedAlias = m::HiddenHolder::Out
+    │                                            ^^^ `Out` is not visible
+
+error[2-0003]: `Out` is not visible
+    ┌─ written_type_visibility.fe:102:34
+    │
+  8 │     struct Priv {}
+    │            ---- `Out` is defined here
+    ·
+102 │ type BadSealedAlias = m::Sealed::Out
+    │                                  ^^^ `Out` is not visible

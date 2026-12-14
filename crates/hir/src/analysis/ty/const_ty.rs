@@ -1117,7 +1117,7 @@ pub fn complete_default_const_args_for_identity<'db>(
         DefaultApplication::Identity,
     ) {
         Ok(args) => args,
-        Err(error) => return TyId::invalid(db, error.cause),
+        Err(error) => return TyId::invalid(db, error.into_application_cause()),
     };
     if completed_args.len() == args.len().saturating_sub(explicit_offset) {
         return ty;

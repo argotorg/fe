@@ -131,13 +131,6 @@ where
         U::brand(raw)
     }
 
-    pub(crate) fn resolve<U>(&mut self, value: U::Branded<'q>) -> U::Branded<'q>
-    where
-        U: TyFoldable<'db> + ScratchRepr<'db> + private::ScratchOps<'db>,
-    {
-        U::brand(U::unbrand(value).fold_with(self.db, &mut self.table))
-    }
-
     pub(crate) fn instantiate_with_fresh_vars<U>(&mut self, value: U) -> U::Branded<'q>
     where
         U: TyFoldable<'db> + ScratchRepr<'db> + private::ScratchOps<'db>,
