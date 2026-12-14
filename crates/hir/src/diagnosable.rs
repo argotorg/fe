@@ -28,7 +28,7 @@ use crate::analysis::ty::trait_resolution::{
     TraitSolveCx, constraint::collect_constraints, is_goal_satisfiable,
 };
 use crate::analysis::ty::ty_check::written_type_bounds;
-use crate::analysis::ty::ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyData, TyId};
+use crate::analysis::ty::ty_def::{BorrowKind, PrimTy, ShapeMode, TyData, TyId};
 use crate::analysis::ty::ty_error::{
     check_written_ty, emit_invalid_ty_error, has_non_visibility_written_ty_error,
     path_generic_args, trait_ref_arg_diags,
@@ -145,73 +145,48 @@ fn trait_bound_lowering_diag<'db>(
 
 impl<'db> WherePredicateView<'db> {
     /// Aggregate diagnostics for this where-predicate:
-    /// - Subject-level errors (const/concrete or path-domain remapped)
+    /// - Written-type errors in the subject, as for any written type
+    /// - Const-subject and concrete-subject errors, which end the predicate
     /// - Per-bound trait diagnostics
     /// - Per-bound kind consistency
     pub fn diags(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
-        let Some(subject) = self.subject_ty(db) else {
+        let (Some(hir_ty), Some(subject)) = (self.hir_pred(db).ty.to_opt(), self.subject_ty(db))
+        else {
             return Vec::new();
         };
 
-        if let Some(diag) = self.diag_subject_ty(db, subject) {
-            return vec![diag];
-        }
-
-        self.bound_diags(db, subject)
-    }
-
-    /// Diagnostic for this predicate's subject type, if any:
-    /// - Path-resolution domain errors are remapped to precise diagnostics.
-    /// - Const subjects are rejected.
-    /// - Fully concrete, non-generic subjects are rejected.
-    fn diag_subject_ty(
-        self,
-        db: &'db dyn HirAnalysisDb,
-        subject: TyId<'db>,
-    ) -> Option<TyDiagCollection<'db>> {
-        use crate::analysis::name_resolution::diagnostics::PathResDiag;
-        use crate::analysis::name_resolution::{ExpectedPathKind, resolve_path};
-
-        // Path-resolution failures are carried via the subject's InvalidCause.
         let owner_item = ItemKind::from(self.clause.owner);
         let assumptions = header_constraints_for(db, owner_item);
-        if let Some(InvalidCause::PathResolutionFailed { path }) = subject.invalid_cause(db) {
-            // Re-run name resolution on the failed path and surface a precise diagnostic
-            // at the type path span within the where-predicate.
-            let ty_span = self.span().ty().into_path_type().path();
-            match resolve_path(db, path, owner_item.scope(), assumptions, false) {
-                Ok(res) => {
-                    // Resolved to a non-type domain
-                    if let Some(ident) = path.ident(db).to_opt() {
-                        let diag =
-                            PathResDiag::ExpectedType(ty_span.into(), ident, res.kind_name());
-                        return Some(diag.into());
-                    }
-                }
-                Err(inner) => {
-                    if let Some(diag) = inner.into_diag(db, path, ty_span, ExpectedPathKind::Type) {
-                        return Some(diag);
-                    }
-                }
-            }
-        }
+        let mut out = check_written_ty(
+            db,
+            owner_item.scope(),
+            hir_ty,
+            self.span().ty(),
+            assumptions,
+            ty::const_ty::ConstBodyLowering::Eager,
+        );
         let span = self.span().ty().into();
 
         if subject.is_const_ty(db) {
-            return Some(TraitConstraintDiag::ConstTyBound(span, subject).into());
+            out.push(TraitConstraintDiag::ConstTyBound(span, subject).into());
+            return out;
         }
 
         // An impl's where clause may bound a concrete type to decide when the
-        // impl applies.
+        // impl applies. A function item is already reported as not a type.
         if !subject.has_invalid(db)
             && !subject.has_param(db)
             && !subject.has_projection(db)
             && !matches!(owner_item, ItemKind::Impl(_) | ItemKind::ImplTrait(_))
         {
-            return Some(TraitConstraintDiag::ConcreteTypeBound(span, subject).into());
+            if !subject.contains_func(db) {
+                out.push(TraitConstraintDiag::ConcreteTypeBound(span, subject).into());
+            }
+            return out;
         }
 
-        None
+        out.extend(self.bound_diags(db, subject));
+        out
     }
 }
 

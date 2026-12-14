@@ -1,0 +1,491 @@
+---
+source: crates/uitest/tests/ty.rs
+expression: diags
+input_file: fixtures/ty/def/where_subject_type_errors.fe
+---
+error[2-0002]: `NoSuch` is not found
+   ┌─ where_subject_type_errors.fe:46:6
+   │
+46 │     (NoSuch, T): Marker,
+   │      ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `Unknown` is not found
+   ┌─ where_subject_type_errors.fe:78:10
+   │
+78 │     (Box<Unknown>, T): Marker,
+   │          ^^^^^^^ `Unknown` is not found
+
+error[2-0002]: `Self` is not found
+    ┌─ where_subject_type_errors.fe:368:5
+    │
+368 │     Self: Marker,
+    │     ^^^^ `Self` is not found
+
+error[2-0003]: `PrivTrait` is not visible
+   ┌─ where_subject_type_errors.fe:34:30
+   │
+ 3 │     trait PrivTrait {
+   │           --------- `PrivTrait` is defined here
+   ·
+34 │     Box<<BoxN<32> as hidden::PrivTrait>::Out>: Marker,
+   │                              ^^^^^^^^^ `PrivTrait` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ where_subject_type_errors.fe:40:20
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+40 │     (NeedM<hidden::Priv>, T): Marker,
+   │                    ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ where_subject_type_errors.fe:66:18
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+66 │     (Box<hidden::Priv>, T): Marker,
+   │                  ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+   ┌─ where_subject_type_errors.fe:72:13
+   │
+ 2 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+72 │     hidden::Priv: Marker,
+   │             ^^^^ `Priv` is not visible
+
+error[2-0003]: `PrivTrait` is not visible
+    ┌─ where_subject_type_errors.fe:108:19
+    │
+  3 │     trait PrivTrait {
+    │           --------- `PrivTrait` is defined here
+    ·
+108 │     <T as hidden::PrivTrait>::Out: Marker,
+    │                   ^^^^^^^^^ `PrivTrait` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ where_subject_type_errors.fe:115:18
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+115 │     (Box<hidden::Priv>, T): Marker,
+    │                  ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ where_subject_type_errors.fe:122:18
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+122 │     (Box<hidden::Priv>, T): Marker,
+    │                  ^^^^ `Priv` is not visible
+
+error[2-0003]: `Priv` is not visible
+    ┌─ where_subject_type_errors.fe:129:18
+    │
+  2 │     struct Priv {}
+    │            ---- `Priv` is defined here
+    ·
+129 │     (Box<hidden::Priv>, T): Marker,
+    │                  ^^^^ `Priv` is not visible
+
+error[2-0006]: expected type item here
+    ┌─ where_subject_type_errors.fe:384:5
+    │
+384 │     non_type_val: Marker,
+    │     ^^^^^^^^^^^^ expected type here, but found fn `non_type_val`
+
+error[2-0006]: expected type item here
+    ┌─ where_subject_type_errors.fe:400:5
+    │
+400 │     fn_item_plain: Hkt,
+    │     ^^^^^^^^^^^^^ expected type here, but found fn `fn_item_plain`
+
+error[2-0006]: expected type item here
+    ┌─ where_subject_type_errors.fe:405:5
+    │
+405 │     fn_item_plain: * -> *,
+    │     ^^^^^^^^^^^^^ expected type here, but found fn `fn_item_plain`
+
+error[2-0006]: expected type item here
+    ┌─ where_subject_type_errors.fe:410:5
+    │
+410 │     fn_item_generic: Marker,
+    │     ^^^^^^^^^^^^^^^ expected type here, but found fn `fn_item_generic`
+
+error[2-0006]: expected type item here
+    ┌─ where_subject_type_errors.fe:415:5
+    │
+415 │     fn_item_generic: *,
+    │     ^^^^^^^^^^^^^^^ expected type here, but found fn `fn_item_generic`
+
+error[2-0006]: expected type item here
+    ┌─ where_subject_type_errors.fe:420:6
+    │
+420 │     (fn_item_plain, u8): Marker,
+    │      ^^^^^^^^^^^^^ expected type here, but found fn `fn_item_plain`
+
+error[2-0006]: expected type item here
+    ┌─ where_subject_type_errors.fe:425:9
+    │
+425 │     Box<fn_item_plain>: Marker,
+    │         ^^^^^^^^^^^^^ expected type here, but found fn `fn_item_plain`
+
+error[2-0011]: incorrect number of generic arguments for `Box`; expected 1, given 2
+    ┌─ where_subject_type_errors.fe:385:5
+    │
+385 │     Box<T, u8>: Marker,
+    │     ^^^ expected 1 arguments, but 2 were given
+
+error[3-0000]: expected `*` kind in this context
+    ┌─ where_subject_type_errors.fe:386:5
+    │
+386 │     (Box, T): Marker,
+    │     ^^^^^^^^ expected `*` kind here
+
+error[3-0001]: invalid type argument kind
+   ┌─ where_subject_type_errors.fe:84:5
+   │
+84 │     Pair<Pair, T>: Marker,
+   │     ^^^^^^^^^^^^^ expected `*` kind, but `Pair` has `(* -> (* -> *))` kind
+
+error[3-0003]: all type parameters of type alias must be given
+    ┌─ where_subject_type_errors.fe:337:5
+    │
+333 │ type Al2<A, B> = Pair<A, B>
+    │ --------------------------- type alias defined here
+    ·
+337 │     Al2<T>: Marker,
+    │     ^^^^^^ expected at least 2 arguments here
+
+error[3-0009]: invalid const parameter type
+    ┌─ where_subject_type_errors.fe:257:46
+    │
+257 │ pub fn invalid_const_param_in_where<const N: NotConstTy>()
+    │                                              ^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+    ┌─ where_subject_type_errors.fe:259:5
+    │
+259 │     [u8; N]: Marker,
+    │     ^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+    ┌─ where_subject_type_errors.fe:263:48
+    │
+263 │ pub fn invalid_const_param_bare_where<const N: NotConstTy>()
+    │                                                ^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+    ┌─ where_subject_type_errors.fe:265:5
+    │
+265 │     N: Marker,
+    │     ^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+    ┌─ where_subject_type_errors.fe:269:44
+    │
+269 │ pub fn invalid_const_param_in_sig<const N: NotConstTy>(_ x: [u8; N]) -> [u8; N] {
+    │                                            ^^^^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+    ┌─ where_subject_type_errors.fe:269:61
+    │
+269 │ pub fn invalid_const_param_in_sig<const N: NotConstTy>(_ x: [u8; N]) -> [u8; N] {
+    │                                                             ^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0009]: invalid const parameter type
+    ┌─ where_subject_type_errors.fe:269:73
+    │
+269 │ pub fn invalid_const_param_in_sig<const N: NotConstTy>(_ x: [u8; N]) -> [u8; N] {
+    │                                                                         ^^^^^^^ only integer, bool, or unit-variant enum types are allowed as a const parameter type
+
+error[3-0012]: expected const type
+   ┌─ where_subject_type_errors.fe:53:5
+   │
+53 │     String<u8>: Marker,
+   │     ^^^^^^^^^^ expected const type of `usize` here
+
+error[3-0012]: expected const type
+    ┌─ where_subject_type_errors.fe:143:5
+    │
+143 │     String<u8>: Marker,
+    │     ^^^^^^^^^^ expected const type of `usize` here
+
+error[3-0012]: expected const type
+    ┌─ where_subject_type_errors.fe:251:12
+    │
+251 │     (Self, String<u8>): Marker,
+    │            ^^^^^^^^^^ expected const type of `usize` here
+
+error[3-0013]: expected a normal type
+    ┌─ where_subject_type_errors.fe:387:5
+    │
+387 │     Box<N>: Marker,
+    │     ^^^^^^ expected a normal type here, but `const N: usize` is given
+
+error[3-0025]: division by zero in const context
+   ┌─ where_subject_type_errors.fe:96:13
+   │
+96 │     ([u8; { 1 / 0 }], T): Marker,
+   │             ^^^^^ cannot divide by zero
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ where_subject_type_errors.fe:59:5
+   │
+59 │     String<32>: Marker,
+   │     ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+   ┌─ where_subject_type_errors.fe:90:6
+   │
+90 │     (String<33>, T): Marker,
+   │      ^^^^^^^^^^ `String<33>` exceeds the inline limit of `String<31>`
+   │
+   = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:137:5
+    │
+137 │     String<32>: Marker,
+    │     ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:226:6
+    │
+226 │ impl String<32>
+    │      ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:228:5
+    │
+228 │     Self: Marker,
+    │     ^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:230:28
+    │
+230 │     fn bad_self_method(own self) -> Self {
+    │                            ^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:230:37
+    │
+230 │     fn bad_self_method(own self) -> Self {
+    │                                     ^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:235:16
+    │
+235 │ impl VisTr for String<32>
+    │                ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:237:5
+    │
+237 │     Self: Marker,
+    │     ^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:241:6
+    │
+241 │ impl String<32>
+    │      ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:243:9
+    │
+243 │     Box<Self>: Marker,
+    │         ^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:245:30
+    │
+245 │     fn bad_box_self(_ x: Box<Self>) {}
+    │                              ^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:249:6
+    │
+249 │ impl String<32>
+    │      ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:251:6
+    │
+251 │     (Self, String<u8>): Marker,
+    │      ^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:279:9
+    │
+279 │         String<32>: Marker
+    │         ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:285:9
+    │
+285 │         String<32>: Marker,
+    │         ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:293:9
+    │
+293 │         String<32>: Marker
+    │         ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:299:9
+    │
+299 │         String<32>: Marker,
+    │         ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:306:5
+    │
+306 │     String<32>: Marker,
+    │     ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:313:9
+    │
+313 │         String<32>: Marker
+    │         ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:318:5
+    │
+318 │     String<32>: Marker
+    │     ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:323:5
+    │
+323 │     String<32>: Marker,
+    │     ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0033]: string type exceeds inline capacity
+    ┌─ where_subject_type_errors.fe:329:5
+    │
+329 │     String<32>: *,
+    │     ^^^^^^^^^^ `String<32>` exceeds the inline limit of `String<31>`
+    │
+    = a `String<N>` packs its bytes into one word, so it holds at most 31 bytes; use `DynString` for longer text
+
+error[3-0058]: `ref` and `mut` are not types
+    ┌─ where_subject_type_errors.fe:102:5
+    │
+102 │     ref T: Marker,
+    │     ^^^^^ modes are only allowed on parameters and in projection returns
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ where_subject_type_errors.fe:350:16
+    │
+350 │     type Out = <W<W<T>> as Grow>::Out
+    │                ^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0058]: type normalization limit exceeded
+    ┌─ where_subject_type_errors.fe:355:5
+    │
+355 │     <W<u8> as Grow>::Out: Marker,
+    │     ^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
+
+error[3-0089]: an associated type binding names a trait's associated type
+    ┌─ where_subject_type_errors.fe:389:5
+    │
+389 │     Box<Out = T>: Marker,
+    │     ^^^^^^^^^^^^ only a trait takes a binding, as in `T: Tr<Item = u8>`
+
+error[3-0094]: `_` is only allowed as a call's generic argument
+    ┌─ where_subject_type_errors.fe:388:9
+    │
+388 │     Box<_>: Marker,
+    │         ^ `_` stands for a whole generic argument of a call, as in `f<_, u8>(x)`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ where_subject_type_errors.fe:34:9
+   │
+34 │     Box<<BoxN<32> as hidden::PrivTrait>::Out>: Marker,
+   │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `BoxN<32>` doesn't implement `PrivTrait`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ where_subject_type_errors.fe:40:6
+   │
+40 │     (NeedM<hidden::Priv>, T): Marker,
+   │      ^^^^^^^^^^^^^^^^^^^ `Priv` doesn't implement `Marker`
+
+error[6-0003]: trait bound is not satisfied
+    ┌─ where_subject_type_errors.fe:108:5
+    │
+108 │     <T as hidden::PrivTrait>::Out: Marker,
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `T` doesn't implement `PrivTrait`
+
+error[6-0005]: trait bound for concrete type is not allowed
+   ┌─ where_subject_type_errors.fe:72:5
+   │
+72 │     hidden::Priv: Marker,
+   │     ^^^^^^^^^^^^ `Priv` is a concrete type
+
+error[6-0005]: trait bound for concrete type is not allowed
+    ┌─ where_subject_type_errors.fe:156:5
+    │
+156 │     u32: Marker,
+    │     ^^^ `u32` is a concrete type
+
+error[6-0006]: trait bound for const type is not allowed
+    ┌─ where_subject_type_errors.fe:150:5
+    │
+150 │     N: Marker,
+    │     ^ `const N: usize` is a const type
+
+error[6-0006]: trait bound for const type is not allowed
+    ┌─ where_subject_type_errors.fe:265:5
+    │
+265 │     N: Marker,
+    │     ^ `const N: invalid(InvalidConstParamTy)` is a const type
