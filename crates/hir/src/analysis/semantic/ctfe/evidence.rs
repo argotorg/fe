@@ -171,6 +171,9 @@ pub enum Escape {
     /// Not yet carried to a result: every use is a to-do of the change in
     /// progress, and none may remain.
     Unthreaded,
+    /// Inside the proof search of the trait solver (and the other users of
+    /// unification) that return no result that could carry evidence.
+    InsideSolver,
 }
 
 /// Where the evidence of an evaluation is handed: a parameter that every call
@@ -181,7 +184,7 @@ pub enum Escape {
 /// it is reported by the oracle.
 pub struct EvidenceSink<'db> {
     builder: EvidenceBuilder<'db>,
-    escape: Option<Escape>,
+    escape: Option<(Escape, &'static std::panic::Location<'static>)>,
 }
 
 impl<'db> EvidenceSink<'db> {
@@ -193,16 +196,29 @@ impl<'db> EvidenceSink<'db> {
         }
     }
 
-    /// A sink whose evidence goes to no judgment, for the stated reason.
+    /// A sink whose evidence goes to no judgment, for the stated reason. The
+    /// oracle reports each place whose escaped sink receives evidence.
+    #[track_caller]
     pub fn escape(reason: Escape) -> Self {
         Self {
             builder: EvidenceBuilder::default(),
-            escape: Some(reason),
+            escape: Some((reason, std::panic::Location::caller())),
         }
     }
 
     pub(crate) fn union(&mut self, db: &'db dyn HirAnalysisDb, evidence: PackageEvidence<'db>) {
+        if let Some((reason, location)) = self.escape
+            && !evidence.is_empty()
+            && oracle::enabled()
+        {
+            oracle::report_escaped(reason, location);
+        }
         self.builder.union(db, evidence);
+    }
+
+    /// Whether this sink goes to no judgment, for a named reason.
+    pub(crate) fn is_escape(&self) -> bool {
+        self.escape.is_some()
     }
 
     /// The evidence gathered, which ends the sink.
@@ -436,6 +452,28 @@ pub(crate) mod oracle {
             enabled()
                 && std::env::var("FE_TRUST_ORACLE_SELFTEST").is_ok_and(|v| v == "hide-use-denials")
         })
+    }
+
+    /// Reports once per place that an escaped sink received evidence: the
+    /// evaluation ran unsafe code of a package, and nothing judges it here.
+    pub(crate) fn report_escaped(
+        reason: super::Escape,
+        location: &'static std::panic::Location<'static>,
+    ) {
+        thread_local! {
+            static SEEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+        }
+        let fresh = SEEN.with(|seen| {
+            seen.borrow_mut()
+                .insert(format!("{}:{}", location.file(), location.line()))
+        });
+        if fresh {
+            eprintln!(
+                "trust-oracle: evidence escaped ({reason:?}) at {}:{}",
+                location.file(),
+                location.line()
+            );
+        }
     }
 
     pub(crate) fn record<'db>(db: &'db dyn HirAnalysisDb, author: Ingot<'db>) {

@@ -7,10 +7,10 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         semantic::{
-            EvalOutcome, FieldIndex, LayoutBackingPlace, LayoutBackingProjection, PlaceProvenance,
-            SBlockId, SConst, SExpr, SLocal, SLocalId, SOperand, SPlace, SStmtId, SStmtKind,
-            STerminatorKind, SemConstValue, SemOrigin, SemanticBody, SemanticInstance,
-            SemanticLocalRole, ValueProvenance, VariantIndex,
+            Escape, EvalOutcome, EvidenceSink, FieldIndex, LayoutBackingPlace,
+            LayoutBackingProjection, PlaceProvenance, SBlockId, SConst, SExpr, SLocal, SLocalId,
+            SOperand, SPlace, SStmtId, SStmtKind, STerminatorKind, SemConstValue, SemOrigin,
+            SemanticBody, SemanticInstance, SemanticLocalRole, ValueProvenance, VariantIndex,
             capability::array::ArrayLength,
             capability::semantics::contains_capability,
             eval_const_ref,
@@ -2663,8 +2663,14 @@ impl<'db> StructuralRepackCollector<'db> {
             let target_elem = target.decompose_ty_app(db).1.first().copied();
             // Verifier-approved repacks must use the same length identity as
             // capability shapes and their subsequent value transfers.
-            let [source_len, target_len] =
-                [source, target].map(|ty| ArrayLength::from_ty(db, ty.generic_args(db)[1]));
+            let [source_len, target_len] = [source, target].map(|ty| {
+                // TODO(S7): thread to the result of this query
+                ArrayLength::from_ty(
+                    db,
+                    ty.generic_args(db)[1],
+                    &mut EvidenceSink::escape(Escape::Unthreaded),
+                )
+            });
             if source_len.is_none() || source_len != target_len {
                 false
             } else if source_len == Some(ArrayLength::Known(0)) {

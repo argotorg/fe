@@ -1809,6 +1809,29 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Vec<TyDiagCollection<'db>> {
+        // What this evaluates is judged with the impl's declaration
+        // (`assoc_const_evaluation_evidence`).
+        let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
+        self.assoc_const_evaluability(db, &mut sink)
+    }
+
+    /// The evidence of the unsafe code that checking the associated constants
+    /// of this impl's trait evaluates (the defaults it takes): judged with the
+    /// declaration of the impl.
+    pub fn assoc_const_evaluation_evidence(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> crate::analysis::semantic::PackageEvidence<'db> {
+        let mut sink = EvidenceSink::for_query();
+        let _ = self.assoc_const_evaluability(db, &mut sink);
+        sink.finish(db)
+    }
+
+    fn assoc_const_evaluability(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        sink: &mut EvidenceSink<'db>,
+    ) -> Vec<TyDiagCollection<'db>> {
         use ty::assoc_const::AssocConstUse;
         use ty::const_ty::{
             ConstTyData, const_body_resolution_reenters, const_ty_from_assoc_const_use,
@@ -1827,8 +1850,6 @@ impl<'db> ImplTrait<'db> {
         let scope = self.scope();
         let assumptions = constraints_for(db, self.into());
 
-        // TODO(S7): thread to the result of this query
-        let mut sink = EvidenceSink::escape(Escape::Unthreaded);
         let mut diags = Vec::new();
         for trait_const in trait_hir.assoc_consts(db) {
             let Some(name) = trait_const.name(db) else {
@@ -1841,7 +1862,7 @@ impl<'db> ImplTrait<'db> {
             let declared_ty = trait_const
                 .ty_binder(db)
                 .map(|binder| binder.instantiate(db, inst.args(db)));
-            let evaluated = const_ty.evaluate_into(db, &mut sink, declared_ty);
+            let evaluated = const_ty.evaluate_into(db, sink, declared_ty);
             if matches!(
                 evaluated.data(db),
                 ConstTyData::Value(..) | ConstTyData::Description(..)

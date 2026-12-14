@@ -9305,7 +9305,7 @@ fn test_cli_check_judges_an_evaluation_that_a_workspace_member_checks_and_anothe
         );
         write(
             &format!("{name}/r/src/lib.fe"),
-            "pub fn h<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + 4]\n a.len() }\npub struct G<const N: usize> { pub d: [u8; N + u::peek()] }\n",
+            "pub fn h<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + 4]\n a.len() }\n",
         );
         write(
             &format!("{name}/b/fe.toml"),

@@ -34,8 +34,8 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            PackageEvidence, SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef,
-            SemanticCodeRegionTarget, SemanticInstance, SemanticInstanceKey,
+            EvidenceBuilder, PackageEvidence, SConst, SExpr, SStmtKind, SemOrigin,
+            SemanticCodeRegionRef, SemanticCodeRegionTarget, SemanticInstance, SemanticInstanceKey,
             contract_init_decode_key, core_method_callee_key,
             diagnostics::{
                 BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
@@ -73,6 +73,7 @@ use self::{
     place::Step,
     trust::UnsafeTrust,
 };
+use crate::{hir_def::HirIngot, semantic::ingot_growing_cycles};
 
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
 pub enum SemanticAccessCheckResult<'db> {
@@ -497,6 +498,24 @@ fn collect_semantic_access_with_blocked<'db>(
     // walked in each state for trust, but its ordinary warnings are reported once.
     let mut warned = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
+    // The check of an ingot's types finds the ones that grow without end
+    // (`ingot_growing_cycles`), which evaluates the closed parts of the array
+    // lengths in their fields; the root module of the package judges it once.
+    if let Some(trust) = &trust
+        && top_mod == top_mod.ingot(db).root_mod(db)
+    {
+        diags.extend(
+            trust
+                .judge_evidence(
+                    db,
+                    ingot_growing_cycles(db, top_mod.ingot(db)).evidence,
+                    SemanticDiagnosticSpan::Item(ItemKind::TopMod(top_mod)),
+                    &mut seen_untrusted,
+                )
+                .into_iter()
+                .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+        );
+    }
     // What the checks of the module's own declarations evaluate is judged where
     // the declaration is, by the one function that lists it
     // (`declaration_judged`). (A function's body and signature are judged with
@@ -576,6 +595,7 @@ fn collect_semantic_access_with_blocked<'db>(
         // The constants it names run at compile time, wherever its code
         // runs: what they used is judged here, at the place that names them.
         if let Some(trust) = trust.as_ref().filter(|_| !compile_time) {
+            let mut reported_here = EvidenceBuilder::default();
             for &(origin, evidence, constant_ingot) in instance_ctfe_evidence(db, instance) {
                 // The only place where ownership of evidence is decided. Report
                 // law: a denial for an author may be left out only when another
@@ -602,6 +622,14 @@ fn collect_semantic_access_with_blocked<'db>(
                 if evidence.is_empty() {
                     continue;
                 }
+                // A body reports an author once: what an earlier entry of this
+                // instance reported (the typing of a closed part, the same part
+                // as a written constant) is left out, as another denial for the
+                // author is emitted.
+                let evidence = evidence.without_authors(db, reported_here.finish(db));
+                if evidence.is_empty() {
+                    continue;
+                }
                 // A constant that the checked package wrote is reported where it
                 // wrote it; the place must be in the requesting package.
                 let requesting = constant_ingot
@@ -619,6 +647,7 @@ fn collect_semantic_access_with_blocked<'db>(
                         .into_iter()
                         .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
                 );
+                reported_here.union(db, evidence);
             }
         }
         match body_check(db, instance) {
