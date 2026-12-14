@@ -2128,7 +2128,13 @@ fn select_assoc_const_candidate<'db>(
             let receiver = cx.query();
             for &pred in assumptions.list(db) {
                 let snapshot = cx.snapshot();
-                let self_ty = cx.materialize_to_term(pred.self_ty(db));
+                // A `*`-kinded receiver needs a fully applied bound `Self`; a
+                // container-kinded one is compared as the bound states it.
+                let self_ty = if receiver.is_star_kind(db) {
+                    cx.materialize_to_term(pred.self_ty(db))
+                } else {
+                    cx.materialize(pred.self_ty(db))
+                };
 
                 let pred = cx.materialize(pred);
                 if cx.unify::<TyId<'db>>(receiver, self_ty).is_ok()
@@ -2793,7 +2799,7 @@ fn ty_from_adtref<'db>(
     );
     let applied = match completed_args {
         Ok(args) => TyId::foldl(db, ty, &args),
-        Err(error) => TyId::invalid(db, error.cause),
+        Err(error) => TyId::invalid(db, error.into_application_cause()),
     };
     if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) = applied.data(db)
     {

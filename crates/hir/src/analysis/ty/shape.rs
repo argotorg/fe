@@ -856,7 +856,9 @@ pub(crate) fn lower_shape_value<'db>(
 }
 
 /// The errors in a written associated shape value (see [`check_written_ty`]):
-/// each part's type is checked as a type, under its mode if it has one.
+/// each part's type is checked as a type, under its mode if it has one, and
+/// non-shape leaves must have `*` kind (rejecting type constructors with
+/// `3-0000` and constants with `3-0013`).
 pub(crate) fn check_shape_value<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
@@ -867,17 +869,57 @@ pub(crate) fn check_shape_value<'db>(
 ) -> Vec<TyDiagCollection<'db>> {
     match ty.data(db) {
         TypeKind::Mode(_, inner) => inner.to_opt().map_or_else(Vec::new, |inner| {
-            check_written_ty_with_cx(
+            check_mode_payload(
                 db,
-                scope,
                 inner,
+                scope,
                 span.into_mode_type().inner(),
                 assumptions,
                 lowering_cx,
             )
         }),
-        _ => check_param_product(db, ty, scope, span, assumptions, lowering_cx),
+        TypeKind::Tuple(_) => check_param_product(db, ty, scope, span, assumptions, lowering_cx),
+        _ => {
+            let diags =
+                check_written_ty_with_cx(db, scope, ty, span.clone(), assumptions, lowering_cx);
+            if diags.is_empty() {
+                let lowered =
+                    lower_hir_ty_in_mode(db, ty, scope, assumptions, lowering_cx.const_bodies());
+                if let Some(diag) = non_shape_star_kind_diag(db, lowered, span) {
+                    return vec![diag];
+                }
+            }
+            diags
+        }
     }
+}
+
+/// Checks the payload of a mode-wrapped shape leaf (`ref T`, `mut T`, `own T`,
+/// `mut? T`): a mode's payload must be a `*`-kinded value type.
+fn check_mode_payload<'db>(
+    db: &'db dyn HirAnalysisDb,
+    inner: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    span: LazyTySpan<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Vec<TyDiagCollection<'db>> {
+    let diags = check_written_ty_with_cx(db, scope, inner, span.clone(), assumptions, lowering_cx);
+    if diags.is_empty() {
+        let ty = lower_hir_ty_in_mode(db, inner, scope, assumptions, lowering_cx.const_bodies());
+        if !ty.has_invalid(db) && !ty.is_star_kind(db) {
+            return vec![if ty.is_const_ty(db) {
+                TyLowerDiag::NormalTypeExpected {
+                    span: span.into(),
+                    given: ty,
+                }
+                .into()
+            } else {
+                TyLowerDiag::ExpectedStarKind(span.into()).into()
+            }];
+        }
+    }
+    diags
 }
 
 /// Whether a written parameter type is a product: a tuple whose parts carry
@@ -929,29 +971,14 @@ pub(crate) fn check_param_product<'db>(
             TypeKind::Mode(_, inner) => inner
                 .to_opt()
                 .map(|inner| {
-                    let span = span.into_mode_type().inner();
-                    let diags = check(inner, span.clone());
-                    if diags.is_empty() {
-                        let ty = lower_hir_ty_in_mode(
-                            db,
-                            inner,
-                            scope,
-                            assumptions,
-                            lowering_cx.const_bodies(),
-                        );
-                        if !ty.has_invalid(db) && !ty.is_star_kind(db) {
-                            return vec![if ty.is_const_ty(db) {
-                                TyLowerDiag::NormalTypeExpected {
-                                    span: span.into(),
-                                    given: ty,
-                                }
-                                .into()
-                            } else {
-                                TyLowerDiag::ExpectedStarKind(span.into()).into()
-                            }];
-                        }
-                    }
-                    diags
+                    check_mode_payload(
+                        db,
+                        inner,
+                        scope,
+                        span.into_mode_type().inner(),
+                        assumptions,
+                        lowering_cx,
+                    )
                 })
                 .unwrap_or_default(),
             _ if mentions_mode(db, elem) => {

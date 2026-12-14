@@ -15,7 +15,7 @@ use crate::analysis::ty::trait_resolution::constraint::collect_constraints;
 use crate::analysis::ty::{
     const_ty::ConstBodyLowering,
     subst::substitute_complete,
-    ty_error::check_written_ty,
+    ty_error::{check_written_ty, has_non_visibility_written_ty_error},
     ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
 };
 use crate::hir_def::{GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId};
@@ -2393,15 +2393,15 @@ pub(super) fn written_bound_failures<'db>(
         let has_error = failure.is_some()
             && !is_const_generic_arg
             && written.ty_span.clone().is_some_and(|span| {
-                !check_written_ty(
+                let diags = check_written_ty(
                     db,
                     written.scope,
                     written.hir_ty,
                     span,
                     assumptions,
                     ConstBodyLowering::Eager,
-                )
-                .is_empty()
+                );
+                has_non_visibility_written_ty_error(&diags)
             });
         blocked.push(failure.is_some());
         failures.push(failure.filter(|_| !has_error));
