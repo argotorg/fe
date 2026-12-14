@@ -444,14 +444,20 @@ overridden generic defaults in dependencies are not judged by this check
 collection is outside this rule). So it needs `allow_unsafe = true` where
 it is relied on or evaluated, as its `unsafe` blocks do where they run. An
 `unsafe impl` or constant that nothing relies on or evaluates needs no trust.
-The place that evaluates a constant with all its inputs known is where the
-unsafe code it runs is judged. A constant of the checked package is judged at
-its declaration when the declaration's own check completes the evaluation, and
-otherwise at each use that gives its parameters values. A generic associated
-constant that reads a parameter of its impl or trait, or a trait default that
-reads `Self`, is judged at each use. One that nothing reads is not evaluated
+Code that can run when the program runs is judged by the calls written in
+it, whether or not anything calls it. Code that runs only at compile time, such
+as a constant's value, an array length or a generic default, is judged by what
+its evaluation actually uses, at the place that evaluates it. A constant that
+does not depend on generic parameters is evaluated when its declaration is
+checked, and is judged there even if nothing reads it. A constant that depends
+on generic parameters (an associated constant that reads a parameter of its
+impl or trait, a trait default that reads `Self`, an array length in a generic
+function, a generic alias or default) is evaluated at each use that gives the
+parameters values, and is judged there. One that nothing uses is not evaluated
 for the build and is not judged, even if its body calls unsafe code for every
-value of the parameter. Only the embedded `core` and `std` are
+value of the parameter. A constant of another package is judged at each use in
+the checked package. A branch that evaluation does not take does not count.
+Only the embedded `core` and `std` are
 trusted without `allow_unsafe = true`, and a checked workspace member trusts
 same-workspace dependencies and dependencies reachable through
 `allow_unsafe = true` from itself, not an unrelated sibling's
