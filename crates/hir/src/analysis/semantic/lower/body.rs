@@ -2866,17 +2866,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// yield, a block ending in a statement, yields `()` within its scope.
     fn lower_block_expr(&mut self, expr: ExprId, stmts: &[StmtId]) -> SValueId {
         self.push_drop_scope(true);
-        // An empty block yields `()` at the block itself, so that running an
-        // empty `unsafe` block is running that block.
-        let value = if stmts.is_empty() {
-            self.emit_expr_with_origin(
-                SemOrigin::Expr(expr),
-                TyId::unit(self.db),
-                SExpr::Const(SConst::from_trusted_source(self.db, unit_const(self.db))),
-            )
-        } else {
-            self.lower_block_stmts(stmts)
-        };
+        let value = self.lower_block_stmts(expr, stmts);
         if self.typed_body.yield_shape(expr).is_some() && !self.is_terminated(self.current) {
             self.yield_unit(expr);
         }
@@ -2884,15 +2874,27 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         value
     }
 
-    fn lower_block_stmts(&mut self, stmts: &[StmtId]) -> SValueId {
+    /// The `()` that a block yields when it ends without a value is made at the
+    /// block itself, so that running an `unsafe` block that has no statement
+    /// of its own to run (an empty one, or one that only declares) is running
+    /// that block.
+    fn block_unit_value(&mut self, block: ExprId) -> SValueId {
+        self.emit_expr_with_origin(
+            SemOrigin::Expr(block),
+            TyId::unit(self.db),
+            SExpr::Const(SConst::from_trusted_source(self.db, unit_const(self.db))),
+        )
+    }
+
+    fn lower_block_stmts(&mut self, block: ExprId, stmts: &[StmtId]) -> SValueId {
         let Some((tail, head)) = stmts.split_last() else {
-            return self.unit_value();
+            return self.block_unit_value(block);
         };
 
         for stmt in head {
             self.lower_stmt(*stmt);
             if self.is_terminated(self.current) {
-                return self.unit_value();
+                return self.block_unit_value(block);
             }
         }
 
@@ -2900,7 +2902,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             self.lower_expr(*expr)
         } else {
             self.lower_stmt(*tail);
-            self.unit_value()
+            self.block_unit_value(block)
         }
     }
 
