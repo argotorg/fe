@@ -67,11 +67,13 @@ use crate::{
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
-use self::trust::written_const_evidence;
 pub use self::trust::{TrustSite, UntrustedUnsafeUse};
 pub(crate) use self::trust::{
     const_selection_reliance, instance_ctfe_evidence, instance_impl_reliance,
     instance_lowering_evidence, unsafe_entry_site,
+};
+use self::trust::{
+    declaration_judges_written_types, written_const_evidence, written_proofs_evidence,
 };
 use self::{
     check::{access_components, drop_components},
@@ -562,17 +564,22 @@ fn collect_semantic_access_with_blocked<'db>(
                         .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
                 );
             }
-            if !matches!(
-                item,
-                ItemKind::Struct(_)
-                    | ItemKind::Enum(_)
-                    | ItemKind::TypeAlias(_)
-                    | ItemKind::Trait(_)
-                    | ItemKind::Impl(_)
-                    | ItemKind::ImplTrait(_)
-            ) {
+            if !declaration_judges_written_types(item) {
                 continue;
             }
+            // The implementations that the type of a `const` selects, whether
+            // or not its value is read.
+            diags.extend(
+                trust
+                    .judge_evidence(
+                        db,
+                        written_proofs_evidence(db, item),
+                        SemanticDiagnosticSpan::Item(item),
+                        &mut seen_untrusted,
+                    )
+                    .into_iter()
+                    .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+            );
             for written in written_type_consts(db, item) {
                 let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
                     continue;

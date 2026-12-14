@@ -312,7 +312,6 @@ fn lowering_entries<'db>(
                     item: source.item,
                     const_ty: source.const_ty,
                     expected: source.expected,
-                    with_item: judged_with_declaration(source.item),
                 },
             });
             found.push((origin, evidence, declared_in));
@@ -432,13 +431,12 @@ pub(crate) enum Completion<'db> {
     Never,
     /// The declaration check evaluates this constant body.
     ConstBody(Body<'db>),
-    /// The declaration's written constant, uninstantiated; `with_item` says
-    /// whether the item's own check judges the constants it writes.
+    /// The declaration's written constant, uninstantiated, judged with the
+    /// item when `declaration_judges_written_types` says its check does.
     WrittenConst {
         item: ItemKind<'db>,
         const_ty: TyId<'db>,
         expected: Option<TyId<'db>>,
-        with_item: bool,
     },
 }
 
@@ -472,12 +470,11 @@ impl<'db> DeclaredIn<'db> {
             Completion::Never => None,
             Completion::ConstBody(body) => declaration_completed_evidence(db, body),
             Completion::WrittenConst {
+                item,
                 const_ty,
                 expected,
-                with_item,
-                ..
             } => {
-                if !with_item {
+                if !declaration_judges_written_types(item) {
                     return None;
                 }
                 let TyData::ConstTy(const_ty) = const_ty.data(db) else {
@@ -489,18 +486,55 @@ impl<'db> DeclaredIn<'db> {
     }
 }
 
-/// Whether the own items of the checked package judge the constants that this
-/// item writes with the item (`written_type_consts` at `Item`).
-fn judged_with_declaration(item: ItemKind<'_>) -> bool {
-    matches!(
-        item,
+/// Whether the own items of the checked package judge what this item writes in
+/// its types with the item: the constants (`written_type_consts`) and, for a
+/// `const`, the proofs its type uses. The one list; the loop over the own
+/// items and `DeclaredIn::judged_evidence` both ask it. The match names every
+/// kind, so a new kind of item must be decided here.
+pub(super) fn declaration_judges_written_types(item: ItemKind<'_>) -> bool {
+    match item {
         ItemKind::Struct(_)
-            | ItemKind::Enum(_)
-            | ItemKind::TypeAlias(_)
-            | ItemKind::Trait(_)
-            | ItemKind::Impl(_)
-            | ItemKind::ImplTrait(_)
-    )
+        | ItemKind::Enum(_)
+        | ItemKind::TypeAlias(_)
+        | ItemKind::Trait(_)
+        | ItemKind::Impl(_)
+        | ItemKind::ImplTrait(_)
+        | ItemKind::Const(_) => true,
+        // A function's types are judged with the function; a contract's
+        // declarations through `declaration_const_evaluations`.
+        ItemKind::TopMod(_)
+        | ItemKind::Mod(_)
+        | ItemKind::Func(_)
+        | ItemKind::Contract(_)
+        | ItemKind::StaticAssert(_)
+        | ItemKind::Use(_)
+        | ItemKind::Body(_) => false,
+    }
+}
+
+/// The evidence of the proofs that the types a `const` item writes use: the
+/// implementations they select. Judged with the item, whether or not its value
+/// is read, as the item's check proves them.
+pub(super) fn written_proofs_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> PackageEvidence<'db> {
+    let ItemKind::Const(constant) = item else {
+        return PackageEvidence::default();
+    };
+    let impl_ingots = graph_unsafe_impl_ingots(db, db.dependency_graph());
+    if impl_ingots.is_empty() {
+        return PackageEvidence::default();
+    }
+    let solve_cx = TraitSolveCx::new(db, item.scope());
+    let mut proofs = Vec::new();
+    prove_written_goals(db, solve_cx, item, Members::All, None, &[], &mut proofs);
+    let user = BodyOwner::Const(constant);
+    let mut relied = EvidenceBuilder::default();
+    walk_proofs(db, proofs, &mut |implementation, _, _| {
+        push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
+    });
+    relied.finish(db)
 }
 
 /// The `unsafe impl`s that `instance` relies on, one for each package that

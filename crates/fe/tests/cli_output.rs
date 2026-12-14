@@ -8463,3 +8463,172 @@ fn test_cli_check_judges_an_unsafe_block_that_evaluation_runs_with_only_control_
         }
     }
 }
+
+/// What the checked package's own declaration judged is not judged again at a
+/// use, but what only the use can supply is: the implementation that the use's
+/// own arguments select. The type of a top-level `const` is judged with the
+/// item, whether or not its value is read. Each program is refused once, naming
+/// the package whose unsafe code it relies on, and accepted when every
+/// dependency is granted.
+#[test]
+fn test_cli_check_judges_what_a_use_selects_and_the_type_of_a_const() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let manifest = |name: &str, deps: &str| {
+        format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}")
+    };
+    write_file("u/fe.toml", &manifest("u", ""));
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file("tt/fe.toml", &manifest("tt", ""));
+    write_file(
+        "tt/src/lib.fe",
+        "pub unsafe trait Pod {}\n\
+         pub trait Get { const V: usize }\n\
+         pub trait Ty { type A }\n\
+         pub trait Mark {}\n\
+         impl<T: Pod> Mark for T {}\n\
+         pub trait Sup: Pod {}\n",
+    );
+    write_file("uu/fe.toml", &manifest("uu", "tt = { path = \"../tt\" }\n"));
+    write_file(
+        "uu/src/lib.fe",
+        "pub struct P {}\nunsafe impl tt::Pod for P {}\nimpl tt::Sup for P {}\n",
+    );
+    write_file("mw/fe.toml", &manifest("mw", "tt = { path = \"../tt\" }\n"));
+    write_file(
+        "mw/src/lib.fe",
+        "pub struct W<T> { pub t: T }\nimpl<T: tt::Pod> tt::Ty for W<T> { type A = u8 }\n",
+    );
+    // (name, program, the package relied on, the line of the denial)
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "selected_by_a_read",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> tt::Get for W<T> { const V: usize = 4 }\n\
+             pub fn g() -> usize { <W<uu::P> as tt::Get>::V }\n",
+            "uu",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "inherent_constant",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> W<T> { pub const C: usize = 4 }\n\
+             pub fn g() -> usize { W<uu::P>::C }\n",
+            "uu",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "trait_default_constant",
+            "pub struct W<T> { pub t: T }\n\
+             pub trait D { const V: usize = 4 }\n\
+             impl<T: tt::Pod> D for W<T> {}\n\
+             pub fn g() -> usize { <W<uu::P> as D>::V }\n",
+            "uu",
+            "src/lib.fe:4:23",
+        ),
+        (
+            "condition_through_a_blanket_impl",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Mark> tt::Get for W<T> { const V: usize = 4 }\n\
+             pub fn g() -> usize { <W<uu::P> as tt::Get>::V }\n",
+            "uu",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "condition_through_a_supertrait",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Sup> tt::Get for W<T> { const V: usize = 4 }\n\
+             pub fn g() -> usize { <W<uu::P> as tt::Get>::V }\n",
+            "uu",
+            "src/lib.fe:3:23",
+        ),
+        (
+            "const_type_unsafe_length",
+            "const X: [u8; u::peek()] = [0; 4]\npub fn g() -> [u8; 4] { X }\n",
+            "u",
+            "src/lib.fe:1:",
+        ),
+        (
+            "const_type_selected_length",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> tt::Get for W<T> { const V: usize = 4 }\n\
+             const X: [u8; <W<uu::P> as tt::Get>::V] = [0; 4]\n\
+             pub fn g() -> [u8; 4] { X }\n",
+            "uu",
+            "src/lib.fe:3:",
+        ),
+        (
+            "const_type_associated_type",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> tt::Ty for W<T> { type A = u8 }\n\
+             const X: <W<uu::P> as tt::Ty>::A = 1\n\
+             pub fn g() -> u8 { X }\n",
+            "uu",
+            "src/lib.fe:3:",
+        ),
+        (
+            "const_type_associated_type_unread",
+            "pub struct W<T> { pub t: T }\n\
+             impl<T: tt::Pod> tt::Ty for W<T> { type A = u8 }\n\
+             const X: <W<uu::P> as tt::Ty>::A = 1\n",
+            "uu",
+            "src/lib.fe:3:",
+        ),
+        (
+            "const_type_in_a_middle_package",
+            "const X: <mw::W<uu::P> as tt::Ty>::A = 1\npub fn g() -> u8 { X }\n",
+            "uu",
+            "src/lib.fe:1:",
+        ),
+    ];
+    for &(name, src, relied, place) in cases {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &manifest(
+                    &dir,
+                    &format!(
+                        "tt = {{ path = \"../tt\" }}\n\
+                         u = {{ path = \"../u\"{allow} }}\n\
+                         uu = {{ path = \"../uu\"{allow} }}\n\
+                         mw = {{ path = \"../mw\" }}\n"
+                    ),
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert_eq!(out.matches("error[16-0015]").count(), 1, "{dir}:\n{out}");
+                assert!(
+                    out.contains(&format!("`{relied}`")),
+                    "{dir}: expected the denial to name `{relied}`:\n{out}"
+                );
+                assert!(
+                    out.contains(place),
+                    "{dir}: expected the denial at {place}:\n{out}"
+                );
+            }
+        }
+    }
+}
