@@ -666,9 +666,18 @@ fn collect_semantic_access_with_blocked<'db>(
                 // comparing the two; what the declaration could not have judged,
                 // the proofs that select an implementation for the use's own
                 // arguments, stays and is reported at the use.
-                let evidence = match constant_ingot
-                    .and_then(|declared| declared.judged_evidence(db, top_mod.ingot(db), evidence))
+                let owned = constant_ingot
+                    .and_then(|declared| declared.judged_evidence(db, top_mod.ingot(db), evidence));
+                // Self-test of the completeness check: drop a use whose
+                // declaration judged something, as the walk did before the
+                // subtraction, so that the check can be seen to fire on a known
+                // hole. Only with `FE_TRUST_ORACLE_SELFTEST=skip-judged-use`.
+                if owned.is_some()
+                    && crate::analysis::semantic::ctfe::oracle::selftest_skip_judged()
                 {
+                    continue;
+                }
+                let evidence = match owned {
                     Some(owned) => evidence.without_authors(db, owned),
                     None => evidence,
                 };

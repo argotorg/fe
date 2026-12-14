@@ -7705,6 +7705,14 @@ fn test_cli_check_judges_selection_arithmetic_selectors_and_slots() {
 /// `fe check` of `dir`, which must finish within `seconds`; `None` when it does
 /// not (the process is killed).
 fn run_fe_check_bounded(dir: &Path, seconds: u64) -> Option<(String, i32)> {
+    run_fe_check_bounded_with_env(dir, seconds, &[])
+}
+
+fn run_fe_check_bounded_with_env(
+    dir: &Path,
+    seconds: u64,
+    env: &[(&str, &str)],
+) -> Option<(String, i32)> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -7716,6 +7724,7 @@ fn run_fe_check_bounded(dir: &Path, seconds: u64) -> Option<(String, i32)> {
             dir.to_str().expect("utf-8 path"),
         ])
         .env("NO_COLOR", "1")
+        .envs(env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -8881,4 +8890,162 @@ fn test_cli_check_reads_the_declarations_of_selected_implementations_without_run
         "p5_header_growing: expected the two ordinary errors:\n{out}"
     );
     assert!(!out.contains("error[16-0015]"), "p5_header_growing:\n{out}");
+}
+
+/// The completeness check of the trust walk (`FE_TRUST_ORACLE`): while a
+/// package is checked, every package whose unsafe code any evidence named, and
+/// that is neither trusted nor denied, is printed. For each trust fixture the
+/// printed set must EQUAL the set listed in `unsafe_trust_oracle_expected.tsv`
+/// (empty when the fixture has no row), in both directions: a new entry means
+/// evidence that the walk did not judge, a disappearing entry means the table is
+/// stale, and either is looked at. Each row says which declaration of which
+/// dependency produced the evidence and why the checked package does not reach
+/// it.
+///
+/// This is the eager form of the check: dependency declaration checks run in the
+/// same process and their evidence is recorded, which the rows account for. The
+/// lazy form (only what the checked package's own check evaluates) and an
+/// evaluation that records which package asked are open refinements; a cached
+/// evaluation cannot be attributed by recording alone.
+#[test]
+fn test_cli_trust_oracle_prints_exactly_the_listed_packages() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fe_test_runner");
+    let table = fs::read_to_string(fixtures.join("unsafe_trust_oracle_expected.tsv"))
+        .expect("the expected table");
+    let mut expected: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for line in table.lines().skip(1).filter(|line| !line.trim().is_empty()) {
+        let columns: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            columns.len(),
+            4,
+            "a row names the fixture, the packages, the declaration and why: {line}"
+        );
+        assert!(
+            !columns[2].trim().is_empty() && !columns[3].trim().is_empty(),
+            "a row is justified: {line}"
+        );
+        assert!(
+            fixtures.join(columns[0]).join("fe.toml").is_file(),
+            "the table names a fixture that exists: {}",
+            columns[0]
+        );
+        expected.insert(
+            columns[0].to_string(),
+            columns[1]
+                .split(',')
+                .map(|name| name.trim().to_string())
+                .collect(),
+        );
+    }
+    let mut names: Vec<String> = fs::read_dir(&fixtures)
+        .expect("fixtures")
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (name.starts_with("unsafe_trust_") && entry.path().join("fe.toml").is_file())
+                .then_some(name)
+        })
+        .collect();
+    names.sort();
+    assert!(
+        names.len() > 50,
+        "the trust fixtures were found: {}",
+        names.len()
+    );
+    let mut mismatches = Vec::new();
+    for name in &names {
+        let (out, _) =
+            run_fe_check_bounded_with_env(&fixtures.join(name), 120, &[("FE_TRUST_ORACLE", "1")])
+                .unwrap_or_else(|| panic!("{name}: checking did not finish within 120 s"));
+        let printed = trust_oracle_packages(&out);
+        let listed = expected.get(name).cloned().unwrap_or_default();
+        if printed != listed {
+            mismatches.push(format!("{name}: printed {printed:?}, listed {listed:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The names of the packages that the completeness check printed.
+fn trust_oracle_packages(output: &str) -> std::collections::BTreeSet<String> {
+    output
+        .lines()
+        .filter_map(|line| line.strip_prefix("trust-oracle: evidence names "))
+        .filter_map(|rest| rest.split(',').next())
+        .map(|url| {
+            url.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+/// The completeness check is seen to fire: the program of a known hole (the
+/// read of the checked package's own constant, whose implementation selection
+/// relies on an `unsafe impl` of an ungranted package) is refused, and the check
+/// prints nothing. With the test-only switch that makes the walk skip a use
+/// whose declaration judged something, as it did before the walk subtracted, the
+/// same program is accepted and the check prints the ungranted package. A check
+/// never seen to fire proves nothing.
+#[test]
+fn test_cli_trust_oracle_fires_on_a_known_hole() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("t/fe.toml", "[ingot]\nname = \"t\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "t/src/lib.fe",
+        "pub trait Get { const V: usize }\npub unsafe trait Pod {}\n",
+    );
+    write_file(
+        "u2/fe.toml",
+        "[ingot]\nname = \"u2\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\n",
+    );
+    write_file(
+        "u2/src/lib.fe",
+        "pub struct P {}\nunsafe impl t::Pod for P {}\n",
+    );
+    write_file(
+        "app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nt = { path = \"../t\" }\nu2 = { path = \"../u2\" }\n",
+    );
+    write_file(
+        "app/src/lib.fe",
+        "pub struct W<T> { pub t: T }\n\
+         impl<T: t::Pod> t::Get for W<T> { const V: usize = 4 }\n\
+         pub fn g() -> usize { <W<u2::P> as t::Get>::V }\n",
+    );
+    let app = root.join("app");
+    let (out, rc) =
+        run_fe_check_bounded_with_env(&app, 90, &[("FE_TRUST_ORACLE", "1")]).expect("finishes");
+    assert_ne!(rc, 0, "the hole is refused:\n{out}");
+    assert!(
+        trust_oracle_packages(&out).is_empty(),
+        "nothing is unjudged when the walk judges the read:\n{out}"
+    );
+    let (out, rc) = run_fe_check_bounded_with_env(
+        &app,
+        90,
+        &[
+            ("FE_TRUST_ORACLE", "1"),
+            ("FE_TRUST_ORACLE_SELFTEST", "skip-judged-use"),
+        ],
+    )
+    .expect("finishes");
+    assert_eq!(rc, 0, "the hole is accepted with the skip:\n{out}");
+    assert_eq!(
+        trust_oracle_packages(&out),
+        std::collections::BTreeSet::from(["u2".to_string()]),
+        "the check prints the ungranted package:\n{out}"
+    );
 }
