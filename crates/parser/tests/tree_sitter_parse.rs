@@ -712,49 +712,57 @@ fn tree_sitter_agrees_on_record_initializer_brace_line() {
     }
 }
 
+/// What a parser made of a source: a rejection, or the number of record
+/// initializers in an accepted tree.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Rejected,
+    Records(usize),
+}
+
+fn parser_outcome(source: &str) -> Outcome {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+    let (green, errors) = parse_source_file(source, RecoveryMode::Recover);
+    if !errors.is_empty() {
+        return Outcome::Rejected;
+    }
+    Outcome::Records(
+        SyntaxNode::new_root(green)
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+            .count(),
+    )
+}
+
+/// The number of record expressions in the tree, errors or not.
+fn tree_sitter_record_nodes(parser: &mut Parser, source: &str) -> (usize, bool) {
+    fn walk(node: tree_sitter::Node) -> usize {
+        let mut cursor = node.walk();
+        usize::from(node.kind() == "record_expression")
+            + node.children(&mut cursor).map(walk).sum::<usize>()
+    }
+    let tree = parser.parse(source, None).expect("parser returned None");
+    (walk(tree.root_node()), tree.root_node().has_error())
+}
+
+fn tree_sitter_outcome(parser: &mut Parser, source: &str) -> Outcome {
+    match tree_sitter_record_nodes(parser, source) {
+        (_, true) => Outcome::Rejected,
+        (records, false) => Outcome::Records(records),
+    }
+}
+
 /// The same-line rule for a record initializer's `{` holds inside delimiters
 /// and operators as well, where the grammar's automatic semicolon cannot
 /// separate the path from the braces. Each context is written with the brace
-/// on the path's line, on the next line, and on the next line after a comment.
-/// Where the brace may not continue the path, both parsers reject the source:
-/// no later-line layout is read as a record initializer in either of them.
+/// on the path's line, and with something between the path and the brace that
+/// the compiler's parser does not read through: a line break, a line comment,
+/// a block comment (which it does not have: `/` and `*` are operators there),
+/// and combinations, including a line break hidden inside a block comment.
+/// Both parsers reject all of those sources: none is read as a record
+/// initializer in either of them.
 #[test]
 fn tree_sitter_agrees_on_record_initializer_brace_line_in_nested_contexts() {
-    /// What a parser made of the source: a rejection, or the number of
-    /// record initializers in an accepted tree.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Outcome {
-        Rejected,
-        Records(usize),
-    }
-
-    fn parser_outcome(source: &str) -> Outcome {
-        use fe_parser::{SyntaxKind, SyntaxNode};
-        let (green, errors) = parse_source_file(source, RecoveryMode::Recover);
-        if !errors.is_empty() {
-            return Outcome::Rejected;
-        }
-        Outcome::Records(
-            SyntaxNode::new_root(green)
-                .descendants()
-                .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
-                .count(),
-        )
-    }
-
-    fn tree_sitter_outcome(parser: &mut Parser, source: &str) -> Outcome {
-        fn walk(node: tree_sitter::Node) -> usize {
-            let mut cursor = node.walk();
-            usize::from(node.kind() == "record_expression")
-                + node.children(&mut cursor).map(walk).sum::<usize>()
-        }
-        let tree = parser.parse(source, None).expect("parser returned None");
-        if tree.root_node().has_error() {
-            return Outcome::Rejected;
-        }
-        Outcome::Records(walk(tree.root_node()))
-    }
-
     // `@` marks the spot between a path and its brace. The last column is
     // what both parsers make of the source when the brace is on the path's
     // line: `None` where a record initializer is not allowed (a condition or
@@ -786,9 +794,14 @@ fn tree_sitter_agrees_on_record_initializer_brace_line_in_nested_contexts() {
             Some(1),
         ),
     ];
-    const LATER_LINES: &[(&str, &str)] = &[
+    const NOT_ON_THE_PATHS_LINE: &[(&str, &str)] = &[
         ("next_line", "\n    "),
         ("comment_then_next_line", " // note\n    "),
+        ("block_comment_on_next_line", "\n    /* note */ "),
+        ("line_then_block_comment", " // note\n    /* note */ "),
+        ("block_comment_with_a_line_break", " /* note\n    */ "),
+        ("block_comment_then_next_line", " /* note */\n    "),
+        ("block_comment_on_the_same_line", " /* note */ "),
     ];
 
     let mut parser = new_parser();
@@ -801,7 +814,7 @@ fn tree_sitter_agrees_on_record_initializer_brace_line_in_nested_contexts() {
             same_line_records.map_or(Outcome::Rejected, Outcome::Records),
         )];
         layouts.extend(
-            LATER_LINES
+            NOT_ON_THE_PATHS_LINE
                 .iter()
                 .map(|(layout, separator)| (*layout, *separator, Outcome::Rejected)),
         );
@@ -821,7 +834,48 @@ fn tree_sitter_agrees_on_record_initializer_brace_line_in_nested_contexts() {
                 if ok { "ok      " } else { "MISMATCH" },
             ));
             if !ok {
-                failures.push(context.to_string());
+                failures.push(format!("{context}/{layout}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", rows.join("\n"));
+}
+
+/// A block after an operator is that operator's operand, never a record
+/// body: the scanner that looks for a brace after a path may have consumed
+/// the operator's first character when it decides. Every operator that can
+/// stand between a path and a block on the same line, in a statement and
+/// inside delimiters, is read the same way by both parsers, and in neither
+/// is the block a record initializer.
+#[test]
+fn tree_sitter_agrees_that_a_block_after_an_operator_is_not_a_record_body() {
+    const OPERATORS: &[&str] = &[
+        "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", ">", "<=", ">=", "&&",
+        "||", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "**", "..", "..=",
+        "as", ".",
+    ];
+    let mut parser = new_parser();
+    let mut rows = Vec::new();
+    let mut failures = Vec::new();
+    for operator in OPERATORS {
+        for template in [
+            "let x = a @ { 2 }",
+            "consume(a @ { 2 })",
+            "let x = [a @ { 2 }]",
+            "x = a @ { 2 }",
+        ] {
+            let source = format!("fn f() {{\n    {}\n}}\n", template.replace('@', operator));
+            let from_parser = parser_outcome(&source);
+            let from_grammar = tree_sitter_outcome(&mut parser, &source);
+            let (records, _) = tree_sitter_record_nodes(&mut parser, &source);
+            let ok = from_parser == from_grammar && records == 0;
+            rows.push(format!(
+                "{} `{}`: parser {from_parser:?}, tree-sitter {from_grammar:?}, {records} record expressions",
+                if ok { "ok      " } else { "MISMATCH" },
+                source.lines().nth(1).unwrap_or_default().trim(),
+            ));
+            if !ok {
+                failures.push(source);
             }
         }
     }

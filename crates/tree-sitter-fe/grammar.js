@@ -43,6 +43,12 @@ module.exports = grammar({
     // iterable, a `where` predicate), so that the scanner can tell that a `{`
     // there opens that block, not a record body.
     $._block_follows,
+    // Zero-width: the `{` of what looks like a record expression follows its
+    // path after a line break or a comment, which the compiler's parser does not
+    // read as a record initializer. Only an error can follow it.
+    $._record_brace_misplaced,
+    // Never produced by the scanner; the dead end after the token above.
+    $._never_produced,
   ],
 
   word: $ => $.identifier,
@@ -1035,7 +1041,10 @@ module.exports = grammar({
     record_expression: $ => prec.dynamic(-1, seq(
       field('type', $.path),
       optional(field('type_arguments', $.generic_arg_list)),
-      $._record_brace,
+      choice(
+        $._record_brace,
+        seq($._record_brace_misplaced, $._never_produced),
+      ),
       field('body', $.record_field_list),
     )),
 
