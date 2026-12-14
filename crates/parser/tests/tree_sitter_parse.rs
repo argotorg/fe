@@ -654,3 +654,60 @@ fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
         ["enum", "function", "impl", "impl trait", "struct", "trait"],
     );
 }
+
+/// A record initializer's `{` has to follow the path on the same line, in the
+/// compiler's parser and in the grammar alike. On a later line the braces are
+/// a block, with or without a comment in between.
+#[test]
+fn tree_sitter_agrees_on_record_initializer_brace_line() {
+    fn parser_records(source: &str) -> usize {
+        use fe_parser::{SyntaxKind, SyntaxNode};
+        let (green, _) = parse_source_file(source, RecoveryMode::NoRecover);
+        SyntaxNode::new_root(green)
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+            .count()
+    }
+
+    fn tree_sitter_records(parser: &mut Parser, source: &str) -> usize {
+        fn walk(node: tree_sitter::Node) -> usize {
+            let mut cursor = node.walk();
+            usize::from(node.kind() == "record_expression")
+                + node.children(&mut cursor).map(walk).sum::<usize>()
+        }
+        let tree = parser.parse(source, None).expect("parser returned None");
+        walk(tree.root_node())
+    }
+
+    let mut parser = new_parser();
+    let cases = [
+        (
+            "brace_on_next_line",
+            "fn f() {\n    let p = Point\n    { x: 1, y: 2 }\n}\n",
+            0,
+        ),
+        (
+            "comment_then_brace_on_next_line",
+            "fn f() {\n    let p = Point // note\n    { x: 1 }\n}\n",
+            0,
+        ),
+        (
+            "block_statement_after_a_path",
+            "fn f() {\n    var s = a\n    { s = s + 1 }\n}\n",
+            0,
+        ),
+        (
+            "brace_on_the_paths_line",
+            "fn f() {\n    let p = Point {\n        x: 1,\n        y: 2,\n    }\n}\n",
+            1,
+        ),
+    ];
+    for (name, source, expected) in cases {
+        assert_eq!(parser_records(source), expected, "parser: {name}");
+        assert_eq!(
+            tree_sitter_records(&mut parser, source),
+            expected,
+            "tree-sitter: {name}",
+        );
+    }
+}
