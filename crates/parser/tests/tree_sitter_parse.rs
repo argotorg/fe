@@ -881,3 +881,65 @@ fn tree_sitter_agrees_that_a_block_after_an_operator_is_not_a_record_body() {
     }
     assert!(failures.is_empty(), "\n{}", rows.join("\n"));
 }
+
+/// Inside the head of an `if`, `while`, `match` or `for`, a `{` after a path
+/// opens the body, not a record initializer, and the compiler's parser reads
+/// no record initializer there. It does read one where an assignment's right
+/// side starts, even in a condition or a scrutinee, because that operand is
+/// parsed as a full expression. The grammar reads both the same way, and a
+/// block after a condition on a later line stays a block.
+#[test]
+fn tree_sitter_agrees_on_record_initializers_in_conditions() {
+    let cases: &[(&str, Outcome)] = &[
+        // An assignment operand may be a record initializer.
+        (
+            "fn f() { match a = Point { x: 1 } { _ => 0 } }",
+            Outcome::Records(1),
+        ),
+        ("fn f() { if a = Point { x: 1 } { } }", Outcome::Records(1)),
+        (
+            "fn f() { while a = Point { x: 1 } { } }",
+            Outcome::Records(1),
+        ),
+        (
+            "fn f() { if a = (Point { x: 1 }) { } }",
+            Outcome::Records(1),
+        ),
+        // Elsewhere in a condition the braces are the body.
+        // (Not compared: a record initializer after a unary operator or after a
+        // compound assignment in a condition, which the compiler's parser refuses
+        // and the grammar still reads, as it did before.)
+        ("fn f() { if Point { x: 1 } { } }", Outcome::Rejected),
+        ("fn f() { if a == Point { x: 1 } { } }", Outcome::Rejected),
+        (
+            "fn f() { if let p = Point { x: 1 } { } }",
+            Outcome::Rejected,
+        ),
+        ("fn f() { for x in Point { x: 1 } { } }", Outcome::Rejected),
+        (
+            "fn f() { match Point { x: 1 } { _ => 0 } }",
+            Outcome::Rejected,
+        ),
+        // Plain conditions keep their blocks, also on the next line.
+        ("fn f() { if a || b || c { } }", Outcome::Records(0)),
+        ("fn f() { if c\n    { } }", Outcome::Records(0)),
+        ("fn f() { while c // note\n    { } }", Outcome::Records(0)),
+        ("fn f() { for x in xs { } }", Outcome::Records(0)),
+        ("fn f() { match x { _ => 0 } }", Outcome::Records(0)),
+        ("struct S where FLAG { value: u256 }", Outcome::Records(0)),
+    ];
+    let mut parser = new_parser();
+    let mut rows = Vec::new();
+    let mut failures = 0;
+    for (source, expected) in cases {
+        let from_parser = parser_outcome(source);
+        let from_grammar = tree_sitter_outcome(&mut parser, source);
+        let ok = from_parser == *expected && from_grammar == *expected;
+        failures += usize::from(!ok);
+        rows.push(format!(
+            "{} {source:?}: parser {from_parser:?}, tree-sitter {from_grammar:?}, expected {expected:?}",
+            if ok { "ok      " } else { "MISMATCH" },
+        ));
+    }
+    assert_eq!(failures, 0, "\n{}", rows.join("\n"));
+}

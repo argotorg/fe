@@ -9,7 +9,6 @@ enum TokenType {
   GENERIC_OPEN,
   COMPARISON_LT,
   RECORD_BRACE,
-  BLOCK_FOLLOWS,
   RECORD_BRACE_MISPLACED,
 };
 
@@ -420,11 +419,14 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
   // already took). The scanner then emits, zero-width:
   //   - RECORD_BRACE when `{` follows after blanks only;
   //   - RECORD_BRACE_MISPLACED when `{` follows after a line break or a
-  //     comment, which the grammar can only read as an error.
-  // Nothing is emitted where a block can follow instead (see BLOCK_FOLLOWS in
-  // the grammar), or when something other than `{` follows, in particular an
-  // operator: `a / { 2 }` is a division, not a record initializer.
-  if (valid_symbols[RECORD_BRACE] && !valid_symbols[BLOCK_FOLLOWS]) {
+  //     comment, which can only continue a block, never a record expression.
+  // The grammar accepts either token before the braces of a block that follows
+  // a condition, a scrutinee, an iterable or a `where` predicate, so both
+  // readings of a brace there stay open and the one that parses wins; before a
+  // record body the second token leads only to an error. Nothing is emitted when
+  // something other than `{` follows, in particular an operator: `a / { 2 }` is
+  // a division, not a record initializer.
+  if (valid_symbols[RECORD_BRACE]) {
     lexer->mark_end(lexer);
     Trivia trivia = skip_trivia(lexer);
     if (trivia.slash) return false;
