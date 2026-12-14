@@ -468,7 +468,27 @@ impl<'db> DeclaredIn<'db> {
         match self.completes {
             Completion::Always => Some(entry),
             Completion::Never => None,
-            Completion::ConstBody(body) => declaration_completed_evidence(db, body),
+            Completion::ConstBody(body) => {
+                let evaluated = declaration_completed_evidence(db, body)?;
+                // The check of the item that declares the constant also judges
+                // what the item writes in its types (a `const`'s type).
+                let Some(item) = body
+                    .scope()
+                    .parent_item(db)
+                    .filter(|&item| declaration_judges_written_types(item))
+                else {
+                    return Some(evaluated);
+                };
+                let mut judged = EvidenceBuilder::default();
+                judged.union(db, evaluated);
+                for written in written_type_consts(db, item) {
+                    if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
+                        judged.union(db, written_const_evidence(db, *const_ty, written.expected));
+                    }
+                }
+                judged.union(db, written_proofs_evidence(db, item));
+                Some(judged.finish(db))
+            }
             Completion::WrittenConst {
                 item,
                 const_ty,
