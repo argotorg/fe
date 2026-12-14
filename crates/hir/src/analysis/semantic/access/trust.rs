@@ -524,7 +524,7 @@ pub(crate) fn instance_impl_reliance<'db>(
     let user = instance.key(db).owner(db);
     let mut relied = EvidenceBuilder::default();
     walk_selected_impls(db, instance, |implementation, _, _| {
-        push_unsafe_impls(db, &impl_ingots, user, implementation, &mut relied);
+        push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
     });
     relied.finish(db)
 }
@@ -667,7 +667,7 @@ pub(crate) fn const_selection_reliance<'db>(
         .collect();
     let mut relied = EvidenceBuilder::default();
     walk_proofs(db, proofs, &mut |implementation, _, _| {
-        push_unsafe_impls(db, &impl_ingots, user, implementation, &mut relied);
+        push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
     });
     relied.finish(db)
 }
