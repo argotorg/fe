@@ -11,7 +11,6 @@ enum TokenType {
   RECORD_BRACE,
   BLOCK_FOLLOWS,
   RECORD_BRACE_MISPLACED,
-  NEVER_PRODUCED,
 };
 
 void *tree_sitter_fe_external_scanner_create(void) { return NULL; }

@@ -38,17 +38,16 @@ module.exports = grammar({
     // Zero-width marker before the `{` of a record expression, emitted only
     // when the brace is on the same line as what precedes it.
     $._record_brace,
-    // Never produced by the scanner. Valid exactly where a block or an item body
-    // can follow the expression just read (a condition, a scrutinee, an
-    // iterable, a `where` predicate), so that the scanner can tell that a `{`
-    // there opens that block, not a record body.
+    // Never produced by the scanner. Allowed after the expression of an `if`,
+    // `while`, `for`, `match` and a `where` predicate, where a `{` opens a block
+    // or an item body, so that the scanner can tell, from the tokens valid in the
+    // current state, that a `{` there is not a record body.
     $._block_follows,
     // Zero-width: the `{` of what looks like a record expression follows its
     // path after a line break or a comment, which the compiler's parser does not
-    // read as a record initializer. Only an error can follow it.
+    // read as a record initializer. The rule allows only `}` after it, so the
+    // `{` is an error.
     $._record_brace_misplaced,
-    // Never produced by the scanner; the dead end after the token above.
-    $._never_produced,
   ],
 
   word: $ => $.identifier,
@@ -290,7 +289,6 @@ module.exports = grammar({
     ),
 
     record_field_def_list: $ => seq(
-      optional($._block_follows),
       '{',
       sepTrailing($._record_field_def_item, ','),
       '}',
@@ -322,7 +320,6 @@ module.exports = grammar({
     ),
 
     variant_def_list: $ => seq(
-      optional($._block_follows),
       '{',
       sepTrailing($.variant_def, ','),
       '}',
@@ -492,7 +489,6 @@ module.exports = grammar({
     )),
 
     trait_item_list: $ => seq(
-      optional($._block_follows),
       '{',
       repeat(choice(
         $.function_definition,
@@ -572,7 +568,6 @@ module.exports = grammar({
     ),
 
     impl_item_list: $ => seq(
-      optional($._block_follows),
       '{',
       repeat(choice($.function_definition, $.impl_const_item)),
       '}',
@@ -709,7 +704,7 @@ module.exports = grammar({
 
     // A const condition reads an expression the way an `if` condition does,
     // without a record literal, whose `{` would be the item's.
-    where_const_predicate: $ => $._condition_no_let,
+    where_const_predicate: $ => seq($._condition_no_let, optional($._block_follows)),
 
     // ==================== TYPES ====================
 
@@ -1043,7 +1038,7 @@ module.exports = grammar({
       optional(field('type_arguments', $.generic_arg_list)),
       choice(
         $._record_brace,
-        seq($._record_brace_misplaced, $._never_produced),
+        seq($._record_brace_misplaced, '}'),
       ),
       field('body', $.record_field_list),
     )),
@@ -1212,6 +1207,7 @@ module.exports = grammar({
     if_expression: $ => prec.right(seq(
       'if',
       field('condition', $._condition),
+      optional($._block_follows),
       prec.dynamic(1, field('consequence', $.block)),
       optional(seq(
         'else',
@@ -1222,11 +1218,11 @@ module.exports = grammar({
     match_expression: $ => seq(
       'match',
       field('value', $._condition_no_let),
+      optional($._block_follows),
       field('body', $.match_arm_list),
     ),
 
     match_arm_list: $ => seq(
-      optional($._block_follows),
       '{',
       repeat($.match_arm),
       '}',
@@ -1355,7 +1351,6 @@ module.exports = grammar({
     ),
 
     block: $ => seq(
-      optional($._block_follows),
       '{',
       repeat(choice($._statement, $._item)),
       '}',
@@ -1378,12 +1373,14 @@ module.exports = grammar({
       field('pattern', $._pattern),
       'in',
       field('iterable', $._condition_no_let),
+      optional($._block_follows),
       prec.dynamic(1, field('body', $.block)),
     ),
 
     while_statement: $ => seq(
       'while',
       field('condition', $._condition),
+      optional($._block_follows),
       prec.dynamic(1, field('body', $.block)),
     ),
 
