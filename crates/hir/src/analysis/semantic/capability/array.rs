@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use num_traits::ToPrimitive;
 
 use crate::analysis::{
@@ -21,7 +22,10 @@ impl<'db> ArrayLength<'db> {
     pub(crate) fn from_ty(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<Self> {
         // Deferred defaults and eagerly lowered extents must name the same
         // length in shapes, repacks, and specialization keys.
-        let TyData::ConstTy(value) = normalize_const_tys_for_comparison(db, ty).data(db) else {
+        // TODO(S7): thread to the result of this query
+        let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+        let TyData::ConstTy(value) = normalize_const_tys_for_comparison(db, ty, &mut sink).data(db)
+        else {
             return None;
         };
         let value = *value;

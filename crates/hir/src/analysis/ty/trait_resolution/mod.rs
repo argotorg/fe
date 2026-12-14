@@ -9,6 +9,7 @@ use super::{
     ty_def::{AssocTy, BorrowKind, Kind, ShapeMode, TyData, TyFlags, TyId},
     visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
 };
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::analysis::{
     HirAnalysisDb,
     semantic::{ConstRepr, SemConstId, SemConstValue, sem_const_ty},
@@ -771,7 +772,9 @@ fn check_const_ty_wf<'db>(
 
     match const_ty.data(db) {
         ConstTyData::Computation { description, .. } => {
-            let evaluated = const_ty.evaluate(db, Some(description.ty()));
+            // TODO(S7): thread to the result of this query
+            let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+            let evaluated = const_ty.evaluate_into(db, &mut sink, Some(description.ty()));
             if evaluated != const_ty {
                 return check_ty_wf(db, solve_cx, TyId::const_ty(db, evaluated));
             }

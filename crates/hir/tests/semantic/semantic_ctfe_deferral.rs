@@ -7,9 +7,9 @@ use std::{
 use fe_hir::{
     analysis::{
         semantic::{
-            BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst,
-            EvalFailure, EvalOutcome, GenericSubst, ImplEnv, Overflow, SExpr, SStmtKind,
-            SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstance,
+            BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, Escape,
+            EvalFailure, EvalOutcome, EvidenceSink, GenericSubst, ImplEnv, Overflow, SExpr,
+            SStmtKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstance,
             SemanticInstanceKey, UnaryOp, array_const, const_computation_for_instance,
             describe_const_computation, eval_body_owner_const, force_const_computation,
             force_const_description, identity_semantic_instance_key, int_const,
@@ -1480,7 +1480,13 @@ const fn through_type() -> usize { Marker<1>::VALUE }
         ),
     );
     assert!(
-        evaluate_type_level_int_const_expr(&db, expr, usize_ty).is_none(),
+        evaluate_type_level_int_const_expr(
+            &db,
+            expr,
+            usize_ty,
+            &mut EvidenceSink::escape(Escape::Unthreaded),
+        )
+        .is_none(),
         "a user call is not a primitive integer expression"
     );
 }
@@ -1612,7 +1618,13 @@ fn user_extern_names_do_not_gain_core_intrinsic_semantics() {
             ),
         );
         assert!(
-            evaluate_type_level_int_const_expr(&db, expr, usize_ty).is_none(),
+            evaluate_type_level_int_const_expr(
+                &db,
+                expr,
+                usize_ty,
+                &mut EvidenceSink::escape(Escape::Unthreaded),
+            )
+            .is_none(),
             "type-level reduction must not infer semantics from {name}"
         );
     }
@@ -1706,8 +1718,22 @@ const fn checked() -> u8 { check<255>() }
     let checked = term(Overflow::Checked);
     let unchecked = term(Overflow::Wrapping);
     assert_ne!(checked, unchecked);
-    assert!(evaluate_type_level_int_const_expr(&db, checked, u8_ty).is_none());
-    let wrapped = evaluate_type_level_int_const_expr(&db, unchecked, u8_ty).unwrap();
+    assert!(
+        evaluate_type_level_int_const_expr(
+            &db,
+            checked,
+            u8_ty,
+            &mut EvidenceSink::escape(Escape::Unthreaded),
+        )
+        .is_none()
+    );
+    let wrapped = evaluate_type_level_int_const_expr(
+        &db,
+        unchecked,
+        u8_ty,
+        &mut EvidenceSink::escape(Escape::Unthreaded),
+    )
+    .unwrap();
     assert_eq!(
         wrapped.integer_value(&db).and_then(|value| value.to_u8()),
         Some(0)

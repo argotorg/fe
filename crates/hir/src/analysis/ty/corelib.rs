@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use common::ingot::IngotKind;
 use num_traits::ToPrimitive;
 use rustc_hash::FxHashSet;
@@ -73,7 +74,9 @@ pub fn resolve_lib_type_path<'db>(
 /// `__keccak256<N>`, whose signature fixes the type of its input.
 pub fn concrete_usize<'db>(db: &'db dyn HirAnalysisDb, n: TyId<'db>) -> Option<usize> {
     let usize_ty = TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
-    demand_concrete_specialized_const_ty(db, n, usize_ty)?
+    // TODO(S7): thread to the result of this query
+    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+    demand_concrete_specialized_const_ty(db, n, usize_ty, &mut sink)?
         .integer_value(db)?
         .to_usize()
 }

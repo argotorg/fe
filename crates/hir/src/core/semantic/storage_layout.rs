@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use common::{
     indexmap::IndexMap,
     layout::{STORAGE_SLOT_BYTES, StorageFieldPlacement, StorageFieldShape, storage_fields_layout},
@@ -447,6 +448,8 @@ fn code_lane_bytes<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<u32
 /// alias's `FixedBytes<4>` and `FixedBytes<4>` itself pack alike.
 fn concrete_const_args<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
     let (base, args) = ty.decompose_ty_app(db);
+    // TODO(S7): thread to the result of this query
+    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
     let args: Vec<_> = args
         .iter()
         .map(|arg| match arg.data(db) {
@@ -456,7 +459,7 @@ fn concrete_const_args<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'
                     ConstTyData::TyParam(..) | ConstTyData::TyVar(..)
                 ) =>
             {
-                demand_concrete_specialized_const_ty(db, *arg, const_ty.ty(db))
+                demand_concrete_specialized_const_ty(db, *arg, const_ty.ty(db), &mut sink)
                     .map_or(*arg, |concrete| TyId::const_ty(db, concrete))
             }
             _ => *arg,
@@ -530,13 +533,15 @@ fn sol_packed_bits<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<u64
     ) else {
         return None;
     };
+    // TODO(S7): thread to the result of this query
+    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
     const_ty_from_resolved_trait_const(
         db,
         solve_cx,
         resolved,
         IdentId::new(db, "BITS".to_string()),
     )?
-    .evaluate(db, Some(TyId::u256(db)))
+    .evaluate_into(db, &mut sink, Some(TyId::u256(db)))
     .integer_value(db)?
     .to_u64()
 }

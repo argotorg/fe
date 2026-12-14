@@ -10,11 +10,12 @@ pub use canonicalize::canonicalize_semantic_consts;
 pub(crate) use canonicalize::{
     canonicalize_semantic_const_refs, canonicalize_semantic_consts_for_runtime,
 };
-pub(crate) use evidence::{Escape, EvidenceBuilder, EvidenceSink, oracle};
 pub use evidence::{
-    Evaluated, PackageEvidence, Reliance, UnsafeRegions, graph_unsafe_impl_ingots,
-    graph_unsafe_ingots, instance_in_embedded_libraries, unsafe_regions, within_embedded_libraries,
+    Escape, Evaluated, EvidenceSink, PackageEvidence, Reliance, UnsafeRegions,
+    graph_unsafe_impl_ingots, graph_unsafe_ingots, instance_in_embedded_libraries, unsafe_regions,
+    within_embedded_libraries,
 };
+pub(crate) use evidence::{EvidenceBuilder, oracle};
 pub use machine::{
     CtfeConfig, CtfeError, eval_body_owner_const, eval_body_owner_const_with_args,
     eval_const_instance, eval_const_ref,

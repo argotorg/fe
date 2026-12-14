@@ -1,5 +1,6 @@
 //! Declaration-owned generic defaults and their application-site instantiation.
 
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use salsa::SalsaValue;
 
 use super::{
@@ -597,11 +598,13 @@ fn instantiate_type_default<'db>(
         .instantiate_subst(db, subst)
         .unwrap_or_else(|error| panic!("invalid default template for {owner:?}: {error:?}"));
     if matches!(application, DefaultApplication::Evaluate(_)) {
+        // TODO(S7): thread to the result of this query
         canonicalize_ty_for_mode(
             db,
             applied,
             ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None),
             ConstCanonMode::Identity,
+            &mut EvidenceSink::escape(Escape::Unthreaded),
         )
     } else {
         applied

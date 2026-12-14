@@ -3,6 +3,7 @@ use super::{
     SemanticInstanceKey, provisional_provider_binding_for_instance_effect,
     resolved_provider_binding_for_instance_effect, row_expansion_for_key,
 };
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::{
     analysis::{
         HirAnalysisDb,
@@ -1046,8 +1047,10 @@ fn semantic_callee_key_with_assumptions<'db>(
     // Checked call arguments can contain structural default templates. Resolve
     // ground nested consts before they become part of the callee's identity.
     let canon_env = ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None);
+    // TODO(S7): thread to the result of this query
+    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
     for arg in &mut subst_args {
-        *arg = canonicalize_ty_for_mode(db, *arg, canon_env, ConstCanonMode::Identity);
+        *arg = canonicalize_ty_for_mode(db, *arg, canon_env, ConstCanonMode::Identity, &mut sink);
     }
 
     // A fully concrete implementation can shed caller context only when the

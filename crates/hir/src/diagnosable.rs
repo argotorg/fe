@@ -5,6 +5,7 @@
 //! logic from `core::semantic` is being migrated here to keep the main
 //! traversal surface free of diagnostic concerns.
 
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use common::{compilation::Target, ingot::IngotKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec1::SmallVec;
@@ -1826,6 +1827,8 @@ impl<'db> ImplTrait<'db> {
         let scope = self.scope();
         let assumptions = constraints_for(db, self.into());
 
+        // TODO(S7): thread to the result of this query
+        let mut sink = EvidenceSink::escape(Escape::Unthreaded);
         let mut diags = Vec::new();
         for trait_const in trait_hir.assoc_consts(db) {
             let Some(name) = trait_const.name(db) else {
@@ -1838,7 +1841,7 @@ impl<'db> ImplTrait<'db> {
             let declared_ty = trait_const
                 .ty_binder(db)
                 .map(|binder| binder.instantiate(db, inst.args(db)));
-            let evaluated = const_ty.evaluate(db, declared_ty);
+            let evaluated = const_ty.evaluate_into(db, &mut sink, declared_ty);
             if matches!(
                 evaluated.data(db),
                 ConstTyData::Value(..) | ConstTyData::Description(..)

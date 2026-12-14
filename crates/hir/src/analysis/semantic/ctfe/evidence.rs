@@ -161,11 +161,16 @@ impl<'db> EvidenceBuilder<'db> {
 /// produced the evidence reported it when it finished, so a program whose
 /// escaped evidence names a package that no check denied shows up as unjudged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Escape {
+pub enum Escape {
     /// The caller is checking a key that another recorded site evaluates in
     /// full, such as a declaration's constant or a written constant that the
     /// declaration check judges (`declaration_judged`).
     SameKeyRecordedElsewhere,
+    /// The value is only printed, in a diagnostic or a name.
+    PrintOnly,
+    /// Not yet carried to a result: every use is a to-do of the change in
+    /// progress, and none may remain.
+    Unthreaded,
 }
 
 /// Where the evidence of an evaluation is handed: a parameter that every call
@@ -174,7 +179,7 @@ pub(crate) enum Escape {
 /// finishes it; a caller that cannot hand the evidence on names why with
 /// `escape`. Dropping a `for_query` sink that holds evidence without finishing
 /// it is reported by the oracle.
-pub(crate) struct EvidenceSink<'db> {
+pub struct EvidenceSink<'db> {
     builder: EvidenceBuilder<'db>,
     escape: Option<Escape>,
 }
@@ -189,7 +194,7 @@ impl<'db> EvidenceSink<'db> {
     }
 
     /// A sink whose evidence goes to no judgment, for the stated reason.
-    pub(crate) fn escape(reason: Escape) -> Self {
+    pub fn escape(reason: Escape) -> Self {
         Self {
             builder: EvidenceBuilder::default(),
             escape: Some(reason),

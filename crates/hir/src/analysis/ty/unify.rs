@@ -1,6 +1,7 @@
 //! This module contains the unification table for type inference and trait
 //! satisfiability checking.
 
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use std::marker::PhantomData;
 
 use either::Either;
@@ -219,9 +220,12 @@ where
             | (_, TyData::Never) => Ok(()),
 
             (TyData::ConstTy(const_ty1), TyData::ConstTy(const_ty2)) => {
+                // TODO(S7): thread to the result of this query
+                let mut sink = EvidenceSink::escape(Escape::Unthreaded);
                 let const_ty1 = match normalize_const_tys_for_comparison(
                     self.db,
                     TyId::const_ty(self.db, *const_ty1),
+                    &mut sink,
                 )
                 .data(self.db)
                 {
@@ -231,6 +235,7 @@ where
                 let const_ty2 = match normalize_const_tys_for_comparison(
                     self.db,
                     TyId::const_ty(self.db, *const_ty2),
+                    &mut sink,
                 )
                 .data(self.db)
                 {
@@ -706,8 +711,14 @@ where
             return true;
         }
         // Compare the length as const unification does: evaluated if it can be.
-        let len = match normalize_const_tys_for_comparison(self.db, TyId::const_ty(self.db, len))
-            .data(self.db)
+        // TODO(S7): thread to the result of this query
+        let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+        let len = match normalize_const_tys_for_comparison(
+            self.db,
+            TyId::const_ty(self.db, len),
+            &mut sink,
+        )
+        .data(self.db)
         {
             TyData::ConstTy(len) => *len,
             _ => len,

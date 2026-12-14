@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use common::layout::{EnumMemoryLayout, MemoryLayout, PlacedFields, enum_tag_bits};
 use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
@@ -194,15 +195,24 @@ pub(crate) fn fixed_string_capacity_bytes<'db>(
 /// Compares types by their const identities, so a deferred extent and the
 /// value it evaluates to name the same type.
 fn const_identity_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-    struct ConstIdentity;
+    struct ConstIdentity<'db> {
+        sink: EvidenceSink<'db>,
+    }
 
-    impl<'db> TyFolder<'db> for ConstIdentity {
+    impl<'db> TyFolder<'db> for ConstIdentity<'db> {
         fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-            normalize_const_tys_for_comparison(db, ty.super_fold_with(db, self))
+            let ty = ty.super_fold_with(db, self);
+            normalize_const_tys_for_comparison(db, ty, &mut self.sink)
         }
     }
 
-    ty.fold_with(db, &mut ConstIdentity)
+    // TODO(S7): thread to the result of this query
+    ty.fold_with(
+        db,
+        &mut ConstIdentity {
+            sink: EvidenceSink::escape(Escape::Unthreaded),
+        },
+    )
 }
 
 fn verify_sem_const_children<'db>(
@@ -609,7 +619,9 @@ pub fn reify_runtime_const_for_ty<'db>(
     expected_ty: TyId<'db>,
     value: SemConstId<'db>,
 ) -> Option<SemConstId<'db>> {
-    reify_runtime_const_impl(db, Some(instance), value, expected_ty)
+    // TODO(S7): thread to the result of this query
+    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+    reify_runtime_const_impl(db, Some(instance), value, expected_ty, &mut sink)
 }
 
 /// Retype a fully executed value without interpreting any dependent term.
@@ -620,7 +632,9 @@ pub(crate) fn retype_verified_sem_const<'db>(
     value: SemConstId<'db>,
     expected_ty: TyId<'db>,
 ) -> Option<SemConstId<'db>> {
-    let value = reify_runtime_const_impl(db, None, value, expected_ty)?;
+    // TODO(S7): thread to the result of this query
+    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+    let value = reify_runtime_const_impl(db, None, value, expected_ty, &mut sink)?;
     (sem_const_ty(db, value) == expected_ty).then_some(value)
 }
 
@@ -629,6 +643,7 @@ fn reify_runtime_const_impl<'db>(
     instance: Option<SemanticInstance<'db>>,
     value: SemConstId<'db>,
     expected_ty: TyId<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Option<SemConstId<'db>> {
     // An instance's expected type may still name a projection, such as a
     // trait const typed `<Key as SolCompat>::S`; the value's shape is that of
@@ -658,12 +673,12 @@ fn reify_runtime_const_impl<'db>(
             } else {
                 ty
             };
-            let evaluated = evaluate_type_level_const_ty(db, *term, Some(ty));
+            let evaluated = evaluate_type_level_const_ty(db, *term, Some(ty), sink);
             let value = sem_const_from_ty(db, TyId::const_ty(db, evaluated))?;
             if matches!(value.value(db), SemConstValue::Description(..)) {
                 return None;
             }
-            reify_runtime_const_impl(db, Some(instance), value, expected_ty)?
+            reify_runtime_const_impl(db, Some(instance), value, expected_ty, sink)?
         }
         SemConstValue::Tuple { ty: _, elems } => {
             let ty = expected_ty.as_view(db).unwrap_or(expected_ty);
@@ -681,7 +696,9 @@ fn reify_runtime_const_impl<'db>(
                     .iter()
                     .copied()
                     .zip(field_tys)
-                    .map(|(elem, field_ty)| reify_runtime_const_impl(db, instance, elem, field_ty))
+                    .map(|(elem, field_ty)| {
+                        reify_runtime_const_impl(db, instance, elem, field_ty, sink)
+                    })
                     .collect::<Option<Vec<_>>>()?
                     .into_boxed_slice(),
             )
@@ -706,7 +723,7 @@ fn reify_runtime_const_impl<'db>(
                     .copied()
                     .zip(field_tys)
                     .map(|(field, field_ty)| {
-                        reify_runtime_const_impl(db, instance, field, field_ty)
+                        reify_runtime_const_impl(db, instance, field, field_ty, sink)
                     })
                     .collect::<Option<Vec<_>>>()?
                     .into_boxed_slice(),
@@ -725,7 +742,7 @@ fn reify_runtime_const_impl<'db>(
                 elems
                     .iter()
                     .copied()
-                    .map(|elem| reify_runtime_const_impl(db, instance, elem, elem_ty))
+                    .map(|elem| reify_runtime_const_impl(db, instance, elem, elem_ty, sink))
                     .collect::<Option<Vec<_>>>()?
                     .into_boxed_slice(),
             )
@@ -757,7 +774,7 @@ fn reify_runtime_const_impl<'db>(
                     .copied()
                     .zip(field_tys)
                     .map(|(field, field_ty)| {
-                        reify_runtime_const_impl(db, instance, field, field_ty)
+                        reify_runtime_const_impl(db, instance, field, field_ty, sink)
                     })
                     .collect::<Option<Vec<_>>>()?
                     .into_boxed_slice(),

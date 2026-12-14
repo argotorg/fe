@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::hir_def::ModeMarker;
 use common::indexmap::IndexMap;
 
@@ -272,11 +273,13 @@ pub(crate) fn normalize_effect_identity_ty<'db>(
     assumptions: PredicateListId<'db>,
     assoc_evidence: Option<TraitInstId<'db>>,
 ) -> TyId<'db> {
+    // TODO(S7): thread to the result of this query
     canonicalize_ty_for_mode(
         db,
         ty,
         ConstCanonEnv::new(scope, assumptions, assoc_evidence),
         ConstCanonMode::Identity,
+        &mut EvidenceSink::escape(Escape::Unthreaded),
     )
 }
 
@@ -287,10 +290,12 @@ pub(crate) fn normalize_effect_identity_trait<'db>(
     assumptions: PredicateListId<'db>,
     assoc_evidence: Option<TraitInstId<'db>>,
 ) -> TraitInstId<'db> {
+    // TODO(S7): thread to the result of this query
     canonicalize_trait_inst_for_mode(
         db,
         trait_key,
         ConstCanonEnv::new(scope, assumptions, assoc_evidence),
         ConstCanonMode::Identity,
+        &mut EvidenceSink::escape(Escape::Unthreaded),
     )
 }

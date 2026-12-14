@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use std::collections::VecDeque;
 
 use cranelift_entity::EntityRef;
@@ -397,7 +398,9 @@ fn canonicalize_expr<'db>(
     {
         match attempt_optional_const_fold(cx.db, cx.body, result_ty, expr, locals, synthetic()) {
             FoldAttempt::Folded(value) => {
-                let value = canonicalize_const_value(cx.db, value.value());
+                // TODO(S7): thread to the result of this query
+                let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+                let value = canonicalize_const_value(cx.db, value.value(), &mut sink);
                 if let Some(value) =
                     reify_runtime_const_for_ty(cx.db, cx.instance, result_ty, value)
                 {
@@ -431,12 +434,16 @@ fn canonicalize_const<'db>(
     constant: &SConst<'db>,
     result_ty: TyId<'db>,
 ) -> (SConst<'db>, Option<SemConstId<'db>>) {
+    // TODO(S7): thread to the result of this query
+    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
     let value = match constant {
         SConst::Ref(cref) => {
-            let EvalOutcome::Ready(value) = eval_const_ref(db, *cref).outcome else {
+            let evaluated = eval_const_ref(db, *cref);
+            sink.union(db, evaluated.evidence);
+            let EvalOutcome::Ready(value) = evaluated.outcome else {
                 return (constant.clone(), None);
             };
-            let value = canonicalize_const_value(db, value);
+            let value = canonicalize_const_value(db, value, &mut sink);
             let runtime = reify_runtime_const_for_ty(db, instance, result_ty, value);
             return (
                 runtime.map_or_else(
@@ -449,7 +456,7 @@ fn canonicalize_const<'db>(
         SConst::Value(value) => value.value(),
         SConst::Description(value) | SConst::Evidence(value) | SConst::Invalid(value) => *value,
     };
-    let value = canonicalize_const_value(db, value);
+    let value = canonicalize_const_value(db, value, &mut sink);
     match reify_runtime_const_for_ty(db, instance, result_ty, value) {
         Some(runtime) => (SConst::from_trusted_source(db, runtime), Some(runtime)),
         // A formal parameter's value may remain symbolic here. It is not a
@@ -495,11 +502,12 @@ fn synthetic<'db>() -> crate::analysis::semantic::SemOrigin<'db> {
 fn canonicalize_const_value<'db>(
     db: &'db dyn HirAnalysisDb,
     value: SemConstId<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> SemConstId<'db> {
     match value.value(db) {
         SemConstValue::Unit | SemConstValue::Scalar { .. } => value,
         SemConstValue::Description(term) => {
-            let evaluated = evaluate_type_level_const_ty(db, *term, Some(term.ty(db)));
+            let evaluated = evaluate_type_level_const_ty(db, *term, Some(term.ty(db)), sink);
             let Some(evaluated) = sem_const_from_ty(db, TyId::const_ty(db, evaluated)) else {
                 return value;
             };
@@ -520,7 +528,7 @@ fn canonicalize_const_value<'db>(
             elems
                 .iter()
                 .copied()
-                .map(|elem| canonicalize_const_value(db, elem))
+                .map(|elem| canonicalize_const_value(db, elem, sink))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         ),
@@ -530,7 +538,7 @@ fn canonicalize_const_value<'db>(
             fields
                 .iter()
                 .copied()
-                .map(|field| canonicalize_const_value(db, field))
+                .map(|field| canonicalize_const_value(db, field, sink))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         ),
@@ -540,7 +548,7 @@ fn canonicalize_const_value<'db>(
             elems
                 .iter()
                 .copied()
-                .map(|elem| canonicalize_const_value(db, elem))
+                .map(|elem| canonicalize_const_value(db, elem, sink))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         ),
@@ -555,7 +563,7 @@ fn canonicalize_const_value<'db>(
             fields
                 .iter()
                 .copied()
-                .map(|field| canonicalize_const_value(db, field))
+                .map(|field| canonicalize_const_value(db, field, sink))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         ),
