@@ -640,9 +640,10 @@ fn collect_semantic_access_with_blocked<'db>(
         // runs: what they used is judged here, at the place that names them.
         if let Some(trust) = trust.as_ref().filter(|_| !compile_time) {
             for &(origin, evidence, constant_ingot) in instance_ctfe_evidence(db, instance) {
-                // A constant of the checked package itself is judged where it
-                // is declared.
-                if constant_ingot == Some(top_mod.ingot(db)) {
+                // What the checked package's own declarations complete is judged
+                // where it is declared.
+                if constant_ingot.is_some_and(|declared| declared.judged_by(db, top_mod.ingot(db)))
+                {
                     continue;
                 }
                 let requesting = call

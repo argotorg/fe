@@ -326,6 +326,7 @@ impl<'db> TyCheckEnv<'db> {
             .push(super::const_requirements::WrittenConst {
                 const_ty: TyId::const_ty(self.db, const_ty),
                 expected,
+                source: None,
             });
     }
 
@@ -816,6 +817,7 @@ impl<'db> TyCheckEnv<'db> {
                 super::const_requirements::WrittenConst {
                     const_ty: TyId::const_ty(self.db, const_ty),
                     expected,
+                    source: None,
                 }
             }));
         for (alias, args) in alias_uses {

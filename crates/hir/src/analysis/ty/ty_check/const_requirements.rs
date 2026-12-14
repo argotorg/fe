@@ -2066,6 +2066,7 @@ pub(crate) fn default_written_requirements<'db>(
                 .map(|&(const_ty, expected)| WrittenConst {
                     const_ty: TyId::const_ty(db, const_ty),
                     expected,
+                    source: None,
                 }),
         );
         for (alias, args) in &written.requirements.alias_uses {
@@ -2082,6 +2083,17 @@ pub(crate) fn default_written_requirements<'db>(
 pub(crate) struct WrittenConst<'db> {
     pub(crate) const_ty: TyId<'db>,
     pub(crate) expected: Option<TyId<'db>>,
+    /// The item that writes it, with the constant as written there, before any
+    /// instantiation.
+    pub(crate) source: Option<WrittenSource<'db>>,
+}
+
+/// Where a written constant is declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct WrittenSource<'db> {
+    pub(crate) item: ItemKind<'db>,
+    pub(crate) const_ty: TyId<'db>,
+    pub(crate) expected: Option<TyId<'db>>,
 }
 
 impl<'db> WrittenConst<'db> {
@@ -2092,6 +2104,7 @@ impl<'db> WrittenConst<'db> {
         subst: &CompleteSubst<'db>,
     ) -> Option<Self> {
         Some(Self {
+            source: self.source,
             const_ty: substitute_complete(db, self.const_ty, subst).ok()?,
             expected: match self.expected {
                 Some(expected) => Some(substitute_complete(db, expected, subst).ok()?),
@@ -2184,12 +2197,16 @@ fn collect_written_consts<'db>(
                 continue;
             }
             for &(body, expected) in bodies {
+                let const_ty =
+                    TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None));
                 out.push(WrittenConst {
-                    const_ty: TyId::const_ty(
-                        db,
-                        ConstTyId::from_body(db, body, Some(expected), None),
-                    ),
+                    const_ty,
                     expected: Some(expected),
+                    source: Some(WrittenSource {
+                        item,
+                        const_ty,
+                        expected: Some(expected),
+                    }),
                 });
             }
             continue;
@@ -2208,9 +2225,17 @@ fn collect_written_consts<'db>(
                 .requirements
                 .consts
                 .iter()
-                .map(|&(const_ty, expected)| WrittenConst {
-                    const_ty: TyId::const_ty(db, const_ty),
-                    expected,
+                .map(|&(const_ty, expected)| {
+                    let const_ty = TyId::const_ty(db, const_ty);
+                    WrittenConst {
+                        const_ty,
+                        expected,
+                        source: Some(WrittenSource {
+                            item,
+                            const_ty,
+                            expected,
+                        }),
+                    }
                 }),
         );
         for (alias, args) in &written.requirements.alias_uses {

@@ -1671,6 +1671,29 @@ pub(crate) fn declaration_evaluation_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     evaluation: DeclarationEvaluation<'db>,
 ) -> PackageEvidence<'db> {
+    declaration_evaluation_completed(db, evaluation).unwrap_or_default()
+}
+
+/// Whether the declaration check of the constant whose value is `body`
+/// completes its evaluation: the evaluation finishes with a value, with no
+/// parameter of the declaration blocking it. A constant that depends on
+/// parameters supplied at a use is evaluated, and judged, at each use.
+pub(crate) fn declaration_completes<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> bool {
+    let Some(item) = body.scope().parent_item(db) else {
+        return false;
+    };
+    declaration_const_evaluations(db, item)
+        .into_iter()
+        .find(|evaluation| evaluation.body == body)
+        .is_some_and(|evaluation| declaration_evaluation_completed(db, evaluation).is_some())
+}
+
+/// The evidence of the evaluation that `evaluation`'s declaration check
+/// makes, when that evaluation finishes with a value.
+fn declaration_evaluation_completed<'db>(
+    db: &'db dyn HirAnalysisDb,
+    evaluation: DeclarationEvaluation<'db>,
+) -> Option<PackageEvidence<'db>> {
     let owner = BodyOwner::AnonConstBody {
         body: evaluation.body,
         expected: evaluation.expected,
@@ -1678,11 +1701,7 @@ pub(crate) fn declaration_evaluation_evidence<'db>(
     match evaluation.policy {
         ConstUsePolicy::RequireValue => {
             let evaluated = eval_body_owner_const(db, owner, GenericSubst::none(db));
-            if matches!(evaluated.outcome, EvalOutcome::Ready(_)) {
-                evaluated.evidence
-            } else {
-                PackageEvidence::default()
-            }
+            matches!(evaluated.outcome, EvalOutcome::Ready(_)).then_some(evaluated.evidence)
         }
         ConstUsePolicy::AllowDependent | ConstUsePolicy::OptionalFold => {
             let key = SemanticInstanceKey::of(
@@ -1695,11 +1714,7 @@ pub(crate) fn declaration_evaluation_evidence<'db>(
             );
             let request = const_computation_for_instance(db, key, Vec::new());
             let described = describe_const_computation(db, request, CtfeConfig::default());
-            if matches!(described.outcome, EvalOutcome::Ready(_)) {
-                described.evidence
-            } else {
-                PackageEvidence::default()
-            }
+            matches!(described.outcome, EvalOutcome::Ready(_)).then_some(described.evidence)
         }
     }
 }

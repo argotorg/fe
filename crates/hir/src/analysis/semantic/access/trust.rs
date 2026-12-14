@@ -53,9 +53,9 @@ use crate::{
             trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
             ty_check::{
                 BodyOwner, Members, TypedBody, WrittenConst, body_requirement_evidence,
-                declared_requirement_evidence, msg_variant_hir_impl, recv_arm_resolution,
-                written_consts_in, written_type_consts, written_type_projected,
-                written_type_trust_goals,
+                declaration_completes, declared_requirement_evidence, msg_variant_hir_impl,
+                recv_arm_resolution, written_consts_in, written_type_consts,
+                written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -63,7 +63,8 @@ use crate::{
         },
     },
     hir_def::{
-        BlockKind, Expr, GenericParamOwner, IdentId, ImplTrait, ItemKind, Partial, TopLevelMod,
+        BlockKind, Body, Expr, GenericParamOwner, IdentId, ImplTrait, ItemKind, Partial,
+        TopLevelMod,
     },
     span::LazySpan,
     visitor::ItemMember,
@@ -198,7 +199,11 @@ impl<'db> UnsafeTrust<'db> {
 pub(crate) fn instance_ctfe_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>, Option<Ingot<'db>>)> {
+) -> Vec<(
+    SemOrigin<'db>,
+    PackageEvidence<'db>,
+    Option<DeclaredIn<'db>>,
+)> {
     if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
         return Vec::new();
     }
@@ -218,9 +223,16 @@ pub(crate) fn instance_ctfe_evidence<'db>(
             let evaluated = eval_const_ref(db, *constant);
             if matches!(evaluated.outcome, EvalOutcome::Ready(_)) && !evaluated.evidence.is_empty()
             {
-                // The package that declares the constant, whose own check
-                // judges what its declaration evaluates.
-                let declared_in = constant.instance(db).owner(db).scope().ingot(db);
+                // The package that declares the constant judges what its
+                // declaration's own check completes (`DeclaredIn`); the rest
+                // belongs to this use.
+                let owner = constant.instance(db).owner(db);
+                let declared_in = DeclaredIn {
+                    ingot: owner.scope().ingot(db),
+                    completes: owner
+                        .body(db)
+                        .map_or(Completion::Never, Completion::ConstBody),
+                };
                 found.push((stmt.origin, evaluated.evidence, Some(declared_in)));
             }
         }
@@ -241,7 +253,11 @@ pub(crate) fn instance_ctfe_evidence<'db>(
 fn lowering_entries<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>, Option<Ingot<'db>>)> {
+) -> Vec<(
+    SemOrigin<'db>,
+    PackageEvidence<'db>,
+    Option<DeclaredIn<'db>>,
+)> {
     let mut found = Vec::new();
     let key = instance.key(db);
     let typed_body = key.typed_body(db);
@@ -270,7 +286,10 @@ fn lowering_entries<'db>(
             // The types written in a declaration, or inside a body, are judged
             // where they are written. The walk leaves these entries out for the
             // checked package, which judges them from its own items.
-            let declared_in = Some(item.top_mod(db).ingot(db));
+            let declared_in = Some(DeclaredIn {
+                ingot: item.top_mod(db).ingot(db),
+                completes: Completion::Always,
+            });
             found.push((origin, evidence, declared_in));
         }
     }
@@ -284,7 +303,16 @@ fn lowering_entries<'db>(
         };
         let evidence = written_const_evidence(db, *const_ty, written.expected);
         if !evidence.is_empty() {
-            found.push((origin, evidence, None));
+            // The package that wrote it judges a closed constant of its own
+            // declaration where it is declared.
+            let declared_in = written
+                .source
+                .filter(|source| judged_with_declaration(source.item))
+                .map(|source| DeclaredIn {
+                    ingot: source.item.top_mod(db).ingot(db),
+                    completes: Completion::WrittenConst(source.const_ty, source.expected),
+                });
+            found.push((origin, evidence, declared_in));
         }
     }
     for evidence in reads.evidence {
@@ -341,6 +369,16 @@ pub(super) fn written_const_evidence<'db>(
     const_ty: ConstTyId<'db>,
     position_ty: Option<TyId<'db>>,
 ) -> PackageEvidence<'db> {
+    written_const_completed(db, const_ty, position_ty).unwrap_or_default()
+}
+
+/// The evidence of evaluating a constant written in a type, when the
+/// evaluation finishes with a value (`written_const_evidence`).
+fn written_const_completed<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    position_ty: Option<TyId<'db>>,
+) -> Option<PackageEvidence<'db>> {
     // A constant written as an array length or a generic argument has no type
     // of its own; its position gives it one.
     let ty = const_ty.ty(db);
@@ -351,7 +389,7 @@ pub(super) fn written_const_evidence<'db>(
     };
     let evaluated = const_ty.evaluate_with_evidence(db, expected);
     match evaluated.value.data(db) {
-        ConstTyData::Value(..) | ConstTyData::Description(..) => evaluated.evidence,
+        ConstTyData::Value(..) | ConstTyData::Description(..) => Some(evaluated.evidence),
         ConstTyData::Computation { .. } | ConstTyData::Abstract(..) => {
             let forced = force_const_term_value(
                 db,
@@ -360,15 +398,70 @@ pub(super) fn written_const_evidence<'db>(
                 SemOrigin::Synthetic,
             );
             if !matches!(forced.outcome, EvalOutcome::Ready(_)) {
-                return PackageEvidence::default();
+                return None;
             }
             let mut used = EvidenceBuilder::default();
             used.union(db, evaluated.evidence);
             used.union(db, forced.evidence);
-            used.finish(db)
+            Some(used.finish(db))
         }
-        _ => PackageEvidence::default(),
+        _ => None,
     }
+}
+
+/// Where a package judges what it declares. The place that evaluates a
+/// constant with all its inputs known owns its evidence: a declaration of the
+/// checked package owns the evaluations its own check completes, and every
+/// evaluation that depends on parameters supplied at a use belongs to that
+/// use, in any package. Never both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct DeclaredIn<'db> {
+    pub(crate) ingot: Ingot<'db>,
+    pub(crate) completes: Completion<'db>,
+}
+
+/// How to tell whether the declaration's own check completes an evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum Completion<'db> {
+    /// It is always judged with its declaration.
+    Always,
+    /// It is never judged with its declaration.
+    Never,
+    /// The declaration check evaluates this constant body.
+    ConstBody(Body<'db>),
+    /// The declaration's written constant, uninstantiated.
+    WrittenConst(TyId<'db>, Option<TyId<'db>>),
+}
+
+impl<'db> DeclaredIn<'db> {
+    /// Whether the check of the package `root`, which declares this, has
+    /// judged the evidence already.
+    pub(super) fn judged_by(self, db: &'db dyn HirAnalysisDb, root: Ingot<'db>) -> bool {
+        self.ingot == root
+            && match self.completes {
+                Completion::Always => true,
+                Completion::Never => false,
+                Completion::ConstBody(body) => declaration_completes(db, body),
+                Completion::WrittenConst(const_ty, expected) => {
+                    matches!(const_ty.data(db), TyData::ConstTy(const_ty)
+                        if written_const_completed(db, *const_ty, expected).is_some())
+                }
+            }
+    }
+}
+
+/// Whether the own items of the checked package judge the constants that this
+/// item writes with the item (`written_type_consts` at `Item`).
+fn judged_with_declaration(item: ItemKind<'_>) -> bool {
+    matches!(
+        item,
+        ItemKind::Struct(_)
+            | ItemKind::Enum(_)
+            | ItemKind::TypeAlias(_)
+            | ItemKind::Trait(_)
+            | ItemKind::Impl(_)
+            | ItemKind::ImplTrait(_)
+    )
 }
 
 /// The `unsafe impl`s that `instance` relies on, one for each package that

@@ -7912,3 +7912,93 @@ fn test_cli_check_proves_what_an_implementation_obliges_once() {
         }
     }
 }
+
+/// A constant of the checked package that depends on parameters supplied at a
+/// use is evaluated, and judged, at each use; one that its own declaration
+/// check completes is judged at the declaration, once. A constant that nothing
+/// evaluates is judged nowhere.
+#[test]
+fn test_cli_check_judges_a_generic_constant_of_the_checked_package_where_it_is_evaluated() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\npub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    // (name, source, denials without the permission)
+    let programs: &[(&str, &str, usize)] = &[
+        (
+            "inherent_parameter_read",
+            "pub struct W<const N: usize> {}\n\
+             impl<const N: usize> W<N> { pub const C: usize = N + u::peek() }\n\
+             pub fn g() -> usize { W<1>::C }\n",
+            1,
+        ),
+        (
+            "trait_impl_parameter_read",
+            "pub trait Tr { const C: usize }\n\
+             pub struct W<const N: usize> {}\n\
+             impl<const N: usize> Tr for W<N> { const C: usize = N + u::peek() }\n\
+             pub fn g() -> usize { <W<1> as Tr>::C }\n",
+            1,
+        ),
+        (
+            "g1_closed_in_a_generic_impl",
+            "pub struct W<const N: usize> {}\n\
+             impl<const N: usize> W<N> { pub const C: usize = u::peek() }\n\
+             pub fn g() -> usize { W<1>::C }\n",
+            1,
+        ),
+        (
+            "g2_parameter_read_never_evaluated",
+            "pub struct W<const N: usize> {}\n\
+             impl<const N: usize> W<N> { pub const C: usize = N + u::peek() }\n\
+             pub fn g() -> usize { 0 }\n",
+            0,
+        ),
+        (
+            "g3_trait_default_reading_self",
+            "pub trait Tr {\n    const K: usize\n    const C: usize = Self::K + u::peek()\n}\n\
+             pub struct S {}\n\
+             impl Tr for S { const K: usize = 1 }\n\
+             pub fn g() -> usize { <S as Tr>::C }\n",
+            1,
+        ),
+        (
+            "g4_alias_used_twice",
+            "type A = [u8; u::peek()]\npub fn f(_ x: A) {}\npub fn g(_ x: A) {}\n",
+            1,
+        ),
+    ];
+    for (name, src, denials) in programs {
+        for granted in [false, true] {
+            let app = format!("{name}{}", if granted { "_granted" } else { "" });
+            let permission = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{app}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{app}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\"{permission} }}\n"
+                ),
+            );
+            write_file(&format!("{app}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&app), 90)
+                .unwrap_or_else(|| panic!("{app}: checking did not finish within 90 s"));
+            let found = out.matches("error[16-0015]").count();
+            if granted || *denials == 0 {
+                assert_eq!(rc, 0, "{app}: expected acceptance:\n{out}");
+                assert_eq!(found, 0, "{app}: no denial:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{app}: expected a trust error:\n{out}");
+                assert_eq!(found, *denials, "{app}: denials:\n{out}");
+            }
+        }
+    }
+}
