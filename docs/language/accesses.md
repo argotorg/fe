@@ -446,9 +446,23 @@ it is relied on or evaluated, as its `unsafe` blocks do where they run. An
 `unsafe impl` or constant that nothing relies on or evaluates needs no trust.
 Code that can run when the program runs is judged by the calls written in
 it, whether or not anything calls it. Code that runs only at compile time, such
-as a constant's value, an array length or a generic default, is judged at the
-place that evaluates it, by what its evaluation ran: an unused unsafe path does
-not cost a grant. One present deviation is a known over-refusal: what an entered function or
+as a constant's value, an array length or a generic default, is judged by what
+the compiler evaluates while it checks the package, at the place that evaluates
+it: an unused unsafe path does not cost a grant. That includes the closed
+parts of an expression that the compiler computes while it simplifies types,
+even when the expression around them waits on a generic parameter:
+`[u8; N + u::peek()]` runs `u::peek()` whenever the compiler simplifies that
+type, whether or not anything gives `N` a value, and the call is judged there.
+Inside such an expression the simplifier also computes a call in an arm that
+the conditional does not select (`N + sel(false)`, where `sel` calls unsafe code
+only for `true`), so that program is refused although the closed form
+`sel(false)` is not. It excludes declarations that the compiler never
+evaluates: an unused generic alias `type A<const N: usize> = [u8; N + u::peek()]`
+is accepted, because the compiler does not simplify its type where it is
+declared. So the verdict for such programs follows how eagerly the compiler
+simplifies types, and not only what a program means. A rule independent of
+that, judging every closed call written in a type-level expression where it is
+written, is a possible later language decision. One present deviation is a known over-refusal: what an entered function or
 constant writes counts even in a branch that evaluation does not take. That is
 the `unsafe impl`s behind a bounded type or a projection written there, and the
 declarations of the implementation that a read of a trait constant selects (a
@@ -461,10 +475,14 @@ does not depend on generic parameters is evaluated when its declaration is
 checked, and is judged there even if nothing reads it. A constant that depends
 on generic parameters (an associated constant that reads a parameter of its
 impl or trait, a trait default that reads `Self`, an array length in a generic
-function, a generic alias or default) is evaluated at each use that gives the
-parameters values, and is judged there. One that nothing uses is not evaluated
-for the build and is not judged, even if its body calls unsafe code for every
-value of the parameter. A constant of another package is judged at each use in
+function, a generic alias or default) is judged for the closed parts that its
+declaration's check computes, even if nothing reads it: `u::peek() + N` runs
+the call before it waits on `N` and is judged at the declaration, and
+`N + u::peek()` waits on `N` first and runs nothing there. It is also evaluated
+at each use that gives the parameters values, and is judged there for the rest.
+One that nothing uses and whose declaration computes nothing unsafe is not
+judged, even if its body calls unsafe code for every value of the parameter. A
+constant of another package is judged at each use in
 the checked package. Only the embedded `core` and `std` are
 trusted without `allow_unsafe = true`, and a checked workspace member trusts
 same-workspace dependencies and dependencies reachable through
