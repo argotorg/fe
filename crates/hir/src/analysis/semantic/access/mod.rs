@@ -651,13 +651,21 @@ fn collect_semantic_access_with_blocked<'db>(
         // runs: what they used is judged here, at the place that names them.
         if let Some(trust) = trust.as_ref().filter(|_| !compile_time) {
             for &(origin, evidence, constant_ingot) in instance_ctfe_evidence(db, instance) {
-                // What the checked package's own declarations complete is judged
-                // where it is declared.
-                if constant_ingot.is_some_and(|declared| {
-                    declared
-                        .judged_evidence(db, top_mod.ingot(db), evidence)
-                        .is_some()
-                }) {
+                // The only place where ownership of evidence is decided. Report
+                // law: a denial for an author may be left out only when another
+                // denial for that author is emitted for this package. So the
+                // authors that the checked package's own check of the declaration
+                // already answered for are taken out of the use's evidence, by
+                // comparing the two; what the declaration could not have judged,
+                // the proofs that select an implementation for the use's own
+                // arguments, stays and is reported at the use.
+                let evidence = match constant_ingot
+                    .and_then(|declared| declared.judged_evidence(db, top_mod.ingot(db), evidence))
+                {
+                    Some(owned) => evidence.without_authors(db, owned),
+                    None => evidence,
+                };
+                if evidence.is_empty() {
                     continue;
                 }
                 // A constant that the checked package wrote is reported where it
