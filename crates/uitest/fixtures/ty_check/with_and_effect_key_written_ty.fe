@@ -1,0 +1,111 @@
+mod hidden {
+    struct Priv {}
+    trait PrivTr {}
+    pub fn mk() -> Priv {
+        Priv {}
+    }
+}
+
+struct Box<T> {}
+struct S {}
+trait MyTrait<T> {
+    type Out
+}
+impl MyTrait<u8> for S {
+    type Out = u8
+}
+
+// `with` keys: invalid type args, private types, private traits, invalid trait args.
+fn with_invalid_arg() {
+    let x: Box<u8> = Box {}
+    with (Box<String<32>> = x) {}
+}
+
+fn with_private_type_matched() {
+    let x = hidden::mk()
+    with (hidden::Priv = x) {}
+}
+
+fn with_private_type_mismatched() {
+    let x: u8 = 0
+    with (hidden::Priv = x) {}
+}
+
+fn with_private_type_arg() {
+    let x = hidden::mk()
+    let b: Box<u8> = Box {}
+    let _ = x
+    with (Box<hidden::Priv> = b) {}
+}
+
+fn with_private_trait() {
+    let s = S {}
+    with (hidden::PrivTr = s) {}
+}
+
+fn with_trait_invalid_arg() {
+    let s = S {}
+    with (MyTrait<String<32>> = s) {}
+}
+
+fn with_trait_invalid_assoc_binding() {
+    let s = S {}
+    with (MyTrait<u8, Out = String<32>> = s) {}
+}
+
+// `uses` effect keys: functions, contracts, and `impl Trait` effect rows.
+fn uses_private_type() uses (e: hidden::Priv) {}
+fn uses_private_trait() uses (e: hidden::PrivTr) {}
+fn uses_tuple_with_private_type() uses (e: (hidden::Priv, u8)) {}
+fn uses_invalid_type_arg() uses (e: Box<String<32>>) {}
+fn uses_invalid_trait_arg() uses (e: MyTrait<String<32>>) {}
+
+contract ContractPrivEffect uses (e: hidden::Priv) {
+    init() {}
+}
+
+trait Row {
+    uses E
+    fn run() uses E
+}
+
+impl Row for S {
+    uses E = (a: hidden::Priv,)
+    fn run() uses E {}
+}
+
+// Valid explicit keys. The omitted argument exercises the existing matching diagnostic.
+fn valid_with_keys() {
+    let b: Box<u8> = Box {}
+    let s = S {}
+    with (Box<u8> = b) {}
+    with (Box = b) {}
+    with (MyTrait<u8> = s) {}
+}
+
+fn valid_uses_keys() uses (a: Box<u8>, b: MyTrait<u8>) {}
+
+fn unresolved_with_key() {
+    let value: Box<u8> = Box {}
+    with (Missing = value) {}
+}
+
+fn unresolved_uses_key() uses (key: Missing) {}
+
+fn unresolved_with_key_argument() {
+    let value: Box<u8> = Box {}
+    with (Missing<String<32>> = value) {}
+}
+
+fn unresolved_uses_key_argument() uses (key: Missing<String<32>>) {}
+
+trait KindEffect<F: * -> *> {
+    type Out: * -> *
+}
+
+trait TwoKindArgs<F: * -> *, G: * -> *> {}
+
+fn invalid_positional_and_associated() uses (e: KindEffect<String, Out = String>) {}
+fn invalid_positional_only() uses (e: KindEffect<String, Out = Box>) {}
+fn invalid_associated_only() uses (e: KindEffect<Box, Out = String>) {}
+fn two_invalid_positional_args() uses (e: TwoKindArgs<String, u8>) {}

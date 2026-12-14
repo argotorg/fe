@@ -84,7 +84,10 @@ use crate::analysis::ty::{
         BorrowKind, ClosureDef, ClosureTy, MAX_INLINE_STRING_BYTES, PrimTy, TyBase, TyData,
         TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
     },
-    ty_error::{diag_from_invalid_cause, first_invalid_ty_cause, generic_arg_list_diags},
+    ty_error::{
+        WrittenPath, diag_from_invalid_cause, first_invalid_ty_cause, generic_arg_list_diags,
+        written_path_diags,
+    },
     unify::UnificationTable,
 };
 use crate::analysis::{
@@ -567,7 +570,7 @@ impl<'db> TyChecker<'db> {
             Expr::Assign(..) => self.check_assign(expr, expr_data),
             Expr::AugAssign(..) => self.check_aug_assign(expr, expr_data),
             Expr::With(bindings, body) => {
-                self.check_with(bindings, *body, expected, result_discarded)
+                self.check_with(expr, bindings, *body, expected, result_discarded)
             }
         };
         self.env.leave_expr();
@@ -1062,7 +1065,7 @@ impl<'db> TyChecker<'db> {
     ) -> Shape<'db> {
         let db = self.db;
         let annotation = param.ty.to_opt();
-        let (mode, payload) = match annotation.map(|ty| ty.data(db)) {
+        let (mode, payload, payload_span) = match annotation.map(|ty| ty.data(db)) {
             Some(TypeKind::Mode(mode, payload)) => (
                 Some(match mode {
                     TypeMode::Own => FuncParamMode::Own,
@@ -1083,8 +1086,9 @@ impl<'db> TyChecker<'db> {
                     }
                 }),
                 payload.to_opt(),
+                span.clone().into_mode_type().inner(),
             ),
-            _ => (None, annotation),
+            _ => (None, annotation, span.clone()),
         };
         let param_mode = mode
             .or_else(|| expected.and_then(Shape::param_mode))
@@ -1125,7 +1129,7 @@ impl<'db> TyChecker<'db> {
                 opaque.map_tys(self.db, &mut |ty| self.normalize_ty(ty))
             }
             Some(ty) => {
-                let lowered = self.lower_ty(ty, span.clone());
+                let lowered = self.lower_ty(ty, payload_span);
                 match expected {
                     // A mode-free annotation constrains a product's type and
                     // keeps its parts' modes.
@@ -1365,6 +1369,7 @@ impl<'db> TyChecker<'db> {
     fn check_try(&mut self, expr: ExprId, inner: ExprId) -> ExprProp<'db> {
         let prop = self.check_expr_unknown(inner);
         let ty = prop.ty.fold_with(self.db, &mut self.table);
+        let ty = self.normalize_ty(ty);
         if ty.has_invalid(self.db) {
             return ExprProp::invalid(self.db);
         }
@@ -1376,7 +1381,8 @@ impl<'db> TyChecker<'db> {
             });
             return ExprProp::invalid(self.db);
         };
-        let ret = self.expected.fold_with(self.db, &mut self.table);
+        let ret_expected = self.expected.fold_with(self.db, &mut self.table);
+        let ret = self.normalize_ty(ret_expected);
         let carries_exit = sum_kind(self.db, scope, ret) == Some(kind)
             && (kind == SumKind::Option
                 || self
@@ -1388,7 +1394,7 @@ impl<'db> TyChecker<'db> {
                 self.push_diag(BodyDiag::TryReturnMismatch {
                     primary: expr.span(self.body()).into(),
                     operand: ty,
-                    ret,
+                    ret: ret_expected,
                 });
             }
             return ExprProp::invalid(self.db);
@@ -2059,6 +2065,7 @@ impl<'db> TyChecker<'db> {
 
     fn check_with(
         &mut self,
+        expr: ExprId,
         bindings: &[WithBinding<'db>],
         body_expr: ExprId,
         expected: TyId<'db>,
@@ -2068,7 +2075,8 @@ impl<'db> TyChecker<'db> {
         // The keys this `with` provides, each with its binding's span.
         let mut keyed: Vec<(StoredEffectKey<'db>, DynLazySpan<'db>)> = Vec::new();
 
-        for binding in bindings {
+        let params = expr.span(self.body()).into_with_expr().params();
+        for (idx, binding) in bindings.iter().enumerate() {
             let value_prop = self.check_expr_unknown(binding.value);
             // A provider confers authority over its place for the body; it
             // opens no access.
@@ -2090,6 +2098,15 @@ impl<'db> TyChecker<'db> {
             match binding.key_path {
                 Some(key_path) => {
                     if let Some(key_path) = key_path.to_opt() {
+                        let diags = written_path_diags(
+                            self.db,
+                            key_path,
+                            params.clone().param(idx).path(),
+                            self.env.scope(),
+                            self.env.assumptions(),
+                            WrittenPath::EffectKey,
+                        );
+                        self.diags.extend(diags.into_iter().map(FuncBodyDiag::Ty));
                         let folded_provider_ty = self.table.fold_ty(self.db, provided.ty);
                         match self.validate_keyed_with(
                             key_path,

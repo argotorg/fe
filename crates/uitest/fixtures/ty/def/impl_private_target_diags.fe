@@ -1,0 +1,128 @@
+mod m {
+    struct Priv {}
+    trait PrivTr {}
+    trait PrivGrow {
+        type Next
+    }
+    impl<T> PrivGrow for T
+    where
+        super::GrowWrap<T>: PrivGrow,
+    {
+        type Next = <super::GrowWrap<T> as PrivGrow>::Next
+    }
+    type PrivNorm = <super::GrowSeed as super::Grow>::Next
+}
+
+struct NotConstTy {}
+struct Box<T> {
+    pub x: T,
+}
+
+trait Marker {}
+trait Hkt
+where
+    Self: * -> *,
+{
+}
+trait NeedMethod {
+    fn req(self) -> u8
+}
+trait HasAssoc {
+    type Out
+}
+
+fn fn_item() {}
+
+// Trait impls on a private target still report header, conformance, associated
+// item, and coherence diagnostics alongside the visibility error.
+impl<const N: NotConstTy> Marker for m::Priv {}
+impl UnknownTr for m::Priv {}
+impl m::PrivTr for m::Priv {}
+impl Hkt for m::Priv {}
+impl NeedMethod for m::Priv {}
+impl HasAssoc for m::Priv {
+    type Out = String<32>
+}
+impl NeedMethod for Box<m::Priv> {}
+impl<const N: NotConstTy> Marker for Box<m::Priv> {}
+
+// Duplicate trait impls on a private target still report conflict.
+impl Marker for m::Priv {}
+
+// Inherent impl on a disallowed target containing a private type still reports
+// both visibility and inherent-impl admissibility.
+impl (m::Priv, u8) {}
+
+// Controls: a function item (top-level, nested, or dropped by an alias) or
+// invalid target stops before target-dependent impl errors.
+trait NeedBound {}
+struct Bounded<T: NeedBound> {
+    pub x: T,
+}
+type DropFn<T> = u8
+
+impl Marker for fn_item {}
+impl fn_item {}
+impl NeedMethod for Box<fn_item> {}
+impl (fn_item, u8) {}
+impl Marker for Bounded<fn_item> {}
+impl Bounded<fn_item> {}
+impl NeedMethod for DropFn<fn_item> {}
+impl DropFn<fn_item> {}
+impl NeedMethod for String<32> {}
+impl String<32> {}
+
+// Control: a nested normalization-limit projection stops after `3-0058`
+// without emitting follow-on `6-0002` or `6-0011`.
+struct GrowSeed {}
+struct GrowWrap<T> {
+    pub x: T,
+}
+trait Grow {
+    type Next
+}
+impl<T> Grow for T
+where
+    GrowWrap<T>: Grow,
+{
+    type Next = <GrowWrap<T> as Grow>::Next
+}
+type NormLimit = <GrowSeed as Grow>::Next
+
+impl NeedMethod for (NormLimit, u8) {}
+impl (NormLimit, u8) {}
+
+// Nested normalization-limit projections involving a private type, trait, or
+// alias still report both `2-0003` and `3-0058` and stop before follow-on
+// `6-0002`, `6-0011`, or `5-0001`.
+impl NeedMethod for (<m::Priv as Grow>::Next, u8) {}
+impl (<m::Priv as Grow>::Next, u8) {}
+impl NeedMethod for (m::PrivNorm, u8) {}
+impl (m::PrivNorm, u8) {}
+impl NeedMethod for (<GrowSeed as m::PrivGrow>::Next, u8) {}
+impl (<GrowSeed as m::PrivGrow>::Next, u8) {}
+impl NeedMethod for Box<<m::Priv as Grow>::Next> {}
+impl NeedMethod for DropFn<<m::Priv as Grow>::Next> {}
+impl DropFn<<m::Priv as Grow>::Next> {}
+trait NormConflict {}
+impl NormConflict for NeedAliasLocal<<GrowSeed as Grow>::Next> {}
+impl NormConflict for NeedAliasLocal<<m::Priv as Grow>::Next> {}
+
+// Bounded type aliases with a private argument failing its bound still report
+// both `2-0003` and `6-0003` and stop before follow-on `6-0002` / `6-0011`.
+struct LocalHost {}
+type NeedAliasLocal<T: NeedBound> = LocalHost
+type NeedAliasU8<T: NeedBound> = u8
+
+impl NeedMethod for NeedAliasLocal<m::Priv> {}
+impl NeedAliasLocal<m::Priv> {}
+impl NeedAliasU8<m::Priv> {}
+
+// Ill-formed bounded alias with a private argument does not conflict with a
+// valid impl of its expanded type, and a nested bounded nominal type keeps its
+// `6-0003` span on the inner bounded type.
+trait LocalMarker {}
+impl LocalMarker for NeedAliasLocal<m::Priv> {}
+impl LocalMarker for LocalHost {}
+impl NeedMethod for Box<Bounded<m::Priv>> {}
+impl Box<Bounded<m::Priv>> {}

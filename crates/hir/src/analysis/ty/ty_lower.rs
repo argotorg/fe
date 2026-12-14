@@ -13,7 +13,7 @@ use super::{
         ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext,
         UnevaluatedConstPolicy, const_ty_from_sem_const,
     },
-    generic_defaults::DefaultApplication,
+    generic_defaults::{DefaultApplication, GenericArgError},
     normalize::normalize_ty,
     provider::AddressSpace,
     shape::lower_shape_list,
@@ -847,7 +847,7 @@ impl<'db> TyAlias<'db> {
                 args,
                 DefaultApplication::StructuralMetadata(lowering_cx),
             )
-            .map_err(|error| error.cause)
+            .map_err(GenericArgError::into_application_cause)
             .and_then(|mut args| {
                 let n_given_args = args.len();
                 for &param in &self.params(db)[n_given_args..expected] {

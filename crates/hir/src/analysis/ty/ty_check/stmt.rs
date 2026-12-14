@@ -926,11 +926,17 @@ impl<'db> TyChecker<'db> {
             (None, None, TyId::unit(self.db), false)
         };
 
+        // Both sides may contain projections (or bound type variables pointing
+        // to projections), which `equate_ty` already normalizes for the tail
+        // expression.
+        let returned_ty_norm = self.normalize_ty(returned_ty);
+        let expected = self.expected.fold_with(self.db, &mut self.table);
+        let expected = self.normalize_ty(expected);
         let ret_ty_ok = !had_child_err
-            && !returned_ty.has_invalid(self.db)
-            && self.table.unify(returned_ty, self.expected).is_ok();
+            && !returned_ty_norm.has_invalid(self.db)
+            && self.table.unify(returned_ty_norm, expected).is_ok();
 
-        if !had_child_err && !returned_ty.has_invalid(self.db) && !ret_ty_ok {
+        if !had_child_err && !returned_ty_norm.has_invalid(self.db) && !ret_ty_ok {
             let func = self.env.func();
             let span = stmt.span(self.env.body());
             let diag = BodyDiag::ReturnedTypeMismatch {

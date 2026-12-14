@@ -1025,10 +1025,9 @@ impl<'db> ImplTrait<'db> {
         // The `-> R` of a callable trait's sugar,
         // `impl FnMut(u256) -> u256 for F`, is the implementation's
         // `type Out = R`, not a binding of the trait.
+        let callable_shape = ast.trait_ref().and_then(|trait_ref| trait_ref.fn_shape());
         let mut out_types = vec![];
-        if ast
-            .trait_ref()
-            .is_some_and(|trait_ref| trait_ref.fn_shape().is_some())
+        if callable_shape.is_some()
             && let Partial::Present(lowered) = trait_ref
             && let Partial::Present(path) = lowered.path(ctxt.db())
             && let Partial::Present(ident) = path.ident(ctxt.db())
@@ -1104,6 +1103,13 @@ impl<'db> ImplTrait<'db> {
             }
         }
 
+        let callable_output_conflicts = callable_shape
+            .is_some_and(|shape| shape.ret_ty().is_some())
+            && out_types.iter().any(|output| {
+                types
+                    .iter()
+                    .any(|defined| !defined.is_shape && defined.name == output.name)
+            });
         out_types.retain(|out_type: &AssocTyDef| {
             !types.iter().any(|defined| defined.name == out_type.name)
         });
@@ -1117,6 +1123,7 @@ impl<'db> ImplTrait<'db> {
             generic_params,
             where_clause,
             types,
+            callable_output_conflicts,
             consts,
             rows,
             ast.unsafe_kw().is_some(),

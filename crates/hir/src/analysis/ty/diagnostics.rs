@@ -1769,6 +1769,13 @@ pub enum TraitLowerDiag<'db> {
         span: DynLazySpan<'db>,
         name: IdentId<'db>,
     },
+    /// A member name declared more than once within the same `trait` or
+    /// `impl Trait` block.
+    DuplicateMember {
+        primary: DynLazySpan<'db>,
+        conflict_with: DynLazySpan<'db>,
+        name: IdentId<'db>,
+    },
 }
 
 impl TraitLowerDiag<'_> {
@@ -1781,6 +1788,7 @@ impl TraitLowerDiag<'_> {
             Self::UnsafeLocalBoundBlanketImpl(_) => 4,
             Self::AccessItemDefault { .. } => 5,
             Self::ImplHeaderAssocTypeBinding { .. } => 6,
+            Self::DuplicateMember { .. } => 7,
         }
     }
 }

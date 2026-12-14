@@ -1,0 +1,25 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/hkt_assoc_const_unsat.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ hkt_assoc_const_unsat.fe:25:5
+   │
+25 │     <Single as Sized1>::SIZE
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^ `Single` doesn't implement `Sized1`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ hkt_assoc_const_unsat.fe:29:5
+   │
+29 │     <G as Sized1>::SIZE
+   │     ^^^^^^^^^^^^^^^^^^^ `G` doesn't implement `Sized1`
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ hkt_assoc_const_unsat.fe:21:5
+   │
+18 │ fn check<H: * -> * + Sized1, const M: usize>() where { <H as Sized1>::SIZE == M } {}
+   │                                                      ---------------------------- required by this predicate
+   ·
+21 │     check<Pair, 3>()
+   │     ^^^^^^^^^^^^^^^^ condition evaluated to `false`

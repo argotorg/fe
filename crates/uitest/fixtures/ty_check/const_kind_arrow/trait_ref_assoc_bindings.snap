@@ -16,6 +16,18 @@ error[3-0001]: invalid type argument kind
    │                                         ^^ expected `(* -> *)` kind, but `u8` has `*` kind
 
 error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:24:21
+   │
+24 │     with (Fft<Out = String> = s) {
+   │                     ^^^^^^ expected `(* -> *)` kind, but `String` has `const usize -> *` kind: `String` takes a const of type `usize` where a type is expected
+
+error[3-0001]: invalid type argument kind
+   ┌─ trait_ref_assoc_bindings.fe:30:21
+   │
+30 │     with (Fft<Out = u8> = s) {
+   │                     ^^ expected `(* -> *)` kind, but `u8` has `*` kind
+
+error[3-0001]: invalid type argument kind
    ┌─ trait_ref_assoc_bindings.fe:41:28
    │
 41 │     uses E = (e: Fft<Out = String>)
