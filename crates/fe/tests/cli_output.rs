@@ -9157,3 +9157,341 @@ fn test_cli_check_judges_an_empty_unsafe_block_that_evaluation_runs() {
         }
     }
 }
+
+/// The package `u` of the programs that follow: a constant function whose body
+/// has an `unsafe` block, and no grant.
+fn write_unsafe_peek_package(root: &Path) {
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    write("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\npub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+}
+
+/// Writes a package `name` with the source `lib` that depends on `u`, with or
+/// without the permission.
+fn write_package_using_u(root: &Path, name: &str, lib: &str, granted: bool) {
+    let allow = if granted { ", allow_unsafe = true" } else { "" };
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    write(
+        &format!("{name}/fe.toml"),
+        &format!(
+            "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\"{allow} }}\n"
+        ),
+    );
+    write(&format!("{name}/src/lib.fe"), lib);
+}
+
+/// An evaluation that the check of the package performs while it checks a
+/// declaration, and that runs the unsafe code of a dependency, is judged
+/// whether or not it ends in a value. In each program below the check of a
+/// generic item folds a call that does not mention the parameter (`u::peek()`),
+/// so it runs, and ends blocked on the parameter, or in a term. Nothing calls or
+/// instantiates the item. Each is refused once, naming `u`; with the permission
+/// each is accepted.
+#[test]
+fn test_cli_check_judges_an_evaluation_that_ends_without_a_value() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    let programs = [
+        (
+            "generic_fn_type",
+            "pub fn h<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + 4]\n a.len() }\n",
+        ),
+        (
+            "generic_fn_repeat_length",
+            "pub fn h<const N: usize>() -> usize { let a = [0 as u8; N + u::peek()]\n a.len() }\n",
+        ),
+        (
+            "generic_fn_operands_reversed",
+            "pub fn h<const N: usize>() -> usize { let a: [u8; u::peek() + N] = [0; 4 + N]\n a.len() }\n",
+        ),
+        (
+            "generic_struct_field",
+            "pub struct G<const N: usize> { pub d: [u8; N + u::peek()] }\n",
+        ),
+        (
+            "unread_trait_default_with_an_impl",
+            "pub trait Tr { const K: usize\n const C: usize = Self::K + u::peek() }\npub struct S {}\nimpl Tr for S { const K: usize = 1 }\n",
+        ),
+        (
+            "unread_inherent_const_call_first",
+            "pub struct W<const N: usize> {}\nimpl<const N: usize> W<N> { pub const C: usize = u::peek() + N }\n",
+        ),
+    ];
+    // Every program is run before the test fails, so one run shows them all.
+    let mut failures: Vec<String> = Vec::new();
+    for (name, lib) in programs {
+        write_package_using_u(root, name, lib, false);
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        if rc == 0 || out.matches("error[16-0015]").count() != 1 || !out.contains("`u`") {
+            failures.push(format!(
+                "{name}: expected exactly one denial naming `u` (rc {rc}):\n{out}"
+            ));
+        }
+
+        let granted = format!("{name}_yes");
+        write_package_using_u(root, &granted, lib, true);
+        let (out, rc) = run_fe_check_bounded(&root.join(&granted), 90)
+            .unwrap_or_else(|| panic!("{granted}: checking did not finish within 90 s"));
+        if rc != 0 {
+            failures.push(format!("{granted}: with the permission (rc {rc}):\n{out}"));
+        }
+    }
+
+    // A call in the same shape at two written places is refused at each of
+    // them, and at least once.
+    let name = "generic_fn_type_and_value";
+    write_package_using_u(
+        root,
+        name,
+        "fn h<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + u::peek()]\n a.len() }\n",
+        false,
+    );
+    let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+        .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+    if rc == 0 || !out.contains("error[16-0015]") || !out.contains("`u`") {
+        failures.push(format!(
+            "{name}: expected a denial naming `u` (rc {rc}):\n{out}"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+/// The same holds across the members of a workspace: member `r` declares the
+/// generic item and checking it runs `u::peek()`, whether or not another member
+/// calls the item and whichever member grants `u`.
+#[test]
+fn test_cli_check_judges_an_evaluation_that_a_workspace_member_checks_and_another_uses() {
+    for (name, b_grants, denials) in [
+        // `r` has no permission and `b` calls `r::h`: both are refused.
+        ("hw", false, 2usize),
+        // Only `b` has the permission: `r`'s own check still runs `u`.
+        ("hw_bgrant", true, 1usize),
+    ] {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path();
+        write_unsafe_peek_package(root);
+        let write = |rel: &str, contents: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, contents).expect("write file");
+        };
+        let allow = if b_grants {
+            ", allow_unsafe = true"
+        } else {
+            ""
+        };
+        write(
+            &format!("{name}/fe.toml"),
+            &format!(
+                "[workspace]\nname = \"{name}\"\nversion = \"0.1.0\"\nmembers = [\"r\", \"b\"]\n"
+            ),
+        );
+        write(
+            &format!("{name}/r/fe.toml"),
+            "[ingot]\nname = \"r\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../../u\" }\n",
+        );
+        write(
+            &format!("{name}/r/src/lib.fe"),
+            "pub fn h<const N: usize>() -> usize { let a: [u8; N + u::peek()] = [0; N + 4]\n a.len() }\npub struct G<const N: usize> { pub d: [u8; N + u::peek()] }\n",
+        );
+        write(
+            &format!("{name}/b/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"b\"\nversion = \"0.1.0\"\n[dependencies]\nr = {{ path = \"../r\" }}\nu = {{ path = \"../../u\"{allow} }}\n"
+            ),
+        );
+        write(
+            &format!("{name}/b/src/lib.fe"),
+            "pub fn g() -> usize { r::h<1>() }\n",
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        assert_ne!(rc, 0, "{name}: expected denials:\n{out}");
+        assert_eq!(
+            out.matches("error[16-0015]").count(),
+            denials,
+            "{name}: expected {denials} denial(s):\n{out}"
+        );
+    }
+}
+
+/// Where the check performs no evaluation that runs the dependency's unsafe
+/// code, nothing is judged: each program below declares a generic item whose
+/// written type or default calls `u::peek()` after the parameter, and no
+/// evaluation happens until the item is used. Accepted, with and without the
+/// permission.
+#[test]
+fn test_cli_check_does_not_judge_an_evaluation_that_nothing_runs() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    let programs = [
+        (
+            "alias",
+            "pub type GA<const N: usize> = [u8; N + u::peek()]\n",
+        ),
+        (
+            "default",
+            "pub struct D<const N: usize, const M: usize = { N + u::peek() }> {}\n",
+        ),
+        (
+            "fn_signature",
+            "pub fn h<const N: usize>(_ a: [u8; N + u::peek()]) {}\n",
+        ),
+        (
+            "impl_header",
+            "pub struct B<const N: usize> {}\npub trait Tr {}\nimpl<const N: usize> Tr for B<{ N + u::peek() }> {}\n",
+        ),
+        (
+            "inherent_const",
+            "pub struct W<const N: usize> {}\nimpl<const N: usize> W<N> { pub const C: usize = N + u::peek() }\n",
+        ),
+        (
+            "trait_const_default",
+            "pub trait Tr<const N: usize> { const C: usize = N + u::peek() }\n",
+        ),
+        (
+            "where_predicate",
+            "pub fn g<const N: usize>() -> usize where N < u::peek() { N }\n",
+        ),
+        (
+            "trait_default_without_an_impl",
+            "pub trait Tr { const K: usize\n const C: usize = Self::K + u::peek() }\n",
+        ),
+    ];
+    for (name, lib) in programs {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            write_package_using_u(root, &dir, lib, granted);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            assert_eq!(rc, 0, "{dir}: expected acceptance:\n{out}");
+        }
+    }
+}
+
+/// A package `sl` whose `sel` calls `u::peek()` only in the arm that a `true`
+/// argument takes, with `u` as its dependency.
+fn write_selecting_package(root: &Path) {
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    write(
+        "sl/fe.toml",
+        "[ingot]\nname = \"sl\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write(
+        "sl/src/lib.fe",
+        "pub const fn sel(_ b: bool) -> usize { if b { u::peek() } else { 3 } }\n",
+    );
+}
+
+/// Inside a generic expression the compiler computes the closed call
+/// `sl::sel(false)` with the arm it does not take, so `u::peek()` runs while the
+/// package is checked, and is refused. The closed form of the same call
+/// (`[u8; sl::sel(false)]`) and a package that only depends on `sl` run
+/// nothing and are accepted. This is a known refusal of code the compiler ran,
+/// not a promise that a branch not taken is never judged.
+#[test]
+fn test_cli_check_refuses_an_arm_that_the_compiler_computes_inside_a_generic_expression() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_selecting_package(root);
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    for (name, lib, refused) in [
+        (
+            "untaken_in_generic",
+            "pub fn h<const N: usize>() -> usize { let a: [u8; N + sl::sel(false)] = [0; N + 3]\n a.len() }\n",
+            true,
+        ),
+        (
+            "untaken_closed",
+            "pub fn h() -> usize { let a: [u8; sl::sel(false)] = [0; 3]\n a.len() }\n",
+            false,
+        ),
+        ("only_depends", "pub fn g() -> usize { 0 }\n", false),
+    ] {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            // `sl` is trusted by the checked package; `u` is not, unless granted.
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\nsl = {{ path = \"../sl\", allow_unsafe = true }}\nu = {{ path = \"../u\"{allow} }}\n"
+                ),
+            );
+            write(&format!("{dir}/src/lib.fe"), lib);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if refused && !granted {
+                assert_ne!(rc, 0, "{dir}: expected one denial naming `u`:\n{out}");
+                assert_eq!(
+                    out.matches("error[16-0015]").count(),
+                    1,
+                    "{dir}: expected exactly one denial:\n{out}"
+                );
+                assert!(
+                    out.contains("`u`"),
+                    "{dir}: expected a denial naming `u`:\n{out}"
+                );
+            } else {
+                assert_eq!(rc, 0, "{dir}: expected acceptance:\n{out}");
+            }
+        }
+    }
+}
+
+/// A failed evaluation is judged like any other, and its ordinary error is
+/// reported with and without the permission.
+#[test]
+fn test_cli_check_reports_the_ordinary_error_of_a_failed_evaluation_with_and_without_the_permission()
+ {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    for granted in [false, true] {
+        let name = if granted { "failed_yes" } else { "failed" };
+        write_package_using_u(
+            root,
+            name,
+            "const fn bad() -> usize { let a: usize = u::peek()\n let z: usize = 0\n a / z }\npub fn h<const N: usize>() -> usize { let a: [u8; N + bad()] = [0; N + 4]\n a.len() }\n",
+            granted,
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        assert_ne!(rc, 0, "{name}: expected an error:\n{out}");
+        assert!(
+            out.contains("error[8-0000]: type mismatch"),
+            "{name}: expected the ordinary error:\n{out}"
+        );
+    }
+}
