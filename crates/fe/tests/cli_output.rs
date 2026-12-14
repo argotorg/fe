@@ -9102,3 +9102,51 @@ fn test_cli_check_names_the_alias_the_voucher_uses_for_a_transitive_package() {
         "the voucher is not named with another package's alias:\n{out}"
     );
 }
+
+/// An empty `unsafe` block that evaluation runs counts as running the block, as
+/// at run time.
+#[test]
+fn test_cli_check_judges_an_empty_unsafe_block_that_evaluation_runs() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "pub const fn g() -> usize {\n    unsafe { }\n    5\n}\n",
+    );
+    for granted in [false, true] {
+        let dir = if granted { "app_yes" } else { "app" };
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\nmid = {{ path = \"../mid\"{allow} }}\n"
+            ),
+        );
+        write_file(
+            &format!("{dir}/src/lib.fe"),
+            "pub const X: usize = mid::g()\npub fn f() -> usize { X }\n",
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(dir), 90)
+            .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+        if granted {
+            assert_eq!(rc, 0, "{dir}: with the permission:\n{out}");
+        } else {
+            assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+            assert!(
+                out.contains("error[16-0015]") && out.contains("`mid`"),
+                "{dir}: expected a denial naming `mid`:\n{out}"
+            );
+        }
+    }
+}

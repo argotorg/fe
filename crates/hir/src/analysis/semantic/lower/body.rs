@@ -2866,7 +2866,17 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// yield, a block ending in a statement, yields `()` within its scope.
     fn lower_block_expr(&mut self, expr: ExprId, stmts: &[StmtId]) -> SValueId {
         self.push_drop_scope(true);
-        let value = self.lower_block_stmts(stmts);
+        // An empty block yields `()` at the block itself, so that running an
+        // empty `unsafe` block is running that block.
+        let value = if stmts.is_empty() {
+            self.emit_expr_with_origin(
+                SemOrigin::Expr(expr),
+                TyId::unit(self.db),
+                SExpr::Const(SConst::from_trusted_source(self.db, unit_const(self.db))),
+            )
+        } else {
+            self.lower_block_stmts(stmts)
+        };
         if self.typed_body.yield_shape(expr).is_some() && !self.is_terminated(self.current) {
             self.yield_unit(expr);
         }
