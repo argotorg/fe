@@ -1854,8 +1854,14 @@ pub(crate) fn check_declared_type_requirements<'db>(
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(super) enum WrittenEntry<'db> {
     /// Anonymous constants written in a type or trait reference, each with
-    /// the type its position checks it against.
-    ConstBodies(Vec<(Body<'db>, TyId<'db>)>, Option<ItemMember>),
+    /// the type its position checks it against, and where they are written:
+    /// the written type that carries them, unless they are written in a trait
+    /// reference.
+    ConstBodies(
+        Vec<(Body<'db>, TyId<'db>)>,
+        Option<ItemMember>,
+        Option<DynLazySpan<'db>>,
+    ),
     /// A written type, listed after the types nested in it.
     Type(WrittenType<'db>),
     /// A projection a qualified path names in a body's expression or
@@ -2132,7 +2138,9 @@ pub(crate) fn written_type_consts<'db>(
 }
 
 /// Where the constant `const_ty` is written in `item`: the written type that
-/// carries it, or the anonymous constant itself.
+/// carries it, or, in a trait reference, the anonymous constant itself. The
+/// type that carries an anonymous constant and the constant it lowers to are one
+/// written constant, so both are placed at that type.
 pub(crate) fn written_const_span<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
@@ -2152,11 +2160,13 @@ pub(crate) fn written_const_span<'db>(
             {
                 Some(written.span.clone())
             }
-            WrittenEntry::ConstBodies(bodies, _) => bodies.iter().find_map(|&(body, expected)| {
-                (TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None))
-                    == const_ty)
-                    .then(|| body.span().into())
-            }),
+            WrittenEntry::ConstBodies(bodies, _, span) => {
+                bodies.iter().find_map(|&(body, expected)| {
+                    (TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None))
+                        == const_ty)
+                        .then(|| span.clone().unwrap_or_else(|| body.span().into()))
+                })
+            }
             _ => None,
         })
 }
@@ -2229,7 +2239,7 @@ fn collect_written_consts<'db>(
     for entry in written_types(db, item) {
         // The constants written in a trait reference (an impl header's, a
         // bound's), which have no type of their own: the position gives it.
-        if let WrittenEntry::ConstBodies(bodies, member) = entry {
+        if let WrittenEntry::ConstBodies(bodies, member, _) = entry {
             if !members.keeps(*member) {
                 continue;
             }
@@ -2452,7 +2462,7 @@ fn collect_written<'db>(
                     trait_ref_const_args(self.db, path, scope, assumptions_at(self.db, scope));
                 if !bodies.is_empty() {
                     self.entries
-                        .push(WrittenEntry::ConstBodies(bodies, self.member));
+                        .push(WrittenEntry::ConstBodies(bodies, self.member, None));
                 }
             }
             walk_trait_ref(self, ctxt, trait_ref);
@@ -2594,8 +2604,11 @@ fn collect_written<'db>(
                 if self.default_depth == 0 {
                     let bodies = written_const_args(db, hir_ty, scope, assumptions);
                     if !bodies.is_empty() {
-                        self.entries
-                            .push(WrittenEntry::ConstBodies(bodies, self.member));
+                        self.entries.push(WrittenEntry::ConstBodies(
+                            bodies,
+                            self.member,
+                            span.clone(),
+                        ));
                     }
                 }
                 let (ty, requirements) =
@@ -2763,7 +2776,7 @@ fn written_type_check_query<'db>(
         let mut span = None;
         let member = match entry {
             WrittenEntry::Projection(_) => None,
-            WrittenEntry::ConstBodies(_, member) => *member,
+            WrittenEntry::ConstBodies(_, member, _) => *member,
             WrittenEntry::Type(written) => written.member,
         };
         // A use of an alias meets the bounds of its parameters, as a use of a
@@ -2771,7 +2784,7 @@ fn written_type_check_query<'db>(
         // once they hold.
         let report = match entry {
             WrittenEntry::Projection(_) => None,
-            WrittenEntry::ConstBodies(bodies, _) => {
+            WrittenEntry::ConstBodies(bodies, _, _) => {
                 for &(body, expected) in bodies {
                     let check = anon_const_position_check(db, body, expected);
                     diags.extend(check.diags);
