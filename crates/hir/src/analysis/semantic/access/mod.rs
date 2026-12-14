@@ -71,7 +71,7 @@ use self::trust::written_const_evidence;
 pub use self::trust::{TrustSite, UntrustedUnsafeUse};
 pub(crate) use self::trust::{
     const_selection_reliance, instance_ctfe_evidence, instance_impl_reliance,
-    instance_lowering_evidence, unsafe_entry_site,
+    instance_lowering_evidence, instance_selected_impl_evidence, unsafe_entry_site,
 };
 use self::{
     check::{access_components, drop_components},

@@ -346,6 +346,23 @@ pub(crate) fn instance_lowering_evidence<'db>(
     used.finish(db)
 }
 
+/// The unsafe code used by the evaluations that the declarations of the
+/// implementations selected for `instance` make (`selected_impl_declaration_entries`).
+/// Selecting an implementation for a value that evaluation computes reads them,
+/// so entering the instance during evaluation adds them. Evaluating them can
+/// reach the instance again; the cycle starts from nothing.
+#[salsa::tracked(returns(copy), cycle_initial = instance_lowering_evidence_cycle_initial)]
+pub(crate) fn instance_selected_impl_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    let mut used = EvidenceBuilder::default();
+    for (_, evidence) in selected_impl_declaration_entries(db, instance) {
+        used.union(db, evidence);
+    }
+    used.finish(db)
+}
+
 fn instance_impl_reliance_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
@@ -675,10 +692,8 @@ pub(crate) fn const_selection_reliance<'db>(
 /// The evaluations made by the constants written in the declarations of the
 /// implementations that `instance`'s proofs select (the header and associated
 /// types of the impl, and the trait's own): selecting an implementation reads
-/// them. This is read by the walk only. Evaluation does not add it when it
-/// enters an instance: lowering these types evaluates constants itself, so
-/// asking for them from inside an evaluation would make the evaluation wait on
-/// its own lowering.
+/// them. The walk reads it for the instances it visits, and evaluation for the
+/// instances it enters (`instance_selected_impl_evidence`).
 fn selected_impl_declaration_entries<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,

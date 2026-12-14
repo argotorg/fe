@@ -8218,3 +8218,79 @@ fn test_cli_check_judges_a_default_where_it_is_evaluated() {
         }
     }
 }
+
+/// A constant that a dependency's `const fn` computes by selecting an
+/// implementation whose header evaluates unsafe code of a third package relies
+/// on that package, though the dependency itself is trusted.
+#[test]
+fn test_cli_check_judges_the_header_of_an_implementation_that_evaluation_selects() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("l/fe.toml", "[ingot]\nname = \"l\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "l/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "mid/fe.toml",
+        "[ingot]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nl = { path = \"../l\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "pub trait Tr<const N: usize> { const V: usize }\n\
+         pub struct S {}\n\
+         impl Tr<{ l::peek() }> for S { const V: usize = 7 }\n\
+         pub const fn g() -> usize { <S as Tr<4>>::V }\n\
+         pub const fn h() -> usize { 3 }\n",
+    );
+    // (name, source, whether the application is refused without the permission)
+    for (name, src, refused) in [
+        (
+            "selected",
+            "pub const X: usize = mid::g()\npub fn f() -> [u8; X] { [0; 7] }\n",
+            true,
+        ),
+        (
+            "not_selected",
+            "pub const X: usize = mid::h()\npub fn f() -> [u8; X] { [0; 3] }\n",
+            false,
+        ),
+    ] {
+        for granted in [false, true] {
+            let dir = if granted {
+                format!("{name}_yes")
+            } else {
+                name.to_string()
+            };
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\n\
+                     mid = {{ path = \"../mid\", allow_unsafe = true }}\n\
+                     l = {{ path = \"../l\"{allow} }}\n"
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+            if refused && !granted {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert!(
+                    out.contains("error[16-0015]") && out.contains("unsafe code in `l`"),
+                    "{dir}: expected a denial naming `l`:\n{out}"
+                );
+            } else {
+                assert_eq!(rc, 0, "{dir}:\n{out}");
+            }
+        }
+    }
+}

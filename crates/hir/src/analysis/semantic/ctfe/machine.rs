@@ -27,7 +27,7 @@ use crate::{
             SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex,
             access::{
                 TrustSite, body_check, instance_impl_reliance, instance_lowering_evidence,
-                unsafe_entry_site,
+                instance_selected_impl_evidence, unsafe_entry_site,
             },
             array_const, bool_const, bytes_const,
             consts::instantiate_const_template,
@@ -1033,6 +1033,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         // Its typing and its written types evaluated constants too.
         let lowered = instance_lowering_evidence(self.db, instance);
         self.evidence.union(self.db, lowered);
+        // The implementations it selects read the constants that their
+        // declarations write.
+        let selected = instance_selected_impl_evidence(self.db, instance);
+        self.evidence.union(self.db, selected);
     }
 
     fn instance_for_key(&mut self, key: SemanticInstanceKey<'db>) -> SemanticInstance<'db> {
