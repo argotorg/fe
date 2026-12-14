@@ -2784,10 +2784,12 @@ trait TakeShape<shape S> {}
             "fn f(_ x: Fam<trait TakeShape<(ref String<32>, ref Opt)>>) {}",
             vec!["3-0000", "3-0033"],
         ),
+        // Visibility alone leaves the denoted type available for the enclosing kind check
+        // (see `has_non_visibility_written_ty_error`), so 3-0000 accompanies 2-0003.
         (
             "positional_shape_priv_hkt",
             "fn f(_ x: Fam<trait TakeShape<(ref m::PrivHkt,)>>) {}",
-            vec!["2-0003"],
+            vec!["2-0003", "3-0000"],
         ),
         (
             "positional_shape_str32_and_priv_hkt",

@@ -3,11 +3,11 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/trait_family_dependent_const_param_forms.fe
 ---
-error[3-0058]: type normalization limit exceeded
+error[3-0010]: recursive const parameter type is not allowed
    ┌─ trait_family_dependent_const_param_forms.fe:28:25
    │
 28 │ trait DepAssoc<const N: A> {
-   │                         ^ the associated types here cannot be resolved within the limit
+   │                         ^ recursive const parameter type is detected here
 
 error[3-0098]: a family of a trait whose const parameter type is not a plain type is not supported yet
    ┌─ trait_family_dependent_const_param_forms.fe:42:26

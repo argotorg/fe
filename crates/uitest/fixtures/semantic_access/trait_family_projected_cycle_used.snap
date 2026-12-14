@@ -3,8 +3,8 @@ source: crates/uitest/tests/semantic_access.rs
 expression: "diagnostics(db, fixture.path(), fixture.content())"
 input_file: fixtures/semantic_access/trait_family_projected_cycle_used.fe
 ---
-error[16-0004]: internal access checking error in `fn f`
-   ┌─ trait_family_projected_cycle_used.fe:12:17
-   │
-12 │ fn f(_ x: Boom) {}
-   │                 ^^ normalized layout plan verification failed: ValueType(NValueId(0))
+error[3-0058]: type normalization limit exceeded
+  ┌─ trait_family_projected_cycle_used.fe:9:16
+  │
+9 │     type Fam = trait Rel<App<<S as P>::Fam, u8>>
+  │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the associated types here cannot be resolved within the limit
