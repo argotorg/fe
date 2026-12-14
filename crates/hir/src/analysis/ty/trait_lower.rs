@@ -4,7 +4,7 @@ use crate::hir_def::ModeMarker;
 use crate::{
     core::hir_def::{
         AssocTypeGenericArg, HirIngot, IdentId, ImplTrait, ItemKind, Partial, PathId, Trait,
-        TraitRefId, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
+        TraitRefId, TypeMode,
         params::{FuncParamMode, GenericArg},
         scope_graph::ScopeId,
     },
@@ -19,11 +19,10 @@ use super::{
     const_ty::{ConstBodyLowering, LoweringContext},
     fold::{TyFoldable, TyFolder},
     generic_defaults::DefaultApplication,
-    provider::AddressSpace,
     shape::{Shape, lower_shape_value},
     trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId},
     trait_resolution::PredicateListId,
-    ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyBase, TyId},
+    ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyId},
     ty_error::first_invalid_ty_cause,
     ty_lower::{lower_generic_arg_list, lower_hir_ty_with_minter},
 };
@@ -64,41 +63,11 @@ fn raw_impl_self_key<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
 ) -> Option<ImplSelfKey<'db>> {
-    fn lower<'db>(
-        db: &'db dyn HirAnalysisDb,
-        ty: HirTyId<'db>,
-        scope: ScopeId<'db>,
-    ) -> Option<ImplSelfKey<'db>> {
-        match ty.data(db) {
-            HirTyKind::Ptr(_) => Some(ImplSelfKey::Prim(PrimTy::Ptr(AddressSpace::Memory))),
-            HirTyKind::Mode(TypeMode::Mut, _) => Some(ImplSelfKey::Prim(PrimTy::BorrowMut)),
-            HirTyKind::Mode(TypeMode::Ref, _) => Some(ImplSelfKey::Prim(PrimTy::BorrowRef)),
-            HirTyKind::Mode(TypeMode::MaybeMut, _) => None,
-            HirTyKind::Mode(TypeMode::Own, inner) => lower(db, inner.to_opt()?, scope),
-            HirTyKind::Path(path) => match resolve_type_path_definition(db, path.to_opt()?, scope)?
-            {
-                NameResKind::Prim(prim) => match TyBase::from(prim) {
-                    TyBase::Prim(prim) => Some(ImplSelfKey::Prim(prim)),
-                    TyBase::Adt(_)
-                    | TyBase::Contract(_)
-                    | TyBase::Func(_)
-                    | TyBase::Closure(_)
-                    | TyBase::Shape(_) => unreachable!(),
-                },
-                NameResKind::Scope(
-                    scope @ ScopeId::Item(
-                        ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Contract(_),
-                    ),
-                ) => Some(ImplSelfKey::Item(scope)),
-                NameResKind::Scope(_) => None,
-            },
-            HirTyKind::Tuple(tuple) => Some(ImplSelfKey::Prim(PrimTy::Tuple(tuple.data(db).len()))),
-            HirTyKind::Array(..) => Some(ImplSelfKey::Prim(PrimTy::Array)),
-            HirTyKind::Never => None,
-        }
-    }
-
-    lower(db, impl_trait.type_ref(db).to_opt()?, impl_trait.scope())
+    super::trait_resolution::candidates::raw_self_key(
+        db,
+        impl_trait.type_ref(db).to_opt()?,
+        impl_trait.scope(),
+    )
 }
 
 /// Collect all local trait implementors in the ingot.

@@ -4497,6 +4497,31 @@ impl<'db> Impl<'db> {
         }
     }
 
+    /// The key of the head this implementation's written self type names, read
+    /// from syntax alone (`candidates::raw_self_key`): no lowering, no
+    /// evaluation. `None` when a method names its receiver type explicitly, since
+    /// the method is then filed under that type and not under the implementation's.
+    pub(crate) fn raw_self_key(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Option<crate::analysis::ty::trait_lower::ImplSelfKey<'db>> {
+        if self.funcs(db).any(|func| {
+            func.params_list(db).to_opt().is_some_and(|params| {
+                params
+                    .data(db)
+                    .first()
+                    .is_some_and(|param| param.is_self_param(db) && !param.self_ty_fallback)
+            })
+        }) {
+            return None;
+        }
+        crate::analysis::ty::trait_resolution::candidates::raw_self_key(
+            db,
+            self.type_ref(db).to_opt()?,
+            self.scope(),
+        )
+    }
+
     /// Returns the pretty-printed target type name from this impl block.
     /// This is useful for documentation generation.
     /// Returns None if the type reference is missing or malformed.
@@ -6467,4 +6492,13 @@ impl<'db> TyId<'db> {
             AdtRef::Enum(_) => None, // Enums don't have direct field access
         }
     }
+}
+
+/// The type that a type alias is written as, for syntax-only lookups
+/// (`candidates::raw_self_key`).
+pub(crate) fn type_alias_written_target<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: TypeAlias<'db>,
+) -> Option<crate::core::hir_def::TypeId<'db>> {
+    alias.type_ref(db).to_opt()
 }

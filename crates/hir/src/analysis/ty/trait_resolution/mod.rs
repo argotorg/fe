@@ -35,6 +35,7 @@ use constraint::collect_constraints;
 use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 
+pub(crate) mod candidates;
 pub(crate) mod constraint;
 mod table_solver;
 

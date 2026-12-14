@@ -44,12 +44,14 @@ use crate::analysis::{
             impls_for_ty_with_satisfied_constraints,
         },
         trait_lower::{
-            TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
-            lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty, lower_trait_ref,
-            lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
+            ImplSelfKey, TraitRefLowerError, complete_candidate_impl_assoc_ty,
+            complete_impl_assoc_ty, lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty,
+            lower_trait_ref, lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
         },
         trait_resolution::{
-            GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
+            GoalSatisfiability, PredicateListId, TraitSolveCx,
+            candidates::{key_admits, self_key_of_base},
+            constraint::collect_constraints,
             is_goal_satisfiable,
         },
         ty_def::{InvalidCause, Kind, ShapeMode, TyBase, TyData, TyId},
@@ -1846,32 +1848,56 @@ enum FindAssociatedTypeError {
     InfiniteBoundRecursion,
 }
 
-/// Maps `(impl target base type, const name)` to the inherent impls of this
-/// ingot that define an associated const with that name, so const path
-/// resolution doesn't have to scan every impl.
-#[salsa::tracked]
-pub(crate) fn ingot_impl_const_map<'db>(
+/// The inherent impls of `ingot` that define an associated const, by const name,
+/// each with the syntax-only key of its written self type and its position: an
+/// index that lowers no type and evaluates no constant.
+#[salsa::tracked(returns(ref))]
+fn ingot_impl_const_index<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: common::ingot::Ingot<'db>,
-) -> FxHashMap<(TyBase<'db>, IdentId<'db>), Vec<Impl<'db>>> {
-    let mut map: FxHashMap<(TyBase<'db>, IdentId<'db>), Vec<Impl<'db>>> = FxHashMap::default();
+) -> FxHashMap<IdentId<'db>, Vec<(Option<ImplSelfKey<'db>>, Impl<'db>)>> {
+    let mut index: FxHashMap<IdentId<'db>, Vec<(Option<ImplSelfKey<'db>>, Impl<'db>)>> =
+        FxHashMap::default();
     for &impl_ in ingot.all_impls(db) {
         if impl_.hir_consts(db).is_empty() {
             continue;
         }
-        let Some(impl_ty) = impl_.admissible_inherent_impl_ty(db) else {
-            continue;
-        };
-        let TyData::TyBase(base) = impl_ty.base_ty(db).data(db) else {
-            continue;
-        };
+        let key = impl_.raw_self_key(db);
         for c in impl_.hir_consts(db) {
             if let Some(name) = c.name.to_opt() {
-                map.entry((*base, name)).or_default().push(impl_);
+                index.entry(name).or_default().push((key, impl_));
             }
         }
     }
-    map
+    index
+}
+
+/// The inherent impls of `ingot` whose target type has the head `base` and that
+/// define an associated const named `name`, in order, once for each such const.
+/// Only the impls that can be written for the head are lowered, so a lookup
+/// reads nothing of the impls written for other types.
+pub(crate) fn impls_with_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: common::ingot::Ingot<'db>,
+    base: TyBase<'db>,
+    name: IdentId<'db>,
+) -> Vec<Impl<'db>> {
+    let lookup = self_key_of_base(db, &base);
+    let Some(entries) = ingot_impl_const_index(db, ingot).get(&name) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|(entry, _)| key_admits(*entry, lookup))
+        .filter(|&&(_, impl_)| {
+            impl_
+                .admissible_inherent_impl_ty(db)
+                .is_some_and(|impl_ty| {
+                    matches!(impl_ty.base_ty(db).data(db), TyData::TyBase(found) if *found == base)
+                })
+        })
+        .map(|&(_, impl_)| impl_)
+        .collect()
 }
 
 fn reject_generic_args<'db>(
@@ -1931,12 +1957,11 @@ fn select_inherent_const_candidate<'db>(
 
     // Cheap name-indexed lookup first; the canonical receiver and solve
     // context are only built when there is at least one candidate.
-    let candidates: Vec<(common::ingot::Ingot<'db>, &Vec<Impl<'db>>)> = search_ingots
+    let candidates: Vec<(common::ingot::Ingot<'db>, Vec<Impl<'db>>)> = search_ingots
         .into_iter()
         .filter_map(|ingot| {
-            ingot_impl_const_map(db, ingot)
-                .get(&(*receiver_base, name))
-                .map(|impls| (ingot, impls))
+            let impls = impls_with_const(db, ingot, *receiver_base, name);
+            (!impls.is_empty()).then_some((ingot, impls))
         })
         .collect();
     if candidates.is_empty() {
@@ -1948,7 +1973,7 @@ fn select_inherent_const_candidate<'db>(
     for (ingot, impls) in candidates {
         let solve_cx =
             TraitSolveCx::new(db, ingot.root_mod(db).scope()).with_assumptions(assumptions);
-        for &impl_ in impls {
+        for impl_ in impls {
             let Some(impl_ty) = impl_.admissible_inherent_impl_ty(db) else {
                 continue;
             };
@@ -2022,9 +2047,7 @@ pub(crate) fn earliest_conflicting_inherent_const_impl<'db>(
     // while preserving the stable order used for anchoring.
     let mut ordered: IndexSet<Impl<'db>> = IndexSet::default();
     for ingot in search_ingots {
-        if let Some(cands) = ingot_impl_const_map(db, ingot).get(&(*base, name)) {
-            ordered.extend(cands.iter().copied());
-        }
+        ordered.extend(impls_with_const(db, ingot, *base, name));
     }
     let self_idx = ordered.get_index_of(&impl_)?;
 

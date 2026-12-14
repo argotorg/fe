@@ -8,7 +8,11 @@ use super::{
     canonical::{Canonical, Canonicalized, Solution},
     fold::{TyFoldable, TyFolder},
     normalize::normalize_ty,
-    trait_resolution::PredicateListId,
+    trait_lower::ImplSelfKey,
+    trait_resolution::{
+        PredicateListId,
+        candidates::{key_admits, self_key_of_base},
+    },
     ty_def::{TyBase, TyId},
     unify::UnificationTable,
     visitor::{TyVisitable, TyVisitor},
@@ -98,17 +102,60 @@ impl<'db> TyFoldable<'db> for BoundInherentMethod<'db> {
     }
 }
 
+/// The head that a method probe asks about, as the syntax-only key of
+/// implementations (`None`: not narrowed).
+#[salsa::interned]
+#[derive(Debug)]
+pub(crate) struct MethodKey<'db> {
+    #[returns(copy)]
+    pub key: Option<ImplSelfKey<'db>>,
+}
+
+/// The syntax-only key of each inherent implementation of `ingot`, in order.
+/// It lowers no type and evaluates no constant.
+#[salsa::tracked(returns(ref))]
+fn inherent_impl_keys<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+) -> Vec<(Impl<'db>, Option<ImplSelfKey<'db>>)> {
+    ingot
+        .all_impls(db)
+        .iter()
+        .map(|&impl_| (impl_, impl_.raw_self_key(db)))
+        .collect()
+}
+
+/// The inherent implementations of `ingot` that can be written for the head
+/// `lookup`, in order: those keyed under it and those with no key.
+fn impls_for_key<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    lookup: Option<ImplSelfKey<'db>>,
+) -> Vec<Impl<'db>> {
+    inherent_impl_keys(db, ingot)
+        .iter()
+        .filter(|(_, entry)| key_admits(*entry, lookup))
+        .map(|&(impl_, _)| impl_)
+        .collect()
+}
+
+/// The method table of the inherent implementations that can be written for one
+/// head. Only those are lowered: an implementation of another head cannot change
+/// what a probe of this head finds, and lowering it can evaluate constants that
+/// the probe's package never names.
 #[salsa::tracked(cycle_initial=collect_methods_cycle_initial)]
 pub(crate) fn collect_methods<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
+    key: MethodKey<'db>,
 ) -> MethodTable<'db> {
+    let lookup = key.key(db);
     let mut collector = MethodCollector::new(db, ingot);
 
     for (_, external) in ingot.resolved_external_ingots(db).iter() {
-        collector.collect_impls(external.all_impls(db));
+        collector.collect_impls(&impls_for_key(db, *external, lookup));
     }
-    collector.collect_impls(ingot.all_impls(db));
+    collector.collect_impls(&impls_for_key(db, ingot, lookup));
     collector.finalize()
 }
 
@@ -116,6 +163,7 @@ fn collect_methods_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _ingot: Ingot<'db>,
+    _key: MethodKey<'db>,
 ) -> MethodTable<'db> {
     MethodTable::new()
 }
@@ -141,7 +189,14 @@ fn probe_canonical_method<'db>(
     scope: ScopeId<'db>,
     name: IdentId<'db>,
 ) -> Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)> {
-    let table = collect_methods(db, ingot);
+    // Only the head of the receiver decides which implementations can answer.
+    let mut scratch = UnificationTable::new(db);
+    let extracted = query.extract_identity(&mut scratch);
+    let Some(base) = MethodTable::extract_ty_base(extracted.receiver, db) else {
+        return vec![];
+    };
+    let key = MethodKey::new(db, self_key_of_base(db, base));
+    let table = collect_methods(db, ingot, key);
     table.probe(db, query, scope, name)
 }
 
