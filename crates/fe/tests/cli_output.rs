@@ -8294,3 +8294,41 @@ fn test_cli_check_judges_the_header_of_an_implementation_that_evaluation_selects
         }
     }
 }
+
+/// A growing recursive type reaches a new type through each field. Checking a
+/// program that uses one, where a package of the graph has unsafe code, ends
+/// with the diagnostic for the declaration.
+#[test]
+fn test_cli_check_ends_on_a_growing_recursive_type_where_unsafe_code_is_in_the_graph() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "app/src/lib.fe",
+        "pub struct Grow<T> { pub next: Grow<(T, T)> }\n\
+         pub fn f(_ g: Grow<u8>) -> usize { 1 }\n",
+    );
+    let (out, rc) = run_fe_check_bounded(&root.join("app"), 90)
+        .unwrap_or_else(|| panic!("checking did not finish within 90 s"));
+    assert_ne!(rc, 0, "expected the recursive type error:\n{out}");
+    assert!(
+        out.contains("recursive type definition"),
+        "expected the recursive type error:\n{out}"
+    );
+}

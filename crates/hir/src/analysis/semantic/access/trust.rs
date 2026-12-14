@@ -29,7 +29,7 @@ use salsa::SalsaValue;
 use url::Url;
 
 use crate::hir_def::HirIngot;
-use crate::semantic::param_env;
+use crate::semantic::{adt_grows, param_env};
 use crate::{
     analysis::{
         HirAnalysisDb,
@@ -1264,6 +1264,11 @@ pub(super) fn collect_concrete_adts<'db>(
     typed_body.visit_body_types(&mut collector);
     while let Some((adt, ty)) = collector.work.pop() {
         found.push((adt, ty));
+        // A growing type, rejected where it is defined, reaches a new type
+        // through each field, so its fields are never searched.
+        if adt_grows(db, adt) {
+            continue;
+        }
         let args = ty.generic_args(db);
         for (variant_idx, variant) in adt.fields(db).iter().enumerate() {
             for field_idx in 0..variant.num_types() {
