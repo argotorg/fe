@@ -456,6 +456,8 @@ impl<'db> LitKind<'db> {
             }
             // Parsing diagnosed invalid byte literals.
             ast::LitKind::Byte(byte) => Self::Byte(byte.value().ok()?),
+            // Byte string literals lower directly to byte array expressions in `Expr::lower_ast`.
+            ast::LitKind::ByteString(_) => return None,
             ast::LitKind::Bool(bool) => match bool.token().text() {
                 "true" => Self::Bool(true),
                 "false" => Self::Bool(false),

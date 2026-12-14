@@ -1,0 +1,40 @@
+---
+source: crates/uitest/tests/parser.rs
+expression: diags
+input_file: fixtures/parser/byte_string_literals.fe
+---
+error[1-0001]: byte string literals are not allowed as attribute values
+  ┌─ byte_string_literals.fe:1:15
+  │
+1 │ #[example(k = b"abc")]
+  │               ^^^^^^ byte string literals are not allowed as attribute values
+
+error[1-0001]: non-ASCII character in byte string literal; use a `\x` escape
+  ┌─ byte_string_literals.fe:3:15
+  │
+3 │     let a = b"é"
+  │               ^ non-ASCII character in byte string literal; use a `\x` escape
+
+error[1-0001]: invalid byte escape
+  ┌─ byte_string_literals.fe:4:15
+  │
+4 │     let b = b"\q"
+  │               ^^ invalid byte escape
+
+error[1-0001]: invalid byte escape
+  ┌─ byte_string_literals.fe:5:15
+  │
+5 │     let c = b"\x4"
+  │               ^^^ invalid byte escape
+
+error[1-0001]: invalid byte escape
+  ┌─ byte_string_literals.fe:6:15
+  │
+6 │     let d = b"\xg0"
+  │               ^^^^ invalid byte escape
+
+error[1-0001]: byte string literals are not allowed in patterns
+  ┌─ byte_string_literals.fe:8:9
+  │
+8 │         b"abc" => 1
+  │         ^^^^^^ byte string literals are not allowed in patterns

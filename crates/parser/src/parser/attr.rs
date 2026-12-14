@@ -242,12 +242,20 @@ impl super::Parse for AttrArgValueScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
-        use crate::parser::lit::{LitScope, is_lit};
+        use crate::parser::lit::{LitScope, is_scalar_lit, report_disallowed_byte_string};
 
         match parser.current_kind() {
-            Some(kind) if is_lit(kind) => {
+            Some(kind) if is_scalar_lit(kind) => {
                 // Parse a literal as a nested `Lit` node under `AttrArgValue`.
                 parser.parse(LitScope::default()).unwrap_infallible();
+                Ok(())
+            }
+            Some(SyntaxKind::ByteString) => {
+                report_disallowed_byte_string(
+                    parser,
+                    "byte string literals are not allowed as attribute values",
+                );
+                parser.bump();
                 Ok(())
             }
             Some(SyntaxKind::Ident) => {

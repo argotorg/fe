@@ -1,0 +1,4 @@
+fn f() {
+    let text = "éb"
+    let bytes = b"ab"
+}

@@ -295,6 +295,10 @@ fn tree_sitter_parse_qualified_first_generic_arg_in_expressions() {
             "fn f(x: u256, y: u256) -> u256 {\n    let a = x << y\n    let s = \"a>::b\"\n    a\n}\n",
         ),
         (
+            "byte_string_holding_gt_colon2",
+            "fn f(x: u256, y: u256) -> u256 {\n    let a = x << y\n    let s = b\"a>::b\"\n    a\n}\n",
+        ),
+        (
             "line_comment_holding_gt_colon2",
             "fn f(x: u256, y: u256) -> u256 {\n    let a = x << y\n    // note a>::b\n    a\n}\n",
         ),
@@ -489,6 +493,44 @@ fn tree_sitter_matches_string_escape_policy() {
         let errors = parse_errors(&mut parser, &source);
         assert_eq!(errors.is_empty(), valid, "{source}: {errors:?}");
     }
+}
+
+#[test]
+fn tree_sitter_matches_byte_string_policy() {
+    let mut parser = new_parser();
+    for (literal, valid) in [
+        (r#"b"""#, true),
+        (r#"b"\"\\\n\r\t\0\'\x00\x7f\xff\xaB""#, true),
+        (r#"b"\\n""#, true),
+        (r#"b"tail\\""#, true),
+        ("b\"first\nsecond\"", true),
+        ("b\"é\"", false),
+        ("b\"a🦀b\"", false),
+        (r#"b"\u{41}""#, false),
+        (r#"b"\q""#, false),
+        (r#"b"\x4""#, false),
+        (r#"b"\xg0""#, false),
+        (r#"b"\é""#, false),
+        ("b\"a\\\nb\"", false),
+    ] {
+        let source = format!("fn literal() {{ let bytes = {literal} }}");
+        let (_, errors) = parse_source_file(&source, RecoveryMode::Recover);
+        assert_eq!(errors.is_empty(), valid, "{source}: {errors:?}");
+        let errors = parse_errors(&mut parser, &source);
+        assert_eq!(errors.is_empty(), valid, "{source}: {errors:?}");
+    }
+
+    let pattern_source = "fn f(_ x: [u8; 3]) -> u8 {\n    match x {\n        b\"abc\" => 1\n        _ => 2\n    }\n}\n";
+    let (_, parser_errs) = parse_source_file(pattern_source, RecoveryMode::Recover);
+    assert!(
+        !parser_errs.is_empty(),
+        "parser should reject byte string pattern"
+    );
+    let ts_errs = parse_errors(&mut parser, pattern_source);
+    assert!(
+        !ts_errs.is_empty(),
+        "tree-sitter should reject byte string pattern"
+    );
 }
 
 /// An item with a `where` clause as a parser reads it: its kind, whether a

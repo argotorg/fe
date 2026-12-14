@@ -152,6 +152,7 @@ fn cannot_follow_path_expr(kind: SyntaxKind) -> bool {
             | SuperKw
             | Int
             | String
+            | ByteString
             | TrueKw
             | FalseKw
             | IfKw

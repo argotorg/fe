@@ -1,0 +1,67 @@
+use core::abi::DynString
+
+// Array length mismatches produce ordinary array type mismatch diagnostics.
+fn wrong_len_short() -> [u8; 4] {
+    b"abc"
+}
+
+fn wrong_len_long() -> [u8; 2] {
+    b"abc"
+}
+
+fn wrong_len_empty() -> [u8; 1] {
+    b""
+}
+
+// Element type mismatches match ordinary `[b'a', b'b', b'c']` diagnostics.
+fn wrong_elem() -> [u256; 3] {
+    b"abc"
+}
+
+fn wrong_elem_empty() -> [u256; 0] {
+    b""
+}
+
+// Byte string literals are `[u8; N]`, not `String<N>` or `DynString`.
+fn wrong_fixed_string() -> String<3> {
+    b"abc"
+}
+
+fn wrong_dyn_string() -> DynString {
+    b"abc"
+}
+
+fn wrong() -> u256 {
+    b"hello"
+}
+
+// Direct non-ASCII characters and invalid escapes are rejected.
+fn non_ascii() {
+    let _ = b"é"
+}
+
+fn invalid_escapes() {
+    let _ = b"\q"
+    let _ = b"\x4"
+    let _ = b"\xg0"
+    let _ = b"\u{41}"
+}
+
+// Byte string literals are expressions only, not patterns.
+fn in_pattern(_ x: [u8; 3]) -> u8 {
+    match x {
+        b"abc" => 1
+        _ => 2
+    }
+}
+
+// `assert!` messages must be ordinary string literals.
+fn in_assert() {
+    assert!(true, b"msg")
+}
+
+// `#[selector = b"..."]` lowers through the same `[u8; N]` rule as `[b'a', ...]`.
+msg BadSelector {
+    #[selector = b"abcd"]
+    Foo,
+}

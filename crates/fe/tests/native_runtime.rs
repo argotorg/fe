@@ -992,6 +992,7 @@ fn text_fixtures_run_at_every_level() {
         ("span_string_eq.fe", 4),
         ("string_text_ops.fe", 5),
         ("byte_literals.fe", 1),
+        ("byte_string_literals.fe", 3),
         ("write_macros.fe", 2),
     ] {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))

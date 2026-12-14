@@ -1,7 +1,13 @@
 use std::fs;
 use std::path::Path;
 
-use parser::{RecoveryMode, SyntaxNode, ast, ast::prelude::AstNode, parse_source_file};
+use parser::{
+    RecoveryMode, SyntaxKind, SyntaxNode, ast,
+    ast::prelude::AstNode,
+    lexer::Lexer,
+    parse_source_file,
+    parser::token_stream::{LexicalToken, TokenStream},
+};
 use pretty::RcAllocator;
 
 use crate::ast::ToDoc;
@@ -48,14 +54,26 @@ pub fn format_str(source: &str, config: &Config) -> Result<String, FormatError> 
 
     let formatted = String::from_utf8(output).unwrap_or_else(|_| source.to_owned());
 
-    // Post-process to remove trailing whitespace from blank lines.
-    // The pretty crate adds indentation after hardlines, which creates
-    // trailing whitespace on intentional blank lines inside blocks.
-    let mut cleaned: String = formatted
-        .lines()
-        .map(|line| line.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Remove trailing whitespace outside literal text, including indentation
+    // added by the pretty printer on blank lines.
+    let mut lexer = Lexer::new(&formatted);
+    let (mut line_end, mut token_end) = (0, 0);
+    let mut in_string = false;
+    let mut lines = Vec::new();
+    for line in formatted.split_terminator('\n') {
+        line_end += line.len();
+        while token_end <= line_end {
+            let Some(token) = lexer.next() else { break };
+            token_end += token.text().len();
+            in_string = matches!(
+                token.syntax_kind(),
+                SyntaxKind::String | SyntaxKind::ByteString
+            );
+        }
+        lines.push(if in_string { line } else { line.trim_end() });
+        line_end += 1;
+    }
+    let mut cleaned = lines.join("\n");
 
     // Preserve trailing newline if the original source had one
     if source.ends_with('\n') && !cleaned.ends_with('\n') {
