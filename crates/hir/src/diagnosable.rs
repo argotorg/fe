@@ -1809,22 +1809,10 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Vec<TyDiagCollection<'db>> {
-        // What this evaluates is judged with the impl's declaration
-        // (`assoc_const_evaluation_evidence`).
-        let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
+        // The constants an impl takes by default are written where the trait
+        // declares them; what the check evaluates of them is not judged here.
+        let mut sink = EvidenceSink::escape(Escape::Unthreaded);
         self.assoc_const_evaluability(db, &mut sink)
-    }
-
-    /// The evidence of the unsafe code that checking the associated constants
-    /// of this impl's trait evaluates (the defaults it takes): judged with the
-    /// declaration of the impl.
-    pub fn assoc_const_evaluation_evidence(
-        self,
-        db: &'db dyn HirAnalysisDb,
-    ) -> crate::analysis::semantic::PackageEvidence<'db> {
-        let mut sink = EvidenceSink::for_query();
-        let _ = self.assoc_const_evaluability(db, &mut sink);
-        sink.finish(db)
     }
 
     fn assoc_const_evaluability(

@@ -1755,10 +1755,6 @@ impl<'db> TyCheckEnv<'db> {
     /// the unification table.
     ///
     pub(super) fn finish(mut self, table: &mut UnificationTable<'db>) -> TypedBody<'db> {
-        // What unification evaluated while the body was checked: a closed part
-        // of a constant that the types hold, folded where two types are compared.
-        let unified = table.take_evidence();
-        self.record_ctfe_evidence(SemOrigin::Body(self.owner()), unified);
         let mut prober = Prober {
             table,
             scope: self.scope(),

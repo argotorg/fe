@@ -3849,7 +3849,7 @@ impl<'db> TyChecker<'db> {
     }
 
     fn new_internal(db: &'db dyn HirAnalysisDb, env: TyCheckEnv<'db>, expected: TyId<'db>) -> Self {
-        let table = UnificationTable::new_for_query(db);
+        let table = UnificationTable::new(db);
         // A shape whose impl is known is the parts it lists. A result
         // reported where it is declared has no yields to check.
         let projection_shape = match env.owner() {

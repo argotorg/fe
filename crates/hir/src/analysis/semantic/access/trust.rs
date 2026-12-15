@@ -554,18 +554,6 @@ impl<'db> DeclaredIn<'db> {
             }
         };
         let mut judged = EvidenceBuilder::default();
-        // A trait's default constant is evaluated by the check of each impl of
-        // the trait in this package that takes it (`assoc_const_evaluation_evidence`):
-        // what a read of the default evaluates beyond that is left out too.
-        if let ItemKind::Trait(trait_) = item {
-            for implementation in root.all_impl_traits(db).iter() {
-                if lower_impl_trait(db, *implementation)
-                    .is_some_and(|lowered| lowered.trait_def(db) == trait_)
-                {
-                    judged.union(db, implementation.assoc_const_evaluation_evidence(db));
-                }
-            }
-        }
         for (_, evidence) in declaration_judged(db, item) {
             judged.union(db, evidence);
         }
@@ -610,14 +598,6 @@ pub(super) fn declaration_judged<'db>(
     // Each written type is judged where it is written.
     for (span, evidence) in declared_requirement_evidence(db, item, Members::All) {
         found.push((SemanticDiagnosticSpan::Written(span), evidence));
-    }
-    // The check of the associated constants that an impl takes by default
-    // evaluates them (the diagnostic pass of the impl).
-    if let ItemKind::ImplTrait(implementation) = item {
-        found.push((
-            SemanticDiagnosticSpan::Item(item),
-            implementation.assoc_const_evaluation_evidence(db),
-        ));
     }
     // The check of a `msg` variant evaluates the `SolCompat` types of its
     // fields.

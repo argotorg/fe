@@ -224,11 +224,6 @@ impl<'db> EvidenceSink<'db> {
         self.builder.union(db, evidence);
     }
 
-    /// Whether this sink goes to no judgment, for a named reason.
-    pub(crate) fn is_escape(&self) -> bool {
-        self.escape.is_some()
-    }
-
     /// The evidence gathered, which ends the sink.
     pub(crate) fn finish(mut self, db: &'db dyn HirAnalysisDb) -> PackageEvidence<'db> {
         let evidence = self.builder.finish(db);

@@ -89,7 +89,7 @@ use crate::hir_def::*;
 // When adding real methods, prefer calling internal lowering/normalization here
 // rather than exposing raw syntax.
 use crate::analysis::semantic::capability::array::ArrayLength;
-use crate::analysis::semantic::{EvidenceSink, PackageEvidence};
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::analysis::ty::adt_def::{AdtCycleMember, AdtDef, AdtField, AdtRef};
 use crate::analysis::ty::const_ty::{ConstBodyLowering, ConstTyData, LoweringContext};
 use crate::analysis::ty::effects::{
@@ -3923,7 +3923,9 @@ fn growing_cycles_from<'db>(
     db: &'db dyn HirAnalysisDb,
     adts: Vec<AdtDef<'db>>,
 ) -> GrowingCycles<'db> {
-    let mut sink = EvidenceSink::for_query();
+    // The array lengths in field types are written in them, and are judged where
+    // they are written; what the growth analysis computes of them is judged nowhere.
+    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
     struct Edge<'db> {
         from: usize,
         to: usize,
@@ -4206,7 +4208,6 @@ fn growing_cycles_from<'db>(
     GrowingCycles {
         cycles,
         adts: growing_adts,
-        evidence: sink.finish(db),
     }
 }
 
@@ -4220,7 +4221,6 @@ fn ingot_growing_cycles_cycle_initial<'db>(
     GrowingCycles {
         cycles: IndexMap::default(),
         adts: IndexSet::default(),
-        evidence: PackageEvidence::default(),
     }
 }
 
@@ -4231,9 +4231,6 @@ pub struct GrowingCycles<'db> {
     pub cycles: IndexMap<AdtDef<'db>, Vec<AdtCycleMember<'db>>>,
     /// The ADTs with a parameter in a growing component.
     pub adts: IndexSet<AdtDef<'db>>,
-    /// The unsafe code that finding them evaluated (the closed parts of the
-    /// array lengths in field types).
-    pub evidence: PackageEvidence<'db>,
 }
 
 /// Whether `adt` is part of a growing recursive cycle, so its applications
@@ -4260,7 +4257,6 @@ fn adt_growing_cycles_cycle_initial<'db>(
     GrowingCycles {
         cycles: IndexMap::default(),
         adts: IndexSet::default(),
-        evidence: PackageEvidence::default(),
     }
 }
 

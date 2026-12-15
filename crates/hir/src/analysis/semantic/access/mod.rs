@@ -73,7 +73,6 @@ use self::{
     place::Step,
     trust::UnsafeTrust,
 };
-use crate::{hir_def::HirIngot, semantic::ingot_growing_cycles};
 
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
 pub enum SemanticAccessCheckResult<'db> {
@@ -498,24 +497,6 @@ fn collect_semantic_access_with_blocked<'db>(
     // walked in each state for trust, but its ordinary warnings are reported once.
     let mut warned = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
-    // The check of an ingot's types finds the ones that grow without end
-    // (`ingot_growing_cycles`), which evaluates the closed parts of the array
-    // lengths in their fields; the root module of the package judges it once.
-    if let Some(trust) = &trust
-        && top_mod == top_mod.ingot(db).root_mod(db)
-    {
-        diags.extend(
-            trust
-                .judge_evidence(
-                    db,
-                    ingot_growing_cycles(db, top_mod.ingot(db)).evidence,
-                    SemanticDiagnosticSpan::Item(ItemKind::TopMod(top_mod)),
-                    &mut seen_untrusted,
-                )
-                .into_iter()
-                .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-        );
-    }
     // What the checks of the module's own declarations evaluate is judged where
     // the declaration is, by the one function that lists it
     // (`declaration_judged`). (A function's body and signature are judged with

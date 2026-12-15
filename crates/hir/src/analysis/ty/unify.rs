@@ -1,7 +1,7 @@
 //! This module contains the unification table for type inference and trait
 //! satisfiability checking.
 
-use crate::analysis::semantic::{Escape, EvidenceSink, PackageEvidence};
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use std::marker::PhantomData;
 
 use either::Either;
@@ -81,31 +81,13 @@ where
     /// trait solver and the other users of unification that return no result
     /// that could carry it.
     pub fn new(db: &'db dyn HirAnalysisDb) -> Self {
-        Self::with_evidence(db, EvidenceSink::escape(Escape::InsideSolver))
-    }
-
-    /// A table of a query that carries what unification evaluated into its
-    /// result (`take_evidence`).
-    pub fn new_for_query(db: &'db dyn HirAnalysisDb) -> Self {
-        Self::with_evidence(db, EvidenceSink::for_query())
-    }
-
-    fn with_evidence(db: &'db dyn HirAnalysisDb, sink: EvidenceSink<'db>) -> Self {
         Self {
             db,
             table: ena::unify::UnificationTable::new(),
-            evidence: std::rc::Rc::new(std::cell::RefCell::new(sink)),
+            evidence: std::rc::Rc::new(std::cell::RefCell::new(EvidenceSink::escape(
+                Escape::InsideSolver,
+            ))),
         }
-    }
-
-    /// The evidence that unification gathered so far, for a table made with
-    /// `new_for_query`.
-    pub fn take_evidence(&self) -> PackageEvidence<'db> {
-        let mut sink = self.evidence.borrow_mut();
-        if sink.is_escape() {
-            return PackageEvidence::default();
-        }
-        std::mem::replace(&mut *sink, EvidenceSink::for_query()).finish(self.db)
     }
 
     /// Returns the number of the created keys.
