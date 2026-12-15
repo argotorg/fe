@@ -413,7 +413,7 @@ fn deploy_with_body<'db>(
     let program: &dyn MirDb = db;
     verify_runtime_body(db, &program, &body).expect("valid runtime body");
 
-    let isa = create_evm_isa();
+    let isa = create_evm_isa(Default::default());
     let mut lowerer = ModuleLowerer::new(
         db,
         ModuleBuilder::new(fe_module_ctx(&isa)),
@@ -1015,7 +1015,7 @@ pub contract UninhabitedContract {
     let package = build_runtime_package(&db, top_mod).expect("runtime package");
     mir::verify_runtime_package(&db, package).expect("MIR verification");
 
-    let isa = create_evm_isa();
+    let isa = create_evm_isa(Default::default());
     let mut lowerer = ModuleLowerer::new(
         &db,
         ModuleBuilder::new(fe_module_ctx(&isa)),
@@ -1194,7 +1194,7 @@ pub contract Contract {
     let package = build_runtime_package(&db, top_mod).expect("runtime package");
     mir::verify_runtime_package(&db, package).expect("MIR verification");
 
-    let isa = create_evm_isa();
+    let isa = create_evm_isa(Default::default());
     let mut lowerer = ModuleLowerer::new(
         &db,
         ModuleBuilder::new(fe_module_ctx(&isa)),
@@ -1313,7 +1313,7 @@ pub contract Adder {
     assert!(diagnostics.is_empty(), "{}", diagnostics.format_diags(&db));
     let package = build_runtime_package(&db, top_mod).expect("runtime package");
 
-    let isa = create_evm_isa();
+    let isa = create_evm_isa(Default::default());
     let attributed_insts = |origins| {
         let mut lowerer = ModuleLowerer::new(
             &db,

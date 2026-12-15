@@ -157,6 +157,9 @@ fn emit_observable_package_trace_facts(
             &owner,
             &bytecode,
             &sonatina_facts,
+            common::InputDb::compilation_settings(db)
+                .evm_target(db)
+                .version(),
         )?;
         facts.extend(sonatina_facts);
         facts.extend(observed);
@@ -353,6 +356,7 @@ pub fn emit_observed_bytecode_trace_facts(
     sonatina_owner_key: &str,
     bytecode: &BTreeMap<String, crate::SonatinaContractBytecode>,
     postopt_sonatina_facts: &[TraceFact],
+    evm_version: common::compilation::EvmVersion,
 ) -> Result<Vec<TraceFact>, crate::LowerError> {
     let postopt_sonatina_nodes = postopt_sonatina_facts
         .iter()
@@ -364,7 +368,10 @@ pub fn emit_observed_bytecode_trace_facts(
         })
         .collect::<BTreeSet<_>>();
     let mut facts = Vec::new();
-    let mut backend_facts = BackendTraceEmissionState::default();
+    let mut backend_facts = BackendTraceEmissionState {
+        evm_version,
+        ..Default::default()
+    };
     for (contract_name, artifact) in bytecode {
         let contract = bytecode_contract_key(input_owner_key, module_key, contract_name);
         facts.push(origin_node(contract.clone(), "bytecode.contract"));
@@ -423,6 +430,8 @@ pub fn emit_bytecode_instruction_facts_with_observability(
 /// emit its nodes and lineage only once across all sections of that module.
 #[derive(Default)]
 struct BackendTraceEmissionState {
+    /// The fork whose gas schedule the static gas facts name.
+    evm_version: common::compilation::EvmVersion,
     nodes: BTreeSet<OriginExportKey>,
     lineage_events: BTreeSet<(OriginExportKey, OriginExportKey)>,
     edges: BTreeSet<(OriginExportKey, OriginExportKey)>,
@@ -636,7 +645,7 @@ fn emit_evm_bytecode_instruction_facts_with_observability(
             };
             facts.push(TraceFact::StaticGas(StaticGasFact::with_confidence(
                 instruction,
-                EvmSchedule::new("osaka"),
+                EvmSchedule::new(backend_facts.evm_version.name()),
                 base_cost,
                 dynamic_cost_kind,
                 confidence,
@@ -1213,7 +1222,8 @@ fn bytecode_content_hash(bytecode: &[u8]) -> String {
     format!("blake3:{}", blake3::hash(bytecode).to_hex())
 }
 
-fn evm_push_immediate_len(opcode: u8) -> usize {
+/// The number of immediate bytes after an EVM opcode.
+pub fn evm_push_immediate_len(opcode: u8) -> usize {
     if (0x60..=0x7f).contains(&opcode) {
         (opcode - 0x5f) as usize
     } else {
@@ -1300,6 +1310,17 @@ fn evm_mnemonic(opcode: u8) -> String {
         0x5d => "TSTORE",
         0x5e => "MCOPY",
         0x5f => "PUSH0",
+        // The two selectable delegation proposals share one opcode.
+        0xa7 => "SETCODEFROM/SETSELFDELEGATE",
+        0xaa => "APPROVE",
+        0xb0 => "TXPARAM",
+        0xb1 => "FRAMEDATALOAD",
+        0xb2 => "FRAMEDATACOPY",
+        0xb3 => "FRAMEPARAM",
+        0xb4 => "HASCLAIM",
+        // Draft instructions of EIP-7906, which builds on frame transactions.
+        0xb6 => "TXTRACE",
+        0xb7 => "EVENTDATACOPY",
         0xf0 => "CREATE",
         0xf1 => "CALL",
         0xf2 => "CALLCODE",
@@ -1382,6 +1403,15 @@ fn evm_static_gas(opcode: u8) -> Option<(u64, Option<DynamicGasKind>)> {
             375 * (1 + u64::from(opcode - 0xa0)),
             Some(DynamicGasKind::Unknown),
         ),
+        // Bogota alone cannot distinguish EIP-8298 and EIP-7851 dynamic costs
+        // at this byte.
+        0xa7 => (0, Some(DynamicGasKind::Unknown)),
+        0xaa => (0, Some(DynamicGasKind::MemoryExpansion)), // APPROVE, as RETURN
+        0xb0 | 0xb3 => (2, None),                           // TXPARAM, FRAMEPARAM
+        0xb1 | 0xb4 => (3, None),                           // FRAMEDATALOAD, HASCLAIM
+        0xb2 => (3, Some(DynamicGasKind::Copy)),            // FRAMEDATACOPY, as CALLDATACOPY
+        0xb6 => (100, None),                                // TXTRACE
+        0xb7 => (3, Some(DynamicGasKind::Copy)),            // EVENTDATACOPY, as CALLDATACOPY
         0xf0 | 0xf5 => (32000, Some(DynamicGasKind::Unknown)), // CREATE, CREATE2
         0xf1 | 0xf2 | 0xf4 | 0xfa => (100, Some(DynamicGasKind::Call)),
         0xf3 | 0xfd => (0, Some(DynamicGasKind::MemoryExpansion)), // RETURN, REVERT
@@ -1486,6 +1516,7 @@ mod tests {
                 SonatinaContractBytecode {
                     deploy: Vec::new(),
                     runtime: vec![0x00],
+                    deploy_geas: None,
                     deploy_observability: None,
                     runtime_observability: Some(observability),
                 },
@@ -1498,6 +1529,7 @@ mod tests {
                 "package:demo:module:demo:sonatina",
                 &bytecode,
                 &[],
+                Default::default(),
             )
             .unwrap_err();
             assert!(err.to_string().contains(expected));
@@ -1529,6 +1561,7 @@ mod tests {
             SonatinaContractBytecode {
                 deploy: vec![0x5f, 0xf3, 0x60, 0x01],
                 runtime: vec![0x5f],
+                deploy_geas: None,
                 deploy_observability: Some(creation_observability),
                 runtime_observability: None,
             },
@@ -1541,6 +1574,7 @@ mod tests {
             "package:demo:module:demo:sonatina",
             &bytecode,
             &[],
+            Default::default(),
         )
         .unwrap();
         TraceValidator::validate(&facts).unwrap();

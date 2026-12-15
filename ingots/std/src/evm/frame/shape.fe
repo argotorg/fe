@@ -1,0 +1,252 @@
+//! Composition and matching of frame lists.
+
+use super::{APPROVE_BOTH, APPROVE_EXECUTION, APPROVE_NONE, APPROVE_PAYMENT, FrameMode, TxView}
+
+/// A scope a frame is asked to approve.
+pub trait RequestedScope {
+    const SCOPE: u256
+}
+
+/// The execution scope.
+pub struct Exec {}
+/// The payment scope.
+pub struct Pay {}
+/// Both scopes.
+pub struct ExecPay {}
+
+impl RequestedScope for Exec {
+    const SCOPE: u256 = APPROVE_EXECUTION
+}
+impl RequestedScope for Pay {
+    const SCOPE: u256 = APPROVE_PAYMENT
+}
+impl RequestedScope for ExecPay {
+    const SCOPE: u256 = APPROVE_BOTH
+}
+
+pub const PHASE_PROOFS: u256 = 0
+pub const PHASE_VALIDATION: u256 = 1
+pub const PHASE_ACTIONS: u256 = 2
+
+/// A part of a frame list. The constants describe it for the well-formedness
+/// rules of `shape_check`; `take` matches it against the transaction.
+pub trait Slot {
+    /// The earliest and the latest phase of the slot: proofs 0, validation 1,
+    /// actions 2.
+    const PHASE_MIN: u256
+    const PHASE_MAX: u256
+    /// Whether the phases of its parts are in order.
+    const ORDERED: bool
+    /// How many of its parts are the handler's own frame.
+    const THIS_COUNT: u256
+    /// The scopes its frames approve.
+    const APPROVES: u256
+    /// Whether some scope is approved twice.
+    const DOUBLE_APPROVAL: bool
+    /// Whether payment is approved before execution.
+    const PAY_BEFORE_EXEC: bool
+
+    /// The position after the frames this slot matches from `at`, or `None`
+    /// when it does not match there.
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView)
+}
+
+/// The frame lists a handler accepts.
+pub trait Shape {
+    /// Whether the shape is well formed. Reading it checks the rules of
+    /// `shape_check`, which is a compile-time error where one fails.
+    const WELL_FORMED: bool
+
+    fn matches() -> bool uses (tx: TxView)
+}
+
+/// Any number of PROOF frames.
+pub struct Proofs {}
+
+/// The handler's own VERIFY frame, targeting this account and asked to approve
+/// `R`.
+pub struct This<R> {}
+
+/// Another VERIFY frame, asked to approve payment: the payer's.
+pub struct Payer {}
+
+/// Any number of DEFAULT or SENDER frames.
+pub struct Body {}
+
+/// `A`, then `B` where `A` stopped.
+pub struct Then<A, B> {}
+
+/// A frame list that `S` matches from its first frame to its last.
+pub struct Whole<S> {}
+
+/// A frame list that `A` or `B` matches.
+pub struct Either<A, B> {}
+
+impl Slot for Proofs {
+    const PHASE_MIN: u256 = PHASE_PROOFS
+    const PHASE_MAX: u256 = PHASE_PROOFS
+    const ORDERED: bool = true
+    const THIS_COUNT: u256 = 0
+    const APPROVES: u256 = APPROVE_NONE
+    const DOUBLE_APPROVAL: bool = false
+    const PAY_BEFORE_EXEC: bool = false
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        let n = tx.frame_count()
+        var j = at
+        while j < n && tx.frame_mode(j) == FrameMode::Proof {
+            j += 1
+        }
+        Option::Some(j)
+    }
+}
+
+impl<R: RequestedScope> Slot for This<R> {
+    const PHASE_MIN: u256 = PHASE_VALIDATION
+    const PHASE_MAX: u256 = PHASE_VALIDATION
+    const ORDERED: bool = true
+    const THIS_COUNT: u256 = 1
+    const APPROVES: u256 = R::SCOPE
+    const DOUBLE_APPROVAL: bool = false
+    const PAY_BEFORE_EXEC: bool = R::SCOPE == APPROVE_PAYMENT
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        if at < tx.frame_count()
+            && at == tx.current()
+            && tx.frame_mode(at) == FrameMode::Verify
+            && tx.frame_target(at) == tx.this_address()
+            && tx.frame_scope(at) == R::SCOPE {
+            Option::Some(at + 1)
+        } else {
+            Option::None
+        }
+    }
+}
+
+impl Slot for Payer {
+    const PHASE_MIN: u256 = PHASE_VALIDATION
+    const PHASE_MAX: u256 = PHASE_VALIDATION
+    const ORDERED: bool = true
+    const THIS_COUNT: u256 = 0
+    const APPROVES: u256 = APPROVE_PAYMENT
+    const DOUBLE_APPROVAL: bool = false
+    const PAY_BEFORE_EXEC: bool = true
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        if at < tx.frame_count()
+            && at != tx.current()
+            && tx.frame_mode(at) == FrameMode::Verify
+            && tx.frame_scope(at) == APPROVE_PAYMENT {
+            Option::Some(at + 1)
+        } else {
+            Option::None
+        }
+    }
+}
+
+impl Slot for Body {
+    const PHASE_MIN: u256 = PHASE_ACTIONS
+    const PHASE_MAX: u256 = PHASE_ACTIONS
+    const ORDERED: bool = true
+    const THIS_COUNT: u256 = 0
+    const APPROVES: u256 = APPROVE_NONE
+    const DOUBLE_APPROVAL: bool = false
+    const PAY_BEFORE_EXEC: bool = false
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        let n = tx.frame_count()
+        var j = at
+        while j < n && (tx.frame_mode(j) == FrameMode::Default || tx.frame_mode(j) == FrameMode::Sender) {
+            j += 1
+        }
+        Option::Some(j)
+    }
+}
+
+impl<A: Slot, B: Slot> Slot for Then<A, B> {
+    const PHASE_MIN: u256 = A::PHASE_MIN
+    const PHASE_MAX: u256 = B::PHASE_MAX
+    const ORDERED: bool = A::ORDERED && B::ORDERED && A::PHASE_MAX <= B::PHASE_MIN
+    const THIS_COUNT: u256 = A::THIS_COUNT + B::THIS_COUNT
+    const APPROVES: u256 = A::APPROVES | B::APPROVES
+    const DOUBLE_APPROVAL: bool = A::DOUBLE_APPROVAL
+        || B::DOUBLE_APPROVAL
+        || (A::APPROVES & B::APPROVES) != 0
+    const PAY_BEFORE_EXEC: bool = A::PAY_BEFORE_EXEC
+        || (B::PAY_BEFORE_EXEC && (A::APPROVES & APPROVE_EXECUTION) == 0)
+
+    fn take(_ at: u256) -> Option<u256> uses (tx: TxView) {
+        match A::take(at) {
+            Option::Some(next) => B::take(next),
+            Option::None => Option::None,
+        }
+    }
+}
+
+/// Checks the well-formedness rules of a shape, in this order, and fails to
+/// compile with the message of the first that does not hold.
+pub const fn shape_check(
+    _ ordered: bool,
+    _ this_count: u256,
+    _ approves: u256,
+    _ double_approval: bool,
+    _ pay_before_exec: bool,
+) -> bool {
+    assert!(
+        ordered,
+        "shape: proof frames come first, then validation frames, then actions",
+    )
+    assert!(
+        this_count == 1,
+        "shape: a shape names the handler's own frame exactly once (This<..>)",
+    )
+    assert!(
+        !double_approval,
+        "shape: a scope is approved twice; the second APPROVE reverts",
+    )
+    assert!(
+        !pay_before_exec,
+        "shape: payment is approved before execution; APPROVE of payment reverts unless an earlier frame approved execution",
+    )
+    assert!(
+        approves == APPROVE_BOTH,
+        "shape: the frames do not approve both execution and payment, so no valid transaction matches",
+    )
+    true
+}
+
+impl<S: Slot> Shape for Whole<S> {
+    const WELL_FORMED: bool = shape_check(
+        S::ORDERED,
+        S::THIS_COUNT,
+        S::APPROVES,
+        S::DOUBLE_APPROVAL,
+        S::PAY_BEFORE_EXEC,
+    )
+
+    fn matches() -> bool uses (tx: TxView) {
+        match S::take(0) {
+            Option::Some(end) => end == tx.frame_count(),
+            Option::None => false,
+        }
+    }
+}
+
+impl<A: Shape, B: Shape> Shape for Either<A, B> {
+    const WELL_FORMED: bool = A::WELL_FORMED && B::WELL_FORMED
+
+    fn matches() -> bool uses (tx: TxView) {
+        A::matches() || B::matches()
+    }
+}
+
+/// Proofs, the handler's own frame approving execution and payment, then
+/// actions.
+pub type SelfPaid = Whole<Then<Proofs, Then<This<ExecPay>, Body>>>
+
+/// Proofs, the handler's own frame approving execution, a payer's frame, then
+/// actions.
+pub type Sponsored = Whole<Then<Proofs, Then<This<Exec>, Then<Payer, Body>>>>
+
+/// Either of the two.
+pub type SelfOrSponsored = Either<SelfPaid, Sponsored>

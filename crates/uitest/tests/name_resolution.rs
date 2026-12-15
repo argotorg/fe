@@ -22,7 +22,31 @@ fn run_name_resolution(db: &mut DriverDataBase, fixture: &Fixture) {
     );
     let top_mod = db.top_mod(file);
     let diags = db.run_on_top_mod(top_mod).format_diags(db);
-    snap_test!(diags, fixture.path());
+    if std::path::Path::new(fixture.path())
+        .file_name()
+        .is_some_and(|name| name == "direct_evm_frame_ops_private.fe")
+    {
+        let mut errors: Vec<_> = diags
+            .lines()
+            .filter(|line| line.starts_with("error["))
+            .collect();
+        errors.sort_unstable();
+        assert_eq!(
+            errors,
+            [
+                "approve",
+                "eventdatacopy",
+                "setcodefrom",
+                "setselfdelegate",
+                "txparam",
+                "txtrace"
+            ]
+            .map(|operation| format!("error[2-0003]: `{operation}` is not visible")),
+            "{diags}"
+        );
+    } else {
+        snap_test!(diags, fixture.path());
+    }
 }
 
 #[cfg(target_family = "wasm")]

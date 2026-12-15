@@ -1,0 +1,19 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/frame/zero_as_claim_message.fe
+---
+error[8-0000]: type mismatch
+  ┌─ zero_as_claim_message.fe:7:43
+  │
+7 │     proves<LeanSphincs>(key: pk, message: 0)
+  │                                           ^ expected `Msg`, but `{integer}` is given
+
+error[8-0031]: type annotation is needed
+  ┌─ zero_as_claim_message.fe:7:43
+  │
+7 │     proves<LeanSphincs>(key: pk, message: 0)
+  │                                           ^
+  │                                           │
+  │                                           type annotation is needed
+  │                                           no default type is provided for an integer type. consider giving integer type

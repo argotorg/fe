@@ -182,7 +182,7 @@ fn lower_runtime_body<'db>(
     instance: RuntimeInstance<'db>,
 ) -> Result<LoweredRuntimeBody<'db>, LowerError> {
     let mut body = runtime_body_with_lane_holds(db, instance).clone()?;
-    unwind_halts(db, &mut body);
+    unwind_halts(db, &mut body)?;
     // Anchor lowering to the canonical class discipline: in debug builds,
     // verify each body as it is produced so a divergence is attributed to
     // the instance being lowered instead of surfacing later at package

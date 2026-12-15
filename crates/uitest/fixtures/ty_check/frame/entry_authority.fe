@@ -1,0 +1,9 @@
+use std::evm::frame::{SelfPaid, enter_verify}
+
+pub contract Account {
+    recv {
+        _ {
+            let _context = enter_verify<SelfPaid>()
+        }
+    }
+}

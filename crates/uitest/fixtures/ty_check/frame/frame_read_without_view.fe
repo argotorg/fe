@@ -1,0 +1,22 @@
+// A frame read where no frame context is provided. The arm `Peek`
+// declares no `TxView`, and nothing provides one.
+use std::evm::frame::{LeanSphincs, Msg, SphincsKey, TxView, proves}
+
+msg PeekMsg {
+    #[selector = sol("peek()")]
+    Peek -> bool,
+}
+
+pub fn owner_signed(_ pk: SphincsKey) -> bool uses (tx: TxView) {
+    proves<LeanSphincs>(key: pk, message: Msg::SigHash)
+}
+
+pub contract Peeker {
+    mut pk: u256,
+
+    recv PeekMsg {
+        Peek {} -> bool uses (pk) {
+            owner_signed(SphincsKey { word: pk })
+        }
+    }
+}

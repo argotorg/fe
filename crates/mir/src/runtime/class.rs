@@ -458,6 +458,56 @@ fn builtin_result_class<'db>(
             verify_word_value(body, *index)?;
             Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
         }
+        RuntimeBuiltin::TxParam { param: word } | RuntimeBuiltin::SetCodeFrom { source: word } => {
+            verify_word_value(body, *word)?;
+            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
+        }
+        RuntimeBuiltin::FrameDataLoad {
+            offset: first,
+            frame_index: second,
+        }
+        | RuntimeBuiltin::FrameParam {
+            frame_index: first,
+            param: second,
+        }
+        | RuntimeBuiltin::TxTrace {
+            param: first,
+            index: second,
+        } => {
+            verify_word_value(body, *first)?;
+            verify_word_value(body, *second)?;
+            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
+        }
+        RuntimeBuiltin::HasClaim { verifier, key, msg } => {
+            verify_word_value(body, *verifier)?;
+            verify_word_value(body, *key)?;
+            verify_word_value(body, *msg)?;
+            Ok(Some(RuntimeClass::Scalar(word_scalar_class())))
+        }
+        RuntimeBuiltin::FrameDataCopy {
+            dst,
+            offset,
+            len,
+            frame_index,
+        } => {
+            verify_address_operand(db, body, *dst, AddressSpace::Memory)?;
+            verify_word_value(body, *offset)?;
+            verify_word_value(body, *len)?;
+            verify_word_value(body, *frame_index)?;
+            Ok(None)
+        }
+        RuntimeBuiltin::EventDataCopy {
+            index,
+            dst,
+            offset,
+            len,
+        } => {
+            verify_word_value(body, *index)?;
+            verify_address_operand(db, body, *dst, AddressSpace::Memory)?;
+            verify_word_value(body, *offset)?;
+            verify_word_value(body, *len)?;
+            Ok(None)
+        }
         RuntimeBuiltin::Sload { slot } => {
             verify_address_operand(db, body, *slot, AddressSpace::Storage)?;
             Ok(Some(RuntimeClass::Scalar(word_scalar_class())))

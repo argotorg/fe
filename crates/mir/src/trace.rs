@@ -439,11 +439,17 @@ fn runtime_terminator_display(terminator: &RTerminator<'_>) -> String {
         } => format!("match_enum {tag:?}, {enum_layout:?}, {cases:?}, default {default:?}"),
         RTerminator::TerminalCall { callee, args } => format!("tail_call {callee:?}({args:?})"),
         RTerminator::ReturnData { offset, len } => format!("return_data {offset:?}, {len:?}"),
+        RTerminator::Approve {
+            offset, len, scope, ..
+        } => {
+            format!("approve {offset:?}, {len:?}, {scope:?}")
+        }
         RTerminator::ReturnCode { offset, len } => format!("return_code {offset:?}, {len:?}"),
         RTerminator::Revert { offset, len } => format!("revert {offset:?}, {len:?}"),
         RTerminator::RevertEmpty => "revert_empty".to_string(),
         RTerminator::Panic { code } => format!("panic {code:?}"),
         RTerminator::SelfDestruct { beneficiary } => format!("selfdestruct {beneficiary:?}"),
+        RTerminator::SetSelfDelegate { delegate } => format!("setselfdelegate {delegate:?}"),
         RTerminator::Trap(kind) => format!("trap({})", kind.as_str()),
         RTerminator::Return(value) => format!("return {value:?}"),
         RTerminator::Yield { value, resume } => {
@@ -573,11 +579,13 @@ fn terminator_edges(from: RBlockId, terminator: &RTerminator<'_>) -> Vec<Runtime
         }],
         RTerminator::TerminalCall { .. }
         | RTerminator::ReturnData { .. }
+        | RTerminator::Approve { .. }
         | RTerminator::ReturnCode { .. }
         | RTerminator::Revert { .. }
         | RTerminator::RevertEmpty
         | RTerminator::Panic { .. }
         | RTerminator::SelfDestruct { .. }
+        | RTerminator::SetSelfDelegate { .. }
         | RTerminator::Trap(_)
         | RTerminator::Return(_)
         | RTerminator::Stop => Vec::new(),

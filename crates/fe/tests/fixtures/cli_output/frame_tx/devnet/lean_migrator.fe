@@ -1,0 +1,18 @@
+// Initializes a key and changes an account to code-controlled delegation.
+use std::evm::{Address, Ctx, Delegation, RawOps, revert_empty}
+
+pub contract LeanMigrator uses (ctx: Ctx, raw: RawOps, delegation: mut Delegation) {
+    mut key: u256
+
+    recv {
+        #[payable]
+        _ uses (ctx, raw, mut delegation, mut key) {
+            if ctx.caller() != ctx.address() || raw.calldatasize() < 64 {
+                revert_empty()
+            }
+            key = raw.calldataload(0)
+            let delegate = Address::from_word_truncate(raw.calldataload(32))
+            unsafe { delegation.set_self_delegate_raw(delegate) }
+        }
+    }
+}

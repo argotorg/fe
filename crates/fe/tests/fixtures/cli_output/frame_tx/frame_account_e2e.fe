@@ -1,0 +1,40 @@
+// Exercises the raw validation and sender-frame reads in a single contract.
+use std::evm::{Address, FrameTx}
+use std::evm::frame::{FRAMEPARAM_MODE, FRAME_MODE_VERIFY, Grant, SECP256K1_VERIFIER}
+
+const OWNER_KEY: u256 = 0x7e5f4552091a69125d5dfcb7b8c2659029395bdf
+
+msg AccountMsg {
+    #[selector = sol("validate()")]
+    Validate,
+    #[selector = sol("record()")]
+    Record,
+}
+
+pub contract FrameE2eAccount uses (frame: mut FrameTx) {
+    mut frames_seen: u256
+    mut first_word: u256
+
+    recv AccountMsg {
+        Validate {} uses (mut frame) {
+            let current = frame.current_frame_index()
+            if frame.frame_param(frame: current, FRAMEPARAM_MODE) != FRAME_MODE_VERIFY {
+                std::evm::revert_empty()
+            }
+            let hash = frame.sig_hash()
+            if frame.has_claim(
+                verifier: Address::new(SECP256K1_VERIFIER),
+                key: OWNER_KEY,
+                message: hash,
+            ) {
+                frame.approve(Grant::both())
+            }
+            std::evm::revert_empty()
+        }
+
+        Record {} uses (frame, mut frames_seen, mut first_word) {
+            frames_seen = frame.frame_count()
+            first_word = frame.frame_data_load(frame: frame.current_frame_index(), offset: 0)
+        }
+    }
+}
