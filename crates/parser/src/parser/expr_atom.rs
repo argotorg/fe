@@ -390,7 +390,10 @@ impl super::Parse for PathExprScope {
             })
         })?;
 
-        if parser.current_kind() == Some(SyntaxKind::LBrace) && self.allow_record_init {
+        // The `{` of a record initializer must follow the path on the same line.
+        // Otherwise `let s = a` followed by a block statement on the next line
+        // would be read as the record initializer `a { .. }`.
+        if self.allow_record_init && parser.current_kind_same_line() == Some(SyntaxKind::LBrace) {
             parser.set_scope_kind(SyntaxKind::RecordInitExpr);
             parser.parse(RecordFieldListScope::default())?;
         }
@@ -420,9 +423,11 @@ impl super::Parse for RecordFieldScope {
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
 
+        // Skip trivia between the label and the colon too, so that
+        // `Point { x : n }` is parsed like `Point { x: n }`.
         if matches!(
-            parser.peek_two(),
-            (Some(SyntaxKind::Ident), Some(SyntaxKind::Colon))
+            parser.peek_n_non_trivia(2).as_slice(),
+            [SyntaxKind::Ident, SyntaxKind::Colon]
         ) {
             parser.bump_if(SyntaxKind::Ident);
             parser.bump_expected(SyntaxKind::Colon);

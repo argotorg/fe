@@ -297,3 +297,90 @@ fn trailing_comment_stays_on_its_list_element_line() {
         format_str(&formatted, &config).expect("reformat should succeed"),
     );
 }
+
+/// The parser reads a record initializer's `{` only when it is on the path's
+/// line, so the formatter must keep it there, however long the path or the
+/// field list is.
+#[test]
+fn record_initializer_brace_stays_on_the_paths_line() {
+    let config = Config::default();
+    let sources = [
+        "fn f() {\n    let p = Point {\n        x: 1,\n        y: 2,\n    }\n}\n",
+        "fn f() {\n    let p = some_module::another_module::VeryLongStructNameForTheFormatter { first_field: 1, second_field: 2, third_field: 3 }\n}\n",
+        "fn f() {\n    let p = Wrapper<VeryLongTypeNameNumberOne, VeryLongTypeNameNumberTwo, VeryLongTypeNameNumberThree, VeryLongTypeNameNumberFour> { a: 1 }\n}\n",
+    ];
+    for source in sources {
+        let formatted = format_str(source, &config).expect("format should succeed");
+        let (green, errors) = parse_source_file(&formatted, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{errors:#?}\n{formatted}");
+        let syntax = SyntaxNode::new_root(green);
+        let records: Vec<_> = syntax
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+            .collect();
+        assert_eq!(records.len(), 1, "{formatted}");
+        assert_eq!(
+            formatted,
+            format_str(&formatted, &config).expect("reformat should succeed"),
+            "formatting is not stable",
+        );
+    }
+}
+
+#[test]
+fn record_initializer_brace_on_a_later_line_is_not_reformatted_as_one() {
+    let config = Config::default();
+    for source in [
+        "fn f() {\n    let p = Point\n    { x: 1, y: 2 }\n}\n",
+        "fn f() {\n    let p = Point // note\n    { x: 1 }\n}\n",
+    ] {
+        let result = format_str(source, &config);
+        assert!(
+            result.is_err(),
+            "the brace is a block, not a record initializer: {result:?}",
+        );
+    }
+}
+
+/// Inside delimiters no statement break separates a path from its brace, but
+/// the layout is the same there: the brace stays on the path's line, however
+/// much of the surrounding call, array or literal has to be broken.
+#[test]
+fn record_initializer_brace_stays_on_the_paths_line_in_nested_contexts() {
+    let config = Config::default();
+    let long_path = "some_module::another_module::VeryLongStructNameForTheFormatter";
+    let generic_path = "Wrapper<VeryLongTypeNameNumberOne, VeryLongTypeNameNumberTwo, VeryLongTypeNameNumberThree, VeryLongTypeNameNumberFour>";
+    let fields = "first_field: 1, second_field: 2, third_field: 3";
+    for path in [long_path, generic_path, "Point"] {
+        let literal = format!("{path} {{ {fields} }}");
+        let cases = [
+            (format!("consume({literal})"), 1),
+            (format!("consume(first, p: {literal}, last)"), 1),
+            (format!("let a = ({literal})"), 1),
+            (format!("let a = ({literal}, 2)"), 1),
+            (format!("let a = [{literal}, {literal}]"), 2),
+            (format!("let a = b[{literal}]"), 1),
+            (format!("return {literal}"), 1),
+            (
+                format!("let a = Outer {{ inner: {literal}, other: {literal} }}"),
+                3,
+            ),
+        ];
+        for (statement, expected) in cases {
+            let source = format!("fn f() {{\n    {statement}\n}}\n");
+            let formatted = format_str(&source, &config).expect("format should succeed");
+            let (green, errors) = parse_source_file(&formatted, RecoveryMode::NoRecover);
+            assert!(errors.is_empty(), "{errors:#?}\n{formatted}");
+            let records = SyntaxNode::new_root(green)
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+                .count();
+            assert_eq!(records, expected, "{formatted}");
+            assert_eq!(
+                formatted,
+                format_str(&formatted, &config).expect("reformat should succeed"),
+                "formatting is not stable:\n{formatted}",
+            );
+        }
+    }
+}
