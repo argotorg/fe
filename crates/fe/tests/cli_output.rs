@@ -7971,11 +7971,11 @@ fn test_cli_check_judges_a_generic_constant_of_the_checked_package_where_it_is_e
             1,
         ),
         (
-            "g2_parameter_read_never_evaluated",
+            "g2_parameter_read_never_evaluated_is_judged_where_written",
             "pub struct W<const N: usize> {}\n\
              impl<const N: usize> W<N> { pub const C: usize = N + u::peek() }\n\
              pub fn g() -> usize { 0 }\n",
-            0,
+            1,
         ),
         (
             "g3_trait_default_reading_self",
@@ -8011,6 +8011,9 @@ fn test_cli_check_judges_a_generic_constant_of_the_checked_package_where_it_is_e
             } else {
                 assert_ne!(rc, 0, "{app}: expected a trust error:\n{out}");
                 assert_eq!(found, *denials, "{app}: denials:\n{out}");
+                if name.starts_with("g2_") {
+                    assert!(out.contains("src/lib.fe:2:1"), "{app}: place:\n{out}");
+                }
             }
         }
     }
@@ -8892,21 +8895,16 @@ fn test_cli_check_reads_the_declarations_of_selected_implementations_without_run
     assert!(!out.contains("error[16-0015]"), "p5_header_growing:\n{out}");
 }
 
-/// The completeness check of the trust walk (`FE_TRUST_ORACLE`): while a
-/// package is checked, every package whose unsafe code any evidence named, and
-/// that is neither trusted nor denied, is printed. For each trust fixture the
-/// printed set must EQUAL the set listed in `unsafe_trust_oracle_expected.tsv`
+/// The completeness check of the trust walk (`FE_TRUST_ORACLE`): the package is
+/// checked first, with recording on, and the diagnostics of its dependencies
+/// run afterwards with recording off, so a recorded evaluation is one that the
+/// package's own check caused. Every package whose unsafe code such an
+/// evaluation named, and that the package neither trusts nor denies, is
+/// printed, as is an escaped evaluation that names one. For each trust fixture
+/// the printed set must EQUAL the set listed in `unsafe_trust_oracle_expected.tsv`
 /// (empty when the fixture has no row), in both directions: a new entry means
-/// evidence that the walk did not judge, a disappearing entry means the table is
-/// stale, and either is looked at. Each row says which declaration of which
-/// dependency produced the evidence and why the checked package does not reach
-/// it.
-///
-/// This is the eager form of the check: dependency declaration checks run in the
-/// same process and their evidence is recorded, which the rows account for. The
-/// lazy form (only what the checked package's own check evaluates) and an
-/// evaluation that records which package asked are open refinements; a cached
-/// evaluation cannot be attributed by recording alone.
+/// evidence that no judged site denotes, a disappearing entry means the table is
+/// stale. The table has no row today: the check is silent on every trust fixture.
 #[test]
 fn test_cli_trust_oracle_prints_exactly_the_listed_packages() {
     let fixtures =
@@ -9328,63 +9326,82 @@ fn test_cli_check_judges_an_evaluation_that_a_workspace_member_checks_and_anothe
     }
 }
 
-/// Where the check performs no evaluation that runs the dependency's unsafe
-/// code, nothing is judged: each program below declares a generic item whose
-/// written type or default calls `u::peek()` after the parameter, and no
-/// evaluation happens until the item is used. Accepted, with and without the
-/// permission.
+/// A constant expression that a package writes is judged where it is written,
+/// whether or not anything evaluates it: each program below declares a generic
+/// item whose written type, default or condition calls `u::peek()` after the
+/// parameter, and nothing uses the item. Each is refused once, at the place
+/// that writes the constant, naming `u`; with the permission each is accepted.
 #[test]
-fn test_cli_check_does_not_judge_an_evaluation_that_nothing_runs() {
+fn test_cli_check_judges_a_constant_that_nothing_evaluates() {
     let temp = tempdir().expect("tempdir");
     let root = temp.path();
     write_unsafe_peek_package(root);
+    // (name, source, the place of the denial)
     let programs = [
         (
             "alias",
             "pub type GA<const N: usize> = [u8; N + u::peek()]\n",
+            "src/lib.fe:1:1",
         ),
         (
             "default",
             "pub struct D<const N: usize, const M: usize = { N + u::peek() }> {}\n",
+            "src/lib.fe:1:1",
         ),
         (
             "fn_signature",
             "pub fn h<const N: usize>(_ a: [u8; N + u::peek()]) {}\n",
+            "src/lib.fe:1:31",
         ),
         (
             "impl_header",
             "pub struct B<const N: usize> {}\npub trait Tr {}\nimpl<const N: usize> Tr for B<{ N + u::peek() }> {}\n",
+            "src/lib.fe:3:1",
         ),
         (
             "inherent_const",
             "pub struct W<const N: usize> {}\nimpl<const N: usize> W<N> { pub const C: usize = N + u::peek() }\n",
+            "src/lib.fe:2:1",
         ),
         (
             "trait_const_default",
             "pub trait Tr<const N: usize> { const C: usize = N + u::peek() }\n",
+            "src/lib.fe:1:1",
         ),
         (
             "where_predicate",
             "pub fn g<const N: usize>() -> usize where N < u::peek() { N }\n",
+            "src/lib.fe:1:43",
         ),
         (
             "trait_default_without_an_impl",
             "pub trait Tr { const K: usize\n const C: usize = Self::K + u::peek() }\n",
+            "src/lib.fe:1:1",
         ),
     ];
-    for (name, lib) in programs {
-        for granted in [false, true] {
-            let dir = if granted {
-                format!("{name}_yes")
-            } else {
-                name.to_string()
-            };
-            write_package_using_u(root, &dir, lib, granted);
-            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 90)
-                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
-            assert_eq!(rc, 0, "{dir}: expected acceptance:\n{out}");
+    let mut failures: Vec<String> = Vec::new();
+    for (name, lib, place) in programs {
+        write_package_using_u(root, name, lib, false);
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 90)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        if rc == 0
+            || out.matches("error[16-0015]").count() != 1
+            || !out.contains("`u`")
+            || !out.contains(place)
+        {
+            failures.push(format!(
+                "{name}: expected exactly one denial naming `u` at {place} (rc {rc}):\n{out}"
+            ));
+        }
+        let granted = format!("{name}_yes");
+        write_package_using_u(root, &granted, lib, true);
+        let (out, rc) = run_fe_check_bounded(&root.join(&granted), 90)
+            .unwrap_or_else(|| panic!("{granted}: checking did not finish within 90 s"));
+        if rc != 0 {
+            failures.push(format!("{granted}: with the permission (rc {rc}):\n{out}"));
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
 /// A package `sl` whose `sel` calls `u::peek()` only in the arm that a `true`
@@ -9558,10 +9575,10 @@ fn test_cli_check_judges_what_an_inlined_body_records_when_it_is_entered() {
 /// A closed call of an ungranted package's unsafe code, put inside a generic
 /// expression or type at each place where the compiler evaluates constants while it
 /// lowers, checks or normalizes types and bodies. The outcome of each program is
-/// recorded as observed: how many denials without the permission (0 where the
-/// compiler does not evaluate the type where it is declared), the same program
-/// accepted with the permission, and the oracle silent about packages that no
-/// check judged.
+/// recorded as observed: how many denials without the permission (a constant
+/// that the package writes is judged where it is written, so a generic type that
+/// nothing evaluates is refused too), the same program accepted with the
+/// permission, and the oracle silent about packages that no check judged.
 #[test]
 fn test_cli_check_judges_a_closed_unsafe_call_at_each_place_that_evaluates_constants() {
     let temp = tempdir().expect("tempdir");
@@ -9575,14 +9592,14 @@ fn test_cli_check_judges_a_closed_unsafe_call_at_each_place_that_evaluates_const
 pub type A<const N: usize> = W<{ N + u::peek() }>
 pub fn f<const N: usize>(_ x: A<N>) {}
 ",
-            0,
+            1,
         ),
         (
             "b1_arg_in_field",
             "pub struct W<const N: usize> {}
 pub struct H<const N: usize> { pub w: W<{ N + u::peek() }> }
 ",
-            0,
+            1,
         ),
         (
             "b1_arg_in_impl_header",
@@ -9590,7 +9607,7 @@ pub struct H<const N: usize> { pub w: W<{ N + u::peek() }> }
 pub trait Tr {}
 impl<const N: usize> Tr for W<{ N + u::peek() }> {}
 ",
-            0,
+            1,
         ),
         (
             "b1_arg_in_let",
@@ -9604,7 +9621,7 @@ pub fn f<const N: usize>() { let _y: W<{ N + u::peek() }> = W {} }
             "pub struct W<const N: usize> {}
 pub fn f<const N: usize>(_ x: W<{ N + u::peek() }>) {}
 ",
-            0,
+            1,
         ),
         (
             "b1_closed_arg_in_sig",
@@ -9670,7 +9687,7 @@ pub trait Tr {}
 impl<const N: usize> Tr for W<N> {}
 pub struct H<const N: usize> where W<{ N + u::peek() }>: Tr { pub x: u8 }
 ",
-            0,
+            1,
         ),
         (
             "b4_wf_where",
@@ -9679,7 +9696,7 @@ pub trait Tr {}
 impl<const N: usize> Tr for W<N> {}
 pub fn f<const N: usize>() where W<{ N + u::peek() }>: Tr {}
 ",
-            0,
+            1,
         ),
         (
             "b5_concrete_field",
@@ -9739,6 +9756,22 @@ pub fn g() -> usize { k<{ u::peek() }>() }
             let found = out.matches("error[16-0015]").count();
             let unjudged = out.matches("trust-oracle: evidence names").count();
             let expected = if granted { 0 } else { *denials };
+            // Where a constant that nothing evaluates is refused, the place is the
+            // text that writes it.
+            let place = match *name {
+                "b1_alias_used" | "b1_arg_in_field" => Some("src/lib.fe:2:1"),
+                "b1_arg_in_impl_header" => Some("src/lib.fe:3:1"),
+                "b1_arg_in_sig" => Some("src/lib.fe:2:31"),
+                "b4_wf_field_where" => Some("src/lib.fe:4:1"),
+                "b4_wf_where" => Some("src/lib.fe:4:34"),
+                _ => None,
+            };
+            if !granted
+                && let Some(place) = place
+                && !out.contains(place)
+            {
+                failures.push(format!("{dir}: expected the denial at {place}:\n{out}"));
+            }
             if found != expected || (rc == 0) != (expected == 0) || unjudged != 0 {
                 failures.push(format!(
                     "{dir}: expected {expected} denial(s), found {found} (rc {rc}), the oracle named {unjudged} unjudged package(s):\n{out}"
