@@ -4095,3 +4095,46 @@ mod tests {
         assert!(capture.bind_identity_with(&db, &foreign_subst).is_none());
     }
 }
+
+/// The unsafe code used by judging the constant `const_ty` where it is written:
+/// by evaluating it as far as its parameters allow, and by the largest
+/// parameter-free parts of it and of the result. Whatever an evaluation ends in,
+/// its evidence counts.
+pub(crate) fn constant_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+) -> PackageEvidence<'db> {
+    let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
+    let mut used = EvidenceSink::for_query();
+    used.union(db, evaluated.evidence);
+    used.union(db, closed_parts_evidence(db, const_ty));
+    used.union(db, closed_parts_evidence(db, evaluated.value));
+    used.finish(db)
+}
+
+/// The unsafe code used by judging each constant that the type `ty` holds
+/// (`constant_evidence`).
+pub(crate) fn type_constants_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> PackageEvidence<'db> {
+    struct Constants<'db> {
+        db: &'db dyn HirAnalysisDb,
+        used: EvidenceSink<'db>,
+    }
+    impl<'db> TyVisitor<'db> for Constants<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_const_ty(&mut self, part: &ConstTyId<'db>) {
+            self.used.union(self.db, constant_evidence(self.db, *part));
+        }
+    }
+
+    let mut constants = Constants {
+        db,
+        used: EvidenceSink::for_query(),
+    };
+    ty.visit_with(&mut constants);
+    constants.used.finish(db)
+}

@@ -12,7 +12,10 @@ use crate::analysis::name_resolution::{
 };
 use crate::analysis::semantic::EvidenceSink;
 use crate::analysis::ty::canonical::Canonicalized;
-use crate::analysis::ty::trait_resolution::constraint::collect_constraints;
+use crate::analysis::ty::trait_resolution::{
+    candidates::{Pattern, candidate_charge},
+    constraint::collect_constraints,
+};
 use crate::analysis::ty::{
     const_ty::ConstBodyLowering,
     subst::substitute_complete,
@@ -2797,6 +2800,15 @@ fn written_type_check_query<'db>(
             }
             WrittenEntry::Type(written) => {
                 span = Some(written.span.clone());
+                // A projection written here puts its trait requirement to every
+                // implementation of the trait that fits it.
+                for &(goal, _) in &written.requirements.projections {
+                    used.union(
+                        db,
+                        candidate_charge(db, Pattern::Trait(goal), written.scope.ingot(db))
+                            .evidence,
+                    );
+                }
                 let has_unmet_bound = !written.requirements.bounds.is_empty()
                     && !check_goals_wf(db, solve_cx(written.scope), &written.requirements.bounds)
                         .is_wf();

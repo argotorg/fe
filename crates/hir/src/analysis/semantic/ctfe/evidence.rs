@@ -18,7 +18,7 @@ use crate::{
         semantic::{SemOrigin, SemanticInstance, access::TrustSite},
         ty::ty_check::BodyOwner,
     },
-    hir_def::{BlockKind, Body, Expr, ExprId, HirIngot, ItemKind, Partial, StmtId},
+    hir_def::{BlockKind, Body, Expr, ExprId, HirIngot, ImplTrait, ItemKind, Partial, StmtId},
     span::lazy_spans::{LazyBodySpan, LazyExprSpan, LazyStmtSpan},
     visitor::{Visitor, VisitorCtxt, walk_body, walk_expr, walk_stmt},
 };
@@ -33,6 +33,10 @@ pub struct Reliance<'db> {
     pub author: Ingot<'db>,
     pub user: BodyOwner<'db>,
     pub site: TrustSite<'db>,
+    /// The implementation whose header or `where` clause ran this code when it
+    /// was compared with a requirement of the checked package (the candidate
+    /// charge), if it is the reason the code ran.
+    pub via: Option<ImplTrait<'db>>,
 }
 
 #[salsa::interned]
@@ -58,6 +62,26 @@ impl<'db> PackageEvidence<'db> {
             Some(set) => set.entries(db),
             None => &[],
         }
+    }
+
+    /// The same evidence, each entry that has no implementation yet marked as
+    /// run by `implementation`.
+    pub(crate) fn through(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        implementation: ImplTrait<'db>,
+    ) -> Self {
+        if self.is_empty() {
+            return self;
+        }
+        let mut marked = EvidenceBuilder::default();
+        for &reliance in self.entries(db) {
+            marked.push(Reliance {
+                via: reliance.via.or(Some(implementation)),
+                ..reliance
+            });
+        }
+        marked.finish(db)
     }
 
     /// The evidence of the authors that `other` does not name: what remains of

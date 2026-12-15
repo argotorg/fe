@@ -1656,3 +1656,15 @@ fn probe(value: own Wrapper<u16>) {}
         assert_eq!(resolved.impl_args(&db), &[instantiated]);
     }
 }
+
+/// The implementations written in `ingot` and its dependencies for the head of
+/// `ty`, as indexed by syntax and lowered to their headers only: nothing is
+/// compared, unified or evaluated. The candidate relation filters them
+/// (`candidates::candidates`).
+pub(crate) fn raw_impls_for_self<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    ty: TyId<'db>,
+) -> Vec<ImplementorId<'db>> {
+    ingot_trait_env(db, ingot).impls_for_self_key(db, ty.base_ty(db))
+}

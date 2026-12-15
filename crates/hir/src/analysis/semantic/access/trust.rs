@@ -54,7 +54,11 @@ use crate::{
             subst::substitute_complete,
             trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
             trait_lower::{impl_declaration_obligations, lower_impl_trait},
-            trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
+            trait_resolution::{
+                Selection, TraitSolveCx,
+                candidates::{Pattern, candidate_charge},
+                constraint::collect_constraints,
+            },
             ty_check::{
                 BodyOwner, ConstRef, Members, TypedBody, WrittenConst, body_requirement_evidence,
                 contract_slot_bodies, declaration_const_evaluations,
@@ -127,6 +131,7 @@ impl<'db> UnsafeTrust<'db> {
                 user: reliance.user,
                 site: reliance.site,
                 author: reliance.author,
+                through: reliance.via,
             })
             .collect()
     }
@@ -736,6 +741,7 @@ fn push_unsafe_impls<'db>(
                 author,
                 user,
                 site: TrustSite::UnsafeImpl(implementation),
+                via: None,
             });
         }
     }
@@ -883,9 +889,22 @@ fn selected_impl_declaration_entries<'db>(
         return Vec::new();
     }
     let origin = SemOrigin::Body(instance.key(db).owner(db));
+    let ingot = instance.key(db).owner(db).scope().ingot(db);
     let mut found = Vec::new();
-    walk_selected_impls(db, instance, true, |implementation, _, args| {
-        let evidence = selection_evidence(db, implementation, args);
+    let mut charged = FxHashSet::default();
+    walk_selected_impls(db, instance, true, |implementation, goal, args| {
+        let mut used = EvidenceBuilder::default();
+        used.union(db, selection_evidence(db, implementation, args));
+        // The requirement that the selection answers is put to every
+        // implementation of its trait whose shape fits it; the package answers for
+        // what comparing them evaluates, not only for the one selected.
+        if charged.insert(goal) {
+            used.union(
+                db,
+                candidate_charge(db, Pattern::Trait(goal), ingot).evidence,
+            );
+        }
+        let evidence = used.finish(db);
         if !evidence.is_empty() {
             found.push((origin, evidence));
         }
@@ -1637,6 +1656,7 @@ pub(crate) fn entry_evidence<'db>(
             author,
             user: owner,
             site,
+            via: None,
         });
     }
     used.union(db, instance_impl_reliance(db, instance));
@@ -1667,6 +1687,9 @@ pub struct UntrustedUnsafeUse<'db> {
     pub site: TrustSite<'db>,
     /// The untrusted ingot that wrote the unsafe code.
     pub author: Ingot<'db>,
+    /// The implementation, in another package, that the compiler compared with a
+    /// requirement of this one, and whose header or `where` clause ran the code.
+    pub through: Option<ImplTrait<'db>>,
 }
 
 impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
@@ -1709,13 +1732,26 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
                 format!("this {subject} relies on an `unsafe impl` of `{name}`"),
             ),
         };
+        let mut labels = vec![
+            SubDiagnostic::new(LabelStyle::Primary, primary, self.call.resolve(db)),
+            SubDiagnostic::new(LabelStyle::Secondary, secondary_text, secondary),
+        ];
+        // The unsafe code ran in a header or `where` clause that the compiler
+        // compared with a requirement written here.
+        if let Some(implementation) = self.through {
+            let owner = self.dependency_name(db, implementation.top_mod(db).ingot(db).base(db));
+            labels.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                format!(
+                    "this implementation in `{owner}` is compared with the requirement here; its header or `where` clause uses unsafe code in `{name}`"
+                ),
+                implementation.span().resolve(db),
+            ));
+        }
         CompleteDiagnostic::new(
             Severity::Error,
             title,
-            vec![
-                SubDiagnostic::new(LabelStyle::Primary, primary, self.call.resolve(db)),
-                SubDiagnostic::new(LabelStyle::Secondary, secondary_text, secondary),
-            ],
+            labels,
             vec![self.fix(db, ingot, &name)],
             GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 15),
         )

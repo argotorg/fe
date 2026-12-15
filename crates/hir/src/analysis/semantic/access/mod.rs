@@ -536,6 +536,7 @@ fn collect_semantic_access_with_blocked<'db>(
                             user: owner,
                             site,
                             author,
+                            through: None,
                         }));
                     }
                 }

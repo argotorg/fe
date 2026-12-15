@@ -5,17 +5,36 @@
 //! implementations can have a given head. The method table, the table of
 //! implementation constants and the trait implementation index narrow by it, so
 //! asking about one type reads nothing of the implementations written for
-//! another.
+//! another. It also holds the candidate relation (`admit`, `candidates`) and the
+//! charge of what the candidates of a requirement make the compiler evaluate
+//! (`candidate_charge`).
 
-use super::table_solver::is_shape_eval_head;
+use std::collections::VecDeque;
+
+use common::ingot::Ingot;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::{TraitSolveCx, table_solver::is_shape_eval_head};
 use crate::{
     analysis::{
         HirAnalysisDb,
         name_resolution::{NameResKind, resolve_type_path_definition},
+        semantic::{EvidenceBuilder, PackageEvidence, graph_unsafe_ingots},
         ty::{
+            canonical::Canonical,
+            const_ty::{
+                ConstCaptureEnv, ConstTyData, type_constants_evidence,
+                written_body_closed_parts_evidence,
+            },
+            fold::{TyFoldable, TyFolder},
             provider::AddressSpace,
-            trait_def::{ImplementorId, TraitInstId},
+            trait_def::{
+                ImplementorId, ImplementorOrigin, TraitInstId, impls_for_trait_def,
+                impls_for_trait_in_ingots, raw_impls_for_self,
+            },
             trait_lower::ImplSelfKey,
+            trait_resolution::constraint::collect_candidate_constraints,
+            ty_check::where_predicate_bodies,
             ty_def::{PrimTy, TyBase, TyData, TyId},
             unify::UnificationTable,
         },
@@ -116,9 +135,13 @@ pub(crate) fn key_admits<'db>(
 // The candidate relation ------------------------------------------------------
 
 /// What an implementation is compared with.
+#[derive(Clone, Debug)]
 pub(crate) enum Pattern<'db> {
     /// A trait goal: every trait argument, the self type first.
     Trait(TraitInstId<'db>),
+    /// A goal that an implementation's `where` clause poses: the parameters of
+    /// that implementation that the requirement did not bind are holes.
+    TraitWithHoles(TraitInstId<'db>),
     /// An implementation of any trait, or of the one trait, for a self type.
     SelfTy {
         ty: TyId<'db>,
@@ -160,7 +183,8 @@ pub(crate) fn admit<'db>(
     implementor: ImplementorId<'db>,
 ) -> Option<Candidate<'db>> {
     let admitted = match pattern {
-        Pattern::Trait(goal) => {
+        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
+            let holes = matches!(pattern, Pattern::TraitWithHoles(_));
             let inst = implementor.trait_(db);
             inst.args(db)
                 .iter()
@@ -171,7 +195,7 @@ pub(crate) fn admit<'db>(
                     .args(db)
                     .iter()
                     .zip(goal.args(db))
-                    .all(|(&header, &goal)| shape_admits(db, header, goal, false))
+                    .all(|(&header, &goal)| shape_admits(db, header, goal, holes))
         }
         Pattern::SelfTy { ty, trait_ } => {
             trait_.is_none_or(|trait_| implementor.trait_(db).def(db) == trait_)
@@ -249,5 +273,230 @@ pub(crate) fn shape_admits<'db>(
             false
         }
         _ => true,
+    }
+}
+
+// Candidates and their charge --------------------------------------------------
+
+/// The implementations that `pattern` admits, in the search scope of the
+/// requirement: a trait goal searches the environment of its self type's package
+/// (or `origin`'s, when it has none) and of the trait's; a self type searches
+/// `origin` and the package of the type. Only headers are lowered, and the gate
+/// is shape alone, so nothing is evaluated.
+pub(crate) fn candidates<'db>(
+    db: &'db dyn HirAnalysisDb,
+    pattern: &Pattern<'db>,
+    origin: Ingot<'db>,
+) -> Vec<Candidate<'db>> {
+    let raw: Vec<ImplementorId<'db>> = match pattern {
+        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
+            let (primary, secondary) =
+                TraitSolveCx::search_ingots_for_trait_inst_with_origin(db, origin, *goal);
+            impls_for_trait_in_ingots(db, primary, secondary, Canonical::new(db, *goal)).clone()
+        }
+        Pattern::SelfTy { ty, trait_ } => {
+            let mut ingots = vec![origin];
+            if let Some(ingot) = ty.ingot(db)
+                && ingot != origin
+            {
+                ingots.push(ingot);
+            }
+            ingots
+                .into_iter()
+                .flat_map(|ingot| match trait_ {
+                    Some(trait_) => impls_for_trait_def(db, ingot, *trait_).clone(),
+                    None => raw_impls_for_self(db, ingot, *ty),
+                })
+                .collect()
+        }
+        Pattern::Overlap(implementor) => {
+            let ingot = implementor.hir_impl_trait(db).top_mod(db).ingot(db);
+            impls_for_trait_def(db, ingot, implementor.trait_(db).def(db))
+                .iter()
+                .copied()
+                .filter(|other| other != implementor)
+                .collect()
+        }
+    };
+    let mut seen = FxHashSet::default();
+    raw.into_iter()
+        .filter(|implementor| seen.insert(*implementor))
+        .filter_map(|implementor| admit(db, pattern, implementor))
+        .collect()
+}
+
+/// What the candidates of a requirement make the compiler evaluate, judged for
+/// the package that made it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CandidateCharge<'db> {
+    /// The unsafe code used, each entry marked with the implementation whose
+    /// header or `where` clause ran it.
+    pub(crate) evidence: PackageEvidence<'db>,
+}
+
+/// The depth after which an implementation is charged with its parameters
+/// unbound: the set of implementations is finite, so the closure ends.
+const MAX_CHARGE_DEPTH: usize = 6;
+
+/// The constants that the candidates of `pattern` write in their headers and
+/// `where` clauses, and of the candidates that those clauses require in turn.
+/// Candidacy is decided by shape alone, never by evaluating a constant; the
+/// requirement's package answers for the evaluation that the solver would make
+/// to rule an implementation in or out. The evaluation of a constant under the
+/// bindings that the requirement gives the implementation's parameters is
+/// judged as a written use is: whole when it has no parameter left, else its
+/// largest parameter-free parts.
+pub(crate) fn candidate_charge<'db>(
+    db: &'db dyn HirAnalysisDb,
+    pattern: Pattern<'db>,
+    origin: Ingot<'db>,
+) -> CandidateCharge<'db> {
+    if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+        return CandidateCharge::default();
+    }
+    let mut total = EvidenceBuilder::default();
+    let mut seen: FxHashSet<(ImplementorId<'db>, Vec<(TyId<'db>, TyId<'db>)>)> =
+        FxHashSet::default();
+    let mut queue = VecDeque::from([(pattern, 0usize)]);
+    while let Some((pattern, depth)) = queue.pop_front() {
+        for candidate in candidates(db, &pattern, origin) {
+            let implementor = candidate.implementor();
+            let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
+                continue;
+            };
+            let bindings = if depth > MAX_CHARGE_DEPTH {
+                Vec::new()
+            } else {
+                bind_parameters(db, &pattern, implementor)
+            };
+            if !seen.insert((implementor, bindings.clone())) {
+                continue;
+            }
+            let mut substitution = ParamSubstitution {
+                bindings: bindings.iter().copied().collect(),
+            };
+            let mut used = EvidenceBuilder::default();
+            let header = implementor.trait_(db);
+            for &arg in header
+                .args(db)
+                .iter()
+                .chain(header.assoc_type_bindings(db).values())
+            {
+                let arg = arg.fold_with(db, &mut substitution);
+                used.union(db, type_constants_evidence(db, arg));
+            }
+            for body in where_predicate_bodies(db, ItemKind::ImplTrait(impl_trait)) {
+                used.union(
+                    db,
+                    written_body_closed_parts_evidence(db, body, TyId::bool(db)),
+                );
+            }
+            let predicates =
+                collect_candidate_constraints(db, impl_trait.into()).instantiate_identity();
+            for &predicate in predicates.list(db) {
+                let predicate = predicate.fold_with(db, &mut substitution);
+                for &arg in predicate.args(db) {
+                    used.union(db, type_constants_evidence(db, arg));
+                }
+                queue.push_back((Pattern::TraitWithHoles(predicate), depth + 1));
+            }
+            total.union(db, used.finish(db).through(db, impl_trait));
+        }
+    }
+    CandidateCharge {
+        evidence: total.finish(db),
+    }
+}
+
+/// The parameters of `implementor` that `pattern` binds to a subterm of the
+/// requirement, by shape: a parameter that stands alone where the requirement
+/// has a term. A parameter bound to two different terms stays unbound.
+fn bind_parameters<'db>(
+    db: &'db dyn HirAnalysisDb,
+    pattern: &Pattern<'db>,
+    implementor: ImplementorId<'db>,
+) -> Vec<(TyId<'db>, TyId<'db>)> {
+    fn bind<'db>(
+        db: &'db dyn HirAnalysisDb,
+        header: TyId<'db>,
+        goal: TyId<'db>,
+        found: &mut Vec<(TyId<'db>, Option<TyId<'db>>)>,
+    ) {
+        if goal.has_invalid(db) || header.has_invalid(db) {
+            return;
+        }
+        let is_param = match header.data(db) {
+            TyData::TyParam(_) => true,
+            TyData::ConstTy(const_ty) => matches!(const_ty.data(db), ConstTyData::TyParam(..)),
+            _ => false,
+        };
+        if is_param {
+            match found.iter_mut().find(|(param, _)| *param == header) {
+                Some((_, bound)) if *bound != Some(goal) => *bound = None,
+                Some(_) => {}
+                None => found.push((header, Some(goal))),
+            }
+            return;
+        }
+        let (header_head, header_args) = header.decompose_ty_app(db);
+        let (goal_head, goal_args) = goal.decompose_ty_app(db);
+        if header_head == goal_head {
+            for (&header, &goal) in header_args.iter().zip(goal_args) {
+                bind(db, header, goal, found);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    match pattern {
+        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
+            for (&header, &goal) in implementor.trait_(db).args(db).iter().zip(goal.args(db)) {
+                bind(db, header, goal, &mut found);
+            }
+        }
+        Pattern::SelfTy { ty, .. } => bind(db, implementor.self_ty(db), *ty, &mut found),
+        Pattern::Overlap(_) => {}
+    }
+    found
+        .into_iter()
+        .filter_map(|(param, bound)| Some((param, bound?)))
+        .collect()
+}
+
+/// Replaces implementation parameters by the terms a requirement binds them to.
+struct ParamSubstitution<'db> {
+    bindings: FxHashMap<TyId<'db>, TyId<'db>>,
+}
+
+impl<'db> TyFolder<'db> for ParamSubstitution<'db> {
+    fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+        if !ty.has_param(db) {
+            return ty;
+        }
+        let is_param = match ty.data(db) {
+            TyData::TyParam(_) => true,
+            TyData::ConstTy(const_ty) => matches!(const_ty.data(db), ConstTyData::TyParam(..)),
+            _ => false,
+        };
+        if !is_param {
+            return ty.super_fold_with(db, self);
+        }
+        self.bindings.get(&ty).copied().unwrap_or(ty)
+    }
+
+    fn fold_const_capture(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        capture: &ConstCaptureEnv<'db>,
+    ) -> ConstCaptureEnv<'db> {
+        if let ConstCaptureEnv::Identity(_) = capture
+            && let Some(identity) = capture.complete(db)
+        {
+            return ConstCaptureEnv::from_subst(
+                db,
+                identity.map_values(|formal| self.fold_ty(db, formal)),
+            );
+        }
+        capture.fold_ranges(db, self)
     }
 }

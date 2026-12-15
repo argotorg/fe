@@ -1467,6 +1467,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         author,
                         user: owner,
                         site: TrustSite::Origin(stmt.origin),
+                        via: None,
                     });
                 }
                 self.exec_stmt(frame_idx, stmt)?;
@@ -1480,6 +1481,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     author,
                     user: owner,
                     site: TrustSite::Origin(term_origin),
+                    via: None,
                 });
             }
             match block.terminator.kind {
