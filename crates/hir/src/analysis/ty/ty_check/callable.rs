@@ -589,6 +589,25 @@ impl<'db> Callable<'db> {
         ));
     }
 
+    /// The bounds the callee's body declares, instantiated for this call, as the
+    /// goals the call puts to the implementations that can answer them: the
+    /// requirement is the caller's, whether an assumption or an implementation
+    /// proves it.
+    pub(crate) fn declared_bound_goals(&self, db: &'db dyn HirAnalysisDb) -> Vec<TraitInstId<'db>> {
+        let CallableDef::Func(func) = self.callable_def else {
+            return Vec::new();
+        };
+        let mode = BodyOwner::func_at(db, func, self.mode).mode();
+        let Ok(subst) = CompleteSubst::for_owner(db, func.into(), self.generic_args.clone()) else {
+            return Vec::new();
+        };
+        func_declared_bounds(db, func, mode)
+            .list(db)
+            .iter()
+            .filter_map(|&bound| super::super::subst::substitute_complete(db, bound, &subst).ok())
+            .collect()
+    }
+
     /// Proofs of the assumptions the callee's body is checked under, as the
     /// caller's checked body gives them.
     pub fn bound_evidence(&self) -> Option<EvidenceList<'db>> {

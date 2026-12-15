@@ -53,10 +53,12 @@ use crate::{
             msg_variant_item_abi_evidence,
             subst::substitute_complete,
             trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
-            trait_lower::{impl_declaration_obligations, lower_impl_trait},
+            trait_lower::{
+                impl_declaration_obligations, lower_impl_trait, lower_impl_trait_header,
+            },
             trait_resolution::{
                 Selection, TraitSolveCx,
-                candidates::{Pattern, candidate_charge},
+                candidates::{Pattern, candidate_charge, pin_charge},
                 constraint::collect_constraints,
             },
             ty_check::{
@@ -64,8 +66,8 @@ use crate::{
                 contract_slot_bodies, declaration_const_evaluations,
                 declaration_evaluation_evidence, declared_requirement_evidence,
                 msg_variant_hir_impl, recv_arm_resolution, where_predicate_bodies,
-                written_const_span, written_consts_in, written_type_consts, written_type_projected,
-                written_type_trust_goals,
+                where_predicate_goals, written_const_span, written_consts_in, written_type_consts,
+                written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -600,6 +602,26 @@ pub(super) fn declaration_judged<'db>(
             written_body_closed_parts_evidence(db, body, TyId::bool(db)),
         ));
     }
+    // A requirement a `where` clause writes is put to every implementation of
+    // its trait that fits it: the package answers for what comparing them
+    // evaluates, where the predicate is written.
+    let origin_ingot = item.top_mod(db).ingot(db);
+    for (goal, span) in where_predicate_goals(db, item) {
+        found.push((
+            SemanticDiagnosticSpan::Written(span),
+            candidate_charge(db, Pattern::Trait(goal), origin_ingot).evidence,
+        ));
+    }
+    // An implementation the package writes is checked against the
+    // implementations of its trait that overlap it by shape.
+    if let ItemKind::ImplTrait(implementation) = item
+        && let Some(implementor) = lower_impl_trait_header(db, implementation)
+    {
+        found.push((
+            SemanticDiagnosticSpan::Item(item),
+            candidate_charge(db, Pattern::Overlap(implementor), origin_ingot).evidence,
+        ));
+    }
     // Each written type is judged where it is written.
     for (span, evidence) in declared_requirement_evidence(db, item, Members::All) {
         found.push((SemanticDiagnosticSpan::Written(span), evidence));
@@ -892,6 +914,35 @@ fn selected_impl_declaration_entries<'db>(
     let ingot = instance.key(db).owner(db).scope().ingot(db);
     let mut found = Vec::new();
     let mut charged = FxHashSet::default();
+    // A call of a trait method puts `Self: Tr` of its receiver to the
+    // implementations of the trait, whichever one the call is then resolved to.
+    let mut called = EvidenceBuilder::default();
+    for goal in instance.key(db).typed_body(db).callable_trait_insts(db) {
+        if charged.insert(goal) {
+            called.union(
+                db,
+                candidate_charge(db, Pattern::Trait(goal), ingot).evidence,
+            );
+        }
+    }
+    // Whether a type the body uses may be pinned is decided by comparing it with
+    // the implementations of `Pinned`.
+    let mut pinned_adts = FxHashSet::default();
+    let mut adts = Vec::new();
+    collect_concrete_adts(
+        db,
+        instance.key(db).typed_body(db),
+        true,
+        &mut pinned_adts,
+        &mut adts,
+    );
+    for (_, adt_ty) in adts {
+        called.union(db, pin_charge(db, adt_ty, ingot));
+    }
+    let called = called.finish(db);
+    if !called.is_empty() {
+        found.push((origin, called));
+    }
     walk_selected_impls(db, instance, true, |implementation, goal, args| {
         let mut used = EvidenceBuilder::default();
         used.union(db, selection_evidence(db, implementation, args));

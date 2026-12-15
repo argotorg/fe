@@ -42,8 +42,9 @@ use crate::analysis::ty::provider::{ProviderKind, provider_semantics};
 use crate::analysis::ty::shape::{Shape, maybe_mut_kind, view_param_misuse};
 use crate::analysis::ty::trait_lower::lower_impl_trait;
 use crate::analysis::ty::trait_resolution::constraint::{
-    PredicateSource, collect_func_decl_constraint_pairs,
+    PredicateSource, collect_func_decl_constraint_pairs, decl_constraint_pairs,
 };
+
 use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty};
 use crate::hir_def::{
     CallArg, CallableDef, FieldParent, GenericArgListId, IdentId, ImplTrait, ModeMarker, Trait,
@@ -1511,6 +1512,49 @@ pub(crate) fn inherent_impl_const_bodies<'db>(
                 expected,
                 policy,
             })
+        })
+        .collect()
+}
+
+/// The trait requirements that `item`'s `where` clause writes, each with the span
+/// of the predicate that writes it.
+pub(crate) fn where_predicate_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<(TraitInstId<'db>, DynLazySpan<'db>)> {
+    let Some(owner) = GenericParamOwner::from_item_opt(item) else {
+        return Vec::new();
+    };
+    decl_constraint_pairs(db, owner)
+        .iter()
+        .filter_map(|(goal, source)| {
+            let PredicateSource::WherePredicateBound {
+                owner, pred_idx, ..
+            } = source
+            else {
+                return None;
+            };
+            let span: DynLazySpan<'db> = match owner {
+                WhereClauseOwner::Func(func) => {
+                    func.span().where_clause().predicate(*pred_idx).into()
+                }
+                WhereClauseOwner::Struct(item) => {
+                    item.span().where_clause().predicate(*pred_idx).into()
+                }
+                WhereClauseOwner::Enum(item) => {
+                    item.span().where_clause().predicate(*pred_idx).into()
+                }
+                WhereClauseOwner::Impl(item) => {
+                    item.span().where_clause().predicate(*pred_idx).into()
+                }
+                WhereClauseOwner::Trait(item) => {
+                    item.span().where_clause().predicate(*pred_idx).into()
+                }
+                WhereClauseOwner::ImplTrait(item) => {
+                    item.span().where_clause().predicate(*pred_idx).into()
+                }
+            };
+            Some((*goal, span))
         })
         .collect()
 }
@@ -6507,6 +6551,34 @@ impl<'db> TypedBody<'db> {
             .copied()
             .flatten()
             .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other))
+    }
+
+    /// The requirements that the calls in the body put to the implementations
+    /// of a trait: the trait instance that each call of a trait method is made
+    /// through (`Self: Tr` of a method call, an operator, an index), and the
+    /// bounds each callee declares, as instantiated by the call; each once.
+    pub(crate) fn callable_trait_insts(&self, db: &'db dyn HirAnalysisDb) -> Vec<TraitInstId<'db>> {
+        let mut found: Vec<TraitInstId<'db>> = Vec::new();
+        for lowering in self.tables.semantic_expr_lowering.values() {
+            let callable = match lowering {
+                SemanticExprLowering::Call { callable }
+                | SemanticExprLowering::CodeRegionIntrinsic { callable, .. }
+                | SemanticExprLowering::ConstIntrinsic { callable, .. }
+                | SemanticExprLowering::SumShape {
+                    method: callable, ..
+                } => callable,
+            };
+            for inst in callable
+                .trait_inst
+                .into_iter()
+                .chain(callable.declared_bound_goals(db))
+            {
+                if !found.contains(&inst) {
+                    found.push(inst);
+                }
+            }
+        }
+        found
     }
 
     pub fn callable_expr(&self, expr: ExprId) -> Option<&Callable<'db>> {

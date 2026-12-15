@@ -13,7 +13,7 @@ use crate::analysis::name_resolution::{
 use crate::analysis::semantic::EvidenceSink;
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::trait_resolution::{
-    candidates::{Pattern, candidate_charge},
+    candidates::{Pattern, adt_types_in, candidate_charge, pin_charge},
     constraint::collect_constraints,
 };
 use crate::analysis::ty::{
@@ -2800,6 +2800,13 @@ fn written_type_check_query<'db>(
             }
             WrittenEntry::Type(written) => {
                 span = Some(written.span.clone());
+                // Whether a type written here may be pinned is decided by comparing
+                // it with the implementations of `Pinned`.
+                if let Some(lowered) = written.valid_lowered(db) {
+                    for adt_ty in adt_types_in(db, lowered) {
+                        used.union(db, pin_charge(db, adt_ty, written.scope.ingot(db)));
+                    }
+                }
                 // A projection written here puts its trait requirement to every
                 // implementation of the trait that fits it.
                 for &(goal, _) in &written.requirements.projections {

@@ -26,6 +26,7 @@ use crate::{
                 ConstCaptureEnv, ConstTyData, type_constants_evidence,
                 written_body_closed_parts_evidence,
             },
+            corelib::resolve_core_trait,
             fold::{TyFoldable, TyFolder},
             provider::AddressSpace,
             trait_def::{
@@ -37,10 +38,11 @@ use crate::{
             ty_check::where_predicate_bodies,
             ty_def::{PrimTy, TyBase, TyData, TyId},
             unify::UnificationTable,
+            visitor::{TyVisitor, walk_ty},
         },
     },
     core::hir_def::{
-        ImplTrait, ItemKind, Trait, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
+        HirIngot, ImplTrait, ItemKind, Trait, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
         scope_graph::ScopeId,
     },
 };
@@ -499,4 +501,55 @@ impl<'db> TyFolder<'db> for ParamSubstitution<'db> {
         }
         capture.fold_ranges(db, self)
     }
+}
+
+/// What the implementations of `Pinned` that fit the type `ty` make the compiler
+/// evaluate: whether `ty` may be pinned is decided by comparing it with them.
+pub(crate) fn pin_charge<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    origin: Ingot<'db>,
+) -> PackageEvidence<'db> {
+    let Some(pinned) = resolve_core_trait(db, origin.root_mod(db).scope(), &["marker", "Pinned"])
+    else {
+        return PackageEvidence::default();
+    };
+    candidate_charge(
+        db,
+        Pattern::SelfTy {
+            ty,
+            trait_: Some(pinned),
+        },
+        origin,
+    )
+    .evidence
+}
+
+/// The struct and enum types with all their arguments applied that `ty` holds,
+/// itself included.
+pub(crate) fn adt_types_in<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Vec<TyId<'db>> {
+    struct Found<'db> {
+        db: &'db dyn HirAnalysisDb,
+        found: Vec<TyId<'db>>,
+    }
+    impl<'db> TyVisitor<'db> for Found<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if let Some(adt) = ty.adt_def(self.db)
+                && ty.generic_args(self.db).len() == adt.params(self.db).len()
+                && !self.found.contains(&ty)
+            {
+                self.found.push(ty);
+            }
+            walk_ty(self, ty);
+        }
+    }
+    let mut found = Found {
+        db,
+        found: Vec::new(),
+    };
+    found.visit_ty(ty);
+    found.found
 }
