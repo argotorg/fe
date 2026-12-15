@@ -293,11 +293,7 @@ pub(crate) fn instance_ctfe_evidence<'db>(
         }
     }
     found.extend(lowering_entries(db, instance));
-    found.extend(
-        selected_impl_declaration_entries(db, instance)
-            .into_iter()
-            .map(|(origin, evidence)| (origin, evidence, None)),
-    );
+    found.extend(selected_impl_declaration_entries(db, instance));
     found
 }
 
@@ -905,61 +901,125 @@ pub(crate) fn const_selection_reliance<'db>(
 fn selected_impl_declaration_entries<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+) -> Vec<(
+    SemOrigin<'db>,
+    PackageEvidence<'db>,
+    Option<DeclaredIn<'db>>,
+)> {
     let watched = graph_unsafe_ingots(db, db.dependency_graph());
     if watched.is_empty() {
         return Vec::new();
     }
-    let origin = SemOrigin::Body(instance.key(db).owner(db));
-    let ingot = instance.key(db).owner(db).scope().ingot(db);
+    let key = instance.key(db);
+    let owner = key.owner(db);
+    let origin = SemOrigin::Body(owner);
+    let mut found = Vec::new();
+    walk_selected_impls(db, instance, true, |implementation, _, args| {
+        let evidence = selection_evidence(db, implementation, args);
+        if !evidence.is_empty() {
+            found.push((origin, evidence, None));
+        }
+    });
+    found.extend(candidate_charge_entries(db, instance));
+    found
+}
+
+/// What the requirements that `instance` puts to the implementations of a trait
+/// make the compiler evaluate (`candidate_charge`), each at the place that
+/// makes the requirement:
+/// - the body: the trait of each trait method it calls, the bounds each callee
+///   declares as instantiated by the call, the bounds of the types it uses, the
+///   bounds an effect puts on its provider, the requirements of its paths, and
+///   whether the types it uses may be pinned;
+/// - the written types of the items its code is written in, as the item judges
+///   them (`DeclaredIn`), so the package that writes the item answers for them
+///   where it is written and the walk leaves them out for it.
+/// Whether a goal is proved by an assumption or by an implementation does not
+/// matter: the requirement is made either way. The bounds the instance itself
+/// is checked under are not charged here: the call that supplies them charges them.
+fn candidate_charge_entries<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Vec<(
+    SemOrigin<'db>,
+    PackageEvidence<'db>,
+    Option<DeclaredIn<'db>>,
+)> {
+    let key = instance.key(db);
+    let owner = key.owner(db);
+    let origin = SemOrigin::Body(owner);
+    let ingot = owner.scope().ingot(db);
+    let typed_body = key.typed_body(db);
     let mut found = Vec::new();
     let mut charged = FxHashSet::default();
-    // A call of a trait method puts `Self: Tr` of its receiver to the
-    // implementations of the trait, whichever one the call is then resolved to.
-    let mut called = EvidenceBuilder::default();
-    for goal in instance.key(db).typed_body(db).callable_trait_insts(db) {
+    let mut body = EvidenceBuilder::default();
+    let mut goals: Vec<TraitInstId<'db>> = typed_body.callable_trait_insts(db);
+    goals.extend(typed_body.path_trust_goals().iter().map(|&(goal, _)| goal));
+    if let Some(env) = instantiated_effect_env(db, instance) {
+        goals.extend(env.forwarded_witnesses(db).iter().copied());
+    }
+    let mut seen_adts = FxHashSet::default();
+    let mut adts = Vec::new();
+    collect_concrete_adts(db, typed_body, true, &mut seen_adts, &mut adts);
+    for (adt, ty) in &adts {
+        let args = ty.generic_args(db);
+        if !args.is_empty() {
+            goals.extend(
+                collect_constraints(db, adt.as_generic_param_owner(db))
+                    .instantiate(db, args)
+                    .list(db)
+                    .iter()
+                    .copied(),
+            );
+        }
+        body.union(db, pin_charge(db, *ty, ingot));
+    }
+    for goal in goals {
         if charged.insert(goal) {
-            called.union(
+            body.union(
                 db,
                 candidate_charge(db, Pattern::Trait(goal), ingot).evidence,
             );
         }
     }
-    // Whether a type the body uses may be pinned is decided by comparing it with
-    // the implementations of `Pinned`.
-    let mut pinned_adts = FxHashSet::default();
-    let mut adts = Vec::new();
-    collect_concrete_adts(
-        db,
-        instance.key(db).typed_body(db),
-        true,
-        &mut pinned_adts,
-        &mut adts,
-    );
-    for (_, adt_ty) in adts {
-        called.union(db, pin_charge(db, adt_ty, ingot));
+    let body = body.finish(db);
+    if !body.is_empty() {
+        found.push((origin, body, None));
     }
-    let called = called.finish(db);
-    if !called.is_empty() {
-        found.push((origin, called));
-    }
-    walk_selected_impls(db, instance, true, |implementation, goal, args| {
+    let (param_owner, items) = written_sources(db, owner);
+    let args = key.subst(db).generic_args(db);
+    let subst = param_owner
+        .filter(|_| !args.is_empty())
+        .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
+    for item in items {
         let mut used = EvidenceBuilder::default();
-        used.union(db, selection_evidence(db, implementation, args));
-        // The requirement that the selection answers is put to every
-        // implementation of its trait whose shape fits it; the package answers for
-        // what comparing them evaluates, not only for the one selected.
-        if charged.insert(goal) {
-            used.union(
-                db,
-                candidate_charge(db, Pattern::Trait(goal), ingot).evidence,
-            );
+        for goal in written_type_trust_goals(db, item, declared_members(db, owner, item)) {
+            let goal = match &subst {
+                Some(subst) => match substitute_complete(db, goal, subst) {
+                    Ok(instantiated) => instantiated,
+                    Err(_) => continue,
+                },
+                None => goal,
+            };
+            if charged.insert(goal) {
+                used.union(
+                    db,
+                    candidate_charge(db, Pattern::Trait(goal), ingot).evidence,
+                );
+            }
         }
         let evidence = used.finish(db);
         if !evidence.is_empty() {
-            found.push((origin, evidence));
+            found.push((
+                origin,
+                evidence,
+                Some(DeclaredIn {
+                    ingot: item.top_mod(db).ingot(db),
+                    judged_with: JudgedWith::Item(item),
+                }),
+            ));
         }
-    });
+    }
     found
 }
 
@@ -972,7 +1032,7 @@ pub(crate) fn instance_selected_impl_evidence<'db>(
     instance: SemanticInstance<'db>,
 ) -> PackageEvidence<'db> {
     let mut used = EvidenceBuilder::default();
-    for (_, evidence) in selected_impl_declaration_entries(db, instance) {
+    for (_, evidence, _) in selected_impl_declaration_entries(db, instance) {
         used.union(db, evidence);
     }
     used.finish(db)
