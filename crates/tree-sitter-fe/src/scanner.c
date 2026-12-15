@@ -8,6 +8,8 @@ enum TokenType {
   BLOCK_COMMENT_END,
   GENERIC_OPEN,
   COMPARISON_LT,
+  RECORD_BRACE,
+  RECORD_BRACE_MISPLACED,
 };
 
 void *tree_sitter_fe_external_scanner_create(void) { return NULL; }
@@ -46,7 +48,7 @@ static bool is_continuation_after_newline(int32_t c) {
 }
 
 // Skip a block comment (after consuming /*). Returns true if successfully skipped.
-static bool skip_block_comment(TSLexer *lexer) {
+static bool skip_block_comment(TSLexer *lexer, bool *saw_newline) {
   int depth = 1;
   while (depth > 0 && !lexer->eof(lexer)) {
     if (lexer->lookahead == '*') {
@@ -65,9 +67,54 @@ static bool skip_block_comment(TSLexer *lexer) {
       }
       continue;
     }
+    if (saw_newline && lexer->lookahead == '\n') *saw_newline = true;
     skip(lexer);
   }
   return depth == 0;
+}
+
+// What lies between the end of one token and the start of the next.
+typedef struct {
+  bool newline;       // a line break, also inside a block comment
+  bool asi_newline;   // a line break outside any block comment
+  bool comment;       // a line comment or a block comment
+  bool slash;         // a lone `/` was consumed (division): nothing more is known
+} Trivia;
+
+// Skip blanks, line breaks and comments up to the next character that is none
+// of those. A `/` that starts no comment is consumed and reported as `slash`:
+// it is an operator, so what follows it is not this token's concern.
+static Trivia skip_trivia(TSLexer *lexer) {
+  Trivia trivia = {false, false, false, false};
+  while (!lexer->eof(lexer)) {
+    int32_t c = lexer->lookahead;
+    if (c == '\n') {
+      trivia.newline = trivia.asi_newline = true;
+      skip(lexer);
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\r') {
+      skip(lexer);
+      continue;
+    }
+    if (c == '/') {
+      skip(lexer);
+      if (lexer->lookahead == '/') {
+        trivia.comment = true;
+        while (!lexer->eof(lexer) && lexer->lookahead != '\n') skip(lexer);
+        continue;
+      }
+      if (lexer->lookahead == '*') {
+        trivia.comment = true;
+        skip(lexer);
+        skip_block_comment(lexer, &trivia.newline);
+        continue;
+      }
+      trivia.slash = true;
+    }
+    break;
+  }
+  return trivia;
 }
 
 // Scan for automatic semicolon insertion.
@@ -85,11 +132,10 @@ static bool skip_block_comment(TSLexer *lexer) {
 //   .y()     <- no semicolon after x
 //   .z()     <- no semicolon after .y()
 //
-static bool scan_automatic_semicolon(TSLexer *lexer) {
+// The decision starts from a position where `saw_newline` says whether a line
+// break was already skipped; the token end must have been marked by the caller.
+static bool scan_automatic_semicolon_from(TSLexer *lexer, bool saw_newline) {
   lexer->result_symbol = AUTOMATIC_SEMICOLON;
-  lexer->mark_end(lexer);
-
-  bool saw_newline = false;
 
   for (;;) {
     if (lexer->eof(lexer)) return true;
@@ -124,7 +170,7 @@ static bool scan_automatic_semicolon(TSLexer *lexer) {
       if (lexer->lookahead == '*') {
         // Block comment -- skip through it
         skip(lexer);
-        skip_block_comment(lexer);
+        skip_block_comment(lexer, NULL);
         continue;
       }
       // Just `/` -- division operator continuation
@@ -361,10 +407,46 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
     return false;
   }
 
-  // Try automatic semicolon first, but if it returns false and other tokens
-  // are also valid, fall through to check them.
-  if (valid_symbols[AUTOMATIC_SEMICOLON]) {
-    if (scan_automatic_semicolon(lexer)) {
+  // The `{` of a record expression has to follow its path on the same line,
+  // as in the compiler's parser, which has no block comments and reads a
+  // record initializer only when the brace is on the path's line.
+  //
+  // Where a statement can end, the automatic semicolon claims a brace on a
+  // later line. Inside delimiters and operators it cannot, and the grammar
+  // reads whitespace and comments as extras, so what lies between the path and
+  // the brace has to be judged here, in one step, before any of it is consumed
+  // as an extra (a later call would no longer see a line break that an extra
+  // already took). The scanner then emits, zero-width:
+  //   - RECORD_BRACE when `{` follows after blanks only;
+  //   - RECORD_BRACE_MISPLACED when `{` follows after a line break or a
+  //     comment, which can only continue a block, never a record expression.
+  // The grammar accepts either token before the braces of a block that follows
+  // a condition, a scrutinee, an iterable or a `where` predicate, so both
+  // readings of a brace there stay open and the one that parses wins; before a
+  // record body the second token leads only to an error. Nothing is emitted when
+  // something other than `{` follows, in particular an operator: `a / { 2 }` is
+  // a division, not a record initializer.
+  if (valid_symbols[RECORD_BRACE]) {
+    lexer->mark_end(lexer);
+    Trivia trivia = skip_trivia(lexer);
+    if (trivia.slash) return false;
+    if (valid_symbols[AUTOMATIC_SEMICOLON] &&
+        scan_automatic_semicolon_from(lexer, trivia.asi_newline)) {
+      return true;
+    }
+    if (lexer->lookahead == '{') {
+      lexer->result_symbol = (trivia.newline || trivia.comment)
+                                 ? RECORD_BRACE_MISPLACED
+                                 : RECORD_BRACE;
+      return true;
+    }
+    // Comments are left to the grammar's extras.
+    if (trivia.comment) return false;
+  } else if (valid_symbols[AUTOMATIC_SEMICOLON]) {
+    // Try automatic semicolon first, but if it returns false and other tokens
+    // are also valid, fall through to check them.
+    lexer->mark_end(lexer);
+    if (scan_automatic_semicolon_from(lexer, false)) {
       return true;
     }
     // Automatic semicolon not needed -- fall through to check other tokens

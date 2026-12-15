@@ -711,3 +711,235 @@ fn tree_sitter_agrees_on_record_initializer_brace_line() {
         );
     }
 }
+
+/// What a parser made of a source: a rejection, or the number of record
+/// initializers in an accepted tree.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Rejected,
+    Records(usize),
+}
+
+fn parser_outcome(source: &str) -> Outcome {
+    use fe_parser::{SyntaxKind, SyntaxNode};
+    let (green, errors) = parse_source_file(source, RecoveryMode::Recover);
+    if !errors.is_empty() {
+        return Outcome::Rejected;
+    }
+    Outcome::Records(
+        SyntaxNode::new_root(green)
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+            .count(),
+    )
+}
+
+/// The number of record expressions in the tree, errors or not.
+fn tree_sitter_record_nodes(parser: &mut Parser, source: &str) -> (usize, bool) {
+    fn walk(node: tree_sitter::Node) -> usize {
+        let mut cursor = node.walk();
+        usize::from(node.kind() == "record_expression")
+            + node.children(&mut cursor).map(walk).sum::<usize>()
+    }
+    let tree = parser.parse(source, None).expect("parser returned None");
+    (walk(tree.root_node()), tree.root_node().has_error())
+}
+
+fn tree_sitter_outcome(parser: &mut Parser, source: &str) -> Outcome {
+    match tree_sitter_record_nodes(parser, source) {
+        (_, true) => Outcome::Rejected,
+        (records, false) => Outcome::Records(records),
+    }
+}
+
+/// The same-line rule for a record initializer's `{` holds inside delimiters
+/// and operators as well, where the grammar's automatic semicolon cannot
+/// separate the path from the braces. Each context is written with the brace
+/// on the path's line, and with something between the path and the brace that
+/// the compiler's parser does not read through: a line break, a line comment,
+/// a block comment (which it does not have: `/` and `*` are operators there),
+/// and combinations, including a line break hidden inside a block comment.
+/// Both parsers reject all of those sources: none is read as a record
+/// initializer in either of them.
+#[test]
+fn tree_sitter_agrees_on_record_initializer_brace_line_in_nested_contexts() {
+    // `@` marks the spot between a path and its brace. The last column is
+    // what both parsers make of the source when the brace is on the path's
+    // line: `None` where a record initializer is not allowed (a condition or
+    // a scrutinee).
+    const CONTEXTS: &[(&str, &str, Option<usize>)] = &[
+        ("argument", "consume(Point@{ x: 1 })", Some(1)),
+        ("named_argument", "consume(p: Point@{ x: 1 })", Some(1)),
+        ("parentheses", "let a = (Point@{ x: 1 })", Some(1)),
+        ("array", "let a = [Point@{ x: 1 }]", Some(1)),
+        ("tuple", "let a = (Point@{ x: 1 }, 2)", Some(1)),
+        ("index", "let a = b[Point@{ x: 1 }]", Some(1)),
+        ("match_scrutinee", "match Point@{ x: 1 } { _ => 0 }", None),
+        ("if_condition", "if Point@{ x: 1 } { 0 }", None),
+        ("return_operand", "return Point@{ x: 1 }", Some(1)),
+        ("binary_right_side", "let a = b + Point@{ x: 1 }", Some(1)),
+        (
+            "field_value",
+            "let a = Outer@{ inner: Point@{ x: 1 } }",
+            Some(2),
+        ),
+        (
+            "generic_path_argument",
+            "consume(Point<u8>@{ x: 1 })",
+            Some(1),
+        ),
+        (
+            "generic_path_statement",
+            "let a = Point<u8>@{ x: 1 }",
+            Some(1),
+        ),
+    ];
+    const NOT_ON_THE_PATHS_LINE: &[(&str, &str)] = &[
+        ("next_line", "\n    "),
+        ("comment_then_next_line", " // note\n    "),
+        ("block_comment_on_next_line", "\n    /* note */ "),
+        ("line_then_block_comment", " // note\n    /* note */ "),
+        ("block_comment_with_a_line_break", " /* note\n    */ "),
+        ("block_comment_then_next_line", " /* note */\n    "),
+        ("block_comment_on_the_same_line", " /* note */ "),
+    ];
+
+    let mut parser = new_parser();
+    let mut rows = Vec::new();
+    let mut failures = Vec::new();
+    for (context, template, same_line_records) in CONTEXTS {
+        let mut layouts = vec![(
+            "same_line",
+            " ",
+            same_line_records.map_or(Outcome::Rejected, Outcome::Records),
+        )];
+        layouts.extend(
+            NOT_ON_THE_PATHS_LINE
+                .iter()
+                .map(|(layout, separator)| (*layout, *separator, Outcome::Rejected)),
+        );
+        for (layout, separator, expected) in layouts {
+            // Not compared: the compiler's parser never reads a record
+            // initializer as the right operand of a binary operator, whatever
+            // the layout, while the grammar does. Unrelated to the brace line.
+            if *context == "binary_right_side" && layout == "same_line" {
+                continue;
+            }
+            let source = format!("fn f() {{\n    {}\n}}\n", template.replace('@', separator));
+            let from_parser = parser_outcome(&source);
+            let from_grammar = tree_sitter_outcome(&mut parser, &source);
+            let ok = from_parser == expected && from_grammar == expected;
+            rows.push(format!(
+                "{} {context}/{layout}: parser {from_parser:?}, tree-sitter {from_grammar:?}, expected {expected:?}",
+                if ok { "ok      " } else { "MISMATCH" },
+            ));
+            if !ok {
+                failures.push(format!("{context}/{layout}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", rows.join("\n"));
+}
+
+/// A block after an operator is that operator's operand, never a record
+/// body: the scanner that looks for a brace after a path may have consumed
+/// the operator's first character when it decides. Every operator that can
+/// stand between a path and a block on the same line, in a statement and
+/// inside delimiters, is read the same way by both parsers, and in neither
+/// is the block a record initializer.
+#[test]
+fn tree_sitter_agrees_that_a_block_after_an_operator_is_not_a_record_body() {
+    const OPERATORS: &[&str] = &[
+        "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", ">", "<=", ">=", "&&",
+        "||", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "**", "..", "..=",
+        "as", ".",
+    ];
+    let mut parser = new_parser();
+    let mut rows = Vec::new();
+    let mut failures = Vec::new();
+    for operator in OPERATORS {
+        for template in [
+            "let x = a @ { 2 }",
+            "consume(a @ { 2 })",
+            "let x = [a @ { 2 }]",
+            "x = a @ { 2 }",
+        ] {
+            let source = format!("fn f() {{\n    {}\n}}\n", template.replace('@', operator));
+            let from_parser = parser_outcome(&source);
+            let from_grammar = tree_sitter_outcome(&mut parser, &source);
+            let (records, _) = tree_sitter_record_nodes(&mut parser, &source);
+            let ok = from_parser == from_grammar && records == 0;
+            rows.push(format!(
+                "{} `{}`: parser {from_parser:?}, tree-sitter {from_grammar:?}, {records} record expressions",
+                if ok { "ok      " } else { "MISMATCH" },
+                source.lines().nth(1).unwrap_or_default().trim(),
+            ));
+            if !ok {
+                failures.push(source);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", rows.join("\n"));
+}
+
+/// Inside the head of an `if`, `while`, `match` or `for`, a `{` after a path
+/// opens the body, not a record initializer, and the compiler's parser reads
+/// no record initializer there. It does read one where an assignment's right
+/// side starts, even in a condition or a scrutinee, because that operand is
+/// parsed as a full expression. The grammar reads both the same way, and a
+/// block after a condition on a later line stays a block.
+#[test]
+fn tree_sitter_agrees_on_record_initializers_in_conditions() {
+    let cases: &[(&str, Outcome)] = &[
+        // An assignment operand may be a record initializer.
+        (
+            "fn f() { match a = Point { x: 1 } { _ => 0 } }",
+            Outcome::Records(1),
+        ),
+        ("fn f() { if a = Point { x: 1 } { } }", Outcome::Records(1)),
+        (
+            "fn f() { while a = Point { x: 1 } { } }",
+            Outcome::Records(1),
+        ),
+        (
+            "fn f() { if a = (Point { x: 1 }) { } }",
+            Outcome::Records(1),
+        ),
+        // Elsewhere in a condition the braces are the body.
+        // (Not compared: a record initializer after a unary operator or after a
+        // compound assignment in a condition, which the compiler's parser refuses
+        // and the grammar still reads, as it did before.)
+        ("fn f() { if Point { x: 1 } { } }", Outcome::Rejected),
+        ("fn f() { if a == Point { x: 1 } { } }", Outcome::Rejected),
+        (
+            "fn f() { if let p = Point { x: 1 } { } }",
+            Outcome::Rejected,
+        ),
+        ("fn f() { for x in Point { x: 1 } { } }", Outcome::Rejected),
+        (
+            "fn f() { match Point { x: 1 } { _ => 0 } }",
+            Outcome::Rejected,
+        ),
+        // Plain conditions keep their blocks, also on the next line.
+        ("fn f() { if a || b || c { } }", Outcome::Records(0)),
+        ("fn f() { if c\n    { } }", Outcome::Records(0)),
+        ("fn f() { while c // note\n    { } }", Outcome::Records(0)),
+        ("fn f() { for x in xs { } }", Outcome::Records(0)),
+        ("fn f() { match x { _ => 0 } }", Outcome::Records(0)),
+        ("struct S where FLAG { value: u256 }", Outcome::Records(0)),
+    ];
+    let mut parser = new_parser();
+    let mut rows = Vec::new();
+    let mut failures = 0;
+    for (source, expected) in cases {
+        let from_parser = parser_outcome(source);
+        let from_grammar = tree_sitter_outcome(&mut parser, source);
+        let ok = from_parser == *expected && from_grammar == *expected;
+        failures += usize::from(!ok);
+        rows.push(format!(
+            "{} {source:?}: parser {from_parser:?}, tree-sitter {from_grammar:?}, expected {expected:?}",
+            if ok { "ok      " } else { "MISMATCH" },
+        ));
+    }
+    assert_eq!(failures, 0, "\n{}", rows.join("\n"));
+}
