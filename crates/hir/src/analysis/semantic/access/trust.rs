@@ -113,6 +113,15 @@ impl<'db> UnsafeTrust<'db> {
         }
     }
 
+    /// When every graph package is allowed, no author can produce a denial.
+    /// Authors outside the graph are already allowed by `allows`.
+    pub(super) fn covers_dependency_graph(&self, db: &'db dyn HirAnalysisDb) -> bool {
+        db.dependency_graph()
+            .petgraph(db)
+            .node_weights()
+            .all(|url| is_embedded_builtin(url) || self.trusted.contains(url))
+    }
+
     /// The unsafe code that `evidence` names, which this trust does not
     /// allow, for the code at `requesting`. One entry for each package and
     /// requesting place: `seen` holds those already reported, here and by the

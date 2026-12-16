@@ -490,7 +490,11 @@ fn collect_semantic_access_with_blocked<'db>(
         .iter()
         .map(|(instance, _, _, _)| *instance)
         .collect();
-    let trust = UnsafeTrust::for_root(db, top_mod);
+    let trust = UnsafeTrust::for_root(db, top_mod).filter(|trust| {
+        // Keep the oracle's evidence production and recording path intact.
+        // Only this diagnostic walk can omit evidence for an all-trusted root.
+        crate::analysis::semantic::ctfe::oracle::enabled() || !trust.covers_dependency_graph(db)
+    });
     let mut seen = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
