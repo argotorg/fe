@@ -8184,12 +8184,15 @@ impl<'db> TyCheckerFinalizer<'db> {
             .map(|(site, bound)| (site, bound.fold_with(checker.db, &mut prober)))
             .collect();
         let mut path_family_receivers = checker.env.take_path_family_receivers();
-        for receiver in path_family_receivers
-            .values_mut()
-            .flat_map(|entry| &mut entry.types)
-        {
-            *receiver = receiver.fold_with(checker.db, &mut prober);
-        }
+        path_family_receivers.retain(|_, entry| {
+            entry.types.retain_mut(|receiver| {
+                *receiver = receiver.fold_with(checker.db, &mut prober);
+                receiver
+                    .flags(checker.db)
+                    .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION)
+            });
+            !entry.types.is_empty()
+        });
         let mut body = checker.env.finish(&mut checker.table);
         body.tables_mut().return_borrow_provider = checker.first_return_borrow_provider;
         let direct_call_callees = body.body().map_or_else(FxHashSet::default, |body_id| {

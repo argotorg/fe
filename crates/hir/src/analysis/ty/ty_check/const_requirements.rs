@@ -1165,9 +1165,10 @@ impl<'db> PathRequirements<'db> {
             };
             if receiver
                 .flags(db)
-                .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION)
+                .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR)
                 && is_receiver()
             {
+                // Inference can supply the family head as well as its subject.
                 self.family_receivers.push(receiver);
             }
         }
