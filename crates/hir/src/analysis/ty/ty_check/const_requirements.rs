@@ -4,6 +4,8 @@
 //! when that is blocked on the parameters, symbolic forwarding compares
 //! resolved, typed expressions after substitution, without evaluating
 //! unknown parameters or assuming the obligation being checked.
+use itertools::{EitherOrBoth, Itertools};
+
 use super::*;
 use crate::analysis::name_resolution::{
     TypePosition,
@@ -1906,6 +1908,10 @@ impl<'db> WrittenType<'db> {
     fn valid_lowered(&self, db: &dyn HirAnalysisDb) -> Option<TyId<'db>> {
         self.lowered.filter(|ty| !ty.has_invalid(db))
     }
+
+    fn evidence_span(&self) -> DynLazySpan<'db> {
+        self.where_predicate.as_ref().unwrap_or(&self.span).clone()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
@@ -2766,21 +2772,111 @@ pub(crate) fn declared_requirement_evidence<'db>(
     item: ItemKind<'db>,
     members: Members,
 ) -> Vec<(DynLazySpan<'db>, PackageEvidence<'db>)> {
-    written_type_check_query(db, WrittenTypeRegion::new(db, item))
-        .evidence
+    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item))
         .iter()
-        .filter(|(_, member, _)| members.keeps(*member))
-        .map(|(span, _, evidence)| (span.clone(), *evidence))
+        .filter(|entry| members.keeps(entry.member))
+        .map(|entry| (entry.span.clone(), entry.evidence))
         .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+struct WrittenEvidence<'db> {
+    /// The index in the authored entries, including entries without evidence.
+    index: usize,
+    span: DynLazySpan<'db>,
+    member: Option<ItemMember>,
+    evidence: PackageEvidence<'db>,
+}
+
+/// Candidate charges belong to trust evidence. Checking the ordinary
+/// requirements of written types does not need their dependency-graph reads.
+#[salsa::tracked(returns(ref), cycle_initial = written_requirement_evidence_cycle_initial)]
+fn written_requirement_evidence_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    region: WrittenTypeRegion<'db>,
+) -> Vec<WrittenEvidence<'db>> {
+    let mut candidate_evidence = Vec::new();
+    let mut graph_is_empty = false;
+    for (index, entry) in written_types(db, region.item(db)).iter().enumerate() {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        let origin = || written.scope.ingot(db);
+        // Compare the candidates for pinning, then the candidates for the
+        // distinct projection and alias-bound goals.
+        let pins = written
+            .valid_lowered(db)
+            .into_iter()
+            .flat_map(|ty| adt_types_in(db, ty))
+            .map(|ty| pin_charge(db, ty, origin()));
+        let mut charged = FxHashSet::default();
+        let goals = written
+            .requirements
+            .projections
+            .iter()
+            .map(|&(goal, _)| goal)
+            .chain(written.requirements.bounds.iter().copied())
+            .filter(|&goal| charged.insert(goal))
+            .map(|goal| candidate_charge(db, Pattern::Trait(goal), origin()));
+        let mut used = EvidenceSink::for_query();
+        for charge in pins.chain(goals) {
+            used.union(db, charge.evidence);
+            // Reuse an empty graph observation only after an actual charge.
+            if charge.graph_is_empty && !crate::analysis::trust_oracle_enabled() {
+                graph_is_empty = true;
+                break;
+            }
+        }
+        let evidence = used.finish(db);
+        if !evidence.is_empty() {
+            candidate_evidence.push(WrittenEvidence {
+                index,
+                span: written.evidence_span(),
+                member: written.member,
+                evidence,
+            });
+        }
+        if graph_is_empty {
+            break;
+        }
+    }
+
+    let ordinary = &written_type_check_query(db, region).evidence;
+    candidate_evidence
+        .into_iter()
+        .merge_join_by(ordinary, |candidate, ordinary| {
+            candidate.index.cmp(&ordinary.index)
+        })
+        .map(|entry| match entry {
+            EitherOrBoth::Left(candidate) => candidate,
+            EitherOrBoth::Right(ordinary) => ordinary.clone(),
+            EitherOrBoth::Both(mut candidate, ordinary) => {
+                let mut used = EvidenceSink::for_query();
+                // Candidate evidence has precedence for an author seen by both.
+                used.union(db, candidate.evidence);
+                used.union(db, ordinary.evidence);
+                candidate.evidence = used.finish(db);
+                candidate
+            }
+        })
+        .collect()
+}
+
+// A proof can read the requirements of the declaration it is checking.
+// Start its evidence with the same empty set as the written type check.
+fn written_requirement_evidence_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _region: WrittenTypeRegion<'db>,
+) -> Vec<WrittenEvidence<'db>> {
+    Vec::new()
 }
 
 /// The requirement check of the types written in an item.
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 struct WrittenTypeCheck<'db> {
     diags: Vec<FuncBodyDiag<'db>>,
-    /// The evidence of each written type, with the span of the type and the
-    /// member of its impl or trait that writes it.
-    evidence: Vec<(DynLazySpan<'db>, Option<ItemMember>, PackageEvidence<'db>)>,
+    evidence: Vec<WrittenEvidence<'db>>,
 }
 
 fn written_types_cycle_initial<'db>(
@@ -2804,8 +2900,7 @@ fn written_type_check_query<'db>(
     let mut evidence = Vec::new();
     // The failing application each entry reported, if any.
     let mut reported: Vec<Option<TyId<'db>>> = Vec::with_capacity(entries.len());
-    let mut skip_candidate_charges = false;
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         let mut used = EvidenceSink::for_query();
         let mut span = None;
         let member = match entry {
@@ -2834,41 +2929,7 @@ fn written_type_check_query<'db>(
                 None
             }
             WrittenEntry::Type(written) => {
-                span = Some(
-                    written
-                        .where_predicate
-                        .as_ref()
-                        .unwrap_or(&written.span)
-                        .clone(),
-                );
-                if !skip_candidate_charges {
-                    let origin = || written.scope.ingot(db);
-                    // Compare the candidates for pinning, then the candidates
-                    // for the distinct projection and alias-bound goals.
-                    let pins = written
-                        .valid_lowered(db)
-                        .into_iter()
-                        .flat_map(|ty| adt_types_in(db, ty))
-                        .map(|ty| pin_charge(db, ty, origin()));
-                    let path = &written.requirements;
-                    let mut charged = FxHashSet::default();
-                    let goals = path
-                        .projections
-                        .iter()
-                        .map(|&(goal, _)| goal)
-                        .chain(path.bounds.iter().copied())
-                        .filter(|&goal| charged.insert(goal))
-                        .map(|goal| candidate_charge(db, Pattern::Trait(goal), origin()));
-                    for charge in pins.chain(goals) {
-                        used.union(db, charge.evidence);
-                        // Discover the graph state at the first actual charge.
-                        // The remaining charges will also be empty in this query.
-                        if charge.graph_is_empty && !crate::analysis::trust_oracle_enabled() {
-                            skip_candidate_charges = true;
-                            break;
-                        }
-                    }
-                }
+                span = Some(written.evidence_span());
                 let has_unmet_bound = !written.requirements.bounds.is_empty()
                     && !check_goals_wf(db, solve_cx(written.scope), &written.requirements.bounds)
                         .is_wf();
@@ -2917,7 +2978,12 @@ fn written_type_check_query<'db>(
         if let Some(span) = span
             && !found.is_empty()
         {
-            evidence.push((span, member, found));
+            evidence.push(WrittenEvidence {
+                index,
+                span,
+                member,
+                evidence: found,
+            });
         }
     }
     WrittenTypeCheck { diags, evidence }
