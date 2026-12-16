@@ -4021,6 +4021,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "contract_init_fixed_array_arg",
     "copied_state_words",
     "ctx",
+    "custom_dynamic_decoder_bounds",
     "delegatecall_state_effects",
     "deploy_and_call",
     "deposit_contract",
