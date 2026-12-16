@@ -689,12 +689,13 @@ pub(super) fn declaration_judged<'db>(
             let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
                 continue;
             };
+            let evidence = written_const_evidence(db, *const_ty, &written);
             found.push((
                 written.where_predicate.map_or(
                     SemanticDiagnosticSpan::Item(item),
                     SemanticDiagnosticSpan::Written,
                 ),
-                written_const_evidence(db, *const_ty, &written),
+                evidence,
             ));
         }
     }
