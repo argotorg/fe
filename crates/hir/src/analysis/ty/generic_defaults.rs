@@ -415,7 +415,13 @@ fn carry_default_requirements<'db>(
     let (goals, consts) = super::ty_check::default_written_requirements(db, owner, index.0);
     for (goal, name) in goals {
         if let Ok(goal) = substitute_complete(db, goal, subst) {
-            lowering_cx.record_projection(goal, name);
+            lowering_cx.record_projection_goal(
+                goal,
+                name.map(|mut projection| {
+                    projection.source = Some((owner, index.0));
+                    projection
+                }),
+            );
         }
     }
     for written in consts {

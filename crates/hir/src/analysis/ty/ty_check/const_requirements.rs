@@ -19,7 +19,7 @@ use crate::analysis::ty::trait_resolution::{
     constraint::{collect_constraints, ty_constraints},
 };
 use crate::analysis::ty::{
-    const_ty::{ConstBodyLowering, RecordedConst, RecordedTerm},
+    const_ty::{ConstBodyLowering, ProjectionName, RecordedConst, RecordedTerm},
     subst::substitute_complete,
     ty_error::{check_written_ty, has_non_visibility_written_ty_error},
     ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
@@ -1946,7 +1946,7 @@ pub(crate) fn written_type_projected<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
     members: Members,
-) -> Vec<(TraitInstId<'db>, IdentId<'db>)> {
+) -> Vec<(TraitInstId<'db>, ProjectionName<'db>)> {
     let mut visited = FxHashSet::default();
     let mut goals = Vec::new();
     collect_written_type_trust_goals(db, item, members, &mut visited, &mut goals);
@@ -2909,7 +2909,7 @@ pub(crate) fn member_requirements<'db>(
 ) -> impl Iterator<
     Item = (
         PackageEvidence<'db>,
-        &'db [(TraitInstId<'db>, IdentId<'db>)],
+        &'db [(TraitInstId<'db>, ProjectionName<'db>)],
     ),
 > {
     let region = WrittenTypeRegion::new(db, item, Members::Only(member));
@@ -2925,7 +2925,12 @@ pub(crate) fn written_projection_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
     defaults_only: bool,
-) -> impl Iterator<Item = (DynLazySpan<'db>, &'db [(TraitInstId<'db>, IdentId<'db>)])> {
+) -> impl Iterator<
+    Item = (
+        DynLazySpan<'db>,
+        &'db [(TraitInstId<'db>, ProjectionName<'db>)],
+    ),
+> {
     written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item, Members::All), None)
         .iter()
         .filter(move |entry| (!defaults_only || entry.in_default) && !entry.projections.is_empty())
@@ -2939,7 +2944,7 @@ struct WrittenEvidence<'db> {
     span: DynLazySpan<'db>,
     in_default: bool,
     evidence: PackageEvidence<'db>,
-    projections: Vec<(TraitInstId<'db>, IdentId<'db>)>,
+    projections: Vec<(TraitInstId<'db>, ProjectionName<'db>)>,
 }
 
 /// The written entries are in postorder. Keep only completed subtree roots

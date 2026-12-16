@@ -50,7 +50,7 @@ use crate::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
             assoc_const::ConstLookupKind,
             const_ty::{
-                ConstTyData, ConstTyId, RecordedTerm, closed_parts_evidence,
+                ConstTyData, ConstTyId, ProjectionName, RecordedTerm, closed_parts_evidence,
                 written_body_closed_parts_evidence,
             },
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
@@ -451,9 +451,9 @@ fn lowering_entries<'db>(
             ));
         }
     }
-    for evidence in reads.evidence {
+    for (evidence, source) in reads.evidence {
         if !evidence.is_empty() {
-            found.push((origin, evidence, None));
+            found.push((origin, evidence, source.map(|s| DeclaredIn::written(db, s))));
         }
     }
     found
@@ -639,8 +639,29 @@ fn type_default_judgment<'db>(
     for evaluation in generic_default_evaluations(db, owner, index) {
         judged.union(db, declaration_evaluation_evidence(db, evaluation));
     }
-    for written in nested_default_applications(db, owner, index) {
+    let (goals, consts) = default_written_requirements(db, owner, index);
+    for written in consts
+        .into_iter()
+        .filter(|written| written.source.is_some())
+    {
         judged.union(db, written_const_evidence(db, &written));
+    }
+    // Judge only the projection the declaration can select before any
+    // arguments are supplied. A caller may select more after substitution.
+    let mut reads = Reads::default();
+    for (goal, name) in goals {
+        if let Some(name) = name {
+            let item = ItemKind::from(owner);
+            let solve_cx =
+                TraitSolveCx::new(db, item.scope()).with_assumptions(param_env(db, item));
+            read_projection(db, solve_cx, goal, name, &mut reads);
+        }
+    }
+    for written in reads.consts {
+        judged.union(db, written_const_evidence(db, &written));
+    }
+    for (evidence, _) in reads.evidence {
+        judged.union(db, evidence);
     }
     judged.finish(db)
 }
@@ -818,8 +839,8 @@ pub(super) fn declaration_judged<'db>(
                     read_projection(db, solve_cx, goal, name, &mut reads);
                 }
                 let mut used = EvidenceBuilder::default();
-                for evidence in reads.evidence {
-                    used.union(db, evidence);
+                for (evidence, source) in reads.evidence {
+                    used.union(db, subtract_local_source(db, item, source, evidence));
                 }
                 for written in reads.consts {
                     used.union(
@@ -1787,9 +1808,9 @@ fn declared_members<'db>(
 #[derive(Default)]
 struct Reads<'db> {
     consts: Vec<WrittenConst<'db>>,
-    evidence: Vec<PackageEvidence<'db>>,
+    evidence: Vec<(PackageEvidence<'db>, Option<WrittenSource<'db>>)>,
     /// The projections read, each once.
-    visited: FxHashSet<(TraitInstId<'db>, IdentId<'db>)>,
+    visited: FxHashSet<(TraitInstId<'db>, ProjectionName<'db>)>,
 }
 
 /// The constants written in the associated types that `instance`'s code
@@ -1836,7 +1857,7 @@ fn projected_assoc_ty_reads<'db>(
             solve_cx,
             implementation,
             None,
-            IdentId::new(db, "Return".to_string()),
+            IdentId::new(db, "Return".to_string()).into(),
             &[],
             &mut found,
         );
@@ -1847,10 +1868,10 @@ fn projected_assoc_ty_reads<'db>(
 /// `projected` with the generic parameters of `param_owner` replaced by `args`.
 fn substitute_projected<'db>(
     db: &'db dyn HirAnalysisDb,
-    projected: Vec<(TraitInstId<'db>, IdentId<'db>)>,
+    projected: Vec<(TraitInstId<'db>, ProjectionName<'db>)>,
     param_owner: Option<GenericParamOwner<'db>>,
     args: &[TyId<'db>],
-) -> Vec<(TraitInstId<'db>, IdentId<'db>)> {
+) -> Vec<(TraitInstId<'db>, ProjectionName<'db>)> {
     let subst = param_owner
         .filter(|_| !args.is_empty())
         .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
@@ -1869,7 +1890,7 @@ fn read_projection<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
-    name: IdentId<'db>,
+    name: ProjectionName<'db>,
     found: &mut Reads<'db>,
 ) {
     if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !found.visited.insert((goal, name))
@@ -1900,14 +1921,17 @@ fn read_assoc_ty<'db>(
     solve_cx: TraitSolveCx<'db>,
     implementation: ImplTrait<'db>,
     trait_inst: Option<TraitInstId<'db>>,
-    name: IdentId<'db>,
+    name: ProjectionName<'db>,
     impl_args: &[TyId<'db>],
     found: &mut Reads<'db>,
 ) {
+    let source = name
+        .source
+        .map(|(owner, index)| WrittenSource::TypeDefault { owner, index });
     let (item, owner, args, member) = match implementation
         .types(db)
         .iter()
-        .position(|assoc| assoc.name.to_opt() == Some(name))
+        .position(|assoc| assoc.name.to_opt() == Some(name.name))
     {
         Some(idx) => (
             ItemKind::ImplTrait(implementation),
@@ -1922,7 +1946,7 @@ fn read_assoc_ty<'db>(
             let hir_trait = trait_inst.def(db);
             let Some(idx) = hir_trait
                 .assoc_types(db)
-                .position(|assoc| assoc.name(db) == Some(name))
+                .position(|assoc| assoc.name(db) == Some(name.name))
             else {
                 return;
             };
@@ -1934,16 +1958,24 @@ fn read_assoc_ty<'db>(
             )
         }
     };
-    found.consts.extend(instantiate_written(
-        db,
-        written_consts_in(db, item, Members::Only(member)),
-        Some(owner),
-        args,
-    ));
+    found.consts.extend(
+        instantiate_written(
+            db,
+            written_consts_in(db, item, Members::Only(member)),
+            Some(owner),
+            args,
+        )
+        .into_iter()
+        .map(|mut written| {
+            written.source = source.or(written.source);
+            written
+        }),
+    );
     let subst = CompleteSubst::for_owner(db, owner, args.to_vec()).ok();
     for (evidence, nested) in member_requirements(db, item, member, subst) {
-        found.evidence.push(evidence);
-        for &(goal, nested_name) in nested {
+        found.evidence.push((evidence, source));
+        for &(goal, mut nested_name) in nested {
+            nested_name.source = name.source.or(nested_name.source);
             read_projection(db, solve_cx, goal, nested_name, found);
         }
     }

@@ -142,9 +142,22 @@ pub(crate) type RecordedConst<'db> = (
     PackageEvidence<'db>,
 );
 
+/// Where the projection was written before substituting a type default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct ProjectionName<'db> {
+    pub(crate) name: IdentId<'db>,
+    pub(crate) source: Option<(GenericParamOwner<'db>, usize)>,
+}
+
+impl<'db> From<IdentId<'db>> for ProjectionName<'db> {
+    fn from(name: IdentId<'db>) -> Self {
+        Self { name, source: None }
+    }
+}
+
 /// A trait instance that reliance proves, with the associated type it
 /// projected when it is the instance of a written projection.
-pub(crate) type ProjectionGoal<'db> = (TraitInstId<'db>, Option<IdentId<'db>>);
+pub(crate) type ProjectionGoal<'db> = (TraitInstId<'db>, Option<ProjectionName<'db>>);
 
 /// What a recording lowering saw: the path resolutions, the trait instances
 /// that projected associated types, and the constants written.
@@ -253,6 +266,14 @@ impl<'db> LoweringContext<'db> {
     /// `name` through `inst` (either `<T as Tr>::Out` or `T::Out`), and for a
     /// trait instance that a written default carries (`None`).
     pub(crate) fn record_projection(&self, inst: TraitInstId<'db>, name: Option<IdentId<'db>>) {
+        self.record_projection_goal(inst, name.map(Into::into));
+    }
+
+    pub(crate) fn record_projection_goal(
+        &self,
+        inst: TraitInstId<'db>,
+        name: Option<ProjectionName<'db>>,
+    ) {
         if let Some(projections) = &self.projections
             && !self.recording_paused.get()
         {

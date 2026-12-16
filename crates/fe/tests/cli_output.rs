@@ -12436,3 +12436,98 @@ impl<X, T: Has> Tr<Erase<{ T::N }>> for W<X, T> {}",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_keeps_the_source_of_projected_type_defaults() {
+    check_written_trust_sites(
+        "
+pub trait Tr {
+    type Out
+    type Other
+}
+pub struct S {}
+impl Tr for S {
+    type Out = [u8; u::peek()]
+    type Other = u8
+}
+",
+        &[
+            (
+                "def_alias",
+                "pub type A<T = <d::S as d::Tr>::Out> = T
+pub type B = A
+pub type C = A",
+                &["1:16"],
+            ),
+            (
+                "def_alias_override",
+                "pub type A<T = <d::S as d::Tr>::Out> = T
+pub type B = A<u8>",
+                &["1:16"],
+            ),
+            (
+                "def_two",
+                "pub fn f<T = <d::S as d::Tr>::Out>() {}
+pub fn g() { f() }
+pub fn h() { f() }",
+                &["1:14"],
+            ),
+            (
+                "def_dependent",
+                "pub fn f<T: d::Tr, X = <T as d::Tr>::Out>() {}
+pub fn g() { f<d::S>() }",
+                &["2:12"],
+            ),
+            (
+                "def_dependent_explicit",
+                "pub fn f<T: d::Tr, X = <T as d::Tr>::Out>() {}
+pub fn g() { f<d::S, u8>() }",
+                &[],
+            ),
+            (
+                "def_explicit",
+                "pub fn f<T = <d::S as d::Tr>::Out>() {}
+pub fn g() { f()
+ let _: <d::S as d::Tr>::Out = [0; 4] }",
+                &["1:14", "2:12"],
+            ),
+            (
+                "def_peer",
+                "pub type A<T = <d::S as d::Tr>::Out> = T
+pub type B = (A, <d::S as d::Tr>::Out)",
+                &["1:16", "2:18"],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        "
+pub trait Tr {
+    type Out
+    type Other
+}
+pub struct S {}
+impl Tr for S {
+    type Out = [u8; u::peek()]
+    type Other = u8
+}
+
+pub fn f<T = <S as Tr>::Out>() {}
+pub type A<T = <S as Tr>::Out> = T
+",
+        &[
+            (
+                "def_foreign",
+                "pub fn g() { d::f() }
+pub fn h() { d::f() }",
+                &["1:12", "2:12"],
+            ),
+            (
+                "def_foreign_alias",
+                "pub type B = d::A
+pub type C = d::A",
+                &["1:14", "2:14"],
+            ),
+            ("def_foreign_override", "pub fn g() { d::f<u8>() }", &[]),
+        ],
+    );
+}

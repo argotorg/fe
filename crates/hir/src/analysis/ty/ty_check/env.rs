@@ -326,7 +326,11 @@ impl<'db> TyCheckEnv<'db> {
 
     /// Records a trait goal that reliance proves, from a type the body writes
     /// or a default it applies.
-    pub(super) fn record_path_goal(&mut self, goal: TraitInstId<'db>, name: Option<IdentId<'db>>) {
+    pub(super) fn record_path_goal(
+        &mut self,
+        goal: TraitInstId<'db>,
+        name: Option<crate::analysis::ty::const_ty::ProjectionName<'db>>,
+    ) {
         self.path_trust_goals.push((goal, name));
     }
 
