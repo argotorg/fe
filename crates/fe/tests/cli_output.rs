@@ -10326,17 +10326,30 @@ pub fn g() -> usize { k<{ u::peek() }>() }
         "pub struct W<T, const N: usize> {}
 pub struct P<const N: usize> {}
 pub trait Tr<T> {}
+pub trait WithSibling<T, U> {}
 const fn dependent(_ n: usize) -> usize {
     if n == 3 { u::peek() } else { 0 }
 }
 impl<T, const N: usize> Tr<P<{ dependent(N) }>> for W<T, N> {}
+impl<T, const N: usize> WithSibling<P<{ dependent(N) }>, P<{ u::peek() }>> for W<T, N> {}
 ",
         true,
     );
-    for (name, subject, result, allow, expected) in [
-        ("candidate_denied", 3, 4, "", 1),
-        ("candidate_granted", 3, 4, ", allow_unsafe = true", 0),
-        ("candidate_safe", 2, 0, "", 0),
+    for (name, predicate, allow, expected) in [
+        ("candidate_denied", "W<T, 3>: Tr<P<4>>", "", 1),
+        (
+            "candidate_granted",
+            "W<T, 3>: Tr<P<4>>",
+            ", allow_unsafe = true",
+            0,
+        ),
+        ("candidate_safe", "W<T, 2>: Tr<P<0>>", "", 0),
+        (
+            "candidate_sibling",
+            "W<T, 2>: WithSibling<P<0>, P<4>>",
+            "",
+            1,
+        ),
     ] {
         let package = root.join(name);
         fs::create_dir_all(package.join("src")).expect("create candidate control");
@@ -10350,7 +10363,7 @@ impl<T, const N: usize> Tr<P<{ dependent(N) }>> for W<T, N> {}
         fs::write(
             package.join("src/lib.fe"),
             format!(
-                "use candidate::{{P, Tr, W}}\npub fn f<T>() where W<T, {subject}>: Tr<P<{result}>> {{}}\n"
+                "use candidate::{{P, Tr, W, WithSibling}}\npub fn f<T>() where {predicate} {{}}\n"
             ),
         )
         .expect("write candidate control source");

@@ -76,11 +76,11 @@ use crate::{
         },
     },
     hir_def::{
-        BlockKind, CallableDef, Expr, ExprId, GenericParamOwner, IdentId, ImplTrait, ItemKind,
-        Partial, TopLevelMod,
+        BlockKind, Body, CallableDef, Expr, ExprId, GenericParamOwner, IdentId, ImplTrait,
+        ItemKind, Partial, TopLevelMod,
     },
     span::{DynLazySpan, LazySpan},
-    visitor::ItemMember,
+    visitor::{ItemMember, Visitor, VisitorCtxt, prelude::LazyBodySpan},
 };
 
 /// The ingots whose unsafe code may run, for a walk from a trust root.
@@ -1427,7 +1427,10 @@ fn written_sources<'db>(
     // value writes types of its own (its header, its associated types).
     let declaring = match owner {
         BodyOwner::Func(func, _) => func.scope().parent_item(db),
-        BodyOwner::AnonConstBody { body, .. } => body.scope().parent_item(db),
+        BodyOwner::AnonConstBody { body, .. } => body.scope().parent_item(db).filter(|item| {
+            !matches!(item, ItemKind::ImplTrait(implementation)
+                if impl_header_contains_const(db, *implementation, body))
+        }),
         _ => None,
     };
     items.extend(declaring.filter(|item| {
@@ -1437,6 +1440,42 @@ fn written_sources<'db>(
         )
     }));
     (param_owner, items)
+}
+
+/// A constant being evaluated as part of a trait impl's header already has
+/// the bindings supplied by the comparison. Its instance must not lower the
+/// enclosing header again under identity arguments. The declaration and the
+/// comparison judge the header, including its other constants, in their own
+/// contexts.
+fn impl_header_contains_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+    body: Body<'db>,
+) -> bool {
+    struct Finder<'db> {
+        body: Body<'db>,
+        found: bool,
+    }
+
+    impl<'db> Visitor<'db> for Finder<'db> {
+        fn visit_body(&mut self, _: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
+            self.found |= body == self.body;
+        }
+    }
+
+    let mut finder = Finder { body, found: false };
+    let scope = implementation.scope();
+    if let Some(trait_ref) = implementation.hir_trait_ref(db).to_opt() {
+        let mut ctxt = VisitorCtxt::new(db, scope, implementation.span().trait_ref());
+        finder.visit_trait_ref(&mut ctxt, trait_ref);
+    }
+    if !finder.found
+        && let Some(ty) = implementation.type_ref(db).to_opt()
+    {
+        let mut ctxt = VisitorCtxt::new(db, scope, implementation.span().ty());
+        finder.visit_ty(&mut ctxt, ty);
+    }
+    finder.found
 }
 
 /// The constants written in the types that `instance`'s code uses, as
