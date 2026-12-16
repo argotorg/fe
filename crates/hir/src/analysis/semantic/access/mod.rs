@@ -65,13 +65,11 @@ use crate::{
 
 use self::trust::declaration_judged;
 pub use self::trust::{TrustSite, UntrustedUnsafeUse};
-pub(crate) use self::trust::{
-    const_selection_reliance, entry_evidence, instance_ctfe_evidence, unsafe_entry_site,
-};
+pub(crate) use self::trust::{const_selection_reliance, entry_evidence, unsafe_entry_site};
 use self::{
     check::{access_components, drop_components},
     place::Step,
-    trust::UnsafeTrust,
+    trust::{DirectCall, UnsafeTrust, instance_ctfe_evidence},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
@@ -483,11 +481,15 @@ fn collect_semantic_access_with_blocked<'db>(
                 SemanticInstance::new(db, key),
                 None::<SemanticDiagnosticSpan>,
                 compile_time,
+                None::<DirectCall>,
             )
         })
         .collect();
     // Warnings are reported once, for the module's own bodies.
-    let own: FxHashSet<_> = pending.iter().map(|(instance, _, _)| *instance).collect();
+    let own: FxHashSet<_> = pending
+        .iter()
+        .map(|(instance, _, _, _)| *instance)
+        .collect();
     let trust = UnsafeTrust::for_root(db, top_mod);
     let mut seen = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
@@ -517,7 +519,7 @@ fn collect_semantic_access_with_blocked<'db>(
             }
         }
     }
-    while let Some((instance, call, compile_time)) = pending.pop_front() {
+    while let Some((instance, call, compile_time, incoming)) = pending.pop_front() {
         if !seen.insert((instance, compile_time)) {
             continue;
         }
@@ -578,7 +580,8 @@ fn collect_semantic_access_with_blocked<'db>(
         // runs: what they used is judged here, at the place that names them.
         if let Some(trust) = trust.as_ref().filter(|_| !compile_time) {
             let mut reported_here = EvidenceBuilder::default();
-            for &(origin, evidence, constant_ingot) in instance_ctfe_evidence(db, instance) {
+            let (entries, forwarded) = instance_ctfe_evidence(db, instance, incoming);
+            for &(origin, evidence, constant_ingot) in entries {
                 // The only place where ownership of evidence is decided. Report
                 // law: a denial for an author may be left out only when another
                 // denial for that author is emitted for this package. So the
@@ -631,6 +634,19 @@ fn collect_semantic_access_with_blocked<'db>(
                 );
                 reported_here.union(db, evidence);
             }
+            if let Some((caller, _)) = incoming {
+                diags.extend(
+                    trust
+                        .judge_evidence(
+                            db,
+                            *forwarded,
+                            body_span(caller.owner(db)),
+                            &mut seen_untrusted,
+                        )
+                        .into_iter()
+                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
+                );
+            }
         }
         match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { warnings, .. } => {
@@ -664,7 +680,7 @@ fn collect_semantic_access_with_blocked<'db>(
                         .iter()
                         .map(|callee| callee.key)
                         .chain(generated.callees.iter().map(|&(key, _)| key))
-                        .map(|key| (key, call.clone()))
+                        .map(|key| (key, call.clone(), None))
                         .collect(),
                     None => {
                         // The compiler's own statements, such as the drops that
@@ -675,7 +691,11 @@ fn collect_semantic_access_with_blocked<'db>(
                             origin => SemanticDiagnosticSpan::Origin { owner, origin },
                         };
                         let calls = instance.call_sites(db).iter().filter_map(|(&expr, site)| {
-                            Some((site.callee?.key, at(SemOrigin::Expr(expr))))
+                            Some((
+                                site.callee?.key,
+                                at(SemOrigin::Expr(expr)),
+                                Some((instance.key(db), expr)),
+                            ))
                         });
                         let loops = instance
                             .for_loop_call_sites(db)
@@ -687,6 +707,7 @@ fn collect_semantic_access_with_blocked<'db>(
                                         Some((
                                             site.callee?.key,
                                             at(SemOrigin::Stmt(StmtId::new(idx))),
+                                            None,
                                         ))
                                     })
                                 })
@@ -694,15 +715,18 @@ fn collect_semantic_access_with_blocked<'db>(
                         let generated = generated
                             .callees
                             .iter()
-                            .map(|&(key, origin)| (key, at(origin)));
+                            .map(|&(key, origin)| (key, at(origin), None));
                         calls.chain(loops).chain(generated).collect()
                     }
                 };
-                pending.extend(
-                    callees.into_iter().map(|(key, call)| {
-                        (SemanticInstance::new(db, key), Some(call), compile_time)
-                    }),
-                );
+                pending.extend(callees.into_iter().map(|(key, call, incoming)| {
+                    (
+                        SemanticInstance::new(db, key),
+                        Some(call),
+                        compile_time,
+                        incoming,
+                    )
+                }));
                 // A constant the body names runs at compile time: its body, and
                 // what it calls, are checked as the body that names it is, and
                 // what they use is judged by the evidence of the evaluation.
@@ -714,7 +738,7 @@ fn collect_semantic_access_with_blocked<'db>(
                             origin => SemanticDiagnosticSpan::Origin { owner, origin },
                         },
                     };
-                    (SemanticInstance::new(db, key), Some(at), true)
+                    (SemanticInstance::new(db, key), Some(at), true, None)
                 }));
             }
             SemanticAccessCheckResult::Blocked(body) => blocked.push(body.clone()),

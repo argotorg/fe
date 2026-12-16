@@ -65,9 +65,10 @@ use crate::{
                 BodyOwner, ConstRef, Members, TypedBody, WrittenConst, body_requirement_evidence,
                 contract_slot_bodies, declaration_const_evaluations,
                 declaration_evaluation_evidence, declared_requirement_evidence,
-                msg_variant_hir_impl, recv_arm_resolution, where_predicate_bodies,
-                where_predicate_goals, written_const_span, written_consts_in, written_type_consts,
-                written_type_projected, written_type_trust_goals,
+                func_declared_bounds, infer_body, msg_variant_hir_impl, recv_arm_resolution,
+                where_predicate_bodies, where_predicate_goals, written_const_span,
+                written_consts_in, written_type_consts, written_type_projected,
+                written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -75,7 +76,8 @@ use crate::{
         },
     },
     hir_def::{
-        BlockKind, Expr, GenericParamOwner, IdentId, ImplTrait, ItemKind, Partial, TopLevelMod,
+        BlockKind, CallableDef, Expr, ExprId, GenericParamOwner, IdentId, ImplTrait, ItemKind,
+        Partial, TopLevelMod,
     },
     span::{DynLazySpan, LazySpan},
     visitor::ItemMember,
@@ -239,6 +241,15 @@ impl<'db> UnsafeTrust<'db> {
     }
 }
 
+/// A direct expression edge from a body whose own requirements are judged here.
+pub(super) type DirectCall<'db> = (SemanticInstanceKey<'db>, ExprId);
+
+type TrustEntry<'db> = (
+    SemOrigin<'db>,
+    PackageEvidence<'db>,
+    Option<DeclaredIn<'db>>,
+);
+
 /// The unsafe code that the compile-time evaluations `instance` makes use,
 /// each with the place that asks for the value, whoever the checked root is:
 /// - the constants its body names (`SConst::Ref`), which the machine runs
@@ -250,16 +261,13 @@ impl<'db> UnsafeTrust<'db> {
 /// an error, and a blocked value is judged where it is forced later. An
 /// unexecuted branch of a constant's body contributes nothing.
 #[salsa::tracked(returns(ref))]
-pub(crate) fn instance_ctfe_evidence<'db>(
+pub(super) fn instance_ctfe_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> Vec<(
-    SemOrigin<'db>,
-    PackageEvidence<'db>,
-    Option<DeclaredIn<'db>>,
-)> {
+    incoming: Option<DirectCall<'db>>,
+) -> (Vec<TrustEntry<'db>>, PackageEvidence<'db>) {
     if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
-        return Vec::new();
+        return (Vec::new(), PackageEvidence::default());
     }
     let mut found = Vec::new();
     // Admission folds constants, so they are found before it.
@@ -293,8 +301,14 @@ pub(crate) fn instance_ctfe_evidence<'db>(
         }
     }
     found.extend(lowering_entries(db, instance));
-    found.extend(selected_impl_declaration_entries(db, instance));
-    found
+    let mut forwarded = EvidenceBuilder::default();
+    found.extend(selected_impl_declaration_entries(
+        db,
+        instance,
+        incoming,
+        &mut forwarded,
+    ));
+    (found, forwarded.finish(db))
 }
 
 /// The evaluations made while typing `instance`'s body and lowering the types
@@ -901,6 +915,8 @@ pub(crate) fn const_selection_reliance<'db>(
 fn selected_impl_declaration_entries<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
+    incoming: Option<DirectCall<'db>>,
+    forwarded: &mut EvidenceBuilder<'db>,
 ) -> Vec<(
     SemOrigin<'db>,
     PackageEvidence<'db>,
@@ -920,7 +936,7 @@ fn selected_impl_declaration_entries<'db>(
             found.push((origin, evidence, None));
         }
     });
-    found.extend(candidate_charge_entries(db, instance));
+    found.extend(candidate_charge_entries(db, instance, incoming, forwarded));
     found
 }
 
@@ -940,6 +956,8 @@ fn selected_impl_declaration_entries<'db>(
 fn candidate_charge_entries<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
+    incoming: Option<DirectCall<'db>>,
+    forwarded: &mut EvidenceBuilder<'db>,
 ) -> Vec<(
     SemOrigin<'db>,
     PackageEvidence<'db>,
@@ -953,10 +971,75 @@ fn candidate_charge_entries<'db>(
     let mut found = Vec::new();
     let mut charged = FxHashSet::default();
     let mut body = EvidenceBuilder::default();
-    let mut goals: Vec<TraitInstId<'db>> = typed_body.callable_trait_insts(db);
-    goals.extend(typed_body.path_trust_goals().iter().map(|&(goal, _)| goal));
+    let supplied = incoming.and_then(|(caller, expr)| {
+        let BodyOwner::Func(func, mode) = owner else {
+            return None;
+        };
+        let callable = caller.typed_body(db).callable_expr(expr)?;
+        if callable.callable_def() != CallableDef::Func(func) {
+            return None;
+        }
+        let goals = callable.declared_bound_goals(db);
+        (!goals.is_empty()).then(|| {
+            (
+                caller.owner(db).scope().ingot(db),
+                goals,
+                func_declared_bounds(db, func, mode),
+                &infer_body(db, owner).1,
+            )
+        })
+    });
+    let mut goals = Vec::new();
+    for (expr, callable) in typed_body.callable_exprs() {
+        // Binding the instance replaces the assumption's proof. Its template
+        // still identifies the declared bound used at this expression.
+        let assumed = supplied
+            .as_ref()
+            .and_then(|(_, supplied, declared, template)| {
+                let goal = callable.trait_inst?;
+                if !supplied.iter().any(|&(_, supplied)| supplied == goal) {
+                    return None;
+                }
+                let callable = template.callable_expr(expr)?;
+                let Evidence::Assumption(index) = callable.evidence()?.data(db) else {
+                    return None;
+                };
+                let &bound = template.signature().list(db).get(*index as usize)?;
+                (callable.trait_inst == Some(bound) && declared.list(db).contains(&bound))
+                    .then_some((callable, bound))
+            });
+        if let Some(goal) = callable.trait_inst {
+            goals.push((goal, assumed.is_some()));
+        }
+        let receiver_bounds = assumed.map(|(template, bound)| {
+            template
+                .declared_bound_goals(db)
+                .into_iter()
+                .filter_map(|(source, goal)| (goal == bound).then_some(source))
+                .collect::<Vec<_>>()
+        });
+        for (source, goal) in callable.declared_bound_goals(db) {
+            // A trait callable can also list its receiver requirement as a
+            // bound. A distinct bound can become the same goal on specialization.
+            let repeats = callable.trait_inst == Some(goal)
+                && receiver_bounds
+                    .as_ref()
+                    .is_some_and(|bounds| bounds.contains(&source));
+            goals.push((goal, repeats));
+        }
+    }
+    goals.extend(
+        typed_body
+            .path_trust_goals()
+            .iter()
+            .map(|&(goal, _)| (goal, false)),
+    );
     if let Some(env) = instantiated_effect_env(db, instance) {
-        goals.extend(env.forwarded_witnesses(db).iter().copied());
+        goals.extend(
+            env.forwarded_witnesses(db)
+                .iter()
+                .map(|&goal| (goal, false)),
+        );
     }
     let mut seen_adts = FxHashSet::default();
     let mut adts = Vec::new();
@@ -969,38 +1052,67 @@ fn candidate_charge_entries<'db>(
                     .instantiate(db, args)
                     .list(db)
                     .iter()
-                    .copied(),
+                    .map(|&goal| (goal, false)),
             );
         }
         body.union(db, pin_charge(db, *ty, ingot));
-    }
-    for goal in goals {
-        if charged.insert(goal) {
-            body.union(
-                db,
-                candidate_charge(db, Pattern::Trait(goal), ingot).evidence,
-            );
-        }
-    }
-    let body = body.finish(db);
-    if !body.is_empty() {
-        found.push((origin, body, None));
     }
     let (param_owner, items) = written_sources(db, owner);
     let args = key.subst(db).generic_args(db);
     let subst = param_owner
         .filter(|_| !args.is_empty())
         .and_then(|owner| CompleteSubst::for_owner(db, owner, args.to_vec()).ok());
-    for item in items {
-        let mut used = EvidenceBuilder::default();
-        for goal in written_type_trust_goals(db, item, declared_members(db, owner, item)) {
-            let goal = match &subst {
-                Some(subst) => match substitute_complete(db, goal, subst) {
-                    Ok(instantiated) => instantiated,
-                    Err(_) => continue,
-                },
-                None => goal,
+    let written: Vec<_> = items
+        .into_iter()
+        .map(|item| {
+            let goals = written_type_trust_goals(db, item, declared_members(db, owner, item))
+                .into_iter()
+                .filter_map(|goal| match &subst {
+                    Some(subst) => substitute_complete(db, goal, subst).ok(),
+                    None => Some(goal),
+                })
+                .collect::<Vec<_>>();
+            (item, goals)
+        })
+        .collect();
+    for &(goal, uses_bound) in &goals {
+        if !charged.insert(goal) {
+            continue;
+        }
+        let evidence = candidate_charge(db, Pattern::Trait(goal), ingot).evidence;
+        if let Some((caller, ..)) = &supplied
+            && uses_bound
+            && !evidence.is_empty()
+            && !goals
+                .iter()
+                .any(|&(other, uses_bound)| other == goal && !uses_bound)
+            && !written.iter().any(|(_, goals)| goals.contains(&goal))
+        {
+            // Scope can differ for the same goal. Evidence that appears only
+            // when the callee compares it remains at the reached call.
+            let supplied = if *caller == ingot {
+                evidence
+            } else {
+                candidate_charge(db, Pattern::Trait(goal), *caller).evidence
             };
+            for &entry in evidence.entries(db) {
+                if supplied.entries(db).contains(&entry) {
+                    forwarded.push(entry);
+                } else {
+                    body.push(entry);
+                }
+            }
+        } else {
+            body.union(db, evidence);
+        }
+    }
+    let body = body.finish(db);
+    if !body.is_empty() {
+        found.push((origin, body, None));
+    }
+    for (item, goals) in written {
+        let mut used = EvidenceBuilder::default();
+        for goal in goals {
             if charged.insert(goal) {
                 used.union(
                     db,
@@ -1032,7 +1144,9 @@ pub(crate) fn instance_selected_impl_evidence<'db>(
     instance: SemanticInstance<'db>,
 ) -> PackageEvidence<'db> {
     let mut used = EvidenceBuilder::default();
-    for (_, evidence, _) in selected_impl_declaration_entries(db, instance) {
+    for (_, evidence, _) in
+        selected_impl_declaration_entries(db, instance, None, &mut EvidenceBuilder::default())
+    {
         used.union(db, evidence);
     }
     used.finish(db)

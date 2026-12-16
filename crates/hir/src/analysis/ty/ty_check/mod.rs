@@ -6553,32 +6553,11 @@ impl<'db> TypedBody<'db> {
             .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other))
     }
 
-    /// The requirements that the calls in the body put to the implementations
-    /// of a trait: the trait instance that each call of a trait method is made
-    /// through (`Self: Tr` of a method call, an operator, an index), and the
-    /// bounds each callee declares, as instantiated by the call; each once.
-    pub(crate) fn callable_trait_insts(&self, db: &'db dyn HirAnalysisDb) -> Vec<TraitInstId<'db>> {
-        let mut found: Vec<TraitInstId<'db>> = Vec::new();
-        for lowering in self.tables.semantic_expr_lowering.values() {
-            let callable = match lowering {
-                SemanticExprLowering::Call { callable }
-                | SemanticExprLowering::CodeRegionIntrinsic { callable, .. }
-                | SemanticExprLowering::ConstIntrinsic { callable, .. }
-                | SemanticExprLowering::SumShape {
-                    method: callable, ..
-                } => callable,
-            };
-            for inst in callable
-                .trait_inst
-                .into_iter()
-                .chain(callable.declared_bound_goals(db))
-            {
-                if !found.contains(&inst) {
-                    found.push(inst);
-                }
-            }
-        }
-        found
+    pub(crate) fn callable_exprs(&self) -> impl Iterator<Item = (ExprId, &Callable<'db>)> {
+        self.tables
+            .semantic_expr_lowering
+            .keys()
+            .filter_map(|&expr| self.callable_expr(expr).map(|callable| (expr, callable)))
     }
 
     pub fn callable_expr(&self, expr: ExprId) -> Option<&Callable<'db>> {

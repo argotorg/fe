@@ -9621,6 +9621,31 @@ pub fn f() -> usize { let w = need()
             &["src/lib.fe:3:21"],
         ),
         (
+            "p3_independent_goals",
+            "d3_independent",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { fn make() -> Self }
+impl Tr for W<{ u::peek() }> { fn make() -> Self { W<4> {} } }
+impl Tr for W<3> { fn make() -> Self { W<3> {} } }
+pub struct V<const N: usize> {}
+pub trait Other { fn go(self) -> usize }
+impl Other for V<{ u::peek() }> { fn go(self) -> usize { 4 } }
+impl Other for V<3> { fn go(self) -> usize { 3 } }
+pub fn need<T: Tr>() -> T {
+ let _other = V<3> {}.go()
+ T::make()
+}
+pub fn wrap() -> W<3> { need<W<3>>() }
+"#,
+            r#"use d3_independent::{need, wrap, W}
+pub fn takes_w3(_ w: W<3>) -> usize { 0 }
+pub fn f() -> usize { let w = need()
+ wrap()
+ takes_w3(w) }
+"#,
+            &["src/lib.fe:3:21", "src/lib.fe:3:31", "src/lib.fe:4:2"],
+        ),
+        (
             "p3b_infer_unrelated_header",
             "d3b",
             r#"pub struct W<const N: usize> {}
@@ -9862,12 +9887,25 @@ impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
                     "this implementation in `{owner}` is compared with the requirement here; its header or `where` clause uses unsafe code in `u`"
                 ))
             });
+            // The direct call also reaches a different requirement in the same
+            // callee. Its diagnostic must label V's implementation, even
+            // though W's bound uses unsafe code in the same package.
+            let has_independent_charge = granted
+                || name != "p3_independent_goals"
+                || out.split("error[16-0015]").any(|diagnostic| {
+                    diagnostic
+                        .lines()
+                        .nth(1)
+                        .is_some_and(|line| line.trim() == "┌─ src/lib.fe:3:31")
+                        && diagnostic.contains("impl Other for V<{ u::peek() }>")
+                });
             let ordinary_error = name == "p2b_nested";
             let expected_rc = i32::from(expected != 0 || ordinary_error);
             if found != expected
                 || oracle != 0
                 || actual_places != expected_places
                 || !has_through
+                || !has_independent_charge
                 || rc != expected_rc
                 || (ordinary_error && !out.contains("trait bound is not satisfied"))
             {

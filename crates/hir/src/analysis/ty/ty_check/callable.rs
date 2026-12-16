@@ -592,8 +592,11 @@ impl<'db> Callable<'db> {
     /// The bounds the callee's body declares, instantiated for this call, as the
     /// goals the call puts to the implementations that can answer them: the
     /// requirement is the caller's, whether an assumption or an implementation
-    /// proves it.
-    pub(crate) fn declared_bound_goals(&self, db: &'db dyn HirAnalysisDb) -> Vec<TraitInstId<'db>> {
+    /// proves it. Each goal is paired with its original declaration bound.
+    pub(crate) fn declared_bound_goals(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<(TraitInstId<'db>, TraitInstId<'db>)> {
         let CallableDef::Func(func) = self.callable_def else {
             return Vec::new();
         };
@@ -604,7 +607,10 @@ impl<'db> Callable<'db> {
         func_declared_bounds(db, func, mode)
             .list(db)
             .iter()
-            .filter_map(|&bound| super::super::subst::substitute_complete(db, bound, &subst).ok())
+            .filter_map(|&bound| {
+                let goal = super::super::subst::substitute_complete(db, bound, &subst).ok()?;
+                Some((bound, goal))
+            })
             .collect()
     }
 
