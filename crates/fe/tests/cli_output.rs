@@ -10850,3 +10850,94 @@ impl Hidden for W<3> { const C: usize = 3 }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
+
+#[test]
+fn test_cli_inherent_constant_overlap_uses_only_the_written_target() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_package_using_u(
+        root,
+        "d",
+        "pub struct Foreign<const N: usize> {}
+impl Foreign<{ u::peek() }> {
+    pub const C: usize = 4
+    pub fn explicit(self: Self) -> usize { 4 }
+}
+",
+        true,
+    );
+    let first = "pub struct W<const N: usize> {}\nimpl W<3> { pub const C: usize = 3 }\n";
+    let second = |target: &str| format!("{first}impl W<{target}> {{ pub const C: usize = 4 }}\n");
+    // A chain beyond the syntax index's depth remains eligible.
+    let alias = |n: usize| {
+        let mut src = format!("pub struct W<const N: usize> {{}}\npub type A0 = W<{n}>\n");
+        for i in 1..=9 {
+            src.push_str(&format!("pub type A{i} = A{}\n", i - 1));
+        }
+        src.push_str("impl A9 { pub const C: usize = 1 }\nimpl W<3> { pub const C: usize = 2 }\n");
+        src
+    };
+    let mut failures = Vec::new();
+    for (name, source, dep, grant, conflict) in [
+        ("unrelated", first.to_owned(), "d", false, None),
+        ("unrelated_grant", first.to_owned(), "d", true, None),
+        (
+            "different",
+            first.replace("const C", "const D"),
+            "d",
+            false,
+            None,
+        ),
+        ("literal_disjoint", second("4"), "", false, None),
+        ("true_overlap", second("3"), "", false, Some("3:23")),
+        (
+            "generic_overlap",
+            format!("{first}impl<const N: usize> W<N> {{ pub const C: usize = 4 }}\n"),
+            "",
+            false,
+            Some("3:39"),
+        ),
+        (
+            "computed_overlap",
+            second("{ u::peek() }").replace("W<3>", "W<4>"),
+            "u",
+            true,
+            Some("3:35"),
+        ),
+        ("alias_overlap", alias(3), "", false, Some("13:23")),
+        ("alias_disjoint", alias(4), "", false, None),
+    ] {
+        let package = root.join(name);
+        let mut manifest = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        if !dep.is_empty() {
+            let permission = if grant { ", allow_unsafe = true" } else { "" };
+            manifest.push_str(&format!(
+                "[dependencies]\n{dep} = {{ path = \"../{dep}\"{permission} }}\n"
+            ));
+        }
+        fs::create_dir_all(package.join("src")).expect("create overlap case");
+        fs::write(package.join("fe.toml"), manifest).expect("write overlap manifest");
+        fs::write(package.join("src/lib.fe"), source).expect("write overlap source");
+        let Some((out, rc)) =
+            run_fe_check_bounded_with_env(&package, 90, &[("FE_TRUST_ORACLE", "1")])
+        else {
+            failures.push(format!("{name}: check timed out"));
+            continue;
+        };
+        if rc != i32::from(conflict.is_some())
+            || out.matches("error[").count() != usize::from(conflict.is_some())
+            || out.contains("trust-oracle:")
+            || conflict.is_some_and(|at| {
+                !out.contains("error[6-0019]")
+                    || !out
+                        .lines()
+                        .any(|line| line.ends_with(&format!("src/lib.fe:{at}")))
+                    || !out.contains("previous definition here")
+            })
+        {
+            failures.push(format!("{name}: expected conflict at {conflict:?}\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}

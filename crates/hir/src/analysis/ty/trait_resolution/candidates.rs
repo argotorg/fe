@@ -176,6 +176,34 @@ pub(crate) struct InherentCandidate<'db> {
     explicit_receiver: Option<TyId<'db>>,
 }
 
+fn deferred_inherent_target<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: Impl<'db>,
+) -> Option<(TyId<'db>, super::PredicateListId<'db>)> {
+    let assumptions = collect_candidate_constraints(db, impl_.into()).instantiate_identity();
+    let target = crate::analysis::ty::ty_lower::lower_hir_ty_deferred(
+        db,
+        impl_.candidate_target(db)?,
+        impl_.scope(),
+        assumptions,
+    );
+    Some((target, assumptions))
+}
+
+/// At a declaration both sides' parameters are open. A projection may
+/// change the head when normalized, so leave it for the ordinary check.
+pub(crate) fn inherent_overlap_target<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: Impl<'db>,
+    other: TyId<'db>,
+) -> Option<TyId<'db>> {
+    let (target, _) = deferred_inherent_target(db, impl_)?;
+    if !target.has_projection(db) && !shape_admits(db, target, other, true) {
+        return None;
+    }
+    impl_.admissible_inherent_impl_ty(db)
+}
+
 /// Look up the member in syntax before reading even the deferred header.
 /// A typed receiver may supply trailing arguments to a partially applied
 /// target. Both the target prefix and the actual probe key must fit.
@@ -203,13 +231,7 @@ pub(crate) fn admit_inherent<'db>(
         }
         MemberName::Callable(_) => return None,
     };
-    let assumptions = collect_candidate_constraints(db, impl_.into()).instantiate_identity();
-    let target = crate::analysis::ty::ty_lower::lower_hir_ty_deferred(
-        db,
-        impl_.candidate_target(db)?,
-        impl_.scope(),
-        assumptions,
-    );
+    let (target, assumptions) = deferred_inherent_target(db, impl_)?;
     if !spine_admits(db, target, receiver) {
         return None;
     }
