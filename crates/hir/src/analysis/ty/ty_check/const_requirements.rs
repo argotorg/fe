@@ -3578,6 +3578,7 @@ pub(crate) fn candidate_written_terms<'db>(
     let cx = LoweringContext::deferred().recording_resolutions();
     record_candidate_trait_refs(db, owner, assumptions, &cx);
     retain(cx.into_recorded().2, &mut terms);
+    let mut aliases = FxHashSet::default();
     for &(ty, path, scope) in &candidate_header_sites(db, owner).paths {
         let (_, resolutions, _, records) = lower_hir_ty_with_resolutions(
             db,
@@ -3597,7 +3598,18 @@ pub(crate) fn candidate_written_terms<'db>(
             terms.push(TyId::const_ty(db, term));
         }
         for (segment, res) in resolutions {
-            if let PathRes::TyAlias(_, _, Some(args)) = res {
+            if let PathRes::TyAlias(alias, _, Some(args)) = res {
+                // Expansion can erase a computation inside the alias itself.
+                // Keep its arguments in the candidate parameter space until binding.
+                if aliases.insert((alias, args.clone())) {
+                    retain(
+                        alias_consts(db, alias, &args)
+                            .into_iter()
+                            .map(|c| (c.term, c.expected, c.source, c.applied))
+                            .collect(),
+                        &mut terms,
+                    );
+                }
                 let written = segment.generic_args(db).data(db);
                 for (i, arg) in args.into_iter().enumerate() {
                     if !matches!(written.get(i), Some(GenericArg::Const(_))) {

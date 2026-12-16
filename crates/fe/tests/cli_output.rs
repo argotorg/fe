@@ -12361,3 +12361,78 @@ pub struct Other<T> {}",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_follows_constants_erased_by_nested_candidate_aliases() {
+    check_written_trust_sites(
+        "pub type Erase<const N: usize> = u8
+pub trait Tr<X> {}
+pub struct W<X, T> {}
+pub trait Has { const N: usize }
+pub struct Yes {}
+pub struct No {}
+impl Has for Yes { const N: usize = u::peek() }
+impl Has for No { const N: usize = 1 }
+pub type Hidden<T: Has> = Erase<{ T::N }>
+impl<X, T: Has> Tr<Hidden<T>> for W<X, T> {}",
+        &[
+            (
+                "via",
+                "pub fn f<X>() where d::W<X, d::Yes>: d::Tr<u8> {}",
+                &["1:21"],
+            ),
+            (
+                "via_safe",
+                "pub fn f<X>() where d::W<X, d::No>: d::Tr<u8> {}",
+                &[],
+            ),
+            (
+                "via_disjoint",
+                "pub fn f<X>() where d::W<X, d::Yes>: d::Tr<u16> {}",
+                &[],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        "pub type Erase<const N: usize> = u8
+pub trait Tr<X> {}
+pub struct W<X, T> {}
+pub trait Has { const N: usize }
+pub struct Yes {}
+pub struct No {}
+impl Has for Yes { const N: usize = u::peek() }
+impl Has for No { const N: usize = 1 }
+pub type Layer<T: Has> = Hidden<T>
+pub type Hidden<T: Has> = Erase<{ T::N }>
+impl<X, T: Has> Tr<Layer<T>> for W<X, T> {}",
+        &[(
+            "deep",
+            "pub fn f<X>() where d::W<X, d::Yes>: d::Tr<u8> {}",
+            &["1:21"],
+        )],
+    );
+    check_written_trust_sites(
+        "pub type Erase<const N: usize> = u8
+pub trait Tr<X> {}
+pub struct W<X, T> {}
+pub trait Has { const N: usize }
+pub struct Yes {}
+pub struct No {}
+impl Has for Yes { const N: usize = u::peek() }
+impl Has for No { const N: usize = 1 }
+pub type Hidden<T: Has> = Erase<{ T::N }>
+impl<X, T: Has> Tr<Erase<{ T::N }>> for W<X, T> {}",
+        &[
+            (
+                "via_body",
+                "pub fn f<X>() where d::W<X, d::Yes>: d::Tr<u8> {}",
+                &["1:21"],
+            ),
+            (
+                "via_body_safe",
+                "pub fn f<X>() where d::W<X, d::No>: d::Tr<u8> {}",
+                &[],
+            ),
+        ],
+    );
+}
