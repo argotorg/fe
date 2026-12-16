@@ -9807,6 +9807,96 @@ impl Tr for S {
 }
 
 #[test]
+fn test_cli_check_charges_projections_in_candidate_terms() {
+    let helper = r#"pub trait Inner { type Value }
+pub struct W<const N: usize> {}
+impl Inner for W<3> { type Value = u8 }
+impl Inner for W<{ u::peek() }> { type Value = u8 }
+pub struct Wrap<T> {}
+pub trait A {}
+"#;
+    let bound = "pub fn f<T>() where d::Wrap<T>: d::A {}\n";
+    for (name, declaration, request, sites) in [
+        (
+            "binding",
+            "pub trait B { type Out }\nimpl<T> A for Wrap<T> where T: B<Out = <W<3> as Inner>::Value> {}\n",
+            bound,
+            &["1:21"][..],
+        ),
+        (
+            "argument",
+            "pub trait B<U> {}\nimpl<T> A for Wrap<T> where T: B<<W<3> as Inner>::Value> {}\n",
+            bound,
+            &["1:21"][..],
+        ),
+        (
+            "subject",
+            "pub trait B<U> {}\nimpl<T> A for Wrap<T> where <W<3> as Inner>::Value: B<T> {}\n",
+            bound,
+            &["1:21"][..],
+        ),
+        (
+            "alias",
+            "pub type Alias = <W<3> as Inner>::Value\npub trait B<U> {}\nimpl<T> A for Wrap<T> where T: B<Alias> {}\n",
+            bound,
+            &["1:21"][..],
+        ),
+        (
+            "erased",
+            "pub type Erase<X> = u8\npub trait B<U> {}\nimpl<T> A for Wrap<T> where T: B<Erase<<W<3> as Inner>::Value>> {}\n",
+            bound,
+            &["1:21"][..],
+        ),
+        (
+            "header",
+            "pub trait B<U> {}\nimpl<T> B<<W<3> as Inner>::Value> for Wrap<T> {}\n",
+            "pub fn f<T>() where d::Wrap<T>: d::B<u8> {}\n",
+            &["1:21"][..],
+        ),
+        (
+            "member",
+            "pub trait B { type Out }\nimpl<T> B for Wrap<T> { type Out = <W<3> as Inner>::Value }\n",
+            "pub fn f<T>() where d::Wrap<T>: d::B {}\n",
+            &[][..],
+        ),
+        (
+            "wrong",
+            "pub trait B<U> {}\npub struct Other<T> {}\nimpl<T> A for Other<T> where T: B<<W<3> as Inner>::Value> {}\n",
+            bound,
+            &[][..],
+        ),
+    ] {
+        check_written_trust_sites(&format!("{helper}{declaration}"), &[(name, request, sites)]);
+    }
+    check_written_trust_sites(
+        r#"pub trait Inner { type Value }
+pub struct W<const N: usize> {}
+impl Inner for W<3> { type Value = u8 }
+pub struct Y<const N: usize> {}
+impl Inner for Y<{ u::peek() }> { type Value = u8 }
+pub struct Wrap<T> {}
+pub trait A {}
+pub trait B<U> {}
+impl<T> A for Wrap<T> where T: B<<W<3> as Inner>::Value> {}
+"#,
+        &[("safe", bound, &[])],
+    );
+    check_written_trust_sites(
+        r#"pub trait Inner { type Value }
+pub struct W<const N: usize> {}
+impl Inner for W<3> { type Value = [u8; u::peek()] }
+pub struct Y<const N: usize> {}
+impl Inner for Y<{ u::peek() }> { type Value = u8 }
+pub struct Wrap<T> {}
+pub trait A {}
+pub trait B<U> {}
+impl<T> A for Wrap<T> where T: B<<W<3> as Inner>::Value> {}
+"#,
+        &[("selected", bound, &["1:21"])],
+    );
+}
+
+#[test]
 fn test_cli_check_possible_pins_freshen_generic_arguments() {
     let temp = tempdir().unwrap();
     let root = temp.path();

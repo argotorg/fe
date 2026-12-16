@@ -3517,10 +3517,7 @@ fn candidate_header_sites<'db>(
                 return;
             }
             let db = self.db;
-            if let crate::hir_def::TypeKind::Path(Partial::Present(path)) = ty.data(db)
-                && std::iter::successors(Some(*path), |p| p.parent(db))
-                    .any(|p| !p.generic_args(db).is_empty(db))
-            {
+            if let crate::hir_def::TypeKind::Path(Partial::Present(path)) = ty.data(db) {
                 self.sites.paths.push((ty, *path, ctxt.scope()));
             }
             walk_type(self, ctxt, ty);
@@ -3552,7 +3549,11 @@ pub(crate) fn is_candidate_header_body<'db>(
 pub(crate) fn candidate_written_terms<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
-) -> (Vec<TyId<'db>>, PackageEvidence<'db>) {
+) -> (
+    Vec<TyId<'db>>,
+    Vec<(TraitInstId<'db>, ProjectionName<'db>)>,
+    PackageEvidence<'db>,
+) {
     use crate::analysis::ty::trait_resolution::constraint::{
         collect_candidate_constraints, record_candidate_trait_refs,
     };
@@ -3582,10 +3583,22 @@ pub(crate) fn candidate_written_terms<'db>(
     };
     let cx = LoweringContext::deferred().recording_resolutions();
     record_candidate_trait_refs(db, owner, assumptions, &cx);
-    retain(cx.into_recorded().2, &mut terms);
+    let (_, mut projected, records) = cx.into_recorded();
+    retain(records, &mut terms);
     let mut aliases = FxHashSet::default();
     for &(ty, path, scope) in &candidate_header_sites(db, owner).paths {
-        let (_, resolutions, _, records) = lower_hir_ty_with_resolutions(
+        // An unqualified alias can hide a projection even with no arguments.
+        // Keep the syntax index independent of resolution during inference.
+        if path.parent(db).is_none() && path.generic_args(db).is_empty(db) {
+            use crate::analysis::name_resolution::{NameResKind, resolve_type_path_definition};
+            if !matches!(
+                resolve_type_path_definition(db, path, scope),
+                Some(NameResKind::Scope(ScopeId::Item(ItemKind::TypeAlias(_))))
+            ) {
+                continue;
+            }
+        }
+        let (_, resolutions, projections, records) = lower_hir_ty_with_resolutions(
             db,
             ty,
             scope,
@@ -3593,6 +3606,7 @@ pub(crate) fn candidate_written_terms<'db>(
             TypePosition::Type,
             ConstBodyLowering::Deferred,
         );
+        projected.extend(projections);
         retain(records, &mut terms);
         // Read explicit bodies with the type given by the written
         // position, even if argument completion failed. Non-body
@@ -3608,6 +3622,7 @@ pub(crate) fn candidate_written_terms<'db>(
                 // Keep its arguments in the candidate parameter space until binding.
                 let alias = alias.alias;
                 if aliases.insert((alias, args.clone())) {
+                    projected.extend(alias_trust_goals(db, alias, &args));
                     retain(
                         alias_consts(db, alias, &args)
                             .into_iter()
@@ -3627,7 +3642,12 @@ pub(crate) fn candidate_written_terms<'db>(
     }
     let mut seen = FxHashSet::default();
     terms.retain(|&term| seen.insert(term));
-    (terms, defaults.finish(db))
+    let projections = projected
+        .into_iter()
+        .filter_map(|(goal, name)| Some((goal, name?)))
+        .unique()
+        .collect();
+    (terms, projections, defaults.finish(db))
 }
 
 /// The anonymous constants passed to the segments of a trait reference's

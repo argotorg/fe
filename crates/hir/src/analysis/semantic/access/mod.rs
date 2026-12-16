@@ -66,7 +66,8 @@ use crate::{
 use self::trust::declaration_judged;
 pub use self::trust::{TrustSite, UntrustedUnsafeUse};
 pub(crate) use self::trust::{
-    candidate_binding_evidence, const_selection_reliance, entry_evidence, unsafe_entry_site,
+    candidate_binding_evidence, candidate_projection_evidence, const_selection_reliance,
+    entry_evidence, unsafe_entry_site,
 };
 use self::{
     check::{access_components, drop_components},

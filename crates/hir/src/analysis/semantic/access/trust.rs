@@ -1825,7 +1825,7 @@ pub(crate) fn candidate_binding_evidence<'db>(
     trait_inst: TraitInstId<'db>,
     name: IdentId<'db>,
     args: &[TyId<'db>],
-    mut step: impl FnMut(TraitInstId<'db>) -> bool,
+    step: impl FnMut(TraitInstId<'db>) -> bool,
 ) -> PackageEvidence<'db> {
     let solve_cx = TraitSolveCx::new(db, implementation.scope());
     let mut found = Reads {
@@ -1841,6 +1841,28 @@ pub(crate) fn candidate_binding_evidence<'db>(
         args,
         &mut found,
     );
+    finish_candidate_reads(db, solve_cx, found, step)
+}
+
+pub(crate) fn candidate_projection_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    projections: Vec<(TraitInstId<'db>, ProjectionName<'db>)>,
+    step: impl FnMut(TraitInstId<'db>) -> bool,
+) -> PackageEvidence<'db> {
+    let found = Reads {
+        deferred: Some(projections),
+        ..Reads::default()
+    };
+    finish_candidate_reads(db, TraitSolveCx::new(db, owner.scope()), found, step)
+}
+
+fn finish_candidate_reads<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    mut found: Reads<'db>,
+    mut step: impl FnMut(TraitInstId<'db>) -> bool,
+) -> PackageEvidence<'db> {
     while let Some((goal, name)) = found.deferred.as_mut().and_then(Vec::pop) {
         if !step(goal) {
             break;

@@ -24,7 +24,8 @@ use crate::{
         name_resolution::{NameResKind, resolve_type_path_definition},
         semantic::{
             ConstComputationId, EvidenceBuilder, PackageEvidence, SemConstId,
-            access::candidate_binding_evidence, graph_unsafe_ingots,
+            access::{candidate_binding_evidence, candidate_projection_evidence},
+            graph_unsafe_ingots,
         },
         ty::{
             adt_def::AdtRef,
@@ -1063,24 +1064,14 @@ fn charge<'db>(
                             applied,
                             binding.name,
                             &args,
-                            |goal| {
-                                if !pending.projection_step(exceeds_growth(goal)) {
-                                    return false;
-                                }
-                                // Selection reads one member. Its comparison also
-                                // consults the other admitted headers and predicates.
-                                pending.push((
-                                    successor_pattern(
-                                        db,
-                                        goal,
-                                        impl_trait.into(),
-                                        &substitution,
-                                        generic,
-                                    ),
-                                    generic,
-                                ));
-                                !pending.exhausted
-                            },
+                            projection_successor(
+                                db,
+                                impl_trait.into(),
+                                &substitution,
+                                &mut pending,
+                                &mut exceeds_growth,
+                                generic,
+                            ),
                         ),
                     );
                 }
@@ -1137,7 +1128,22 @@ fn charge_predicates<'db>(
         CandidateOrigin::Inherent(i) => i.into(),
     };
     let predicates = collect_candidate_constraints(db, owner).instantiate_identity();
-    let (terms, applied) = candidate_written_terms(db, owner);
+    let (terms, projections, applied) = candidate_written_terms(db, owner);
+    if !projections.is_empty() {
+        let projections = projections
+            .iter()
+            .map(|&(goal, name)| (goal.fold_with(db, substitution), name))
+            .collect();
+        used.union(
+            db,
+            candidate_projection_evidence(
+                db,
+                owner,
+                projections,
+                projection_successor(db, owner, substitution, pending, exceeds_growth, generic),
+            ),
+        );
+    }
     used.union(db, *applied);
     for &term in terms {
         substitution.collect_constants(db, term, &mut used);
@@ -1175,6 +1181,28 @@ fn charge_predicates<'db>(
         ));
     }
     used.finish(db).through(db, implementation)
+}
+
+/// Selection reads one member. The comparison also consults the other
+/// admitted headers and predicates, on the same budget as the outer goal.
+fn projection_successor<'a, 'db: 'a>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    substitution: &'a ParamSubstitution<'db>,
+    pending: &'a mut ChargeQueue<(Pattern<'db>, bool)>,
+    exceeds_growth: &'a mut impl FnMut(TraitInstId<'db>) -> bool,
+    generic: bool,
+) -> impl FnMut(TraitInstId<'db>) -> bool + 'a {
+    move |goal| {
+        if !pending.projection_step(exceeds_growth(goal)) {
+            return false;
+        }
+        pending.push((
+            successor_pattern(db, goal, owner, substitution, generic),
+            generic,
+        ));
+        !pending.exhausted
+    }
 }
 
 fn successor_pattern<'db>(
