@@ -3976,11 +3976,12 @@ trait Tr<U> { type Item }
 type Erase<X> = u8
 struct S {}
 impl Tr<u8> for S { type Item = bool }
+impl Tr<u16> for S { type Item = u16 }
 ";
     assert!(
         diagnostic_codes(
             "erased_forward_projection.fe",
-            &format!("{prelude}fn f<T: Tr<U>, X = Erase<T::Item>, U = u8>() {{}}\nfn check() {{ f<S>() }}\n"),
+            &format!("{prelude}fn f<T: Tr<U>, X = Erase<T::Item>, U = u8>() {{}}\nfn check() {{ f<S>() }}\nfn explicit() {{ f<S, Erase<<S as Tr<u16>>::Item>, u16>() }}\n"),
         )
         .is_empty()
     );
@@ -4009,6 +4010,14 @@ fn f<T: Provider<P>, X = Erase<T::Item>, P: * -> Constraint = trait Foo>() {}
     for (declaration, expected) in [
         ("fn bad() { f<S>() }", vec!["6-0003"]),
         ("fn good() { f<S, u8, trait Foo>() }", vec![]),
+        (
+            "fn bad() { f<S, Erase<<S as Provider<trait Foo>>::Item>, trait Foo>() }",
+            vec!["6-0003"],
+        ),
+        (
+            "fn good() { f<S, Erase<<S as Provider<trait Foo<HasBar>>>::Item>, trait Foo<HasBar>>() }",
+            vec![],
+        ),
     ] {
         let source = format!("{prelude}{declaration}\n");
         assert_eq!(

@@ -1346,7 +1346,11 @@ impl<'db> ParamDomainId<'db> {
         Self::prefix(db, schema, schema.keys(db).len())
     }
 
-    fn prefix(db: &'db dyn HirAnalysisDb, schema: ParamSchemaId<'db>, len: usize) -> Self {
+    pub(crate) fn prefix(
+        db: &'db dyn HirAnalysisDb,
+        schema: ParamSchemaId<'db>,
+        len: usize,
+    ) -> Self {
         assert!(
             len <= schema.keys(db).len(),
             "parameter domain exceeds schema"

@@ -684,7 +684,7 @@ module.exports = grammar({
 
     // `Item = T`, or an associated shape at a mode, `Step<ref> = ref T`
     assoc_type_generic_arg: $ => seq(
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional(field('mode', $.generic_arg_list)),
       '=',
       field('type', $._type),
@@ -1534,16 +1534,18 @@ module.exports = grammar({
     )),
 
     path_segment: $ => choice(
-      $.identifier,
-      // A trait may be named `Constraint`, `Fn`, or `FnMut`, which also appear
-      // in kind bounds and callable trait shapes.
-      alias('Constraint', $.identifier),
-      alias('Fn', $.identifier),
-      alias('FnMut', $.identifier),
+      $._contextual_identifier,
       'self',
       'Self',
       'super',
       'ingot',
+    ),
+
+    // These names are keywords in kind bounds and callable trait shapes.
+    // In paths and associated binding names they are ordinary identifiers.
+    _contextual_identifier: $ => choice(
+      $.identifier,
+      alias(choice('Constraint', 'Fn', 'FnMut'), $.identifier),
     ),
 
     // ==================== ATTRIBUTES ====================

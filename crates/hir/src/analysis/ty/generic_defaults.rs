@@ -20,8 +20,8 @@ use super::{
     },
     ty_error::{check_written_ty, emit_invalid_ty_error, first_invalid_ty_cause},
     ty_lower::{
-        CompleteSubst, GenericParamTypeSet, ParamBasis, SourceParamIndex, SubstError,
-        collect_generic_params, lower_hir_ty_with_resolutions, param_schema,
+        CompleteSubst, GenericParamTypeSet, ParamBasis, ParamDomainId, SourceParamIndex,
+        SubstError, collect_generic_params, lower_hir_ty_with_resolutions, param_schema,
     },
     visitor::{TyVisitable, TyVisitor},
 };
@@ -463,40 +463,57 @@ impl<'db> GenericParamTypeSet<'db> {
             });
         }
         let mut args = implicit.to_vec();
-        for (source_param_idx, &formal) in params.iter().skip(offset).enumerate() {
-            let index = SourceParamIndex(source_param_idx);
-            let domain = param_schema(db, owner, self.basis(db))
-                .allowed_default_dependencies(db, index)
-                .expect("default prefix must name a source parameter");
-            let subst = CompleteSubst::new(domain, db, args.clone())
-                .unwrap_or_else(|error| panic!("invalid default prefix for {owner:?}: {error:?}"));
-            let expected =
-                const_parameter_expectation(db, formal, ParameterSubst::Complete(&subst))
-                    .unwrap_or_else(|error| {
-                        panic!("invalid const parameter type for {owner:?}: {error:?}")
-                    });
-            let from_default = source_param_idx >= provided.len();
-            let arg = match provided.get(source_param_idx) {
-                Some(&arg) => Some(arg),
-                None => default_arg(db, owner, index, &subst, application)?,
-            };
-            let Some(arg) = arg else { break };
-            // Explicit eager const arguments must have the same identity
-            // here as after TyId::app; later defaults capture this prefix.
-            // Deferred metadata and omitted defaults stay unevaluated.
-            let evaluate =
-                application.evaluates() || (!from_default && !arg.preserves_const_arg_metadata(db));
-            let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
-                |failure| GenericArgError {
-                    index: source_param_idx,
-                    from_default,
-                    origin: failure.origin(),
-                    cause: failure.into_cause(),
-                    diagnostic_owner: None,
-                },
-            )?;
-            if from_default && let Some(lowering_cx) = application.lowering_cx() {
-                lowering_cx.record_formed_types(|terms| {
+        let completion: Result<(), GenericArgError<'db>> = (|| {
+            for (source_param_idx, &formal) in params.iter().skip(offset).enumerate() {
+                let index = SourceParamIndex(source_param_idx);
+                let domain = param_schema(db, owner, self.basis(db))
+                    .allowed_default_dependencies(db, index)
+                    .expect("default prefix must name a source parameter");
+                let subst = CompleteSubst::new(domain, db, args.clone()).unwrap_or_else(|error| {
+                    panic!("invalid default prefix for {owner:?}: {error:?}")
+                });
+                let expected =
+                    const_parameter_expectation(db, formal, ParameterSubst::Complete(&subst))
+                        .unwrap_or_else(|error| {
+                            panic!("invalid const parameter type for {owner:?}: {error:?}")
+                        });
+                let from_default = source_param_idx >= provided.len();
+                let arg = match provided.get(source_param_idx) {
+                    Some(&arg) => Some(arg),
+                    None => default_arg(db, owner, index, &subst, application)?,
+                };
+                let Some(arg) = arg else { break };
+                // Explicit eager const arguments must have the same identity
+                // here as after TyId::app; later defaults capture this prefix.
+                // Deferred metadata and omitted defaults stay unevaluated.
+                let evaluate = application.evaluates()
+                    || (!from_default && !arg.preserves_const_arg_metadata(db));
+                let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
+                    |failure| GenericArgError {
+                        index: source_param_idx,
+                        from_default,
+                        origin: failure.origin(),
+                        cause: failure.into_cause(),
+                        diagnostic_owner: None,
+                    },
+                )?;
+                args.push(arg);
+            }
+            Ok(())
+        })();
+        // The value of a default uses the ordered prefix. A separate operand
+        // erased by the default can depend on a later argument through a
+        // projection, so substitute those operands after values are collected.
+        let first_default = offset + provided.len();
+        if first_default < args.len()
+            && let Some(lowering_cx) = application.lowering_cx()
+        {
+            lowering_cx.record_formed_types(|terms| {
+                let schema = param_schema(db, owner, self.basis(db));
+                let domain = ParamDomainId::prefix(db, schema, args.len());
+                let subst = CompleteSubst::new(domain, db, args.clone())
+                    .expect("the recorded prefix contains the arguments just completed");
+                for (index, &arg) in args.iter().enumerate().skip(first_default) {
                     if arg.flags(db).intersects(
                         TyFlags::HAS_PARAM
                             | TyFlags::HAS_VAR
@@ -505,10 +522,16 @@ impl<'db> GenericParamTypeSet<'db> {
                     ) {
                         terms.push(arg);
                     }
-                });
-            }
-            args.push(arg);
+                    terms.extend(instantiate_formed_default_types(
+                        db,
+                        owner,
+                        index - offset,
+                        &subst,
+                    ));
+                }
+            });
         }
+        completion?;
         Ok(args.split_off(offset))
     }
 }
@@ -552,12 +575,7 @@ fn default_arg<'db>(
         }
     })?;
     Ok(default.map(|default| match default {
-        GenericDefault::Type { ty, formed_types } => {
-            if let Some(lowering_cx) = application.lowering_cx() {
-                lowering_cx.record_formed_types(|terms| {
-                    terms.extend(instantiate_formed_default_types(db, formed_types, subst));
-                });
-            }
+        GenericDefault::Type { ty, .. } => {
             instantiate_type_default(db, owner, *ty, subst, application)
         }
         GenericDefault::Const { value, expected } => {
@@ -568,16 +586,29 @@ fn default_arg<'db>(
 
 fn instantiate_formed_default_types<'db>(
     db: &'db dyn HirAnalysisDb,
-    formed_types: &Binder<'db, Vec<TyId<'db>>>,
+    owner: GenericParamOwner<'db>,
+    index: usize,
     subst: &CompleteSubst<'db>,
 ) -> Vec<TyId<'db>> {
-    if formed_types.skip_binder().is_empty() {
+    let Ok(Some(GenericDefault::Type { formed_types, .. })) = generic_default(db, owner, index)
+    else {
         return Vec::new();
+    };
+    match formed_types.clone().instantiate_subst(db, subst) {
+        Ok(types) => types,
+        Err(SubstError::InvalidDomain(_)) => Vec::new(),
+        Err(_) => {
+            // When completion stopped on another slot, a retained projection
+            // can still name an unavailable argument. Keep the independent
+            // operands whose substitutions did complete.
+            let available = ParameterSubst::Complete(subst);
+            formed_types
+                .skip_binder()
+                .iter()
+                .filter_map(|&ty| available.apply(db, ty).ok())
+                .collect()
+        }
     }
-    formed_types
-        .clone()
-        .instantiate_subst(db, subst)
-        .expect("recorded default types use the same substitution as the default")
 }
 
 /// A trait instance retains the argument that its default produced. Its use
@@ -586,21 +617,12 @@ pub(super) fn completed_default_formed_types<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     index: usize,
-    prefix: &[TyId<'db>],
+    args: &[TyId<'db>],
 ) -> Vec<TyId<'db>> {
-    let Ok(Some(GenericDefault::Type { formed_types, .. })) = generic_default(db, owner, index)
-    else {
+    let Ok(subst) = CompleteSubst::for_owner(db, owner, args.to_vec()) else {
         return Vec::new();
     };
-    if formed_types.skip_binder().is_empty() {
-        return Vec::new();
-    }
-    let domain = param_schema(db, owner, ParamBasis::Full)
-        .allowed_default_dependencies(db, SourceParamIndex(index))
-        .expect("completed default has a parameter slot");
-    let subst = CompleteSubst::new(domain, db, prefix.to_vec())
-        .expect("completed default has all preceding arguments");
-    instantiate_formed_default_types(db, formed_types, &subst)
+    instantiate_formed_default_types(db, owner, index, &subst)
 }
 
 /// Visits the finalized default arguments of a trait reference and the types
@@ -615,7 +637,7 @@ pub(crate) fn visit_trait_default_types<'db>(
     let owner = inst.def(db).into();
     for (index, &arg) in args.iter().enumerate().skip(explicit_args + 1) {
         visit(arg);
-        for ty in completed_default_formed_types(db, owner, index - 1, &args[..index]) {
+        for ty in completed_default_formed_types(db, owner, index - 1, args) {
             visit(ty);
         }
     }

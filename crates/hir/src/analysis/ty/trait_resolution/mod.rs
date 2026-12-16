@@ -1352,7 +1352,7 @@ fn trait_inst_wf<'db>(
                         db,
                         trait_inst.def(db).into(),
                         idx - 1,
-                        &trait_inst.args(db)[..idx],
+                        trait_inst.args(db),
                     )
                 });
             let wf = if formed_types.is_empty() {
