@@ -10498,11 +10498,12 @@ pub trait Other { fn clean(self) -> bool }
 impl Other for W<3> { fn clean(self) -> bool { true } }
 pub fn make<const N: usize>() -> W<N> { W<N> {} }
 pub struct Pair<const M: usize, const N: usize> {}
-impl Pair<3> { pub fn pick(self: Pair<3, 7>) -> usize { 3 } }
+pub trait Pick { fn pick(self) -> usize }
+impl Pick for Pair<3, 7> { fn pick(self) -> usize { 3 } }
 pub trait Pack {}
 impl Pack for W<4> {}
 impl Pair<3> where W<{ u::peek() }>: Pack {
-    pub fn pick(self: Pair<3, 9>) -> bool { true }
+    pub fn pick(self: Pair<3, 9>) -> usize { 9 }
 }
 ",
         true,
@@ -10515,7 +10516,13 @@ impl Pair<3> where W<{ u::peek() }>: Pack {
         ("inherent_other", "W", "W<3> {}.plain()", false),
         ("inherent_same", "W", "W<3> {}.read()", true),
         ("hidden_same", "W, Safe", "W<3> {}.go()", true),
-        ("explicit_receiver", "Pair", "Pair<3, 7> {}.pick()", false),
+        (
+            "explicit_other",
+            "Pair, Pick",
+            "Pair<3, 7> {}.pick()",
+            false,
+        ),
+        ("explicit_same", "Pair, Pick", "Pair<3, 9> {}.pick()", true),
         (
             "inferred",
             "W, Safe, make",
