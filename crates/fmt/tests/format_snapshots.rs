@@ -341,3 +341,46 @@ fn record_initializer_brace_on_a_later_line_is_not_reformatted_as_one() {
         );
     }
 }
+
+/// Inside delimiters no statement break separates a path from its brace, but
+/// the layout is the same there: the brace stays on the path's line, however
+/// much of the surrounding call, array or literal has to be broken.
+#[test]
+fn record_initializer_brace_stays_on_the_paths_line_in_nested_contexts() {
+    let config = Config::default();
+    let long_path = "some_module::another_module::VeryLongStructNameForTheFormatter";
+    let generic_path = "Wrapper<VeryLongTypeNameNumberOne, VeryLongTypeNameNumberTwo, VeryLongTypeNameNumberThree, VeryLongTypeNameNumberFour>";
+    let fields = "first_field: 1, second_field: 2, third_field: 3";
+    for path in [long_path, generic_path, "Point"] {
+        let literal = format!("{path} {{ {fields} }}");
+        let cases = [
+            (format!("consume({literal})"), 1),
+            (format!("consume(first, p: {literal}, last)"), 1),
+            (format!("let a = ({literal})"), 1),
+            (format!("let a = ({literal}, 2)"), 1),
+            (format!("let a = [{literal}, {literal}]"), 2),
+            (format!("let a = b[{literal}]"), 1),
+            (format!("return {literal}"), 1),
+            (
+                format!("let a = Outer {{ inner: {literal}, other: {literal} }}"),
+                3,
+            ),
+        ];
+        for (statement, expected) in cases {
+            let source = format!("fn f() {{\n    {statement}\n}}\n");
+            let formatted = format_str(&source, &config).expect("format should succeed");
+            let (green, errors) = parse_source_file(&formatted, RecoveryMode::NoRecover);
+            assert!(errors.is_empty(), "{errors:#?}\n{formatted}");
+            let records = SyntaxNode::new_root(green)
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::RecordInitExpr)
+                .count();
+            assert_eq!(records, expected, "{formatted}");
+            assert_eq!(
+                formatted,
+                format_str(&formatted, &config).expect("reformat should succeed"),
+                "formatting is not stable:\n{formatted}",
+            );
+        }
+    }
+}
