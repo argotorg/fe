@@ -670,26 +670,40 @@ pub(crate) fn check_written_type_wf<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> WellFormedness<'db> {
+    let types = ty.into_iter().chain(formed_types.iter().copied());
+    match check_type_structures(db, solve_cx, scope, assumptions, types) {
+        Ok(terms) => written_goal_wf(db, solve_cx, terms.into_iter()),
+        Err(wf) => wf,
+    }
+}
+
+fn check_type_structures<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    types: impl Iterator<Item = TyId<'db>>,
+) -> Result<IndexSet<TyId<'db>>, WellFormedness<'db>> {
     let mut terms = IndexSet::new();
-    for ty in ty.into_iter().chain(formed_types.iter().copied()) {
+    for ty in types {
         if !terms.insert(ty) {
             continue;
         }
         let wf = check_ty_wf_structural(db, solve_cx, ty);
         if !wf.is_wf() {
-            return wf;
+            return Err(wf);
         }
         if ty.has_projection(db) {
             let normalized = normalize_ty(db, ty, scope, assumptions);
             if terms.insert(normalized) {
                 let wf = check_ty_wf_structural(db, solve_cx, normalized);
                 if !wf.is_wf() {
-                    return wf;
+                    return Err(wf);
                 }
             }
         }
     }
-    written_goal_wf(db, solve_cx, terms.into_iter())
+    Ok(terms)
 }
 
 /// Checks the trait reference of each applied trait family in `ty`, as
@@ -1345,24 +1359,27 @@ fn trait_inst_wf<'db>(
     };
     for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
         if check_arg(idx, ty) {
-            let formed_types = explicit_args
-                .filter(|&explicit| idx > explicit)
-                .map_or_else(Vec::new, |_| {
-                    completed_default_formed_types(
-                        db,
-                        trait_inst.def(db).into(),
-                        idx - 1,
-                        trait_inst.args(db),
-                    )
-                });
-            let wf = if formed_types.is_empty() {
-                check_ty(ty)
-            } else if mode.structural() {
-                std::iter::once(ty)
-                    .chain(formed_types)
-                    .map(check_ty)
-                    .find(|wf| !wf.is_wf())
+            let defaulted = explicit_args.is_some_and(|explicit| idx > explicit);
+            let formed_types = if defaulted {
+                completed_default_formed_types(
+                    db,
+                    trait_inst.def(db).into(),
+                    idx - 1,
+                    trait_inst.args(db),
+                )
+            } else {
+                Vec::new()
+            };
+            let wf = if mode.structural()
+                && defaulted
+                && (ty.has_projection(db) || !formed_types.is_empty())
+            {
+                let types = std::iter::once(ty).chain(formed_types);
+                check_type_structures(db, solve_cx, scope, solve_cx.assumptions(), types)
+                    .err()
                     .unwrap_or(WellFormedness::WellFormed)
+            } else if formed_types.is_empty() {
+                check_ty(ty)
             } else {
                 check_written_type_wf(
                     db,
