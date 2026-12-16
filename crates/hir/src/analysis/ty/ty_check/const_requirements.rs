@@ -2942,16 +2942,13 @@ impl<'db> WrittenRoots<'db> {
             && let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.clone())
         {
             let template = lower_type_alias(db, alias).alias_to.instantiate_identity();
-            let mut adts: Vec<_> = adt_types_in(db, template, FxHashSet::default())
-                .into_iter()
-                .filter_map(|adt| substitute_complete(db, adt, &subst).ok())
-                .collect();
+            let mut adts = adt_types_in(db, template, FxHashSet::default(), Some(&subst));
             for &arg in args.iter().skip(path.generic_args(db).len(db)) {
-                adts.extend(adt_types_in(db, arg, FxHashSet::default()));
+                adts.extend(adt_types_in(db, arg, FxHashSet::default(), None));
             }
             return adts;
         }
-        adt_types_in(db, ty, children)
+        adt_types_in(db, ty, children, None)
     }
 }
 
