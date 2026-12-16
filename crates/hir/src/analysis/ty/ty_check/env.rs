@@ -853,7 +853,10 @@ impl<'db> TyCheckEnv<'db> {
             .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
     }
 
-    pub(super) fn register_const_lookups(&mut self, lookups: Vec<super::ConstLookup<'db>>) {
+    pub(super) fn register_const_lookups(
+        &mut self,
+        lookups: impl IntoIterator<Item = super::ConstLookup<'db>>,
+    ) {
         self.const_lookups.extend(lookups);
     }
 
@@ -1868,7 +1871,7 @@ impl<'db> TyCheckEnv<'db> {
             .for_each(|goal| goal.0 = goal.0.fold_with(self.db, &mut prober));
         self.const_lookups
             .iter_mut()
-            .for_each(|lookup| lookup.receiver = lookup.receiver.fold_with(self.db, &mut prober));
+            .for_each(|lookup| *lookup = lookup.fold_with(self.db, &mut prober));
         self.path_consts.iter_mut().for_each(|written| {
             written.const_ty = written.const_ty.fold_with(self.db, &mut prober);
             written.expected = written

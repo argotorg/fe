@@ -6081,7 +6081,7 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .for_each(|goal| goal.0 = goal.0.fold_with(db, folder));
         this.const_lookups
             .iter_mut()
-            .for_each(|lookup| lookup.receiver = lookup.receiver.fold_with(db, folder));
+            .for_each(|lookup| *lookup = lookup.fold_with(db, folder));
         this.path_consts.iter_mut().for_each(|written| {
             written.const_ty = written.const_ty.fold_with(db, folder);
             written.expected = written

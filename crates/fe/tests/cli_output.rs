@@ -10852,6 +10852,70 @@ impl Hidden for W<3> { const C: usize = 3 }
 }
 
 #[test]
+fn test_cli_trust_trait_const_pattern_candidate_requirements() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    let selected = "pub struct W<const N: usize> {}
+pub trait Select { const C: usize }
+impl Select for W<3> { const C: usize = 3 }
+";
+    write_package_using_u(root, "matching", selected, true);
+    write_package_using_u(
+        root,
+        "compared",
+        &format!("{selected}impl Select for W<{{ u::peek() }}> {{ const C: usize = 4 }}\n"),
+        true,
+    );
+
+    let mut failures = Vec::new();
+    for pattern in ["<W<3> as Select>::C", "W<3>::C"] {
+        for (dependency, allow, denials) in [
+            ("matching", "", 0),
+            ("compared", "", 1),
+            ("compared", ", allow_unsafe = true", 0),
+        ] {
+            let package = tempfile::tempdir_in(root).expect("create constant pattern probe");
+            let dir = package.path();
+            fs::create_dir(dir.join("src")).expect("create source directory");
+            fs::write(
+                dir.join("fe.toml"),
+                format!(
+                    "[ingot]\nname = \"probe\"\nversion = \"0.1.0\"\n[dependencies]\nd = {{ path = \"../{dependency}\"{allow} }}\n"
+                ),
+            )
+            .expect("write constant pattern probe manifest");
+            fs::write(
+                dir.join("src/lib.fe"),
+                format!(
+                    "use d::{{W, Select}}\npub fn f(value: usize) -> usize {{\n    match value {{\n        {pattern} => 1\n        _ => 0\n    }}\n}}\n"
+                ),
+            )
+            .expect("write constant pattern probe source");
+            let Some((out, rc)) =
+                run_fe_check_bounded_with_env(dir, 90, &[("FE_TRUST_ORACLE", "1")])
+            else {
+                failures.push(format!("{pattern}, {dependency}{allow}: check timed out"));
+                continue;
+            };
+            if rc != i32::from(denials != 0)
+                || out.matches("error[").count() != denials
+                || out.contains("trust-oracle:")
+                || (denials != 0
+                    && (!out.contains("error[16-0015]")
+                        || !out.lines().any(|line| line.ends_with("src/lib.fe:2:33"))
+                        || !out.contains("this implementation in `d` is compared")))
+            {
+                failures.push(format!(
+                    "{pattern}, {dependency}{allow}: expected {denials} denials:\n{out}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[test]
 fn test_cli_inherent_constant_overlap_uses_only_the_written_target() {
     let temp = tempdir().expect("tempdir");
     let root = temp.path();

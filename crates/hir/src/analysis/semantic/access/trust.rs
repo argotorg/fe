@@ -1022,6 +1022,7 @@ fn candidate_charge_entries<'db>(
                     .evidence,
                 );
             }
+            ConstLookupKind::TraitPattern(_) => {}
         }
     }
     let supplied = incoming.and_then(|(caller, expr)| {
@@ -1086,6 +1087,26 @@ fn candidate_charge_entries<'db>(
             .path_trust_goals()
             .iter()
             .map(|&(goal, _)| (goal, false)),
+    );
+    // These goals need candidate charges. The selected unsafe impl evidence
+    // is recorded by evaluation at the constant expression or pattern.
+    let trait_const_goals = typed_body
+        .const_refs()
+        .filter_map(|reference| match reference {
+            ConstRef::TraitConst { use_, .. } => Some(use_.inst()),
+            _ => None,
+        });
+    let pattern_goals = typed_body
+        .const_lookups()
+        .iter()
+        .filter_map(|lookup| match lookup.kind {
+            ConstLookupKind::TraitPattern(goal) => Some(goal),
+            _ => None,
+        });
+    goals.extend(
+        trait_const_goals
+            .chain(pattern_goals)
+            .map(|goal| (goal, false)),
     );
     if let Some(env) = instantiated_effect_env(db, instance) {
         goals.extend(

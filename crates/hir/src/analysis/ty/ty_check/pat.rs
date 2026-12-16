@@ -23,7 +23,7 @@ use crate::analysis::{
     },
     ty::adt_def::instantiate_adt_field_shape,
     ty::{
-        assoc_const::{AssocConstUse, InherentConstUse},
+        assoc_const::{AssocConstUse, ConstLookup, ConstLookupKind, InherentConstUse},
         const_ty::{
             LoweringContext, instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure,
         },
@@ -625,7 +625,12 @@ impl<'db> TyChecker<'db> {
                     );
                 }
 
-                self.env.record_path_goal(inst, None);
+                self.env.register_const_lookups([ConstLookup {
+                    kind: ConstLookupKind::TraitPattern(inst),
+                    receiver: recv_ty,
+                    name,
+                    origin: self.env.scope().ingot(self.db),
+                }]);
                 if let Some(const_view) = trait_.const_(self.db, name)
                     && let Some(ty_binder) = const_view.ty_binder(self.db)
                 {
