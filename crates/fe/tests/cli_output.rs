@@ -12990,3 +12990,36 @@ impl<E: B<0>> Functor for Duo<{first}> {{
         );
     }
 }
+
+#[test]
+fn test_cli_check_applies_projected_constructors_before_collecting_adts() {
+    for result in ["F<W<3>>", "Apply<F, W<3>>", "(u8, F<W<3>>)"] {
+        let helper = format!(
+            "use core::marker::{{Pinned, Storage}}
+pub struct W<const N: usize> {{}}
+pub struct D<T> {{}}
+pub struct Safe<T> {{}}
+pub trait Tr {{ type Out }}
+pub struct Outer<T> {{}}
+impl Pinned for D<W<{{ u::peek() }}>> {{ type Space = Storage }}
+pub type Apply<F: * -> *, T> = F<T>
+impl<F: * -> *, X> Tr for Outer<F<X>> {{ type Out = {result} }}"
+        );
+        check_written_trust_sites(
+            &helper,
+            &[
+                (
+                    "projection",
+                    "pub type X = <d::Outer<d::D<u8>> as d::Tr>::Out",
+                    &["1:14"],
+                ),
+                (
+                    "plain",
+                    "pub type X = <d::Outer<d::Safe<u8>> as d::Tr>::Out",
+                    &[],
+                ),
+                ("explicit", "pub type X = d::D<d::W<3>>", &["1:14"]),
+            ],
+        );
+    }
+}

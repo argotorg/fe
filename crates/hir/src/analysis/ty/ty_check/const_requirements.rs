@@ -2958,6 +2958,7 @@ impl<'db> WrittenRoots<'db> {
         db: &'db dyn HirAnalysisDb,
         index: usize,
         written: &WrittenType<'db>,
+        member: Option<&CompleteSubst<'db>>,
     ) -> Vec<TyId<'db>> {
         use crate::analysis::name_resolution::{NameResKind, resolve_type_path_definition};
 
@@ -2984,13 +2985,13 @@ impl<'db> WrittenRoots<'db> {
             && let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.clone())
         {
             let template = lower_type_alias(db, alias).alias_to.instantiate_identity();
-            let mut adts = adt_types_in(db, template, FxHashSet::default(), Some(&subst));
+            let mut adts = adt_types_in(db, template, FxHashSet::default(), Some(&subst), member);
             for &arg in args.iter().skip(path.generic_args(db).len(db)) {
-                adts.extend(adt_types_in(db, arg, FxHashSet::default(), None));
+                adts.extend(adt_types_in(db, arg, FxHashSet::default(), None, member));
             }
             return adts;
         }
-        adt_types_in(db, ty, children, None)
+        adt_types_in(db, ty, children, None, member)
     }
 }
 
@@ -3011,12 +3012,7 @@ fn written_requirement_evidence_query<'db>(
             continue;
         };
         let origin = || written.scope.ingot(db);
-        let mut adts = roots.adts(db, index, written);
-        if let Some(subst) = &subst {
-            for ty in &mut adts {
-                *ty = substitute_complete(db, *ty, subst).unwrap_or(*ty);
-            }
-        }
+        let adts = roots.adts(db, index, written, subst.as_ref());
         let apply = |goal| match &subst {
             Some(subst) => substitute_complete(db, goal, subst).unwrap_or(goal),
             None => goal,

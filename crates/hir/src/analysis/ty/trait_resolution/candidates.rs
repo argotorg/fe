@@ -1449,9 +1449,11 @@ pub(crate) fn adt_types_in<'db>(
     ty: TyId<'db>,
     children: FxHashSet<TyId<'db>>,
     substitution: Option<&super::super::ty_lower::CompleteSubst<'db>>,
+    member: Option<&super::super::ty_lower::CompleteSubst<'db>>,
 ) -> Vec<TyId<'db>> {
     struct Found<'a, 'db> {
         substitution: Option<&'a super::super::ty_lower::CompleteSubst<'db>>,
+        member: Option<&'a super::super::ty_lower::CompleteSubst<'db>>,
         db: &'db dyn HirAnalysisDb,
         found: Vec<TyId<'db>>,
         walked: FxHashSet<TyId<'db>>,
@@ -1474,6 +1476,15 @@ pub(crate) fn adt_types_in<'db>(
                 let applied = self.substitution.map_or(Some(ty), |subst| {
                     super::super::subst::substitute_complete(self.db, ty, subst).ok()
                 });
+                // The alias template may yield F<X>. Apply the selected member
+                // before deciding whether F is an ADT constructor. Child ownership
+                // still uses the original written types above.
+                let applied = applied.map(|ty| match self.member {
+                    Some(member) => {
+                        super::super::subst::substitute_complete(self.db, ty, member).unwrap_or(ty)
+                    }
+                    None => ty,
+                });
                 if let Some(applied) = applied
                     && let Some(adt) = applied.adt_def(self.db)
                     && applied.generic_args(self.db).len() == adt.params(self.db).len()
@@ -1490,6 +1501,7 @@ pub(crate) fn adt_types_in<'db>(
         found: Vec::new(),
         walked: children,
         substitution,
+        member,
     };
     found.visit_ty(ty);
     found.found
