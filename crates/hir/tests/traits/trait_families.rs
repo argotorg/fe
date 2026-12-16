@@ -3968,3 +3968,53 @@ fn good_default<P: * -> * -> Constraint, A = App<trait GoodDefault<P>, u8>>(_ x:
         );
     }
 }
+
+#[test]
+fn erased_type_defaults_use_the_completed_generic_arguments() {
+    let prelude = "\
+trait Tr<U> { type Item }
+type Erase<X> = u8
+struct S {}
+impl Tr<u8> for S { type Item = bool }
+";
+    assert!(
+        diagnostic_codes(
+            "erased_forward_projection.fe",
+            &format!("{prelude}fn f<T: Tr<U>, X = Erase<T::Item>, U = u8>() {{}}\nfn check() {{ f<S>() }}\n"),
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        diagnostic_codes(
+            "explicit_forward_default.fe",
+            &format!("{prelude}fn f<T: Tr<U>, X = U, U = u8>() {{}}\n"),
+        ),
+        vec!["3-0022"]
+    );
+
+    let prelude = "\
+trait Bar {}
+struct NoBar {}
+struct HasBar {}
+impl Bar for HasBar {}
+trait Foo<T: Bar = Self> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+trait Provider<P: * -> Constraint> { type Item }
+struct S {}
+impl<P: * -> Constraint> Provider<P> for S { type Item = App<P, NoBar> }
+type Erase<X> = u8
+fn f<T: Provider<P>, X = Erase<T::Item>, P: * -> Constraint = trait Foo>() {}
+";
+    for (declaration, expected) in [
+        ("fn bad() { f<S>() }", vec!["6-0003"]),
+        ("fn good() { f<S, u8, trait Foo>() }", vec![]),
+    ] {
+        let source = format!("{prelude}{declaration}\n");
+        assert_eq!(
+            diagnostic_codes("erased_family_forward_projection.fe", &source),
+            expected,
+            "{declaration}",
+        );
+    }
+}

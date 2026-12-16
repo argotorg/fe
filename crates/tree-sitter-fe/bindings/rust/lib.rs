@@ -38,6 +38,27 @@ mod tests {
     }
 
     #[test]
+    fn family_keywords_are_ordinary_associated_binding_names() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let source = "
+trait Has { type Constraint
+           type Fn
+           type FnMut }
+fn f<T: Has<Constraint = u8, Fn = u8, FnMut = u8>>() {}
+";
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let parsed = root.to_sexp();
+        assert!(!root.has_error(), "{parsed}");
+        assert_eq!(
+            parsed.matches("(assoc_type_generic_arg ").count(),
+            3,
+            "{parsed}"
+        );
+    }
+
+    #[test]
     fn test_can_load_grammar() {
         let mut parser = tree_sitter::Parser::new();
         parser
