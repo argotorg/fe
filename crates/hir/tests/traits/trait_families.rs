@@ -776,6 +776,8 @@ const fn step() -> usize { 7 }
 const fn bump<X>() -> usize { 1 }
 type Byte<const K: usize> = u8
 type Fixed<const K: usize> = Three
+trait FixedN<const K: usize> {}
+type ByteOf<P: * -> Constraint> = u8
 "#;
     let check = |formals: &str, supertraits: &str, computation: &str, use_site: &str| {
         let src = format!(
@@ -857,6 +859,24 @@ type Fixed<const K: usize> = Three
             "const N: usize",
             loop_.replace("i < N", "i < N + Fixed<{STEP}>::END - 3"),
         ),
+        (
+            "const N: usize",
+            loop_.replace(
+                "i += 1",
+                "let _: ByteOf<trait FixedN<{STEP}>> = 0\n            i += 1",
+            ),
+        ),
+        (
+            "const N: usize",
+            loop_.replace("i += 1", "const LOCAL: usize = STEP\n            i += 1"),
+        ),
+        (
+            "const N: usize",
+            loop_.replace(
+                "i += 1",
+                "const LOCAL: usize = STEP\n            i += LOCAL",
+            ),
+        ),
     ];
     let mut wrong = Vec::new();
     for (formals, computation) in closed_cases {
@@ -872,9 +892,21 @@ type Fixed<const K: usize> = Three
             loop_.replace("i += 1", "i += bump<bump>()"),
         ),
         (open, loop_.replace("i < N", "i < N + Fixed<{M}>::END - 3")),
+        (
+            open,
+            loop_.replace(
+                "i += 1",
+                "let _: ByteOf<trait FixedN<{M}>> = 0\n            i += 1",
+            ),
+        ),
     ] {
         assert!(check(formals, "", &computation, alias).is_empty());
     }
+    let used_open = loop_.replace("i += 1", "const LOCAL: usize = M\n            i += LOCAL");
+    assert_eq!(
+        check(open, "", &used_open, alias),
+        vec![("8-0090".to_string(), "M".to_string())]
+    );
 
     let failed_block = block.replace("= N", "= N - 5");
     let failed_loop = loop_.replace("i < N", "i < N - 5");

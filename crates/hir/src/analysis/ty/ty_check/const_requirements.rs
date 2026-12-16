@@ -2526,7 +2526,7 @@ pub(super) fn written_bound_failures<'db>(
     failures
 }
 
-pub(super) enum TypeDefaultConstSlots {
+pub(in crate::analysis::ty) enum TypeDefaultConstSlots {
     All,
     RefusedFamilies,
 }
@@ -2539,7 +2539,7 @@ pub(super) enum TypeDefaultConstSlots {
 /// (`check_generic_default_bodies`). A default's lowering does not hold every
 /// constant written in it: an alias can drop one, and a qualifier such as
 /// `Holder<{ n }>` in `Holder<{ n }>::Out` may only select an impl.
-pub(super) fn written_type_const_args<'db>(
+pub(in crate::analysis::ty) fn written_type_const_args<'db>(
     db: &'db dyn HirAnalysisDb,
     hir_ty: crate::hir_def::TypeId<'db>,
     span: crate::span::types::LazyTySpan<'db>,
@@ -2713,7 +2713,7 @@ fn walk_refused_family<'db, V: crate::visitor::Visitor<'db>>(
 /// The anonymous constants passed to the segments of a trait reference's
 /// path, such as `{ n }` in `Tr<{ n }>`, each with the type of the parameter
 /// it is passed to (`segment_const_args`).
-fn trait_ref_const_args<'db>(
+pub(in crate::analysis::ty) fn trait_ref_const_args<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     scope: ScopeId<'db>,
@@ -2730,7 +2730,7 @@ fn trait_ref_const_args<'db>(
 /// The anonymous constants written directly in `hir_ty`, each with the type
 /// its position checks it against: an array's length, or the arguments of its
 /// path's segments (`segment_const_args`).
-pub(in crate::analysis::ty) fn written_const_args<'db>(
+fn written_const_args<'db>(
     db: &'db dyn HirAnalysisDb,
     hir_ty: crate::hir_def::TypeId<'db>,
     scope: ScopeId<'db>,

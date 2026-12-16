@@ -2,8 +2,10 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
+pub(super) use const_requirements::{
+    TypeDefaultConstSlots, expression_const_bodies, trait_ref_const_args, written_type_const_args,
+};
 pub(crate) use const_requirements::{check_declared_type_requirements, written_type_bounds};
-pub(super) use const_requirements::{expression_const_bodies, written_const_args};
 mod contract;
 mod effect_env;
 pub(crate) mod env;

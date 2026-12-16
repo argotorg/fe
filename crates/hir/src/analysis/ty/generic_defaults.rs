@@ -14,8 +14,9 @@ use super::{
     trait_def::TraitInstId,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
     ty_check::{
-        BodyOwner, ConstRef, TypedBody, ValuePathRef, check_generic_default_body_types,
-        diags_allow_evaluation, expression_const_bodies, infer_body, written_const_args,
+        BodyOwner, ConstRef, TypeDefaultConstSlots, TypedBody, ValuePathRef,
+        check_generic_default_body_types, diags_allow_evaluation, expression_const_bodies,
+        infer_body, trait_ref_const_args, written_type_const_args,
     },
     ty_def::{
         ArgumentFailure, ArgumentFailureOrigin, BorrowKind, InvalidCause, Kind, PrimTy, TyBase,
@@ -39,14 +40,14 @@ use crate::{
     },
     hir_def::{
         Body, Expr, ExprId, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, Pat,
-        PatId, PathId, Stmt, TypeId, scope_graph::ScopeId,
+        PatId, PathId, Stmt, TraitRefId, TypeId, scope_graph::ScopeId,
     },
     semantic::trait_self_predicate,
     span::{item::LazyBodySpan, path::LazyPathSpan, types::LazyTySpan},
     visitor::{
         Visitor, VisitorCtxt,
-        prelude::{LazyExprSpan, LazyPatSpan},
-        walk_body, walk_expr, walk_pat, walk_path, walk_type,
+        prelude::{LazyExprSpan, LazyItemSpan, LazyPatSpan, LazyTraitRefSpan},
+        walk_body, walk_expr, walk_pat, walk_path, walk_trait_ref, walk_type,
     },
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -859,6 +860,7 @@ pub(crate) fn const_body_parameter_dependencies<'db>(
         visited_bodies: Default::default(),
         deferred_operands: Default::default(),
         resolved_value_root: None,
+        inside_written_type: false,
         opaque: false,
     };
     collector.visit_body(&mut VisitorCtxt::with_body(db, body), body);
@@ -899,6 +901,7 @@ struct ConstBodyDependencies<'db> {
     visited_bodies: FxHashSet<Body<'db>>,
     deferred_operands: Vec<ConstTyId<'db>>,
     resolved_value_root: Option<PathId<'db>>,
+    inside_written_type: bool,
     opaque: bool,
 }
 
@@ -936,6 +939,11 @@ impl<'db> TyVisitor<'db> for ConstBodyDependencies<'db> {
 }
 
 impl<'db> Visitor<'db> for ConstBodyDependencies<'db> {
+    fn visit_item(&mut self, _: &mut VisitorCtxt<'db, LazyItemSpan<'db>>, _: ItemKind<'db>) {
+        // Nested items own their bodies. The expression and type walk below
+        // reaches the operands of this body at their actual use sites.
+    }
+
     fn visit_body(&mut self, ctxt: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
         self.visited_bodies.insert(body);
         if self.typed.body() == Some(body) {
@@ -958,13 +966,37 @@ impl<'db> Visitor<'db> for ConstBodyDependencies<'db> {
     }
 
     fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, ty: TypeId<'db>) {
-        self.nested_expected.extend(written_const_args(
-            self.db,
-            ty,
-            ctxt.scope(),
-            self.typed.assumptions(),
-        ));
+        let inside = std::mem::replace(&mut self.inside_written_type, true);
+        if !inside && let Some(span) = ctxt.span() {
+            self.nested_expected.extend(written_type_const_args(
+                self.db,
+                ty,
+                span,
+                ctxt.scope(),
+                self.typed.assumptions(),
+                TypeDefaultConstSlots::All,
+            ));
+        }
         walk_type(self, ctxt, ty);
+        self.inside_written_type = inside;
+    }
+
+    fn visit_trait_ref(
+        &mut self,
+        ctxt: &mut VisitorCtxt<'db, LazyTraitRefSpan<'db>>,
+        reference: TraitRefId<'db>,
+    ) {
+        if !self.inside_written_type
+            && let Some(path) = reference.path(self.db).to_opt()
+        {
+            self.nested_expected.extend(trait_ref_const_args(
+                self.db,
+                path,
+                ctxt.scope(),
+                self.typed.assumptions(),
+            ));
+        }
+        walk_trait_ref(self, ctxt, reference);
     }
 
     fn visit_expr(
