@@ -22,7 +22,9 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         name_resolution::{NameResKind, resolve_type_path_definition},
-        semantic::{EvidenceBuilder, PackageEvidence, graph_unsafe_ingots},
+        semantic::{
+            ConstComputationId, EvidenceBuilder, PackageEvidence, SemConstId, graph_unsafe_ingots,
+        },
         ty::{
             canonical::Canonical,
             const_ty::{
@@ -41,7 +43,7 @@ use crate::{
             ty_check::where_predicate_bodies,
             ty_def::{PrimTy, TyBase, TyData, TyId},
             unify::UnificationTable,
-            visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty},
+            visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_sem_const, walk_ty},
         },
     },
     core::hir_def::{
@@ -344,50 +346,78 @@ pub(crate) struct CandidateCharge<'db> {
 /// and would miss growth in captured arguments.
 struct ChargeDepth<'db> {
     db: &'db dyn HirAnalysisDb,
-    maximum: usize,
     depths: FxHashMap<ChargeTerm<'db>, usize>,
+    pending: Vec<DepthStep<'db>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ChargeTerm<'db> {
     Type(TyId<'db>),
     Const(ConstTyId<'db>),
+    Value(SemConstId<'db>),
+    Computation(ConstComputationId<'db>),
+}
+
+enum DepthStep<'db> {
+    Visit(ChargeTerm<'db>),
+    Finish {
+        term: ChargeTerm<'db>,
+        parent: usize,
+    },
 }
 
 impl<'db> ChargeDepth<'db> {
-    fn measure(&mut self, value: impl TyVisitable<'db>) -> usize {
-        self.maximum = 0;
-        value.visit_with(self);
-        self.maximum
+    fn new(db: &'db dyn HirAnalysisDb) -> Self {
+        Self {
+            db,
+            depths: FxHashMap::default(),
+            pending: Vec::new(),
+        }
     }
 
-    fn visit_term(&mut self, term: ChargeTerm<'db>) {
-        let depth = match self.depths.get(&term) {
-            Some(&depth) => depth,
-            None => {
-                let parent = std::mem::take(&mut self.maximum);
-                let increment = match term {
-                    ChargeTerm::Type(ty) => {
-                        walk_ty(self, ty);
-                        1
+    fn measure(&mut self, value: impl TyVisitable<'db>) -> usize {
+        value.visit_with(self);
+        self.pending.reverse();
+        let mut maximum = 0;
+        while let Some(step) = self.pending.pop() {
+            match step {
+                DepthStep::Visit(term) => {
+                    if let Some(&depth) = self.depths.get(&term) {
+                        maximum = maximum.max(depth);
+                        continue;
                     }
-                    ChargeTerm::Const(constant) => {
-                        walk_const_ty(self, &constant);
-                        usize::from(matches!(
+                    self.pending.push(DepthStep::Finish {
+                        term,
+                        parent: std::mem::take(&mut maximum),
+                    });
+                    let first_child = self.pending.len();
+                    match term {
+                        ChargeTerm::Type(ty) => walk_ty(self, ty),
+                        ChargeTerm::Const(constant) => walk_const_ty(self, &constant),
+                        ChargeTerm::Value(value) => walk_sem_const(self, value),
+                        ChargeTerm::Computation(computation) => computation.walk(self),
+                    }
+                    // Children are enqueued in visitor order and popped from the end.
+                    self.pending[first_child..].reverse();
+                }
+                DepthStep::Finish { term, parent } => {
+                    let increment = match term {
+                        ChargeTerm::Type(_) => 1,
+                        ChargeTerm::Const(constant) => usize::from(matches!(
                             constant.data(self.db),
                             ConstTyData::Abstract(..)
                                 | ConstTyData::Computation { .. }
                                 | ConstTyData::UnEvaluated { .. }
-                        ))
-                    }
-                };
-                let depth = self.maximum + increment;
-                self.depths.insert(term, depth);
-                self.maximum = parent;
-                depth
+                        )),
+                        ChargeTerm::Value(_) | ChargeTerm::Computation(_) => 0,
+                    };
+                    let depth = maximum + increment;
+                    self.depths.insert(term, depth);
+                    maximum = parent.max(depth);
+                }
             }
-        };
-        self.maximum = self.maximum.max(depth);
+        }
+        maximum
     }
 }
 
@@ -399,12 +429,23 @@ impl<'db> TyVisitor<'db> for ChargeDepth<'db> {
     fn visit_ty(&mut self, ty: TyId<'db>) {
         match ty.data(self.db) {
             TyData::ConstTy(constant) => self.visit_const_ty(constant),
-            _ => self.visit_term(ChargeTerm::Type(ty)),
+            _ => self.pending.push(DepthStep::Visit(ChargeTerm::Type(ty))),
         }
     }
 
     fn visit_const_ty(&mut self, constant: &ConstTyId<'db>) {
-        self.visit_term(ChargeTerm::Const(*constant));
+        self.pending
+            .push(DepthStep::Visit(ChargeTerm::Const(*constant)));
+    }
+
+    fn visit_sem_const(&mut self, value: SemConstId<'db>) {
+        self.pending
+            .push(DepthStep::Visit(ChargeTerm::Value(value)));
+    }
+
+    fn visit_const_computation(&mut self, computation: ConstComputationId<'db>) {
+        self.pending
+            .push(DepthStep::Visit(ChargeTerm::Computation(computation)));
     }
 }
 
@@ -428,11 +469,7 @@ pub(crate) fn candidate_charge<'db>(
     let mut seen: FxHashSet<(ImplementorId<'db>, Vec<(TyId<'db>, TyId<'db>)>)> =
         FxHashSet::default();
     let mut seen_generic = FxHashSet::default();
-    let mut depth = ChargeDepth {
-        db,
-        maximum: 0,
-        depths: FxHashMap::default(),
-    };
+    let mut depth = ChargeDepth::new(db);
     let initial_depth = match &pattern {
         Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => depth.measure(*goal),
         Pattern::SelfTy { ty, .. } => depth.measure(*ty),
@@ -643,4 +680,54 @@ pub(crate) fn adt_types_in<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Ve
     };
     found.visit_ty(ty);
     found.found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        analysis::{
+            semantic::{BinaryOp, Overflow, SemConstValue},
+            ty::const_expr::{ConstExpr, ConstExprId},
+        },
+        test_db::HirAnalysisTestDb,
+    };
+
+    #[test]
+    fn charge_depth_walks_deep_shared_terms() {
+        let db = HirAnalysisTestDb::default();
+        let scalar = TyId::u256(&db);
+        let mut constant = ConstTyId::integer(&db, scalar, 1.into());
+        for _ in 0..16_384 {
+            let child = TyId::const_ty(&db, constant);
+            let expr = ConstExprId::new(
+                &db,
+                ConstExpr::ArithBinOp {
+                    op: BinaryOp::Add(Overflow::Checked),
+                    lhs: child,
+                    rhs: child,
+                },
+            );
+            constant = ConstTyId::new(&db, ConstTyData::Abstract(expr, scalar));
+        }
+
+        let mut depth = ChargeDepth::new(&db);
+        assert_eq!(depth.measure(TyId::const_ty(&db, constant)), 16_385);
+
+        let mut value = SemConstId::new(&db, SemConstValue::Description(constant));
+        let mut tuple_ty = scalar;
+        let tuple = TyId::tuple(&db, 1);
+        for _ in 0..8_192 {
+            tuple_ty = TyId::app_structural(&db, tuple, tuple_ty);
+            value = SemConstId::new(
+                &db,
+                SemConstValue::Tuple {
+                    ty: tuple_ty,
+                    elems: Box::new([value]),
+                },
+            );
+        }
+        let aggregate = ConstTyId::new(&db, ConstTyData::Description(value));
+        assert_eq!(depth.measure(TyId::const_ty(&db, aggregate)), 16_385);
+    }
 }
