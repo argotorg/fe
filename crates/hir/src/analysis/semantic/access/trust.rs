@@ -779,10 +779,17 @@ pub(super) fn declaration_judged<'db>(
                 written_const_evidence(db, &written),
             );
             found.push((
-                written.where_predicate.map_or(
-                    SemanticDiagnosticSpan::Item(item),
-                    SemanticDiagnosticSpan::Written,
-                ),
+                match written.argument {
+                    Some(body) => SemanticDiagnosticSpan::ConstArgument {
+                        item,
+                        site: written.judgment_site,
+                        body,
+                    },
+                    None => written.judgment_site.map_or(
+                        SemanticDiagnosticSpan::Item(item),
+                        SemanticDiagnosticSpan::Written,
+                    ),
+                },
                 evidence,
             ));
         }
@@ -2168,6 +2175,7 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
                 origin: SemOrigin::Body(_),
                 ..
             } | SemanticDiagnosticSpan::Item(_)
+                | SemanticDiagnosticSpan::ConstArgument { site: None, .. }
         );
         let subject = if is_body { "body" } else { "call" };
         let (title, primary) = match self.site {
@@ -2188,6 +2196,13 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
             SubDiagnostic::new(LabelStyle::Primary, primary, self.call.resolve(db)),
             SubDiagnostic::new(LabelStyle::Secondary, secondary_text, secondary),
         ];
+        if let SemanticDiagnosticSpan::ConstArgument { body, .. } = self.call {
+            labels.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                "constant argument written here".into(),
+                body.span().resolve(db),
+            ));
+        }
         // The unsafe code ran in a header or `where` clause that the compiler
         // compared with a requirement written here.
         if let Some(implementation) = self.through {

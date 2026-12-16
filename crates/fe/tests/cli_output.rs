@@ -10657,7 +10657,8 @@ pub fn g() -> usize { k<{ u::peek() }>() }
             // Where a constant that nothing evaluates is refused, the place is the
             // text that writes it.
             let places: &[&str] = match *name {
-                "b1_alias_used" | "b1_arg_in_field" => &["src/lib.fe:2:1"],
+                "b1_alias_used" => &["src/lib.fe:2:1"],
+                "b1_arg_in_field" => &["src/lib.fe:2:39"],
                 "b1_arg_in_impl_header" => &["src/lib.fe:3:1"],
                 "b1_arg_in_sig" => &["src/lib.fe:2:31"],
                 "b4_wf_field_where" => &["src/lib.fe:4:36"],
@@ -11558,6 +11559,8 @@ fn check_written_trust_sites(helper: &str, cases: &[(&str, &str, &[&str])]) {
             observed.sort_unstable();
             if rc != i32::from(!expected.is_empty())
                 || observed != expected
+                || (expected.windows(2).any(|pair| pair[0] == pair[1])
+                    && out.matches("constant argument written here").count() != expected.len())
                 || out.matches("error[").count() != expected.len()
                 || out.matches("reaches unsafe code in `u`,").count() != expected.len()
                 || out.contains("trust-oracle:")
@@ -11658,4 +11661,53 @@ fn test_cli_check_recursive_defaults_report_the_type_cycle() {
     assert_eq!(out.matches("error[3-0038]").count(), 2, "{out}");
     assert_eq!(out.matches("error[").count(), 2, "{out}");
     assert!(!out.contains("trust-oracle:"), "{out}");
+}
+
+#[test]
+fn test_cli_check_distinguishes_written_types_inside_one_declaration() {
+    check_written_trust_sites(
+        "pub const fn eval() -> usize { u::peek() }\n",
+        &[
+            (
+                "single",
+                "pub struct S {\n    a: [u8; { d::eval() }],\n}\n",
+                &["2:8"],
+            ),
+            (
+                "neighbor",
+                "pub struct S {\n    a: [u8; { d::eval() }],\n    b: bool,\n}\n",
+                &["2:8"],
+            ),
+            (
+                "fields",
+                "pub struct S {\n    a: [u8; { d::eval() }],\n    b: [u8; { d::eval() }],\n}\n",
+                &["2:8", "3:8"],
+            ),
+            (
+                "variants",
+                "pub enum E {\n    A([u8; { d::eval() }]),\n    B([u8; { d::eval() }]),\n}\n",
+                &["2:7", "3:7"],
+            ),
+            (
+                "field_tuple",
+                "pub struct Pair { a: ([u8; { d::eval() }], [u8; { d::eval() }]) }\n",
+                &["1:23", "1:44"],
+            ),
+            (
+                "alias_tuple",
+                "pub type Alias = ([u8; { d::eval() }], [u8; { d::eval() }])\n",
+                &["1:19", "1:40"],
+            ),
+            (
+                "alias_pair",
+                "pub struct P<const N: usize, const M: usize> {}\npub type Alias = P<{ d::eval() }, { d::eval() }>\n",
+                &["2:1", "2:1"],
+            ),
+            (
+                "header_pair",
+                "pub struct P<const N: usize, const M: usize> {}\npub trait Tr {}\nimpl Tr for P<{ d::eval() }, { d::eval() }> {}\n",
+                &["3:1", "3:1"],
+            ),
+        ],
+    );
 }

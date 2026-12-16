@@ -272,6 +272,10 @@ impl<'db> SemanticDiagnosticSpan<'db> {
             Self::HirExpr { body, expr } => expr.span(body).resolve(db),
             Self::Item(item) => item.span().resolve(db),
             Self::Written(ref span) => span.resolve(db),
+            Self::ConstArgument { item, ref site, .. } => match site {
+                Some(span) => span.resolve(db),
+                None => item.span().resolve(db),
+            },
         }
     }
 }
@@ -384,6 +388,13 @@ pub enum SemanticDiagnosticSpan<'db> {
     /// A type written in a declaration: where a requirement of the type is
     /// checked.
     Written(DynLazySpan<'db>),
+    /// Independently written arguments can have the same enclosing type.
+    /// Keep the body as part of the judgment key and label it separately.
+    ConstArgument {
+        item: ItemKind<'db>,
+        site: Option<DynLazySpan<'db>>,
+        body: Body<'db>,
+    },
 }
 
 #[salsa::interned]

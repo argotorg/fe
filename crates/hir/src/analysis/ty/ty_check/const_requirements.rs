@@ -1861,12 +1861,14 @@ pub(super) enum WrittenEntry<'db> {
     /// Anonymous constants written in a type or trait reference, each with
     /// the type its position checks it against, and where they are written:
     /// the written type that carries them, unless they are written in a trait
-    /// reference. The final span is the enclosing where predicate, if any.
+    /// reference. The final span is the declaration judgment site. Only a
+    /// path outside a predicate identifies individual constant arguments.
     ConstBodies(
         Vec<(Body<'db>, TyId<'db>)>,
         Option<ItemMember>,
         Option<DynLazySpan<'db>>,
         Option<DynLazySpan<'db>>,
+        bool,
     ),
     /// A written type, listed after the types nested in it.
     Type(WrittenType<'db>),
@@ -1879,8 +1881,8 @@ pub(super) enum WrittenEntry<'db> {
 pub(super) struct WrittenType<'db> {
     pub(super) hir_ty: crate::hir_def::TypeId<'db>,
     span: DynLazySpan<'db>,
-    /// The whole predicate is the trust judgment site for its written types.
-    where_predicate: Option<DynLazySpan<'db>>,
+    /// An enclosing predicate or an independently written type within an item.
+    judgment_site: Option<DynLazySpan<'db>>,
     /// Its span as a type, unless it is written as a path, as a `with` key
     /// is.
     ty_span: Option<crate::span::types::LazyTySpan<'db>>,
@@ -1910,7 +1912,7 @@ impl<'db> WrittenType<'db> {
     }
 
     fn evidence_span(&self) -> DynLazySpan<'db> {
-        self.where_predicate.as_ref().unwrap_or(&self.span).clone()
+        self.judgment_site.as_ref().unwrap_or(&self.span).clone()
     }
 }
 
@@ -2102,7 +2104,8 @@ pub(crate) struct WrittenConst<'db> {
     pub(crate) applied: PackageEvidence<'db>,
     pub(crate) term: RecordedTerm<'db>,
     pub(crate) expected: Option<TyId<'db>>,
-    pub(crate) where_predicate: Option<DynLazySpan<'db>>,
+    pub(crate) judgment_site: Option<DynLazySpan<'db>>,
+    pub(crate) argument: Option<Body<'db>>,
     /// The item that writes it, with the constant as written there, before any
     /// instantiation.
     pub(crate) source: Option<WrittenSource<'db>>,
@@ -2131,17 +2134,18 @@ impl<'db> WrittenConst<'db> {
             expected,
             source,
             applied,
-            where_predicate: None,
+            judgment_site: None,
+            argument: None,
         }
     }
 
     fn in_type(
         record: RecordedConst<'db>,
         item: ItemKind<'db>,
-        where_predicate: Option<DynLazySpan<'db>>,
+        judgment_site: Option<DynLazySpan<'db>>,
     ) -> Self {
         let mut written = Self::from_record(record);
-        written.where_predicate = where_predicate;
+        written.judgment_site = judgment_site;
         if let RecordedTerm::Constant(const_ty) = written.term {
             written.source.get_or_insert(WrittenSource::Constant {
                 item,
@@ -2234,7 +2238,7 @@ pub(crate) fn written_const_span<'db>(
             {
                 Some(written.span.clone())
             }
-            WrittenEntry::ConstBodies(bodies, _, span, _) => {
+            WrittenEntry::ConstBodies(bodies, _, span, _, _) => {
                 bodies.iter().find_map(|&(body, expected)| {
                     (TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None))
                         == const_ty)
@@ -2312,21 +2316,27 @@ fn collect_written_consts<'db>(
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
     out: &mut Vec<WrittenConst<'db>>,
 ) {
-    for entry in written_types(db, item) {
+    let mut arguments = FxHashSet::default();
+    let mut last_seen = rustc_hash::FxHashMap::default();
+    for (index, entry) in written_types(db, item).iter().enumerate() {
         // The constants written in a trait reference (an impl header's, a
         // bound's), which have no type of their own: the position gives it.
-        if let WrittenEntry::ConstBodies(bodies, member, _, where_predicate) = entry {
+        if let WrittenEntry::ConstBodies(bodies, member, _, judgment_site, is_argument) = entry {
             if !members.keeps(*member) {
                 continue;
             }
             for &(body, expected) in bodies {
+                if *is_argument {
+                    arguments.insert(body);
+                }
                 let const_ty =
                     TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None));
                 out.push(WrittenConst {
                     applied: PackageEvidence::default(),
                     term: RecordedTerm::Constant(const_ty),
                     expected: Some(expected),
-                    where_predicate: where_predicate.clone(),
+                    judgment_site: judgment_site.clone(),
+                    argument: is_argument.then_some(body),
                     source: Some(WrittenSource::Constant {
                         item,
                         const_ty,
@@ -2345,18 +2355,33 @@ fn collect_written_consts<'db>(
         if !members.keeps(written.member) {
             continue;
         }
-        out.extend(
-            written.requirements.consts.iter().map(|&record| {
-                WrittenConst::in_type(record, item, written.where_predicate.clone())
-            }),
-        );
+        // Recursive lowering records child terms again in their enclosing
+        // types. Only the innermost occurrence owns a repeated record. Two
+        // siblings are outside each other's nested ranges and keep both sites.
+        for &record in &written.requirements.consts {
+            if last_seen
+                .get(&record)
+                .is_some_and(|&prior| written.nested_from <= prior && prior < index)
+            {
+                continue;
+            }
+            last_seen.insert(record, index);
+            let mut constant = WrittenConst::in_type(record, item, written.judgment_site.clone());
+            if let RecordedTerm::Constant(ty) = record.0
+                && let TyData::ConstTy(ct) = ty.data(db)
+                && let ConstTyData::UnEvaluated { body, .. } = ct.data(db)
+                && arguments.contains(body)
+            {
+                constant.argument = Some(*body);
+            }
+            out.push(constant);
+        }
         for (alias, args) in &written.requirements.alias_uses {
             let first = out.len();
             collect_alias_consts(db, *alias, args, visited, out);
-            if let Some(span) = &written.where_predicate {
-                for constant in &mut out[first..] {
-                    constant.where_predicate = Some(span.clone());
-                }
+            for constant in &mut out[first..] {
+                constant.judgment_site = written.judgment_site.clone();
+                constant.argument = None;
             }
         }
     }
@@ -2548,6 +2573,7 @@ fn collect_written<'db>(
                         self.member,
                         None,
                         self.where_predicate.clone(),
+                        self.where_predicate.is_none(),
                     ));
                 }
             }
@@ -2685,6 +2711,17 @@ fn collect_written<'db>(
                 .as_ref()
                 .is_some_and(|span| self.defaults.contains(span));
             self.default_depth += usize::from(in_default);
+            // A predicate owns the whole requirement. Otherwise fields and
+            // nested types have their own span inside the declaration.
+            let judgment_site = self.where_predicate.clone().or_else(|| {
+                if self.type_depth != 0
+                    || matches!(self.root, ItemKind::Struct(_) | ItemKind::Enum(_))
+                {
+                    span.clone()
+                } else {
+                    None
+                }
+            });
             let (lowered, requirements) = if self.lower {
                 let assumptions = assumptions_at(db, scope);
                 if self.default_depth == 0 {
@@ -2694,7 +2731,9 @@ fn collect_written<'db>(
                             bodies,
                             self.member,
                             span.clone(),
-                            self.where_predicate.clone(),
+                            judgment_site.clone(),
+                            self.where_predicate.is_none()
+                                && matches!(hir_ty.data(db), TypeKind::Path(_)),
                         ));
                     }
                 }
@@ -2712,7 +2751,7 @@ fn collect_written<'db>(
                 self.entries.push(WrittenEntry::Type(WrittenType {
                     hir_ty,
                     span,
-                    where_predicate: self.where_predicate.clone(),
+                    judgment_site,
                     ty_span,
                     scope,
                     stmt: self.stmt,
@@ -2955,7 +2994,7 @@ fn written_type_check_query<'db>(
         let mut span = None;
         let member = match entry {
             WrittenEntry::Projection(_) => None,
-            WrittenEntry::ConstBodies(_, member, _, _) => *member,
+            WrittenEntry::ConstBodies(_, member, _, _, _) => *member,
             WrittenEntry::Type(written) => written.member,
         };
         // A use of an alias meets the bounds of its parameters, as a use of a
@@ -2963,18 +3002,14 @@ fn written_type_check_query<'db>(
         // once they hold.
         let report = match entry {
             WrittenEntry::Projection(_) => None,
-            WrittenEntry::ConstBodies(bodies, _, _, where_predicate) => {
+            WrittenEntry::ConstBodies(bodies, _, _, judgment_site, _) => {
                 for &(body, expected) in bodies {
                     let check = anon_const_position_check(db, body, expected);
                     diags.extend(check.diags);
                     for (_, found) in check.evidence {
                         used.union(db, found);
                     }
-                    span = Some(
-                        where_predicate
-                            .clone()
-                            .unwrap_or_else(|| body.span().into()),
-                    );
+                    span = Some(judgment_site.clone().unwrap_or_else(|| body.span().into()));
                 }
                 None
             }
