@@ -74,8 +74,8 @@ use crate::{
                 default_written_requirements, func_declared_bounds, generic_default_evaluations,
                 infer_body, is_candidate_header_body, msg_variant_hir_impl, recv_arm_resolution,
                 where_predicate_bodies, written_const_span, written_consts_in,
-                written_predicate_goals, written_trait_defaults, written_type_consts,
-                written_type_projected, written_type_trust_goals,
+                written_predicate_goals, written_projection_sites, written_trait_defaults,
+                written_type_consts, written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -765,6 +765,35 @@ pub(super) fn declaration_judged<'db>(
         found.push((SemanticDiagnosticSpan::Item(item), evidence));
     }
     if declaration_judges_written_types(item) {
+        // A written goal alone never reads an associated type. Follow
+        // precisely the named members of projections, with a fresh visited
+        // set per requesting site and the same selection as instance reads.
+        if !graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+            for (span, projections) in written_projection_sites(db, item) {
+                let solve_cx =
+                    TraitSolveCx::new(db, item.scope()).with_assumptions(param_env(db, item));
+                let mut reads = Reads::default();
+                for &(goal, name) in projections {
+                    read_projection(db, solve_cx, goal, name, &mut reads);
+                }
+                let mut used = EvidenceBuilder::default();
+                for evidence in reads.evidence {
+                    used.union(db, evidence);
+                }
+                for written in reads.consts {
+                    used.union(
+                        db,
+                        subtract_local_default(
+                            db,
+                            origin_ingot,
+                            written.source,
+                            written_const_evidence(db, &written),
+                        ),
+                    );
+                }
+                found.push((SemanticDiagnosticSpan::Written(span), used.finish(db)));
+            }
+        }
         // The implementations that the type of a `const` selects, whether or
         // not its value is read.
         found.push((

@@ -2863,9 +2863,22 @@ pub(crate) fn declared_requirement_evidence<'db>(
 ) -> Vec<(DynLazySpan<'db>, PackageEvidence<'db>)> {
     written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item))
         .iter()
-        .filter(|entry| members.keeps(entry.member))
+        .filter(|entry| members.keeps(entry.member) && !entry.evidence.is_empty())
         .map(|entry| (entry.span.clone(), entry.evidence))
         .collect()
+}
+
+/// Reading a projection selects a member, in addition to asking the
+/// candidate question. Declarations read it at the occurrence below, while
+/// instances read the projection after substitution.
+pub(crate) fn written_projection_sites<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> impl Iterator<Item = (DynLazySpan<'db>, &'db [(TraitInstId<'db>, IdentId<'db>)])> {
+    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item))
+        .iter()
+        .filter(|entry| !entry.projections.is_empty())
+        .map(|entry| (entry.span.clone(), entry.projections.as_slice()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
@@ -2875,6 +2888,7 @@ struct WrittenEvidence<'db> {
     span: DynLazySpan<'db>,
     member: Option<ItemMember>,
     evidence: PackageEvidence<'db>,
+    projections: Vec<(TraitInstId<'db>, IdentId<'db>)>,
 }
 
 /// The written entries are in postorder. Keep only completed subtree roots
@@ -2935,6 +2949,7 @@ fn written_requirement_evidence_query<'db>(
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEvidence<'db>> {
     let mut roots = WrittenRoots::default();
+    let mut projected_at = FxHashMap::default();
     let mut candidate_evidence = Vec::new();
     let mut graph_is_empty = false;
     for (index, entry) in written_types(db, region.item(db)).iter().enumerate() {
@@ -2948,9 +2963,18 @@ fn written_requirement_evidence_query<'db>(
             .iter()
             .flat_map(|&ty| ty_constraints(db, ty).list(db).iter().copied());
         let mut charged = FxHashSet::default();
-        let goals = written
-            .requirements
-            .projections
+        // Lowering a parent can report projections already recorded on a
+        // child. The same projection in a sibling is a separate request.
+        let mut projected = written.requirements.projections.clone();
+        for (alias, args) in &written.requirements.alias_uses {
+            projected.extend(alias_trust_goals(db, *alias, args));
+        }
+        projected.retain(|&goal| {
+            projected_at
+                .insert(goal, index)
+                .is_none_or(|last| last < written.nested_from)
+        });
+        let goals = projected
             .iter()
             .map(|&(goal, _)| goal)
             .chain(written.requirements.bounds.iter().copied())
@@ -2967,9 +2991,14 @@ fn written_requirement_evidence_query<'db>(
             }
         }
         let evidence = used.finish(db);
-        if !evidence.is_empty() {
+        let projections: Vec<_> = projected
+            .into_iter()
+            .filter_map(|(goal, name)| Some((goal, name?)))
+            .collect();
+        if !evidence.is_empty() || !projections.is_empty() {
             candidate_evidence.push(WrittenEvidence {
                 index,
+                projections,
                 span: written.evidence_span(),
                 member: written.member,
                 evidence,
@@ -3118,6 +3147,7 @@ fn written_type_check_query<'db>(
                 span,
                 member,
                 evidence: found,
+                projections: Vec::new(),
             });
         }
     }

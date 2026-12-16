@@ -9481,6 +9481,63 @@ pub type Repeat<T> = (T, T)
     );
 }
 
+#[test]
+fn test_cli_check_reads_only_the_projected_declaration_member() {
+    check_written_trust_sites(
+        r#"pub trait Tr {
+    type Out
+    type Other
+}
+pub struct S {}
+impl Tr for S {
+    type Out = [u8; u::peek()]
+    type Other = u8
+}
+"#,
+        &[
+            (
+                "projection",
+                "pub type X = <d::S as d::Tr>::Out\n",
+                &["1:14"],
+            ),
+            (
+                "projection_plain",
+                "pub type X = <d::S as d::Tr>::Other\n",
+                &[],
+            ),
+            (
+                "projection_siblings",
+                "pub type X = (<d::S as d::Tr>::Out, <d::S as d::Tr>::Out)\n",
+                &["1:15", "1:37"],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        r#"pub trait Tr { type Out }
+pub trait Inner { type Value }
+pub struct S {}
+impl Inner for S { type Value = [u8; u::peek()] }
+impl Tr for S { type Out = <S as Inner>::Value }
+"#,
+        &[(
+            "projection_nested",
+            "pub type X = <d::S as d::Tr>::Out\n",
+            &["1:14"],
+        )],
+    );
+    check_written_trust_sites(
+        r#"pub trait Tr { type Out = [u8; u::peek()] }
+pub struct S {}
+impl Tr for S {}
+"#,
+        &[(
+            "projection_default",
+            "pub type X = <d::S as d::Tr>::Out\n",
+            &["1:14"],
+        )],
+    );
+}
+
 /// A requirement the package writes is put to every implementation of its trait
 /// whose shape fits it, and the package answers for the unsafe code that
 /// comparing them runs, at the place that writes the requirement, with the
