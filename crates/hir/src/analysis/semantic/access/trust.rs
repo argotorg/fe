@@ -1610,7 +1610,7 @@ fn walk_selected_impls<'db>(
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
     let typed_body = key.typed_body(db);
     let goals = typed_body.signature();
-    let proofs = instance_evidence(db, goals, key.evidence(db), solve_cx);
+    let proofs = instance_evidence(db, goals, key.evidence(db), solve_cx, key.owner(db));
     let mut pending = Vec::new();
     // Preserve the root through the proof's conditions. Other roots can
     // independently reach the same declaration and still own its evidence.

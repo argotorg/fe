@@ -367,6 +367,7 @@ pub fn instantiated_typed_body<'db>(
         body.signature(),
         key.evidence(db),
         TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db)),
+        key.owner(db),
     );
     body.bind_evidence(db, evidence);
     // A body's row provider parameters are the providers its call binds.

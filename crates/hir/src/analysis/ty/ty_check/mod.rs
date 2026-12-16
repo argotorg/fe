@@ -6674,6 +6674,56 @@ impl<'db> TypedBody<'db> {
         Arc::ptr_eq(&self.tables, &other.tables)
     }
 
+    /// The assumption slots read by bind_evidence, including the proof
+    /// conditions of a selected implementation. Inspect the template before
+    /// binding so an instantiated proof cannot hide its original slot.
+    pub(crate) fn referenced_assumptions(&self, db: &'db dyn HirAnalysisDb) -> FxHashSet<u32> {
+        let mut pending = Vec::new();
+        let mut record = |proof: Option<EvidenceId<'db>>, bounds: Option<EvidenceList<'db>>| {
+            pending.extend(proof);
+            if let Some(bounds) = bounds {
+                pending.extend(bounds.entries(db).iter().flatten().copied());
+            }
+        };
+        for (expr, callable) in self.callable_exprs() {
+            record(callable.evidence(), callable.bound_evidence());
+            if let Some(SemanticExprLowering::SumShape {
+                panic: Some(panic), ..
+            }) = self.semantic_expr_lowering(expr)
+            {
+                record(panic.evidence(), panic.bound_evidence());
+            }
+        }
+        for plan in self.tables.for_loop_plans.values().flatten() {
+            for call in &plan.calls {
+                record(call.callable.evidence(), call.callable.bound_evidence());
+            }
+        }
+        for reference in self.const_refs() {
+            if let ConstRef::TraitConst {
+                evidence,
+                bound_evidence,
+                ..
+            } = reference
+            {
+                record(evidence, bound_evidence);
+            }
+        }
+        let mut visited = FxHashSet::default();
+        let mut slots = FxHashSet::default();
+        while let Some(proof) = pending.pop() {
+            if visited.insert(proof) {
+                match proof.data(db) {
+                    Evidence::Assumption(index) => {
+                        slots.insert(*index);
+                    }
+                    Evidence::Impl { conds, .. } => pending.extend(conds.iter().copied()),
+                }
+            }
+        }
+        slots
+    }
+
     /// Replaces the assumptions the body's evidence names with `bound`'s
     /// proofs of them: an instance's own.
     pub(crate) fn bind_evidence(&mut self, db: &'db dyn HirAnalysisDb, bound: EvidenceList<'db>) {
