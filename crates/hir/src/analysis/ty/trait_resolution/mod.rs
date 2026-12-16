@@ -1320,12 +1320,23 @@ fn trait_inst_wf<'db>(
             idx > 0 && (idx > explicit_args || ty.is_const_ty(db))
         }
     };
+    let scope = solve_cx.normalization_scope_for_trait_inst(db, trait_inst);
     let check_ty = |ty: TyId<'db>| {
         if mode.structural() {
-            check_ty_wf_structural(db, solve_cx, ty)
-        } else {
-            check_ty_wf(db, solve_cx, ty)
+            return check_ty_wf_structural(db, solve_cx, ty);
         }
+        if !ty.has_projection(db) {
+            return check_ty_wf(db, solve_cx, ty);
+        }
+        let wf = check_ty_wf_structural(db, solve_cx, ty);
+        if !wf.is_wf() {
+            return wf;
+        }
+        // A completed default can acquire its family from an associated
+        // equality known at this use. Check the resulting applications
+        // at the same depth as the ones already present in the argument.
+        let normalized = normalize_ty(db, ty, scope, solve_cx.assumptions());
+        written_goal_wf(db, solve_cx, [ty, normalized].into_iter())
     };
     for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
         if check_arg(idx, ty) {
@@ -1348,7 +1359,6 @@ fn trait_inst_wf<'db>(
 
     let constraints =
         collect_constraints(db, trait_inst.def(db).into()).instantiate(db, trait_inst.args(db));
-    let scope = solve_cx.normalization_scope_for_trait_inst(db, trait_inst);
     let goals: Vec<_> = constraints
         .list(db)
         .iter()
