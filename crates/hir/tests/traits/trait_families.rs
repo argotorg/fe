@@ -1658,6 +1658,7 @@ trait HasTy { type Ty }
 impl HasTy for S { type Ty = usize }
 trait Known<const N: <S as HasTy>::Ty> {}
 trait Plain<const N: usize> {}
+trait Outer<T, const N: <S as HasTy>::Ty> {}
 ";
     let cases: &[(&str, &[(&str, &str)])] = &[
         (
@@ -1679,6 +1680,20 @@ trait Plain<const N: usize> {}
         (
             "struct D<T = Fam<trait Plain<{ 1 / 0 }>>> {}",
             &[("3-0025", "1 / 0")],
+        ),
+        (
+            "struct D<T = Fam<trait Outer<Fam<trait Plain<{ 1 / 0 }>>, 1>>> {}",
+            &[
+                ("3-0025", "1 / 0"),
+                ("3-0098", "trait Outer<Fam<trait Plain<{ 1 / 0 }>>, 1>"),
+            ],
+        ),
+        (
+            "type D = Fam<trait Outer<Fam<trait Plain<{ 1 / 0 }>>, 1>>",
+            &[
+                ("3-0025", "1 / 0"),
+                ("3-0098", "trait Outer<Fam<trait Plain<{ 1 / 0 }>>, 1>"),
+            ],
         ),
     ];
     for (declaration, expected) in cases {

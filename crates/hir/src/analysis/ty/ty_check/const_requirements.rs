@@ -2583,6 +2583,9 @@ pub(super) fn written_type_const_args<'db>(
                     self.assumptions,
                     &LoweringContext::deferred(),
                 );
+                // A refused key does not invalidate the types of constants
+                // written in its known slots, including nested written types.
+                let slots = std::mem::replace(&mut self.slots, TypeDefaultConstSlots::All);
                 walk_refused_family(self, ctxt, path, |this, ctxt, slot, body| {
                     if let Some(expected) = params
                         .get(slot)
@@ -2594,6 +2597,7 @@ pub(super) fn written_type_const_args<'db>(
                         crate::visitor::walk_body(this, ctxt, body);
                     }
                 });
+                self.slots = slots;
                 return;
             }
             if matches!(self.slots, TypeDefaultConstSlots::All) {
