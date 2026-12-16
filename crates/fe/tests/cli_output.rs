@@ -10498,8 +10498,19 @@ pub trait Other { fn clean(self) -> bool }
 impl Other for W<3> { fn clean(self) -> bool { true } }
 pub fn make<const N: usize>() -> W<N> { W<N> {} }
 pub struct Pair<const M: usize, const N: usize> {}
-pub trait Pick { fn pick(self) -> usize }
-impl Pick for Pair<3, 7> { fn pick(self) -> usize { 3 } }
+pub trait Pick {
+    fn pick(self) -> usize
+    fn keyed(self) -> usize
+    fn separate(self) -> usize
+}
+impl Pick for Pair<3, 7> {
+    fn pick(self) -> usize { 3 }
+    fn keyed(self) -> usize { 7 }
+    fn separate(self) -> usize { 7 }
+}
+impl Pair<3> {
+    pub fn keyed(self: Pair<3, { u::peek() }>) -> usize { 4 }
+}
 pub trait Pack {}
 impl Pack for W<4> {}
 impl Pair<3> where W<{ u::peek() }>: Pack {
@@ -10523,6 +10534,9 @@ impl Pair<3> where W<{ u::peek() }>: Pack {
             false,
         ),
         ("explicit_same", "Pair, Pick", "Pair<3, 9> {}.pick()", true),
+        ("key_selected", "Pair, Pick", "Pair<3, 4> {}.keyed()", true),
+        ("key_rejected", "Pair, Pick", "Pair<3, 7> {}.keyed()", true),
+        ("key_other", "Pair, Pick", "Pair<3, 7> {}.separate()", false),
         (
             "inferred",
             "W, Safe, make",
@@ -10560,7 +10574,7 @@ impl Pair<3> where W<{ u::peek() }>: Pack {
             let denied = charged && !grant;
             // A selected declaration also carries its existing call-site
             // denial. Only the method lookup belongs to the enclosing body.
-            let selected = denied && name == "explicit_same";
+            let selected = denied && matches!(name, "explicit_same" | "key_selected");
             let expected = usize::from(denied) + usize::from(selected);
             let mut diagnostics = out.split("error[16-0015]: ").skip(1);
             let body = diagnostics.clone().any(|diag| {

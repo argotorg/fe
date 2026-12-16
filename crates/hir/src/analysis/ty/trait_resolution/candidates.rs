@@ -171,6 +171,8 @@ impl<'db> MemberName<'db> {
 pub(crate) struct InherentCandidate<'db> {
     pub(crate) impl_: Impl<'db>,
     pub(crate) target: TyId<'db>,
+    /// The only part of the method signature compared during lookup.
+    explicit_receiver: Option<TyId<'db>>,
 }
 
 /// Look up the member in syntax before reading even the deferred header.
@@ -210,7 +212,7 @@ pub(crate) fn admit_inherent<'db>(
     if !spine_admits(db, target, receiver) {
         return None;
     }
-    if let Some((func, hir_ty)) = explicit
+    let explicit_receiver = if let Some((func, hir_ty)) = explicit
         && !hir_ty.is_self_ty(db)
     {
         let key = crate::analysis::ty::ty_lower::lower_hir_ty_deferred(
@@ -223,8 +225,15 @@ pub(crate) fn admit_inherent<'db>(
         if !spine_admits(db, key, receiver) {
             return None;
         }
-    }
-    Some(InherentCandidate { impl_, target })
+        Some(key)
+    } else {
+        None
+    };
+    Some(InherentCandidate {
+        impl_,
+        target,
+        explicit_receiver,
+    })
 }
 
 /// What an implementation is compared with.
@@ -585,7 +594,10 @@ fn charge<'db>(
         ChargeRoot::Inherent(candidate, receiver) => {
             let initial = depth.measure(receiver);
             let mut found = Vec::new();
-            bind(db, candidate.target, receiver, &mut found);
+            let headers = [Some(candidate.target), candidate.explicit_receiver];
+            for header in headers.into_iter().flatten() {
+                bind(db, header, receiver, &mut found);
+            }
             let mut substitution = ParamSubstitution {
                 bindings: found
                     .into_iter()
@@ -593,10 +605,9 @@ fn charge<'db>(
                     .collect(),
             };
             let mut used = EvidenceBuilder::default();
-            used.union(
-                db,
-                type_constants_evidence(db, candidate.target, &mut substitution),
-            );
+            for header in headers.into_iter().flatten() {
+                used.union(db, type_constants_evidence(db, header, &mut substitution));
+            }
             total.union(
                 db,
                 charge_predicates(
