@@ -477,17 +477,15 @@ pub(crate) fn check_generic_default_body_types<'db>(
     owner: GenericParamOwner<'db>,
     param_idx: usize,
 ) -> Vec<DefaultConstBodyCheck<'db>> {
-    let Ok(Some(default)) = generic_default(db, owner, param_idx) else {
-        return Vec::new();
-    };
+    let default = generic_default(db, owner, param_idx);
     let bodies = match default {
-        GenericDefault::Const { value, expected } => {
+        Ok(Some(GenericDefault::Const { value, expected })) => {
             vec![(*value, expected.instantiate_identity())]
         }
         // The constants written in the default, not only those its lowering
         // holds: an alias can drop one, and a qualifier can use one only to
         // select an impl.
-        GenericDefault::Type(_) => {
+        _ => {
             let view = owner.param_view(db, param_idx);
             let GenericParam::Type(param) = view.param else {
                 return Vec::new();
@@ -495,12 +493,20 @@ pub(crate) fn check_generic_default_body_types<'db>(
             let Some(hir_ty) = param.default_ty else {
                 return Vec::new();
             };
+            // Refusal rejects the family but still leaves types for some of
+            // its written const slots. Check those even if no default formed.
+            let slots = if matches!(default, Ok(Some(GenericDefault::Type(_)))) {
+                const_requirements::TypeDefaultConstSlots::All
+            } else {
+                const_requirements::TypeDefaultConstSlots::RefusedFamilies
+            };
             const_requirements::written_type_const_args(
                 db,
                 hir_ty,
                 view.span().into_type_param().default_ty(),
                 owner.scope(),
                 default_assumptions(db, owner),
+                slots,
             )
         }
     };

@@ -2506,6 +2506,11 @@ pub(super) fn written_bound_failures<'db>(
     failures
 }
 
+pub(super) enum TypeDefaultConstSlots {
+    All,
+    RefusedFamilies,
+}
+
 /// The anonymous constants written in `hir_ty` and in every type and trait
 /// reference nested in it, each with the type its position checks it
 /// against. This is the rule `written_types` applies to each type and trait
@@ -2520,6 +2525,7 @@ pub(super) fn written_type_const_args<'db>(
     span: crate::span::types::LazyTySpan<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    slots: TypeDefaultConstSlots,
 ) -> Vec<(Body<'db>, TyId<'db>)> {
     use crate::hir_def::TraitRefId;
     use crate::span::types::LazyTySpan;
@@ -2531,6 +2537,7 @@ pub(super) fn written_type_const_args<'db>(
     struct Finder<'db> {
         db: &'db dyn HirAnalysisDb,
         assumptions: PredicateListId<'db>,
+        slots: TypeDefaultConstSlots,
         found: Vec<(Body<'db>, TyId<'db>)>,
     }
     impl<'db> Visitor<'db> for Finder<'db> {
@@ -2575,12 +2582,14 @@ pub(super) fn written_type_const_args<'db>(
                 });
                 return;
             }
-            self.found.extend(written_const_args(
-                self.db,
-                hir_ty,
-                ctxt.scope(),
-                self.assumptions,
-            ));
+            if matches!(self.slots, TypeDefaultConstSlots::All) {
+                self.found.extend(written_const_args(
+                    self.db,
+                    hir_ty,
+                    ctxt.scope(),
+                    self.assumptions,
+                ));
+            }
             walk_type(self, ctxt, hir_ty);
         }
 
@@ -2589,7 +2598,9 @@ pub(super) fn written_type_const_args<'db>(
             ctxt: &mut VisitorCtxt<'db, LazyTraitRefSpan<'db>>,
             trait_ref: TraitRefId<'db>,
         ) {
-            if let Some(path) = trait_ref.path(self.db).to_opt() {
+            if matches!(self.slots, TypeDefaultConstSlots::All)
+                && let Some(path) = trait_ref.path(self.db).to_opt()
+            {
                 self.found.extend(trait_ref_const_args(
                     self.db,
                     path,
@@ -2606,6 +2617,7 @@ pub(super) fn written_type_const_args<'db>(
     let mut finder = Finder {
         db,
         assumptions,
+        slots,
         found: Vec::new(),
     };
     finder.visit_ty(&mut VisitorCtxt::new(db, scope, span), hir_ty);

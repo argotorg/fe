@@ -1558,6 +1558,54 @@ impl<G: (Constraint)> HasMiddle for Req<G> { type Middle = Req<G> }
 }
 
 #[test]
+fn refused_family_in_type_default_checks_independent_const_slots() {
+    let prelude = "\
+struct Fam<P: * -> Constraint> {}
+struct Wrap<T> {}
+struct S {}
+trait HasTy { type Ty }
+impl HasTy for S { type Ty = usize }
+trait Known<const N: <S as HasTy>::Ty> {}
+trait Plain<const N: usize> {}
+";
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "struct D<T = Fam<trait Known<{ 1 / 0 }>>> {}",
+            &[("3-0025", "1 / 0"), ("3-0098", "trait Known<{ 1 / 0 }>")],
+        ),
+        (
+            "struct D<T = Wrap<Fam<trait Known<{ 1 / 0 }>>>> {}",
+            &[("3-0025", "1 / 0"), ("3-0098", "trait Known<{ 1 / 0 }>")],
+        ),
+        (
+            "type D = Fam<trait Known<{ 1 / 0 }>>",
+            &[("3-0025", "1 / 0"), ("3-0098", "trait Known<{ 1 / 0 }>")],
+        ),
+        (
+            "struct D<T = Fam<trait Known<{ 1 }>>> {}",
+            &[("3-0098", "trait Known<{ 1 }>")],
+        ),
+        (
+            "struct D<T = Fam<trait Plain<{ 1 / 0 }>>> {}",
+            &[("3-0025", "1 / 0")],
+        ),
+    ];
+    for (declaration, expected) in cases {
+        let source = format!("{prelude}{declaration}\n");
+        let mut actual = primary_span_texts("refused_family_default.fe", &source);
+        actual.sort();
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .map(|&(code, site)| (code.into(), site.into()))
+                .collect::<Vec<_>>(),
+            "{declaration}",
+        );
+    }
+}
+
+#[test]
 fn family_defaults_defer_const_bodies_across_all_arg_forms() {
     let cases = [
         (
