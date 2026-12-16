@@ -1809,8 +1809,49 @@ fn declared_members<'db>(
 struct Reads<'db> {
     consts: Vec<WrittenConst<'db>>,
     evidence: Vec<(PackageEvidence<'db>, Option<WrittenSource<'db>>)>,
+    /// Equality comparisons read the named type but do not check its
+    /// declaration again. Follow its projections on the candidate budget.
+    deferred: Option<Vec<(TraitInstId<'db>, ProjectionName<'db>)>>,
     /// The projections read, each once.
     visited: FxHashSet<(TraitInstId<'db>, ProjectionName<'db>)>,
+}
+
+/// Reading an admitted candidate for an associated-type equality uses the
+/// same definition or default as an explicit projection. Re-entering the
+/// member's own obligation checks here would restart the candidate walk.
+pub(crate) fn candidate_binding_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+    trait_inst: TraitInstId<'db>,
+    name: IdentId<'db>,
+    args: &[TyId<'db>],
+    mut step: impl FnMut(TraitInstId<'db>) -> bool,
+) -> PackageEvidence<'db> {
+    let solve_cx = TraitSolveCx::new(db, implementation.scope());
+    let mut found = Reads {
+        deferred: Some(Vec::new()),
+        ..Reads::default()
+    };
+    read_assoc_ty(
+        db,
+        solve_cx,
+        implementation,
+        Some(trait_inst),
+        name.into(),
+        args,
+        &mut found,
+    );
+    while let Some((goal, name)) = found.deferred.as_mut().and_then(Vec::pop) {
+        if !step(goal) {
+            break;
+        }
+        read_projection(db, solve_cx, goal, name, &mut found);
+    }
+    let mut used = EvidenceBuilder::default();
+    for written in found.consts {
+        used.union(db, written_const_evidence(db, &written));
+    }
+    used.finish(db)
 }
 
 /// The constants written in the associated types that `instance`'s code
@@ -1971,6 +2012,11 @@ fn read_assoc_ty<'db>(
             written
         }),
     );
+    if let Some(deferred) = &mut found.deferred {
+        let projections = written_type_projected(db, item, Members::Only(member));
+        deferred.extend(substitute_projected(db, projections, Some(owner), args));
+        return;
+    }
     let subst = CompleteSubst::for_owner(db, owner, args.to_vec()).ok();
     for (evidence, nested) in member_requirements(db, item, member, subst) {
         found.evidence.push((evidence, source));

@@ -23,7 +23,8 @@ use crate::{
         HirAnalysisDb,
         name_resolution::{NameResKind, resolve_type_path_definition},
         semantic::{
-            ConstComputationId, EvidenceBuilder, PackageEvidence, SemConstId, graph_unsafe_ingots,
+            ConstComputationId, EvidenceBuilder, PackageEvidence, SemConstId,
+            access::candidate_binding_evidence, graph_unsafe_ingots,
         },
         ty::{
             adt_def::AdtRef,
@@ -872,6 +873,13 @@ impl<T> ChargeQueue<T> {
         !self.exhausted
     }
 
+    // A nested projection reads one selected implementation. Replacing
+    // that selection by the generic header could lose concrete evidence.
+    fn projection_step(&mut self, exceeds_growth: bool) -> bool {
+        self.exhausted |= exceeds_growth;
+        self.step()
+    }
+
     fn admit(&mut self, distinct: usize) -> bool {
         self.exhausted |= self.limits.max_tables.is_some_and(|limit| distinct > limit);
         !self.exhausted
@@ -975,20 +983,15 @@ fn charge<'db>(
             let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
                 continue;
             };
-            let (bindings, holes) = if generic {
-                if !seen_generic.insert(implementor) {
-                    continue;
-                }
-                (Vec::new(), Vec::new())
+            let (bindings, holes, fresh) = if generic {
+                (Vec::new(), Vec::new(), seen_generic.insert(implementor))
             } else {
                 let bindings = bind_parameters(db, &pattern, implementor);
                 // A term can reach this implementation both as a rigid
                 // request and as an unbound parameter of a prior candidate.
                 let holes = inherited_holes(db, &bindings, &pattern);
-                if !seen.insert((implementor, bindings.clone(), holes.clone())) {
-                    continue;
-                }
-                (bindings, holes)
+                let fresh = seen.insert((implementor, bindings.clone(), holes.clone()));
+                (bindings, holes, fresh)
             };
             if !pending.admit(seen.len() + seen_generic.len()) {
                 break;
@@ -999,6 +1002,43 @@ fn charge<'db>(
             };
             let mut used = EvidenceBuilder::default();
             let header = implementor.trait_(db);
+            // A previous edge to this header may have requested different
+            // bindings. Compare the same names as the solver's with_binding
+            // loop, even when the header's predicates were already charged.
+            if let Pattern::Trait(goal) | Pattern::TraitWithHoles(goal, _) = &pattern
+                && !goal.assoc_type_bindings(db).is_empty()
+            {
+                let args: Vec<_> = implementor
+                    .params(db)
+                    .iter()
+                    .map(|arg| arg.fold_with(db, &mut substitution))
+                    .collect();
+                let applied = header.fold_with(db, &mut substitution);
+                for binding in goal.assoc_type_bindings(db).keys() {
+                    if !pending.step() {
+                        break;
+                    }
+                    used.union(
+                        db,
+                        candidate_binding_evidence(
+                            db,
+                            impl_trait,
+                            applied,
+                            binding.name,
+                            &args,
+                            |goal| pending.projection_step(exceeds_growth(goal)),
+                        ),
+                    );
+                }
+            }
+            if !fresh {
+                total.union(
+                    db,
+                    used.finish(db)
+                        .through(db, CandidateOrigin::Trait(impl_trait)),
+                );
+                continue;
+            }
             for &arg in header
                 .args(db)
                 .iter()
@@ -1347,6 +1387,13 @@ mod tests {
         }
         repeated.push(());
         assert!(repeated.exhausted);
+
+        let mut projections = ChargeQueue::new(Limits::UNBOUNDED);
+        projections.push(());
+        assert!(projections.projection_step(false));
+        assert!(!projections.projection_step(true));
+        assert!(projections.exhausted);
+        assert!(projections.pop().is_none());
 
         let mut wide = ChargeQueue::new(Limits {
             max_pending_work: Some(1),

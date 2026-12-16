@@ -9589,6 +9589,145 @@ pub contract Reader {
 }
 
 #[test]
+fn test_cli_check_compares_only_requested_associated_type_bindings() {
+    check_written_trust_sites(
+        r#"pub trait Tr {
+    type Out
+    type Other
+}
+pub struct S {}
+impl Tr for S {
+    type Out = [u8; u::peek()]
+    type Other = u8
+}
+"#,
+        &[
+            (
+                "equal",
+                "pub fn need<T: d::Tr<Out = [u8; 4]>>() {}\npub fn call() { need<d::S>() }\n",
+                &["2:15"],
+            ),
+            (
+                "equal_other",
+                "pub fn need<T: d::Tr<Other = u8>>() {}\npub fn call() { need<d::S>() }\n",
+                &[],
+            ),
+            (
+                "equal_both",
+                "pub fn need<T: d::Tr<Other = u8, Out = [u8; 4]>>() {}\npub fn call() { need<d::S>() }\n",
+                &["2:15"],
+            ),
+            (
+                "equal_projection",
+                "pub type X = <d::S as d::Tr>::Out\n",
+                &["1:14"],
+            ),
+            (
+                "equal_generic",
+                "pub fn need<T: d::Tr<Out = [u8; 4]>>() {}\n",
+                &[],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        r#"pub trait Tr { type Out }
+pub struct W<const N: usize> {}
+const fn dependent(_ n: usize) -> usize { if n == 3 { u::peek() } else { 4 } }
+impl<const N: usize> Tr for W<N> { type Out = [u8; dependent(N)] }
+"#,
+        &[
+            (
+                "equal_sub",
+                "pub fn need<T: d::Tr<Out = [u8; 4]>>() {}\npub fn call() { need<d::W<3>>() }\n",
+                &["2:15"],
+            ),
+            (
+                "equal_sub_safe",
+                "pub fn need<T: d::Tr<Out = [u8; 4]>>() {}\npub fn call() { need<d::W<2>>() }\n",
+                &[],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        r#"pub trait Tr {
+    type Out
+    type Other
+}
+pub struct X<T> {}
+impl<T> Tr for X<T> {
+    type Out = [u8; u::peek()]
+    type Other = u8
+}
+pub struct W<T> {}
+pub trait B {}
+pub trait C {}
+pub trait D {}
+impl<T> B for W<T> where X<T>: Tr<Other = u8>, X<T>: Tr<Out = [u8; 4]> {}
+impl<T> C for W<T> where X<T>: Tr<Out = [u8; 4]>, X<T>: Tr<Other = u8> {}
+impl<T> D for W<T> where X<T>: Tr<Other = u8> {}
+"#,
+        &[
+            (
+                "equal_gen_direct",
+                "pub fn f<T>() where d::X<T>: d::Tr<Out = [u8; 4]> {}\n",
+                &["1:21"],
+            ),
+            (
+                "equal_gen_prior",
+                "pub fn f<T>() where d::W<T>: d::B {}\n",
+                &["1:21"],
+            ),
+            (
+                "equal_gen_reversed",
+                "pub fn f<T>() where d::W<T>: d::C {}\n",
+                &["1:21"],
+            ),
+            (
+                "equal_gen_unrequested",
+                "pub fn f<T>() where d::W<T>: d::D {}\n",
+                &[],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        r#"pub trait Inner { type Value }
+impl Inner for S { type Value = [u8; u::peek()] }
+pub trait Tr { type Out }
+pub struct S {}
+impl Tr for S { type Out = <S as Inner>::Value }
+"#,
+        &[(
+            "equal_nested",
+            "pub fn need<T: d::Tr<Out = [u8; 4]>>() {}\npub fn call() { need<d::S>() }\n",
+            &["2:15"],
+        )],
+    );
+    check_written_trust_sites(
+        r#"pub trait Tr { type Out = [u8; u::peek()] }
+pub struct S {}
+impl Tr for S {}
+"#,
+        &[(
+            "equal_default",
+            "pub fn need<T: d::Tr<Out = [u8; 4]>>() {}\npub fn call() { need<d::S>() }\n",
+            &["2:15"],
+        )],
+    );
+    check_written_trust_sites(
+        r#"pub type Forget<const N: usize> = u8
+pub trait Tr { type Out }
+pub struct S {}
+impl Tr for S { type Out = Forget<{ u::peek() }> }
+"#,
+        &[(
+            "equal_alias",
+            "pub fn need<T: d::Tr<Out = u8>>() {}\npub fn call() { need<d::S>() }\n",
+            &["2:15"],
+        )],
+    );
+}
+
+#[test]
 fn test_cli_check_possible_pins_freshen_generic_arguments() {
     let temp = tempdir().unwrap();
     let root = temp.path();
