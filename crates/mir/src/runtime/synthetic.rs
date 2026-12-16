@@ -809,17 +809,28 @@ impl<'db> SyntheticBodyBuilder<'db> {
         dispatch: &[crate::runtime::DispatchArm<'db>],
         default: DispatchDefault<'db>,
     ) {
-        let four = self.push_const_word(RBlockId::from_u32(0), 4);
-        let calldata_size = self.push_builtin_value(
-            RBlockId::from_u32(0),
-            TyId::u256(self.db),
-            RuntimeClass::Scalar(word_scalar_class()),
-            RuntimeBuiltin::CallDataSize,
-        );
-        let short_calldata =
-            self.push_bool_binary(RBlockId::from_u32(0), CompBinOp::Lt, calldata_size, four);
-        let selector_bb = self.new_block();
+        let entry = RBlockId::from_u32(0);
+        // CALLDATALOAD right-pads short inputs with zeros. A prefix shorter
+        // than four bytes can only match a selector whose final byte is zero.
+        // Otherwise the switch itself sends every short call to the default.
+        let check_len = dispatch.iter().any(|arm| arm.selector & 0xff == 0);
+        let selector_bb = if check_len { self.new_block() } else { entry };
         let default_bb = self.new_block();
+        if check_len {
+            let four = self.push_const_word(entry, 4);
+            let calldata_size = self.push_builtin_value(
+                entry,
+                TyId::u256(self.db),
+                RuntimeClass::Scalar(word_scalar_class()),
+                RuntimeBuiltin::CallDataSize,
+            );
+            let short = self.push_bool_binary(entry, CompBinOp::Lt, calldata_size, four);
+            self.blocks[entry.index()].terminator = RTerminator::Branch {
+                cond: short,
+                then_bb: default_bb,
+                else_bb: selector_bb,
+            };
+        }
         let selector = self.push_builtin_value(
             selector_bb,
             TyId::u256(self.db),
@@ -841,11 +852,6 @@ impl<'db> SyntheticBodyBuilder<'db> {
                 callee: wrapper,
                 args: Box::default(),
             },
-        };
-        self.blocks[0].terminator = RTerminator::Branch {
-            cond: short_calldata,
-            then_bb: default_bb,
-            else_bb: selector_bb,
         };
         self.blocks[selector_bb.index()].terminator = RTerminator::SwitchScalar {
             discr: selector,
