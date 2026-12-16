@@ -323,20 +323,21 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
-    /// When recording a trait's own defaults, leave the projections of a
-    /// written argument to its own site. Keep constant evidence, including
-    /// any collected before an error. Ordinary path recording is unchanged.
+    /// The explicit argument has its own recorder, including evaluations
+    /// completed before an error. Keep only omitted positions here.
     pub(crate) fn explicit_trait_argument<R>(&self, lower: impl FnOnce() -> R) -> R {
-        let Some(projections) = self
-            .projections
-            .as_ref()
-            .filter(|_| self.only_trait_defaults)
-        else {
+        let (Some(projections), Some(consts)) = (&self.projections, &self.consts) else {
             return lower();
         };
-        let start = projections.borrow().len();
+        if !self.only_trait_defaults {
+            return lower();
+        }
+        // Keep recording active during lowering. In particular, canonicalizing
+        // a nested default still needs an evidence sink on this path.
+        let start = (projections.borrow().len(), consts.borrow().len());
         let result = lower();
-        projections.borrow_mut().truncate(start);
+        projections.borrow_mut().truncate(start.0);
+        consts.borrow_mut().truncate(start.1);
         result
     }
 

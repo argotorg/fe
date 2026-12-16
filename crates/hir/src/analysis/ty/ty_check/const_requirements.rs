@@ -2972,6 +2972,63 @@ struct WrittenEvidence<'db> {
 #[derive(Default)]
 struct WrittenRoots<'db>(Vec<(usize, TyId<'db>)>);
 
+#[derive(Default)]
+struct WrittenAdts<'db> {
+    pins: Vec<TyId<'db>>,
+    direct_len: usize,
+    defaults: Vec<TraitInstId<'db>>,
+}
+
+impl<'db> WrittenAdts<'db> {
+    fn direct(db: &'db dyn HirAnalysisDb, pins: Vec<TyId<'db>>) -> Self {
+        Self {
+            direct_len: pins.len(),
+            pins,
+            defaults: Vec::new(),
+        }
+    }
+
+    fn omitted(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        owner: GenericParamOwner<'db>,
+        explicit: usize,
+        args: &[TyId<'db>],
+        scope: ScopeId<'db>,
+        member: Option<&CompleteSubst<'db>>,
+    ) {
+        for (index, &arg) in args.iter().enumerate().skip(explicit) {
+            let nested = adt_types_in(db, arg, FxHashSet::default(), None, member);
+            if nested.is_empty() {
+                continue;
+            }
+            if !arg.is_const_ty(db)
+                && let Ok(Some(GenericDefault::Type(template))) = generic_default(db, owner, index)
+            {
+                let applied = member
+                    .and_then(|subst| substitute_complete(db, arg, subst).ok())
+                    .unwrap_or(arg);
+                let (goals, _) = applied_default_goals(
+                    db,
+                    owner,
+                    template.instantiate_identity(),
+                    applied,
+                    None,
+                    owner.scope().ingot(db) == scope.ingot(db),
+                );
+                self.defaults.extend(goals);
+            } else {
+                self.defaults.extend(
+                    nested
+                        .iter()
+                        .flat_map(|&ty| type_requirement_goals(db, ty).list(db).iter().copied()),
+                );
+            }
+            self.pins.extend(nested);
+        }
+    }
+}
+
 impl<'db> WrittenRoots<'db> {
     fn adts(
         &mut self,
@@ -2979,7 +3036,7 @@ impl<'db> WrittenRoots<'db> {
         index: usize,
         written: &WrittenType<'db>,
         member: Option<&CompleteSubst<'db>>,
-    ) -> Vec<TyId<'db>> {
+    ) -> WrittenAdts<'db> {
         use crate::analysis::name_resolution::{NameResKind, resolve_type_path_definition};
 
         let mut children = FxHashSet::default();
@@ -2991,7 +3048,7 @@ impl<'db> WrittenRoots<'db> {
             children.insert(self.0.pop().unwrap().1);
         }
         let Some(ty) = written.valid_lowered(db) else {
-            return Vec::new();
+            return WrittenAdts::default();
         };
         self.0.push((index, ty));
 
@@ -3005,13 +3062,36 @@ impl<'db> WrittenRoots<'db> {
             && let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.clone())
         {
             let template = lower_type_alias(db, alias).alias_to.instantiate_identity();
-            let mut adts = adt_types_in(db, template, FxHashSet::default(), Some(&subst), member);
-            for &arg in args.iter().skip(path.generic_args(db).len(db)) {
-                adts.extend(adt_types_in(db, arg, FxHashSet::default(), None, member));
-            }
+            let mut adts = WrittenAdts::direct(
+                db,
+                adt_types_in(db, template, FxHashSet::default(), Some(&subst), member),
+            );
+            adts.omitted(
+                db,
+                alias.into(),
+                path.generic_args(db).len(db),
+                args,
+                written.scope,
+                member,
+            );
             return adts;
         }
-        adt_types_in(db, ty, children, None, member)
+        if let Some(adt) = ty.adt_def(db)
+            && let Some(path) = written.hir_ty.as_path(db)
+            && let explicit = path.generic_args(db).len(db)
+            && let args = ty.generic_args(db)
+            && explicit < args.len()
+            && let owner = adt.as_generic_param_owner(db)
+            && matches!(resolve_type_path_definition(db, path, written.scope),
+                Some(NameResKind::Scope(scope)) if scope == owner.scope())
+        {
+            // Keep direct constructors separate from completed arguments.
+            children.extend(&args[explicit..]);
+            let mut adts = WrittenAdts::direct(db, adt_types_in(db, ty, children, None, member));
+            adts.omitted(db, owner, explicit, args, written.scope, member);
+            return adts;
+        }
+        WrittenAdts::direct(db, adt_types_in(db, ty, children, None, member))
     }
 }
 
@@ -3039,15 +3119,17 @@ fn written_requirement_evidence_query<'db>(
         };
         // Only fully applied types pose a pin question.
         let pins = adts
+            .pins
             .iter()
             .filter(|&&ty| {
                 ty.adt_def(db)
                     .is_some_and(|adt| ty.generic_args(db).len() == adt.params(db).len())
             })
             .map(|&ty| pin_charge(db, ty, origin()));
-        let bounds = adts
+        let bounds = adts.pins[..adts.direct_len]
             .iter()
-            .flat_map(|&ty| type_requirement_goals(db, ty).list(db).iter().copied());
+            .flat_map(|&ty| type_requirement_goals(db, ty).list(db).iter().copied())
+            .chain(adts.defaults);
         let mut charged = FxHashSet::default();
         // Lowering a parent can report projections already recorded on a
         // child. The same projection in a sibling is a separate request.

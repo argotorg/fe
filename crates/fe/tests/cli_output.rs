@@ -13603,3 +13603,116 @@ pub fn f<T: Local<3>>() {}",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_traces_projected_defaults_through_the_selected_parameter() {
+    check_written_trust_sites(
+        "pub trait Inner<const N: usize> {}
+pub struct S {}
+impl Inner<{ u::peek() }> for S {}
+pub struct Bounded<T: Inner<4>> {}
+pub trait Id { type Out }
+impl<T> Id for T { type Out = T }
+pub trait Identity<A = <Bounded<S> as Id>::Out> {}
+pub trait Supplied<A: Id, B = <A as Id>::Out> {}
+pub trait Pick<R> {
+    type Left
+    type Right
+    type Wrap
+    type Erase
+    type New
+}
+impl<L,R> Pick<R> for L {
+    type Left = L
+    type Right = R
+    type Wrap = (L, bool)
+    type Erase = u8
+    type New = Bounded<S>
+}
+pub trait Left<A,B = <Bounded<S> as Pick<A>>::Left> {}
+pub trait Right<A,B = <Bounded<S> as Pick<A>>::Right> {}
+pub trait Wrap<A,B = <Bounded<S> as Pick<A>>::Wrap> {}
+pub trait Erase<A,B = <Bounded<S> as Pick<A>>::Erase> {}
+pub trait New<A,B = <Bounded<S> as Pick<A>>::New> {}",
+        &[
+            ("identity", "pub trait Local: d::Identity {}", &["1:18"]),
+            ("override", "pub trait Local: d::Identity<u8> {}", &[]),
+            (
+                "supplied",
+                "pub trait Local: d::Supplied<d::Bounded<d::S>> {}",
+                &["1:30"],
+            ),
+            (
+                "left",
+                "pub trait Local: d::Left<d::Bounded<d::S>> {}",
+                &["1:18", "1:26"],
+            ),
+            (
+                "right",
+                "pub trait Local: d::Right<d::Bounded<d::S>> {}",
+                &["1:27"],
+            ),
+            ("wrapped", "pub trait Local: d::Wrap<u8> {}", &["1:18"]),
+            ("erased", "pub trait Local: d::Erase<u8> {}", &[]),
+            ("member", "pub trait Local: d::New<u8> {}", &["1:18"]),
+        ],
+    );
+}
+
+#[test]
+fn test_cli_check_keeps_default_evaluations_inside_their_explicit_argument() {
+    check_written_trust_sites(
+        "pub struct S {}
+pub trait Outer<A> {}
+pub trait WithOut<T = [u8; u::peek()]> { type Out }
+impl WithOut<[u8; 4]> for S { type Out = u8 }",
+        &[
+            (
+                "nested",
+                "pub trait Local: d::Outer<<d::S as d::WithOut>::Out> {}",
+                &["1:1"],
+            ),
+            (
+                "override",
+                "pub trait Local: d::Outer<<d::S as d::WithOut<[u8; 4]>>::Out> {}",
+                &[],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn test_cli_check_retains_the_declaration_of_local_adt_and_alias_default_proofs() {
+    check_written_trust_sites(
+        "pub trait Inner<const N: usize> {}
+pub struct S {}
+impl Inner<{ u::peek() }> for S {}
+pub struct Bounded<T: Inner<4>> {}
+pub type A<T = Bounded<S>> = T
+pub struct D<T = Bounded<S>> {}",
+        &[
+            (
+                "alias",
+                "pub type A<T = d::Bounded<d::S>> = T\npub type B = A",
+                &["1:16"],
+            ),
+            (
+                "adt",
+                "pub struct A<T = d::Bounded<d::S>> {}\npub type B = A",
+                &["1:18"],
+            ),
+            (
+                "alias_changed",
+                "pub type A<X: d::Inner<4>, T = d::Bounded<X>> = T\npub type B = A<d::S>",
+                &["2:14"],
+            ),
+            (
+                "adt_changed",
+                "pub struct A<X: d::Inner<4>, T = d::Bounded<X>> {}\npub type B = A<d::S>",
+                &["2:14"],
+            ),
+            ("foreign_alias", "pub type B = d::A", &["1:14"]),
+            ("foreign_adt", "pub type B = d::D", &["1:14"]),
+        ],
+    );
+}

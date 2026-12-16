@@ -1634,15 +1634,89 @@ fn visit_assoc_bounds<'db>(
     }
 }
 
-/// Follow the constructors written by this default, using their completed
-/// arguments. A replacement for a bare parameter belongs to the earlier
-/// position that supplied it. A separate occurrence of the same completed
-/// type still belongs here. Projection results are read through the named
-/// member, whose own template distinguishes a replacement from a new ADT.
-fn default_adt_goals<'db>(
+/// Match a parameter of the selected member to the corresponding position
+/// in the written projection. Equal completed arguments can have different
+/// sources. A constructor in the member itself belongs to the member read.
+fn projected_inputs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    args: Option<&[TyId<'db>]>,
+    projection: TyId<'db>,
+    result: TyId<'db>,
+    pending: &mut Vec<(TyId<'db>, TyId<'db>)>,
+) {
+    use super::{
+        subst::substitute_complete, trait_def::resolve_trait_impl_instance,
+        trait_resolution::Selection,
+    };
+    let TyData::AssocTy(assoc) = projection.data(db) else {
+        return;
+    };
+    let written = assoc.trait_.as_predicate(db);
+    let goal = match args {
+        Some(args) => {
+            let Ok(subst) = CompleteSubst::for_owner(db, owner, args.to_vec()) else {
+                return;
+            };
+            let Ok(goal) = substitute_complete(db, written, &subst) else {
+                return;
+            };
+            goal
+        }
+        None => written,
+    };
+    // Completion normalizes in the parameter owner's scope.
+    let Selection::Unique(selected) =
+        resolve_trait_impl_instance(db, TraitSolveCx::new(db, owner.scope()), goal)
+    else {
+        return;
+    };
+    let Some(member) = selected.assoc_ty_template(db, assoc.name) else {
+        return;
+    };
+    let mut sources = FxHashMap::<_, Vec<_>>::default();
+    let formal_args = selected.selected().trait_(db).args(db);
+    for (&formal, &source) in formal_args.iter().zip(written.args(db)) {
+        paired_parameters(db, formal, source, |param, ty| {
+            sources.entry(param).or_default().push(ty)
+        });
+    }
+    paired_parameters(db, member, result, |param, actual| {
+        if let Some(inputs) = sources.get(&param) {
+            pending.extend(inputs.iter().map(|&source| (source, actual)));
+        }
+    });
+}
+
+/// Follow application edges in parallel without unfolding shared tuples.
+fn paired_parameters<'db>(
     db: &'db dyn HirAnalysisDb,
     template: TyId<'db>,
+    value: TyId<'db>,
+    mut visit: impl FnMut(TyId<'db>, TyId<'db>),
+) {
+    let mut pairs = vec![(template, value)];
+    let mut seen = FxHashSet::default();
+    while let Some((formal, actual)) = pairs.pop() {
+        if !seen.insert((formal, actual)) {
+            continue;
+        }
+        match (formal.data(db), actual.data(db)) {
+            (TyData::TyParam(_), _) => visit(formal, actual),
+            (TyData::TyApp(f, a), TyData::TyApp(g, b)) => pairs.extend([(*f, *g), (*a, *b)]),
+            _ => {}
+        }
+    }
+}
+
+/// Follow the constructors written by this default, using their completed
+/// arguments. A replacement for a bare parameter belongs to its supplier.
+fn default_adt_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    template: TyId<'db>,
     completed: TyId<'db>,
+    args: Option<&[TyId<'db>]>,
 ) -> Vec<TraitInstId<'db>> {
     let mut goals = Vec::new();
     let mut pending = vec![(template, completed)];
@@ -1651,15 +1725,29 @@ fn default_adt_goals<'db>(
         if !visited.insert((written, actual)) {
             continue;
         }
-        let (head, args) = written.decompose_ty_app(db);
-        if args.is_empty()
-            && matches!(
-                head.data(db),
-                TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_)
-            )
-        {
+        if let TyData::AssocTy(assoc) = written.data(db) {
+            if let TyData::AssocTy(applied) = actual.data(db) {
+                pending.extend(
+                    assoc
+                        .trait_
+                        .as_predicate(db)
+                        .args(db)
+                        .iter()
+                        .copied()
+                        .zip(applied.trait_.as_predicate(db).args(db).iter().copied()),
+                );
+            } else {
+                projected_inputs(db, owner, args, written, actual, &mut pending);
+            }
             continue;
         }
+        if matches!(
+            written.data(db),
+            TyData::TyParam(_) | TyData::QualifiedTy(_)
+        ) {
+            continue;
+        }
+        let (_, args) = written.decompose_ty_app(db);
         if actual.adt_def(db).is_some() {
             goals.extend_from_slice(
                 super::trait_resolution::type_requirement_goals(db, actual).list(db),
@@ -1688,7 +1776,39 @@ fn declared_default_goals<'db>(
 ) -> (Vec<TraitInstId<'db>>, PackageEvidence<'db>) {
     let mut sink = EvidenceSink::for_query();
     let declared = super::generic_defaults::canonical_type_default(db, owner, template, &mut sink);
-    (default_adt_goals(db, template, declared), sink.finish(db))
+    (
+        default_adt_goals(db, owner, template, declared, None),
+        sink.finish(db),
+    )
+}
+
+/// A local declaration covers precisely the goals already present in that
+/// slot. Structural type applications keep defaults deferred. Trait argument
+/// completion canonicalizes them and carries the evidence of that operation.
+fn applied_default_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    template: TyId<'db>,
+    completed: TyId<'db>,
+    args: Option<&[TyId<'db>]>,
+    local: bool,
+) -> (Vec<TraitInstId<'db>>, PackageEvidence<'db>) {
+    let mut goals = default_adt_goals(db, owner, template, completed, args);
+    let mut evidence = PackageEvidence::default();
+    if local && !goals.is_empty() {
+        let structural;
+        let declared = if args.is_some() {
+            let (declared, used) = declared_default_goals(db, owner, template);
+            evidence = *used;
+            declared
+        } else {
+            structural = default_adt_goals(db, owner, template, template, None);
+            &structural
+        };
+        let original: FxHashSet<_> = declared.iter().copied().collect();
+        goals.retain(|g| !original.contains(g));
+    }
+    (goals, evidence)
 }
 
 /// Proofs and projections at the reference completing a trait's arguments.
@@ -1728,16 +1848,17 @@ impl<'db> TraitRequirements<'db> {
                 && !arg.is_const_ty(db)
                 && let Ok(Some(GenericDefault::Type(template))) = generic_default(db, owner, index)
             {
-                let template = template.instantiate_identity();
-                let mut goals = default_adt_goals(db, template, arg);
-                if !goals.is_empty() && owner.scope().ingot(db) == solve_cx.origin_ingot() {
-                    let (declared, evidence) = declared_default_goals(db, owner, template);
-                    if !evidence.is_empty() {
-                        self.defaults
-                            .push((WrittenSource::TypeDefault { owner, index }, *evidence));
-                    }
-                    let original: FxHashSet<_> = declared.iter().copied().collect();
-                    goals.retain(|g| !original.contains(g));
+                let (goals, evidence) = applied_default_goals(
+                    db,
+                    owner,
+                    template.instantiate_identity(),
+                    arg,
+                    Some(inst.args(db)),
+                    owner.scope().ingot(db) == solve_cx.origin_ingot(),
+                );
+                if !evidence.is_empty() {
+                    self.defaults
+                        .push((WrittenSource::TypeDefault { owner, index }, evidence));
                 }
                 self.goals.extend(goals);
             } else {
