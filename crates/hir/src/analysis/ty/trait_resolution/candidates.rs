@@ -439,25 +439,53 @@ pub(crate) fn admit<'db>(
     admitted.then_some(Candidate { implementor })
 }
 
-/// The self-type form of the gate. An implementation for a type constructor
-/// applied to fewer arguments than the goal (`impl<E> Functor for Result<E>`
-/// against `Result<A, B>`) fits when the constructors are the same and the
-/// arguments it gives fit the first arguments of the goal; heads that are not
-/// both constructors fit.
-fn spine_admits<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'db>) -> bool {
-    if header.has_invalid(db) || goal.has_invalid(db) {
-        return true;
-    }
+/// Method lookup completes missing trailing arguments with fresh variables
+/// (instantiate_to_term). Only the common prefix of two known constructors
+/// can constrain either admission or the bindings used to charge the header.
+fn receiver_prefix<'db>(
+    db: &'db dyn HirAnalysisDb,
+    header: TyId<'db>,
+    goal: TyId<'db>,
+) -> Option<(TyId<'db>, TyId<'db>)> {
     let (header_head, header_args) = header.decompose_ty_app(db);
     let (goal_head, goal_args) = goal.decompose_ty_app(db);
-    match (header_head.data(db), goal_head.data(db)) {
-        (TyData::TyBase(_), TyData::TyBase(_)) if header_head != goal_head => false,
-        (TyData::TyBase(_), TyData::TyBase(_)) => header_args
-            .iter()
-            .zip(goal_args)
-            .all(|(&header, &goal)| shape_admits(db, header, goal, Some(&[]))),
-        _ => true,
+    if !matches!(
+        (header_head.data(db), goal_head.data(db)),
+        (TyData::TyBase(_), TyData::TyBase(_))
+    ) {
+        return None;
     }
+    let prefix = header_args.len().min(goal_args.len());
+    let trim = |mut ty: TyId<'db>, count: usize| {
+        for _ in prefix..count {
+            let TyData::TyApp(abs, _) = ty.data(db) else {
+                unreachable!()
+            };
+            ty = *abs;
+        }
+        ty
+    };
+    Some((trim(header, header_args.len()), trim(goal, goal_args.len())))
+}
+
+fn spine_admits<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'db>) -> bool {
+    header.has_invalid(db)
+        || goal.has_invalid(db)
+        || receiver_prefix(db, header, goal)
+            .is_none_or(|(header, goal)| shape_admits(db, header, goal, Some(&[])))
+}
+
+fn bind_receiver<'db>(
+    db: &'db dyn HirAnalysisDb,
+    header: TyId<'db>,
+    goal: TyId<'db>,
+    found: &mut Vec<(TyId<'db>, Option<TyId<'db>>)>,
+) {
+    if header.has_invalid(db) || goal.has_invalid(db) {
+        return;
+    }
+    let (header, goal) = receiver_prefix(db, header, goal).unwrap_or((header, goal));
+    bind(db, header, goal, found);
 }
 
 /// Walk paired applications in constructor-first order. Alias expansion can
@@ -944,7 +972,7 @@ fn charge<'db>(
             let mut found = Vec::new();
             let headers = [Some(candidate.target), candidate.explicit_receiver];
             for header in headers.into_iter().flatten() {
-                bind(db, header, receiver, &mut found);
+                bind_receiver(db, header, receiver, &mut found);
             }
             let mut substitution = ParamSubstitution {
                 holes: Vec::new(),
@@ -1195,9 +1223,8 @@ fn bind_parameters<'db>(
                 bind(db, header, goal, &mut found);
             }
         }
-        Pattern::SelfTy { ty, .. } | Pattern::PossiblePin(ty, _) => {
-            bind(db, implementor.self_ty(db), *ty, &mut found)
-        }
+        Pattern::SelfTy { ty, .. } => bind_receiver(db, implementor.self_ty(db), *ty, &mut found),
+        Pattern::PossiblePin(ty, _) => bind(db, implementor.self_ty(db), *ty, &mut found),
         Pattern::Overlap(_) => {}
     }
     found

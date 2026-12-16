@@ -12693,3 +12693,47 @@ impl<T> C<{{ u::peek() }}> for Four<Key<T, 9>> {{}}"
         );
     }
 }
+
+#[test]
+fn test_cli_check_binds_partial_method_receivers_by_prefix() {
+    for (first, safe, hit, sites) in [
+        ("E", "u8, u16", "u16, u8", ["2:34", "2:36"]),
+        ("E", "u16, u8", "u8, u16", ["2:34", "2:36"]),
+        (
+            "Wrap<E>",
+            "d::Wrap<u8>, u16",
+            "d::Wrap<u16>, u8",
+            ["2:43", "2:45"],
+        ),
+    ] {
+        let (safe_impl, hit_impl) = if safe.starts_with("u16") {
+            ("u16", "u8")
+        } else {
+            ("u8", "u16")
+        };
+        let helper = |value: &str| {
+            format!(
+                "pub trait B<const N: usize> {{}}
+impl B<0> for {safe_impl} {{}}
+impl B<{{ {value} }}> for {hit_impl} {{}}
+pub struct Wrap<X> {{}}
+pub struct Duo<E, T> {{}}
+pub trait Functor where Self: * -> * {{
+    fn run<T>(self: own Self<T>)
+}}
+impl<E: B<0>> Functor for Duo<{first}> {{
+    fn run<T>(self: own Self<T>) {{}}
+}}"
+            )
+        };
+        let call =
+            |args: &str| format!("use d::Functor\npub fn f(x: own d::Duo<{args}>) {{ x.run() }}");
+        // Only the leading argument is constrained. Even an implementation
+        // returning the required zero for the other argument is irrelevant.
+        check_written_trust_sites(&helper("u::peek()"), &[("safe", &call(safe), &[])]);
+        check_written_trust_sites(
+            &helper("u::peek() - 4"),
+            &[("safe", &call(safe), &[]), ("hit", &call(hit), &sites)],
+        );
+    }
+}
