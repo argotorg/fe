@@ -10217,6 +10217,21 @@ pub fn f<const N: usize>() where W<{ N + u::peek() }>: Tr {}
             1,
         ),
         (
+            "b4_two_written_predicates",
+            "pub struct W<const N: usize> {}
+pub struct V<const N: usize> {}
+pub trait Tr {}
+impl<const N: usize> Tr for W<N> {}
+impl<const N: usize> Tr for V<N> {}
+pub struct H<const N: usize>
+where
+    W<{ N + u::peek() }>: Tr,
+    V<{ N + u::peek() }>: Tr
+{ pub x: u8 }
+",
+            2,
+        ),
+        (
             "b5_concrete_field",
             "pub struct C { pub d: [u8; u::peek()] }
 pub fn f(_ c: C) {}
@@ -10276,25 +10291,76 @@ pub fn g() -> usize { k<{ u::peek() }>() }
             let expected = if granted { 0 } else { *denials };
             // Where a constant that nothing evaluates is refused, the place is the
             // text that writes it.
-            let place = match *name {
-                "b1_alias_used" | "b1_arg_in_field" => Some("src/lib.fe:2:1"),
-                "b1_arg_in_impl_header" => Some("src/lib.fe:3:1"),
-                "b1_arg_in_sig" => Some("src/lib.fe:2:31"),
-                "b4_wf_field_where" => Some("src/lib.fe:4:1"),
-                "b4_wf_where" => Some("src/lib.fe:4:34"),
-                _ => None,
+            let places: &[&str] = match *name {
+                "b1_alias_used" | "b1_arg_in_field" => &["src/lib.fe:2:1"],
+                "b1_arg_in_impl_header" => &["src/lib.fe:3:1"],
+                "b1_arg_in_sig" => &["src/lib.fe:2:31"],
+                "b4_wf_field_where" => &["src/lib.fe:4:36"],
+                "b4_wf_where" => &["src/lib.fe:4:34"],
+                "b4_two_written_predicates" => &["src/lib.fe:8:5", "src/lib.fe:9:5"],
+                _ => &[],
             };
-            if !granted
-                && let Some(place) = place
-                && !out.contains(place)
-            {
-                failures.push(format!("{dir}: expected the denial at {place}:\n{out}"));
+            if !granted {
+                for place in places {
+                    if !out.lines().any(|line| line.ends_with(place)) {
+                        failures.push(format!("{dir}: expected the denial at {place}:\n{out}"));
+                    }
+                }
+                if name.starts_with("b4_") && out.contains("is compared with the requirement here")
+                {
+                    failures.push(format!(
+                        "{dir}: the const is written in the predicate:\n{out}"
+                    ));
+                }
             }
             if found != expected || (rc == 0) != (expected == 0) || unjudged != 0 {
                 failures.push(format!(
                     "{dir}: expected {expected} denial(s), found {found} (rc {rc}), the oracle named {unjudged} unjudged package(s):\n{out}"
                 ));
             }
+        }
+    }
+    write_package_using_u(
+        root,
+        "candidate",
+        "pub struct W<const N: usize> {}
+pub struct P<const N: usize> {}
+pub trait Tr<T> {}
+impl<const N: usize> Tr<P<{ N + u::peek() }>> for W<N> {}
+",
+        true,
+    );
+    for (name, allow) in [
+        ("candidate_denied", ""),
+        ("candidate_granted", ", allow_unsafe = true"),
+    ] {
+        let package = root.join(name);
+        fs::create_dir_all(package.join("src")).expect("create candidate control");
+        fs::write(
+            package.join("fe.toml"),
+            format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\ncandidate = {{ path = \"../candidate\"{allow} }}\n"
+            ),
+        )
+        .expect("write candidate control manifest");
+        fs::write(
+            package.join("src/lib.fe"),
+            "use candidate::{P, Tr, W}\npub fn f() where W<3>: Tr<P<7>> {}\n",
+        )
+        .expect("write candidate control source");
+        let (out, rc) = run_fe_check_bounded_with_env(&package, 90, &[("FE_TRUST_ORACLE", "1")])
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+        let expected = usize::from(allow.is_empty());
+        if out.matches("error[16-0015]").count() != expected
+            || (rc == 0) != (expected == 0)
+            || out.contains("trust-oracle:")
+            || (expected == 1
+                && (!out.lines().any(|line| line.ends_with("src/lib.fe:2:18"))
+                    || !out.contains("this implementation in `candidate` is compared")))
+        {
+            failures.push(format!(
+                "{name}: expected {expected} candidate denial(s):\n{out}"
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));

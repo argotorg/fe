@@ -328,6 +328,7 @@ impl<'db> TyCheckEnv<'db> {
                 const_ty: TyId::const_ty(self.db, const_ty),
                 expected,
                 source,
+                where_predicate: None,
             });
     }
 
@@ -819,6 +820,7 @@ impl<'db> TyCheckEnv<'db> {
                     const_ty: TyId::const_ty(self.db, const_ty),
                     expected,
                     source,
+                    where_predicate: None,
                 }
             }));
         for (alias, args) in alias_uses {

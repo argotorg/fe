@@ -384,8 +384,7 @@ pub(crate) fn candidate_charge<'db>(
                 .iter()
                 .chain(header.assoc_type_bindings(db).values())
             {
-                let arg = arg.fold_with(db, &mut substitution);
-                used.union(db, type_constants_evidence(db, arg));
+                used.union(db, type_constants_evidence(db, arg, &mut substitution));
             }
             for body in where_predicate_bodies(db, ItemKind::ImplTrait(impl_trait)) {
                 used.union(
@@ -396,10 +395,10 @@ pub(crate) fn candidate_charge<'db>(
             let predicates =
                 collect_candidate_constraints(db, impl_trait.into()).instantiate_identity();
             for &predicate in predicates.list(db) {
-                let predicate = predicate.fold_with(db, &mut substitution);
                 for &arg in predicate.args(db) {
-                    used.union(db, type_constants_evidence(db, arg));
+                    used.union(db, type_constants_evidence(db, arg, &mut substitution));
                 }
+                let predicate = predicate.fold_with(db, &mut substitution);
                 queue.push_back((Pattern::TraitWithHoles(predicate), depth + 1));
             }
             total.union(db, used.finish(db).through(db, impl_trait));

@@ -653,7 +653,10 @@ pub(super) fn declaration_judged<'db>(
                 continue;
             };
             found.push((
-                SemanticDiagnosticSpan::Item(item),
+                written.where_predicate.map_or(
+                    SemanticDiagnosticSpan::Item(item),
+                    SemanticDiagnosticSpan::Written,
+                ),
                 written_const_evidence(db, *const_ty, written.expected),
             ));
         }

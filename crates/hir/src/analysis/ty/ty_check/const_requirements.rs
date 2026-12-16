@@ -1859,10 +1859,11 @@ pub(super) enum WrittenEntry<'db> {
     /// Anonymous constants written in a type or trait reference, each with
     /// the type its position checks it against, and where they are written:
     /// the written type that carries them, unless they are written in a trait
-    /// reference.
+    /// reference. The final span is the enclosing where predicate, if any.
     ConstBodies(
         Vec<(Body<'db>, TyId<'db>)>,
         Option<ItemMember>,
+        Option<DynLazySpan<'db>>,
         Option<DynLazySpan<'db>>,
     ),
     /// A written type, listed after the types nested in it.
@@ -1876,6 +1877,8 @@ pub(super) enum WrittenEntry<'db> {
 pub(super) struct WrittenType<'db> {
     pub(super) hir_ty: crate::hir_def::TypeId<'db>,
     span: DynLazySpan<'db>,
+    /// The whole predicate is the trust judgment site for its written types.
+    where_predicate: Option<DynLazySpan<'db>>,
     /// Its span as a type, unless it is written as a path, as a `with` key
     /// is.
     ty_span: Option<crate::span::types::LazyTySpan<'db>>,
@@ -2077,6 +2080,7 @@ pub(crate) fn default_written_requirements<'db>(
                     WrittenConst {
                         const_ty,
                         expected,
+                        where_predicate: written.where_predicate.clone(),
                         source: source.or(Some(WrittenSource {
                             item: ItemKind::from(owner),
                             const_ty,
@@ -2095,10 +2099,11 @@ pub(crate) fn default_written_requirements<'db>(
 
 /// A constant written in a type, unevaluated (as a constant type), with the
 /// type its position gives it when that is known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct WrittenConst<'db> {
     pub(crate) const_ty: TyId<'db>,
     pub(crate) expected: Option<TyId<'db>>,
+    pub(crate) where_predicate: Option<DynLazySpan<'db>>,
     /// The item that writes it, with the constant as written there, before any
     /// instantiation.
     pub(crate) source: Option<WrittenSource<'db>>,
@@ -2121,6 +2126,7 @@ impl<'db> WrittenConst<'db> {
     ) -> Option<Self> {
         Some(Self {
             source: self.source,
+            where_predicate: self.where_predicate,
             const_ty: substitute_complete(db, self.const_ty, subst).ok()?,
             expected: match self.expected {
                 Some(expected) => Some(substitute_complete(db, expected, subst).ok()?),
@@ -2163,7 +2169,7 @@ pub(crate) fn written_const_span<'db>(
             {
                 Some(written.span.clone())
             }
-            WrittenEntry::ConstBodies(bodies, _, span) => {
+            WrittenEntry::ConstBodies(bodies, _, span, _) => {
                 bodies.iter().find_map(|&(body, expected)| {
                     (TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None))
                         == const_ty)
@@ -2242,7 +2248,7 @@ fn collect_written_consts<'db>(
     for entry in written_types(db, item) {
         // The constants written in a trait reference (an impl header's, a
         // bound's), which have no type of their own: the position gives it.
-        if let WrittenEntry::ConstBodies(bodies, member, _) = entry {
+        if let WrittenEntry::ConstBodies(bodies, member, _, where_predicate) = entry {
             if !members.keeps(*member) {
                 continue;
             }
@@ -2252,6 +2258,7 @@ fn collect_written_consts<'db>(
                 out.push(WrittenConst {
                     const_ty,
                     expected: Some(expected),
+                    where_predicate: where_predicate.clone(),
                     source: Some(WrittenSource {
                         item,
                         const_ty,
@@ -2280,6 +2287,7 @@ fn collect_written_consts<'db>(
                     WrittenConst {
                         const_ty,
                         expected,
+                        where_predicate: written.where_predicate.clone(),
                         source: source.or(Some(WrittenSource {
                             item,
                             const_ty,
@@ -2289,7 +2297,13 @@ fn collect_written_consts<'db>(
                 }),
         );
         for (alias, args) in &written.requirements.alias_uses {
+            let first = out.len();
             collect_alias_consts(db, *alias, args, visited, out);
+            if let Some(span) = &written.where_predicate {
+                for constant in &mut out[first..] {
+                    constant.where_predicate = Some(span.clone());
+                }
+            }
         }
     }
 }
@@ -2379,16 +2393,16 @@ fn collect_written<'db>(
     root: ItemKind<'db>,
     lower: bool,
 ) -> Vec<WrittenEntry<'db>> {
-    use crate::hir_def::{TraitRefId, TypeKind};
+    use crate::hir_def::{TraitRefId, TypeKind, WherePredicate};
     use crate::span::types::LazyTySpan;
     use crate::visitor::{
         Visitor, VisitorCtxt,
         prelude::{
             LazyBodySpan, LazyExprSpan, LazyGenericArgSpan, LazyItemSpan, LazyPathSpan,
-            LazyStmtSpan, LazyTraitRefSpan,
+            LazyStmtSpan, LazyTraitRefSpan, LazyWherePredicateSpan,
         },
         walk_body, walk_expr, walk_generic_arg, walk_item, walk_path, walk_stmt, walk_trait_ref,
-        walk_type,
+        walk_type, walk_where_predicate,
     };
     struct Collector<'db> {
         db: &'db dyn HirAnalysisDb,
@@ -2409,6 +2423,7 @@ fn collect_written<'db>(
         type_depth: usize,
         /// The member of an impl or trait being walked.
         member: Option<ItemMember>,
+        where_predicate: Option<DynLazySpan<'db>>,
     }
     impl<'db> Visitor<'db> for Collector<'db> {
         fn enter_member(&mut self, member: ItemMember) {
@@ -2451,6 +2466,16 @@ fn collect_written<'db>(
             crate::visitor::walk_generic_param(self, ctxt, param);
         }
 
+        fn visit_where_predicate(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyWherePredicateSpan<'db>>,
+            predicate: &WherePredicate<'db>,
+        ) {
+            let outer = std::mem::replace(&mut self.where_predicate, ctxt.span().map(Into::into));
+            walk_where_predicate(self, ctxt, predicate);
+            self.where_predicate = outer;
+        }
+
         fn visit_trait_ref(
             &mut self,
             ctxt: &mut VisitorCtxt<'db, LazyTraitRefSpan<'db>>,
@@ -2464,8 +2489,12 @@ fn collect_written<'db>(
                 let bodies =
                     trait_ref_const_args(self.db, path, scope, assumptions_at(self.db, scope));
                 if !bodies.is_empty() {
-                    self.entries
-                        .push(WrittenEntry::ConstBodies(bodies, self.member, None));
+                    self.entries.push(WrittenEntry::ConstBodies(
+                        bodies,
+                        self.member,
+                        None,
+                        self.where_predicate.clone(),
+                    ));
                 }
             }
             walk_trait_ref(self, ctxt, trait_ref);
@@ -2611,6 +2640,7 @@ fn collect_written<'db>(
                             bodies,
                             self.member,
                             span.clone(),
+                            self.where_predicate.clone(),
                         ));
                     }
                 }
@@ -2628,6 +2658,7 @@ fn collect_written<'db>(
                 self.entries.push(WrittenEntry::Type(WrittenType {
                     hir_ty,
                     span,
+                    where_predicate: self.where_predicate.clone(),
                     ty_span,
                     scope,
                     stmt: self.stmt,
@@ -2652,6 +2683,7 @@ fn collect_written<'db>(
         stmt: None,
         type_depth: 0,
         member: None,
+        where_predicate: None,
     };
     collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
     collector.entries
@@ -2779,7 +2811,7 @@ fn written_type_check_query<'db>(
         let mut span = None;
         let member = match entry {
             WrittenEntry::Projection(_) => None,
-            WrittenEntry::ConstBodies(_, member, _) => *member,
+            WrittenEntry::ConstBodies(_, member, _, _) => *member,
             WrittenEntry::Type(written) => written.member,
         };
         // A use of an alias meets the bounds of its parameters, as a use of a
@@ -2787,19 +2819,29 @@ fn written_type_check_query<'db>(
         // once they hold.
         let report = match entry {
             WrittenEntry::Projection(_) => None,
-            WrittenEntry::ConstBodies(bodies, _, _) => {
+            WrittenEntry::ConstBodies(bodies, _, _, where_predicate) => {
                 for &(body, expected) in bodies {
                     let check = anon_const_position_check(db, body, expected);
                     diags.extend(check.diags);
                     for (_, found) in check.evidence {
                         used.union(db, found);
                     }
-                    span = Some(body.span().into());
+                    span = Some(
+                        where_predicate
+                            .clone()
+                            .unwrap_or_else(|| body.span().into()),
+                    );
                 }
                 None
             }
             WrittenEntry::Type(written) => {
-                span = Some(written.span.clone());
+                span = Some(
+                    written
+                        .where_predicate
+                        .as_ref()
+                        .unwrap_or(&written.span)
+                        .clone(),
+                );
                 // Whether a type written here may be pinned is decided by comparing
                 // it with the implementations of `Pinned`.
                 if let Some(lowered) = written.valid_lowered(db) {
