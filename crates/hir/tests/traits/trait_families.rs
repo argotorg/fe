@@ -877,6 +877,21 @@ type ByteOf<P: * -> Constraint> = u8
                 "const LOCAL: usize = STEP\n            i += LOCAL",
             ),
         ),
+        (
+            "const N: usize",
+            loop_.replace("i += 1", "let _: ByteOf<trait FixedN<{N}>> = 0\n            i += 1"),
+        ),
+        (
+            "const N: usize, STEP = u8",
+            loop_.replace("i += 1", "let _: Byte<STEP> = 0\n            i += 1"),
+        ),
+        (
+            "const N: usize",
+            loop_.replace(
+                "while i < N",
+                "type ScopeFixed<const K: usize> = Three\n        while i < N + ScopeFixed<{STEP}>::END - 3",
+            ),
+        ),
     ];
     let mut wrong = Vec::new();
     for (formals, computation) in closed_cases {
@@ -897,6 +912,14 @@ type ByteOf<P: * -> Constraint> = u8
             loop_.replace(
                 "i += 1",
                 "let _: ByteOf<trait FixedN<{M}>> = 0\n            i += 1",
+            ),
+        ),
+        (open, loop_.replace("i += 1", "let _: Byte<M> = 0\n            i += 1")),
+        (
+            open,
+            loop_.replace(
+                "while i < N",
+                "type ScopeFixed<const K: usize> = Three\n        while i < N + ScopeFixed<{M}>::END - 3",
             ),
         ),
     ] {

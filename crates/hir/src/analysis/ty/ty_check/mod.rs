@@ -2,9 +2,6 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
-pub(super) use const_requirements::{
-    TypeDefaultConstSlots, expression_const_bodies, trait_ref_const_args, written_type_const_args,
-};
 pub(crate) use const_requirements::{check_declared_type_requirements, written_type_bounds};
 mod contract;
 mod effect_env;
@@ -1646,6 +1643,7 @@ fn typed_body_for_bodyless_func<'db>(
         expr_place: SecondaryMap::new(),
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
+        const_dependencies: Vec::new(),
     }
     .into()
 }
@@ -3716,8 +3714,30 @@ impl<'db> TyChecker<'db> {
             )
     }
 
+    fn records_const_dependencies(&self) -> bool {
+        matches!(self.env.owner(), BodyOwner::AnonConstBody { .. })
+    }
+
+    fn operand_lowering_context(&self) -> LoweringContext<'db> {
+        let cx = LoweringContext::new().recording_formed_types();
+        if self.records_const_dependencies() {
+            cx.recording_const_dependencies()
+        } else {
+            cx
+        }
+    }
+
     fn lower_ty(&mut self, hir_ty: HirTyId<'db>, span: LazyTySpan<'db>) -> TyId<'db> {
-        let ty = lower_hir_ty(self.db, hir_ty, self.env.scope(), self.env.assumptions());
+        let scope = self.env.scope();
+        let assumptions = self.env.assumptions();
+        let ty = if self.records_const_dependencies() {
+            let (ty, operands) =
+                super::ty_lower::lower_const_body_type(self.db, hir_ty, scope, assumptions);
+            self.env.const_dependencies.extend(operands);
+            *ty
+        } else {
+            lower_hir_ty(self.db, hir_ty, scope, assumptions)
+        };
 
         // The written type's errors; its bounds are checked with every other
         // type written where it is (`written_types`).
@@ -4622,6 +4642,9 @@ impl<'db> TyChecker<'db> {
             &mut observe_segment,
             lowering_cx,
         );
+        self.env
+            .const_dependencies
+            .extend(lowering_cx.take_const_dependencies());
 
         if let Some((path, deriv_span)) = invisible {
             let span = span.clone().segment(path.segment_index(self.db)).ident();
@@ -5137,6 +5160,7 @@ mod typed_body_tables {
         /// expression or pattern whose path it is. Const requirements check
         /// them there (`check_body_requirements`).
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+        pub(super) const_dependencies: Vec<TyId<'db>>,
     }
 }
 use typed_body_tables::TypedBodyTables;
@@ -5676,6 +5700,10 @@ impl<'db> TypedBody<'db> {
     /// path it is.
     pub(super) fn path_applications(&self) -> &[(DynLazySpan<'db>, TyId<'db>)] {
         &self.tables.path_applications
+    }
+
+    pub(super) fn const_dependency_operands(&self) -> &[TyId<'db>] {
+        &self.tables.const_dependencies
     }
 
     pub fn body(&self) -> Option<Body<'db>> {
@@ -7649,6 +7677,7 @@ impl<'db> TypedBody<'db> {
             expr_place: SecondaryMap::new(),
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
+            const_dependencies: Vec::new(),
         }
         .into()
     }

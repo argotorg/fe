@@ -963,6 +963,7 @@ pub(crate) fn resolve_path_with_minter<'db>(
         None,
         &mut |path, res: &mut PathRes<'db>, _| {
             lowering_cx.record_resolution(path, res);
+            lowering_cx.record_const_resolution(db, res);
         },
         lowering_cx,
     )
@@ -1019,6 +1020,7 @@ where
         &mut |path, res: &mut PathRes<'db>, assoc_trait_nameable| {
             observer(path, res, assoc_trait_nameable);
             lowering_cx.record_resolution(path, res);
+            lowering_cx.record_const_resolution(db, res);
         },
         lowering_cx,
     )
@@ -1271,7 +1273,7 @@ pub(crate) fn resolve_valid_trait_path<'db>(
         path,
         scope,
         assumptions,
-        &mut |_, _, _| {},
+        &mut |_, res, _| lowering_cx.record_const_resolution(db, res),
         lowering_cx,
         None,
     ) {
@@ -1347,6 +1349,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
 ) -> PathResolutionResult<'db, PathRes<'db>> {
     let mut observer = |path: PathId<'db>, res: &mut PathRes<'db>, _| {
         lowering_cx.record_resolution(path, res);
+        lowering_cx.record_const_resolution(db, res);
     };
     let parent_res = path
         .parent(db)
@@ -1422,6 +1425,7 @@ pub(crate) fn resolve_type_position_path_with_minter<'db>(
             }
         }
     }
+    .inspect(|res| lowering_cx.record_const_resolution(db, res))
 }
 
 /// Visits the paths written in `ty`, which is written at `position`, each

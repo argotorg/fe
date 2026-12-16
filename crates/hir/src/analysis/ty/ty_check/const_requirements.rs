@@ -1199,7 +1199,7 @@ fn check_path_application<'db>(
 /// lengths, explicit const arguments of calls, method calls and function
 /// values, and const arguments of the other path segments. Types written in
 /// the body are covered by `check_declared_type_requirements`.
-pub(in crate::analysis::ty) fn expression_const_bodies<'db>(
+fn expression_const_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     body: Body<'db>,
@@ -2526,7 +2526,7 @@ pub(super) fn written_bound_failures<'db>(
     failures
 }
 
-pub(in crate::analysis::ty) enum TypeDefaultConstSlots {
+pub(super) enum TypeDefaultConstSlots {
     All,
     RefusedFamilies,
 }
@@ -2539,7 +2539,7 @@ pub(in crate::analysis::ty) enum TypeDefaultConstSlots {
 /// (`check_generic_default_bodies`). A default's lowering does not hold every
 /// constant written in it: an alias can drop one, and a qualifier such as
 /// `Holder<{ n }>` in `Holder<{ n }>::Out` may only select an impl.
-pub(in crate::analysis::ty) fn written_type_const_args<'db>(
+pub(super) fn written_type_const_args<'db>(
     db: &'db dyn HirAnalysisDb,
     hir_ty: crate::hir_def::TypeId<'db>,
     span: crate::span::types::LazyTySpan<'db>,
@@ -2713,7 +2713,7 @@ fn walk_refused_family<'db, V: crate::visitor::Visitor<'db>>(
 /// The anonymous constants passed to the segments of a trait reference's
 /// path, such as `{ n }` in `Tr<{ n }>`, each with the type of the parameter
 /// it is passed to (`segment_const_args`).
-pub(in crate::analysis::ty) fn trait_ref_const_args<'db>(
+fn trait_ref_const_args<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     scope: ScopeId<'db>,

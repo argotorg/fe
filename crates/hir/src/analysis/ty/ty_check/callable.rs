@@ -284,7 +284,7 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     let db = tc.db;
     let lowering_cx = match phase {
         CallGenericArgPhase::Probe => LoweringContext::new(),
-        CallGenericArgPhase::Check(_) => LoweringContext::new().recording_formed_types(),
+        CallGenericArgPhase::Check(_) => tc.operand_lowering_context(),
     };
     let offset = callable.callable_def.offset_to_explicit_params_position(db);
     let explicit_arg_count = callable.generic_args.len() - offset;
@@ -341,6 +341,9 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
         let site = BodyPathSite::Expr(tc.body(), expr);
         tc.env
             .register_path_formed_types(site, lowering_cx.take_formed_types());
+        tc.env
+            .const_dependencies
+            .extend(lowering_cx.take_const_dependencies());
     }
     let completed_args = completed_args?;
     debug_assert_eq!(completed_args.len(), explicit_arg_count);

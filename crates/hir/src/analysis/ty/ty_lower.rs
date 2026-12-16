@@ -59,6 +59,31 @@ pub fn lower_hir_ty<'db>(
     lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx)
 }
 
+#[salsa::tracked(returns(ref), cycle_initial=lower_const_body_type_cycle_initial)]
+pub(super) fn lower_const_body_type<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: HirTyId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> (TyId<'db>, Vec<TyId<'db>>) {
+    let lowering_cx = LoweringContext::new().recording_const_dependencies();
+    let ty = lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx);
+    (ty, lowering_cx.take_const_dependencies())
+}
+
+fn lower_const_body_type_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _ty: HirTyId<'db>,
+    _scope: ScopeId<'db>,
+    _assumptions: PredicateListId<'db>,
+) -> (TyId<'db>, Vec<TyId<'db>>) {
+    (
+        TyId::invalid(db, InvalidCause::TypeLoweringCycle),
+        Vec::new(),
+    )
+}
+
 fn lower_hir_ty_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: HirTyId<'db>,
@@ -110,9 +135,15 @@ fn lower_hir_ty_impl<'db>(
         HirTyKind::Array(hir_elem_ty, len) => {
             let elem_ty = lower_child(*hir_elem_ty, 0);
             let len_ty = lower_opt_const_body(db, *len, scope, assumptions, lowering_cx);
-            let len_ty = TyId::const_ty(db, len_ty);
             let array = TyId::array(db, elem_ty);
-            TyId::app(db, array, len_ty)
+            lowering_cx.record_const_dependencies(|out| {
+                let expected = array.applicable_ty(db).and_then(|param| param.const_ty);
+                out.push(TyId::const_ty(
+                    db,
+                    expected.map_or(len_ty, |ty| len_ty.with_ty(db, ty)),
+                ));
+            });
+            TyId::app(db, array, TyId::const_ty(db, len_ty))
         }
 
         HirTyKind::Never => TyId::never(db),
@@ -474,6 +505,17 @@ fn lower_trait_family<'db>(
         );
     }
     let parts = lower_trait_ref_parts(db, path, scope, assumptions, trait_, lowering_cx);
+    lowering_cx.record_const_dependencies(|terms| {
+        terms.extend(parts.explicit.iter().zip(trait_.original_params(db)).map(
+            |(&arg, &param)| match (arg.data(db), param.const_ty_ty(db)) {
+                (TyData::ConstTy(value), Some(expected)) => {
+                    TyId::const_ty(db, value.with_ty(db, expected))
+                }
+                _ => arg,
+            },
+        ));
+        terms.extend(parts.bindings.values().copied());
+    });
     // As for the arguments of any generic type, one that failed to lower fails
     // the family, and the error is reported where it is written.
     if let Some(cause) = parts

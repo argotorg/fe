@@ -132,6 +132,7 @@ pub(crate) struct LoweringContext<'db> {
     /// the caller asked for them (`recording_resolutions`).
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
     formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
+    const_dependencies: Option<Box<std::cell::RefCell<Vec<TyId<'db>>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
     recording_paused: std::cell::Cell<bool>,
@@ -155,6 +156,7 @@ impl<'db> LoweringContext<'db> {
             impl_assoc_type: None,
             resolutions: None,
             formed_types: None,
+            const_dependencies: None,
             recording_paused: std::cell::Cell::new(false),
         }
     }
@@ -179,6 +181,67 @@ impl<'db> LoweringContext<'db> {
     pub(crate) fn recording_formed_types(mut self) -> Self {
         self.formed_types = Some(Default::default());
         self
+    }
+
+    pub(crate) fn recording_const_dependencies(mut self) -> Self {
+        self.const_dependencies = Some(Default::default());
+        self
+    }
+
+    pub(crate) fn record_const_dependencies(&self, record: impl FnOnce(&mut Vec<TyId<'db>>)) {
+        if let Some(dependencies) = &self.const_dependencies {
+            record(&mut dependencies.borrow_mut());
+        }
+    }
+
+    pub(crate) fn record_const_operand(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        operand: TyId<'db>,
+        expected: Option<TyId<'db>>,
+    ) {
+        self.record_const_dependencies(|out| {
+            let operand = match (operand.data(db), expected) {
+                (TyData::ConstTy(value), Some(expected)) => {
+                    TyId::const_ty(db, value.with_ty(db, expected))
+                }
+                _ => operand,
+            };
+            out.push(operand);
+        });
+    }
+
+    pub(crate) fn take_const_dependencies(&self) -> Vec<TyId<'db>> {
+        self.const_dependencies
+            .as_ref()
+            .map_or_else(Vec::new, |deps| deps.take())
+    }
+
+    pub(crate) fn record_const_resolution(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        resolution: &PathRes<'db>,
+    ) {
+        self.record_const_dependencies(|out| {
+            if let PathRes::TyAlias(_, _, Some(args)) = resolution {
+                out.extend(args.iter().copied());
+            }
+            match resolution {
+                PathRes::Trait(inst) => {
+                    out.extend(inst.args(db).iter().copied().skip(1));
+                    out.extend(inst.assoc_type_bindings(db).values().copied());
+                }
+                PathRes::TraitMethod(inst, _) | PathRes::TraitConst(_, inst, _) => {
+                    out.extend(inst.args(db).iter().copied());
+                    out.extend(inst.assoc_type_bindings(db).values().copied());
+                }
+                _ => {}
+            }
+            resolution.clone().map_over_ty(|ty| {
+                out.push(ty);
+                ty
+            });
+        });
     }
 
     pub(crate) fn record_formed_types(&self, collect: impl FnOnce(&mut Vec<TyId<'db>>)) {
@@ -3168,6 +3231,10 @@ pub struct ConstCaptureDomain<'db> {
 }
 
 impl<'db> ConstCaptureDomain<'db> {
+    pub(super) fn owner(self) -> GenericParamOwner<'db> {
+        self.owner
+    }
+
     fn full(owner: GenericParamOwner<'db>, basis: ParamBasis) -> Self {
         Self {
             owner,
@@ -3232,7 +3299,7 @@ impl<'db> ConstCaptureDomain<'db> {
         expected
             .and_then(|expected| {
                 super::generic_defaults::const_body_parameter_dependencies(
-                    db, body, expected, self.owner,
+                    db, body, expected, self.owner, None,
                 )
                 .as_ref()
             })

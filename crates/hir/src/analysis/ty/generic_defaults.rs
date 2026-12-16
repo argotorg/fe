@@ -4,6 +4,7 @@ use salsa::SalsaValue;
 
 use super::{
     binder::Binder,
+    const_expr::ConstExpr,
     const_ty::{
         ConstBodyLowering, ConstCanonEnv, ConstCanonMode, ConstCaptureEnv, ConstTyData, ConstTyId,
         LoweringContext, UnevaluatedConstPolicy, canonicalize_ty_for_mode,
@@ -14,9 +15,8 @@ use super::{
     trait_def::TraitInstId,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
     ty_check::{
-        BodyOwner, ConstRef, TypeDefaultConstSlots, TypedBody, ValuePathRef,
-        check_generic_default_body_types, diags_allow_evaluation, expression_const_bodies,
-        infer_body, trait_ref_const_args, written_type_const_args,
+        BodyOwner, ConstRef, ValuePathRef, check_generic_default_body_types,
+        diags_allow_evaluation, infer_body,
     },
     ty_def::{
         ArgumentFailure, ArgumentFailureOrigin, BorrowKind, InvalidCause, Kind, PrimTy, TyBase,
@@ -39,18 +39,14 @@ use crate::{
         },
     },
     hir_def::{
-        Body, Expr, ExprId, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, Pat,
-        PatId, PathId, Stmt, TraitRefId, TypeId, scope_graph::ScopeId,
+        Body, Const, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, PathId,
+        scope_graph::ScopeId,
     },
     semantic::trait_self_predicate,
-    span::{item::LazyBodySpan, path::LazyPathSpan, types::LazyTySpan},
-    visitor::{
-        Visitor, VisitorCtxt,
-        prelude::{LazyExprSpan, LazyItemSpan, LazyPatSpan, LazyTraitRefSpan},
-        walk_body, walk_expr, walk_pat, walk_path, walk_trait_ref, walk_type,
-    },
+    span::{item::LazyBodySpan, path::LazyPathSpan},
+    visitor::{Visitor, VisitorCtxt, walk_body, walk_path},
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 /// Unelaborated declaration predicates. No caller or effect-provider predicates
 /// are allowed to influence name resolution within a default.
@@ -493,6 +489,9 @@ impl<'db> GenericParamTypeSet<'db> {
                     None => default_arg(db, owner, index, &subst, application)?,
                 };
                 let Some(arg) = arg else { break };
+                if !from_default && let Some(lowering_cx) = application.lowering_cx() {
+                    lowering_cx.record_const_operand(db, arg, expected);
+                }
                 // Explicit eager const arguments must have the same identity
                 // here as after TyId::app; later defaults capture this prefix.
                 // Deferred metadata and omitted defaults stay unevaluated.
@@ -786,61 +785,39 @@ struct DefaultDependencies<'db> {
     owner: GenericParamOwner<'db>,
     indices: Vec<usize>,
 }
-
 impl<'db> Visitor<'db> for DefaultDependencies<'db> {
     fn visit_path(&mut self, ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>, path: PathId<'db>) {
-        visit_path_parameter_keys(self.db, ctxt.scope(), path, |key| {
-            if let ParamKey::Source { owner, index } = key
-                && owner == self.owner
-            {
-                self.indices.push(index.0);
+        if let Some(name) = path.root_ident(self.db) {
+            let query = EarlyNameQueryId::new(self.db, name, ctxt.scope(), QueryDirective::new());
+            for res in resolve_query(self.db, query).iter_ok() {
+                if let NameResKind::Scope(ScopeId::GenericParam(item, idx)) = res.kind
+                    && GenericParamOwner::from_item_opt(item) == Some(self.owner)
+                {
+                    self.indices.push(usize::from(idx));
+                }
             }
-        });
+        }
         // Includes qualified receivers and generic arguments on every segment,
         // as well as const bodies nested inside a type.
         walk_path(self, ctxt, path);
     }
 }
 
-fn visit_path_parameter_keys<'db>(
-    db: &'db dyn HirAnalysisDb,
-    scope: ScopeId<'db>,
-    path: PathId<'db>,
-    mut visit: impl FnMut(ParamKey<'db>),
-) {
-    let Some(name) = path.root_ident(db) else {
-        return;
-    };
-    let query = EarlyNameQueryId::new(db, name, scope, QueryDirective::new());
-    for resolution in resolve_query(db, query).iter_ok() {
-        match resolution.kind {
-            NameResKind::Scope(ScopeId::GenericParam(item, index)) => {
-                if let Some(owner) = GenericParamOwner::from_item_opt(item) {
-                    visit(ParamKey::Source {
-                        owner,
-                        index: SourceParamIndex(usize::from(index)),
-                    });
-                }
-            }
-            NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) if name.is_self_ty(db) => {
-                visit(ParamKey::TraitSelf(trait_));
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Free parameter occurrences in a deferred constant. The capture domain
-/// describes what the body can read. Use the written paths and the resolved
-/// operands (including inferred call arguments) to see what it actually names.
+/// Parameters referenced by the operands that inference selected for this
+/// constant. The template contains the arguments consumed by lowering before
+/// alias expansion and const folding, alongside the resolved body references.
 #[salsa::tracked(returns(ref), cycle_initial=const_body_parameter_dependencies_cycle)]
 pub(crate) fn const_body_parameter_dependencies<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     expected: TyId<'db>,
     owner: GenericParamOwner<'db>,
+    named: Option<Const<'db>>,
 ) -> Option<Vec<ParamKey<'db>>> {
-    let body_owner = BodyOwner::AnonConstBody { body, expected };
+    let body_owner = named.map_or(
+        BodyOwner::AnonConstBody { body, expected },
+        BodyOwner::Const,
+    );
     let (diags, typed) = infer_body(db, body_owner);
     if typed.body() != Some(body)
         || typed.result_ty().has_invalid(db)
@@ -850,35 +827,35 @@ pub(crate) fn const_body_parameter_dependencies<'db>(
     }
     let mut collector = ConstBodyDependencies {
         db,
-        typed,
         schema: param_schema(db, owner, ParamBasis::Full),
         keys: Default::default(),
         seen: Default::default(),
-        nested_expected: expression_const_bodies(db, body_owner, body, typed)
-            .into_iter()
-            .collect(),
-        visited_bodies: Default::default(),
-        deferred_operands: Default::default(),
-        resolved_value_root: None,
-        inside_written_type: false,
-        opaque: false,
+        unavailable: false,
     };
-    collector.visit_body(&mut VisitorCtxt::with_body(db, body), body);
-    while let Some(const_ty) = collector.deferred_operands.pop() {
-        let ConstTyData::UnEvaluated { body, capture, .. } = const_ty.data(db) else {
-            unreachable!();
-        };
-        if !collector.visited_bodies.contains(body) {
-            // Implicit operands have no source body in this walk. Keep their
-            // capture dependencies when they cannot be attributed to reads.
-            match capture {
-                ConstCaptureEnv::Bound(subst) => subst.values().visit_with(&mut collector),
-                ConstCaptureEnv::Identity(_) => collector.opaque = true,
-                ConstCaptureEnv::Empty => {}
+    typed.const_dependency_operands().visit_with(&mut collector);
+    typed.result_ty().visit_with(&mut collector);
+    for (expr, _) in body.exprs(db).iter() {
+        typed.expr_ty(db, expr).visit_with(&mut collector);
+        if let Some(callable) = typed.callable_expr(expr) {
+            callable.generic_args().visit_with(&mut collector);
+            if let Some(inst) = callable.trait_inst() {
+                inst.visit_with(&mut collector);
             }
         }
+        match typed.expr_const_ref(expr) {
+            Some(ConstRef::TraitConst { use_, .. }) => use_.inst().visit_with(&mut collector),
+            Some(ConstRef::InherentConst(use_)) => use_.receiver_ty().visit_with(&mut collector),
+            Some(ConstRef::Const(const_)) => collector.visit_named_const(const_),
+            None => {}
+        }
+        if let Some(ValuePathRef::TypeConst(ty)) = typed.value_path_ref(expr) {
+            ty.visit_with(&mut collector);
+        }
     }
-    (!collector.opaque).then(|| collector.keys.into_iter().collect())
+    for (pat, _) in body.pats(db).iter() {
+        typed.pat_ty(db, pat).visit_with(&mut collector);
+    }
+    (!collector.unavailable).then(|| collector.keys.into_iter().collect())
 }
 
 fn const_body_parameter_dependencies_cycle<'db>(
@@ -887,22 +864,37 @@ fn const_body_parameter_dependencies_cycle<'db>(
     _body: Body<'db>,
     _expected: TyId<'db>,
     _owner: GenericParamOwner<'db>,
+    _named: Option<Const<'db>>,
 ) -> Option<Vec<ParamKey<'db>>> {
     None
 }
 
 struct ConstBodyDependencies<'db> {
     db: &'db dyn HirAnalysisDb,
-    typed: &'db TypedBody<'db>,
     schema: ParamSchemaId<'db>,
     keys: common::indexmap::IndexSet<ParamKey<'db>>,
     seen: FxHashSet<TyId<'db>>,
-    nested_expected: FxHashMap<Body<'db>, TyId<'db>>,
-    visited_bodies: FxHashSet<Body<'db>>,
-    deferred_operands: Vec<ConstTyId<'db>>,
-    resolved_value_root: Option<PathId<'db>>,
-    inside_written_type: bool,
-    opaque: bool,
+    unavailable: bool,
+}
+
+impl<'db> ConstBodyDependencies<'db> {
+    fn visit_named_const(&mut self, const_: Const<'db>) {
+        if matches!(const_.scope().parent_item(self.db), Some(ItemKind::Body(_)))
+            && let Some(body) = const_.body(self.db).to_opt()
+        {
+            if let Some(keys) = const_body_parameter_dependencies(
+                self.db,
+                body,
+                const_.ty(self.db),
+                self.schema.owner(self.db),
+                Some(const_),
+            ) {
+                self.keys.extend(keys.iter().copied());
+            } else {
+                self.unavailable = true;
+            }
+        }
+    }
 }
 
 impl<'db> TyVisitor<'db> for ConstBodyDependencies<'db> {
@@ -919,165 +911,59 @@ impl<'db> TyVisitor<'db> for ConstBodyDependencies<'db> {
         }
     }
 
-    fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
-        if let ConstTyData::UnEvaluated {
-            body,
-            template_ty,
-            ty,
-            ..
-        } = const_ty.data(self.db)
-        {
-            if let Some(expected) = template_ty.or(*ty) {
-                self.nested_expected.entry(*body).or_insert(expected);
-            }
-            self.deferred_operands.push(*const_ty);
-            const_ty.ty(self.db).visit_with(self);
-        } else {
-            walk_const_ty(self, const_ty);
-        }
-    }
-}
-
-impl<'db> Visitor<'db> for ConstBodyDependencies<'db> {
-    fn visit_item(&mut self, _: &mut VisitorCtxt<'db, LazyItemSpan<'db>>, _: ItemKind<'db>) {
-        // Nested items own their bodies. The expression and type walk below
-        // reaches the operands of this body at their actual use sites.
-    }
-
-    fn visit_body(&mut self, ctxt: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
-        self.visited_bodies.insert(body);
-        if self.typed.body() == Some(body) {
-            walk_body(self, ctxt, body);
-        } else if const_body_is_literal(self.db, body) {
-            // A literal has no names or implicit operands to resolve.
-            if let Some(&expected) = self.nested_expected.get(&body) {
-                expected.visit_with(self);
-            }
-        } else if let Some(keys) = self.nested_expected.get(&body).and_then(|&expected| {
-            const_body_parameter_dependencies(self.db, body, expected, self.schema.owner(self.db))
-                .as_ref()
-        }) {
-            self.keys.extend(keys.iter().copied());
-        } else {
-            // A separately inferred body whose expected type was erased before
-            // inference needs a type template to resolve implicit operands.
-            self.opaque = true;
-        }
-    }
-
-    fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, ty: TypeId<'db>) {
-        let inside = std::mem::replace(&mut self.inside_written_type, true);
-        if !inside && let Some(span) = ctxt.span() {
-            self.nested_expected.extend(written_type_const_args(
-                self.db,
+    fn visit_const_ty(&mut self, value: &ConstTyId<'db>) {
+        match value.data(self.db) {
+            ConstTyData::UnEvaluated {
+                body,
                 ty,
-                span,
-                ctxt.scope(),
-                self.typed.assumptions(),
-                TypeDefaultConstSlots::All,
-            ));
-        }
-        walk_type(self, ctxt, ty);
-        self.inside_written_type = inside;
-    }
-
-    fn visit_trait_ref(
-        &mut self,
-        ctxt: &mut VisitorCtxt<'db, LazyTraitRefSpan<'db>>,
-        reference: TraitRefId<'db>,
-    ) {
-        if !self.inside_written_type
-            && let Some(path) = reference.path(self.db).to_opt()
-        {
-            self.nested_expected.extend(trait_ref_const_args(
-                self.db,
-                path,
-                ctxt.scope(),
-                self.typed.assumptions(),
-            ));
-        }
-        walk_trait_ref(self, ctxt, reference);
-    }
-
-    fn visit_expr(
-        &mut self,
-        ctxt: &mut VisitorCtxt<'db, LazyExprSpan<'db>>,
-        expr: ExprId,
-        data: &Expr<'db>,
-    ) {
-        if self.typed.body() == Some(ctxt.body()) {
-            let typed = self.typed;
-            typed.expr_ty(self.db, expr).visit_with(self);
-            if let Some(callable) = typed.callable_expr(expr) {
-                callable.generic_args().visit_with(self);
-                if let Some(inst) = callable.trait_inst() {
-                    inst.visit_with(self);
+                template_ty,
+                const_def,
+                capture,
+                ..
+            } => {
+                value.ty(self.db).visit_with(self);
+                if let Some(const_) = const_def {
+                    self.visit_named_const(*const_);
+                    return;
+                }
+                let owner = match capture {
+                    ConstCaptureEnv::Identity(domain) => domain.owner(),
+                    ConstCaptureEnv::Bound(subst) => subst.domain().schema(self.db).owner(self.db),
+                    ConstCaptureEnv::Empty => return,
+                };
+                let Some(keys) = template_ty.or(*ty).and_then(|expected| {
+                    const_body_parameter_dependencies(self.db, *body, expected, owner, None)
+                        .as_ref()
+                }) else {
+                    self.unavailable = true;
+                    return;
+                };
+                if let ConstCaptureEnv::Bound(subst) = capture {
+                    for &key in keys {
+                        if let Some(arg) = subst.get(self.db, key) {
+                            arg.visit_with(self);
+                        }
+                    }
+                } else {
+                    self.keys.extend(keys.iter().copied());
                 }
             }
-            let const_ref = typed.expr_const_ref(expr);
-            match const_ref {
-                Some(ConstRef::TraitConst { use_, .. }) => use_.inst().visit_with(self),
-                Some(ConstRef::InherentConst(use_)) => use_.receiver_ty().visit_with(self),
-                _ => {}
+            ConstTyData::Computation { description, .. } => {
+                value.ty(self.db).visit_with(self);
+                description.visit_with(self);
             }
-            let value_ref = typed.value_path_ref(expr);
-            if let Some(ValuePathRef::TypeConst(ty)) = value_ref {
-                ty.visit_with(self);
-            }
-            if let Expr::Path(Partial::Present(path)) = data
-                && path.parent(self.db).is_none()
-                && (typed.expr_binding(expr).is_some()
-                    || const_ref.is_some()
-                    || value_ref.is_some())
-            {
-                // Only the selected root is a dependency. The arguments
-                // written after it still need the source walk.
-                self.resolved_value_root = Some(*path);
-            }
-        }
-        walk_expr(self, ctxt, expr);
-    }
-
-    fn visit_pat(
-        &mut self,
-        ctxt: &mut VisitorCtxt<'db, LazyPatSpan<'db>>,
-        pat: PatId,
-        data: &Pat<'db>,
-    ) {
-        if self.typed.body() == Some(ctxt.body()) {
-            self.typed.pat_ty(self.db, pat).visit_with(self);
-            if matches!(data, Pat::Path(..)) && self.typed.pat_binding(pat).is_some() {
-                return;
-            }
-        }
-        walk_pat(self, ctxt, pat);
-    }
-
-    fn visit_path(&mut self, ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>, path: PathId<'db>) {
-        if self.resolved_value_root.take() != Some(path) {
-            visit_path_parameter_keys(self.db, ctxt.scope(), path, |key| {
-                self.keys.insert(key);
-            });
-        }
-        walk_path(self, ctxt, path);
-    }
-}
-
-fn const_body_is_literal<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> bool {
-    let mut expr = body.expr(db);
-    loop {
-        match expr.data(db, body) {
-            Partial::Present(Expr::Lit(_)) => return true,
-            Partial::Present(Expr::Block(stmts, _)) => {
-                let [stmt] = stmts.as_slice() else {
-                    return false;
-                };
-                let Partial::Present(Stmt::Expr(tail)) = stmt.data(db, body) else {
-                    return false;
-                };
-                expr = *tail;
-            }
-            _ => return false,
+            ConstTyData::Abstract(expr, ty) => match expr.data(self.db) {
+                ConstExpr::TraitConst(use_) => {
+                    ty.visit_with(self);
+                    use_.inst().visit_with(self);
+                }
+                ConstExpr::InherentConst(use_) => {
+                    ty.visit_with(self);
+                    use_.receiver_ty().visit_with(self);
+                }
+                _ => walk_const_ty(self, value),
+            },
+            _ => walk_const_ty(self, value),
         }
     }
 }
@@ -1099,65 +985,88 @@ mod tests {
     };
 
     #[test]
-    fn closed_nested_array_length_does_not_capture_open_trait_formals() {
-        let mut db = HirAnalysisTestDb::default();
-        let file = db.new_stand_alone(
-            Utf8PathBuf::from("const_body_dependencies.fe"),
-            r#"
-trait Bar {}
-struct Arr<const N: usize> {}
-trait T<const N: usize, const M: usize = 4>
-    where Arr<{
+    fn recorded_const_operands_preserve_formal_identity() {
+        for (later, binding, expected_indices) in [
+            ("const M: usize = 4", "let _: [u8; {1}] = [0]", &[0][..]),
+            (
+                "const M: usize = 4",
+                "let _: ByteOf<trait FixedN<{M}>> = 0",
+                &[0, 1][..],
+            ),
+            ("STEP = u8", "let _: Byte<STEP> = 0", &[0][..]),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            let source = format!(
+                r#"
+trait Bar {{}}
+struct Arr<const N: usize> {{}}
+const STEP: usize = 1
+type Byte<const K: usize> = u8
+trait FixedN<const K: usize> {{}}
+type ByteOf<P: * -> Constraint> = u8
+trait T<const N: usize, {later}>
+    where Arr<{{
         var i: usize = 0
-        while i < N {
-            let _: [u8; {1}] = [0]
+        while i < N {{
+            {binding}
             i += 1
-        }
+        }}
         i
-    }>: Bar
-{}
+    }}>: Bar
+{{}}
 "#,
-        );
-        let (module, _) = db.top_mod(file);
-        let trait_ = module
-            .children_non_nested(&db)
-            .find_map(|item| {
-                let ItemKind::Trait(trait_) = item else {
-                    return None;
-                };
-                (trait_.name(&db).to_opt()?.data(&db).as_str() == "T").then_some(trait_)
-            })
-            .unwrap();
-        let owner = GenericParamOwner::Trait(trait_);
-        let requirements =
-            super::super::trait_resolution::constraint::collect_constraints(&db, owner)
-                .instantiate_identity();
-        let bound = requirements.list(&db)[0];
-        let arg = bound.self_ty(&db).generic_args(&db)[0];
-        let TyData::ConstTy(value) = arg.data(&db) else {
-            panic!("{arg:?}")
-        };
-        let ConstTyData::UnEvaluated {
-            body,
-            ty,
-            template_ty,
-            ..
-        } = value.data(&db)
-        else {
-            panic!("{value:?}")
-        };
-        let dependencies =
-            const_body_parameter_dependencies(&db, *body, template_ty.or(*ty).unwrap(), owner);
-        assert_eq!(
-            dependencies.as_deref(),
-            Some(
-                [ParamKey::Source {
-                    owner,
-                    index: SourceParamIndex(0)
-                }]
-                .as_slice()
+            );
+            let file = db.new_stand_alone(Utf8PathBuf::from("const_body_dependencies.fe"), &source);
+            let (module, _) = db.top_mod(file);
+            let trait_ = module
+                .children_non_nested(&db)
+                .find_map(|item| {
+                    let ItemKind::Trait(trait_) = item else {
+                        return None;
+                    };
+                    (trait_.name(&db).to_opt()?.data(&db).as_str() == "T").then_some(trait_)
+                })
+                .unwrap();
+            let owner = GenericParamOwner::Trait(trait_);
+            let requirements =
+                super::super::trait_resolution::constraint::collect_constraints(&db, owner)
+                    .instantiate_identity();
+            let bound = requirements.list(&db)[0];
+            let arg = bound.self_ty(&db).generic_args(&db)[0];
+            let TyData::ConstTy(value) = arg.data(&db) else {
+                panic!("{arg:?}")
+            };
+            let ConstTyData::UnEvaluated {
+                body,
+                ty,
+                template_ty,
+                ..
+            } = value.data(&db)
+            else {
+                panic!("{value:?}")
+            };
+            let dependencies = const_body_parameter_dependencies(
+                &db,
+                *body,
+                template_ty.or(*ty).unwrap(),
+                owner,
+                None,
             )
-        );
+            .as_ref()
+            .unwrap_or_else(|| panic!("no dependency template for {binding}"));
+            let expected: FxHashSet<_> = expected_indices
+                .iter()
+                .map(|&index| ParamKey::Source {
+                    owner,
+                    index: SourceParamIndex(index),
+                })
+                .collect();
+            assert_eq!(
+                dependencies.iter().copied().collect::<FxHashSet<_>>(),
+                expected,
+                "{binding}"
+            );
+        }
     }
 
     #[test]
