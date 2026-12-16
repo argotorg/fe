@@ -475,11 +475,8 @@ pub(crate) fn candidate_charge<'db>(
         FxHashSet::default();
     let mut seen_generic = FxHashSet::default();
     let mut depth = ChargeDepth::new(db);
-    let initial_depth = match &pattern {
-        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => depth.measure(*goal),
-        Pattern::SelfTy { ty, .. } => depth.measure(*ty),
-        Pattern::Overlap(implementor) => depth.measure(implementor.trait_(db)),
-    };
+    let initial_pattern = pattern.clone();
+    let mut initial_depth = None;
     let mut pending = VecDeque::from([(pattern, false)]);
     while let Some((pattern, generic)) = pending.pop_front() {
         for candidate in candidates(db, &pattern, origin) {
@@ -527,6 +524,15 @@ pub(crate) fn candidate_charge<'db>(
                     (predicate, true)
                 } else {
                     let goal = predicate.fold_with(db, &mut substitution);
+                    // Only an exact successor needs a growth comparison.
+                    let initial_depth =
+                        *initial_depth.get_or_insert_with(|| match &initial_pattern {
+                            Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
+                                depth.measure(*goal)
+                            }
+                            Pattern::SelfTy { ty, .. } => depth.measure(*ty),
+                            Pattern::Overlap(implementor) => depth.measure(implementor.trait_(db)),
+                        });
                     if type_depth_growth_exceeded(initial_depth, depth.measure(goal)) {
                         (predicate, true)
                     } else {
