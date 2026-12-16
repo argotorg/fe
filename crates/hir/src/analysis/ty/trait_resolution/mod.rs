@@ -687,19 +687,29 @@ pub(crate) fn check_ty_wf<'db>(
         return check_goals_wf(db, solve_cx, ty_constraints(db, normalized).list(db));
     }
 
-    let constraints = ty_constraints(db, ty).list(db);
+    check_goals_wf(db, solve_cx, type_requirement_goals(db, ty).list(db))
+}
+
+/// The constraints a type application can already prove, before any
+/// missing arguments are supplied. Used by both checking and charging.
+pub(crate) fn type_requirement_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> PredicateListId<'db> {
+    let constraints = ty_constraints(db, ty);
     if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
         // `ty_constraints` fills missing parameters of a partial application
         // with inference variables; skip goals mentioning an inference var
         // and check the concrete goals for the supplied arguments.
         let goals: Vec<_> = constraints
+            .list(db)
             .iter()
             .copied()
             .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
             .collect();
-        check_goals_wf(db, solve_cx, &goals)
+        PredicateListId::new(db, goals)
     } else {
-        check_goals_wf(db, solve_cx, constraints)
+        constraints
     }
 }
 

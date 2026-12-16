@@ -13204,3 +13204,88 @@ impl<T, X: B<0>> Tr<X, { one() }> for T {}",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_charges_only_known_bounds_of_partial_adts() {
+    check_written_trust_sites(
+        "pub trait Inner<const N: usize> {}
+pub struct S {}
+pub struct Safe {}
+impl Inner<{ u::peek() }> for S {}
+impl Inner<4> for Safe {}
+pub struct Pair<A: Inner<4>, B> {}
+pub struct Holder<F: * -> *> {}
+pub struct Plain<T> {}",
+        &[
+            (
+                "partial",
+                "pub struct Use { x: d::Holder<d::Pair<d::S>> }",
+                &["1:31"],
+            ),
+            ("full", "pub struct Use { x: d::Pair<d::S, u8> }", &["1:21"]),
+            (
+                "safe",
+                "pub struct Use { x: d::Holder<d::Pair<d::Safe>> }",
+                &[],
+            ),
+            (
+                "nested",
+                "pub type Use = d::Plain<d::Holder<d::Pair<d::S>>>",
+                &["1:35"],
+            ),
+            (
+                "rigid",
+                "pub type Use<T: d::Inner<4>> = d::Holder<d::Pair<T>>",
+                &[],
+            ),
+            (
+                "two",
+                "pub type Use = (d::Holder<d::Pair<d::S>>, d::Holder<d::Pair<d::S>>)",
+                &["1:27", "1:53"],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        "pub trait Inner<const N: usize> {}
+pub struct S {}
+pub struct Safe {}
+impl Inner<{ u::peek() }> for S {}
+impl Inner<4> for Safe {}
+pub struct Pair<A, B: Inner<4>> {}
+pub struct Holder<F: * -> *> {}
+pub struct Plain<T> {}",
+        &[
+            ("omitted", "pub type Use = d::Holder<d::Pair<u8>>", &[]),
+            (
+                "omitted_full",
+                "pub type Use = d::Pair<u8, d::S>",
+                &["1:16"],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        "pub trait Inner<const N: usize> {}
+pub struct S {}
+pub struct Safe {}
+impl Inner<{ u::peek() }> for S {}
+impl Inner<4> for Safe {}
+pub struct Pair<A: Inner<4>, const N: usize> {}
+pub struct Plain<T> {}",
+        &[("const_direct", "pub type Use = d::Pair<d::S>", &["1:16"])],
+    );
+    check_written_trust_sites(
+        "use core::marker::{Pinned, Storage}
+pub struct Pair<A, B> {}
+pub struct W<const N: usize> {}
+pub struct Holder<F: * -> *> {}
+impl Pinned for Pair<W<{ u::peek() }>, u8> { type Space = Storage }",
+        &[
+            (
+                "pin_safe",
+                "pub type Use = d::Holder<d::Pair<d::W<3>>>",
+                &[],
+            ),
+            ("pin_full", "pub type Use = d::Pair<d::W<3>, u8>", &["1:16"]),
+        ],
+    );
+}

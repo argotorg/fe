@@ -1464,7 +1464,7 @@ pub(crate) fn pin_charge<'db>(
     candidate_charge(db, Pattern::PossiblePin(ty, pinned), origin)
 }
 
-/// The struct and enum types with all their arguments applied that `ty` holds,
+/// The full and partial struct and enum applications that `ty` holds,
 /// itself included. Stop at subtrees already owned by child occurrences.
 pub(crate) fn adt_types_in<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -1508,13 +1508,16 @@ pub(crate) fn adt_types_in<'db>(
                     None => ty,
                 });
                 if let Some(applied) = applied
-                    && let Some(adt) = applied.adt_def(self.db)
-                    && applied.generic_args(self.db).len() == adt.params(self.db).len()
+                    && applied.adt_def(self.db).is_some()
                 {
                     self.found.push(applied);
                 }
             }
-            walk_ty(self, ty);
+            // An application supplies one argument list. Its intermediate
+            // constructor prefixes are not separate partial applications.
+            let (base, args) = ty.decompose_ty_app(self.db);
+            walk_ty(self, base);
+            args.visit_with(self);
             self.walked.insert(ty);
         }
     }

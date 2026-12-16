@@ -16,7 +16,8 @@ use crate::analysis::semantic::EvidenceSink;
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::trait_resolution::{
     candidates::{Pattern, adt_types_in, candidate_charge, pin_charge},
-    constraint::{collect_constraints, ty_constraints},
+    constraint::collect_constraints,
+    type_requirement_goals,
 };
 use crate::analysis::ty::{
     const_ty::{ConstBodyLowering, ProjectionName, RecordedConst, RecordedTerm},
@@ -3017,10 +3018,17 @@ fn written_requirement_evidence_query<'db>(
             Some(subst) => substitute_complete(db, goal, subst).unwrap_or(goal),
             None => goal,
         };
-        let pins = adts.iter().map(|&ty| pin_charge(db, ty, origin()));
+        // Only fully applied types pose a pin question.
+        let pins = adts
+            .iter()
+            .filter(|&&ty| {
+                ty.adt_def(db)
+                    .is_some_and(|adt| ty.generic_args(db).len() == adt.params(db).len())
+            })
+            .map(|&ty| pin_charge(db, ty, origin()));
         let bounds = adts
             .iter()
-            .flat_map(|&ty| ty_constraints(db, ty).list(db).iter().copied());
+            .flat_map(|&ty| type_requirement_goals(db, ty).list(db).iter().copied());
         let mut charged = FxHashSet::default();
         // Lowering a parent can report projections already recorded on a
         // child. The same projection in a sibling is a separate request.
