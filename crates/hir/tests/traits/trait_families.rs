@@ -763,6 +763,84 @@ fn primary_span_texts(name: &str, source: &str) -> Vec<(String, String)> {
 }
 
 #[test]
+fn unapplied_constant_requirements_follow_resolved_loop_dependencies() {
+    let prelude = r#"
+trait Bar {}
+struct Arr<const N: usize> {}
+struct Fam<P: * -> Constraint> {}
+trait Limit { const END: usize }
+struct Three {}
+impl Limit for Three { const END: usize = 3 }
+"#;
+    let check = |formals: &str, supertraits: &str, computation: &str, use_site: &str| {
+        let src = format!(
+            "{prelude}\ntrait T<{formals}>{supertraits}\n    where Arr<{{\n{computation}\n    }}>: Bar\n{{}}\n{use_site}\n"
+        );
+        primary_span_texts("unapplied_deferred_requirements.fe", &src)
+    };
+    let block = "        let i: usize = N\n        i";
+    let loop_ =
+        "        var i: usize = 0\n        while i < N {\n            i += 1\n        }\n        i";
+    let alias = "type Test = Fam<trait T<3>>";
+    let missing = |span: &str| vec![("6-0003".to_string(), span.to_string())];
+    for computation in [block, loop_] {
+        assert_eq!(
+            check("const N: usize", "", computation, alias),
+            missing("trait T<3>")
+        );
+        assert!(
+            check(
+                "const N: usize",
+                "",
+                computation,
+                &format!("impl Bar for Arr<3> {{}}\n{alias}"),
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            check(
+                "const N: usize",
+                "",
+                computation,
+                "fn test<const M: usize>(_ x: Fam<trait T<M>>) {}",
+            ),
+            missing("trait T<M>")
+        );
+    }
+
+    let open = "const N: usize, const M: usize = 4";
+    for computation in [
+        loop_.replace("i < N", "i < M"),
+        loop_.replace("\n        i", "\n        if N == 0 { M } else { i }"),
+    ] {
+        assert!(check(open, "", &computation, alias).is_empty());
+    }
+    for computation in [
+        loop_.replace("i < N", "i < Self::END"),
+        loop_.replace(
+            "\n        i",
+            "\n        if N == 0 { Self::END } else { i }",
+        ),
+    ] {
+        assert!(check("const N: usize", ": Limit", &computation, alias).is_empty());
+    }
+    let concrete_assoc = loop_.replace("i < N", "i < Three::END");
+    assert_eq!(
+        check("const N: usize", "", &concrete_assoc, alias),
+        missing("trait T<3>")
+    );
+    let shadowed = loop_.replace("i += 1", "let M: usize = 1\n            i += M");
+    assert_eq!(check(open, "", &shadowed, alias), missing("trait T<3>"));
+
+    let failed_block = block.replace("= N", "= N - 5");
+    let failed_loop = loop_.replace("i < N", "i < N - 5");
+    assert_eq!(
+        check("const N: usize", "", &failed_loop, alias),
+        check("const N: usize", "", &failed_block, alias),
+    );
+}
+
+#[test]
 fn a_family_is_not_completed_where_it_is_written() {
     // A family has no subject, so nothing in it is filled in from a default: a
     // default that fails for the written arguments is a fault of the trait

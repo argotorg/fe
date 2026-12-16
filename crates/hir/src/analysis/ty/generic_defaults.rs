@@ -13,17 +13,21 @@ use super::{
     subst::ParameterSubst,
     trait_def::TraitInstId,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
-    ty_check::check_generic_default_body_types,
+    ty_check::{
+        BodyOwner, ConstRef, TypedBody, ValuePathRef, check_generic_default_body_types,
+        diags_allow_evaluation, infer_body,
+    },
     ty_def::{
         ArgumentFailure, ArgumentFailureOrigin, BorrowKind, InvalidCause, Kind, PrimTy, TyBase,
         TyData, TyFlags, TyId, TyParam,
     },
     ty_error::{check_written_ty, emit_invalid_ty_error, first_invalid_ty_cause},
     ty_lower::{
-        CompleteSubst, GenericParamTypeSet, ParamBasis, ParamDomainId, SourceParamIndex,
-        SubstError, collect_generic_params, lower_hir_ty_with_resolutions, param_schema,
+        CompleteSubst, GenericParamTypeSet, ParamBasis, ParamDomainId, ParamKey, ParamSchemaId,
+        SourceParamIndex, SubstError, collect_generic_params, lower_hir_ty_with_resolutions,
+        param_schema,
     },
-    visitor::{TyVisitable, TyVisitor},
+    visitor::{TyVisitable, TyVisitor, walk_ty},
 };
 
 use crate::{
@@ -34,13 +38,18 @@ use crate::{
         },
     },
     hir_def::{
-        Body, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, PathId,
-        scope_graph::ScopeId,
+        Body, Expr, ExprId, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, Pat,
+        PatId, PathId, scope_graph::ScopeId,
     },
     semantic::trait_self_predicate,
     span::{item::LazyBodySpan, path::LazyPathSpan},
-    visitor::{Visitor, VisitorCtxt, walk_body, walk_path},
+    visitor::{
+        Visitor, VisitorCtxt,
+        prelude::{LazyExprSpan, LazyPatSpan},
+        walk_body, walk_expr, walk_pat, walk_path,
+    },
 };
+use rustc_hash::FxHashSet;
 
 /// Unelaborated declaration predicates. No caller or effect-provider predicates
 /// are allowed to influence name resolution within a default.
@@ -779,18 +788,168 @@ struct DefaultDependencies<'db> {
 
 impl<'db> Visitor<'db> for DefaultDependencies<'db> {
     fn visit_path(&mut self, ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>, path: PathId<'db>) {
-        if let Some(name) = path.root_ident(self.db) {
-            let query = EarlyNameQueryId::new(self.db, name, ctxt.scope(), QueryDirective::new());
-            for res in resolve_query(self.db, query).iter_ok() {
-                if let NameResKind::Scope(ScopeId::GenericParam(item, idx)) = res.kind
-                    && GenericParamOwner::from_item_opt(item) == Some(self.owner)
-                {
-                    self.indices.push(usize::from(idx));
-                }
+        visit_path_parameter_keys(self.db, ctxt.scope(), path, |key| {
+            if let ParamKey::Source { owner, index } = key
+                && owner == self.owner
+            {
+                self.indices.push(index.0);
             }
-        }
+        });
         // Includes qualified receivers and generic arguments on every segment,
         // as well as const bodies nested inside a type.
+        walk_path(self, ctxt, path);
+    }
+}
+
+fn visit_path_parameter_keys<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    path: PathId<'db>,
+    mut visit: impl FnMut(ParamKey<'db>),
+) {
+    let Some(name) = path.root_ident(db) else {
+        return;
+    };
+    let query = EarlyNameQueryId::new(db, name, scope, QueryDirective::new());
+    for resolution in resolve_query(db, query).iter_ok() {
+        match resolution.kind {
+            NameResKind::Scope(ScopeId::GenericParam(item, index)) => {
+                if let Some(owner) = GenericParamOwner::from_item_opt(item) {
+                    visit(ParamKey::Source {
+                        owner,
+                        index: SourceParamIndex(usize::from(index)),
+                    });
+                }
+            }
+            NameResKind::Scope(ScopeId::Item(ItemKind::Trait(trait_))) if name.is_self_ty(db) => {
+                visit(ParamKey::TraitSelf(trait_));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Free parameter occurrences in a deferred constant. The capture domain
+/// describes what the body can read. Use the written paths and the resolved
+/// operands (including inferred call arguments) to see what it actually names.
+#[salsa::tracked(returns(ref), cycle_initial=const_body_parameter_dependencies_cycle)]
+pub(crate) fn const_body_parameter_dependencies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expected: TyId<'db>,
+    owner: GenericParamOwner<'db>,
+) -> Option<Vec<ParamKey<'db>>> {
+    let (diags, typed) = infer_body(db, BodyOwner::AnonConstBody { body, expected });
+    if typed.body() != Some(body)
+        || typed.result_ty().has_invalid(db)
+        || !diags_allow_evaluation(db, diags)
+    {
+        return None;
+    }
+    let mut collector = ConstBodyDependencies {
+        db,
+        typed,
+        schema: param_schema(db, owner, ParamBasis::Full),
+        keys: Default::default(),
+        seen: Default::default(),
+        opaque: false,
+    };
+    collector.visit_body(&mut VisitorCtxt::with_body(db, body), body);
+    (!collector.opaque).then(|| collector.keys.into_iter().collect())
+}
+
+fn const_body_parameter_dependencies_cycle<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _body: Body<'db>,
+    _expected: TyId<'db>,
+    _owner: GenericParamOwner<'db>,
+) -> Option<Vec<ParamKey<'db>>> {
+    None
+}
+
+struct ConstBodyDependencies<'db> {
+    db: &'db dyn HirAnalysisDb,
+    typed: &'db TypedBody<'db>,
+    schema: ParamSchemaId<'db>,
+    keys: common::indexmap::IndexSet<ParamKey<'db>>,
+    seen: FxHashSet<TyId<'db>>,
+    opaque: bool,
+}
+
+impl<'db> TyVisitor<'db> for ConstBodyDependencies<'db> {
+    fn db(&self) -> &'db dyn HirAnalysisDb {
+        self.db
+    }
+
+    fn visit_ty(&mut self, ty: TyId<'db>) {
+        if self.seen.insert(ty) {
+            if let Some(key) = self.schema.original_key(self.db, ty) {
+                self.keys.insert(key);
+            }
+            walk_ty(self, ty);
+        }
+    }
+}
+
+impl<'db> Visitor<'db> for ConstBodyDependencies<'db> {
+    fn visit_body(&mut self, ctxt: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
+        if self.typed.body() == Some(body) {
+            walk_body(self, ctxt, body);
+        } else {
+            // This template has no resolved operands for a separately inferred
+            // anonymous body inside one of its written types.
+            self.opaque = true;
+        }
+    }
+
+    fn visit_expr(
+        &mut self,
+        ctxt: &mut VisitorCtxt<'db, LazyExprSpan<'db>>,
+        expr: ExprId,
+        data: &Expr<'db>,
+    ) {
+        if self.typed.body() == Some(ctxt.body()) {
+            let typed = self.typed;
+            typed.expr_ty(self.db, expr).visit_with(self);
+            if let Some(callable) = typed.callable_expr(expr) {
+                callable.generic_args().visit_with(self);
+                callable.trait_inst().visit_with(self);
+            }
+            match typed.expr_const_ref(expr) {
+                Some(ConstRef::TraitConst { use_, .. }) => use_.inst().visit_with(self),
+                Some(ConstRef::InherentConst(use_)) => use_.receiver_ty().visit_with(self),
+                _ => {}
+            }
+            if let Some(ValuePathRef::TypeConst(ty)) = typed.value_path_ref(expr) {
+                ty.visit_with(self);
+            }
+            if matches!(data, Expr::Path(_)) && typed.expr_binding(expr).is_some() {
+                return;
+            }
+        }
+        walk_expr(self, ctxt, expr);
+    }
+
+    fn visit_pat(
+        &mut self,
+        ctxt: &mut VisitorCtxt<'db, LazyPatSpan<'db>>,
+        pat: PatId,
+        data: &Pat<'db>,
+    ) {
+        if self.typed.body() == Some(ctxt.body()) {
+            self.typed.pat_ty(self.db, pat).visit_with(self);
+            if matches!(data, Pat::Path(..)) && self.typed.pat_binding(pat).is_some() {
+                return;
+            }
+        }
+        walk_pat(self, ctxt, pat);
+    }
+
+    fn visit_path(&mut self, ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>, path: PathId<'db>) {
+        visit_path_parameter_keys(self.db, ctxt.scope(), path, |key| {
+            self.keys.insert(key);
+        });
         walk_path(self, ctxt, path);
     }
 }

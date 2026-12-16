@@ -1578,13 +1578,22 @@ fn mentions<'db>(
                     self.visit_ty(const_ty.ty(self.db));
                     description.visit_with(self);
                 }
-                // A deferred constant, such as a loop, captures the parameters
-                // of its owner without spelling them: it may read any.
                 ConstTyData::UnEvaluated {
+                    body,
+                    ty,
+                    template_ty,
                     capture: ConstCaptureEnv::Identity(domain),
                     ..
-                } if !self.through_const_source && domain.has_formals(self.db) => {
-                    self.found = true;
+                } if !self.through_const_source => {
+                    self.visit_ty(const_ty.ty(self.db));
+                    if !self.found {
+                        self.found = domain.body_mentions_formal(
+                            self.db,
+                            *body,
+                            template_ty.or(*ty),
+                            self.ty,
+                        );
+                    }
                 }
                 _ => walk_const_ty(self, const_ty),
             }

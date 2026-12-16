@@ -3214,6 +3214,31 @@ impl<'db> ConstCaptureDomain<'db> {
         self.materialize(db).len(db) != 0
     }
 
+    pub(crate) fn body_mentions_formal(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        body: Body<'db>,
+        expected: Option<TyId<'db>>,
+        formal: TyId<'db>,
+    ) -> bool {
+        let domain = self.materialize(db);
+        let schema = domain.schema(db);
+        let Some(key) = schema.original_key(db, formal) else {
+            return false;
+        };
+        if domain.position_for(db, key).is_none() {
+            return false;
+        }
+        expected
+            .and_then(|expected| {
+                super::generic_defaults::const_body_parameter_dependencies(
+                    db, body, expected, self.owner,
+                )
+                .as_ref()
+            })
+            .is_none_or(|keys| keys.contains(&key))
+    }
+
     pub(crate) fn bind_written(
         self,
         db: &'db dyn HirAnalysisDb,
