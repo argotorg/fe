@@ -98,8 +98,9 @@ use crate::analysis::{
         diagnostics::PathResDiag,
         is_scope_visible_from,
         method_selection::{
-            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitMethodCand,
-            select_callable_value_method, select_method_candidate, select_trait_method_candidates,
+            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitFilter,
+            TraitMethodCand, select_callable_value_method, select_method_candidate,
+            select_trait_method_candidates,
         },
         resolve_name_res_with_minter, resolve_query,
     },
@@ -2263,6 +2264,10 @@ impl<'db> TyChecker<'db> {
             &canonical,
             self.env.scope(),
             self.env.assumptions(),
+            |name| {
+                self.env
+                    .record_method_lookup(callee_ty, name, TraitFilter::CallableTraits)
+            },
         ) {
             Ok(candidate) => candidate,
             Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
@@ -2333,7 +2338,7 @@ impl<'db> TyChecker<'db> {
 
     /// Whether a value of type `ty` has a field `name` that holds a callable
     /// value: a function, or a value a call `f(..)` calls.
-    fn is_callable_field(&self, ty: TyId<'db>, name: IdentId<'db>) -> bool {
+    fn is_callable_field(&mut self, ty: TyId<'db>, name: IdentId<'db>) -> bool {
         let Some(field_ty) = RecordLike::from_ty(ty).record_field_ty(self.db, name) else {
             return false;
         };
@@ -2347,6 +2352,11 @@ impl<'db> TyChecker<'db> {
                     &Canonicalized::new(self.db, field_ty),
                     self.env.scope(),
                     self.env.assumptions(),
+                    |name| self.env.record_method_lookup(
+                        field_ty,
+                        name,
+                        TraitFilter::CallableTraits
+                    ),
                 ),
                 Err(MethodSelectionError::NotFound | MethodSelectionError::ReceiverTypeMustBeKnown)
             )
@@ -4222,6 +4232,8 @@ impl<'db> TyChecker<'db> {
         // method only one type has makes the literal that type; a method both
         // have as inherent methods is typed by the signature they share. The
         // context decides the type, else the default.
+        self.env
+            .record_method_lookup(receiver_prop.ty, method_name, TraitFilter::Any);
         let mut selected_receiver_ty = receiver_prop.ty;
         let mut literal_trait = None;
         let mut args_typed = false;
@@ -4796,6 +4808,11 @@ impl<'db> TyChecker<'db> {
                     ExprProp::new(ty, true)
                 }
                 PathRes::Method(receiver_ty, candidate) => {
+                    self.env.record_method_lookup(
+                        receiver_ty,
+                        candidate.name(self.db),
+                        TraitFilter::Any,
+                    );
                     let canonical_r_ty = Canonicalized::new(self.db, receiver_ty);
                     let (method_ty, trait_inst) = match candidate {
                         MethodCandidate::InherentMethod(cand) => (
@@ -5699,6 +5716,11 @@ impl<'db> TyChecker<'db> {
         };
 
         let method_assumptions = self.env.assumptions();
+        self.env.record_method_lookup(
+            lhs_ty,
+            op.trait_method(self.db),
+            TraitFilter::Trait(trait_def),
+        );
         let mut checked_rhs_ty = None;
 
         let (method, inst) = if let Some(rhs_expr) = rhs_expr {

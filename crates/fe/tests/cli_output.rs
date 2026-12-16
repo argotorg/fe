@@ -10469,3 +10469,99 @@ impl<T, const N: usize> ConstGrowth for Key<T, N> where Key<T, { N + 1 }>: Const
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
+
+#[test]
+fn test_cli_trust_method_lookup_uses_the_inferred_receiver_and_requested_name() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_package_using_u(
+        root,
+        "d",
+        "pub struct W<const N: usize> {}
+pub trait Safe {
+    fn go(self) -> usize
+    fn clean(self) -> usize
+}
+impl Safe for W<3> {
+    fn go(self) -> usize { 3 }
+    fn clean(self) -> usize { 3 }
+}
+pub trait Noise { fn go(self) -> bool }
+impl Noise for W<{ u::peek() }> { fn go(self) -> bool { true } }
+impl W<3> {
+    pub fn read(self) -> usize { 3 }
+    pub fn plain(self) -> usize { 3 }
+}
+impl W<{ u::peek() }> { pub fn read(self) -> bool { true } }
+pub trait Other { fn clean(self) -> bool }
+impl Other for W<3> { fn clean(self) -> bool { true } }
+pub fn make<const N: usize>() -> W<N> { W<N> {} }
+pub struct Pair<const M: usize, const N: usize> {}
+impl Pair<3> { pub fn pick(self: Pair<3, 7>) -> usize { 3 } }
+pub trait Pack {}
+impl Pack for W<4> {}
+impl Pair<3> where W<{ u::peek() }>: Pack {
+    pub fn pick(self: Pair<3, 9>) -> bool { true }
+}
+",
+        true,
+    );
+
+    let mut failures = Vec::new();
+    for (name, imports, call, charged) in [
+        ("trait_other", "W, Safe, Noise", "W<3> {}.clean()", false),
+        ("trait_same", "W, Safe, Noise", "W<3> {}.go()", true),
+        ("inherent_other", "W", "W<3> {}.plain()", false),
+        ("inherent_same", "W", "W<3> {}.read()", true),
+        ("hidden_same", "W, Safe", "W<3> {}.go()", true),
+        ("explicit_receiver", "Pair", "Pair<3, 7> {}.pick()", false),
+        (
+            "inferred",
+            "W, Safe, make",
+            "let w: W<3> = make()\n    w.go()",
+            true,
+        ),
+    ] {
+        for grant in [false, true] {
+            let case = if grant {
+                format!("{name}_grant")
+            } else {
+                name.to_owned()
+            };
+            let package = root.join(&case);
+            let allow = if grant { ", allow_unsafe = true" } else { "" };
+            fs::create_dir_all(package.join("src")).expect("create method control");
+            fs::write(
+                package.join("fe.toml"),
+                format!(
+                    "[ingot]\nname = \"{case}\"\nversion = \"0.1.0\"\n[dependencies]\nd = {{ path = \"../d\"{allow} }}\n"
+                ),
+            )
+            .expect("write method control manifest");
+            fs::write(
+                package.join("src/lib.fe"),
+                format!("use d::{{{imports}}}\npub fn f() -> usize {{ {call} }}\n"),
+            )
+            .expect("write method control source");
+            let Some((out, rc)) =
+                run_fe_check_bounded_with_env(&package, 90, &[("FE_TRUST_ORACLE", "1")])
+            else {
+                failures.push(format!("{case}: check timed out"));
+                continue;
+            };
+            let denied = charged && !grant;
+            if out.matches("error[").count() != usize::from(denied)
+                || rc != i32::from(denied)
+                || out.contains("trust-oracle:")
+                || (denied
+                    && (!out.contains("error[16-0015]")
+                        || !out.lines().any(|line| line.ends_with("src/lib.fe:2:21"))
+                        || !out.contains("this implementation in `d` is compared")))
+            {
+                failures.push(format!("{case}: expected denial = {denied}\n{out}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}

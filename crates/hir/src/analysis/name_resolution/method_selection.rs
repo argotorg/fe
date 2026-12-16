@@ -1,5 +1,6 @@
 use crate::core::hir_def::{IdentId, Trait, scope_graph::ScopeId};
 use common::indexmap::{IndexMap, IndexSet};
+use common::ingot::Ingot;
 use rustc_hash::FxHashSet;
 use thin_vec::ThinVec;
 
@@ -9,15 +10,17 @@ use crate::analysis::{
         is_scope_visible_from,
         traits_in_scope::{traits_available_for_selection, visible_candidates},
     },
+    semantic::{EvidenceBuilder, graph_unsafe_ingots},
     ty::{
         canonical::{Canonical, Canonicalized, Solution},
         closure::{CallableTrait, callable_insts},
         fold::TyFoldable as _,
-        method_table::{MethodProbe, ProbedMethod, probe_method},
+        method_table::{MethodProbe, ProbedMethod, inherent_method_candidates, probe_method},
         trait_def::{ImplementorId, TraitInstId, impls_for_method},
         trait_resolution::{
             CanonicalGoalQuery, GoalSatisfiability, PredicateListId, TraitSolveCx,
-            candidates::MemberName, goal_query_has_solution, is_goal_query_satisfiable,
+            candidates::{MemberName, Pattern, candidate_charge, inherent_candidate_charge},
+            goal_query_has_solution, is_goal_query_satisfiable,
         },
         ty_def::{TyData, TyId},
         unify::UnificationTable,
@@ -128,9 +131,11 @@ pub(crate) fn select_callable_value_method<'db>(
     receiver: &Canonicalized<'db, TyId<'db>>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    mut record: impl FnMut(IdentId<'db>),
 ) -> Result<MethodCandidate<'db>, MethodSelectionError<'db>> {
-    let select = |name: &str| {
+    let mut select = |name: &str| {
         let name = IdentId::new(db, name.to_string());
+        record(name);
         select_filtered_method(
             db,
             receiver,
@@ -174,9 +179,72 @@ fn select_filtered_method<'db>(
     selector.select()
 }
 
+/// The request is retained independently of the selected method. In
+/// particular an unqualified call does not acquire a trait filter when
+/// lexical visibility breaks a tie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MethodLookup<'db> {
+    pub(crate) receiver: TyId<'db>,
+    name: IdentId<'db>,
+    filter: TraitFilter<'db>,
+}
+
+impl<'db> MethodLookup<'db> {
+    pub(crate) fn new(
+        db: &'db dyn HirAnalysisDb,
+        receiver: TyId<'db>,
+        name: IdentId<'db>,
+        filter: TraitFilter<'db>,
+    ) -> Option<Self> {
+        // A parameter lookup only uses assumptions. Specializing its body
+        // later does not turn that lookup into an implementation search.
+        (!receiver_is_ty_param_like(db, receiver)).then_some(Self {
+            receiver,
+            name,
+            filter,
+        })
+    }
+
+    pub(crate) fn charge(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        origin: Ingot<'db>,
+        body: &mut EvidenceBuilder<'db>,
+    ) {
+        let ty = self.receiver;
+        if ty.has_invalid(db)
+            || ty.base_ty(db).is_never(db)
+            || graph_unsafe_ingots(db, db.dependency_graph()).is_empty()
+        {
+            return;
+        }
+        let (trait_, member) = self.filter.request(self.name);
+        body.union(
+            db,
+            candidate_charge(
+                db,
+                Pattern::SelfTy {
+                    ty,
+                    trait_,
+                    member: Some(member),
+                },
+                origin,
+            )
+            .evidence,
+        );
+        if self.filter == TraitFilter::Any {
+            for candidate in
+                inherent_method_candidates(db, ty.ingot(db).unwrap_or(origin), ty, self.name)
+            {
+                body.union(db, inherent_candidate_charge(db, candidate, ty, origin));
+            }
+        }
+    }
+}
+
 /// The methods a selection considers.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TraitFilter<'db> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TraitFilter<'db> {
     /// Inherent methods, then the methods of every trait.
     Any,
     /// The methods of one trait.

@@ -1110,6 +1110,12 @@ fn candidate_charge_entries<'db>(
             body.union(db, evidence);
         }
     }
+    let mut lookups = FxHashSet::default();
+    for &lookup in typed_body.method_lookups() {
+        if lookups.insert(lookup) {
+            lookup.charge(db, ingot, &mut body);
+        }
+    }
     let body = body.finish(db);
     if !body.is_empty() {
         found.push((origin, body, None));

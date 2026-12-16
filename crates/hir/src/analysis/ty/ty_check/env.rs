@@ -24,6 +24,7 @@ use super::{
     TypedBody, TypedBodyTables, ValuePathRef, callable::EffectProviderSpecialization,
     const_requirements::PathRequirements, stmt::ForLoopPlan, written_type_bounds,
 };
+use crate::analysis::name_resolution::method_selection::{MethodLookup, TraitFilter};
 use crate::analysis::semantic::{PackageEvidence, SemOrigin};
 use crate::analysis::ty::pattern_ir::{
     PatternAnalysisStatus, PatternStore, ValidatedPat, ValidatedPatId,
@@ -256,6 +257,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// inference has found the arguments it supplies.
     path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
 
+    pub(super) method_lookups: Vec<MethodLookup<'db>>,
     /// Alias bounds and written associated-type projections recorded while
     /// resolving the body's paths, retained on `TypedBody` for unsafe-impl
     /// reliance checking.
@@ -310,6 +312,17 @@ pub(super) struct ClosureExpectation<'db> {
 }
 
 impl<'db> TyCheckEnv<'db> {
+    pub(super) fn record_method_lookup(
+        &mut self,
+        receiver: TyId<'db>,
+        name: IdentId<'db>,
+        filter: TraitFilter<'db>,
+    ) {
+        if let Some(lookup) = MethodLookup::new(self.db, receiver, name, filter) {
+            self.method_lookups.push(lookup);
+        }
+    }
+
     /// Records a trait goal that reliance proves, from a type the body writes
     /// or a default it applies.
     pub(super) fn record_path_goal(&mut self, goal: TraitInstId<'db>, name: Option<IdentId<'db>>) {
@@ -430,6 +443,7 @@ impl<'db> TyCheckEnv<'db> {
             for_loop_plans: SecondaryMap::new(),
             path_applications: Vec::new(),
             path_bounds: Vec::new(),
+            method_lookups: Vec::new(),
             path_trust_goals: Vec::new(),
             path_consts: Vec::new(),
             ctfe_evidence: Default::default(),
@@ -1840,6 +1854,9 @@ impl<'db> TyCheckEnv<'db> {
         self.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(self.db, &mut prober));
+        for lookup in &mut self.method_lookups {
+            lookup.receiver = lookup.receiver.fold_with(self.db, &mut prober);
+        }
         self.path_trust_goals
             .iter_mut()
             .for_each(|goal| goal.0 = goal.0.fold_with(self.db, &mut prober));
@@ -1912,6 +1929,7 @@ impl<'db> TyCheckEnv<'db> {
             expr_place,
             expr_places,
             path_applications: self.path_applications,
+            method_lookups: self.method_lookups,
             path_trust_goals: self.path_trust_goals,
             path_consts: self.path_consts,
             ctfe_evidence: self.ctfe_evidence.into_inner(),

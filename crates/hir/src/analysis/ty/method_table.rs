@@ -11,7 +11,7 @@ use super::{
     trait_lower::ImplSelfKey,
     trait_resolution::{
         PredicateListId,
-        candidates::{key_admits, self_key_of_base},
+        candidates::{InherentCandidate, MemberName, admit_inherent, key_admits, self_key_of_base},
     },
     ty_def::{TyBase, TyId},
     unify::UnificationTable,
@@ -102,60 +102,76 @@ impl<'db> TyFoldable<'db> for BoundInherentMethod<'db> {
     }
 }
 
-/// The head that a method probe asks about, as the syntax-only key of
-/// implementations (`None`: not narrowed).
-#[salsa::interned]
-#[derive(Debug)]
-pub(crate) struct MethodKey<'db> {
-    #[returns(copy)]
-    pub key: Option<ImplSelfKey<'db>>,
-}
-
-/// The syntax-only key of each inherent implementation of `ingot`, in order.
-/// It lowers no type and evaluates no constant.
+/// Index the written names before lowering any target. An explicit
+/// receiver leaves the head open, but never the method name.
 #[salsa::tracked(returns(ref))]
-fn inherent_impl_keys<'db>(
+fn inherent_method_index<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
-) -> Vec<(Impl<'db>, Option<ImplSelfKey<'db>>)> {
-    ingot
-        .all_impls(db)
-        .iter()
-        .map(|&impl_| (impl_, impl_.raw_self_key(db)))
-        .collect()
-}
-
-/// The inherent implementations of `ingot` that can be written for the head
-/// `lookup`, in order: those keyed under it and those with no key.
-fn impls_for_key<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
-    lookup: Option<ImplSelfKey<'db>>,
-) -> Vec<Impl<'db>> {
-    inherent_impl_keys(db, ingot)
-        .iter()
-        .filter(|(_, entry)| key_admits(*entry, lookup))
-        .map(|&(impl_, _)| impl_)
-        .collect()
-}
-
-/// The method table of the inherent implementations that can be written for one
-/// head. Only those are lowered: an implementation of another head cannot change
-/// what a probe of this head finds, and lowering it can evaluate constants that
-/// the probe's package never names.
-#[salsa::tracked(cycle_initial=collect_methods_cycle_initial)]
-pub(crate) fn collect_methods<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ingot: Ingot<'db>,
-    key: MethodKey<'db>,
-) -> MethodTable<'db> {
-    let lookup = key.key(db);
-    let mut collector = MethodCollector::new(db, ingot);
-
-    for (_, external) in ingot.resolved_external_ingots(db).iter() {
-        collector.collect_impls(&impls_for_key(db, *external, lookup));
+) -> FxHashMap<IdentId<'db>, Vec<(Impl<'db>, Option<ImplSelfKey<'db>>)>> {
+    let mut index = FxHashMap::default();
+    for &impl_ in ingot.all_impls(db) {
+        let key = impl_.raw_self_key(db);
+        for func in impl_.funcs(db) {
+            if let Some(name) = func.name(db).to_opt() {
+                let entries: &mut Vec<_> = index.entry(name).or_default();
+                if entries.last() != Some(&(impl_, key)) {
+                    entries.push((impl_, key));
+                }
+            }
+        }
     }
-    collector.collect_impls(&impls_for_key(db, ingot, lookup));
+    index
+}
+
+/// Selection and the charge share the receiver's search scope and order.
+pub(crate) fn inherent_method_candidates<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    receiver: TyId<'db>,
+    name: IdentId<'db>,
+) -> Vec<InherentCandidate<'db>> {
+    let Some(base) = MethodTable::extract_ty_base(receiver, db) else {
+        return vec![];
+    };
+    let lookup = self_key_of_base(db, base);
+    ingot
+        .resolved_external_ingots(db)
+        .iter()
+        .map(|(_, external)| *external)
+        .chain([ingot])
+        .flat_map(|package| {
+            inherent_method_index(db, package)
+                .get(&name)
+                .into_iter()
+                .flatten()
+        })
+        .filter(|(_, key)| key_admits(*key, lookup))
+        .filter_map(|&(impl_, _)| admit_inherent(db, impl_, receiver, MemberName::Method(name)))
+        .collect()
+}
+
+#[salsa::tracked(cycle_initial=collect_methods_cycle_initial)]
+fn collect_methods<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    receiver: Canonical<TyId<'db>>,
+    name: IdentId<'db>,
+) -> MethodTable<'db> {
+    let mut collector = MethodCollector::new(db, ingot);
+    for candidate in inherent_method_candidates(db, ingot, receiver.value(), name) {
+        let impl_ = candidate.impl_;
+        let Some(ty) = impl_.admissible_inherent_impl_ty(db) else {
+            continue;
+        };
+        for func in impl_.funcs(db) {
+            if func.name(db).to_opt() == Some(name)
+                && let Some(func) = func.as_callable(db)
+            {
+                collector.insert(ty, func);
+            }
+        }
+    }
     collector.finalize()
 }
 
@@ -163,7 +179,8 @@ fn collect_methods_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _ingot: Ingot<'db>,
-    _key: MethodKey<'db>,
+    _receiver: Canonical<TyId<'db>>,
+    _name: IdentId<'db>,
 ) -> MethodTable<'db> {
     MethodTable::new()
 }
@@ -189,14 +206,7 @@ fn probe_canonical_method<'db>(
     scope: ScopeId<'db>,
     name: IdentId<'db>,
 ) -> Vec<(CallableDef<'db>, Solution<BoundInherentMethod<'db>>)> {
-    // Only the head of the receiver decides which implementations can answer.
-    let mut scratch = UnificationTable::new(db);
-    let extracted = query.extract_identity(&mut scratch);
-    let Some(base) = MethodTable::extract_ty_base(extracted.receiver, db) else {
-        return vec![];
-    };
-    let key = MethodKey::new(db, self_key_of_base(db, base));
-    let table = collect_methods(db, ingot, key);
+    let table = collect_methods(db, ingot, Canonical::new(db, query.value().receiver), name);
     table.probe(db, query, scope, name)
 }
 
@@ -409,22 +419,6 @@ impl<'db> MethodCollector<'db> {
         Self {
             db,
             method_table: MethodTable::new(),
-        }
-    }
-
-    fn collect_impls(&mut self, impls: &[Impl<'db>]) {
-        for &impl_ in impls {
-            let Some(ty) = impl_.admissible_inherent_impl_ty(self.db) else {
-                continue;
-            };
-
-            for func in impl_.funcs(self.db) {
-                let Some(func) = func.as_callable(self.db) else {
-                    continue;
-                };
-
-                self.insert(ty, func)
-            }
         }
     }
 

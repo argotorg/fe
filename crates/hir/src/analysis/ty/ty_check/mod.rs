@@ -45,6 +45,7 @@ use crate::analysis::ty::trait_resolution::constraint::{
     PredicateSource, collect_func_decl_constraint_pairs, decl_constraint_pairs,
 };
 
+use crate::analysis::name_resolution::method_selection::MethodLookup;
 use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty};
 use crate::hir_def::{
     CallArg, CallableDef, FieldParent, GenericArgListId, IdentId, ImplTrait, ModeMarker, Trait,
@@ -2075,6 +2076,7 @@ fn typed_body_for_bodyless_func<'db>(
         expr_place: SecondaryMap::new(),
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
+        method_lookups: Vec::new(),
         path_trust_goals: Vec::new(),
 
         path_consts: Vec::new(),
@@ -2142,6 +2144,7 @@ pub struct TyChecker<'db> {
 pub(crate) struct TyCheckerSnapshot<'db> {
     table: Snapshot<InPlace<InferenceKey<'db>>>,
     deferred_len: usize,
+    lookup_len: usize,
 }
 
 enum TraitObligationOutcome<'db> {
@@ -2693,12 +2696,14 @@ impl<'db> TyChecker<'db> {
         TyCheckerSnapshot {
             table: self.table.snapshot(),
             deferred_len: self.env.deferred_len(),
+            lookup_len: self.env.method_lookups.len(),
         }
     }
 
     pub(crate) fn rollback_state(&mut self, snapshot: TyCheckerSnapshot<'db>) {
         self.table.rollback_to(snapshot.table);
         self.env.truncate_deferred_tasks(snapshot.deferred_len);
+        self.env.method_lookups.truncate(snapshot.lookup_len);
     }
 
     fn commit_state(&mut self, snapshot: TyCheckerSnapshot<'db>) {
@@ -5553,6 +5558,7 @@ mod typed_body_tables {
         /// expression or pattern whose path it is. Const requirements check
         /// them there (`check_body_requirements`).
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+        pub(super) method_lookups: Vec<MethodLookup<'db>>,
         /// Alias bounds and written associated-type projections recorded while
         /// resolving the body's paths, for unsafe-impl reliance checking.
         pub(super) path_trust_goals: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
@@ -6039,6 +6045,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         this.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(db, folder));
+        for lookup in &mut this.method_lookups {
+            lookup.receiver = lookup.receiver.fold_with(db, folder);
+        }
         this.path_trust_goals
             .iter_mut()
             .for_each(|goal| goal.0 = goal.0.fold_with(db, folder));
@@ -6111,6 +6120,10 @@ impl<'db> TypedBody<'db> {
     /// path it is.
     pub(super) fn path_applications(&self) -> &[(DynLazySpan<'db>, TyId<'db>)] {
         &self.tables.path_applications
+    }
+
+    pub(crate) fn method_lookups(&self) -> &[MethodLookup<'db>] {
+        &self.tables.method_lookups
     }
 
     pub(crate) fn path_trust_goals(&self) -> &[crate::analysis::ty::const_ty::ProjectionGoal<'db>] {
@@ -8106,6 +8119,7 @@ impl<'db> TypedBody<'db> {
             expr_place: SecondaryMap::new(),
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
+            method_lookups: Vec::new(),
             path_trust_goals: Vec::new(),
 
             path_consts: Vec::new(),

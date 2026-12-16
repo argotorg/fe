@@ -174,8 +174,8 @@ pub(crate) struct InherentCandidate<'db> {
 }
 
 /// Look up the member in syntax before reading even the deferred header.
-/// An explicit receiver can differ from the impl target. Its method probe
-/// uses the receiver as the key and must remain eligible here.
+/// A typed receiver may supply trailing arguments to a partially applied
+/// target. Both the target prefix and the actual probe key must fit.
 pub(crate) fn admit_inherent<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_: Impl<'db>,
@@ -185,18 +185,18 @@ pub(crate) fn admit_inherent<'db>(
     let explicit = match member {
         MemberName::Const(name) => {
             impl_.const_(db, name)?;
-            false
+            None
         }
         MemberName::Method(name) => {
             let func = impl_
                 .funcs(db)
                 .find(|func| func.name(db).to_opt() == Some(name))?;
-            func.params_list(db).to_opt().is_some_and(|params| {
-                params
-                    .data(db)
-                    .first()
-                    .is_some_and(|param| param.is_self_param(db) && !param.self_ty_fallback)
-            })
+            func.params_list(db)
+                .to_opt()
+                .and_then(|params| params.data(db).first())
+                .filter(|param| param.is_self_param(db) && !param.self_ty_fallback)
+                .and_then(|param| param.ty.to_opt()?.without_mode(db).to_opt())
+                .map(|ty| (func, ty))
         }
         MemberName::Callable(_) => return None,
     };
@@ -207,7 +207,24 @@ pub(crate) fn admit_inherent<'db>(
         impl_.scope(),
         assumptions,
     );
-    (explicit || spine_admits(db, target, receiver)).then_some(InherentCandidate { impl_, target })
+    if !spine_admits(db, target, receiver) {
+        return None;
+    }
+    if let Some((func, hir_ty)) = explicit
+        && !hir_ty.is_self_ty(db)
+    {
+        let key = crate::analysis::ty::ty_lower::lower_hir_ty_deferred(
+            db,
+            hir_ty,
+            func.scope(),
+            assumptions,
+        );
+        let key = key.as_capability(db).map_or(key, |(_, inner)| inner);
+        if !spine_admits(db, key, receiver) {
+            return None;
+        }
+    }
+    Some(InherentCandidate { impl_, target })
 }
 
 /// What an implementation is compared with.
