@@ -2912,7 +2912,7 @@ pub(crate) fn declared_requirement_evidence<'db>(
     item: ItemKind<'db>,
     members: Members,
 ) -> Vec<(DynLazySpan<'db>, PackageEvidence<'db>)> {
-    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item, members), None)
+    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item, members), None, None)
         .iter()
         .filter(|entry| !entry.evidence.is_empty())
         .map(|entry| (entry.span.clone(), entry.evidence))
@@ -2925,6 +2925,7 @@ pub(crate) fn member_requirements<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
     member: ItemMember,
+    requester: crate::Ingot<'db>,
     subst: Option<CompleteSubst<'db>>,
 ) -> impl Iterator<
     Item = (
@@ -2933,7 +2934,7 @@ pub(crate) fn member_requirements<'db>(
     ),
 > {
     let region = WrittenTypeRegion::new(db, item, Members::Only(member));
-    written_requirement_evidence_query(db, region, subst)
+    written_requirement_evidence_query(db, region, subst, Some(requester))
         .iter()
         .map(|entry| (entry.evidence, entry.projections.as_slice()))
 }
@@ -2951,10 +2952,15 @@ pub(crate) fn written_projection_sites<'db>(
         &'db [(TraitInstId<'db>, ProjectionName<'db>)],
     ),
 > {
-    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item, Members::All), None)
-        .iter()
-        .filter(move |entry| (!defaults_only || entry.in_default) && !entry.projections.is_empty())
-        .map(|entry| (entry.span.clone(), entry.projections.as_slice()))
+    written_requirement_evidence_query(
+        db,
+        WrittenTypeRegion::new(db, item, Members::All),
+        None,
+        None,
+    )
+    .iter()
+    .filter(move |entry| (!defaults_only || entry.in_default) && !entry.projections.is_empty())
+    .map(|entry| (entry.span.clone(), entry.projections.as_slice()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
@@ -2980,7 +2986,7 @@ struct WrittenAdts<'db> {
 }
 
 impl<'db> WrittenAdts<'db> {
-    fn direct(db: &'db dyn HirAnalysisDb, pins: Vec<TyId<'db>>) -> Self {
+    fn direct(pins: Vec<TyId<'db>>) -> Self {
         Self {
             direct_len: pins.len(),
             pins,
@@ -2994,7 +3000,7 @@ impl<'db> WrittenAdts<'db> {
         owner: GenericParamOwner<'db>,
         explicit: usize,
         args: &[TyId<'db>],
-        scope: ScopeId<'db>,
+        requester: crate::Ingot<'db>,
         member: Option<&CompleteSubst<'db>>,
     ) {
         for (index, &arg) in args.iter().enumerate().skip(explicit) {
@@ -3014,7 +3020,7 @@ impl<'db> WrittenAdts<'db> {
                     template.instantiate_identity(),
                     applied,
                     None,
-                    owner.scope().ingot(db) == scope.ingot(db),
+                    owner.scope().ingot(db) == requester,
                 );
                 self.defaults.extend(goals);
             } else {
@@ -3035,6 +3041,7 @@ impl<'db> WrittenRoots<'db> {
         db: &'db dyn HirAnalysisDb,
         index: usize,
         written: &WrittenType<'db>,
+        requester: Option<crate::Ingot<'db>>,
         member: Option<&CompleteSubst<'db>>,
     ) -> WrittenAdts<'db> {
         use crate::analysis::name_resolution::{NameResKind, resolve_type_path_definition};
@@ -3062,16 +3069,19 @@ impl<'db> WrittenRoots<'db> {
             && let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.clone())
         {
             let template = lower_type_alias(db, alias).alias_to.instantiate_identity();
-            let mut adts = WrittenAdts::direct(
+            let mut adts = WrittenAdts::direct(adt_types_in(
                 db,
-                adt_types_in(db, template, FxHashSet::default(), Some(&subst), member),
-            );
+                template,
+                FxHashSet::default(),
+                Some(&subst),
+                member,
+            ));
             adts.omitted(
                 db,
                 alias.into(),
                 path.generic_args(db).len(db),
                 args,
-                written.scope,
+                requester.unwrap_or_else(|| written.scope.ingot(db)),
                 member,
             );
             return adts;
@@ -3087,11 +3097,18 @@ impl<'db> WrittenRoots<'db> {
         {
             // Keep direct constructors separate from completed arguments.
             children.extend(&args[explicit..]);
-            let mut adts = WrittenAdts::direct(db, adt_types_in(db, ty, children, None, member));
-            adts.omitted(db, owner, explicit, args, written.scope, member);
+            let mut adts = WrittenAdts::direct(adt_types_in(db, ty, children, None, member));
+            adts.omitted(
+                db,
+                owner,
+                explicit,
+                args,
+                requester.unwrap_or_else(|| written.scope.ingot(db)),
+                member,
+            );
             return adts;
         }
-        WrittenAdts::direct(db, adt_types_in(db, ty, children, None, member))
+        WrittenAdts::direct(adt_types_in(db, ty, children, None, member))
     }
 }
 
@@ -3102,6 +3119,8 @@ fn written_requirement_evidence_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
     subst: Option<CompleteSubst<'db>>,
+    // Ownership depends on who reads the member. Candidate visibility stays lexical.
+    requester: Option<crate::Ingot<'db>>,
 ) -> Vec<WrittenEvidence<'db>> {
     let mut roots = WrittenRoots::default();
     let mut projected_at = FxHashMap::default();
@@ -3112,7 +3131,7 @@ fn written_requirement_evidence_query<'db>(
             continue;
         };
         let origin = || written.scope.ingot(db);
-        let adts = roots.adts(db, index, written, subst.as_ref());
+        let adts = roots.adts(db, index, written, requester, subst.as_ref());
         let apply = |goal| match &subst {
             Some(subst) => substitute_complete(db, goal, subst).unwrap_or(goal),
             None => goal,
@@ -3148,7 +3167,8 @@ fn written_requirement_evidence_query<'db>(
         let goals = projected
             .iter()
             .filter_map(|&(goal, name)| {
-                (!default_owns_projection(db, origin(), goal, name)).then_some(goal)
+                (!default_owns_projection(db, requester.unwrap_or_else(origin), goal, name))
+                    .then_some(goal)
             })
             .chain(written.requirements.bounds.iter().copied().map(apply))
             .chain(bounds)
@@ -3210,6 +3230,7 @@ fn written_requirement_evidence_cycle_initial<'db>(
     _: salsa::Id,
     _region: WrittenTypeRegion<'db>,
     _subst: Option<CompleteSubst<'db>>,
+    _requester: Option<crate::Ingot<'db>>,
 ) -> Vec<WrittenEvidence<'db>> {
     Vec::new()
 }

@@ -2145,7 +2145,8 @@ fn read_assoc_ty<'db>(
         return;
     }
     let subst = CompleteSubst::for_owner(db, owner, args.to_vec()).ok();
-    for (evidence, nested) in member_requirements(db, item, member, subst) {
+    for (evidence, nested) in member_requirements(db, item, member, solve_cx.origin_ingot(), subst)
+    {
         found.evidence.push((evidence, source));
         for &(goal, mut nested_name) in nested {
             nested_name.source = name.source.or(nested_name.source);

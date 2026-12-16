@@ -13716,3 +13716,56 @@ pub struct D<T = Bounded<S>> {}",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_uses_the_requesting_package_for_defaults_in_a_selected_member() {
+    check_written_trust_sites(
+        "pub trait Inner<const N: usize> {}
+pub struct S {}
+impl Inner<{ u::peek() }> for S {}
+pub struct Bounded<T: Inner<4>> {}
+pub type A<T = Bounded<S>> = T
+pub struct D<T = Bounded<S>> {}
+pub trait Project { type Out }
+impl Project for S { type Out = D }
+pub trait AliasProject { type Out }
+impl AliasProject for S { type Out = A }
+pub trait Override { type Out }
+impl Override for S { type Out = D<u8> }",
+        &[
+            (
+                "foreign",
+                "pub type A = <d::S as d::Project>::Out",
+                &["1:14"],
+            ),
+            (
+                "twice",
+                "pub type A = <d::S as d::Project>::Out\npub type B = <d::S as d::Project>::Out",
+                &["1:14", "2:14"],
+            ),
+            (
+                "alias",
+                "pub type A = <d::S as d::AliasProject>::Out",
+                &["1:14"],
+            ),
+            ("override", "pub type A = <d::S as d::Override>::Out", &[]),
+            (
+                "local",
+                "pub struct D<T = d::Bounded<d::S>> {}
+pub trait Project { type Out }
+pub struct S {}
+impl Project for S { type Out = D }
+pub type A = <S as Project>::Out",
+                &["1:18"],
+            ),
+            (
+                "local_member",
+                "pub trait Project { type Out }
+pub struct S {}
+impl Project for S { type Out = d::D }
+pub type A = <S as Project>::Out",
+                &["3:33", "4:14"],
+            ),
+        ],
+    );
+}
