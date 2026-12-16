@@ -29,8 +29,8 @@ use crate::{
             adt_def::AdtRef,
             canonical::Canonical,
             const_ty::{
-                ConstCaptureEnv, ConstTyData, ConstTyId, type_constants_evidence,
-                written_body_closed_parts_evidence,
+                ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId,
+                type_constants_evidence, written_body_closed_parts_evidence,
             },
             corelib::resolve_core_trait,
             fold::{TyFoldable, TyFolder},
@@ -39,11 +39,11 @@ use crate::{
                 ImplementorId, ImplementorOrigin, TraitInstId, impls_for_trait_def,
                 impls_for_trait_in_ingots, raw_impls_for_self,
             },
-            trait_lower::ImplSelfKey,
+            trait_lower::{ImplSelfKey, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty},
             trait_resolution::constraint::collect_candidate_constraints,
             ty_check::where_predicate_bodies,
             ty_def::{PrimTy, TyBase, TyData, TyId},
-            unify::UnificationTable,
+            unify::{UnificationStore, UnificationTableBase},
             visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_sem_const, walk_ty},
         },
     },
@@ -270,8 +270,28 @@ impl<'db> Candidate<'db> {
         self.implementor
     }
 
+    /// Complete only the requested binding on the already admitted header.
+    /// The clause retains the original candidate for the selected identity.
+    pub(crate) fn with_binding(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        name: IdentId<'db>,
+        mode: ConstBodyLowering,
+    ) -> Option<Self> {
+        let implementor = match mode {
+            ConstBodyLowering::Deferred => {
+                complete_candidate_impl_assoc_ty(db, self.implementor, name)
+            }
+            ConstBodyLowering::Eager => complete_impl_assoc_ty(db, self.implementor, name),
+        }?;
+        Some(Self { implementor })
+    }
+
     /// The header with fresh inference variables for its parameters, in `table`.
-    pub(crate) fn instantiate(self, table: &mut UnificationTable<'db>) -> ImplementorId<'db> {
+    pub(crate) fn instantiate<U: UnificationStore<'db>>(
+        self,
+        table: &mut UnificationTableBase<'db, U>,
+    ) -> ImplementorId<'db> {
         table.instantiate_with_fresh_vars(self.implementor)
     }
 }
@@ -422,16 +442,21 @@ pub(crate) fn pin_candidates<'db>(
 
 /// A declaration cannot conflict with itself, including when its checked
 /// associated types differ from those on the deferred header.
-pub(crate) fn overlap_headers<'db>(
+pub(crate) fn overlap_candidates<'db>(
     db: &'db dyn HirAnalysisDb,
     current: ImplementorId<'db>,
-) -> impl Iterator<Item = ImplementorId<'db>> + 'db {
+) -> impl Iterator<Item = (Candidate<'db>, Candidate<'db>)> + 'db {
     let own = current.hir_impl_trait(db);
     let ingot = own.top_mod(db).ingot(db);
     impls_for_trait_def(db, ingot, current.trait_(db).def(db))
         .iter()
         .copied()
         .filter(move |other| other.hir_impl_trait(db) != own)
+        .filter_map(move |other| {
+            let current = admit(db, &Pattern::Overlap(other), current)?;
+            let other = admit(db, &Pattern::Overlap(current.implementor()), other)?;
+            Some((other, current))
+        })
 }
 
 /// Drop covers the whole ADT, regardless of the instantiation being dropped.

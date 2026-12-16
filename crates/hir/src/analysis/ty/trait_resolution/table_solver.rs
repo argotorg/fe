@@ -17,7 +17,7 @@ use tablesolve::{
     solve_with_options,
 };
 
-use super::candidates::goal_candidates;
+use super::candidates::{Candidate, goal_candidates};
 use super::{
     CanonicalSolverGoal, EitherNormalizeAnswer, EitherSide, GoalSatisfiability, NormalizeAnswer,
     NormalizeQuery, NormalizeSource, PredicateListId, ProjectionStep, SolverGoal,
@@ -32,7 +32,7 @@ use crate::analysis::{
         closure::{CallableTrait, CallableValue, callable_implementor, callable_out_ty, out_ident},
         const_expr::ConstExpr,
         const_ty::{
-            ConstTyData, ConstTyId, abstract_const_ty_from_assoc_const_use,
+            ConstBodyLowering, ConstTyData, ConstTyId, abstract_const_ty_from_assoc_const_use,
             const_ty_or_abstract_from_assoc_const_use,
         },
         fold::{TyFoldable, TyFolder},
@@ -40,7 +40,6 @@ use crate::analysis::{
         shape::Shape,
         sol_codec::{sol_codec_elem, sol_codec_implementor},
         trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId, TraitRefId},
-        trait_lower::{complete_candidate_impl_assoc_ty, complete_impl_assoc_ty},
         ty_def::{
             AssocTy, BorrowKind, ClosureTy, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId,
             TyParam, collect_variables,
@@ -907,7 +906,7 @@ pub(crate) enum TargetSolutionMatch {
 #[derive(Clone, Copy)]
 enum Clause<'db> {
     NormalizeGoalProjection(AssocTy<'db>),
-    Implementor(ImplementorId<'db>),
+    Implementor(Candidate<'db>),
     Assumption(usize),
     /// The builtin implementation of the callable value, a closure or a
     /// function item, that is the goal's self type (`ty::closure`), built
@@ -923,7 +922,7 @@ enum Clause<'db> {
     NormalizeInner(AssocTy<'db>),
     NormalizeAssumption(usize),
     NormalizeCallable,
-    NormalizeImpl(ImplementorId<'db>, bool),
+    NormalizeImpl(Candidate<'db>, bool),
     NormalizeEitherSide(EitherSide),
 }
 
@@ -2631,8 +2630,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 let goal_is_mut = structural_goal.is_mut(self.db);
                 clauses.extend(
                     goal_candidates(self.db, self.origin_ingot, structural_goal, false)
-                        .map(|candidate| candidate.implementor())
-                        .filter(|impl_| !goal_is_mut || impl_.gives_mut(self.db))
+                        .filter(|candidate| {
+                            !goal_is_mut || candidate.implementor().gives_mut(self.db)
+                        })
                         .map(Clause::Implementor),
                 );
                 if callable_implementor(self.db, structural_goal).is_some() {
@@ -2734,9 +2734,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     let has_non_impl_clauses = !clauses.is_empty();
                     let trait_inst = structural_trait_ref.as_predicate(self.db);
                     let matching_impls: Vec<_> =
-                        goal_candidates(self.db, self.origin_ingot, trait_inst, false)
-                            .map(|candidate| candidate.implementor())
-                            .collect();
+                        goal_candidates(self.db, self.origin_ingot, trait_inst, false).collect();
                     let sole_impl_candidate = matching_impls.len() == 1 && !has_non_impl_clauses;
                     clauses.extend(
                         matching_impls
@@ -2832,12 +2830,17 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             .assoc_type_bindings(self.db)
                             .keys()
                             .try_fold(selected_impl, |implementor, binding| {
-                                complete_candidate_impl_assoc_ty(self.db, implementor, binding.name)
+                                implementor.with_binding(
+                                    self.db,
+                                    binding.name,
+                                    ConstBodyLowering::Deferred,
+                                )
                             })
                         else {
                             return Ok(Transition::Reject);
                         };
-                        let candidate = table.instantiate_with_fresh_vars(candidate);
+                        let selected_impl = selected_impl.implementor();
+                        let candidate = candidate.instantiate(&mut table);
                         let candidate_inst = materialize_goal_assoc_bindings(
                             self.db,
                             candidate.trait_inst(self.db),
@@ -3053,10 +3056,13 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         }
                     }
                     Clause::NormalizeImpl(selected_impl, sole_impl_candidate) => {
-                        if let Some(candidate) =
-                            complete_impl_assoc_ty(self.db, selected_impl, query.name)
-                        {
-                            let candidate = table.instantiate_with_fresh_vars(candidate);
+                        if let Some(candidate) = selected_impl.with_binding(
+                            self.db,
+                            query.name,
+                            ConstBodyLowering::Eager,
+                        ) {
+                            let selected_impl = selected_impl.implementor();
+                            let candidate = candidate.instantiate(&mut table);
                             if let Some(assoc_ty) = candidate.assoc_ty(self.db, query.name) {
                                 let candidate_inst =
                                     structural_normalize_trait_inst_preserving_validity(

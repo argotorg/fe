@@ -31,7 +31,7 @@ use super::{
     trait_lower::collect_implementor_methods,
     trait_resolution::{
         TraitSolveCx,
-        candidates::{MemberName, Pattern, admit},
+        candidates::{Candidate, MemberName, Pattern, admit},
         constraint::collect_candidate_constraints,
         is_goal_satisfiable, normalize_trait_inst_preserving_validity,
     },
@@ -685,24 +685,25 @@ fn impls_matching<'db>(
                 return false;
             };
             let snapshot = table.snapshot();
-            let inst = candidate.instantiate(table);
-            let matches = header_unifies(db, table, inst, ty) && applies(table, inst);
+            let matches =
+                header_unifies(db, table, candidate, ty).is_some_and(|inst| applies(table, inst));
             table.rollback_to(snapshot);
             matches
         })
         .collect()
 }
 
-/// Unifies the header of `inst`, an instantiated implementor, with `ty`.
+/// Instantiate the admitted header and return it if it unifies with `ty`.
 fn header_unifies<'db>(
     db: &'db dyn HirAnalysisDb,
     table: &mut UnificationTable<'db>,
-    inst: ImplementorId<'db>,
+    candidate: Candidate<'db>,
     ty: TyId<'db>,
-) -> bool {
+) -> Option<ImplementorId<'db>> {
+    let inst = candidate.instantiate(table);
     let impl_ty = table.instantiate_to_term(inst.self_ty(db));
     let ty = table.instantiate_to_term(ty);
-    table.unify(impl_ty, ty).is_ok()
+    table.unify(impl_ty, ty).is_ok().then_some(inst)
 }
 
 /// Returns all implementors for the given `ty`.
@@ -1160,17 +1161,9 @@ impl<'db> ImplementorId<'db> {
 /// - then check that the merged constraints are satisfiable.
 pub(crate) fn does_impl_trait_conflict<'db>(
     db: &'db dyn HirAnalysisDb,
-    a: ImplementorId<'db>,
-    b: ImplementorId<'db>,
+    a: Candidate<'db>,
+    b: Candidate<'db>,
 ) -> bool {
-    // Implementations whose headers cannot fit do not overlap, whatever the
-    // constants they compute.
-    let Some(b) = admit(db, &Pattern::Overlap(a), b) else {
-        return false;
-    };
-    let Some(a) = admit(db, &Pattern::Overlap(b.implementor()), a) else {
-        return false;
-    };
     let mut table = UnificationTable::new(db);
     let a = a.instantiate(&mut table);
     let b = b.instantiate(&mut table);

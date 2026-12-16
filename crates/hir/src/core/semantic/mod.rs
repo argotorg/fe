@@ -102,7 +102,7 @@ use crate::analysis::ty::trait_lower::{
     TraitRefLowerError, assoc_ty_mismatch_expected_kind, collect_implementor_methods,
     collect_trait_impls, lower_impl_trait, lower_trait_ref, lower_trait_ref_deferred,
 };
-use crate::analysis::ty::trait_resolution::candidates::overlap_headers;
+use crate::analysis::ty::trait_resolution::candidates::overlap_candidates;
 use crate::analysis::ty::trait_resolution::constraint::{
     collect_candidate_constraints, collect_constraints, collect_func_decl_constraints,
     collect_func_def_constraints,
@@ -4670,9 +4670,9 @@ impl<'db> ImplTrait<'db> {
             ImplementorId::new(db, trait_inst, params, types, ImplementorOrigin::Hir(self));
 
         // Conflict check
-        for cand_view in overlap_headers(db, implementor) {
-            let cand_impl_trait = cand_view.hir_impl_trait(db);
-            if does_impl_trait_conflict(db, cand_view, implementor)
+        for (other, current) in overlap_candidates(db, implementor) {
+            let cand_impl_trait = other.implementor().hir_impl_trait(db);
+            if does_impl_trait_conflict(db, other, current)
                 && !Self::impl_trait_conflict_is_sealed_marker_disjoint(db, cand_impl_trait, self)
             {
                 return Err(ImplTraitLowerError::Conflict {
