@@ -1,0 +1,110 @@
+// A dynamic field whose decoder keeps the default `PRECHECK_DYNAMIC_HEAD`
+// decodes through its own `decode_from_bounded`, in a recv message and in a
+// tuple. `Capped` only enforces its cap there, so a value over the cap
+// reverts only when that path runs.
+use core::abi::{Abi, AbiDecoder, AbiFrame, AbiSize, ByteInput, Decode, Encode, checked_frame_end, load_word, store_word}
+use core::ptr::{self, MemBuffer}
+use std::abi::{Sol, decode_input}
+use std::evm::{Call, Evm}
+
+const CAP: u256 = 100
+
+pub struct Capped { value: u256 }
+impl Copy for Capped {}
+impl AbiSize for Capped {
+    const HEAD_SIZE: u256 = 32
+    const IS_DYNAMIC: bool = true
+
+    fn payload_size(self) -> u256 {
+        32
+    }
+}
+impl<A: Abi> Decode<A> for Capped {
+    fn decode_payload<D: AbiDecoder<A>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {
+        Self { value: d.read_word(input) }
+    }
+
+    fn decode_from_bounded<I: ByteInput>(_ input: I, _ pos: u256, _ input_len: u256) -> Self {
+        checked_frame_end<A>(pos, Self::HEAD_SIZE, input_len)
+        let value = input.word_at(pos)
+        if value > CAP {
+            A::decode_error()
+        }
+        Self { value }
+    }
+}
+impl<A: Abi> Encode<A> for Capped {
+    fn encode(self, _ out: AbiFrame) {
+        out.store_word(at: 0, value: self.value)
+    }
+}
+
+msg CappedMsg {
+    #[selector = 0x11223344]
+    Check { x: u256, c: Capped } -> u256,
+}
+pub contract CappedProbe {
+    recv CappedMsg {
+        Check { x, c } -> u256 {
+            x + c.value
+        }
+    }
+}
+
+fn check_recv(_ value: u256, _ valid: bool) uses (evm: mut Evm) {
+    let receiver = evm.create2<CappedProbe>(value: Wei::zero(), args: (), salt: 0)
+    assert!(receiver.word() != 0)
+    let data = MemBuffer::new(100)
+    unsafe {
+        store_word(ptr: data.ptr(), value: (0x11223344 as u256) << 224)
+        store_word(ptr: ptr::offset_bytes(data.ptr(), 4), value: 7)
+        store_word(ptr: ptr::offset_bytes(data.ptr(), 36), value: 64)
+        store_word(ptr: ptr::offset_bytes(data.ptr(), 68), value: value)
+    }
+    var ret = MemBuffer::new(32)
+    let outcome = evm.raw_call(
+        addr: receiver,
+        gas: 1000000,
+        value: Wei::zero(),
+        args: data.span(),
+        ret: mut ret,
+    )
+    assert!(outcome.success() == valid)
+    if valid {
+        assert!(outcome.returndata_len() == 32)
+        unsafe { assert!(load_word(ret.ptr()) == 7 + value) }
+    } else {
+        assert!(outcome.returndata_len() == 0)
+    }
+}
+
+/// `(7, Capped { value })` as a Solidity parameter list.
+fn tuple_input(_ value: u256) -> MemBuffer {
+    var input = MemBuffer::new(96)
+    input.write_word(offset: 0, value: 7)
+    input.write_word(offset: 32, value: 64)
+    input.write_word(offset: 64, value: value)
+    input
+}
+
+#[test]
+fn recv_field_accepts_value_at_cap() uses (evm: mut Evm) {
+    check_recv(CAP, true)
+}
+
+#[test]
+fn recv_field_runs_custom_bounded_decoder() uses (evm: mut Evm) {
+    check_recv(CAP + 1, false)
+}
+
+#[test]
+fn tuple_field_accepts_value_at_cap() {
+    let (x, c): (u256, Capped) = decode_input(tuple_input(CAP).span())
+    assert!(x == 7)
+    assert!(c.value == CAP)
+}
+
+#[test(should_revert)]
+fn tuple_field_runs_custom_bounded_decoder() {
+    let _: (u256, Capped) = decode_input(tuple_input(CAP + 1).span())
+}

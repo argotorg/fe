@@ -617,9 +617,8 @@ pub fn recv_arm_return_value_key<'db>(
     trait_method_callee_key(db, scope, inst, "return_value", &[abi, ret_ty]).map(Some)
 }
 
-/// The `core::contracts::decode_runtime_args` a contract's recv `arm`
-/// decodes its message's fields with, which runs the message's
-/// `Decode::decode_payload`; `None` for an arm without arguments.
+/// Ordinary receivers use the message's Decode impl. A receiver with a
+/// projection first obtains a checked input, then decodes fields in wire order.
 pub fn recv_arm_decode_args_key<'db>(
     db: &'db dyn HirAnalysisDb,
     arm: RecvArmView<'db>,
@@ -630,22 +629,68 @@ pub fn recv_arm_decode_args_key<'db>(
     if args == TyId::unit(db) {
         return Ok(None);
     }
-    let path = "core::contracts::decode_runtime_args";
+    let path = if arm.borrows_fields(db) {
+        "core::contracts::runtime_input"
+    } else {
+        "core::contracts::decode_runtime_args"
+    };
+    recv_helper(db, scope, path, &[recv_arm_host_ty(db, arm)?, abi, args]).map(Some)
+}
+
+pub struct RecvFieldDecoder<'db> {
+    pub decode: SemanticInstanceKey<'db>,
+    pub advance: Option<SemanticInstanceKey<'db>>,
+}
+
+pub fn recv_arm_field_decoders<'db>(
+    db: &'db dyn HirAnalysisDb,
+    arm: RecvArmView<'db>,
+) -> Result<Vec<RecvFieldDecoder<'db>>, GeneratedCallError<'db>> {
+    if !arm.borrows_fields(db) {
+        return Ok(Vec::new());
+    }
+    let scope = arm.contract(db).scope();
+    let abi = lib_ty(db, scope, "std::abi::Sol")?;
+    let input = arm
+        .input_ty(db)
+        .ok_or(GeneratedCallError::MissingItem("ContractHost::Input"))?;
+    let fields = arm.variant_ty(db).field_types(db);
+    let mut views = vec![false; fields.len()];
+    for arg in arm.arg_bindings(db) {
+        views[arg.tuple_index as usize] = arg.borrowed;
+    }
+    fields
+        .iter()
+        .enumerate()
+        .map(|(index, &ty)| {
+            let path = if views[index] {
+                "core::contracts::runtime_view"
+            } else {
+                "core::contracts::runtime_field"
+            };
+            let decode = recv_helper(db, scope, path, &[abi, input, ty])?;
+            let advance = (index + 1 < fields.len())
+                .then(|| recv_helper(db, scope, "core::contracts::runtime_next_field", &[ty]))
+                .transpose()?;
+            Ok(RecvFieldDecoder { decode, advance })
+        })
+        .collect()
+}
+
+fn recv_helper<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    path: &'static str,
+    args: &[TyId<'db>],
+) -> Result<SemanticInstanceKey<'db>, GeneratedCallError<'db>> {
     let func =
         resolve_lib_func_path(db, scope, path).ok_or(GeneratedCallError::MissingItem(path))?;
-    generated_callee_key(
-        db,
-        scope,
-        PredicateListId::empty_list(db),
-        func,
-        None,
-        &[recv_arm_host_ty(db, arm)?, abi, args],
+    generated_callee_key(db, scope, PredicateListId::empty_list(db), func, None, args).map_err(
+        |error| GeneratedCallError::Callee {
+            func,
+            error: Box::new(error),
+        },
     )
-    .map(Some)
-    .map_err(|error| GeneratedCallError::Callee {
-        func,
-        error: Box::new(error),
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

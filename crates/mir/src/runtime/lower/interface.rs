@@ -18,7 +18,7 @@ use super::{
     classify::{
         RuntimeVisibleBindingPlan, desired_runtime_param_plan, owner_effect_binding_boundary,
     },
-    type_info::{RuntimeTypeEnv, top_level_class_for_ty_in_env},
+    type_info::{RuntimeTypeEnv, runtime_zero_sized_transport_ty, top_level_class_for_ty_in_env},
 };
 
 pub(crate) fn runtime_param_locals<'db>(
@@ -94,6 +94,15 @@ pub fn runtime_param_accesses<'db>(
                 ..
             }
             | LocalBinding::EffectParam { is_mut: true, .. } => Some(BorrowAccess::ReadWrite),
+            binding @ LocalBinding::Local { .. }
+                if semantic
+                    .key(db)
+                    .typed_body(db)
+                    .binding_access(binding)
+                    .is_some() =>
+            {
+                Some(BorrowAccess::ReadOnly)
+            }
             LocalBinding::Param {
                 mode: FuncParamMode::Own,
                 ..
@@ -158,6 +167,13 @@ pub(crate) fn runtime_visible_binding_plans<'db>(
                 continue;
             };
             let ty = semantic.binding_ty(db, binding);
+            // An access to a zero-sized view has a projection session but
+            // no runtime argument, just like an ordinary projection result.
+            if arg_binding.borrowed
+                && runtime_zero_sized_transport_ty(db, ty, env.scope, env.assumptions)
+            {
+                continue;
+            }
             let plan = top_level_class_for_ty_in_env(db, env, ty, AddressSpace::Memory)
                 .map(RuntimeBoundarySpec::ExactTransport)
                 .map(RuntimeParamPlan::Boundary)

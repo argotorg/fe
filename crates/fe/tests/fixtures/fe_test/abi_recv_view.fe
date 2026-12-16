@@ -1,0 +1,136 @@
+use core::abi::{Abi, ByteSource, DecodeView}
+use std::abi::{Bytes, CalldataBytesView, Sol, sol}
+use std::evm::{Call, CallData, Evm}
+
+msg Checks {
+    #[selector = sol("verify(bytes,uint256,bytes,bytes)")]
+    Verify { key: Bytes, tag: u256, message: Bytes, signature: Bytes } -> u256,
+    #[selector = sol("echo(bytes)")]
+    Echo { data: Bytes } -> Bytes,
+}
+
+fn first(_ data: CalldataBytesView) -> u256 {
+    data.byte_at(0) as u256
+}
+
+pub contract Reader {
+    recv Checks {
+        Verify { signature: ref sig, ref key, message, tag } -> u256 {
+            let part = sig.slice(offset: 1, len: 1)
+            tag + first(key) + first(part) + message.len() as u256
+        }
+        Echo { ref data } -> Bytes { data.to_owned() }
+    }
+}
+
+#[test]
+fn test_borrowed_and_owned_fields() uses (evm: mut Evm) {
+    let reader = evm.create2<Reader>(value: Wei::zero(), args: (), salt: 0)
+    let result: u256 = evm.call(
+        addr: reader,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: Checks::Verify {
+            key: Bytes::from_word_prefix(word: 3 << 248, len: 1),
+            tag: 10,
+            message: Bytes::zeroed(7),
+            signature: Bytes::from_word_prefix(word: 5 << 240, len: 2),
+        },
+    )
+    assert!(result == 25)
+    let echoed: Bytes = evm.call(
+        addr: reader,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: Checks::Echo { data: Bytes::from_word_prefix(word: 9 << 248, len: 1) },
+    )
+    assert!(echoed.len() == 1)
+    assert!(echoed.byte_at(0) == 9)
+}
+
+// A user-defined static field spans two head words before a dynamic field.
+#[abi]
+pub struct Pair {
+    pub left: bool,
+    pub right: u256,
+}
+
+#[view]
+pub struct PairView {
+    input: CallData,
+    start: u256,
+}
+
+impl DecodeView<Sol, CallData> for Pair {
+    type View = PairView
+
+    fn decode_view_from_prechecked_head(
+        _ input: CallData,
+        _ pos: u256,
+        _ input_len: u256,
+    ) -> ref Self::View {
+        if input.word_at(pos) > 1 {
+            Sol::decode_error()
+        }
+        let pair = PairView { input, start: pos }
+        ref pair
+    }
+}
+
+// The projection must close even when its view has no runtime payload.
+#[abi]
+pub struct Marker { pub flag: bool }
+
+#[view]
+pub struct Checked {}
+
+impl DecodeView<Sol, CallData> for Marker {
+    type View = Checked
+
+    fn decode_view_from_prechecked_head(
+        _ input: CallData,
+        _ pos: u256,
+        _ input_len: u256,
+    ) -> ref Checked {
+        let flag = input.word_at(pos)
+        if flag > 1 { Sol::decode_error() }
+        let checked = Checked {}
+        if flag == 0 {
+            yield ref checked
+        } else {
+            let owner = Bytes::zeroed(1)
+            yield ref checked
+            // Deliberately fail on resume so a skipped cleanup is observable.
+            assert!(owner.byte_at(0) as u256 == flag)
+        }
+    }
+}
+
+msg Pairs {
+    #[selector = 0x12345678]
+    Read { pair: Pair, marker: Marker, data: Bytes } -> u256,
+}
+
+pub contract Custom {
+    recv Pairs {
+        Read { ref data, ref marker, ref pair } -> u256 {
+            pair.input.word_at(pair.start + 32) + data.len() as u256
+        }
+    }
+}
+
+#[test]
+fn test_custom_projection() uses (evm: mut Evm) {
+    let reader = evm.create2<Custom>(value: Wei::zero(), args: (), salt: 0)
+    let result: u256 = evm.call(
+        addr: reader,
+        gas: 1000000,
+        value: Wei::zero(),
+        message: Pairs::Read {
+            pair: Pair { left: true, right: 234 },
+            marker: Marker { flag: false },
+            data: Bytes::zeroed(7),
+        },
+    )
+    assert!(result == 241)
+}

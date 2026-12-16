@@ -2,6 +2,9 @@
 pub use core::abi::{Bytes, BytesView, DynString}
 pub use core::ptr::MemSpan
 
+/// A borrowed Solidity `bytes` argument in a contract receiver.
+pub type CalldataBytesView = core::abi::BytesRef<super::evm::CallData>
+
 /// UTF-8 text stored as Solidity ABI `string`.
 pub type Text = DynString
 

@@ -222,6 +222,12 @@ pub trait Decode<A: Abi>: AbiSize {
     /// Custom codecs keep the element-by-element path by default.
     const IS_CANONICAL_WORD: bool = false
 
+    /// Checking `HEAD_SIZE` bytes at a dynamic tail and then calling
+    /// `decode_from_prechecked_head` must be equivalent to calling
+    /// `decode_from_bounded`. Custom decoders retain their own bounds
+    /// checks unless they opt in.
+    const PRECHECK_DYNAMIC_HEAD: bool = false
+
     fn decode_payload<D: AbiDecoder<A>, I: ByteInput>(_ d: mut D, _ input: I) -> Self
 
     /// Decode from a raw ABI payload position. Callers that use this path are
@@ -475,12 +481,23 @@ pub fn decode_msg_field_from<A: Abi, T, I>(_ input: I, base: u256, head_pos: u25
 /// Static fields can decode directly from the head position. Dynamic fields use
 /// `input_len` to validate their tail before entering that tail's decode path.
 #[inline(always)]
+#[arithmetic(unchecked)]
 pub fn decode_field_from_prechecked_head<A: Abi, T, I>(_ input: I, base: u256, head_pos: u256, input_len: u256) -> T
     where T: Decode<A> + AbiSize,
           I: ByteInput
 {
     if T::IS_DYNAMIC {
         let tail_rel = input.word_at(head_pos)
+        if T::PRECHECK_DYNAMIC_HEAD {
+            // Reserve space for the tail head before adding its offset.
+            // Even direct callers supplying an inconsistent parent frame
+            // must not be able to wrap the tail position.
+            let end = base + T::HEAD_SIZE
+            if end < base || end > input_len || tail_rel > input_len - end {
+                A::decode_error()
+            }
+            return T::decode_from_prechecked_head(input, base + tail_rel, input_len)
+        }
         let tail_at = checked_tail<A>(base, tail_rel)
         return T::decode_from_bounded(input, tail_at, input_len)
     }
@@ -616,12 +633,16 @@ fn round_up_words(_ len: u256) -> u256 {
 /// not fit it, and allocate the rest without the allocator's bound.
 const MAX_PAYLOAD_LEN: u256 = ptr::MAX_ALLOCATION as u256 - 31
 
+// The caller has checked `pos + 32 <= input_len`, and `data_len` is bounded
+// before the `+ 63`, so no valid call wraps. A caller passing a bound larger
+// than the input stays memory safe: `copy_to_memory_unchecked` must be safe
+// for any source range.
+#[arithmetic(unchecked)]
 #[inline(always)]
 fn checked_dynamic_payload_after_head<A: Abi, I: ByteInput>(_ input: I, _ pos: u256, _ input_len: u256) -> (u256, u256) {
     let data_len = input.word_at(pos)
-    // The caller has already validated the length word. Require the actual
-    // bytes, few enough that they and the length word, rounded up to a word,
-    // fit `MAX_PAYLOAD_LEN`.
+    // Require the actual bytes, few enough that they and the length word,
+    // rounded up to a word, fit `MAX_PAYLOAD_LEN`.
     if data_len > input_len - (pos + 32) || data_len > MAX_PAYLOAD_LEN - 32 {
         A::decode_error()
     }
@@ -695,16 +716,20 @@ pub unsafe fn copy_payload<A: Abi, I: ByteInput>(_ input: I, _ pos: u256, actual
     (data, size)
 }
 
-fn copy_dynamic_payload_from_with_input_len<A: Abi, I: ByteInput>(_ input: I, _ pos: u256, _ input_len: u256) -> (*u8, u256, u256) {
-    let payload: (u256, u256) = checked_dynamic_payload_with_input_len<A, I>(input, pos, input_len)
-    let data_len = payload.0
-    let payload_size = payload.1
+/// A fresh tail holding the `bytes`/`string` payload at `pos`, with its byte
+/// length and size. The caller must have checked `pos + 32 <= input_len`.
+/// Shared, not inlined, so each dynamic field does not copy the code.
+fn copy_dynamic_payload_after_head<A: Abi, I: ByteInput>(_ input: I, _ pos: u256, _ input_len: u256) -> (*u8, u256, u256) {
+    let payload: (u256, u256) = checked_dynamic_payload_after_head<A, I>(input, pos, input_len)
     // A checked payload fits `MAX_PAYLOAD_LEN`.
-    let data_ptr = unsafe { ptr::alloc_bytes_unchecked(word_to_usize(payload_size)) }
+    let data_ptr = unsafe { ptr::alloc_bytes_unchecked(word_to_usize(payload.1)) }
+    unsafe { copy_dynamic_bytes(input, pos, data_ptr, payload.0, payload.1) }
+    (data_ptr, payload.0, payload.1)
+}
 
-    unsafe { copy_dynamic_bytes(input, pos, data_ptr, data_len, payload_size) }
-
-    (data_ptr, data_len, payload_size)
+fn copy_dynamic_payload_from_with_input_len<A: Abi, I: ByteInput>(_ input: I, _ pos: u256, _ input_len: u256) -> (*u8, u256, u256) {
+    checked_frame_end<A>(pos, 32, input_len)
+    copy_dynamic_payload_after_head<A, I>(input, pos, input_len)
 }
 
 // Fe strings are currently represented as a single packed word. This limits the
@@ -750,6 +775,69 @@ fn decode_string_payload_after_head<A: Abi, I: ByteInput, const N: usize>(_ inpu
     }
 
     packed as String<N>
+}
+
+/// Optional read projection of an ABI field. The caller has checked the
+/// field's head at `pos` (the tail head for a dynamic field). Validate the
+/// payload exactly as for owned decoding, including any type-specific checks.
+/// Receivers require the associated type to be a `#[view]` type.
+pub trait DecodeView<A: Abi, I: ByteInput>: Decode<A> {
+    type View
+
+    fn decode_view_from_prechecked_head(_ input: I, _ pos: u256, _ input_len: u256) -> ref Self::View
+}
+
+/// Read access to a bytes payload in the receiver's input.
+#[view]
+pub struct BytesRef<I> {
+    data: BytesView<I>,
+}
+
+impl<I: ByteInput + Copy> BytesRef<I> {
+    pub fn len(self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub fn byte_at(self, _ offset: usize) -> u8 {
+        self.data.byte_at(offset)
+    }
+
+    /// Zeroes bytes past the end. The first byte must be in range.
+    pub fn word_at(self, _ offset: usize) -> u256 {
+        self.data.word_at(offset)
+    }
+
+    pub fn slice(self, offset: usize, len: usize) -> ref Self {
+        let part = Self { data: self.data.slice(offset, len) }
+        ref part
+    }
+
+    pub fn to_owned(self) -> Bytes {
+        let len = self.len()
+        let (data, size) = Bytes::allocate_for_copy(len)
+        // The allocation holds a length and initialized padding. Fill
+        // exactly the payload, including when this view is a subslice.
+        unsafe {
+            self.data.copy_to_memory(dest: ptr::offset_bytes(data, 32), src_offset: 0, len: len as u256)
+            Bytes::from_validated_abi_tail(data: data, len: len, size: size)
+        }
+    }
+}
+
+impl<A: Abi, I: ByteInput + Copy> DecodeView<A, I> for Bytes {
+    type View = BytesRef<I>
+
+    #[inline(always)]
+    fn decode_view_from_prechecked_head(_ input: I, _ pos: u256, _ input_len: u256) -> ref Self::View {
+        let (len, _) = checked_dynamic_payload_after_head<A, I>(input, pos, input_len)
+        let data = BytesView { input, start: pos + 32, len: word_to_usize(len) }
+        let result = BytesRef { data }
+        ref result
+    }
 }
 
 pub struct BytesView<I> {
@@ -1140,19 +1228,25 @@ impl Bytes {
         }
     }
 
-    pub fn from_payload(source: ptr::MemSpan) -> Self {
-        let len = source.len()
+    // Initialize only the length and final padding. The caller fills
+    // all `len` bytes before turning the allocation into a Bytes.
+    #[inline(always)]
+    fn allocate_for_copy(_ len: usize) -> (*u8, u256) {
         let size = 32 + round_up_words(len as u256)
         let data = ptr::alloc_bytes(ptr::allocation_len(size))
         unsafe {
-            // The length and payload overwrite everything except final padding.
-            // size >= 32, including the empty tail whose length word follows.
+            // The length word follows even for an empty tail.
             store_word(ptr: ptr_offset(data, size - 32), value: 0)
             store_word(ptr: data, value: len as u256)
-            ptr::copy(dest: ptr::offset_bytes(data, 32), source)
         }
-        // The tail was allocated and written above.
+        (data, size)
+    }
+
+    pub fn from_payload(source: ptr::MemSpan) -> Self {
+        let len = source.len()
+        let (data, size) = Self::allocate_for_copy(len)
         unsafe {
+            ptr::copy(dest: ptr::offset_bytes(data, 32), source)
             Self::from_validated_abi_tail(data: data, len: len, size: size)
         }
     }
@@ -2162,6 +2256,8 @@ impl<A: Abi> Encode<A> for u256 {
 }
 
 impl<A: Abi, const N: usize> Decode<A> for String<N> {
+    const PRECHECK_DYNAMIC_HEAD: bool = true
+
     fn decode_payload<D: AbiDecoder<A>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {
         let payload_at = d.pos()
         let payload = checked_dynamic_payload_with_input_len<A, I>(input, payload_at, input.len())
@@ -2201,20 +2297,17 @@ impl<A: Abi, const N: usize> Encode<A> for String<N> {
 }
 
 impl<A: Abi> Decode<A> for DynString {
+    const PRECHECK_DYNAMIC_HEAD: bool = true
+
     fn decode_payload<D: AbiDecoder<A>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {
-        let payload_at = d.pos()
-        let payload: (u256, u256) = checked_dynamic_payload_with_input_len<A, I>(input, payload_at, input.len())
-        // A checked payload fits `MAX_PAYLOAD_LEN`.
-        let data_ptr = unsafe { ptr::alloc_bytes_unchecked(word_to_usize(payload.1)) }
+        let payload: (*u8, u256, u256) = copy_dynamic_payload_from<A, I>(input, d.pos())
 
-        unsafe { copy_dynamic_bytes(input, payload_at, data_ptr, payload.0, payload.1) }
-
-        // The payload was checked and copied into this tail above.
+        // The checked copy returns a complete tail.
         unsafe {
             DynString::from_validated_abi_tail(
-                data: data_ptr,
-                len: word_to_usize(payload.0),
-                size: payload.1,
+                data: payload.0,
+                len: word_to_usize(payload.1),
+                size: payload.2,
             )
         }
     }
@@ -2235,18 +2328,14 @@ impl<A: Abi> Decode<A> for DynString {
 
     #[inline(always)]
     fn decode_from_prechecked_head<I: ByteInput>(_ input: I, _ pos: u256, _ input_len: u256) -> Self {
-        let payload: (u256, u256) = checked_dynamic_payload_after_head<A, I>(input, pos, input_len)
-        // A checked payload fits `MAX_PAYLOAD_LEN`.
-        let data_ptr = unsafe { ptr::alloc_bytes_unchecked(word_to_usize(payload.1)) }
+        let payload: (*u8, u256, u256) = copy_dynamic_payload_after_head<A, I>(input, pos, input_len)
 
-        unsafe { copy_dynamic_bytes(input, pos, data_ptr, payload.0, payload.1) }
-
-        // The payload was checked and copied into this tail above.
+        // The checked copy returns a complete tail.
         unsafe {
             DynString::from_validated_abi_tail(
-                data: data_ptr,
-                len: word_to_usize(payload.0),
-                size: payload.1,
+                data: payload.0,
+                len: word_to_usize(payload.1),
+                size: payload.2,
             )
         }
     }
@@ -2565,20 +2654,17 @@ impl<A: Abi> Encode<A> for () {
 }
 
 impl<A: Abi> Decode<A> for Bytes {
+    const PRECHECK_DYNAMIC_HEAD: bool = true
+
     fn decode_payload<D: AbiDecoder<A>, I: ByteInput>(_ d: mut D, _ input: I) -> Self {
-        let payload_at = d.pos()
-        let payload: (u256, u256) = checked_dynamic_payload_with_input_len<A, I>(input, payload_at, input.len())
-        // A checked payload fits `MAX_PAYLOAD_LEN`.
-        let data_ptr = unsafe { ptr::alloc_bytes_unchecked(word_to_usize(payload.1)) }
+        let payload: (*u8, u256, u256) = copy_dynamic_payload_from<A, I>(input, d.pos())
 
-        unsafe { copy_dynamic_bytes(input, payload_at, data_ptr, payload.0, payload.1) }
-
-        // The payload was checked and copied into this tail above.
+        // The checked copy returns a complete tail.
         unsafe {
             Bytes::from_validated_abi_tail(
-                data: data_ptr,
-                len: word_to_usize(payload.0),
-                size: payload.1,
+                data: payload.0,
+                len: word_to_usize(payload.1),
+                size: payload.2,
             )
         }
     }
@@ -2599,18 +2685,14 @@ impl<A: Abi> Decode<A> for Bytes {
 
     #[inline(always)]
     fn decode_from_prechecked_head<I: ByteInput>(_ input: I, _ pos: u256, _ input_len: u256) -> Self {
-        let payload: (u256, u256) = checked_dynamic_payload_after_head<A, I>(input, pos, input_len)
-        // A checked payload fits `MAX_PAYLOAD_LEN`.
-        let data_ptr = unsafe { ptr::alloc_bytes_unchecked(word_to_usize(payload.1)) }
+        let payload: (*u8, u256, u256) = copy_dynamic_payload_after_head<A, I>(input, pos, input_len)
 
-        unsafe { copy_dynamic_bytes(input, pos, data_ptr, payload.0, payload.1) }
-
-        // The payload was checked and copied into this tail above.
+        // The checked copy returns a complete tail.
         unsafe {
             Bytes::from_validated_abi_tail(
-                data: data_ptr,
-                len: word_to_usize(payload.0),
-                size: payload.1,
+                data: payload.0,
+                len: word_to_usize(payload.1),
+                size: payload.2,
             )
         }
     }

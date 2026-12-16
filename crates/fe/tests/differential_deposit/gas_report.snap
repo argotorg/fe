@@ -5,13 +5,13 @@ expression: report
 bytecode size
 path         fe-O2        sol     sol-IR   fe vs sol-IR
 -----------------------------------------------------------
-init          2235       4819       3082  -847 (-27.5%)
-runtime       2158       4445       2844  -686 (-24.1%)
+init          2207       4819       3082  -875 (-28.4%)
+runtime       2130       4445       2844  -714 (-25.1%)
 
 deployment gas
 path        fe-O2        sol     sol-IR      fe vs sol-IR
 -------------------------------------------------------------
-deploy    1219792    1738847    1379411  -159619 (-11.6%)
+deploy    1213735    1738847    1379411  -165676 (-12.0%)
 
 call gas
 path                            fe-O2        sol     sol-IR    fe vs sol-IR
@@ -21,13 +21,13 @@ supportsInterface(deposit)      21600      21641      21600      +0 (+0.0%)
 supportsInterface(unknown)      21600      21641      21600      +0 (+0.0%)
 get_deposit_root(empty)        102181     117558     109178   -6997 (-6.4%)
 get_deposit_count(empty)        23463      24510      24099    -636 (-2.6%)
-deposit#0                       79282      84626      81089   -1807 (-2.2%)
+deposit#0                       79019      84626      81089   -2070 (-2.6%)
 get_deposit_root(after#0)      102182     117570     109174   -6992 (-6.4%)
 get_deposit_count(after#0)      23463      24510      24099    -636 (-2.6%)
-deposit#1                       64623      70411      66629   -2006 (-3.0%)
+deposit#1                       64360      70411      66629   -2269 (-3.4%)
 get_deposit_root(after#1)      102182     117570     109174   -6992 (-6.4%)
 get_deposit_count(after#1)      23463      24510      24099    -636 (-2.6%)
-deposit#2                       45070      50414      46877   -1807 (-3.9%)
+deposit#2                       44807      50414      46877   -2070 (-4.4%)
 get_deposit_root(after#2)      102183     117582     109170   -6987 (-6.4%)
 get_deposit_count(after#2)      23463      24510      24099    -636 (-2.6%)
-TOTAL                          756355     838656     792487  -36132 (-4.6%)
+TOTAL                          755566     838656     792487  -36921 (-4.7%)
