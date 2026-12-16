@@ -1653,6 +1653,128 @@ impl<G: (Constraint), A> Ticket<G, A> { fn make(_ x: A) -> Self { Ticket {} } }
 }
 
 #[test]
+fn applied_family_receivers_keep_an_inferred_head() {
+    let prelude = "\
+trait Bar {}
+struct NoBar {}
+struct HasBar {}
+impl Bar for HasBar {}
+trait Foo<T: Bar = Self> {}
+struct Fam<P: * -> Constraint> {}
+enum Choice<A> { Item(A) }
+struct Ticket<G: (Constraint), A> {}
+type Branch<P: * -> Constraint> = Ticket<P<NoBar>, Fam<P>>
+mod paths {
+    pub type Branch<P: * -> Constraint> = super::Ticket<P<super::NoBar>, super::Fam<P>>
+}
+trait Select { type Out }
+impl<G: (Constraint), A> Select for Ticket<G, A> { type Out = Choice<A> }
+impl<G: (Constraint), A> Ticket<G, A> { fn consume(_ x: A) -> u8 { 7 } }
+";
+    let cases = [
+        (
+            "fn bad(_ x: Fam<trait Foo>) -> u8 { Branch<trait Foo>::consume(x) }",
+            false,
+        ),
+        (
+            "fn bad(_ x: Fam<trait Foo>) -> u8 { Branch::consume(x) }",
+            false,
+        ),
+        (
+            "fn bad(_ x: Fam<trait Foo>) -> u8 { paths::Branch::consume(x) }",
+            false,
+        ),
+        (
+            "fn bad(_ x: Choice<Fam<trait Foo>>) -> u8 { match x { Branch::Out::Item(_) => 1 } }",
+            false,
+        ),
+        ("type Bad = Branch<trait Foo>", false),
+        (
+            "fn good(_ x: Fam<trait Foo<HasBar>>) -> u8 { Branch::consume(x) }",
+            true,
+        ),
+        (
+            "fn good(_ x: Fam<trait Foo<HasBar>>) -> u8 { paths::Branch::consume(x) }",
+            true,
+        ),
+        (
+            "fn good(_ x: Choice<Fam<trait Foo<HasBar>>>) -> u8 { match x { Branch::Out::Item(_) => 1 } }",
+            true,
+        ),
+    ];
+    let unexpected: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(declaration, lawful)| {
+            let source = format!("{prelude}{declaration}\n");
+            let actual = primary_span_texts("family_receiver_head.fe", &source);
+            let expected = if lawful { vec![] } else { vec!["6-0003"] };
+            (actual
+                .iter()
+                .map(|(code, _)| code.as_str())
+                .collect::<Vec<_>>()
+                != expected)
+                .then_some((declaration, actual))
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+#[test]
+fn applied_families_in_trait_defaults_use_the_completing_assumptions() {
+    let prelude = "\
+trait Bar {}
+struct NoBar {}
+struct HasBar {}
+impl Bar for HasBar {}
+trait Foo<T: Bar = Self> {}
+trait Provider { type Fam: * -> Constraint }
+struct BadProvider {}
+impl Provider for BadProvider { type Fam = trait Foo }
+struct GoodProvider {}
+impl Provider for GoodProvider { type Fam = trait Foo<HasBar> }
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+trait Mid<T: Provider, A = App<<T as Provider>::Fam, NoBar>> {}
+";
+    let cases = [
+        (
+            "fn bad<T: Provider<Fam = trait Foo>, U: Mid<T>>() {}",
+            false,
+        ),
+        (
+            "fn bad<T: Provider<Fam = trait Foo>, U>() where U: Mid<T> {}",
+            false,
+        ),
+        (
+            "fn bad<T: Provider<Fam = trait Foo>, U: Mid<T, App<<T as Provider>::Fam, NoBar>>>() {}",
+            false,
+        ),
+        ("fn bad<U: Mid<BadProvider>>() {}", false),
+        (
+            "fn good<T: Provider<Fam = trait Foo<HasBar>>, U: Mid<T>>() {}",
+            true,
+        ),
+        ("fn good<U: Mid<GoodProvider>>() {}", true),
+        ("fn good<T: Provider, U: Mid<T>>() {}", true),
+    ];
+    let unexpected: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(declaration, lawful)| {
+            let source = format!("{prelude}{declaration}\n");
+            let actual = primary_span_texts("family_default_assumptions.fe", &source);
+            let expected = if lawful { vec![] } else { vec!["6-0003"] };
+            (actual
+                .iter()
+                .map(|(code, _)| code.as_str())
+                .collect::<Vec<_>>()
+                != expected)
+                .then_some((declaration, actual))
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+#[test]
 fn refused_family_in_type_default_checks_independent_const_slots() {
     let prelude = "\
 struct Fam<P: * -> Constraint> {}
