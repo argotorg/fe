@@ -5,8 +5,7 @@ use crate::{
         method_cmp::{compare_impl_method, method_param_correspondence},
         normalize::normalize_ty,
         trait_lower::{
-            ImplSelfKey, collect_trait_impls, complete_impl_trait, complete_selected_impl,
-            lower_impl_trait_header,
+            ImplSelfKey, collect_trait_impls, complete_impl_trait, lower_impl_trait_header,
         },
         trait_resolution::{GoalSatisfiability, PredicateListId, Selection},
         ty_check::{BodyOwner, diag_depends_on_param_instantiation, infer_body},
@@ -407,7 +406,18 @@ impl<'db> TyVisitable<'db> for ResolvedImplInstance<'db> {
     }
 }
 
-pub(crate) fn instantiate_selected_impl<'db>(
+fn instantiate_selected_impl<'db>(
+    db: &'db dyn HirAnalysisDb,
+    candidate: Candidate<'db>,
+    inst: TraitInstId<'db>,
+) -> Option<ResolvedImplInstance<'db>> {
+    let selected = candidate.complete_selected(db)?;
+    let mut table = UnificationTable::new(db);
+    let instantiated = selected.instantiate(&mut table);
+    bind_selected_arguments(db, selected.implementor(), instantiated, inst, table)
+}
+
+fn instantiate_synthetic<'db>(
     db: &'db dyn HirAnalysisDb,
     selected: ImplementorId<'db>,
     inst: TraitInstId<'db>,
@@ -425,6 +435,16 @@ pub(crate) fn instantiate_selected_impl<'db>(
     // from the trait's.
     let mut table = UnificationTable::new(db);
     let instantiated = table.instantiate_with_fresh_vars(selected);
+    bind_selected_arguments(db, selected, instantiated, inst, table)
+}
+
+fn bind_selected_arguments<'db>(
+    db: &'db dyn HirAnalysisDb,
+    selected: ImplementorId<'db>,
+    instantiated: ImplementorId<'db>,
+    inst: TraitInstId<'db>,
+    mut table: UnificationTable<'db>,
+) -> Option<ResolvedImplInstance<'db>> {
     for (&impl_arg, &arg) in instantiated
         .trait_inst(db)
         .args(db)
@@ -471,9 +491,11 @@ fn resolve_trait_impl_instance_query<'db>(
     let norm_scope = solve_cx.normalization_scope_for_trait_inst(db, inst);
     let inst = normalize_trait_inst_preserving_validity(db, inst, norm_scope, assumptions);
     match solve_cx.select_impl(db, inst) {
-        Selection::Unique(selected) => complete_selected_impl(db, selected)
-            .and_then(|selected| instantiate_selected_impl(db, selected, inst))
-            .map_or(ImplSelection::NotFound, ImplSelection::Unique),
+        Selection::Unique(selected) => match selected.candidate(db) {
+            Some(candidate) => instantiate_selected_impl(db, candidate, inst),
+            None => instantiate_synthetic(db, selected.id(), inst),
+        }
+        .map_or(ImplSelection::NotFound, ImplSelection::Unique),
         // There is deliberately no resolved instance for a non-unique
         // selection. Re-unifying each candidate would both fabricate evidence
         // the caller must not consume and attempt to fold inference variables

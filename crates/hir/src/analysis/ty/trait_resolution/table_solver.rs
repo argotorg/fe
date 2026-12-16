@@ -17,7 +17,7 @@ use tablesolve::{
     solve_with_options,
 };
 
-use super::candidates::{Candidate, goal_candidates};
+use super::candidates::{Candidate, SelectedImpl, goal_candidates};
 use super::{
     CanonicalSolverGoal, EitherNormalizeAnswer, EitherSide, GoalSatisfiability, NormalizeAnswer,
     NormalizeQuery, NormalizeSource, PredicateListId, ProjectionStep, SolverGoal,
@@ -955,13 +955,13 @@ struct CandidateStatePayload<'db> {
 enum CandidateStateKind<'db> {
     TraitImpl {
         root_goal: TraitInstId<'db>,
-        selected_impl: ImplementorId<'db>,
+        selected_impl: SelectedImpl<'db>,
         constraints: PredicateListId<'db>,
         goal_mode: Option<BorrowKind>,
     },
     TraitImplRecheck {
         root_goal: TraitInstId<'db>,
-        selected_impl: ImplementorId<'db>,
+        selected_impl: SelectedImpl<'db>,
         saw_undecided: bool,
     },
     TraitAssumption {
@@ -1147,13 +1147,13 @@ impl<'db> TyFoldable<'db> for CandidateStatePayload<'db> {
 enum CandidateKind<'db> {
     TraitImpl {
         root_goal: TraitInstId<'db>,
-        selected_impl: ImplementorId<'db>,
+        selected_impl: SelectedImpl<'db>,
         constraints: PredicateListId<'db>,
         goal_mode: Option<BorrowKind>,
     },
     TraitImplRecheck {
         root_goal: TraitInstId<'db>,
-        selected_impl: ImplementorId<'db>,
+        selected_impl: SelectedImpl<'db>,
         saw_undecided: bool,
     },
     TraitAssumption {
@@ -1186,7 +1186,7 @@ enum Branch<'db> {
         table: PersistentUnificationTable<'db>,
         root_goal: TraitInstId<'db>,
         remaining_goals: Vec<TraitInstId<'db>>,
-        selected_impl: ImplementorId<'db>,
+        selected_impl: SelectedImpl<'db>,
         saw_undecided: bool,
         deferred_header: Option<DeferredHeader<'db>>,
     },
@@ -1746,7 +1746,7 @@ impl<'db> TraitResolutionContext<'db> {
         parent: &Key<'db>,
         table: &mut PersistentUnificationTable<'db>,
         goal: TraitInstId<'db>,
-        implementor: ImplementorId<'db>,
+        implementor: SelectedImpl<'db>,
     ) -> GoalSolution<'db> {
         parent.canonicalize_solution(
             self.db,
@@ -1763,7 +1763,7 @@ impl<'db> TraitResolutionContext<'db> {
         parent: &Key<'db>,
         mut table: PersistentUnificationTable<'db>,
         root_goal: TraitInstId<'db>,
-        selected_impl: ImplementorId<'db>,
+        selected_impl: SelectedImpl<'db>,
     ) -> ContextTransition<Self> {
         let answer = self.answer_trait(parent, &mut table, root_goal, selected_impl);
         if self.target.is_some_and(|target| {
@@ -2407,7 +2407,7 @@ impl<'db> TraitResolutionContext<'db> {
                     return self.answer_trait_undecided(parent, &mut table, root_goal);
                 }
                 let selected_impl =
-                    ImplementorId::assumption(self.db, root_goal.fold_with(self.db, &mut table));
+                    SelectedImpl::assumption(self.db, root_goal.fold_with(self.db, &mut table));
                 self.finish_trait_branch(parent, table, root_goal, selected_impl)
             }
             CandidateKind::NormalizeAssumption {
@@ -2839,7 +2839,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         else {
                             return Ok(Transition::Reject);
                         };
-                        let selected_impl = selected_impl.implementor();
+                        let selected_impl = SelectedImpl::admitted(selected_impl);
                         let candidate = candidate.instantiate(&mut table);
                         let candidate_inst = materialize_goal_assoc_bindings(
                             self.db,
@@ -2908,7 +2908,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             table,
                             root_goal: query.goal,
                             remaining_goals,
-                            selected_impl,
+                            selected_impl: SelectedImpl::builtin(self.db, selected_impl),
                             saw_undecided: false,
                             deferred_header: None,
                         };
@@ -2923,7 +2923,12 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                         ) else {
                             return Ok(Transition::Reject);
                         };
-                        Ok(self.finish_trait_branch(key, table, query.goal, implementor))
+                        Ok(self.finish_trait_branch(
+                            key,
+                            table,
+                            query.goal,
+                            SelectedImpl::builtin(self.db, implementor),
+                        ))
                     }
                     Clause::Callable => {
                         let Some(implementor) = callable_implementor(self.db, structural_goal)
@@ -2936,7 +2941,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             table,
                             CandidateKind::TraitImpl {
                                 root_goal: query.goal,
-                                selected_impl: implementor,
+                                selected_impl: SelectedImpl::builtin(self.db, implementor),
                                 constraints: PredicateListId::empty_list(self.db),
                                 goal_mode,
                             },

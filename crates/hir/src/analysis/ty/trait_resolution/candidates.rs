@@ -39,7 +39,10 @@ use crate::{
                 ImplementorId, ImplementorOrigin, TraitInstId, impls_for_trait_def,
                 impls_for_trait_in_ingots, raw_impls_for_self,
             },
-            trait_lower::{ImplSelfKey, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty},
+            trait_lower::{
+                ImplSelfKey, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
+                complete_selected_impl,
+            },
             trait_resolution::constraint::collect_candidate_constraints,
             ty_check::where_predicate_bodies,
             ty_def::{PrimTy, TyBase, TyData, TyId},
@@ -279,7 +282,7 @@ pub(crate) enum Pattern<'db> {
 }
 
 /// An implementation that the candidate relation admits for a requirement.
-/// Built only by [`admit`], so that an implementation header is compared with a
+/// Established by [`admit`], so that an implementation header is compared with a
 /// requirement only after its shape fits: nothing is lowered or evaluated
 /// beyond the header for an implementation that does not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -309,12 +312,75 @@ impl<'db> Candidate<'db> {
         Some(Self { implementor })
     }
 
+    pub(crate) fn complete_selected(self, db: &'db dyn HirAnalysisDb) -> Option<Self> {
+        let implementor = complete_selected_impl(db, self.implementor)?;
+        Some(Self { implementor })
+    }
+
     /// The header with fresh inference variables for its parameters, in `table`.
     pub(crate) fn instantiate<U: UnificationStore<'db>>(
         self,
         table: &mut UnificationTableBase<'db, U>,
     ) -> ImplementorId<'db> {
         table.instantiate_with_fresh_vars(self.implementor)
+    }
+}
+
+/// The solver selected either an admitted implementation, an assumption or
+/// a builtin. The interned ID already stores which: folding preserves origin,
+/// so no additional tag participates in answer identity or ordering.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, salsa::SalsaValue)]
+pub(crate) struct SelectedImpl<'db>(ImplementorId<'db>);
+
+const _: () = assert!(
+    std::mem::size_of::<SelectedImpl<'static>>() == std::mem::size_of::<ImplementorId<'static>>()
+);
+
+impl<'db> SelectedImpl<'db> {
+    pub(super) fn admitted(candidate: Candidate<'db>) -> Self {
+        Self(candidate.implementor())
+    }
+
+    pub(super) fn assumption(db: &'db dyn HirAnalysisDb, inst: TraitInstId<'db>) -> Self {
+        Self(ImplementorId::assumption(db, inst))
+    }
+
+    pub(super) fn builtin(db: &'db dyn HirAnalysisDb, id: ImplementorId<'db>) -> Self {
+        assert!(matches!(
+            id.origin(db),
+            ImplementorOrigin::Callable | ImplementorOrigin::Structural
+        ));
+        Self(id)
+    }
+
+    pub(crate) fn id(self) -> ImplementorId<'db> {
+        self.0
+    }
+
+    /// HIR and virtual contract entries only enter through an admitted
+    /// clause. Reuse its proof without matching a normalized goal again.
+    pub(crate) fn candidate(self, db: &'db dyn HirAnalysisDb) -> Option<Candidate<'db>> {
+        match self.0.origin(db) {
+            ImplementorOrigin::Hir(_) | ImplementorOrigin::VirtualContract(_) => Some(Candidate {
+                implementor: self.0,
+            }),
+            ImplementorOrigin::Assumption
+            | ImplementorOrigin::Callable
+            | ImplementorOrigin::Structural => None,
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for SelectedImpl<'db> {
+    fn super_fold_with<F: TyFolder<'db>>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self {
+        Self(self.0.fold_with(db, folder))
+    }
+}
+
+impl<'db> TyVisitable<'db> for SelectedImpl<'db> {
+    fn visit_with<V: TyVisitor<'db> + ?Sized>(&self, visitor: &mut V) {
+        self.0.visit_with(visitor);
     }
 }
 

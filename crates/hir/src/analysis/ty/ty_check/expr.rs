@@ -4080,7 +4080,7 @@ impl<'db> TyChecker<'db> {
                 };
                 let canonical_goal = Canonicalized::new(self.db, trait_goal);
                 let solved = canonical_goal.extract_solution(&mut table, solution);
-                let solved_inst = complete_impl_trait(self.db, solved.implementor)
+                let solved_inst = complete_impl_trait(self.db, solved.implementor.id())
                     .trait_inst(self.db)
                     .fold_with(self.db, &mut table);
                 let instantiated = reify_unresolved_pattern_slots(
