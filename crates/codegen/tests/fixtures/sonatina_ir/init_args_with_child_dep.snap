@@ -341,17 +341,12 @@ func private %contract_runtime_root_Child() {
         jump block1;
 
     block1:
-        v1.i256 = evm_calldata_size;
-        v2.i1 = lt v1 4.i256;
-        br v2 block3 block2;
+        v1.i256 = evm_calldata_load 0.i256;
+        v3.i256 = shr 224.i256 v1;
+        v4.i32 = trunc v3 i32;
+        br_table v4 block2;
 
     block2:
-        v4.i256 = evm_calldata_load 0.i256;
-        v6.i256 = shr 224.i256 v4;
-        v7.i32 = trunc v6 i32;
-        br_table v7 block3;
-
-    block3:
         evm_revert 0.i256 0.i256;
 }
 
@@ -360,17 +355,12 @@ func private %contract_runtime_root_Parent() {
         jump block1;
 
     block1:
-        v1.i256 = evm_calldata_size;
-        v2.i1 = lt v1 4.i256;
-        br v2 block3 block2;
+        v1.i256 = evm_calldata_load 0.i256;
+        v3.i256 = shr 224.i256 v1;
+        v4.i32 = trunc v3 i32;
+        br_table v4 block2;
 
     block2:
-        v4.i256 = evm_calldata_load 0.i256;
-        v6.i256 = shr 224.i256 v4;
-        v7.i32 = trunc v6 i32;
-        br_table v7 block3;
-
-    block3:
         evm_revert 0.i256 0.i256;
 }
 
