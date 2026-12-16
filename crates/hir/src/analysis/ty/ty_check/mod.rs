@@ -1634,58 +1634,101 @@ fn visit_assoc_bounds<'db>(
     }
 }
 
-/// Match a parameter of the selected member to the corresponding position
-/// in the written projection. Equal completed arguments can have different
-/// sources. A constructor in the member itself belongs to the member read.
-fn projected_inputs<'db>(
-    db: &'db dyn HirAnalysisDb,
-    owner: GenericParamOwner<'db>,
-    args: Option<&[TyId<'db>]>,
-    projection: TyId<'db>,
-    result: TyId<'db>,
-    pending: &mut Vec<(TyId<'db>, TyId<'db>)>,
-) {
-    use super::{
-        subst::substitute_complete, trait_def::resolve_trait_impl_instance,
-        trait_resolution::Selection,
-    };
-    let TyData::AssocTy(assoc) = projection.data(db) else {
-        return;
-    };
-    let written = assoc.trait_.as_predicate(db);
-    let goal = match args {
-        Some(args) => {
-            let Ok(subst) = CompleteSubst::for_owner(db, owner, args.to_vec()) else {
-                return;
-            };
-            let Ok(goal) = substitute_complete(db, written, &subst) else {
-                return;
-            };
-            goal
+type TypePair<'db> = (TyId<'db>, TyId<'db>);
+type ProjectionStep<'db> = (TyId<'db>, TraitInstId<'db>, TyId<'db>);
+
+/// A selected member may itself project through another member. Each step
+/// returns pairs in its immediate caller's coordinates. This keeps identical
+/// completed arguments separate until their written positions are known.
+#[derive(Default)]
+struct ProjectedInputs<'db> {
+    cache: FxHashMap<ProjectionStep<'db>, Vec<TypePair<'db>>>,
+}
+
+impl<'db> ProjectedInputs<'db> {
+    fn extend(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        solve_cx: TraitSolveCx<'db>,
+        subst: Option<&CompleteSubst<'db>>,
+        pair: (TyId<'db>, TyId<'db>),
+        depth: usize,
+        pending: &mut Vec<(TyId<'db>, TyId<'db>)>,
+    ) {
+        use super::{
+            normalize::{PROJECTION_DEPTH_LIMIT, PROJECTION_WORK_LIMIT},
+            subst::substitute_complete,
+            trait_def::{ImplementorOrigin, resolve_trait_impl_instance},
+            trait_resolution::Selection,
+        };
+        let (projection, result) = pair;
+        let TyData::AssocTy(assoc) = projection.data(db) else {
+            return;
+        };
+        let written = assoc.trait_.as_predicate(db);
+        let goal = match subst {
+            Some(subst) => {
+                let Ok(goal) = substitute_complete(db, written, subst) else {
+                    return;
+                };
+                goal
+            }
+            None => written,
+        };
+        let key = (projection, goal, result);
+        if let Some(pairs) = self.cache.get(&key) {
+            pending.extend_from_slice(pairs);
+            return;
         }
-        None => written,
-    };
-    // Completion normalizes in the parameter owner's scope.
-    let Selection::Unique(selected) =
-        resolve_trait_impl_instance(db, TraitSolveCx::new(db, owner.scope()), goal)
-    else {
-        return;
-    };
-    let Some(member) = selected.assoc_ty_template(db, assoc.name) else {
-        return;
-    };
-    let mut sources = FxHashMap::<_, Vec<_>>::default();
-    let formal_args = selected.selected().trait_(db).args(db);
-    for (&formal, &source) in formal_args.iter().zip(written.args(db)) {
-        paired_parameters(db, formal, source, |param, ty| {
-            sources.entry(param).or_default().push(ty)
-        });
+        // Follow only completed normalizations, within the normalizer's
+        // own limits. A cycle has no additional returned argument.
+        if depth == PROJECTION_DEPTH_LIMIT || self.cache.len() >= PROJECTION_WORK_LIMIT {
+            return;
+        }
+        self.cache.insert(key, vec![]);
+        let Selection::Unique(selected) = resolve_trait_impl_instance(db, solve_cx, goal) else {
+            return;
+        };
+        let Some(member) = selected.assoc_ty_template(db, assoc.name) else {
+            return;
+        };
+        let mut sources = FxHashMap::<_, Vec<_>>::default();
+        let formal_args = selected.selected().trait_(db).args(db);
+        for (&formal, &source) in formal_args.iter().zip(written.args(db)) {
+            paired_parameters(db, formal, source, |param, ty| {
+                sources.entry(param).or_default().push(ty)
+            });
+        }
+        let start = pending.len();
+        let mut members = vec![(member, result)];
+        let mut visited = FxHashSet::default();
+        while let Some(pair @ (formal, actual)) = members.pop() {
+            if !visited.insert(pair) {
+                continue;
+            }
+            match (formal.data(db), actual.data(db)) {
+                (TyData::TyParam(_), _) => {
+                    if let Some(inputs) = sources.get(&formal) {
+                        pending.extend(inputs.iter().map(|&source| (source, actual)));
+                    }
+                }
+                (TyData::TyApp(f, a), TyData::TyApp(g, b)) => members.extend([(*f, *g), (*a, *b)]),
+                (TyData::AssocTy(_), _) => {
+                    if let ImplementorOrigin::Hir(implementation) = selected.selected().origin(db)
+                        && let Ok(subst) = CompleteSubst::for_owner(
+                            db,
+                            implementation.into(),
+                            selected.impl_args(db).to_vec(),
+                        )
+                    {
+                        self.extend(db, solve_cx, Some(&subst), pair, depth + 1, &mut members);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.cache.insert(key, pending[start..].to_vec());
     }
-    paired_parameters(db, member, result, |param, actual| {
-        if let Some(inputs) = sources.get(&param) {
-            pending.extend(inputs.iter().map(|&source| (source, actual)));
-        }
-    });
 }
 
 /// Follow application edges in parallel without unfolding shared tuples.
@@ -1720,6 +1763,7 @@ fn default_adt_goals<'db>(
 ) -> Vec<TraitInstId<'db>> {
     let mut goals = Vec::new();
     let mut pending = vec![(template, completed)];
+    let mut projections = ProjectedInputs::default();
     let mut visited = FxHashSet::default();
     while let Some((written, actual)) = pending.pop() {
         if !visited.insert((written, actual)) {
@@ -1737,7 +1781,23 @@ fn default_adt_goals<'db>(
                         .zip(applied.trait_.as_predicate(db).args(db).iter().copied()),
                 );
             } else {
-                projected_inputs(db, owner, args, written, actual, &mut pending);
+                let subst = match args {
+                    Some(args) => {
+                        let Ok(subst) = CompleteSubst::for_owner(db, owner, args.to_vec()) else {
+                            continue;
+                        };
+                        Some(subst)
+                    }
+                    None => None,
+                };
+                projections.extend(
+                    db,
+                    TraitSolveCx::new(db, owner.scope()),
+                    subst.as_ref(),
+                    (written, actual),
+                    0,
+                    &mut pending,
+                );
             }
             continue;
         }

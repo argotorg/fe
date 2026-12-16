@@ -13769,3 +13769,35 @@ pub type A = <S as Project>::Out",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_preserves_projected_inputs_across_selected_members() {
+    check_written_trust_sites(
+        "pub trait Inner<const N: usize> {}
+pub struct S {}
+impl Inner<{ u::peek() }> for S {}
+pub struct Bounded<T: Inner<4>> {}
+pub trait Id { type Out }
+impl<T> Id for T { type Out = T }
+pub trait Erase { type Out }
+impl<T> Erase for T { type Out = u8 }
+pub trait Relay { type Out }
+impl<T: Id> Relay for T { type Out = <T as Id>::Out }
+pub trait Discard { type Out }
+impl<T: Erase> Discard for T { type Out = <T as Erase>::Out }
+pub trait Chain<A = <Bounded<S> as Relay>::Out> {}
+pub trait ChainArg<T: Relay, A = <T as Relay>::Out> {}
+pub trait ChainErase<A = <Bounded<S> as Discard>::Out> {}
+pub trait ChainNested<A = <<Bounded<S> as Id>::Out as Id>::Out> {}",
+        &[
+            ("chain", "pub trait Local: d::Chain {}", &["1:18"]),
+            (
+                "explicit",
+                "pub trait Local: d::ChainArg<d::Bounded<d::S>> {}",
+                &["1:30"],
+            ),
+            ("erased", "pub trait Local: d::ChainErase {}", &[]),
+            ("nested", "pub trait Local: d::ChainNested {}", &["1:18"]),
+        ],
+    );
+}
