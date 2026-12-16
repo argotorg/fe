@@ -47,8 +47,8 @@ use crate::{
         },
     },
     core::hir_def::{
-        HirIngot, ImplTrait, ItemKind, Trait, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
-        scope_graph::ScopeId,
+        GenericParamOwner, HirIngot, IdentId, Impl, ImplTrait, ItemKind, Trait, TypeId as HirTyId,
+        TypeKind as HirTyKind, TypeMode, scope_graph::ScopeId,
     },
 };
 
@@ -141,6 +141,75 @@ pub(crate) fn key_admits<'db>(
 
 // The candidate relation ------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum CandidateOrigin<'db> {
+    Trait(ImplTrait<'db>),
+    Inherent(Impl<'db>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub(crate) enum MemberName<'db> {
+    Method(IdentId<'db>),
+    Callable(IdentId<'db>),
+    Const(IdentId<'db>),
+}
+
+impl<'db> MemberName<'db> {
+    fn in_trait(self, db: &'db dyn HirAnalysisDb, def: Trait<'db>) -> bool {
+        match self {
+            Self::Method(name) => def.method_defs(db).contains_key(&name),
+            Self::Callable(name) => {
+                crate::analysis::ty::closure::CallableTrait::of(db, def).is_some()
+                    && def.method_defs(db).contains_key(&name)
+            }
+            Self::Const(name) => def.const_(db, name).is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InherentCandidate<'db> {
+    pub(crate) impl_: Impl<'db>,
+    pub(crate) target: TyId<'db>,
+}
+
+/// Look up the member in syntax before reading even the deferred header.
+/// An explicit receiver can differ from the impl target. Its method probe
+/// uses the receiver as the key and must remain eligible here.
+pub(crate) fn admit_inherent<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: Impl<'db>,
+    receiver: TyId<'db>,
+    member: MemberName<'db>,
+) -> Option<InherentCandidate<'db>> {
+    let explicit = match member {
+        MemberName::Const(name) => {
+            impl_.const_(db, name)?;
+            false
+        }
+        MemberName::Method(name) => {
+            let func = impl_
+                .funcs(db)
+                .find(|func| func.name(db).to_opt() == Some(name))?;
+            func.params_list(db).to_opt().is_some_and(|params| {
+                params
+                    .data(db)
+                    .first()
+                    .is_some_and(|param| param.is_self_param(db) && !param.self_ty_fallback)
+            })
+        }
+        MemberName::Callable(_) => return None,
+    };
+    let assumptions = collect_candidate_constraints(db, impl_.into()).instantiate_identity();
+    let target = crate::analysis::ty::ty_lower::lower_hir_ty_deferred(
+        db,
+        impl_.type_ref(db).to_opt()?,
+        impl_.scope(),
+        assumptions,
+    );
+    (explicit || spine_admits(db, target, receiver)).then_some(InherentCandidate { impl_, target })
+}
+
 /// What an implementation is compared with.
 #[derive(Clone, Debug)]
 pub(crate) enum Pattern<'db> {
@@ -153,6 +222,7 @@ pub(crate) enum Pattern<'db> {
     SelfTy {
         ty: TyId<'db>,
         trait_: Option<Trait<'db>>,
+        member: Option<MemberName<'db>>,
     },
     /// The implementations that an implementation is checked against for
     /// overlap: the parameters of both are holes.
@@ -204,8 +274,9 @@ pub(crate) fn admit<'db>(
                     .zip(goal.args(db))
                     .all(|(&header, &goal)| shape_admits(db, header, goal, holes))
         }
-        Pattern::SelfTy { ty, trait_ } => {
+        Pattern::SelfTy { ty, trait_, member } => {
             trait_.is_none_or(|trait_| implementor.trait_(db).def(db) == trait_)
+                && member.is_none_or(|m| m.in_trait(db, implementor.trait_def(db)))
                 && spine_admits(db, implementor.self_ty(db), *ty)
         }
         Pattern::Overlap(other) => implementor
@@ -301,7 +372,7 @@ pub(crate) fn candidates<'db>(
                 TraitSolveCx::search_ingots_for_trait_inst_with_origin(db, origin, *goal);
             impls_for_trait_in_ingots(db, primary, secondary, Canonical::new(db, *goal)).clone()
         }
-        Pattern::SelfTy { ty, trait_ } => {
+        Pattern::SelfTy { ty, trait_, .. } => {
             let mut ingots = vec![origin];
             if let Some(ingot) = ty.ingot(db)
                 && ingot != origin
@@ -462,6 +533,28 @@ pub(crate) fn candidate_charge<'db>(
     pattern: Pattern<'db>,
     origin: Ingot<'db>,
 ) -> CandidateCharge<'db> {
+    charge(db, ChargeRoot::Trait(pattern), origin)
+}
+
+pub(crate) fn inherent_candidate_charge<'db>(
+    db: &'db dyn HirAnalysisDb,
+    candidate: InherentCandidate<'db>,
+    receiver: TyId<'db>,
+    origin: Ingot<'db>,
+) -> PackageEvidence<'db> {
+    charge(db, ChargeRoot::Inherent(candidate, receiver), origin).evidence
+}
+
+enum ChargeRoot<'db> {
+    Trait(Pattern<'db>),
+    Inherent(InherentCandidate<'db>, TyId<'db>),
+}
+
+fn charge<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: ChargeRoot<'db>,
+    origin: Ingot<'db>,
+) -> CandidateCharge<'db> {
     if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
         return CandidateCharge::default();
     }
@@ -470,12 +563,48 @@ pub(crate) fn candidate_charge<'db>(
         FxHashSet::default();
     let mut seen_generic = FxHashSet::default();
     let mut depth = ChargeDepth::new(db);
-    let initial_depth = match &pattern {
-        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => depth.measure(*goal),
-        Pattern::SelfTy { ty, .. } => depth.measure(*ty),
-        Pattern::Overlap(implementor) => depth.measure(implementor.trait_(db)),
+    let mut pending = VecDeque::new();
+    let initial_depth = match root {
+        ChargeRoot::Inherent(candidate, receiver) => {
+            let initial = depth.measure(receiver);
+            let mut found = Vec::new();
+            bind(db, candidate.target, receiver, &mut found);
+            let mut substitution = ParamSubstitution {
+                bindings: found
+                    .into_iter()
+                    .filter_map(|(p, t)| Some((p, t?)))
+                    .collect(),
+            };
+            let mut used = EvidenceBuilder::default();
+            used.union(
+                db,
+                type_constants_evidence(db, candidate.target, &mut substitution),
+            );
+            total.union(
+                db,
+                charge_predicates(
+                    db,
+                    CandidateOrigin::Inherent(candidate.impl_),
+                    used,
+                    &mut substitution,
+                    &mut pending,
+                    &mut depth,
+                    initial,
+                    false,
+                ),
+            );
+            initial
+        }
+        ChargeRoot::Trait(pattern) => {
+            let initial = match &pattern {
+                Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => depth.measure(*goal),
+                Pattern::SelfTy { ty, .. } => depth.measure(*ty),
+                Pattern::Overlap(implementor) => depth.measure(implementor.trait_(db)),
+            };
+            pending.push_back((pattern, false));
+            initial
+        }
     };
-    let mut pending = VecDeque::from([(pattern, false)]);
     while let Some((pattern, generic)) = pending.pop_front() {
         for candidate in candidates(db, &pattern, origin) {
             let implementor = candidate.implementor();
@@ -506,35 +635,95 @@ pub(crate) fn candidate_charge<'db>(
             {
                 used.union(db, type_constants_evidence(db, arg, &mut substitution));
             }
-            for body in where_predicate_bodies(db, ItemKind::ImplTrait(impl_trait)) {
-                used.union(
+            total.union(
+                db,
+                charge_predicates(
                     db,
-                    written_body_closed_parts_evidence(db, body, TyId::bool(db)),
-                );
-            }
-            let predicates =
-                collect_candidate_constraints(db, impl_trait.into()).instantiate_identity();
-            for &predicate in predicates.list(db) {
-                for &arg in predicate.args(db) {
-                    used.union(db, type_constants_evidence(db, arg, &mut substitution));
-                }
-                let (goal, generic) = if generic {
-                    (predicate, true)
-                } else {
-                    let goal = predicate.fold_with(db, &mut substitution);
-                    if type_depth_growth_exceeded(initial_depth, depth.measure(goal)) {
-                        (predicate, true)
-                    } else {
-                        (goal, false)
-                    }
-                };
-                pending.push_back((Pattern::TraitWithHoles(goal), generic));
-            }
-            total.union(db, used.finish(db).through(db, impl_trait));
+                    CandidateOrigin::Trait(impl_trait),
+                    used,
+                    &mut substitution,
+                    &mut pending,
+                    &mut depth,
+                    initial_depth,
+                    generic,
+                ),
+            );
         }
     }
     CandidateCharge {
         evidence: total.finish(db),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn charge_predicates<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: CandidateOrigin<'db>,
+    mut used: EvidenceBuilder<'db>,
+    substitution: &mut ParamSubstitution<'db>,
+    pending: &mut VecDeque<(Pattern<'db>, bool)>,
+    depth: &mut ChargeDepth<'db>,
+    initial_depth: usize,
+    generic: bool,
+) -> PackageEvidence<'db> {
+    let owner: GenericParamOwner<'db> = match implementation {
+        CandidateOrigin::Trait(i) => i.into(),
+        CandidateOrigin::Inherent(i) => i.into(),
+    };
+    for body in where_predicate_bodies(db, owner.into()) {
+        used.union(
+            db,
+            written_body_closed_parts_evidence(db, body, TyId::bool(db)),
+        );
+    }
+    let predicates = collect_candidate_constraints(db, owner).instantiate_identity();
+    for &predicate in predicates.list(db) {
+        for &arg in predicate.args(db) {
+            used.union(db, type_constants_evidence(db, arg, substitution));
+        }
+        let (goal, generic) = if generic {
+            (predicate, true)
+        } else {
+            let goal = predicate.fold_with(db, substitution);
+            if type_depth_growth_exceeded(initial_depth, depth.measure(goal)) {
+                (predicate, true)
+            } else {
+                (goal, false)
+            }
+        };
+        pending.push_back((Pattern::TraitWithHoles(goal), generic));
+    }
+    used.finish(db).through(db, implementation)
+}
+
+fn bind<'db>(
+    db: &'db dyn HirAnalysisDb,
+    header: TyId<'db>,
+    goal: TyId<'db>,
+    found: &mut Vec<(TyId<'db>, Option<TyId<'db>>)>,
+) {
+    if goal.has_invalid(db) || header.has_invalid(db) {
+        return;
+    }
+    let is_param = match header.data(db) {
+        TyData::TyParam(_) => true,
+        TyData::ConstTy(const_ty) => matches!(const_ty.data(db), ConstTyData::TyParam(..)),
+        _ => false,
+    };
+    if is_param {
+        match found.iter_mut().find(|(param, _)| *param == header) {
+            Some((_, bound)) if *bound != Some(goal) => *bound = None,
+            Some(_) => {}
+            None => found.push((header, Some(goal))),
+        }
+        return;
+    }
+    let (header_head, header_args) = header.decompose_ty_app(db);
+    let (goal_head, goal_args) = goal.decompose_ty_app(db);
+    if header_head == goal_head {
+        for (&header, &goal) in header_args.iter().zip(goal_args) {
+            bind(db, header, goal, found);
+        }
     }
 }
 
@@ -546,37 +735,6 @@ fn bind_parameters<'db>(
     pattern: &Pattern<'db>,
     implementor: ImplementorId<'db>,
 ) -> Vec<(TyId<'db>, TyId<'db>)> {
-    fn bind<'db>(
-        db: &'db dyn HirAnalysisDb,
-        header: TyId<'db>,
-        goal: TyId<'db>,
-        found: &mut Vec<(TyId<'db>, Option<TyId<'db>>)>,
-    ) {
-        if goal.has_invalid(db) || header.has_invalid(db) {
-            return;
-        }
-        let is_param = match header.data(db) {
-            TyData::TyParam(_) => true,
-            TyData::ConstTy(const_ty) => matches!(const_ty.data(db), ConstTyData::TyParam(..)),
-            _ => false,
-        };
-        if is_param {
-            match found.iter_mut().find(|(param, _)| *param == header) {
-                Some((_, bound)) if *bound != Some(goal) => *bound = None,
-                Some(_) => {}
-                None => found.push((header, Some(goal))),
-            }
-            return;
-        }
-        let (header_head, header_args) = header.decompose_ty_app(db);
-        let (goal_head, goal_args) = goal.decompose_ty_app(db);
-        if header_head == goal_head {
-            for (&header, &goal) in header_args.iter().zip(goal_args) {
-                bind(db, header, goal, found);
-            }
-        }
-    }
-
     let mut found = Vec::new();
     match pattern {
         Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
@@ -647,6 +805,7 @@ pub(crate) fn pin_charge<'db>(
         Pattern::SelfTy {
             ty,
             trait_: Some(pinned),
+            member: None,
         },
         origin,
     )

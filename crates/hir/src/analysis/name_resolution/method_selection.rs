@@ -14,10 +14,10 @@ use crate::analysis::{
         closure::{CallableTrait, callable_insts},
         fold::TyFoldable as _,
         method_table::{MethodProbe, ProbedMethod, probe_method},
-        trait_def::{ImplementorId, TraitInstId, impls_for_trait_and_ty, impls_for_ty},
+        trait_def::{ImplementorId, TraitInstId, impls_for_method},
         trait_resolution::{
             CanonicalGoalQuery, GoalSatisfiability, PredicateListId, TraitSolveCx,
-            goal_query_has_solution, is_goal_query_satisfiable,
+            candidates::MemberName, goal_query_has_solution, is_goal_query_satisfiable,
         },
         ty_def::{TyData, TyId},
         unify::UnificationTable,
@@ -186,6 +186,16 @@ enum TraitFilter<'db> {
     CallableTraits,
 }
 
+impl<'db> TraitFilter<'db> {
+    fn request(self, name: IdentId<'db>) -> (Option<Trait<'db>>, MemberName<'db>) {
+        match self {
+            Self::Any => (None, MemberName::Method(name)),
+            Self::Trait(t) => (Some(t), MemberName::Method(name)),
+            Self::CallableTraits => (None, MemberName::Callable(name)),
+        }
+    }
+}
+
 pub(crate) fn select_trait_method_candidates<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver: &Canonicalized<'db, TyId<'db>>,
@@ -320,11 +330,9 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                     .filter(|&ingot| ingot != scope_ingot),
             ];
             for ingot in search_ingots.into_iter().flatten() {
-                let implementors = if let TraitFilter::Trait(trait_def) = self.filter {
-                    impls_for_trait_and_ty(self.db, ingot, trait_def, self.receiver.canonical())
-                } else {
-                    impls_for_ty(self.db, ingot, self.receiver.canonical())
-                };
+                let (trait_, member) = self.filter.request(self.method_name);
+                let implementors =
+                    impls_for_method(self.db, ingot, trait_, member, self.receiver.canonical());
                 for &imp in implementors {
                     self.insert_impl_trait_method_cand(imp);
                 }

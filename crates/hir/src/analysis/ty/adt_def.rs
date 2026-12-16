@@ -101,6 +101,7 @@ pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
                 &Pattern::SelfTy {
                     ty,
                     trait_: Some(pinned),
+                    member: None,
                 },
                 *implementor,
             ) else {

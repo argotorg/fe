@@ -12,13 +12,14 @@ use common::ingot::Ingot;
 use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 
+use crate::analysis::ty::trait_resolution::candidates::CandidateOrigin;
 use crate::{
     analysis::{
         HirAnalysisDb,
         semantic::{SemOrigin, SemanticInstance, access::TrustSite},
         ty::ty_check::BodyOwner,
     },
-    hir_def::{BlockKind, Body, Expr, ExprId, HirIngot, ImplTrait, ItemKind, Partial, StmtId},
+    hir_def::{BlockKind, Body, Expr, ExprId, HirIngot, ItemKind, Partial, StmtId},
     span::lazy_spans::{LazyBodySpan, LazyExprSpan, LazyStmtSpan},
     visitor::{Visitor, VisitorCtxt, walk_body, walk_expr, walk_stmt},
 };
@@ -36,7 +37,7 @@ pub struct Reliance<'db> {
     /// The implementation whose header or `where` clause ran this code when it
     /// was compared with a requirement of the checked package (the candidate
     /// charge), if it is the reason the code ran.
-    pub via: Option<ImplTrait<'db>>,
+    pub via: Option<CandidateOrigin<'db>>,
 }
 
 #[salsa::interned]
@@ -69,7 +70,7 @@ impl<'db> PackageEvidence<'db> {
     pub(crate) fn through(
         self,
         db: &'db dyn HirAnalysisDb,
-        implementation: ImplTrait<'db>,
+        implementation: CandidateOrigin<'db>,
     ) -> Self {
         if self.is_empty() {
             return self;

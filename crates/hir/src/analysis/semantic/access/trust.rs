@@ -28,6 +28,7 @@ use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 use url::Url;
 
+use crate::analysis::ty::trait_resolution::candidates::CandidateOrigin;
 use crate::hir_def::HirIngot;
 use crate::semantic::{adt_grows, param_env};
 use crate::{
@@ -1956,7 +1957,7 @@ pub struct UntrustedUnsafeUse<'db> {
     pub author: Ingot<'db>,
     /// The implementation, in another package, that the compiler compared with a
     /// requirement of this one, and whose header or `where` clause ran the code.
-    pub through: Option<ImplTrait<'db>>,
+    pub through: Option<CandidateOrigin<'db>>,
 }
 
 impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
@@ -2006,13 +2007,17 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
         // The unsafe code ran in a header or `where` clause that the compiler
         // compared with a requirement written here.
         if let Some(implementation) = self.through {
-            let owner = self.dependency_name(db, implementation.top_mod(db).ingot(db).base(db));
+            let (module, span) = match implementation {
+                CandidateOrigin::Trait(i) => (i.top_mod(db), i.span().resolve(db)),
+                CandidateOrigin::Inherent(i) => (i.top_mod(db), i.span().resolve(db)),
+            };
+            let owner = self.dependency_name(db, module.ingot(db).base(db));
             labels.push(SubDiagnostic::new(
                 LabelStyle::Secondary,
                 format!(
                     "this implementation in `{owner}` is compared with the requirement here; its header or `where` clause uses unsafe code in `{name}`"
                 ),
-                implementation.span().resolve(db),
+                span,
             ));
         }
         CompleteDiagnostic::new(

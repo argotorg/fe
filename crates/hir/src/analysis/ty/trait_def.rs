@@ -31,7 +31,7 @@ use super::{
     trait_lower::collect_implementor_methods,
     trait_resolution::{
         TraitSolveCx,
-        candidates::{Pattern, admit},
+        candidates::{MemberName, Pattern, admit},
         constraint::collect_candidate_constraints,
         is_goal_satisfiable, normalize_trait_inst_preserving_validity,
     },
@@ -85,18 +85,14 @@ fn impls_for_trait_def_cycle_initial<'db>(
     Vec::new()
 }
 
-/// Returns implementors for `trait_def` whose self type can apply to `ty`.
-///
-/// Method lookup knows both halves of this key for explicitly selected traits
-/// (notably operator traits). Intersecting them before completing candidates is
-/// important: receiver-only lookup necessarily includes every blanket and
-/// otherwise unindexed impl, whose signatures may themselves require method
-/// lookup while being lowered.
+/// Filter on both the requested member and any explicit trait before
+/// instantiating or completing a header.
 #[salsa::tracked]
-pub(crate) fn impls_for_trait_and_ty<'db>(
+pub(crate) fn impls_for_method<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
-    trait_def: Trait<'db>,
+    trait_def: Option<Trait<'db>>,
+    member: MemberName<'db>,
     ty: Canonical<TyId<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
@@ -106,7 +102,8 @@ pub(crate) fn impls_for_trait_and_ty<'db>(
         ingot,
         &mut table,
         ty,
-        ImplHeader::Trait(trait_def),
+        trait_def,
+        Some(member),
         |_, _| true,
     )
     .into_iter()
@@ -638,30 +635,14 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
     let solve_cx = TraitSolveCx::new(db, ingot.root_mod(db).scope()).with_assumptions(assumptions);
-    impls_matching(
-        db,
-        ingot,
-        &mut table,
-        ty,
-        ImplHeader::SelfTy,
-        |table, inst| {
-            inst.constraints(db).list(db).iter().all(|&constraint| {
-                matches!(
-                    is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, table)),
-                    GoalSatisfiability::Satisfied(_)
-                )
-            })
-        },
-    )
-}
-
-/// What the header of an impl must match besides its self type.
-#[derive(Clone, Copy)]
-enum ImplHeader<'db> {
-    /// Any trait.
-    SelfTy,
-    /// This trait, with any arguments.
-    Trait(Trait<'db>),
+    impls_matching(db, ingot, &mut table, ty, None, None, |table, inst| {
+        inst.constraints(db).list(db).iter().all(|&constraint| {
+            matches!(
+                is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, table)),
+                GoalSatisfiability::Satisfied(_)
+            )
+        })
+    })
 }
 
 /// The implementors in `ingot` whose header matches `ty` and `header`, and
@@ -672,16 +653,13 @@ fn impls_matching<'db>(
     ingot: Ingot<'db>,
     table: &mut UnificationTable<'db>,
     ty: TyId<'db>,
-    header: ImplHeader<'db>,
+    trait_def: Option<Trait<'db>>,
+    member: Option<MemberName<'db>>,
     mut applies: impl FnMut(&mut UnificationTable<'db>, ImplementorId<'db>) -> bool,
 ) -> Vec<ImplementorId<'db>> {
     if ty.has_invalid(db) || ty.base_ty(db).is_never(db) {
         return vec![];
     }
-    let trait_def = match header {
-        ImplHeader::SelfTy => None,
-        ImplHeader::Trait(trait_def) => Some(trait_def),
-    };
     let env = ingot_trait_env(db, ingot);
     let mut raw_impls = match trait_def {
         Some(trait_def) => env.impls_for_trait(db, trait_def),
@@ -697,6 +675,7 @@ fn impls_matching<'db>(
     let pattern = Pattern::SelfTy {
         ty,
         trait_: trait_def,
+        member,
     };
     raw_impls
         .into_iter()
@@ -734,7 +713,7 @@ pub(crate) fn impls_for_ty<'db>(
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
-    impls_matching(db, ingot, &mut table, ty, ImplHeader::SelfTy, |_, _| true)
+    impls_matching(db, ingot, &mut table, ty, None, None, |_, _| true)
         .into_iter()
         .map(|implementor| complete_impl_trait(db, implementor))
         .collect()
