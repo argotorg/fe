@@ -3699,7 +3699,7 @@ impl<'db> TypeAlias<'db> {
     /// Semantic alias target type (convenience over lower_type_alias).
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
         let ta = lower_type_alias(db, self);
-        *ta.alias_to.skip_binder()
+        ta.alias_to(db).instantiate_identity()
     }
 
     /// Type lowering errors for the alias target type.

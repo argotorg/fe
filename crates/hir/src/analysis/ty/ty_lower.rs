@@ -931,9 +931,12 @@ fn lower_type_alias_from_hir_in_mode<'db>(
     let Some(hir_ty) = alias_type_ref else {
         return TyAlias {
             alias,
-            alias_to: Binder::bind(alias.into(), TyId::invalid(db, InvalidCause::ParseError)),
+            template: TyAliasTemplate::new(
+                db,
+                TyId::invalid(db, InvalidCause::ParseError),
+                Vec::new(),
+            ),
             param_set,
-            formed_types: Binder::bind(alias.into(), Vec::new()),
         };
     };
 
@@ -973,8 +976,7 @@ fn lower_type_alias_from_hir_in_mode<'db>(
     let formed_types = lowered.into_template_types(db);
     TyAlias {
         alias,
-        alias_to: Binder::bind(alias.into(), alias_to),
-        formed_types: Binder::bind(alias.into(), formed_types),
+        template: TyAliasTemplate::new(db, alias_to, formed_types),
         param_set,
     }
 }
@@ -986,12 +988,12 @@ fn lower_type_alias_cycle_initial<'db>(
 ) -> TyAlias<'db> {
     TyAlias {
         alias,
-        alias_to: Binder::bind(
-            alias.into(),
+        template: TyAliasTemplate::new(
+            db,
             TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias])),
+            Vec::new(),
         ),
         param_set: GenericParamTypeSet::empty(db, alias.scope()),
-        formed_types: Binder::bind(alias.into(), Vec::new()),
     }
 }
 
@@ -1035,14 +1037,40 @@ fn evaluate_params_precursor_cycle_initial<'db>(
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub struct TyAlias<'db> {
     pub alias: HirTypeAlias<'db>,
-    pub alias_to: Binder<'db, TyId<'db>>,
-    pub(crate) formed_types: Binder<'db, Vec<TyId<'db>>>,
+    template: TyAliasTemplate<'db>,
     pub param_set: GenericParamTypeSet<'db>,
+}
+
+/// A path result also fits in the compiler's type error representation.
+/// Keep the alias's operand list behind the same handle as its right side.
+#[salsa::interned]
+#[derive(Debug)]
+struct TyAliasTemplate<'db> {
+    #[returns(copy)]
+    rhs: TyId<'db>,
+    formed_types: Vec<TyId<'db>>,
 }
 
 impl<'db> TyAlias<'db> {
     pub fn params(&self, db: &'db dyn HirAnalysisDb) -> &'db [TyId<'db>] {
         self.param_set.params(db)
+    }
+
+    pub fn alias_to(&self, db: &'db dyn HirAnalysisDb) -> Binder<'db, TyId<'db>> {
+        Binder::bind(self.alias.into(), self.template.rhs(db))
+    }
+
+    pub(crate) fn instantiated_formed_types(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        args: &[TyId<'db>],
+    ) -> Vec<TyId<'db>> {
+        let forms = self.template.formed_types(db);
+        if forms.is_empty() {
+            Vec::new()
+        } else {
+            Binder::bind(self.alias.into(), forms.clone()).instantiate(db, args)
+        }
     }
 
     /// Instantiates the alias with `args` and the defaults of the parameters
@@ -1103,7 +1131,7 @@ impl<'db> TyAlias<'db> {
                 Ok(args)
             });
         match completed {
-            Ok(args) => (self.alias_to.instantiate(db, &args), Some(args)),
+            Ok(args) => (self.alias_to(db).instantiate(db, &args), Some(args)),
             Err(cause) => (TyId::invalid(db, cause), None),
         }
     }

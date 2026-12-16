@@ -733,14 +733,10 @@ impl<'db> PathRes<'db> {
         };
         if let PathRes::TyAlias(alias, _, Some(args)) = self {
             args.iter().copied().for_each(&mut add);
-            if !alias.formed_types.skip_binder().is_empty() {
-                alias
-                    .formed_types
-                    .clone()
-                    .instantiate(db, args)
-                    .into_iter()
-                    .for_each(&mut add);
-            }
+            alias
+                .instantiated_formed_types(db, args)
+                .into_iter()
+                .for_each(&mut add);
         }
         if let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = self
             && ty.flags(db).intersects(flags)

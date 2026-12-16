@@ -525,9 +525,11 @@ fn caller_premises<'db>(
             .parent_item(db)
             .and_then(|parent| impl_self_ty(db, parent)),
         GenericParamOwner::Impl(_) | GenericParamOwner::ImplTrait(_) => impl_self_ty(db, item),
-        GenericParamOwner::TypeAlias(alias) => {
-            Some(lower_type_alias(db, alias).alias_to.instantiate_identity())
-        }
+        GenericParamOwner::TypeAlias(alias) => Some(
+            lower_type_alias(db, alias)
+                .alias_to(db)
+                .instantiate_identity(),
+        ),
         _ => None,
     };
     for ty in caller_args(db, caller, implied.into_iter().collect())? {
