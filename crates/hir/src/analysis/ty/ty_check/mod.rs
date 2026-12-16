@@ -1634,9 +1634,67 @@ fn visit_assoc_bounds<'db>(
     }
 }
 
+/// Follow the constructors written by this default, using their completed
+/// arguments. A replacement for a bare parameter belongs to the earlier
+/// position that supplied it. A separate occurrence of the same completed
+/// type still belongs here. Projection results are read through the named
+/// member, whose own template distinguishes a replacement from a new ADT.
+fn default_adt_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    template: TyId<'db>,
+    completed: TyId<'db>,
+) -> Vec<TraitInstId<'db>> {
+    let mut goals = Vec::new();
+    let mut pending = vec![(template, completed)];
+    let mut visited = FxHashSet::default();
+    while let Some((written, actual)) = pending.pop() {
+        if !visited.insert((written, actual)) {
+            continue;
+        }
+        let (head, args) = written.decompose_ty_app(db);
+        if args.is_empty()
+            && matches!(
+                head.data(db),
+                TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_)
+            )
+        {
+            continue;
+        }
+        if actual.adt_def(db).is_some() {
+            goals.extend_from_slice(
+                super::trait_resolution::type_requirement_goals(db, actual).list(db),
+            );
+        }
+        // F<A> may acquire a prefix of arguments from the constructor
+        // supplied for F. Only the trailing arguments were written here.
+        let (_, applied) = actual.decompose_ty_app(db);
+        pending.extend(
+            args.iter()
+                .rev()
+                .copied()
+                .zip(applied.iter().rev().copied()),
+        );
+    }
+    goals
+}
+
+/// Only queried for an applied local type default introducing requirements.
+/// Keep the declaration's canonicalization evidence with its source.
+#[salsa::tracked(returns(ref))]
+fn declared_default_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    template: TyId<'db>,
+) -> (Vec<TraitInstId<'db>>, PackageEvidence<'db>) {
+    let mut sink = EvidenceSink::for_query();
+    let declared = super::generic_defaults::canonical_type_default(db, owner, template, &mut sink);
+    (default_adt_goals(db, template, declared), sink.finish(db))
+}
+
 /// Proofs and projections at the reference completing a trait's arguments.
 /// The constants are retained separately, including on failed lowering.
 pub(crate) struct TraitRequirements<'db> {
+    pub(crate) defaults: Vec<(WrittenSource<'db>, PackageEvidence<'db>)>,
     pub(crate) span: DynLazySpan<'db>,
     pub(crate) goals: Vec<TraitInstId<'db>>,
     pub(crate) projections: Vec<(TraitInstId<'db>, super::const_ty::ProjectionName<'db>)>,
@@ -1648,6 +1706,7 @@ impl<'db> TraitRequirements<'db> {
             span,
             goals: Vec::new(),
             projections: Vec::new(),
+            defaults: Vec::new(),
         }
     }
 
@@ -1663,42 +1722,29 @@ impl<'db> TraitRequirements<'db> {
         };
         // Explicit type arguments have their own written sites. Only the
         // arguments checked at this reference can introduce more proofs here.
-        let adt_goals = |arg| {
-            adt_types_in(db, arg, FxHashSet::default(), None, None)
-                .into_iter()
-                .flat_map(|ty| type_requirement_goals(db, ty).list(db).iter().copied())
-        };
+        let owner = GenericParamOwner::Trait(inst.def(db));
         for (index, arg) in mode.arguments(db, inst) {
-            // A local default owns proofs it already poses as written. Use
-            // the source parameter slot, so an identical argument in another
-            // slot cannot hide a new proof introduced by substitution.
-            let mut goals = adt_goals(arg).peekable();
-            if goals.peek().is_none() {
-                continue;
-            }
             if let Some(index) = index
                 && !arg.is_const_ty(db)
-                && inst.def(db).scope().ingot(db) == solve_cx.origin_ingot()
-                && let Ok(Some(GenericDefault::Type(template))) =
-                    generic_default(db, inst.def(db).into(), index)
+                && let Ok(Some(GenericDefault::Type(template))) = generic_default(db, owner, index)
             {
-                // Compare the proofs of the normalized declaration, including
-                // ADTs supplied by a projection, in its own parameter scope.
-                let declared = template.instantiate_identity();
-                let declared = if declared.has_projection(db) {
-                    normalize_ty(
-                        db,
-                        declared,
-                        inst.def(db).scope(),
-                        PredicateListId::empty_list(db),
-                    )
-                } else {
-                    declared
-                };
-                let original: FxHashSet<_> = adt_goals(declared).collect();
-                self.goals.extend(goals.filter(|g| !original.contains(g)));
-            } else {
+                let template = template.instantiate_identity();
+                let mut goals = default_adt_goals(db, template, arg);
+                if !goals.is_empty() && owner.scope().ingot(db) == solve_cx.origin_ingot() {
+                    let (declared, evidence) = declared_default_goals(db, owner, template);
+                    if !evidence.is_empty() {
+                        self.defaults
+                            .push((WrittenSource::TypeDefault { owner, index }, *evidence));
+                    }
+                    let original: FxHashSet<_> = declared.iter().copied().collect();
+                    goals.retain(|g| !original.contains(g));
+                }
                 self.goals.extend(goals);
+            } else {
+                for ty in adt_types_in(db, arg, FxHashSet::default(), None, None) {
+                    self.goals
+                        .extend_from_slice(type_requirement_goals(db, ty).list(db));
+                }
             }
         }
         self.goals.extend_from_slice(
@@ -1744,7 +1790,7 @@ fn effect_requirements<'db>(
                     explicit_args: explicit_trait_ty_arg_count(db, ty),
                 },
             );
-            if !site.goals.is_empty() {
+            if !site.defaults.is_empty() || !site.goals.is_empty() {
                 sites.push(site)
             }
         }
@@ -1866,7 +1912,7 @@ pub(crate) fn written_trait_defaults<'db>(
                 );
             }
         }
-        if !site.goals.is_empty() || !site.projections.is_empty() {
+        if !site.defaults.is_empty() || !site.goals.is_empty() || !site.projections.is_empty() {
             sites.push(site);
         }
     };

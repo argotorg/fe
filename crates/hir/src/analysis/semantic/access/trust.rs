@@ -801,6 +801,9 @@ pub(super) fn declaration_judged<'db>(
         });
         for site in sites {
             let mut used = EvidenceBuilder::default();
+            for (source, evidence) in site.defaults {
+                used.union(db, subtract_local_source(db, item, Some(source), evidence));
+            }
             for goal in site.goals {
                 used.union(
                     db,

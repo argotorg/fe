@@ -633,6 +633,22 @@ fn default_arg<'db>(
     }))
 }
 
+/// The same identity at a use and in the declaration's own parameter scope.
+pub(super) fn canonical_type_default<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    ty: TyId<'db>,
+    sink: &mut EvidenceSink<'db>,
+) -> TyId<'db> {
+    canonicalize_ty_for_mode(
+        db,
+        ty,
+        ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None),
+        ConstCanonMode::Identity,
+        sink,
+    )
+}
+
 fn instantiate_type_default<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
@@ -651,13 +667,7 @@ fn instantiate_type_default<'db>(
         } else {
             EvidenceSink::escape(Escape::Unthreaded)
         };
-        let canonical = canonicalize_ty_for_mode(
-            db,
-            applied,
-            ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None),
-            ConstCanonMode::Identity,
-            &mut sink,
-        );
+        let canonical = canonical_type_default(db, owner, applied, &mut sink);
         if !record {
             return canonical;
         }

@@ -13489,3 +13489,117 @@ pub type Result = <S as Local<d::W<3>>>::X",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_preserves_ownership_of_forwarded_trait_arguments() {
+    check_written_trust_sites(
+        "pub trait Inner<const N: usize> {}
+pub struct S {}
+impl Inner<{ u::peek() }> for S {}
+pub struct Bounded<T: Inner<4>> {}
+pub trait Forward<A, B = A> {}
+pub trait Twice<A, B = (A, A)> {}
+pub trait Nested<A, B = (Wrapper<A>, bool)> {}
+pub trait Later<A, B = A, C = (B, A)> {}
+pub trait Separate<A, B = (A, Bounded<S>)> {}
+pub trait Constructor<F: * -> *, A, B = F<A>> {}
+pub struct Wrapper<T> {}
+pub type Pair<T> = (T,T)
+pub trait Diamond<A, B = Pair<Pair<Pair<A>>>> {}
+pub trait Id { type Out }
+impl<T> Id for T { type Out = T }
+pub trait Identity<A: Id, B = <A as Id>::Out> {}
+pub trait Add { type Out }
+impl Add for S { type Out = Bounded<S> }
+pub trait Applied<A: Add, B = <A as Add>::Out> {}",
+        &[
+            (
+                "forwarded",
+                "pub trait Local: d::Forward<d::Bounded<d::S>> {}",
+                &["1:29"],
+            ),
+            (
+                "twice",
+                "pub trait Local: d::Twice<d::Bounded<d::S>> {}",
+                &["1:27"],
+            ),
+            (
+                "nested",
+                "pub trait Local: d::Nested<d::Bounded<d::S>> {}",
+                &["1:28"],
+            ),
+            (
+                "later",
+                "pub trait Local: d::Later<d::Bounded<d::S>> {}",
+                &["1:27"],
+            ),
+            (
+                "diamond",
+                "pub trait Local: d::Diamond<d::Bounded<d::S>> {}",
+                &["1:29"],
+            ),
+            (
+                "separate",
+                "pub trait Local: d::Separate<d::Bounded<d::S>> {}",
+                &["1:18", "1:30"],
+            ),
+            (
+                "constructor",
+                "pub trait Local: d::Constructor<d::Bounded, d::S> {}",
+                &["1:18"],
+            ),
+            (
+                "identity",
+                "pub trait Local: d::Identity<d::Bounded<d::S>> {}",
+                &["1:30"],
+            ),
+            (
+                "projected",
+                "pub trait Local: d::Applied<d::S> {}",
+                &["1:18"],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        "pub struct W<const N: usize> {}
+pub trait Gate {}
+impl Gate for W<3> {}
+impl Gate for W<{ u::peek() }> {}
+pub struct Guard<T: Gate> {}
+pub const fn index() -> usize { 3 }
+pub const fn read() -> usize { u::peek() - 1 }",
+        &[
+            (
+                "closed",
+                "pub trait Local<A = d::Guard<d::W<{ d::index() }>>> {}
+pub fn f<T: Local>() {}
+pub fn g<T: Local>() {}",
+                &["1:21"],
+            ),
+            (
+                "mixed",
+                "pub trait Local<X, A = (X, d::Guard<d::W<{ d::index() }>>)> {}
+pub fn f<T: Local<u8>>() {}",
+                &["1:28"],
+            ),
+            (
+                "body",
+                "pub trait Local<A = d::W<{ d::read() }>> {}
+pub fn f<T: Local>() {}",
+                &["1:1"],
+            ),
+            (
+                "body_and_bound",
+                "pub trait Local<A = d::Guard<d::W<{ d::read() }>>> {}
+pub fn f<T: Local>() {}",
+                &["1:1", "1:21"],
+            ),
+            (
+                "changed",
+                "pub trait Local<const N: usize, A = d::Guard<d::W<N>>> where d::W<N>: d::Gate {}
+pub fn f<T: Local<3>>() {}",
+                &["1:37", "1:62", "2:13"],
+            ),
+        ],
+    );
+}
