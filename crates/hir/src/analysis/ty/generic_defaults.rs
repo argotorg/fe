@@ -15,7 +15,7 @@ use super::{
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
     ty_check::{
         BodyOwner, ConstRef, TypedBody, ValuePathRef, check_generic_default_body_types,
-        diags_allow_evaluation, infer_body,
+        diags_allow_evaluation, infer_body, written_const_args,
     },
     ty_def::{
         ArgumentFailure, ArgumentFailureOrigin, BorrowKind, InvalidCause, Kind, PrimTy, TyBase,
@@ -39,7 +39,7 @@ use crate::{
     },
     hir_def::{
         Body, Expr, ExprId, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, Pat,
-        PatId, PathId, TypeId, TypeKind, scope_graph::ScopeId,
+        PatId, PathId, TypeId, scope_graph::ScopeId,
     },
     semantic::trait_self_predicate,
     span::{item::LazyBodySpan, path::LazyPathSpan, types::LazyTySpan},
@@ -917,6 +917,13 @@ impl<'db> Visitor<'db> for ConstBodyDependencies<'db> {
                 .as_ref()
         }) {
             self.keys.extend(keys.iter().copied());
+        } else if !self.nested_expected.contains_key(&body)
+            && matches!(
+                body.expr(self.db).data(self.db, body),
+                Partial::Present(Expr::Lit(_))
+            )
+        {
+            // An erased literal has no names or implicit operands to resolve.
         } else {
             // A separately inferred body whose expected type was erased before
             // inference needs a type template to resolve implicit operands.
@@ -925,9 +932,12 @@ impl<'db> Visitor<'db> for ConstBodyDependencies<'db> {
     }
 
     fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, ty: TypeId<'db>) {
-        if let TypeKind::Array(_, Partial::Present(length)) = ty.data(self.db) {
-            self.nested_expected.insert(*length, TyId::usize(self.db));
-        }
+        self.nested_expected.extend(written_const_args(
+            self.db,
+            ty,
+            ctxt.scope(),
+            self.typed.assumptions(),
+        ));
         walk_type(self, ctxt, ty);
     }
 
@@ -945,17 +955,28 @@ impl<'db> Visitor<'db> for ConstBodyDependencies<'db> {
             typed.expr_ty(self.db, expr).visit_with(self);
             if let Some(callable) = typed.callable_expr(expr) {
                 callable.generic_args().visit_with(self);
-                callable.trait_inst().visit_with(self);
+                if let Some(inst) = callable.trait_inst() {
+                    inst.visit_with(self);
+                }
             }
-            match typed.expr_const_ref(expr) {
+            let const_ref = typed.expr_const_ref(expr);
+            match const_ref {
                 Some(ConstRef::TraitConst { use_, .. }) => use_.inst().visit_with(self),
                 Some(ConstRef::InherentConst(use_)) => use_.receiver_ty().visit_with(self),
                 _ => {}
             }
-            if let Some(ValuePathRef::TypeConst(ty)) = typed.value_path_ref(expr) {
+            let value_ref = typed.value_path_ref(expr);
+            if let Some(ValuePathRef::TypeConst(ty)) = value_ref {
                 ty.visit_with(self);
             }
-            if matches!(data, Expr::Path(_)) && typed.expr_binding(expr).is_some() {
+            if let Expr::Path(Partial::Present(path)) = data
+                && path.is_bare_ident(self.db)
+                && (typed.expr_binding(expr).is_some()
+                    || const_ref.is_some()
+                    || value_ref.is_some())
+            {
+                // A bare value path's actual result is already recorded above.
+                // Its type-namespace alternatives are not dependencies.
                 return;
             }
         }

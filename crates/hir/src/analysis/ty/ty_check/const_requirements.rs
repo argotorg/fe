@@ -2730,7 +2730,7 @@ fn trait_ref_const_args<'db>(
 /// The anonymous constants written directly in `hir_ty`, each with the type
 /// its position checks it against: an array's length, or the arguments of its
 /// path's segments (`segment_const_args`).
-fn written_const_args<'db>(
+pub(in crate::analysis::ty) fn written_const_args<'db>(
     db: &'db dyn HirAnalysisDb,
     hir_ty: crate::hir_def::TypeId<'db>,
     scope: ScopeId<'db>,

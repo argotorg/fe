@@ -771,6 +771,9 @@ struct Fam<P: * -> Constraint> {}
 trait Limit { const END: usize }
 struct Three {}
 impl Limit for Three { const END: usize = 3 }
+const STEP: usize = 1
+const fn step() -> usize { 7 }
+type Byte<const K: usize> = u8
 "#;
     let check = |formals: &str, supertraits: &str, computation: &str, use_site: &str| {
         let src = format!(
@@ -824,16 +827,26 @@ impl Limit for Three { const END: usize = 3 }
     ] {
         assert!(check("const N: usize", ": Limit", &computation, alias).is_empty());
     }
-    let concrete_assoc = loop_.replace("i < N", "i < Three::END");
+    let concrete_assoc = loop_.replace("i < N", "i < N + Three::END - 3");
     assert_eq!(
         check("const N: usize", "", &concrete_assoc, alias),
         missing("trait T<3>")
     );
-    let shadowed = loop_.replace("i += 1", "let M: usize = 1\n            i += M");
+    let shadowed = loop_.replace("i += 1", "let step: usize = 1\n            i += step");
     assert_eq!(check(open, "", &shadowed, alias), missing("trait T<3>"));
     let with_array = loop_.replace("i += 1", "let _: [u8; {1}] = [0]\n            i += 1");
     assert_eq!(
         check("const N: usize", "", &with_array, alias),
+        missing("trait T<3>")
+    );
+    let collision = loop_.replace("i += 1", "i += STEP");
+    assert_eq!(
+        check("const N: usize, STEP = u8", "", &collision, alias),
+        missing("trait T<3>")
+    );
+    let erased = loop_.replace("i += 1", "let _: Byte<{1}> = 0\n            i += 1");
+    assert_eq!(
+        check("const N: usize", "", &erased, alias),
         missing("trait T<3>")
     );
 
