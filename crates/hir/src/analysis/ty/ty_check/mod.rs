@@ -1751,7 +1751,7 @@ fn effect_requirements<'db>(
         }
         ItemKind::ImplTrait(impl_trait) => {
             for (idx, row) in impl_trait.rows(db).iter().enumerate() {
-                if row.effects.is_some() && lower_impl_trait(db, impl_trait).is_some() {
+                if row.effects.is_some() && impl_trait.trait_inst_result(db).is_ok() {
                     read(
                         EffectParamOwner::ImplTraitRow {
                             impl_trait,
@@ -1828,7 +1828,7 @@ pub(crate) fn written_trait_defaults<'db>(
         );
         if let Ok(&inst) = result.as_ref() {
             let inst = match kind {
-                Subject::Implementation(i) => lower_impl_trait(db, i).map(|imp| imp.trait_(db)),
+                Subject::Implementation(i) => i.trait_inst_result(db).ok(),
                 _ if super::shape::names_shape_without_mode(db, &inst)
                     || (owner_self.is_none()
                         && inst.self_ty(db).contains_assoc_ty_of_param(db)) =>

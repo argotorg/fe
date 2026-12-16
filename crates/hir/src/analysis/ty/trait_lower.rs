@@ -641,7 +641,9 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     let generic_args = path.generic_args(db);
     // Lower provided explicit args (excluding Self) as a type's generic args
     // are: a path among them is the constant it names, if it names one.
-    let lowered = lower_generic_arg_list(db, generic_args, scope, assumptions, lowering_cx);
+    let lowered = lowering_cx.explicit_trait_argument(|| {
+        lower_generic_arg_list(db, generic_args, scope, assumptions, lowering_cx)
+    });
     let mut provided_explicit = Vec::new();
     let mut assoc_bindings = IndexMap::new();
     let mut assoc_kind_err = None;
@@ -656,11 +658,13 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
                     let is_shape =
                         mode.is_some() || t.assoc_ty(db, name).is_some_and(|decl| decl.is_shape());
                     // An associated shape is bound to a shape, at a mode.
-                    let ty = if is_shape {
-                        lower_shape_value(db, ty, scope, assumptions, lowering_cx)
-                    } else {
-                        lower_hir_ty_with_minter(db, ty, scope, assumptions, lowering_cx)
-                    };
+                    let ty = lowering_cx.explicit_trait_argument(|| {
+                        if is_shape {
+                            lower_shape_value(db, ty, scope, assumptions, lowering_cx)
+                        } else {
+                            lower_hir_ty_with_minter(db, ty, scope, assumptions, lowering_cx)
+                        }
+                    });
                     if !is_shape
                         && assoc_kind_err.is_none()
                         && let Some(expected) = assoc_ty_mismatch_expected_kind(db, t, name, ty)

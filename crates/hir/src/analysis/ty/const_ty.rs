@@ -323,6 +323,23 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
+    /// When recording a trait's own defaults, leave the projections of a
+    /// written argument to its own site. Keep constant evidence, including
+    /// any collected before an error. Ordinary path recording is unchanged.
+    pub(crate) fn explicit_trait_argument<R>(&self, lower: impl FnOnce() -> R) -> R {
+        let Some(projections) = self
+            .projections
+            .as_ref()
+            .filter(|_| self.only_trait_defaults)
+        else {
+            return lower();
+        };
+        let start = projections.borrow().len();
+        let result = lower();
+        projections.borrow_mut().truncate(start);
+        result
+    }
+
     /// Runs `resolve` without recording its resolutions. A path written in
     /// an anonymous constant's body belongs to that body, whose inference
     /// records it, so a type lowering that reads the constant does not.

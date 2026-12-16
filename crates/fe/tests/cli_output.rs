@@ -13387,3 +13387,38 @@ pub trait Erased<A = Alias<S>> {{}}"
         ],
     );
 }
+
+#[test]
+fn test_cli_check_keeps_nested_default_projections_at_the_explicit_argument() {
+    check_written_trust_sites(
+        "pub struct S {}
+pub trait Project { type Out }
+impl Project for S { type Out = [u8; u::peek()] }
+pub struct Wrapped<T = <S as Project>::Out> {}
+pub trait Outer<T = <S as Project>::Out> {}
+pub trait Pair<A, B = <S as Project>::Out> {}",
+        &[
+            (
+                "explicit",
+                "pub trait Local: d::Outer<d::Wrapped> {}",
+                &["1:27"],
+            ),
+            ("omitted", "pub trait Local: d::Outer {}", &["1:18"]),
+            (
+                "override_arg",
+                "pub trait Local: d::Outer<d::Wrapped<u8>> {}",
+                &[],
+            ),
+            (
+                "generic",
+                "pub fn f<T: d::Outer<d::Wrapped>>() {}",
+                &["1:37"],
+            ),
+            (
+                "both",
+                "pub trait Local: d::Pair<d::Wrapped> {}",
+                &["1:18", "1:26"],
+            ),
+        ],
+    );
+}

@@ -2758,9 +2758,9 @@ pub(crate) fn resolve_name_res_with_minter<'db>(
                         // resolve yet, such as `Q::T` in `Option<Q::T>` before `Q: Ty` is
                         // collected, fails the trait path, so its bound waits for the others.
                         for (arg_idx, arg) in path.generic_args(db).data(db).iter().enumerate() {
-                            if let Some((nth, result)) =
+                            if let Some((nth, result)) = lowering_cx.explicit_trait_argument(|| {
                                 trait_arg_path_error(db, arg, scope, assumptions, lowering_cx)
-                            {
+                            }) {
                                 return Err(PathResError::new(
                                     PathResErrorKind::TraitGenericArgType {
                                         arg_idx,
