@@ -874,14 +874,31 @@ mod tests {
             )),
             "overflow payload must be straight-line code"
         );
-        for immediate in ["0x4e487b71", "0x11"] {
-            assert!(
-                payload.iter().any(|instruction| opcodes
-                    .get(&instruction.key)
-                    .is_some_and(|opcode| opcode.immediate.as_deref() == Some(immediate))),
-                "shared payload must encode Panic(0x11), missing {immediate}"
-            );
-        }
+        // The high four bytes of the first word hold the Panic selector.
+        // Sonatina can push the entire word or shift the selector left by 224.
+        let ops: Vec<_> = payload
+            .iter()
+            .map(|instruction| {
+                let op = opcodes[&instruction.key];
+                (op.opcode.as_str(), op.immediate.as_deref())
+            })
+            .collect();
+        let selector_word = format!("0x4e487b71{}", "00".repeat(28));
+        assert!(
+            ops.contains(&("PUSH32", Some(selector_word.as_str())))
+                || ops.windows(3).any(|seq| {
+                    seq == [
+                        ("PUSH4", Some("0x4e487b71")),
+                        ("PUSH1", Some("0xe0")),
+                        ("SHL", None),
+                    ]
+                }),
+            "shared payload must encode the Panic selector: {ops:?}"
+        );
+        assert!(
+            ops.contains(&("PUSH1", Some("0x11"))),
+            "shared payload must encode arithmetic overflow: {ops:?}"
+        );
         let revert = tail[revert_index];
         assert!(
             revert.classification != debug_export::InstructionClassification::SourceMapped
