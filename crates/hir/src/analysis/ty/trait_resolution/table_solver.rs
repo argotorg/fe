@@ -1401,7 +1401,7 @@ impl<'db> TypeDepthBudget<'db> {
     }
 }
 
-fn type_depth_growth_exceeded(initial_depth: usize, current_depth: usize) -> bool {
+pub(super) fn type_depth_growth_exceeded(initial_depth: usize, current_depth: usize) -> bool {
     current_depth.saturating_sub(initial_depth) > MAXIMUM_TYPE_GROWTH
 }
 

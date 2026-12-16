@@ -10383,3 +10383,89 @@ impl<T, const N: usize> WithSibling<P<{ dependent(N) }>, P<{ u::peek() }>> for W
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
+
+/// Binding depth is limited by growth of the terms, independent of how many
+/// implementations a requirement reaches.
+#[test]
+fn test_cli_trust_candidate_charge_bounds_structural_growth() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_package_using_u(
+        root,
+        "d",
+        "pub struct Wrap<T> {}
+pub struct End<T, const N: usize> {}
+pub struct Key<T, const N: usize> {}
+pub trait A {}
+pub trait B<const M: usize> {}
+impl<T> A for Wrap<T> where T: A {}
+impl<T, const N: usize> A for End<T, N> where Key<T, N>: B<0> {}
+impl<T> B<0> for Key<T, 3> {}
+impl<T> B<{ u::peek() - 4 }> for Key<T, 9> {}
+pub trait TypeGrowth {}
+impl<T> TypeGrowth for Wrap<T> where Wrap<Wrap<T>>: TypeGrowth {}
+pub trait ConstGrowth {}
+impl<T, const N: usize> ConstGrowth for Key<T, N> where Key<T, { N + 1 }>: ConstGrowth {}
+",
+        true,
+    );
+    let wrapped = |count: usize, n| {
+        let mut ty = format!("End<T, {n}>");
+        for _ in 0..count {
+            ty = format!("Wrap<{ty}>");
+        }
+        format!("{ty}: A")
+    };
+    let cases = [
+        ("boundary6", wrapped(6, 3), false, 0),
+        ("boundary7", wrapped(7, 3), false, 0),
+        ("boundary7_grant", wrapped(7, 3), true, 0),
+        ("genuine", wrapped(6, 9), false, 1),
+        ("genuine_grant", wrapped(6, 9), true, 0),
+        ("growth_types", "Wrap<T>: TypeGrowth".to_owned(), false, 0),
+        (
+            "growth_consts",
+            "Key<T, 0>: ConstGrowth".to_owned(),
+            false,
+            0,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, predicate, granted, expected) in cases {
+        let package = root.join(name);
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        fs::create_dir_all(package.join("src")).expect("create growth control");
+        fs::write(
+            package.join("fe.toml"),
+            format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nd = {{ path = \"../d\"{allow} }}\n"
+            ),
+        )
+        .expect("write growth control manifest");
+        fs::write(
+            package.join("src/lib.fe"),
+            format!(
+                "use d::{{A, ConstGrowth, End, Key, TypeGrowth, Wrap}}\npub fn probe<T>() where {predicate} {{}}\n"
+            ),
+        )
+        .expect("write growth control source");
+        let Some((out, rc)) =
+            run_fe_check_bounded_with_env(&package, 90, &[("FE_TRUST_ORACLE", "1")])
+        else {
+            failures.push(format!("{name}: checking did not finish within 90 s"));
+            continue;
+        };
+        if out.matches("error[").count() != expected
+            || (rc == 0) != (expected == 0)
+            || out.contains("trust-oracle:")
+            || (expected == 1
+                && (!out.contains("error[16-0015]")
+                    || !out.lines().any(|line| line.ends_with("src/lib.fe:2:25"))
+                    || !out.contains("this implementation in `d` is compared")))
+        {
+            failures.push(format!("{name}: expected {expected} denial(s):\n{out}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}

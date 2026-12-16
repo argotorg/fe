@@ -14,7 +14,10 @@ use std::collections::VecDeque;
 use common::ingot::Ingot;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{TraitSolveCx, table_solver::is_shape_eval_head};
+use super::{
+    TraitSolveCx,
+    table_solver::{is_shape_eval_head, type_depth_growth_exceeded},
+};
 use crate::{
     analysis::{
         HirAnalysisDb,
@@ -23,7 +26,7 @@ use crate::{
         ty::{
             canonical::Canonical,
             const_ty::{
-                ConstCaptureEnv, ConstTyData, type_constants_evidence,
+                ConstCaptureEnv, ConstTyData, ConstTyId, type_constants_evidence,
                 written_body_closed_parts_evidence,
             },
             corelib::resolve_core_trait,
@@ -38,7 +41,7 @@ use crate::{
             ty_check::where_predicate_bodies,
             ty_def::{PrimTy, TyBase, TyData, TyId},
             unify::UnificationTable,
-            visitor::{TyVisitor, walk_ty},
+            visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty},
         },
     },
     core::hir_def::{
@@ -336,9 +339,74 @@ pub(crate) struct CandidateCharge<'db> {
     pub(crate) evidence: PackageEvidence<'db>,
 }
 
-/// The depth after which an implementation is charged with its parameters
-/// unbound: the set of implementations is finite, so the closure ends.
-const MAX_CHARGE_DEPTH: usize = 6;
+/// The exact charge keys contain symbolic constant terms as well as types.
+/// The solver's ordinary type depth only measures a constant's value type
+/// and would miss growth in captured arguments.
+struct ChargeDepth<'db> {
+    db: &'db dyn HirAnalysisDb,
+    maximum: usize,
+    depths: FxHashMap<ChargeTerm<'db>, usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ChargeTerm<'db> {
+    Type(TyId<'db>),
+    Const(ConstTyId<'db>),
+}
+
+impl<'db> ChargeDepth<'db> {
+    fn measure(&mut self, value: impl TyVisitable<'db>) -> usize {
+        self.maximum = 0;
+        value.visit_with(self);
+        self.maximum
+    }
+
+    fn visit_term(&mut self, term: ChargeTerm<'db>) {
+        let depth = match self.depths.get(&term) {
+            Some(&depth) => depth,
+            None => {
+                let parent = std::mem::take(&mut self.maximum);
+                let increment = match term {
+                    ChargeTerm::Type(ty) => {
+                        walk_ty(self, ty);
+                        1
+                    }
+                    ChargeTerm::Const(constant) => {
+                        walk_const_ty(self, &constant);
+                        usize::from(matches!(
+                            constant.data(self.db),
+                            ConstTyData::Abstract(..)
+                                | ConstTyData::Computation { .. }
+                                | ConstTyData::UnEvaluated { .. }
+                        ))
+                    }
+                };
+                let depth = self.maximum + increment;
+                self.depths.insert(term, depth);
+                self.maximum = parent;
+                depth
+            }
+        };
+        self.maximum = self.maximum.max(depth);
+    }
+}
+
+impl<'db> TyVisitor<'db> for ChargeDepth<'db> {
+    fn db(&self) -> &'db dyn HirAnalysisDb {
+        self.db
+    }
+
+    fn visit_ty(&mut self, ty: TyId<'db>) {
+        match ty.data(self.db) {
+            TyData::ConstTy(constant) => self.visit_const_ty(constant),
+            _ => self.visit_term(ChargeTerm::Type(ty)),
+        }
+    }
+
+    fn visit_const_ty(&mut self, constant: &ConstTyId<'db>) {
+        self.visit_term(ChargeTerm::Const(*constant));
+    }
+}
 
 /// The constants that the candidates of `pattern` write in their headers and
 /// `where` clauses, and of the candidates that those clauses require in turn.
@@ -359,21 +427,36 @@ pub(crate) fn candidate_charge<'db>(
     let mut total = EvidenceBuilder::default();
     let mut seen: FxHashSet<(ImplementorId<'db>, Vec<(TyId<'db>, TyId<'db>)>)> =
         FxHashSet::default();
-    let mut queue = VecDeque::from([(pattern, 0usize)]);
-    while let Some((pattern, depth)) = queue.pop_front() {
+    let mut seen_generic = FxHashSet::default();
+    let mut depth = ChargeDepth {
+        db,
+        maximum: 0,
+        depths: FxHashMap::default(),
+    };
+    let initial_depth = match &pattern {
+        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => depth.measure(*goal),
+        Pattern::SelfTy { ty, .. } => depth.measure(*ty),
+        Pattern::Overlap(implementor) => depth.measure(implementor.trait_(db)),
+    };
+    let mut pending = VecDeque::from([(pattern, false)]);
+    while let Some((pattern, generic)) = pending.pop_front() {
         for candidate in candidates(db, &pattern, origin) {
             let implementor = candidate.implementor();
             let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
                 continue;
             };
-            let bindings = if depth > MAX_CHARGE_DEPTH {
+            let bindings = if generic {
+                if !seen_generic.insert(implementor) {
+                    continue;
+                }
                 Vec::new()
             } else {
-                bind_parameters(db, &pattern, implementor)
+                let bindings = bind_parameters(db, &pattern, implementor);
+                if !seen.insert((implementor, bindings.clone())) {
+                    continue;
+                }
+                bindings
             };
-            if !seen.insert((implementor, bindings.clone())) {
-                continue;
-            }
             let mut substitution = ParamSubstitution {
                 bindings: bindings.iter().copied().collect(),
             };
@@ -398,8 +481,17 @@ pub(crate) fn candidate_charge<'db>(
                 for &arg in predicate.args(db) {
                     used.union(db, type_constants_evidence(db, arg, &mut substitution));
                 }
-                let predicate = predicate.fold_with(db, &mut substitution);
-                queue.push_back((Pattern::TraitWithHoles(predicate), depth + 1));
+                let (goal, generic) = if generic {
+                    (predicate, true)
+                } else {
+                    let goal = predicate.fold_with(db, &mut substitution);
+                    if type_depth_growth_exceeded(initial_depth, depth.measure(goal)) {
+                        (predicate, true)
+                    } else {
+                        (goal, false)
+                    }
+                };
+                pending.push_back((Pattern::TraitWithHoles(goal), generic));
             }
             total.union(db, used.finish(db).through(db, impl_trait));
         }
