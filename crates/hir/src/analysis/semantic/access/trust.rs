@@ -24,7 +24,7 @@ use common::{
     ingot::{Ingot, IngotKind},
     stdlib::is_embedded_builtin,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 use url::Url;
 
@@ -59,7 +59,7 @@ use crate::{
             trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
             trait_lower::{impl_declaration_obligations, lower_impl_trait_header},
             trait_resolution::{
-                Selection, TraitSolveCx,
+                PredicateListId, Selection, TraitSolveCx,
                 candidates::{
                     MemberName, Pattern, candidate_charge, inherent_candidate_charge, pin_charge,
                 },
@@ -975,7 +975,7 @@ pub(crate) fn instance_impl_reliance<'db>(
     }
     let user = instance.key(db).owner(db);
     let mut relied = EvidenceBuilder::default();
-    walk_selected_impls(db, instance, false, |implementation, _, _| {
+    walk_selected_impls(db, instance, false, &[], |implementation, _, _| {
         push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
     });
     relied.finish(db)
@@ -1135,6 +1135,38 @@ pub(crate) fn const_selection_reliance<'db>(
     relied.finish(db)
 }
 
+type SuppliedBounds<'db> = (
+    Ingot<'db>,
+    Vec<(TraitInstId<'db>, TraitInstId<'db>)>,
+    PredicateListId<'db>,
+    &'db TypedBody<'db>,
+);
+
+/// Only the exact reliance already incurred at the supplying goal belongs
+/// to the caller's body. A selected declaration can require additional work.
+fn partition_supplied<'db>(
+    db: &'db dyn HirAnalysisDb,
+    evidence: PackageEvidence<'db>,
+    supplied: PackageEvidence<'db>,
+    forwarded: &mut EvidenceBuilder<'db>,
+    local: &mut EvidenceBuilder<'db>,
+) {
+    if evidence.incomplete_charge(db) {
+        if supplied.incomplete_charge(db) {
+            forwarded.mark_incomplete_charge();
+        } else {
+            local.mark_incomplete_charge();
+        }
+    }
+    for &entry in evidence.entries(db) {
+        if supplied.entries(db).contains(&entry) {
+            forwarded.push(entry);
+        } else {
+            local.push(entry);
+        }
+    }
+}
+
 /// The evaluations made by the constants written in the declarations of the
 /// implementations that `instance`'s proofs select (`selection_evidence`):
 /// selecting an implementation reads them. The walk reads this for the
@@ -1159,13 +1191,67 @@ fn selected_impl_declaration_entries<'db>(
     let owner = key.owner(db);
     let origin = SemOrigin::Body(owner);
     let mut found = Vec::new();
-    walk_selected_impls(db, instance, true, |implementation, _, args| {
-        let evidence = selection_evidence(db, implementation, args);
-        if !evidence.is_empty() {
-            found.push((origin, evidence, None));
+    let supplied = incoming.and_then(|(caller, expr)| {
+        let BodyOwner::Func(func, mode) = owner else {
+            return None;
+        };
+        let callable = caller.typed_body(db).callable_expr(expr)?;
+        if callable.callable_def() != CallableDef::Func(func) {
+            return None;
         }
+        let goals = callable.declared_bound_goals(db);
+        (!goals.is_empty()).then(|| {
+            (
+                caller.owner(db).scope().ingot(db),
+                goals,
+                func_declared_bounds(db, func, mode),
+                &infer_body(db, owner).1,
+            )
+        })
     });
-    found.extend(candidate_charge_entries(db, instance, incoming, forwarded));
+    // A selected proof and the use of its assumption in the body can
+    // both refer to this same comparison. Cache it per goal and scope.
+    let mut cache = FxHashMap::default();
+    let mut charge = |goal, ingot| {
+        *cache
+            .entry((goal, ingot))
+            .or_insert_with(|| candidate_charge(db, Pattern::Trait(goal), ingot).evidence)
+    };
+    let supplied_goals = supplied
+        .as_ref()
+        .map_or(&[][..], |(_, goals, ..)| goals.as_slice());
+    walk_selected_impls(
+        db,
+        instance,
+        true,
+        supplied_goals,
+        |implementation, root, args| {
+            let mut evidence = selection_evidence(db, implementation, args);
+            if !evidence.is_empty()
+                && let (Some(goal), Some((caller, ..))) = (root, &supplied)
+            {
+                let mut remaining = EvidenceBuilder::default();
+                partition_supplied(
+                    db,
+                    evidence,
+                    charge(goal, *caller),
+                    forwarded,
+                    &mut remaining,
+                );
+                evidence = remaining.finish(db);
+            }
+            if !evidence.is_empty() {
+                found.push((origin, evidence, None));
+            }
+        },
+    );
+    found.extend(candidate_charge_entries(
+        db,
+        instance,
+        supplied,
+        forwarded,
+        &mut charge,
+    ));
     found
 }
 
@@ -1186,8 +1272,9 @@ fn selected_impl_declaration_entries<'db>(
 fn candidate_charge_entries<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-    incoming: Option<DirectCall<'db>>,
+    supplied: Option<SuppliedBounds<'db>>,
     forwarded: &mut EvidenceBuilder<'db>,
+    charge: &mut impl FnMut(TraitInstId<'db>, Ingot<'db>) -> PackageEvidence<'db>,
 ) -> Vec<(
     SemOrigin<'db>,
     PackageEvidence<'db>,
@@ -1237,24 +1324,6 @@ fn candidate_charge_entries<'db>(
             ConstLookupKind::TraitPattern(_) => {}
         }
     }
-    let supplied = incoming.and_then(|(caller, expr)| {
-        let BodyOwner::Func(func, mode) = owner else {
-            return None;
-        };
-        let callable = caller.typed_body(db).callable_expr(expr)?;
-        if callable.callable_def() != CallableDef::Func(func) {
-            return None;
-        }
-        let goals = callable.declared_bound_goals(db);
-        (!goals.is_empty()).then(|| {
-            (
-                caller.owner(db).scope().ingot(db),
-                goals,
-                func_declared_bounds(db, func, mode),
-                &infer_body(db, owner).1,
-            )
-        })
-    });
     let mut goals = Vec::new();
     for (expr, callable) in typed_body.callable_exprs() {
         // Binding the instance replaces the assumption's proof. Its template
@@ -1365,7 +1434,7 @@ fn candidate_charge_entries<'db>(
         if !charged.insert(goal) {
             continue;
         }
-        let evidence = candidate_charge(db, Pattern::Trait(goal), ingot).evidence;
+        let evidence = charge(goal, ingot);
         if let Some((caller, ..)) = &supplied
             && uses_bound
             && !evidence.is_empty()
@@ -1376,25 +1445,7 @@ fn candidate_charge_entries<'db>(
         {
             // Scope can differ for the same goal. Evidence that appears only
             // when the callee compares it remains at the reached call.
-            let supplied = if *caller == ingot {
-                evidence
-            } else {
-                candidate_charge(db, Pattern::Trait(goal), *caller).evidence
-            };
-            if evidence.incomplete_charge(db) {
-                if supplied.incomplete_charge(db) {
-                    forwarded.mark_incomplete_charge();
-                } else {
-                    body.mark_incomplete_charge();
-                }
-            }
-            for &entry in evidence.entries(db) {
-                if supplied.entries(db).contains(&entry) {
-                    forwarded.push(entry);
-                } else {
-                    body.push(entry);
-                }
-            }
+            partition_supplied(db, evidence, charge(goal, *caller), forwarded, &mut body);
         } else {
             body.union(db, evidence);
         }
@@ -1544,19 +1595,27 @@ fn walk_selected_impls<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
     with_const_reads: bool,
-    mut visit: impl FnMut(ImplTrait<'db>, TraitInstId<'db>, &[TyId<'db>]),
+    supplied: &[(TraitInstId<'db>, TraitInstId<'db>)],
+    mut visit: impl FnMut(ImplTrait<'db>, Option<TraitInstId<'db>>, &[TyId<'db>]),
 ) {
     let key = instance.key(db);
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
     let typed_body = key.typed_body(db);
     let goals = typed_body.signature();
-    let mut pending: Vec<EvidenceId<'db>> =
-        instance_evidence(db, goals, key.evidence(db), solve_cx)
-            .entries(db)
-            .iter()
-            .flatten()
-            .copied()
-            .collect();
+    let proofs = instance_evidence(db, goals, key.evidence(db), solve_cx);
+    let mut pending = Vec::new();
+    // Preserve the root through the proof's conditions. Other roots can
+    // independently reach the same declaration and still own its evidence.
+    for (&goal, &proof) in goals.list(db).iter().zip(proofs.entries(db)) {
+        let Some(proof) = proof else { continue };
+        if supplied.iter().any(|&(_, bound)| bound == goal) {
+            walk_proofs(db, vec![proof], &mut |implementation, _, args| {
+                visit(implementation, Some(goal), args);
+            });
+        } else {
+            pending.push(proof);
+        }
+    }
     if let Some(env) = instantiated_effect_env(db, instance) {
         pending.extend(
             env.forwarded_witnesses(db)
@@ -1581,7 +1640,9 @@ fn walk_selected_impls<'db>(
                 }),
         );
     }
-    walk_proofs(db, pending, &mut visit);
+    walk_proofs(db, pending, &mut |implementation, _, args| {
+        visit(implementation, None, args)
+    });
 }
 
 /// Visits each implementation that the closure of `pending` selects: the

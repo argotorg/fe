@@ -9897,6 +9897,90 @@ impl<T> A for Wrap<T> where T: B<<W<3> as Inner>::Value> {}
 }
 
 #[test]
+fn test_cli_check_keeps_declaration_reads_separate_from_candidate_comparisons() {
+    check_written_trust_sites(
+        r#"pub trait Inner { type Value }
+pub struct W<const N: usize> {}
+impl Inner for W<3> { type Value = u8 }
+impl Inner for W<{ u::peek() }> { type Value = u8 }
+pub struct Wrap<T> {}
+pub trait A {}
+impl A for Wrap<<W<3> as Inner>::Value> {}
+"#,
+        &[
+            (
+                "clause_distinct",
+                "pub fn need<T: d::A>() {}\npub fn call() { need<d::Wrap<u8>>() }\npub type X = <d::W<3> as d::Inner>::Value\n",
+                &["2:15", "3:14"],
+            ),
+            (
+                "clause_second",
+                "pub fn need<T: d::A>() {}\npub fn call() { need<d::Wrap<u8>>() }\npub fn also() { need<d::Wrap<u8>>() }\n",
+                &["2:15", "3:15"],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        r#"pub trait Gate {}
+pub struct W<const N: usize> {}
+impl Gate for W<3> {}
+impl Gate for W<{ u::peek() }> {}
+pub type Needs<T: Gate> = u8
+pub struct Wrap<T> {}
+pub trait Tr<U> {}
+impl<T> Tr<Needs<W<3>>> for Wrap<T> {}
+"#,
+        &[
+            (
+                "bound_header",
+                "pub fn f<T>() where d::Wrap<T>: d::Tr<u8> {}\n",
+                &[],
+            ),
+            (
+                "bound_called_header",
+                "pub fn need<T: d::Tr<u8>>() {}\npub fn call() { need<d::Wrap<d::W<3>>>() }\n",
+                &["2:17"],
+            ),
+            (
+                "exact_assumed",
+                "pub fn need<T: d::Tr<u8>>() {}\npub fn call<T>() where d::Wrap<T>: d::Tr<u8> { need<d::Wrap<T>>() }\n",
+                &[],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        r#"pub trait Gate {}
+pub struct W<const N: usize> {}
+impl Gate for W<3> {}
+impl Gate for W<{ u::peek() }> {}
+pub type Needs<T: Gate> = u8
+pub struct Wrap<T> {}
+pub trait Tr {
+    type Out
+    type Other
+}
+pub struct S {}
+impl Tr for S {
+    type Out = Needs<W<3>>
+    type Other = u8
+}
+"#,
+        &[
+            (
+                "bound_eq",
+                "pub fn need<T: d::Tr<Out = u8>>() {}\npub fn call() { need<d::S>() }\n",
+                &[],
+            ),
+            (
+                "bound_project",
+                "pub type X = <d::S as d::Tr>::Out\n",
+                &["1:14"],
+            ),
+        ],
+    );
+}
+
+#[test]
 fn test_cli_check_possible_pins_freshen_generic_arguments() {
     let temp = tempdir().unwrap();
     let root = temp.path();
