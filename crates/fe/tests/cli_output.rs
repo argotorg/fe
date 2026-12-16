@@ -9404,6 +9404,486 @@ fn test_cli_check_judges_a_constant_that_nothing_evaluates() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
+/// A requirement the package writes is put to every implementation of its trait
+/// whose shape fits it, and the package answers for the unsafe code that
+/// comparing them runs, at the place that writes the requirement, with the
+/// permission for the package that the implementation's header or `where`
+/// clause uses. Each program below has a dependency whose implementation header
+/// or `where` clause holds a call of unsafe code of a package that the root
+/// does not trust; each is refused at the places given, and accepted when the
+/// root trusts the dependency, with the completeness check silent. The programs
+/// that must stay accepted are the controls (nothing is asked) and the
+/// implementations whose shape does not fit.
+#[test]
+fn test_cli_check_charges_the_implementations_a_requirement_is_compared_with() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    let write = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, contents).expect("write file");
+    };
+    // (name, dependency, the dependency's source, the root's source, the places)
+    type Program<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [&'a str]);
+    let programs: &[Program<'_>] = &[
+        (
+            "s1_where_goal",
+            "e",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { type Out
+ fn go(self) -> usize }
+impl<const N: usize> Tr for W<{ N + u::peek() }> { type Out = u8
+ fn go(self) -> usize { 1 } }
+impl Tr for W<3> { type Out = u16
+ fn go(self) -> usize { 2 } }
+"#,
+            r#"use e::{W, Tr}
+pub fn g<T: Tr>(_ t: T) -> usize { 0 }
+pub fn f() -> usize { g(W<3> {}) }
+"#,
+            &["src/lib.fe:3:21"],
+        ),
+        (
+            "s2_method",
+            "e",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { type Out
+ fn go(self) -> usize }
+impl<const N: usize> Tr for W<{ N + u::peek() }> { type Out = u8
+ fn go(self) -> usize { 1 } }
+impl Tr for W<3> { type Out = u16
+ fn go(self) -> usize { 2 } }
+"#,
+            r#"use e::{W, Tr}
+pub fn f() -> usize { W<3> {}.go() }
+"#,
+            &["src/lib.fe:2:21"],
+        ),
+        (
+            "s3_projection",
+            "e",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { type Out
+ fn go(self) -> usize }
+impl<const N: usize> Tr for W<{ N + u::peek() }> { type Out = u8
+ fn go(self) -> usize { 1 } }
+impl Tr for W<3> { type Out = u16
+ fn go(self) -> usize { 2 } }
+"#,
+            r#"use e::{W, Tr}
+pub fn f(_ x: <W<3> as Tr>::Out) -> usize { 0 }
+"#,
+            &["src/lib.fe:2:15"],
+        ),
+        (
+            "t5_assumption_goal",
+            "e2",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { type Out
+ fn go(self) -> usize }
+impl<const N: usize> Tr for W<{ N + u::peek() }> { type Out = u8
+ fn go(self) -> usize { 1 } }
+"#,
+            r#"use e2::{W, Tr}
+pub fn g<T: Tr>(_ t: T) -> usize { 0 }
+pub fn f<const N: usize>(w: W<N>) -> usize where W<N>: Tr { g(w) }
+"#,
+            &["src/lib.fe:3:50", "src/lib.fe:3:59"],
+        ),
+        (
+            "t6_assumption_method",
+            "e2",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { type Out
+ fn go(self) -> usize }
+impl<const N: usize> Tr for W<{ N + u::peek() }> { type Out = u8
+ fn go(self) -> usize { 1 } }
+"#,
+            r#"use e2::{W, Tr}
+pub fn f<const N: usize>(w: W<N>) -> usize where W<N>: Tr { w.go() }
+"#,
+            &["src/lib.fe:2:50", "src/lib.fe:2:59"],
+        ),
+        (
+            "t7_assumption_projection",
+            "e2",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { type Out
+ fn go(self) -> usize }
+impl<const N: usize> Tr for W<{ N + u::peek() }> { type Out = u8
+ fn go(self) -> usize { 1 } }
+"#,
+            r#"use e2::{W, Tr}
+pub fn f<const N: usize>(_ x: <W<N> as Tr>::Out) -> usize where W<N>: Tr { 0 }
+"#,
+            &["src/lib.fe:2:31", "src/lib.fe:2:65"],
+        ),
+        (
+            "s0_control_no_use",
+            "e",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { type Out
+ fn go(self) -> usize }
+impl<const N: usize> Tr for W<{ N + u::peek() }> { type Out = u8
+ fn go(self) -> usize { 1 } }
+impl Tr for W<3> { type Out = u16
+ fn go(self) -> usize { 2 } }
+"#,
+            r#"use e::{W, Tr}
+pub fn f() -> usize { 0 }
+"#,
+            &[],
+        ),
+        (
+            "t0_control_no_use",
+            "e2",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { type Out
+ fn go(self) -> usize }
+impl<const N: usize> Tr for W<{ N + u::peek() }> { type Out = u8
+ fn go(self) -> usize { 1 } }
+"#,
+            r#"use e2::{W, Tr}
+pub fn f() -> usize { 0 }
+"#,
+            &[],
+        ),
+        (
+            "p1a_method",
+            "d1",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { fn go(self) -> usize }
+impl Tr for W<{ u::peek() }> { fn go(self) -> usize { 1 } }
+impl Tr for W<3> { fn go(self) -> usize { 2 } }
+"#,
+            r#"use d1::{W, Tr}
+pub fn f() -> usize { W<3> {}.go() }
+"#,
+            &["src/lib.fe:2:21"],
+        ),
+        (
+            "p1b_bound",
+            "d1",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { fn go(self) -> usize }
+impl Tr for W<{ u::peek() }> { fn go(self) -> usize { 1 } }
+impl Tr for W<3> { fn go(self) -> usize { 2 } }
+"#,
+            r#"use d1::{W, Tr}
+pub fn g<T: Tr>(_ t: T) -> usize { 0 }
+pub fn f() -> usize { g(W<3> {}) }
+"#,
+            &["src/lib.fe:3:21"],
+        ),
+        (
+            "p1c_selected",
+            "d1",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { fn go(self) -> usize }
+impl Tr for W<{ u::peek() }> { fn go(self) -> usize { 1 } }
+impl Tr for W<3> { fn go(self) -> usize { 2 } }
+"#,
+            r#"use d1::{W, Tr}
+pub fn f() -> usize { W<4> {}.go() }
+"#,
+            &["src/lib.fe:2:21", "src/lib.fe:2:23"],
+        ),
+        (
+            "p2b_nested",
+            "d2b",
+            r#"pub struct P<const M: usize, const K: usize> {}
+pub trait A { fn a(self) -> usize }
+pub trait B {}
+pub const fn g(m: usize) -> usize { m + u::peek() }
+impl<const M: usize> A for P<M, 7> where P<M, 7>: B { fn a(self) -> usize { 1 } }
+impl<const M: usize> B for P<M, { g(M) }> {}
+"#,
+            r#"use d2b::{P, A}
+pub fn f() -> usize { P<3, 7> {}.a() }
+"#,
+            &[],
+        ),
+        (
+            "p3_infer",
+            "d3",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { fn make() -> Self }
+impl Tr for W<{ u::peek() }> { fn make() -> Self { W<4> {} } }
+impl Tr for W<3> { fn make() -> Self { W<3> {} } }
+pub fn need<T: Tr>() -> T { T::make() }
+"#,
+            r#"use d3::{W, need}
+pub fn takes_w3(_ w: W<3>) -> usize { 0 }
+pub fn f() -> usize { let w = need()
+ takes_w3(w) }
+"#,
+            &["src/lib.fe:3:21"],
+        ),
+        (
+            "p3b_infer_unrelated_header",
+            "d3b",
+            r#"pub struct W<const N: usize> {}
+pub struct V<const N: usize> {}
+pub trait Tr { fn make() -> Self }
+impl Tr for V<{ u::peek() }> { fn make() -> Self { V<4> {} } }
+impl Tr for W<3> { fn make() -> Self { W<3> {} } }
+pub fn need<T: Tr>() -> T { T::make() }
+"#,
+            r#"use d3b::{W, need}
+pub fn takes_w3(_ w: W<3>) -> usize { 0 }
+pub fn f() -> usize { let w = need()
+ takes_w3(w) }
+"#,
+            &[],
+        ),
+        (
+            "p3c_explicit_type",
+            "d3b",
+            r#"pub struct W<const N: usize> {}
+pub struct V<const N: usize> {}
+pub trait Tr { fn make() -> Self }
+impl Tr for V<{ u::peek() }> { fn make() -> Self { V<4> {} } }
+impl Tr for W<3> { fn make() -> Self { W<3> {} } }
+pub fn need<T: Tr>() -> T { T::make() }
+"#,
+            r#"use d3b::{W, need}
+pub fn f() -> usize { let w: W<3> = need()
+ 0 }
+"#,
+            &[],
+        ),
+        (
+            "p4b_overlap",
+            "d4b",
+            r#"pub trait Tr<const K: usize> { fn go(self) -> usize }
+impl<T> Tr<{ u::peek() }> for T { fn go(self) -> usize { 1 } }
+"#,
+            r#"use d4b::Tr
+pub struct S {}
+impl Tr<3> for S { fn go(self) -> usize { 2 } }
+"#,
+            &["src/lib.fe:3:1"],
+        ),
+        (
+            "p5_overcharge",
+            "lanes",
+            r#"pub struct Buf<const N: usize> {}
+pub struct Wide<const N: usize> {}
+pub trait Pack { fn pack(self) -> usize }
+impl Pack for Buf<{ 4 * 8 }> where Wide<{ u::peek() }>: Pack { fn pack(self) -> usize { 32 } }
+impl Pack for Buf<8> { fn pack(self) -> usize { 8 } }
+"#,
+            r#"pub fn f() -> usize { lanes::Buf<8> {}.pack() }
+"#,
+            &["src/lib.fe:1:21"],
+        ),
+        (
+            "p6a_literal_infer",
+            "d6",
+            r#"pub struct W<const N: usize> {}
+pub struct Wide<const N: usize> {}
+pub trait Pack {}
+pub trait Tr { fn make() -> Self
+ fn go(self) -> usize }
+impl Tr for W<9> where Wide<{ u::peek() }>: Pack { fn make() -> Self { W<9> {} }
+ fn go(self) -> usize { 9 } }
+impl Tr for W<3> { fn make() -> Self { W<3> {} }
+ fn go(self) -> usize { 3 } }
+pub fn need<T: Tr>() -> T { T::make() }
+"#,
+            r#"use d6::{W, need}
+pub fn takes_w3(_ w: W<3>) -> usize { 0 }
+pub fn f() -> usize { let w = need()
+ takes_w3(w) }
+"#,
+            &[],
+        ),
+        (
+            "p6b_literal_method",
+            "d6",
+            r#"pub struct W<const N: usize> {}
+pub struct Wide<const N: usize> {}
+pub trait Pack {}
+pub trait Tr { fn make() -> Self
+ fn go(self) -> usize }
+impl Tr for W<9> where Wide<{ u::peek() }>: Pack { fn make() -> Self { W<9> {} }
+ fn go(self) -> usize { 9 } }
+impl Tr for W<3> { fn make() -> Self { W<3> {} }
+ fn go(self) -> usize { 3 } }
+pub fn need<T: Tr>() -> T { T::make() }
+"#,
+            r#"use d6::{W, Tr}
+pub fn f() -> usize { W<3> {}.go() }
+"#,
+            &[],
+        ),
+        (
+            "t9_predicate_only",
+            "e2",
+            r#"pub struct W<const N: usize> {}
+pub trait Tr { type Out
+ fn go(self) -> usize }
+impl<const N: usize> Tr for W<{ N + u::peek() }> { type Out = u8
+ fn go(self) -> usize { 1 } }
+"#,
+            r#"use e2::{W, Tr}
+pub fn f<const N: usize>() where W<N>: Tr {}
+"#,
+            &["src/lib.fe:2:34"],
+        ),
+        (
+            "w1_methods",
+            "w1",
+            r#"pub struct Q<const N: usize> {}
+impl Q<{ u::peek() }> { pub fn q(self) -> usize { 1 } }
+pub struct Z {}
+"#,
+            r#"pub struct S {}
+impl S { pub fn go(self) -> usize { 1 } }
+pub fn f() -> usize { S {}.go() }
+"#,
+            &[],
+        ),
+        (
+            "w2_impl_const_map",
+            "w2",
+            r#"pub struct Q<const N: usize> {}
+impl Q<{ u::peek() }> { pub const C: usize = 1 }
+pub struct Z {}
+"#,
+            r#"pub struct S {}
+impl S { pub const K: usize = 1 }
+pub fn f() -> usize { S::K }
+"#,
+            &[],
+        ),
+        (
+            "w3_impls_for_trait",
+            "w3",
+            r#"pub struct Q<const N: usize> {}
+pub trait Tr { fn go(self) -> usize }
+impl Tr for Q<{ u::peek() }> { fn go(self) -> usize { 1 } }
+"#,
+            r#"use w3::Tr
+pub struct S {}
+impl Tr for S { fn go(self) -> usize { 2 } }
+pub fn f() -> usize { S {}.go() }
+"#,
+            &[],
+        ),
+        (
+            "w4_contract",
+            "d7",
+            r#"pub contract Dep {
+    init(_ x: [u8; u::peek()]) {}
+}
+pub struct Z {}
+"#,
+            r#"contract Own {
+    init() {}
+}
+pub fn f() -> usize { 1 }
+"#,
+            &[],
+        ),
+        (
+            "w5_alias_inherent",
+            "d8",
+            r#"pub struct Q<const N: usize> {}
+pub type A = Q<{ u::peek() }>
+impl A { pub fn q(self) -> usize { 1 } }
+pub struct Z {}
+"#,
+            r#"pub struct S {}
+impl S { pub fn go(self) -> usize { 1 } }
+pub fn f() -> usize { S {}.go() }
+"#,
+            &[],
+        ),
+        (
+            "w6_pin",
+            "d9",
+            r#"use core::marker::Pinned
+pub struct D<const N: usize> {}
+pub struct Z {}
+impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
+"#,
+            r#"pub fn f() -> d9::D<3> { d9::D<3> {} }
+"#,
+            &["src/lib.fe:1:15", "src/lib.fe:1:24"],
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+    for &(name, dep, dep_src, root_src, places) in programs {
+        write(
+            &format!("{dep}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dep}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\", allow_unsafe = true }}\n"
+            ),
+        );
+        write(&format!("{dep}/src/lib.fe"), dep_src);
+        for granted in [false, true] {
+            let app = if granted {
+                format!("{name}_granted")
+            } else {
+                name.to_string()
+            };
+            let permission = if granted { ", allow_unsafe = true" } else { "" };
+            write(
+                &format!("{app}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{app}\"\nversion = \"0.1.0\"\n[dependencies]\n{dep} = {{ path = \"../{dep}\"{permission} }}\n"
+                ),
+            );
+            write(&format!("{app}/src/lib.fe"), root_src);
+            let (out, rc) =
+                run_fe_check_bounded_with_env(&root.join(&app), 90, &[("FE_TRUST_ORACLE", "1")])
+                    .unwrap_or_else(|| panic!("{app}: checking did not finish within 90 s"));
+            let found = out.matches("error[16-0015]").count();
+            let oracle = out.matches("trust-oracle").count();
+            let expected = if granted { 0 } else { places.len() };
+            let mut actual_places: Vec<_> = out
+                .split("error[16-0015]")
+                .skip(1)
+                .filter_map(|diagnostic| diagnostic.lines().nth(1))
+                .filter_map(|line| line.trim_start().strip_prefix("┌─ "))
+                .collect();
+            actual_places.sort_unstable();
+            let expected_places = if granted { &[][..] } else { places };
+            let through = match (name, granted) {
+                ("s1_where_goal", false) => Some("e"),
+                ("p1a_method", false) => Some("d1"),
+                ("p5_overcharge", false) => Some("lanes"),
+                _ => None,
+            };
+            let has_through = through.is_none_or(|owner| {
+                out.contains(&format!(
+                    "this implementation in `{owner}` is compared with the requirement here; its header or `where` clause uses unsafe code in `u`"
+                ))
+            });
+            let ordinary_error = name == "p2b_nested";
+            let expected_rc = i32::from(expected != 0 || ordinary_error);
+            if found != expected
+                || oracle != 0
+                || actual_places != expected_places
+                || !has_through
+                || rc != expected_rc
+                || (ordinary_error && !out.contains("trait bound is not satisfied"))
+            {
+                failures.push(format!(
+                    "{app}: expected {expected} denial(s) at {places:?}, found {found} (rc {rc}), {oracle} oracle line(s):\n{out}"
+                ));
+            } else {
+                println!(
+                    "{app}: rc {rc}, {found} denial(s), {oracle} oracle line(s), places {actual_places:?}"
+                );
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
 /// A package `sl` whose `sel` calls `u::peek()` only in the arm that a `true`
 /// argument takes, with `u` as its dependency.
 fn write_selecting_package(root: &Path) {
