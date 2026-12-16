@@ -333,12 +333,11 @@ impl<'db> TyCheckEnv<'db> {
     /// Records a constant written in a type in the body, unevaluated.
     pub(super) fn record_path_const(
         &mut self,
-        const_ty: crate::analysis::ty::const_ty::ConstTyId<'db>,
-        expected: Option<TyId<'db>>,
-        source: Option<super::const_requirements::WrittenSource<'db>>,
+        (const_ty, expected, source, applied): crate::analysis::ty::const_ty::RecordedConst<'db>,
     ) {
         self.path_consts
             .push(super::const_requirements::WrittenConst {
+                applied,
                 const_ty: TyId::const_ty(self.db, const_ty),
                 expected,
                 source,
@@ -830,15 +829,19 @@ impl<'db> TyCheckEnv<'db> {
         self.path_trust_goals
             .extend(bounds.iter().map(|&bound| (bound, None)));
         self.path_trust_goals.extend(projections);
-        self.path_consts
-            .extend(consts.into_iter().map(|(const_ty, expected, source)| {
-                super::const_requirements::WrittenConst {
-                    const_ty: TyId::const_ty(self.db, const_ty),
-                    expected,
-                    source,
-                    where_predicate: None,
-                }
-            }));
+        self.path_consts.extend(
+            consts
+                .into_iter()
+                .map(|(const_ty, expected, source, applied)| {
+                    super::const_requirements::WrittenConst {
+                        applied,
+                        const_ty: TyId::const_ty(self.db, const_ty),
+                        expected,
+                        source,
+                        where_predicate: None,
+                    }
+                }),
+        );
         for (alias, args) in alias_uses {
             self.path_consts
                 .extend(super::const_requirements::alias_consts(

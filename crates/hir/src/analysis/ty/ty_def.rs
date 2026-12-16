@@ -1204,15 +1204,24 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
     ) -> Result<TyId<'db>, InvalidCause<'db>> {
+        // TODO(S7): thread to the result of the remaining callers.
+        let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+        self.evaluate_const_ty_into(db, expected_ty, &mut sink)
+    }
+
+    pub(super) fn evaluate_const_ty_into(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+        sink: &mut EvidenceSink<'db>,
+    ) -> Result<TyId<'db>, InvalidCause<'db>> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
                     Err(InvalidCause::Other)
                 } else {
-                    // TODO(S7): thread to the result of this query
-                    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
                     let evaluated_const_ty =
-                        const_ty.evaluate_into(db, &mut sink, expected_const_ty.into());
+                        const_ty.evaluate_into(db, sink, expected_const_ty.into());
                     let evaluated_const_ty_ty = evaluated_const_ty.ty(db);
                     if let Some(cause) = evaluated_const_ty_ty.invalid_cause(db) {
                         Err(cause)

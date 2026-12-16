@@ -122,12 +122,13 @@ pub(crate) enum ConstBodyLowering {
     Deferred,
 }
 
-/// A constant written in a type, unevaluated, with the type its position gives
-/// it when that is known.
+/// A constant written in a type, its expected type, its declaration and
+/// evidence already obtained while applying an omitted trait argument.
 pub(crate) type RecordedConst<'db> = (
     ConstTyId<'db>,
     Option<TyId<'db>>,
     Option<crate::analysis::ty::ty_check::WrittenSource<'db>>,
+    PackageEvidence<'db>,
 );
 
 /// A trait instance that reliance proves, with the associated type it
@@ -145,6 +146,9 @@ pub(crate) type RecordedLowering<'db> = (
 /// Policy for lowering types and paths.
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
+    /// In a tracked trait reference the caller already owns explicit
+    /// arguments. Only default evaluations cross this query boundary.
+    only_trait_defaults: bool,
     const_bodies: ConstBodyLowering,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
@@ -179,6 +183,7 @@ impl<'db> LoweringContext<'db> {
 
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
+            only_trait_defaults: false,
             const_bodies,
             impl_assoc_type: None,
             resolutions: None,
@@ -206,6 +211,18 @@ impl<'db> LoweringContext<'db> {
         self.projections = Some(Default::default());
         self.consts = Some(Default::default());
         self
+    }
+
+    pub(super) fn for_trait_reference() -> Self {
+        Self {
+            only_trait_defaults: true,
+            consts: Some(Default::default()),
+            ..Self::new()
+        }
+    }
+
+    pub(super) fn captures_trait_defaults(&self) -> bool {
+        self.only_trait_defaults && !self.recording_paused.get()
     }
 
     /// Called by path resolution for each segment it resolves.
@@ -247,10 +264,17 @@ impl<'db> LoweringContext<'db> {
         expected: Option<TyId<'db>>,
         source: Option<crate::analysis::ty::ty_check::WrittenSource<'db>>,
     ) {
-        if let Some(consts) = &self.consts
-            && !self.recording_paused.get()
-        {
-            consts.borrow_mut().push((const_ty, expected, source));
+        self.record_const_with_evidence((const_ty, expected, source, PackageEvidence::default()));
+    }
+
+    /// Forward a qualified trait's applied default through surrounding
+    /// references to the written type or expression that requested it.
+    pub(crate) fn record_const_with_evidence(&self, record: RecordedConst<'db>) {
+        if self.recording_paused.get() || (self.only_trait_defaults && record.3.is_empty()) {
+            return;
+        }
+        if let Some(consts) = &self.consts {
+            consts.borrow_mut().push(record);
         }
     }
 

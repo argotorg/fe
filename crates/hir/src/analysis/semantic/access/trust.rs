@@ -72,8 +72,8 @@ use crate::{
                 declaration_evaluation_evidence, declared_requirement_evidence,
                 func_declared_bounds, infer_body, msg_variant_hir_impl, recv_arm_resolution,
                 where_predicate_bodies, written_const_span, written_consts_in,
-                written_predicate_goals, written_type_consts, written_type_projected,
-                written_type_trust_goals,
+                written_predicate_goals, written_trait_defaults, written_type_consts,
+                written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -380,7 +380,7 @@ fn lowering_entries<'db>(
         let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
             continue;
         };
-        let evidence = written_const_evidence(db, *const_ty, written.expected);
+        let evidence = written_const_evidence(db, *const_ty, &written);
         if !evidence.is_empty() {
             // The package that wrote it judges a closed constant of its own
             // declaration where it is declared.
@@ -490,18 +490,19 @@ fn instance_lowering_evidence_cycle_initial<'db>(
 pub(super) fn written_const_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
-    position_ty: Option<TyId<'db>>,
+    written: &WrittenConst<'db>,
 ) -> PackageEvidence<'db> {
     // A constant written as an array length or a generic argument has no type
     // of its own; its position gives it one.
     let ty = const_ty.ty(db);
     let expected = if ty.has_invalid(db) {
-        position_ty
+        written.expected
     } else {
         Some(ty)
     };
     let evaluated = const_ty.evaluate_with_evidence(db, expected);
     let mut used = EvidenceBuilder::default();
+    used.union(db, written.applied);
     used.union(db, evaluated.evidence);
     // The largest parameter-free parts of what is written run too, whether or
     // not the compiler computed them while it simplified types.
@@ -631,6 +632,27 @@ pub(super) fn declaration_judged<'db>(
     // A written bound is put to every implementation of its trait that fits
     // it. The package answers for what comparing them evaluates, at the bound.
     let origin_ingot = item.top_mod(db).ingot(db);
+    if !graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
+        written_trait_defaults(db, item, |span, (_, _, source, mut evidence)| {
+            // A local default can already have run at its declaration. Subtract
+            // only that body's judgment, without asking for the item's bounds
+            // again (the declaration can itself refer to this trait).
+            if let Some(source) = source
+                && source.item.top_mod(db).ingot(db) == origin_ingot
+                && let TyData::ConstTy(ct) = source.const_ty.data(db)
+                && let ConstTyData::UnEvaluated { body, .. } = ct.data(db)
+                && let Some(evaluation) = declaration_const_evaluations(db, source.item)
+                    .into_iter()
+                    .find(|evaluation| evaluation.body == *body)
+            {
+                evidence =
+                    evidence.without_authors(db, declaration_evaluation_evidence(db, evaluation));
+            }
+            if !evidence.is_empty() {
+                found.push((SemanticDiagnosticSpan::Written(span), evidence));
+            }
+        });
+    }
     for (goal, span) in written_predicate_goals(db, item) {
         found.push((
             SemanticDiagnosticSpan::Written(span),
@@ -672,7 +694,7 @@ pub(super) fn declaration_judged<'db>(
                     SemanticDiagnosticSpan::Item(item),
                     SemanticDiagnosticSpan::Written,
                 ),
-                written_const_evidence(db, *const_ty, written.expected),
+                written_const_evidence(db, *const_ty, &written),
             ));
         }
     }
@@ -1269,7 +1291,7 @@ fn selection_declaration_evidence<'db>(
         args,
     ) {
         if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
-            used.union(db, written_const_evidence(db, *const_ty, written.expected));
+            used.union(db, written_const_evidence(db, *const_ty, &written));
         }
     }
     used.union(db, impl_bound_evidence(db, implementation));
@@ -1301,7 +1323,7 @@ fn impl_bound_evidence<'db>(
         declared.args(db),
     ) {
         if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
-            used.union(db, written_const_evidence(db, *const_ty, written.expected));
+            used.union(db, written_const_evidence(db, *const_ty, &written));
         }
     }
     for (item, members) in [

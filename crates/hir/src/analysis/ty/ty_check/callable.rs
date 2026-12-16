@@ -336,8 +336,8 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     };
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
     // The constants written as arguments run when they are evaluated.
-    for (written, expected, source) in lowering_cx.recorded_consts() {
-        tc.env.record_path_const(written, expected, source);
+    for record in lowering_cx.recorded_consts() {
+        tc.env.record_path_const(record);
     }
     // A default that an omitted argument applies brings its own goals.
     for (goal, name) in lowering_cx.recorded_projections() {

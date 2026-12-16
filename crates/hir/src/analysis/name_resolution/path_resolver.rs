@@ -47,7 +47,8 @@ use crate::analysis::{
         trait_lower::{
             ImplSelfKey, TraitRefLowerError, complete_candidate_impl_assoc_ty,
             complete_impl_assoc_ty, lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty,
-            lower_trait_ref, lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
+            lower_trait_ref_impl_with_minter, lower_trait_ref_with_defaults,
+            lower_trait_ref_with_minter,
         },
         trait_resolution::{
             GoalSatisfiability, PredicateListId, TraitSolveCx,
@@ -1414,7 +1415,14 @@ fn resolve_segment<'db>(
             ));
         }
         let trait_inst_result = match lowering_cx.const_bodies() {
-            ConstBodyLowering::Eager => lower_trait_ref(db, ty, trait_, scope, assumptions, None),
+            ConstBodyLowering::Eager => {
+                let (result, defaults) =
+                    lower_trait_ref_with_defaults(db, ty, trait_, scope, assumptions, None);
+                for &record in defaults {
+                    lowering_cx.record_const_with_evidence(record);
+                }
+                result.clone()
+            }
             ConstBodyLowering::Deferred => {
                 lower_trait_ref_with_minter(db, ty, trait_, scope, assumptions, None, lowering_cx)
             }

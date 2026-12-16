@@ -11073,3 +11073,160 @@ fn test_cli_check_reports_a_closed_const_predicate_once_where_written() {
         }
     }
 }
+
+/// A use that fills an omitted trait argument reads the dependency's default.
+/// Its written site survives trait-instance interning and failed completion.
+#[test]
+fn test_cli_check_judges_applied_trait_defaults_at_each_written_reference() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_package_using_u(
+        root,
+        "helper",
+        "pub const fn value() -> usize { u::peek() }
+pub trait Fixed<const N: usize = { u::peek() }> {}
+pub trait Add<const K: usize, const N: usize = { K + u::peek() }> {}
+pub trait Bad<const K: usize, const N: usize = { u::peek() / K }> {}
+pub trait Has { const N: usize }
+pub trait Read<const N: usize = { Self::N }>: Has {
+    type Out
+    const V: usize
+}
+pub struct S {}
+impl Has for S { const N: usize = u::peek() }
+impl Read<4> for S {
+    type Out = u8
+    const V: usize = 7
+}
+",
+        true,
+    );
+    let mut failures = Vec::new();
+    for (name, src, places, ordinary) in [
+        ("bound", "fn f<X: helper::Fixed>() {}", &["1:9"][..], None),
+        (
+            "qualified_pattern",
+            "fn f(v: usize) -> usize { match v {\n <helper::S as helper::Read>::V => 1\n _ => 0\n} }",
+            &["1:"],
+            None,
+        ),
+        (
+            "override_pattern",
+            "fn f(v: usize) -> usize { match v {\n <helper::S as helper::Read<4>>::V => 1\n _ => 0\n} }",
+            &[],
+            None,
+        ),
+        (
+            "repeated",
+            "fn f<X: helper::Fixed>() {}\nfn g<X: helper::Fixed>() {}",
+            &["1:9", "2:9"],
+            None,
+        ),
+        (
+            "predicate",
+            "fn f<X>() where X: helper::Add<2> {}",
+            &["1:17"],
+            None,
+        ),
+        (
+            "supertrait",
+            "trait Child: helper::Fixed {}",
+            &["1:14"],
+            None,
+        ),
+        (
+            "associated",
+            "trait Child { type Value: helper::Fixed }",
+            &["1:27"],
+            None,
+        ),
+        (
+            "header",
+            "struct S {}\nimpl helper::Fixed for S {}",
+            &["2:6"],
+            None,
+        ),
+        (
+            "qualified",
+            "type Result = <helper::S as helper::Read>::Out",
+            &["1:"],
+            None,
+        ),
+        (
+            "actual_self",
+            "const V: usize = <helper::S as helper::Read>::V",
+            &["1:"],
+            None,
+        ),
+        (
+            "override_self",
+            "const V: usize = <helper::S as helper::Read<4>>::V",
+            &[],
+            None,
+        ),
+        ("override_arg", "fn f<X: helper::Fixed<4>>() {}", &[], None),
+        (
+            "explicit",
+            "fn f<X: helper::Fixed<{ helper::value() }>>() {}",
+            &["1:23"],
+            None,
+        ),
+        (
+            "local",
+            "trait Own<const N: usize = { helper::value() }> {}\nfn f<X: Own>() {}\nfn g<X: Own>() {}",
+            &["1:1"],
+            None,
+        ),
+        ("partial", "fn f<X: helper::Add>() {}", &[], Some("2-0011")),
+        (
+            "failed",
+            "fn f<X: helper::Bad<0>>() {}",
+            &[],
+            Some("3-0073"),
+        ),
+    ] {
+        for granted in [false, true] {
+            let case = format!("{name}_{granted}");
+            let dir = root.join(&case);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            let permission = if granted { ", allow_unsafe = true" } else { "" };
+            fs::write(dir.join("fe.toml"),format!("[ingot]\nname = \"{case}\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = {{ path = \"../helper\"{permission} }}\n")).unwrap();
+            fs::write(dir.join("src/lib.fe"), format!("{src}\n")).unwrap();
+            let Some((out, rc)) =
+                run_fe_check_bounded_with_env(&dir, 90, &[("FE_TRUST_ORACLE", "1")])
+            else {
+                failures.push(format!("{case}: timed out"));
+                continue;
+            };
+            let expected = if granted { &[][..] } else { places };
+            let primary: Vec<_> = out
+                .split("error[16-0015]")
+                .skip(1)
+                .filter_map(|d| {
+                    d.lines()
+                        .find_map(|l| l.split_once("src/lib.fe:").map(|(_, site)| site))
+                })
+                .collect();
+            if rc != i32::from(!expected.is_empty() || ordinary.is_some())
+                || out.contains("trust-oracle:")
+                || out.matches("error[").count() != expected.len() + usize::from(ordinary.is_some())
+                || ordinary.is_some_and(|code| !out.contains(&format!("error[{code}]")))
+                || primary.len() != expected.len()
+                || expected.iter().any(|place| {
+                    !primary.iter().any(|p| {
+                        if place.ends_with(':') {
+                            p.starts_with(place)
+                        } else {
+                            p == place
+                        }
+                    })
+                })
+                || out.matches("reaches unsafe code in `u`,").count() != expected.len()
+            {
+                failures.push(format!("{case} (exit {rc}): {out}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

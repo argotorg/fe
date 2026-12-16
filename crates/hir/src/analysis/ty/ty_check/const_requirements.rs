@@ -2070,25 +2070,22 @@ pub(crate) fn default_written_requirements<'db>(
                 .map(|&bound| (bound, None)),
         );
         goals.extend(written.requirements.projections.iter().copied());
-        consts.extend(
-            written
-                .requirements
-                .consts
-                .iter()
-                .map(|&(const_ty, expected, source)| {
-                    let const_ty = TyId::const_ty(db, const_ty);
-                    WrittenConst {
+        consts.extend(written.requirements.consts.iter().map(
+            |&(const_ty, expected, source, applied)| {
+                let const_ty = TyId::const_ty(db, const_ty);
+                WrittenConst {
+                    applied,
+                    const_ty,
+                    expected,
+                    where_predicate: written.where_predicate.clone(),
+                    source: source.or(Some(WrittenSource {
+                        item: ItemKind::from(owner),
                         const_ty,
                         expected,
-                        where_predicate: written.where_predicate.clone(),
-                        source: source.or(Some(WrittenSource {
-                            item: ItemKind::from(owner),
-                            const_ty,
-                            expected,
-                        })),
-                    }
-                }),
-        );
+                    })),
+                }
+            },
+        ));
         for (alias, args) in &written.requirements.alias_uses {
             collect_alias_trust_goals(db, *alias, args, &mut visited, &mut goals);
             collect_alias_consts(db, *alias, args, &mut visited, &mut consts);
@@ -2101,6 +2098,8 @@ pub(crate) fn default_written_requirements<'db>(
 /// type its position gives it when that is known.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct WrittenConst<'db> {
+    /// Code already run to apply a default, before any later substitution.
+    pub(crate) applied: PackageEvidence<'db>,
     pub(crate) const_ty: TyId<'db>,
     pub(crate) expected: Option<TyId<'db>>,
     pub(crate) where_predicate: Option<DynLazySpan<'db>>,
@@ -2125,6 +2124,7 @@ impl<'db> WrittenConst<'db> {
         subst: &CompleteSubst<'db>,
     ) -> Option<Self> {
         Some(Self {
+            applied: self.applied,
             source: self.source,
             where_predicate: self.where_predicate,
             const_ty: substitute_complete(db, self.const_ty, subst).ok()?,
@@ -2163,7 +2163,7 @@ pub(crate) fn written_const_span<'db>(
                     .requirements
                     .consts
                     .iter()
-                    .any(|&(written_const, _, _)| {
+                    .any(|&(written_const, _, _, _)| {
                         TyId::const_ty(db, written_const) == const_ty
                     }) =>
             {
@@ -2256,6 +2256,7 @@ fn collect_written_consts<'db>(
                 let const_ty =
                     TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None));
                 out.push(WrittenConst {
+                    applied: PackageEvidence::default(),
                     const_ty,
                     expected: Some(expected),
                     where_predicate: where_predicate.clone(),
@@ -2277,25 +2278,22 @@ fn collect_written_consts<'db>(
         if !members.keeps(written.member) {
             continue;
         }
-        out.extend(
-            written
-                .requirements
-                .consts
-                .iter()
-                .map(|&(const_ty, expected, source)| {
-                    let const_ty = TyId::const_ty(db, const_ty);
-                    WrittenConst {
+        out.extend(written.requirements.consts.iter().map(
+            |&(const_ty, expected, source, applied)| {
+                let const_ty = TyId::const_ty(db, const_ty);
+                WrittenConst {
+                    applied,
+                    const_ty,
+                    expected,
+                    where_predicate: written.where_predicate.clone(),
+                    source: source.or(Some(WrittenSource {
+                        item,
                         const_ty,
                         expected,
-                        where_predicate: written.where_predicate.clone(),
-                        source: source.or(Some(WrittenSource {
-                            item,
-                            const_ty,
-                            expected,
-                        })),
-                    }
-                }),
-        );
+                    })),
+                }
+            },
+        ));
         for (alias, args) in &written.requirements.alias_uses {
             let first = out.len();
             collect_alias_consts(db, *alias, args, visited, out);

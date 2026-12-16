@@ -174,11 +174,7 @@ impl<'db> WherePredicateView<'db> {
 
         // An impl's where clause may bound a concrete type to decide when the
         // impl applies. A function item is already reported as not a type.
-        if !subject.has_invalid(db)
-            && !subject.has_param(db)
-            && !subject.has_projection(db)
-            && !matches!(owner_item, ItemKind::Impl(_) | ItemKind::ImplTrait(_))
-        {
+        if self.rejects_concrete_subject(db, subject) {
             if !subject.contains_func(db) {
                 out.push(TraitConstraintDiag::ConcreteTypeBound(span, subject).into());
             }

@@ -394,7 +394,6 @@ fn lower_impl_trait_header_cycle_initial<'db>(
 /// bounds of `type Assoc: Encode<Self>` are read for an implementation.
 /// Defaults omitted from the reference, such as `Rhs = Self`, are completed
 /// against `self_ty`.
-#[salsa::tracked(returns(clone), cycle_initial=lower_trait_ref_cycle_initial)]
 pub(crate) fn lower_trait_ref<'db>(
     db: &'db dyn HirAnalysisDb,
     self_ty: TyId<'db>,
@@ -403,15 +402,31 @@ pub(crate) fn lower_trait_ref<'db>(
     assumptions: PredicateListId<'db>,
     owner_self: Option<TyId<'db>>,
 ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    lower_trait_ref_inner(
-        db,
-        self_ty,
-        trait_ref,
-        scope,
-        assumptions,
-        owner_self,
-        ConstBodyLowering::Eager,
-    )
+    lower_trait_ref_with_defaults(db, self_ty, trait_ref, scope, assumptions, owner_self)
+        .0
+        .clone()
+}
+
+type LoweredTraitRef<'db> = (
+    Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+    Vec<super::const_ty::RecordedConst<'db>>,
+);
+
+/// The solver reads just the instance. Its written site also reads the
+/// evaluations made while forming it, including those before an error.
+#[salsa::tracked(returns(ref), cycle_initial=lower_trait_ref_cycle_initial)]
+pub(crate) fn lower_trait_ref_with_defaults<'db>(
+    db: &'db dyn HirAnalysisDb,
+    self_ty: TyId<'db>,
+    trait_ref: TraitRefId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    owner_self: Option<TyId<'db>>,
+) -> LoweredTraitRef<'db> {
+    let cx = LoweringContext::for_trait_reference();
+    let result =
+        lower_trait_ref_with_minter(db, self_ty, trait_ref, scope, assumptions, owner_self, &cx);
+    (result, cx.into_recorded().2)
 }
 
 pub(crate) fn lower_trait_ref_deferred<'db>(
@@ -422,32 +437,6 @@ pub(crate) fn lower_trait_ref_deferred<'db>(
     assumptions: PredicateListId<'db>,
     owner_self: Option<TyId<'db>>,
 ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    lower_trait_ref_inner(
-        db,
-        self_ty,
-        trait_ref,
-        scope,
-        assumptions,
-        owner_self,
-        ConstBodyLowering::Deferred,
-    )
-}
-
-fn lower_trait_ref_inner<'db>(
-    db: &'db (dyn HirAnalysisDb + 'static),
-    self_ty: TyId<'db>,
-    trait_ref: TraitRefId<'db>,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-    owner_self: Option<TyId<'db>>,
-    const_bodies: ConstBodyLowering,
-) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    if !trait_ref.path(db).is_present() {
-        return Err(TraitRefLowerError::Ignored);
-    }
-
-    let lowering_cx = LoweringContext::for_const_bodies(const_bodies);
-
     lower_trait_ref_with_minter(
         db,
         self_ty,
@@ -455,7 +444,7 @@ fn lower_trait_ref_inner<'db>(
         scope,
         assumptions,
         owner_self,
-        &lowering_cx,
+        &LoweringContext::deferred(),
     )
 }
 
@@ -559,8 +548,8 @@ fn lower_trait_ref_cycle_initial<'db>(
     _scope: ScopeId<'db>,
     _assumptions: PredicateListId<'db>,
     _owner_self: Option<TyId<'db>>,
-) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    Err(TraitRefLowerError::Cycle)
+) -> LoweredTraitRef<'db> {
+    (Err(TraitRefLowerError::Cycle), Vec::new())
 }
 
 pub(crate) enum TraitArgError<'db> {
@@ -892,6 +881,59 @@ mod tests {
     };
 
     #[test]
+    fn applied_trait_defaults_survive_failed_completion_and_source_edits() {
+        use crate::{analysis::ty::ty_check::written_trait_defaults, test_db::find_func};
+        use common::{
+            InputDb,
+            ingot::IngotBaseUrl,
+            stdlib::{HasBuiltinCore, HasBuiltinStd},
+        };
+        use salsa::Setter;
+        use url::Url;
+
+        let mut db = HirAnalysisTestDb::default();
+        db.initialize_builtin_core();
+        db.initialize_builtin_std();
+        let root = Url::parse("file:///defaults/").unwrap();
+        root.touch(
+            &mut db,
+            "fe.toml".into(),
+            Some("[ingot]\nname = \"defaults\"\nversion = \"0.1.0\"\n".into()),
+        );
+        let file = root.touch(&mut db, "src/lib.fe".into(), Some(String::new()));
+        db.dependency_graph().ensure_node(&mut db, &root);
+        for (args, applied, failed) in [
+            ("2", true, false),
+            ("2, 2", false, false),
+            ("0", true, true),
+            ("0, 2", false, false),
+            ("2", true, false),
+        ] {
+            file.set_text(&mut db).to(format!(
+                "unsafe const fn raw() -> usize {{ 4 }}
+const fn peek() -> usize {{ unsafe {{ raw() }} }}
+trait Fixed<const K: usize, const N: usize = {{ peek() / K }}> {{}}
+fn probe<X: Fixed<{args}>>() {{}}
+"
+            ));
+            let (module, _) = db.top_mod(file);
+            let item = find_func(&db, module, "probe").into();
+            let read = || {
+                let mut authors = Vec::new();
+                written_trait_defaults(&db, item, |_, (_, _, _, evidence)| {
+                    authors.extend(evidence.entries(&db).iter().map(|entry| entry.author));
+                });
+                assert_eq!(!authors.is_empty(), applied, "{args}");
+                assert!(authors.iter().all(|author| author.base(&db) == &root));
+                authors
+            };
+            let before = read();
+            assert_eq!(!db.run_on_top_mod(module).is_empty(), failed, "{args}");
+            assert_eq!(read(), before, "{args}");
+        }
+    }
+
+    #[test]
     fn lower_trait_ref_cycle_initial_returns_cycle() {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(Utf8PathBuf::from("cycle_initial.fe"), "");
@@ -908,7 +950,7 @@ mod tests {
             None,
         );
 
-        assert_eq!(result, Err(TraitRefLowerError::Cycle));
+        assert_eq!(result, (Err(TraitRefLowerError::Cycle), Vec::new()));
     }
 
     #[test]

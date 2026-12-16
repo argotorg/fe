@@ -3447,6 +3447,21 @@ impl<'db> WhereClauseView<'db> {
 }
 
 impl<'db> WherePredicateView<'db> {
+    /// Only implementations can use a concrete subject to restrict applicability.
+    pub(crate) fn rejects_concrete_subject(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        subject: TyId<'db>,
+    ) -> bool {
+        !subject.has_invalid(db)
+            && !subject.has_param(db)
+            && !subject.has_projection(db)
+            && !matches!(
+                self.owner_item(),
+                ItemKind::Impl(_) | ItemKind::ImplTrait(_)
+            )
+    }
+
     pub(crate) fn hir_pred(self, _db: &'db dyn HirDb) -> &'db WherePredicate<'db> {
         self.predicate
     }
@@ -4714,6 +4729,20 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
+        let (ty, trait_ref, assumptions) = self.trait_ref_subject(db, defer_const_bodies)?;
+        let trait_inst = if defer_const_bodies {
+            lower_trait_ref_deferred(db, ty, trait_ref, self.scope(), assumptions, None)?
+        } else {
+            lower_trait_ref(db, ty, trait_ref, self.scope(), assumptions, None)?
+        };
+        self.check_trait_inst(db, ty, trait_inst, assumptions)
+    }
+
+    pub(crate) fn trait_ref_subject(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        defer_const_bodies: bool,
+    ) -> Result<(TyId<'db>, TraitRefId<'db>, PredicateListId<'db>), TraitRefLowerError<'db>> {
         let assumptions = if defer_const_bodies {
             collect_candidate_constraints(db, self.into()).instantiate_identity()
         } else {
@@ -4744,11 +4773,16 @@ impl<'db> ImplTrait<'db> {
             return Err(TraitRefLowerError::Ignored);
         };
 
-        let trait_inst = if defer_const_bodies {
-            lower_trait_ref_deferred(db, ty, trait_ref, self.scope(), assumptions, None)?
-        } else {
-            lower_trait_ref(db, ty, trait_ref, self.scope(), assumptions, None)?
-        };
+        Ok((ty, trait_ref, assumptions))
+    }
+
+    fn check_trait_inst(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        trait_inst: TraitInstId<'db>,
+        assumptions: PredicateListId<'db>,
+    ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
         let trait_inst = if trait_inst
             .args(db)
             .get(1..)

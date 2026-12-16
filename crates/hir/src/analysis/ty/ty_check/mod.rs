@@ -1528,46 +1528,142 @@ pub(crate) fn written_predicate_goals<'db>(
     };
     decl_constraint_pairs(db, owner)
         .iter()
-        .map(|(goal, source)| {
-            let span: DynLazySpan<'db> = match *source {
-                PredicateSource::GenericParamBound {
-                    owner,
-                    param_idx,
-                    bound_idx,
-                } => owner
-                    .param_view(db, param_idx)
-                    .span()
-                    .into_type_param()
-                    .bounds()
-                    .bound(bound_idx)
-                    .trait_bound()
-                    .into(),
-                PredicateSource::WherePredicateBound {
-                    owner, pred_idx, ..
-                } => match owner {
-                    WhereClauseOwner::Func(func) => {
-                        func.span().where_clause().predicate(pred_idx).into()
-                    }
-                    WhereClauseOwner::Struct(item) => {
-                        item.span().where_clause().predicate(pred_idx).into()
-                    }
-                    WhereClauseOwner::Enum(item) => {
-                        item.span().where_clause().predicate(pred_idx).into()
-                    }
-                    WhereClauseOwner::Impl(item) => {
-                        item.span().where_clause().predicate(pred_idx).into()
-                    }
-                    WhereClauseOwner::Trait(item) => {
-                        item.span().where_clause().predicate(pred_idx).into()
-                    }
-                    WhereClauseOwner::ImplTrait(item) => {
-                        item.span().where_clause().predicate(pred_idx).into()
-                    }
-                },
-            };
-            (*goal, span)
-        })
+        .map(|(goal, source)| (*goal, written_bound_span(db, *source)))
         .collect()
+}
+
+fn written_bound_span<'db>(
+    db: &'db dyn HirAnalysisDb,
+    source: PredicateSource<'db>,
+) -> DynLazySpan<'db> {
+    match source {
+        PredicateSource::GenericParamBound {
+            owner,
+            param_idx,
+            bound_idx,
+        } => owner
+            .param_view(db, param_idx)
+            .span()
+            .into_type_param()
+            .bounds()
+            .bound(bound_idx)
+            .trait_bound()
+            .into(),
+        PredicateSource::WherePredicateBound {
+            owner, pred_idx, ..
+        } => owner.clause(db).span().predicate(pred_idx).into(),
+    }
+}
+
+/// Read the default evaluations of each written trait reference, before
+/// identical goals coalesce or an ill-formed application loses its goal.
+/// The keys are the ones used to check these headers. Only qualified paths
+/// need their enclosing type or expression to supply the subject.
+pub(crate) fn written_trait_defaults<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    mut visit: impl FnMut(DynLazySpan<'db>, super::const_ty::RecordedConst<'db>),
+) {
+    use super::trait_lower::lower_trait_ref_with_defaults;
+    use crate::semantic::{constraints_for, header_constraints_for, trait_self_predicate};
+
+    let Some(owner) = GenericParamOwner::from_item_opt(item) else {
+        return;
+    };
+    let header = || header_constraints_for(db, item);
+    let mut read = |subject, tr, assumptions, owner_self, span: DynLazySpan<'db>| {
+        let (_, defaults) =
+            lower_trait_ref_with_defaults(db, subject, tr, item.scope(), assumptions, owner_self);
+        for &record in defaults {
+            visit(span.clone(), record);
+        }
+    };
+    for view in owner.params(db) {
+        let GenericParam::Type(param) = view.param else {
+            continue;
+        };
+        for (idx, bound) in param.bounds.iter().enumerate() {
+            if let crate::hir_def::TypeBound::Trait(tr, _) = bound
+                && let Some(subject) =
+                    collect_generic_params(db, owner).param_by_original_idx(db, view.idx)
+            {
+                let source = PredicateSource::GenericParamBound {
+                    owner,
+                    param_idx: view.idx,
+                    bound_idx: idx,
+                };
+                read(subject, *tr, header(), None, written_bound_span(db, source));
+            }
+        }
+    }
+    if let Some(clause) = WhereClauseOwner::from_item_opt(item) {
+        for predicate in clause.clause(db).predicates(db) {
+            let Some(subject) = predicate.subject_ty(db) else {
+                continue;
+            };
+            if subject.is_const_ty(db) || predicate.rejects_concrete_subject(db, subject) {
+                continue;
+            }
+            for bound in predicate.bounds(db) {
+                let source = PredicateSource::WherePredicateBound {
+                    owner: clause,
+                    pred_idx: predicate.idx,
+                    bound_idx: bound.idx,
+                };
+                read(
+                    subject,
+                    bound.trait_ref(db),
+                    header(),
+                    None,
+                    written_bound_span(db, source),
+                );
+            }
+        }
+    }
+    match item {
+        ItemKind::Trait(t) => {
+            for bound in t.super_trait_refs(db) {
+                read(
+                    t.self_param(db),
+                    bound.trait_ref(db),
+                    header(),
+                    None,
+                    bound.span().into(),
+                );
+            }
+            for assoc in t.assoc_types(db) {
+                let Some(name) = assoc.name(db) else { continue };
+                for bound in assoc.bounds(db) {
+                    let subject =
+                        TyId::assoc_ty(db, trait_self_predicate(db, t).trait_ref(db), name);
+                    read(
+                        subject,
+                        bound.trait_ref(db),
+                        constraints_for(db, item),
+                        Some(t.self_param(db)),
+                        assoc
+                            .span()
+                            .bounds()
+                            .bound(bound.index())
+                            .trait_bound()
+                            .into(),
+                    );
+                }
+            }
+        }
+        ItemKind::ImplTrait(impl_) => {
+            if let Ok((subject, tr, assumptions)) = impl_.trait_ref_subject(db, false) {
+                read(
+                    subject,
+                    tr,
+                    assumptions,
+                    None,
+                    impl_.span().trait_ref().into(),
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The bodies of the constant conditions that `item`'s `where` clause writes,

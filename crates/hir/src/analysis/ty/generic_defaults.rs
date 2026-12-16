@@ -149,7 +149,7 @@ pub(crate) fn generic_default<'db>(
                 .param_by_original_idx(db, param_idx)
                 .ok_or_else(|| DefaultLowerError::new(db, InvalidCause::TypeLoweringCycle, None))?;
             reject_forward_dependency(db, set, param_idx, ty)?;
-            let ty = check_argument(db, ty, formal.kind(db), None, false)
+            let ty = check_argument(db, ty, formal.kind(db), None, false, None)
                 .map_err(|cause| DefaultLowerError::new(db, cause, None))?;
             Ok(Some(GenericDefault::Type(Binder::bind(owner, ty))))
         }
@@ -359,12 +359,16 @@ fn check_argument<'db>(
     kind: &Kind<'db>,
     expected: Option<TyId<'db>>,
     evaluate: bool,
+    sink: Option<&mut EvidenceSink<'db>>,
 ) -> Result<TyId<'db>, InvalidCause<'db>> {
     if let Some(cause) = arg.invalid_cause(db) {
         return Err(cause);
     }
     let arg = if evaluate {
-        arg.evaluate_const_ty(db, expected)?
+        match sink {
+            Some(sink) => arg.evaluate_const_ty_into(db, expected, sink)?,
+            None => arg.evaluate_const_ty(db, expected)?,
+        }
     } else {
         arg.check_const_ty_without_eval(db, expected)?
     };
@@ -418,7 +422,12 @@ fn carry_default_requirements<'db>(
         if let Some(written) = written.substituted(db, subst)
             && let TyData::ConstTy(const_ty) = written.const_ty.data(db)
         {
-            lowering_cx.record_const(*const_ty, written.expected, written.source);
+            lowering_cx.record_const_with_evidence((
+                *const_ty,
+                written.expected,
+                written.source,
+                written.applied,
+            ));
         }
     }
 }
@@ -484,6 +493,7 @@ impl<'db> GenericParamTypeSet<'db> {
             // evaluated where the use is, as the parameter's type says, so it
             // is a written constant of the use. An overridden default is never
             // instantiated, so never recorded.
+            let mut recorded = None;
             if let Some(lowering_cx) = application.lowering_cx()
                 && let TyData::ConstTy(const_ty) = arg.data(db)
             {
@@ -492,7 +502,14 @@ impl<'db> GenericParamTypeSet<'db> {
                 let source = from_default
                     .then(|| const_default_source(db, owner, index))
                     .flatten();
-                lowering_cx.record_const(*const_ty, expected, source);
+                if from_default
+                    && matches!(owner, GenericParamOwner::Trait(_))
+                    && lowering_cx.captures_trait_defaults()
+                {
+                    recorded = Some((lowering_cx, *const_ty, source));
+                } else {
+                    lowering_cx.record_const(*const_ty, expected, source);
+                }
             }
             // An omitted argument takes the default, which brings what the
             // default writes: the bounds, projections and constants the
@@ -506,15 +523,21 @@ impl<'db> GenericParamTypeSet<'db> {
             // Deferred metadata and omitted defaults stay unevaluated.
             let evaluate =
                 application.evaluates() || (!from_default && !arg.preserves_const_arg_metadata(db));
-            let arg =
-                check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(|cause| {
-                    GenericArgError {
-                        index: source_param_idx,
-                        from_default,
-                        cause,
-                        diagnostic_owner: None,
-                    }
-                })?;
+            // Both resolutions of a trait reference can run defaults, first
+            // with formal Self and then with its actual subject. Preserve
+            // what each ran even if checking the argument fails.
+            let mut sink = recorded.map(|_| EvidenceSink::for_query());
+            let checked =
+                check_argument(db, arg, formal.kind(db), expected, evaluate, sink.as_mut());
+            if let (Some((cx, ct, source)), Some(sink)) = (recorded, sink) {
+                cx.record_const_with_evidence((ct, expected, source, sink.finish(db)));
+            }
+            let arg = checked.map_err(|cause| GenericArgError {
+                index: source_param_idx,
+                from_default,
+                cause,
+                diagnostic_owner: None,
+            })?;
             args.push(arg);
         }
         Ok(args.split_off(offset))
