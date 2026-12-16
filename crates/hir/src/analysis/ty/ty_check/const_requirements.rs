@@ -2034,8 +2034,8 @@ fn collect_alias_trust_goals<'db>(
 /// What the written default of the type parameter `param_idx` of `owner`
 /// requires and evaluates, as written (in terms of the owner's parameters):
 /// the trait goals that reliance proves (bounds, projections and an alias's)
-/// and the constants. The checks of the declaration leave a default out, as
-/// an overridden one is not relied on; a use that applies it carries these.
+/// and the constants. A declaration judges nested applications as written.
+/// Only a use that takes the default carries them under substitution.
 pub(crate) fn default_written_requirements<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
@@ -2076,9 +2076,17 @@ pub(crate) fn default_written_requirements<'db>(
                 .map(|&bound| (bound, None)),
         );
         goals.extend(written.requirements.projections.iter().copied());
-        consts.extend(written.requirements.consts.iter().map(|&record| {
-            WrittenConst::in_type(record, owner.into(), written.where_predicate.clone())
-        }));
+        // Keep explicit arguments source-less here. Their anonymous bodies
+        // are checked by generic_default_evaluations. Only applications of
+        // other declarations carry an origin before this default is applied.
+        consts.extend(
+            written
+                .requirements
+                .consts
+                .iter()
+                .copied()
+                .map(WrittenConst::from_record),
+        );
         for (alias, args) in &written.requirements.alias_uses {
             collect_alias_trust_goals(db, *alias, args, &mut visited, &mut goals);
             collect_alias_consts(db, *alias, args, &mut visited, &mut consts);
@@ -2102,10 +2110,18 @@ pub(crate) struct WrittenConst<'db> {
 
 /// Where a written constant is declared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-pub(crate) struct WrittenSource<'db> {
-    pub(crate) item: ItemKind<'db>,
-    pub(crate) const_ty: TyId<'db>,
-    pub(crate) expected: Option<TyId<'db>>,
+pub(crate) enum WrittenSource<'db> {
+    Constant {
+        item: ItemKind<'db>,
+        const_ty: TyId<'db>,
+        expected: Option<TyId<'db>>,
+    },
+    /// A use of a type default inherits the declaration's judgments, including
+    /// applications nested in its written type, before substituting arguments.
+    TypeDefault {
+        owner: GenericParamOwner<'db>,
+        index: usize,
+    },
 }
 
 impl<'db> WrittenConst<'db> {
@@ -2127,7 +2143,7 @@ impl<'db> WrittenConst<'db> {
         let mut written = Self::from_record(record);
         written.where_predicate = where_predicate;
         if let RecordedTerm::Constant(const_ty) = written.term {
-            written.source.get_or_insert(WrittenSource {
+            written.source.get_or_insert(WrittenSource::Constant {
                 item,
                 const_ty,
                 expected: written.expected,
@@ -2311,7 +2327,7 @@ fn collect_written_consts<'db>(
                     term: RecordedTerm::Constant(const_ty),
                     expected: Some(expected),
                     where_predicate: where_predicate.clone(),
-                    source: Some(WrittenSource {
+                    source: Some(WrittenSource::Constant {
                         item,
                         const_ty,
                         expected: Some(expected),

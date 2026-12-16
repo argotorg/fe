@@ -68,11 +68,11 @@ use crate::{
                 constraint::collect_constraints,
             },
             ty_check::{
-                BodyOwner, ConstRef, Members, TypedBody, WrittenConst, body_requirement_evidence,
-                contract_slot_bodies, declaration_const_evaluations,
+                BodyOwner, ConstRef, Members, TypedBody, WrittenConst, WrittenSource,
+                body_requirement_evidence, contract_slot_bodies, declaration_const_evaluations,
                 declaration_evaluation_evidence, declared_requirement_evidence,
-                func_declared_bounds, generic_default_evaluations, infer_body,
-                msg_variant_hir_impl, recv_arm_resolution, where_predicate_bodies,
+                default_written_requirements, func_declared_bounds, generic_default_evaluations,
+                infer_body, msg_variant_hir_impl, recv_arm_resolution, where_predicate_bodies,
                 written_const_span, written_consts_in, written_predicate_goals,
                 written_trait_defaults, written_type_consts, written_type_projected,
                 written_type_trust_goals,
@@ -383,23 +383,24 @@ fn lowering_entries<'db>(
         if !evidence.is_empty() {
             // The package that wrote it judges a closed constant of its own
             // declaration where it is declared.
-            let declared_in = written
-                .source
-                .map(|source| DeclaredIn {
-                    ingot: source.item.top_mod(db).ingot(db),
+            let declared_in = written.source.map(|source| match source {
+                WrittenSource::Constant {
+                    item,
+                    const_ty,
+                    expected,
+                } => DeclaredIn {
+                    ingot: item.top_mod(db).ingot(db),
                     judged_with: JudgedWith::WrittenConst {
-                        item: source.item,
-                        const_ty: source.const_ty,
-                        expected: source.expected,
+                        item,
+                        const_ty,
+                        expected,
                     },
-                })
-                .or_else(|| match written.term {
-                    RecordedTerm::AppliedType { owner, index } => Some(DeclaredIn {
-                        ingot: ItemKind::from(owner).top_mod(db).ingot(db),
-                        judged_with: JudgedWith::TypeDefault { owner, index },
-                    }),
-                    _ => None,
-                });
+                },
+                WrittenSource::TypeDefault { owner, index } => DeclaredIn {
+                    ingot: ItemKind::from(owner).top_mod(db).ingot(db),
+                    judged_with: JudgedWith::TypeDefault { owner, index },
+                },
+            });
             found.push((origin, evidence, declared_in));
         }
     }
@@ -613,6 +614,20 @@ impl<'db> DeclaredIn<'db> {
     }
 }
 
+/// An omitted argument in a type default is a written application even when
+/// nothing takes the enclosing default. Read only the applications recorded
+/// by its lowering. Direct anonymous bodies have their own declaration check.
+fn nested_default_applications<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: usize,
+) -> impl Iterator<Item = WrittenConst<'db>> {
+    default_written_requirements(db, owner, index)
+        .1
+        .into_iter()
+        .filter(|written| written.source.is_some())
+}
+
 // Only this parameter's own declaration can cover a local type default.
 // Its body checks do not ask for the defining item's bounds again.
 fn type_default_judgment<'db>(
@@ -624,21 +639,40 @@ fn type_default_judgment<'db>(
     for evaluation in generic_default_evaluations(db, owner, index) {
         judged.union(db, declaration_evaluation_evidence(db, evaluation));
     }
+    for written in nested_default_applications(db, owner, index) {
+        judged.union(db, written_const_evidence(db, &written));
+    }
     judged.finish(db)
 }
 
-fn subtract_local_type_default<'db>(
+fn subtract_local_default<'db>(
     db: &'db dyn HirAnalysisDb,
     root: Ingot<'db>,
-    term: RecordedTerm<'db>,
+    source: Option<WrittenSource<'db>>,
     evidence: PackageEvidence<'db>,
 ) -> PackageEvidence<'db> {
-    if let RecordedTerm::AppliedType { owner, index } = term
-        && ItemKind::from(owner).top_mod(db).ingot(db) == root
-    {
-        evidence.without_authors(db, type_default_judgment(db, owner, index))
-    } else {
-        evidence
+    if evidence.is_empty() {
+        return evidence;
+    }
+    match source {
+        Some(WrittenSource::TypeDefault { owner, index })
+            if ItemKind::from(owner).top_mod(db).ingot(db) == root =>
+        {
+            evidence.without_authors(db, type_default_judgment(db, owner, index))
+        }
+        // Subtract only the body checked by the declaration. Asking for
+        // its bounds again could revisit a reference to this very trait.
+        Some(WrittenSource::Constant { item, const_ty, .. })
+            if item.top_mod(db).ingot(db) == root
+                && let TyData::ConstTy(ct) = const_ty.data(db)
+                && let ConstTyData::UnEvaluated { body, .. } = ct.data(db)
+                && let Some(evaluation) = declaration_const_evaluations(db, item)
+                    .into_iter()
+                    .find(|evaluation| evaluation.body == *body) =>
+        {
+            evidence.without_authors(db, declaration_evaluation_evidence(db, evaluation))
+        }
+        _ => evidence,
     }
 }
 
@@ -682,22 +716,24 @@ pub(super) fn declaration_judged<'db>(
     // it. The package answers for what comparing them evaluates, at the bound.
     let origin_ingot = item.top_mod(db).ingot(db);
     if !graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
-        written_trait_defaults(db, item, |span, (term, _, source, mut evidence)| {
-            evidence = subtract_local_type_default(db, origin_ingot, term, evidence);
-            // A local default can already have run at its declaration. Subtract
-            // only that body's judgment, without asking for the item's bounds
-            // again (the declaration can itself refer to this trait).
-            if let Some(source) = source
-                && source.item.top_mod(db).ingot(db) == origin_ingot
-                && let TyData::ConstTy(ct) = source.const_ty.data(db)
-                && let ConstTyData::UnEvaluated { body, .. } = ct.data(db)
-                && let Some(evaluation) = declaration_const_evaluations(db, source.item)
-                    .into_iter()
-                    .find(|evaluation| evaluation.body == *body)
-            {
-                evidence =
-                    evidence.without_authors(db, declaration_evaluation_evidence(db, evaluation));
+        if let Some(owner) = GenericParamOwner::from_item_opt(item) {
+            for view in owner.params(db) {
+                for written in nested_default_applications(db, owner, view.idx) {
+                    let evidence = subtract_local_default(
+                        db,
+                        origin_ingot,
+                        written.source,
+                        written_const_evidence(db, &written),
+                    );
+                    if !evidence.is_empty() {
+                        let span = view.span().into_type_param().default_ty();
+                        found.push((SemanticDiagnosticSpan::Written(span.into()), evidence));
+                    }
+                }
             }
+        }
+        written_trait_defaults(db, item, |span, (_, _, source, evidence)| {
+            let evidence = subtract_local_default(db, origin_ingot, source, evidence);
             if !evidence.is_empty() {
                 found.push((SemanticDiagnosticSpan::Written(span), evidence));
             }
@@ -736,10 +772,10 @@ pub(super) fn declaration_judged<'db>(
             written_proofs_evidence(db, item),
         ));
         for written in written_type_consts(db, item) {
-            let evidence = subtract_local_type_default(
+            let evidence = subtract_local_default(
                 db,
                 origin_ingot,
-                written.term,
+                written.source,
                 written_const_evidence(db, &written),
             );
             found.push((

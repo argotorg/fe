@@ -11522,3 +11522,140 @@ impl Read<4> for S {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Each case gets its own root so another denial cannot cover a missing author.
+fn check_written_trust_sites(helper: &str, cases: &[(&str, &str, &[&str])]) {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_package_using_u(root, "d", helper, true);
+    let mut failures = Vec::new();
+    for &(name, source, sites) in cases {
+        for granted in [false, true] {
+            let case = format!("{name}_{granted}");
+            let dir = root.join(&case);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            let grant = if granted { ", allow_unsafe = true" } else { "" };
+            fs::write(dir.join("fe.toml"), format!(
+                "[ingot]\nname = \"{case}\"\nversion = \"0.1.0\"\n[dependencies]\nd = {{ path = \"../d\"{grant} }}\n",
+            )).unwrap();
+            fs::write(dir.join("src/lib.fe"), source).unwrap();
+            let Some((out, rc)) =
+                run_fe_check_bounded_with_env(&dir, 90, &[("FE_TRUST_ORACLE", "1")])
+            else {
+                failures.push(format!("{case}: timed out"));
+                continue;
+            };
+            let expected = if granted { &[][..] } else { sites };
+            let mut observed: Vec<_> = out
+                .split("error[16-0015]")
+                .skip(1)
+                .filter_map(|d| {
+                    d.lines()
+                        .find_map(|line| line.split_once("src/lib.fe:").map(|(_, site)| site))
+                })
+                .collect();
+            observed.sort_unstable();
+            if rc != i32::from(!expected.is_empty())
+                || observed != expected
+                || out.matches("error[").count() != expected.len()
+                || out.matches("reaches unsafe code in `u`,").count() != expected.len()
+                || out.contains("trust-oracle:")
+            {
+                failures.push(format!(
+                    "{case} expected {expected:?}, got {observed:?} ({rc}): {out}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn test_cli_check_owns_nested_applications_at_the_written_type_default() {
+    check_written_trust_sites(
+        "pub struct Inner<T, const N: usize = { u::peek() }> {}
+pub type Alias<T> = Inner<T>
+pub struct Typed<T = Inner<u8>> {}
+pub const fn value() -> usize { u::peek() }
+",
+        &[
+            (
+                "unused",
+                "pub struct Outer<T = d::Inner<u8>> {}\n",
+                &["1:22"],
+            ),
+            (
+                "explicit",
+                "pub struct Outer<T = d::Inner<u8, 4>> {}\n",
+                &[],
+            ),
+            (
+                "repeated",
+                "pub struct Outer<T = d::Inner<u8>> {}\npub type A = Outer\npub type B = Outer\n",
+                &["1:22"],
+            ),
+            (
+                "overridden",
+                "pub struct Outer<T = d::Inner<u8>> {}\npub type A = Outer<u8>\n",
+                &["1:22"],
+            ),
+            (
+                "alias",
+                "pub struct Outer<T = d::Alias<u8>> {}\n",
+                &["1:22"],
+            ),
+            ("typed", "pub struct Outer<T = d::Typed> {}\n", &["1:22"]),
+            (
+                "chain",
+                "pub struct Middle<T = d::Inner<u8>> {}\npub struct Outer<T = Middle> {}\npub type A = Outer\npub type B = Outer\n",
+                &["1:23"],
+            ),
+            (
+                "separate",
+                "pub struct Middle<T = d::Inner<u8>> {}\npub struct Outer<T = d::Inner<u8>> {}\npub type A = Outer\n",
+                &["1:23", "2:22"],
+            ),
+            (
+                "direct",
+                "pub struct Outer<T = [u8; d::value()]> {}\npub type A = Outer\n",
+                &["1:1"],
+            ),
+            (
+                "on_trait",
+                "pub trait Outer<T = d::Inner<u8>> {}\nfn f<X: Outer>() {}\nfn g<X: Outer>() {}\n",
+                &["1:21"],
+            ),
+            (
+                "on_function",
+                "pub fn outer<T = d::Inner<u8>>() {}\n",
+                &["1:18"],
+            ),
+            (
+                "two",
+                "pub struct Outer<T = d::Inner<u8>, U = d::Inner<u8>> {}\n",
+                &["1:22", "1:40"],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn test_cli_check_recursive_defaults_report_the_type_cycle() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_package_using_u(
+        root,
+        "cycle",
+        "type First<T = Second> = T\ntype Second<T = First> = T\n",
+        false,
+    );
+    let (out, rc) =
+        run_fe_check_bounded_with_env(&root.join("cycle"), 90, &[("FE_TRUST_ORACLE", "1")])
+            .expect("checking mutually recursive defaults must terminate");
+    assert_eq!(rc, 1, "{out}");
+    assert_eq!(out.matches("error[3-0038]").count(), 2, "{out}");
+    assert_eq!(out.matches("error[").count(), 2, "{out}");
+    assert!(!out.contains("trust-oracle:"), "{out}");
+}

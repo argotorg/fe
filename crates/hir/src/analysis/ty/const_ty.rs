@@ -127,10 +127,7 @@ pub(crate) enum ConstBodyLowering {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub(crate) enum RecordedTerm<'db> {
     Constant(TyId<'db>),
-    AppliedType {
-        owner: GenericParamOwner<'db>,
-        index: usize,
-    },
+    AppliedType,
     SubstitutionFailed,
 }
 

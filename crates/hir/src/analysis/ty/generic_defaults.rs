@@ -423,7 +423,10 @@ fn carry_default_requirements<'db>(
             lowering_cx.record_const_with_evidence((
                 written.term,
                 written.expected,
-                written.source,
+                Some(WrittenSource::TypeDefault {
+                    owner,
+                    index: index.0,
+                }),
                 written.applied,
             ));
         }
@@ -563,7 +566,7 @@ fn const_default_source<'db>(
         return None;
     };
     let expected = expected.instantiate_identity();
-    Some(WrittenSource {
+    Some(WrittenSource::Constant {
         item: ItemKind::from(owner),
         const_ty: TyId::const_ty(db, ConstTyId::from_body(db, *value, Some(expected), None)),
         expected: Some(expected),
@@ -648,12 +651,12 @@ fn instantiate_type_default<'db>(
         let evidence = sink.finish(db);
         if !evidence.is_empty() {
             cx.record_const_with_evidence((
-                RecordedTerm::AppliedType {
+                RecordedTerm::AppliedType,
+                None,
+                Some(WrittenSource::TypeDefault {
                     owner,
                     index: index.0,
-                },
-                None,
-                None,
+                }),
                 evidence,
             ));
         }
