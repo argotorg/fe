@@ -23,7 +23,10 @@ use super::{
         ResolvedImplInstance, TraitInstId, resolve_trait_impl_instance,
         selected_assoc_const_body_template,
     },
-    trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
+    trait_resolution::{
+        Selection, TraitSolveCx,
+        constraint::{collect_candidate_constraints, collect_constraints},
+    },
     ty_check::{BodyOwner, infer_body},
     ty_def::{InvalidCause, TyId, TyParam, TyVar, int_literal_fits_prim},
     ty_error::first_invalid_ty_cause,
@@ -2712,6 +2715,18 @@ pub(crate) fn const_body_assumptions<'db>(
             let self_predicate =
                 PredicateListId::new(db, vec![crate::semantic::trait_self_predicate(db, trait_)]);
             declared.merge(db, self_predicate).at_mode(db, None)
+        }
+        // Checking one header constant must not eagerly evaluate its own
+        // predicate or its siblings with the generic parameters unbound.
+        // Members and ordinary bodies still use the checked constraints.
+        Some(item @ (ItemKind::Impl(_) | ItemKind::ImplTrait(_)))
+            if let ScopeId::Item(ItemKind::Body(body)) = scope
+                && let Some(owner) = GenericParamOwner::from_item_opt(item)
+                && super::ty_check::is_candidate_header_body(db, owner, body) =>
+        {
+            collect_candidate_constraints(db, owner)
+                .instantiate_identity()
+                .at_mode(db, None)
         }
         item => item.and_then(GenericParamOwner::from_item_opt).map_or_else(
             || PredicateListId::empty_list(db),

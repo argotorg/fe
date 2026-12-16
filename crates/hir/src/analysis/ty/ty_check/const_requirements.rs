@@ -3314,16 +3314,19 @@ pub(super) fn written_type_const_args<'db>(
     finder.found
 }
 
-/// Recover computations erased by expansion of an alias in an admitted
-/// implementation. The ordinary written-type query eagerly checks members
-/// and defaults too. Here resolve only header paths, with bodies deferred,
-/// under the same assumptions as the candidate constraints.
+#[derive(Debug, Default, Clone, PartialEq, Eq, SalsaValue)]
+struct HeaderSites<'db> {
+    paths: Vec<(HirTyId<'db>, PathId<'db>, ScopeId<'db>)>,
+    bodies: Vec<Body<'db>>,
+}
+
+/// Index the written sites without lowering. Inference can ask whether a
+/// body belongs to the header while that header's constraints are lowering.
 #[salsa::tracked]
-pub(crate) fn candidate_written_terms<'db>(
+fn candidate_header_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
-) -> Vec<TyId<'db>> {
-    use crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints;
+) -> HeaderSites<'db> {
     use crate::visitor::{
         Visitor, VisitorCtxt,
         prelude::{LazyBodySpan, LazyGenericParamSpan, LazyItemSpan, LazyTySpan},
@@ -3331,14 +3334,17 @@ pub(crate) fn candidate_written_terms<'db>(
     };
     struct Header<'db> {
         db: &'db dyn HirAnalysisDb,
-        assumptions: PredicateListId<'db>,
-        terms: Vec<TyId<'db>>,
+        sites: HeaderSites<'db>,
         member: bool,
     }
     impl<'db> Visitor<'db> for Header<'db> {
         // Methods, member types and constant values belong to their own uses.
         fn visit_item(&mut self, _: &mut VisitorCtxt<'db, LazyItemSpan<'db>>, _: ItemKind<'db>) {}
-        fn visit_body(&mut self, _: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, _: Body<'db>) {}
+        fn visit_body(&mut self, _: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
+            if !self.member {
+                self.sites.bodies.push(body);
+            }
+        }
         fn enter_member(&mut self, _: ItemMember) {
             self.member = true;
         }
@@ -3373,32 +3379,7 @@ pub(crate) fn candidate_written_terms<'db>(
                 && std::iter::successors(Some(*path), |p| p.parent(db))
                     .any(|p| !p.generic_args(db).is_empty(db))
             {
-                let (_, resolutions, _, _) = lower_hir_ty_with_resolutions(
-                    db,
-                    ty,
-                    ctxt.scope(),
-                    self.assumptions,
-                    TypePosition::Type,
-                    ConstBodyLowering::Deferred,
-                );
-                // Read explicit bodies with the type given by the written
-                // position, even if argument completion failed. Non-body
-                // arguments (including named constants and nested types)
-                // survive in the alias application before expansion.
-                for (body, expected) in segment_const_args(db, *path, &resolutions) {
-                    let term = ConstTyId::from_body(db, body, Some(expected), None);
-                    self.terms.push(TyId::const_ty(db, term));
-                }
-                for (segment, res) in resolutions {
-                    if let PathRes::TyAlias(_, _, Some(args)) = res {
-                        let written = segment.generic_args(db).data(db);
-                        for (i, arg) in args.into_iter().enumerate() {
-                            if !matches!(written.get(i), Some(GenericArg::Const(_))) {
-                                self.terms.push(arg);
-                            }
-                        }
-                    }
-                }
+                self.sites.paths.push((ty, *path, ctxt.scope()));
             }
             walk_type(self, ctxt, ty);
         }
@@ -3406,14 +3387,64 @@ pub(crate) fn candidate_written_terms<'db>(
     let item = owner.into();
     let mut header = Header {
         db,
-        assumptions: collect_candidate_constraints(db, owner).instantiate_identity(),
-        terms: Vec::new(),
+        sites: HeaderSites::default(),
         member: false,
     };
     walk_item(&mut header, &mut VisitorCtxt::with_item(db, item), item);
+    header.sites
+}
+
+pub(crate) fn is_candidate_header_body<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    body: Body<'db>,
+) -> bool {
+    candidate_header_sites(db, owner).bodies.contains(&body)
+}
+
+/// Recover computations erased by expansion of an alias in an admitted
+/// implementation. The ordinary written-type query eagerly checks members
+/// and defaults too. Here resolve only header paths, with bodies deferred,
+/// under the same assumptions as the candidate constraints.
+#[salsa::tracked]
+pub(crate) fn candidate_written_terms<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> Vec<TyId<'db>> {
+    use crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints;
+    let assumptions = collect_candidate_constraints(db, owner).instantiate_identity();
+    let mut terms = Vec::new();
+    for &(ty, path, scope) in &candidate_header_sites(db, owner).paths {
+        let (_, resolutions, _, _) = lower_hir_ty_with_resolutions(
+            db,
+            ty,
+            scope,
+            assumptions,
+            TypePosition::Type,
+            ConstBodyLowering::Deferred,
+        );
+        // Read explicit bodies with the type given by the written
+        // position, even if argument completion failed. Non-body
+        // arguments (including named constants and nested types)
+        // survive in the alias application before expansion.
+        for (body, expected) in segment_const_args(db, path, &resolutions) {
+            let term = ConstTyId::from_body(db, body, Some(expected), None);
+            terms.push(TyId::const_ty(db, term));
+        }
+        for (segment, res) in resolutions {
+            if let PathRes::TyAlias(_, _, Some(args)) = res {
+                let written = segment.generic_args(db).data(db);
+                for (i, arg) in args.into_iter().enumerate() {
+                    if !matches!(written.get(i), Some(GenericArg::Const(_))) {
+                        terms.push(arg);
+                    }
+                }
+            }
+        }
+    }
     let mut seen = FxHashSet::default();
-    header.terms.retain(|&term| seen.insert(term));
-    header.terms
+    terms.retain(|&term| seen.insert(term));
+    terms
 }
 
 /// The anonymous constants passed to the segments of a trait reference's
