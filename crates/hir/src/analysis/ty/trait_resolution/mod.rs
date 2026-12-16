@@ -655,7 +655,7 @@ pub(crate) fn check_ty_wf<'db>(
     if !wf.is_wf() || !ty.flags(db).contains(TyFlags::HAS_FAMILY) {
         return wf;
     }
-    written_goal_wf(db, solve_cx, std::iter::once(ty))
+    written_goal_wf(db, solve_cx, Some(ty), &[], None)
 }
 
 /// An associated-type lookup can erase a written receiver. Its applied
@@ -666,6 +666,8 @@ pub(crate) fn check_written_type_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     ty: Option<TyId<'db>>,
     receivers: &[TyId<'db>],
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
 ) -> WellFormedness<'db> {
     if let Some(ty) = ty {
         let wf = check_ty_wf_structural(db, solve_cx, ty);
@@ -673,11 +675,7 @@ pub(crate) fn check_written_type_wf<'db>(
             return wf;
         }
     }
-    written_goal_wf(
-        db,
-        solve_cx,
-        ty.into_iter().chain(receivers.iter().copied()),
-    )
+    written_goal_wf(db, solve_cx, ty, receivers, Some((scope, assumptions)))
 }
 
 /// Checks the trait reference of each applied trait family in `ty`, as
@@ -688,12 +686,15 @@ pub(crate) fn check_written_type_wf<'db>(
 fn written_goal_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
-    roots: impl Iterator<Item = TyId<'db>>,
+    ty: Option<TyId<'db>>,
+    receivers: &[TyId<'db>],
+    normalize_projected_families: Option<(ScopeId<'db>, PredicateListId<'db>)>,
 ) -> WellFormedness<'db> {
     struct Applications<'db> {
         db: &'db dyn HirAnalysisDb,
         seen: FxHashSet<TyId<'db>>,
         found: Vec<TyId<'db>>,
+        projected: Option<Vec<TyId<'db>>>,
     }
     impl<'db> TyVisitor<'db> for Applications<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -701,7 +702,11 @@ fn written_goal_wf<'db>(
         }
 
         fn visit_ty(&mut self, ty: TyId<'db>) {
-            if !ty.flags(self.db).contains(TyFlags::HAS_FAMILY) || !self.seen.insert(ty) {
+            let flags = ty.flags(self.db);
+            if !(flags.contains(TyFlags::HAS_FAMILY)
+                || self.projected.is_some() && flags.contains(TyFlags::HAS_PROJECTION))
+                || !self.seen.insert(ty)
+            {
                 return;
             }
             let (head, args) = ty.decompose_ty_app(self.db);
@@ -709,6 +714,12 @@ fn written_goal_wf<'db>(
                 && args.len() == family.subject_slot(self.db) + 1
             {
                 self.found.push(ty);
+            } else if let Some(projected) = &mut self.projected
+                && !args.is_empty()
+                && matches!(head.data(self.db), TyData::AssocTy(_))
+                && *ty.kind(self.db) == Kind::Constraint
+            {
+                projected.push(ty);
             }
             walk_ty(self, ty);
         }
@@ -718,9 +729,25 @@ fn written_goal_wf<'db>(
         db,
         seen: FxHashSet::default(),
         found: Vec::new(),
+        projected: normalize_projected_families.map(|_| Vec::new()),
     };
-    for ty in roots {
+    for &ty in receivers {
         applications.visit_ty(ty);
+    }
+    let projected = applications.projected.take();
+    if let Some(ty) = ty {
+        applications.visit_ty(ty);
+    }
+    // Only normalize a projection applied to form a family goal. A receiver
+    // may contain other projections that member lookup does not need to
+    // evaluate. The normalized terms share the same visited set, and do not
+    // themselves schedule more normalization.
+    if let Some((scope, assumptions)) = normalize_projected_families
+        && let Some(projected) = projected
+    {
+        for ty in projected {
+            applications.visit_ty(normalize_ty(db, ty, scope, assumptions));
+        }
     }
     for applied in applications.found {
         match family_goal(db, applied) {

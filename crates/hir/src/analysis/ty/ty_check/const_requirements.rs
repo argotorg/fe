@@ -2242,7 +2242,9 @@ fn lower_hir_ty_with_requirements<'db>(
     for (resolved, res) in &resolutions {
         requirements.path.add(db, res);
         if let PathRes::Ty(receiver) | PathRes::TyAlias(_, receiver, _) = res
-            && receiver.flags(db).contains(TyFlags::HAS_FAMILY)
+            && receiver
+                .flags(db)
+                .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION)
         {
             let prefixes = prefixes.get_or_insert_with(|| {
                 std::iter::successors(path.and_then(|path| path.parent(db)), |path| {
@@ -2468,7 +2470,14 @@ pub(super) fn written_bound_failures<'db>(
             let wf = if requirements.family_receivers.is_empty() {
                 check_ty_wf(db, solve_cx, resolved?)
             } else {
-                check_written_type_wf(db, solve_cx, resolved, &requirements.family_receivers)
+                check_written_type_wf(
+                    db,
+                    solve_cx,
+                    resolved,
+                    &requirements.family_receivers,
+                    written.scope,
+                    assumptions,
+                )
             };
             wf.diag(db, written.span.clone(), true)
                 .map(|diag| (wf, diag))

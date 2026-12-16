@@ -1502,6 +1502,9 @@ impl<G: (Constraint)> HasOut for Req<G> { type Out = u8 }
 impl<T> HasOut for Wrap<T> { type Out = u8 }
 trait HasMiddle { type Middle }
 impl<G: (Constraint)> HasMiddle for Req<G> { type Middle = Req<G> }
+trait Provider { type Fam: * -> Constraint }
+struct Source {}
+impl Provider for Source { type Fam = trait Foo }
 ";
     for (name, ty, span) in [
         (
@@ -1535,6 +1538,11 @@ impl<G: (Constraint)> HasMiddle for Req<G> { type Middle = Req<G> }
             "App<trait Foo<NoBar>, NoBar>::Out",
             "trait Foo<NoBar>",
         ),
+        (
+            "projected_producer",
+            "App<<Source as Provider>::Fam, NoBar>::Out",
+            "App<<Source as Provider>::Fam, NoBar>::Out",
+        ),
     ] {
         let source = format!("{prelude}type Result = {ty}\n");
         assert_eq!(
@@ -1548,6 +1556,7 @@ impl<G: (Constraint)> HasMiddle for Req<G> { type Middle = Req<G> }
         "App<trait Foo<HasBar>, NoBar>::Out",
         "Nested<trait Foo, HasBar>::Out",
         "App<trait Foo, HasBar>::Middle::Out",
+        "App<<Source as Provider>::Fam, HasBar>::Out",
     ] {
         let source = format!("{prelude}type Result = {ty}\nconst RESULT: Result = 7\n");
         assert!(
