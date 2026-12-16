@@ -1093,24 +1093,31 @@ pub(crate) fn adt_types_in<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Ve
     struct Found<'db> {
         db: &'db dyn HirAnalysisDb,
         found: Vec<TyId<'db>>,
+        walked: FxHashSet<TyId<'db>>,
     }
     impl<'db> TyVisitor<'db> for Found<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
         }
         fn visit_ty(&mut self, ty: TyId<'db>) {
+            // A completed walk already reported this term and its descendants
+            // in their first-occurrence order.
+            if self.walked.contains(&ty) {
+                return;
+            }
             if let Some(adt) = ty.adt_def(self.db)
                 && ty.generic_args(self.db).len() == adt.params(self.db).len()
-                && !self.found.contains(&ty)
             {
                 self.found.push(ty);
             }
             walk_ty(self, ty);
+            self.walked.insert(ty);
         }
     }
     let mut found = Found {
         db,
         found: Vec::new(),
+        walked: FxHashSet::default(),
     };
     found.visit_ty(ty);
     found.found
