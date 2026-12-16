@@ -3606,6 +3606,7 @@ pub(crate) fn candidate_written_terms<'db>(
             if let PathRes::TyAlias(alias, _, Some(args)) = res {
                 // Expansion can erase a computation inside the alias itself.
                 // Keep its arguments in the candidate parameter space until binding.
+                let alias = alias.alias;
                 if aliases.insert((alias, args.clone())) {
                     retain(
                         alias_consts(db, alias, &args)
