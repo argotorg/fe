@@ -10558,13 +10558,25 @@ impl Pair<3> where W<{ u::peek() }>: Pack {
                 continue;
             };
             let denied = charged && !grant;
-            if out.matches("error[").count() != usize::from(denied)
+            // A selected declaration also carries its existing call-site
+            // denial. Only the method lookup belongs to the enclosing body.
+            let selected = denied && name == "explicit_same";
+            let expected = usize::from(denied) + usize::from(selected);
+            let mut diagnostics = out.split("error[16-0015]: ").skip(1);
+            let body = diagnostics.clone().any(|diag| {
+                diag.starts_with("body reaches unsafe code in `u`")
+                    && diag.lines().any(|line| line.ends_with("src/lib.fe:2:21"))
+                    && diag.contains("this implementation in `d` is compared")
+            });
+            let call_site = diagnostics.any(|diag| {
+                diag.starts_with("call reaches unsafe code in `u`")
+                    && diag.lines().any(|line| line.ends_with("src/lib.fe:2:23"))
+            });
+            if out.matches("error[").count() != expected
                 || rc != i32::from(denied)
                 || out.contains("trust-oracle:")
-                || (denied
-                    && (!out.contains("error[16-0015]")
-                        || !out.lines().any(|line| line.ends_with("src/lib.fe:2:21"))
-                        || !out.contains("this implementation in `d` is compared")))
+                || body != denied
+                || call_site != selected
             {
                 failures.push(format!("{case}: expected denial = {denied}\n{out}"));
             }
