@@ -1518,19 +1518,43 @@ pub(crate) fn inherent_impl_const_bodies<'db>(
         .collect()
 }
 
-/// The trait requirements written on `item`'s parameters and in its `where`
-/// clause, with the source retained by the declaration's constraint list.
-pub(crate) fn written_predicate_goals<'db>(
+/// Trait requirements checked at a declaration, paired with their requesting sites.
+pub(crate) fn declaration_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> Vec<(TraitInstId<'db>, DynLazySpan<'db>)> {
     let Some(owner) = GenericParamOwner::from_item_opt(item) else {
         return Vec::new();
     };
-    decl_constraint_pairs(db, owner)
+    let mut goals: Vec<_> = decl_constraint_pairs(db, owner)
         .iter()
         .map(|(goal, source)| (*goal, written_bound_span(db, *source)))
-        .collect()
+        .collect();
+    match item {
+        // The ordinary parameter constraints deliberately omit supertraits,
+        // including where clauses whose subject is Self.
+        ItemKind::Trait(trait_) => trait_.visit_super_trait_bounds(db, |goal, source| {
+            let span = source.either(|bound| bound.span().into(), |pred| pred.span().into());
+            goals.push((goal, span));
+        }),
+        // Checking an implementation proves these requirements even when no
+        // expression selects it. Use the same subjects as the solver.
+        ItemKind::ImplTrait(implementation) => {
+            for (goal, member) in
+                super::trait_lower::impl_declaration_obligations(db, implementation)
+            {
+                let span = member
+                    .and_then(|name| implementation.associated_type_span(db, name))
+                    .map_or_else(
+                        || implementation.span().ty().into(),
+                        |definition| definition.ty().into(),
+                    );
+                goals.push((goal, span));
+            }
+        }
+        _ => {}
+    }
+    goals
 }
 
 fn written_bound_span<'db>(

@@ -12079,3 +12079,63 @@ impl Has for No { const N: usize = 3 }
         ],
     );
 }
+
+#[test]
+fn test_cli_check_charges_the_requirements_of_an_unused_implementation() {
+    check_written_trust_sites(
+        "pub struct W<const N: usize> {}
+pub trait Gate {}
+impl Gate for W<3> {}
+impl Gate for W<{ u::peek() }> {}
+pub struct Safe {}
+impl Gate for Safe {}
+",
+        &[
+            (
+                "super_bound",
+                "pub trait Local: d::Gate {}\nimpl Local for d::W<3> {}\n",
+                &["2:16"],
+            ),
+            (
+                "super_safe",
+                "pub trait Local: d::Gate {}\nimpl Local for d::Safe {}\n",
+                &[],
+            ),
+            (
+                "assoc_bound",
+                "pub trait Local { type Out: d::Gate }\nimpl Local for u8 { type Out = d::W<3> }\n",
+                &["2:32"],
+            ),
+            (
+                "assoc_safe",
+                "pub trait Local { type Out: d::Gate }\nimpl Local for u8 { type Out = d::Safe }\n",
+                &[],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn test_cli_check_keeps_the_written_sites_of_supertraits() {
+    let predicate = "pub trait Local where Self: d::Gate<0> {}\n";
+    let colon = "pub trait Local: d::Gate<0> {}\n";
+    check_written_trust_sites(
+        "pub trait Gate<const N: usize> {}\nimpl<T> Gate<{ u::peek() }> for T {}\n",
+        &[
+            ("self_predicate", predicate, &["1:23"]),
+            ("colon_bound", colon, &["1:18"]),
+            (
+                "type_predicate",
+                "pub fn f<T>() where T: d::Gate<0> {}\n",
+                &["1:21"],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        "pub trait Gate<const N: usize> {}\npub struct W {}\nimpl Gate<{ u::peek() }> for W {}\n",
+        &[
+            ("self_disjoint", predicate, &[]),
+            ("colon_disjoint", colon, &[]),
+        ],
+    );
+}

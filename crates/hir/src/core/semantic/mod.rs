@@ -3754,15 +3754,30 @@ impl<'db> Trait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
+        let mut super_traits = IndexSet::new();
+        self.visit_super_trait_bounds(db, |inst, _| {
+            super_traits.insert(inst);
+        });
+        super_traits.into_iter()
+    }
+
+    /// Visit each written bound before identical semantic goals coalesce.
+    /// The source is the colon bound or the predicate whose subject is Self.
+    pub(crate) fn visit_super_trait_bounds(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mut visit: impl FnMut(
+            TraitInstId<'db>,
+            either::Either<SuperTraitRefView<'db>, WherePredicateView<'db>>,
+        ),
+    ) {
         let self_param = self.self_param(db);
         let scope = self.scope();
         let assumptions = collect_constraints(db, self.into()).instantiate_identity();
-
-        let mut super_traits = IndexSet::new();
         for view in self.super_trait_refs(db) {
             let super_ref = view.trait_ref(db);
             if let Ok(inst) = lower_trait_ref(db, self_param, super_ref, scope, assumptions, None) {
-                super_traits.insert(inst);
+                visit(inst, either::Either::Left(view));
             }
         }
 
@@ -3772,12 +3787,10 @@ impl<'db> Trait<'db> {
             }
             for bound in pred.bounds(db) {
                 if let Some(inst) = bound.as_trait_inst(db) {
-                    super_traits.insert(inst);
+                    visit(inst, either::Either::Right(pred));
                 }
             }
         }
-
-        super_traits.into_iter()
     }
 
     pub(crate) fn super_traits(

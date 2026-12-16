@@ -70,12 +70,12 @@ use crate::{
             ty_check::{
                 BodyOwner, ConstRef, Members, TypedBody, WrittenConst, WrittenSource,
                 body_requirement_evidence, contract_slot_bodies, declaration_const_evaluations,
-                declaration_evaluation_evidence, declared_requirement_evidence,
+                declaration_evaluation_evidence, declaration_goals, declared_requirement_evidence,
                 default_written_requirements, func_declared_bounds, generic_default_evaluations,
                 infer_body, is_candidate_header_body, member_requirements, msg_variant_hir_impl,
                 recv_arm_resolution, where_predicate_bodies, written_const_span, written_consts_in,
-                written_predicate_goals, written_projection_sites, written_trait_defaults,
-                written_type_consts, written_type_projected, written_type_trust_goals,
+                written_projection_sites, written_trait_defaults, written_type_consts,
+                written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -755,12 +755,13 @@ pub(super) fn declaration_judged<'db>(
                 found.push((SemanticDiagnosticSpan::Written(span), evidence));
             }
         });
-    }
-    for (goal, span) in written_predicate_goals(db, item) {
-        found.push((
-            SemanticDiagnosticSpan::Written(span),
-            candidate_charge(db, Pattern::Trait(goal), origin_ingot).evidence,
-        ));
+
+        for (goal, span) in declaration_goals(db, item) {
+            found.push((
+                SemanticDiagnosticSpan::Written(span),
+                candidate_charge(db, Pattern::Trait(goal), origin_ingot).evidence,
+            ));
+        }
     }
     // An implementation the package writes is checked against the
     // implementations of its trait that overlap it by shape.
