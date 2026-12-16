@@ -333,16 +333,10 @@ impl<'db> TyCheckEnv<'db> {
     /// Records a constant written in a type in the body, unevaluated.
     pub(super) fn record_path_const(
         &mut self,
-        (const_ty, expected, source, applied): crate::analysis::ty::const_ty::RecordedConst<'db>,
+        record: crate::analysis::ty::const_ty::RecordedConst<'db>,
     ) {
         self.path_consts
-            .push(super::const_requirements::WrittenConst {
-                applied,
-                const_ty: TyId::const_ty(self.db, const_ty),
-                expected,
-                source,
-                where_predicate: None,
-            });
+            .push(super::const_requirements::WrittenConst::from_record(record));
     }
 
     /// Records that evaluating a constant for the code at `origin` used the
@@ -832,15 +826,7 @@ impl<'db> TyCheckEnv<'db> {
         self.path_consts.extend(
             consts
                 .into_iter()
-                .map(|(const_ty, expected, source, applied)| {
-                    super::const_requirements::WrittenConst {
-                        applied,
-                        const_ty: TyId::const_ty(self.db, const_ty),
-                        expected,
-                        source,
-                        where_predicate: None,
-                    }
-                }),
+                .map(super::const_requirements::WrittenConst::from_record),
         );
         for (alias, args) in alias_uses {
             self.path_consts
@@ -1876,10 +1862,7 @@ impl<'db> TyCheckEnv<'db> {
             .iter_mut()
             .for_each(|lookup| *lookup = lookup.fold_with(self.db, &mut prober));
         self.path_consts.iter_mut().for_each(|written| {
-            written.const_ty = written.const_ty.fold_with(self.db, &mut prober);
-            written.expected = written
-                .expected
-                .map(|expected| expected.fold_with(self.db, &mut prober));
+            written.fold_terms(self.db, &mut prober);
         });
         let mut expr_place = SecondaryMap::new();
         let mut expr_places: PrimaryMap<super::ExprPlaceId, Place<'db>> = PrimaryMap::new();

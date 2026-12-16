@@ -1801,19 +1801,25 @@ pub(crate) fn declaration_const_evaluations<'db>(
     }
     if let Some(owner) = GenericParamOwner::from_item_opt(item) {
         for view in owner.params(db) {
-            found.extend(
-                check_generic_default_body_types(db, owner, view.idx)
-                    .iter()
-                    .filter(|checked| checked.ctfe_ready)
-                    .map(|checked| DeclarationEvaluation {
-                        body: checked.body,
-                        expected: checked.expected,
-                        policy: ConstUsePolicy::AllowDependent,
-                    }),
-            );
+            found.extend(generic_default_evaluations(db, owner, view.idx));
         }
     }
     found
+}
+
+pub(crate) fn generic_default_evaluations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: usize,
+) -> impl Iterator<Item = DeclarationEvaluation<'db>> {
+    check_generic_default_body_types(db, owner, index)
+        .into_iter()
+        .filter(|checked| checked.ctfe_ready)
+        .map(|checked| DeclarationEvaluation {
+            body: checked.body,
+            expected: checked.expected,
+            policy: ConstUsePolicy::AllowDependent,
+        })
 }
 
 /// The evidence of the evaluation that `evaluation`'s declaration check
@@ -6179,10 +6185,7 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .iter_mut()
             .for_each(|lookup| *lookup = lookup.fold_with(db, folder));
         this.path_consts.iter_mut().for_each(|written| {
-            written.const_ty = written.const_ty.fold_with(db, folder);
-            written.expected = written
-                .expected
-                .map(|expected| expected.fold_with(db, folder));
+            written.fold_terms(db, folder);
         });
         this.into()
     }

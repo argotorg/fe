@@ -902,34 +902,39 @@ mod tests {
         );
         let file = root.touch(&mut db, "src/lib.fe".into(), Some(String::new()));
         db.dependency_graph().ensure_node(&mut db, &root);
-        for (args, applied, failed) in [
-            ("2", true, false),
-            ("2, 2", false, false),
-            ("0", true, true),
-            ("0, 2", false, false),
-            ("2", true, false),
+        for (default, supplied, supplied_zero) in [
+            ("const N: usize = { peek() / K }", "2, 2", "0, 2"),
+            ("T = [u8; peek() / K]", "2, [u8; 2]", "0, [u8; 2]"),
         ] {
-            file.set_text(&mut db).to(format!(
-                "unsafe const fn raw() -> usize {{ 4 }}
+            for (args, applied, failed) in [
+                ("2", true, false),
+                (supplied, false, false),
+                ("0", true, true),
+                (supplied_zero, false, false),
+                ("2", true, false),
+            ] {
+                file.set_text(&mut db).to(format!(
+                    "unsafe const fn raw() -> usize {{ 4 }}
 const fn peek() -> usize {{ unsafe {{ raw() }} }}
-trait Fixed<const K: usize, const N: usize = {{ peek() / K }}> {{}}
+trait Fixed<const K: usize, {default}> {{}}
 fn probe<X: Fixed<{args}>>() {{}}
 "
-            ));
-            let (module, _) = db.top_mod(file);
-            let item = find_func(&db, module, "probe").into();
-            let read = || {
-                let mut authors = Vec::new();
-                written_trait_defaults(&db, item, |_, (_, _, _, evidence)| {
-                    authors.extend(evidence.entries(&db).iter().map(|entry| entry.author));
-                });
-                assert_eq!(!authors.is_empty(), applied, "{args}");
-                assert!(authors.iter().all(|author| author.base(&db) == &root));
-                authors
-            };
-            let before = read();
-            assert_eq!(!db.run_on_top_mod(module).is_empty(), failed, "{args}");
-            assert_eq!(read(), before, "{args}");
+                ));
+                let (module, _) = db.top_mod(file);
+                let item = find_func(&db, module, "probe").into();
+                let read = || {
+                    let mut authors = Vec::new();
+                    written_trait_defaults(&db, item, |_, (_, _, _, evidence)| {
+                        authors.extend(evidence.entries(&db).iter().map(|entry| entry.author));
+                    });
+                    assert_eq!(!authors.is_empty(), applied, "{args}");
+                    assert!(authors.iter().all(|author| author.base(&db) == &root));
+                    authors
+                };
+                let before = read();
+                assert_eq!(!db.run_on_top_mod(module).is_empty(), failed, "{args}");
+                assert_eq!(read(), before, "{args}");
+            }
         }
     }
 

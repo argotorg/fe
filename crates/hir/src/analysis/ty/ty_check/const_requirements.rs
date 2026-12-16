@@ -19,7 +19,7 @@ use crate::analysis::ty::trait_resolution::{
     constraint::collect_constraints,
 };
 use crate::analysis::ty::{
-    const_ty::ConstBodyLowering,
+    const_ty::{ConstBodyLowering, RecordedConst, RecordedTerm},
     subst::substitute_complete,
     ty_error::{check_written_ty, has_non_visibility_written_ty_error},
     ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
@@ -2076,22 +2076,9 @@ pub(crate) fn default_written_requirements<'db>(
                 .map(|&bound| (bound, None)),
         );
         goals.extend(written.requirements.projections.iter().copied());
-        consts.extend(written.requirements.consts.iter().map(
-            |&(const_ty, expected, source, applied)| {
-                let const_ty = TyId::const_ty(db, const_ty);
-                WrittenConst {
-                    applied,
-                    const_ty,
-                    expected,
-                    where_predicate: written.where_predicate.clone(),
-                    source: source.or(Some(WrittenSource {
-                        item: ItemKind::from(owner),
-                        const_ty,
-                        expected,
-                    })),
-                }
-            },
-        ));
+        consts.extend(written.requirements.consts.iter().map(|&record| {
+            WrittenConst::in_type(record, owner.into(), written.where_predicate.clone())
+        }));
         for (alias, args) in &written.requirements.alias_uses {
             collect_alias_trust_goals(db, *alias, args, &mut visited, &mut goals);
             collect_alias_consts(db, *alias, args, &mut visited, &mut consts);
@@ -2100,13 +2087,12 @@ pub(crate) fn default_written_requirements<'db>(
     (goals, consts)
 }
 
-/// A constant written in a type, unevaluated (as a constant type), with the
-/// type its position gives it when that is known.
+/// An unevaluated constant or evidence of an applied type default.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct WrittenConst<'db> {
     /// Code already run to apply a default, before any later substitution.
     pub(crate) applied: PackageEvidence<'db>,
-    pub(crate) const_ty: TyId<'db>,
+    pub(crate) term: RecordedTerm<'db>,
     pub(crate) expected: Option<TyId<'db>>,
     pub(crate) where_predicate: Option<DynLazySpan<'db>>,
     /// The item that writes it, with the constant as written there, before any
@@ -2123,22 +2109,79 @@ pub(crate) struct WrittenSource<'db> {
 }
 
 impl<'db> WrittenConst<'db> {
+    pub(super) fn from_record((term, expected, source, applied): RecordedConst<'db>) -> Self {
+        Self {
+            term,
+            expected,
+            source,
+            applied,
+            where_predicate: None,
+        }
+    }
+
+    fn in_type(
+        record: RecordedConst<'db>,
+        item: ItemKind<'db>,
+        where_predicate: Option<DynLazySpan<'db>>,
+    ) -> Self {
+        let mut written = Self::from_record(record);
+        written.where_predicate = where_predicate;
+        if let RecordedTerm::Constant(const_ty) = written.term {
+            written.source.get_or_insert(WrittenSource {
+                item,
+                const_ty,
+                expected: written.expected,
+            });
+        }
+        written
+    }
+
+    pub(super) fn fold_terms(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        folder: &mut impl crate::analysis::ty::fold::TyFolder<'db>,
+    ) {
+        if let RecordedTerm::Constant(ty) = &mut self.term {
+            *ty = ty.fold_with(db, folder);
+            self.expected = self.expected.map(|expected| expected.fold_with(db, folder));
+        }
+    }
+
     /// The constant with the generic parameters of `subst` replaced.
     pub(crate) fn substituted(
         self,
         db: &'db dyn HirAnalysisDb,
         subst: &CompleteSubst<'db>,
     ) -> Option<Self> {
-        Some(Self {
-            applied: self.applied,
-            source: self.source,
-            where_predicate: self.where_predicate,
-            const_ty: substitute_complete(db, self.const_ty, subst).ok()?,
-            expected: match self.expected {
-                Some(expected) => Some(substitute_complete(db, expected, subst).ok()?),
-                None => None,
-            },
-        })
+        let RecordedTerm::Constant(ty) = self.term else {
+            return Some(self);
+        };
+        let expected = self
+            .expected
+            .map(|ty| substitute_complete(db, ty, subst))
+            .transpose();
+        match (substitute_complete(db, ty, subst), expected) {
+            (Ok(ty), Ok(expected)) => Some(Self {
+                term: RecordedTerm::Constant(ty),
+                expected,
+                ..self
+            }),
+            _ => self.applied_only(),
+        }
+    }
+
+    fn applied_only(self) -> Option<Self> {
+        if self.applied.is_empty() {
+            return None;
+        }
+        match self.term {
+            RecordedTerm::Constant(_) => Some(Self {
+                term: RecordedTerm::SubstitutionFailed,
+                expected: None,
+                ..self
+            }),
+            _ => Some(self),
+        }
     }
 }
 
@@ -2170,7 +2213,7 @@ pub(crate) fn written_const_span<'db>(
                     .consts
                     .iter()
                     .any(|&(written_const, _, _, _)| {
-                        TyId::const_ty(db, written_const) == const_ty
+                        written_const == RecordedTerm::Constant(const_ty)
                     }) =>
             {
                 Some(written.span.clone())
@@ -2241,6 +2284,8 @@ fn collect_alias_consts<'db>(
         }
     } else if args.is_empty() {
         out.extend(raw);
+    } else {
+        out.extend(raw.into_iter().filter_map(WrittenConst::applied_only));
     }
 }
 
@@ -2263,7 +2308,7 @@ fn collect_written_consts<'db>(
                     TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None));
                 out.push(WrittenConst {
                     applied: PackageEvidence::default(),
-                    const_ty,
+                    term: RecordedTerm::Constant(const_ty),
                     expected: Some(expected),
                     where_predicate: where_predicate.clone(),
                     source: Some(WrittenSource {
@@ -2284,22 +2329,11 @@ fn collect_written_consts<'db>(
         if !members.keeps(written.member) {
             continue;
         }
-        out.extend(written.requirements.consts.iter().map(
-            |&(const_ty, expected, source, applied)| {
-                let const_ty = TyId::const_ty(db, const_ty);
-                WrittenConst {
-                    applied,
-                    const_ty,
-                    expected,
-                    where_predicate: written.where_predicate.clone(),
-                    source: source.or(Some(WrittenSource {
-                        item,
-                        const_ty,
-                        expected,
-                    })),
-                }
-            },
-        ));
+        out.extend(
+            written.requirements.consts.iter().map(|&record| {
+                WrittenConst::in_type(record, item, written.where_predicate.clone())
+            }),
+        );
         for (alias, args) in &written.requirements.alias_uses {
             let first = out.len();
             collect_alias_consts(db, *alias, args, visited, out);
