@@ -276,6 +276,8 @@ pub(crate) enum Pattern<'db> {
         trait_: Option<Trait<'db>>,
         member: Option<MemberName<'db>>,
     },
+    /// A possible pin freshens both the header and the queried type.
+    PossiblePin(TyId<'db>, Trait<'db>),
     /// The implementations that an implementation is checked against for
     /// overlap: the parameters of both are holes.
     Overlap(ImplementorId<'db>),
@@ -422,6 +424,10 @@ pub(crate) fn admit<'db>(
                 && member.is_none_or(|m| m.in_trait(db, implementor.trait_def(db)))
                 && spine_admits(db, implementor.self_ty(db), *ty)
         }
+        Pattern::PossiblePin(ty, pinned) => {
+            implementor.trait_(db).def(db) == *pinned
+                && shape_admits(db, implementor.self_ty(db), *ty, None)
+        }
         Pattern::Overlap(other) => implementor
             .trait_(db)
             .args(db)
@@ -524,11 +530,7 @@ pub(crate) fn pin_candidates<'db>(
     ty: TyId<'db>,
     pinned: Trait<'db>,
 ) -> impl Iterator<Item = Candidate<'db>> + 'db {
-    let pattern = Pattern::SelfTy {
-        ty,
-        trait_: Some(pinned),
-        member: None,
-    };
+    let pattern = Pattern::PossiblePin(ty, pinned);
     impls_for_trait_def(db, ingot, pinned)
         .iter()
         .filter_map(move |&header| admit(db, &pattern, header))
@@ -648,6 +650,9 @@ pub(crate) fn candidates<'db>(
                     None => raw_impls_for_self(db, ingot, *ty),
                 })
                 .collect()
+        }
+        Pattern::PossiblePin(ty, pinned) => {
+            return pin_candidates(db, ty.ingot(db).unwrap_or(origin), *ty, *pinned).collect();
         }
         Pattern::Overlap(implementor) => {
             let ingot = implementor.hir_impl_trait(db).top_mod(db).ingot(db);
@@ -837,9 +842,8 @@ fn charge<'db>(
             ChargeRoot::Trait(Pattern::Trait(goal) | Pattern::TraitWithHoles(goal, _)) => {
                 depth.measure(*goal)
             }
-            ChargeRoot::Trait(Pattern::SelfTy { ty, .. }) | ChargeRoot::Inherent(_, ty) => {
-                depth.measure(*ty)
-            }
+            ChargeRoot::Trait(Pattern::SelfTy { ty, .. } | Pattern::PossiblePin(ty, _))
+            | ChargeRoot::Inherent(_, ty) => depth.measure(*ty),
             ChargeRoot::Trait(Pattern::Overlap(implementor)) => {
                 depth.measure(implementor.trait_(db))
             }
@@ -898,7 +902,7 @@ fn charge<'db>(
                 let bindings = bind_parameters(db, &pattern, implementor);
                 // A term can reach this implementation both as a rigid
                 // request and as an unbound parameter of a prior candidate.
-                let holes = inherited_holes(db, &bindings, pattern.holes());
+                let holes = inherited_holes(db, &bindings, &pattern);
                 if !seen.insert((implementor, bindings.clone(), holes.clone())) {
                     continue;
                 }
@@ -1044,7 +1048,9 @@ fn bind_parameters<'db>(
                 bind(db, header, goal, &mut found);
             }
         }
-        Pattern::SelfTy { ty, .. } => bind(db, implementor.self_ty(db), *ty, &mut found),
+        Pattern::SelfTy { ty, .. } | Pattern::PossiblePin(ty, _) => {
+            bind(db, implementor.self_ty(db), *ty, &mut found)
+        }
         Pattern::Overlap(_) => {}
     }
     found
@@ -1058,9 +1064,11 @@ fn bind_parameters<'db>(
 fn inherited_holes<'db>(
     db: &'db dyn HirAnalysisDb,
     bindings: &[(TyId<'db>, TyId<'db>)],
-    holes: &[TyId<'db>],
+    pattern: &Pattern<'db>,
 ) -> Vec<TyId<'db>> {
-    if holes.is_empty() {
+    let open = matches!(pattern, Pattern::PossiblePin(..));
+    let holes = pattern.holes();
+    if !open && holes.is_empty() {
         return Vec::new();
     }
     let mut pending: Vec<_> = bindings.iter().map(|&(_, ty)| ty).collect();
@@ -1070,7 +1078,7 @@ fn inherited_holes<'db>(
         if ty.has_param(db) && seen.insert(ty) {
             match ty.data(db) {
                 TyData::TyApp(head, arg) => pending.extend([*head, *arg]),
-                TyData::TyParam(_) if holes.contains(&ty) => inherited.push(ty),
+                TyData::TyParam(_) if open || holes.contains(&ty) => inherited.push(ty),
                 _ => {}
             }
         }
@@ -1128,15 +1136,7 @@ pub(crate) fn pin_charge<'db>(
     else {
         return CandidateCharge::default();
     };
-    candidate_charge(
-        db,
-        Pattern::SelfTy {
-            ty,
-            trait_: Some(pinned),
-            member: None,
-        },
-        origin,
-    )
+    candidate_charge(db, Pattern::PossiblePin(ty, pinned), origin)
 }
 
 /// The struct and enum types with all their arguments applied that `ty` holds,

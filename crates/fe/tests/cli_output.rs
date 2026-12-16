@@ -9485,6 +9485,51 @@ pub type Hidden<T = D<3>> = T
 }
 
 #[test]
+fn test_cli_check_possible_pins_freshen_generic_arguments() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("fe.toml"),
+        "[ingot]\nname = \"pins\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    for (arg, errors) in [("P", 2), ("InStorage", 2), ("Unplaced", 0)] {
+        fs::write(
+            root.join("src/lib.fe"),
+            r#"use core::marker::{Pinned, Storage}
+struct InStorage {}
+struct Unplaced {}
+struct Split<P> { base: u256 }
+impl Pinned for Split<InStorage> { type Space = Storage }
+fn make<P>() {
+    let _x: Split<ARG> = Split { base: 0 }
+}
+"#
+            .replace("ARG", arg),
+        )
+        .unwrap();
+        let (out, rc) =
+            run_fe_check_bounded_with_env(root, 90, &[("FE_TRUST_ORACLE", "1")]).unwrap();
+        assert_eq!(rc, i32::from(errors > 0), "{arg}: {out}");
+        assert_eq!(out.matches("error[3-0061]").count(), errors, "{arg}: {out}");
+        assert_eq!(out.matches("error[").count(), errors, "{arg}: {out}");
+        assert!(!out.contains("trust-oracle:"), "{arg}: {out}");
+    }
+    check_written_trust_sites(
+        r#"use core::marker::{Pinned, Storage}
+pub struct Placed {}
+pub struct Split<P, const N: usize> {}
+impl Pinned for Split<Placed, { u::peek() }> { type Space = Storage }
+"#,
+        &[
+            ("open", "pub type X<P> = d::Split<P, 0>\n", &["1:17"]),
+            ("disjoint", "pub type X = d::Split<u8, 0>\n", &[]),
+        ],
+    );
+}
+
+#[test]
 fn test_cli_check_reads_only_the_projected_declaration_member() {
     check_written_trust_sites(
         r#"pub trait Tr {
