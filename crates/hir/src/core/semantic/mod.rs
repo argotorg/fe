@@ -102,8 +102,8 @@ use crate::analysis::ty::trait_def::{
     ImplementorId, ImplementorOrigin, TraitInstId, does_impl_trait_conflict,
 };
 use crate::analysis::ty::trait_lower::{
-    TraitRefLowerError, assoc_ty_mismatch_expected_kind, collect_implementor_methods,
-    collect_trait_impls, lower_impl_trait, lower_trait_ref, lower_trait_ref_deferred,
+    TraitRefLowerError, assoc_ty_mismatch_expected_kind, checked_impl_header,
+    collect_implementor_methods, collect_trait_impls, lower_trait_ref, lower_trait_ref_deferred,
 };
 use crate::analysis::ty::trait_resolution::candidates::overlap_candidates;
 use crate::analysis::ty::trait_resolution::constraint::{
@@ -771,7 +771,7 @@ impl<'db> Func<'db> {
     /// one body per mode: the other function of its name is the `ref` body.
     pub fn is_mut_body(self, db: &'db dyn HirAnalysisDb) -> bool {
         self.containing_impl_trait(db)
-            .and_then(|impl_trait| lower_impl_trait(db, impl_trait))
+            .and_then(|impl_trait| checked_impl_header(db, impl_trait))
             .zip(self.name(db).to_opt())
             .is_some_and(|(implementor, name)| {
                 collect_implementor_methods(db, implementor)

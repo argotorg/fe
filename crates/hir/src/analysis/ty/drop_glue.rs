@@ -4,7 +4,6 @@ use super::{
     adt_def::AdtRef,
     corelib::resolve_core_trait,
     trait_def::ImplementorId,
-    trait_lower::lower_impl_trait,
     trait_resolution::candidates::drop_header,
     ty_def::{PrimTy, ShapeCon, TyBase, TyData, TyId},
 };
@@ -13,9 +12,8 @@ use crate::{analysis::HirAnalysisDb, hir_def::Func};
 /// Whether `func` is an implementation's `Drop::drop`.
 pub fn implements_drop<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> bool {
     func.containing_impl_trait(db).is_some_and(|impl_trait| {
-        lower_impl_trait(db, impl_trait).is_some_and(|implementor| {
-            Some(implementor.trait_def(db))
-                == resolve_core_trait(db, func.scope(), &["ops", "Drop"])
+        impl_trait.trait_inst_result(db).is_ok_and(|inst| {
+            Some(inst.def(db)) == resolve_core_trait(db, func.scope(), &["ops", "Drop"])
         })
     })
 }

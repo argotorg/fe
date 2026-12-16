@@ -73,7 +73,7 @@ use crate::analysis::ty::{
         lower_param_product, may_name_shape, sum_kind,
     },
     trait_def::TraitInstId,
-    trait_lower::{complete_impl_trait, lower_impl_trait},
+    trait_lower::complete_impl_trait,
     trait_resolution::{
         GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx, is_goal_satisfiable,
     },
@@ -4544,8 +4544,10 @@ impl<'db> TyChecker<'db> {
             return;
         };
         let trait_ = func.containing_trait(self.db).or_else(|| {
-            lower_impl_trait(self.db, func.containing_impl_trait(self.db)?)
-                .map(|implementor| implementor.trait_def(self.db))
+            func.containing_impl_trait(self.db)?
+                .trait_inst_result(self.db)
+                .ok()
+                .map(|inst| inst.def(self.db))
         });
         if trait_.is_some()
             && trait_ == resolve_core_trait(self.db, self.env.scope(), &["ops", "Drop"])

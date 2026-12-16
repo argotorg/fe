@@ -130,21 +130,27 @@ pub(crate) fn lower_impl_trait<'db>(
     ))
 }
 
+/// The checked implementation identity used for selection and method lookup.
+/// Neither operation needs the definitions of unrelated associated types.
+pub(crate) fn checked_impl_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> Option<ImplementorId<'db>> {
+    Some(ImplementorId::new(
+        db,
+        impl_trait.trait_inst_result(db).ok()?,
+        impl_trait.impl_params(db),
+        IndexMap::new(),
+        ImplementorOrigin::Hir(impl_trait),
+    ))
+}
+
 pub(crate) fn complete_selected_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     selected: ImplementorId<'db>,
 ) -> Option<ImplementorId<'db>> {
     match selected.origin(db) {
-        // Selection validates the trait reference. Its conditions and
-        // parameters do not read any associated type definition. A named
-        // equality is already checked by the solver's binding clause.
-        ImplementorOrigin::Hir(impl_trait) => Some(ImplementorId::new(
-            db,
-            impl_trait.trait_inst_result(db).ok()?,
-            impl_trait.impl_params(db),
-            IndexMap::new(),
-            selected.origin(db),
-        )),
+        ImplementorOrigin::Hir(impl_trait) => checked_impl_header(db, impl_trait),
         ImplementorOrigin::VirtualContract(_)
         | ImplementorOrigin::Assumption
         | ImplementorOrigin::Callable
