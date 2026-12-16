@@ -990,6 +990,7 @@ fn selected_impl_declaration_entries<'db>(
 /// - the written types of the items its code is written in, as the item judges
 ///   them (`DeclaredIn`), so the package that writes the item answers for them
 ///   where it is written and the walk leaves them out for it.
+///
 /// Whether a goal is proved by an assumption or by an implementation does not
 /// matter: the requirement is made either way. The bounds the instance itself
 /// is checked under are not charged here: the call that supplies them charges them.
