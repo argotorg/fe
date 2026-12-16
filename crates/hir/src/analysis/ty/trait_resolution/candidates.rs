@@ -30,8 +30,8 @@ use crate::{
             adt_def::AdtRef,
             canonical::Canonical,
             const_ty::{
-                ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId,
-                type_constants_evidence, written_body_closed_parts_evidence,
+                ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, constant_evidence,
+                written_body_closed_parts_evidence,
             },
             corelib::resolve_core_trait,
             fold::{TyFoldable, TyFolder},
@@ -975,15 +975,15 @@ fn charge<'db>(
                 bind_receiver(db, header, receiver, &mut found);
             }
             let mut substitution = ParamSubstitution {
-                holes: Vec::new(),
                 bindings: found
                     .into_iter()
                     .filter_map(|(p, t)| Some((p, t?)))
                     .collect(),
+                ..Default::default()
             };
             let mut used = EvidenceBuilder::default();
             for header in headers.into_iter().flatten() {
-                used.union(db, type_constants_evidence(db, header, &mut substitution));
+                substitution.collect_constants(db, header, &mut used);
             }
             total.union(
                 db,
@@ -1027,6 +1027,7 @@ fn charge<'db>(
             let mut substitution = ParamSubstitution {
                 bindings: bindings.into_iter().collect(),
                 holes,
+                ..Default::default()
             };
             let mut used = EvidenceBuilder::default();
             let header = implementor.trait_(db);
@@ -1072,7 +1073,7 @@ fn charge<'db>(
                 .iter()
                 .chain(header.assoc_type_bindings(db).values())
             {
-                used.union(db, type_constants_evidence(db, arg, &mut substitution));
+                substitution.collect_constants(db, arg, &mut used);
             }
             total.union(
                 db,
@@ -1114,7 +1115,7 @@ fn charge_predicates<'db>(
     let (terms, applied) = candidate_written_terms(db, owner);
     used.union(db, *applied);
     for &term in terms {
-        used.union(db, type_constants_evidence(db, term, substitution));
+        substitution.collect_constants(db, term, &mut used);
     }
     for body in where_predicate_bodies(db, owner.into()) {
         used.union(
@@ -1131,7 +1132,7 @@ fn charge_predicates<'db>(
             .iter()
             .chain(predicate.assoc_type_bindings(db).values())
         {
-            used.union(db, type_constants_evidence(db, arg, substitution));
+            substitution.collect_constants(db, arg, &mut used);
         }
         let (goal, generic) = if generic {
             (predicate, true)
@@ -1261,9 +1262,66 @@ fn inherited_holes<'db>(
 }
 
 /// Replaces implementation parameters by the terms a requirement binds them to.
+#[derive(Default)]
 struct ParamSubstitution<'db> {
+    #[cfg(test)]
+    visits: usize,
+    visited: FxHashSet<TyId<'db>>,
+    folded: FxHashMap<TyId<'db>, TyId<'db>>,
     holes: Vec<TyId<'db>>,
     bindings: FxHashMap<TyId<'db>, TyId<'db>>,
+}
+
+// The header, erased terms and predicates all contribute to one union
+// under fixed bindings. An alias can share a subtree within and across
+// these roots. Only its first occurrence contributes to that union.
+impl<'db> ParamSubstitution<'db> {
+    fn collect_constants(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        used: &mut EvidenceBuilder<'db>,
+    ) {
+        struct Constants<'a, 'db> {
+            db: &'db dyn HirAnalysisDb,
+            substitution: &'a mut ParamSubstitution<'db>,
+            used: &'a mut EvidenceBuilder<'db>,
+        }
+
+        impl<'db> TyVisitor<'db> for Constants<'_, 'db> {
+            fn db(&self) -> &'db dyn HirAnalysisDb {
+                self.db
+            }
+
+            fn visit_ty(&mut self, ty: TyId<'db>) {
+                #[cfg(test)]
+                {
+                    self.substitution.visits += 1;
+                }
+                if self.substitution.visited.insert(ty) {
+                    walk_ty(self, ty);
+                }
+            }
+
+            fn visit_const_ty(&mut self, part: &ConstTyId<'db>) {
+                let db = self.db;
+                // A bare parameter contributes no computation of its own.
+                if matches!(part.data(db), ConstTyData::TyParam(..)) {
+                    return;
+                }
+                let instantiated = TyId::const_ty(db, *part).fold_with(db, self.substitution);
+                if let TyData::ConstTy(constant) = instantiated.data(db) {
+                    self.used.union(db, constant_evidence(db, *constant));
+                }
+            }
+        }
+
+        ty.visit_with(&mut Constants {
+            db,
+            substitution: self,
+            used,
+        });
+    }
 }
 
 impl<'db> TyFolder<'db> for ParamSubstitution<'db> {
@@ -1276,10 +1334,15 @@ impl<'db> TyFolder<'db> for ParamSubstitution<'db> {
             TyData::ConstTy(const_ty) => matches!(const_ty.data(db), ConstTyData::TyParam(..)),
             _ => false,
         };
-        if !is_param {
-            return ty.super_fold_with(db, self);
+        if is_param {
+            return self.bindings.get(&ty).copied().unwrap_or(ty);
         }
-        self.bindings.get(&ty).copied().unwrap_or(ty)
+        if let Some(&result) = self.folded.get(&ty) {
+            return result;
+        }
+        let result = ty.super_fold_with(db, self);
+        self.folded.insert(ty, result);
+        result
     }
 
     fn fold_const_capture(
@@ -1430,6 +1493,42 @@ mod tests {
         wide.push(());
         assert!(wide.exhausted);
         assert_eq!(wide.pending.len(), 1);
+    }
+
+    #[test]
+    fn candidate_constants_visit_shared_terms_once_per_substitution() {
+        use crate::test_db::find_func;
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("shared.fe".into(), "fn f<T>() {}");
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, "f");
+        let param =
+            crate::analysis::ty::ty_lower::collect_generic_params(&db, func.into()).params(&db)[0];
+        let usize_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
+        let three = TyId::const_ty(&db, ConstTyId::integer(&db, usize_ty, 3.into()));
+        let array = |element| TyId::app_structural(&db, TyId::array(&db, element), three);
+        let twice = |ty| TyId::tuple_with_elems(&db, &[ty, ty]);
+        for argument in [TyId::bool(&db), TyId::u8(&db)] {
+            let mut written = array(param);
+            let mut expected = array(argument);
+            let mut substitution = ParamSubstitution::default();
+            substitution.bindings.insert(param, argument);
+            let mut used = EvidenceBuilder::default();
+            for depth in 1..=8 {
+                written = twice(written);
+                expected = twice(expected);
+                substitution.collect_constants(&db, written, &mut used);
+                assert_eq!(written.fold_with(&db, &mut substitution), expected);
+                // The first root sees [T; 3] and the tuple constructor.
+                // Each layer adds two applications, with one shared argument.
+                assert_eq!(substitution.visited.len(), 6 + 2 * depth);
+                assert_eq!(substitution.folded.len(), 2 + 2 * depth);
+                assert_eq!(substitution.visits, 4 + 5 * depth);
+            }
+            substitution.collect_constants(&db, written, &mut used);
+            assert_eq!(substitution.visits, 45);
+            assert!(used.finish(&db).is_empty());
+        }
     }
 
     #[test]

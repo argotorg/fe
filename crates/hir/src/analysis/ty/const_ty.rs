@@ -3914,45 +3914,6 @@ pub(crate) fn constant_evidence<'db>(
     used.finish(db)
 }
 
-/// The unsafe code used by the constants written in `ty`, under the bindings
-/// made by `substitution`. A bare parameter contributes no computation of
-/// its own. A written computation can still use the parameter's value.
-pub(crate) fn type_constants_evidence<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ty: TyId<'db>,
-    substitution: &mut impl TyFolder<'db>,
-) -> PackageEvidence<'db> {
-    struct Constants<'a, 'db, F> {
-        db: &'db dyn HirAnalysisDb,
-        substitution: &'a mut F,
-        used: EvidenceSink<'db>,
-    }
-    impl<'db, F: TyFolder<'db>> TyVisitor<'db> for Constants<'_, 'db, F> {
-        fn db(&self) -> &'db dyn HirAnalysisDb {
-            self.db
-        }
-
-        fn visit_const_ty(&mut self, part: &ConstTyId<'db>) {
-            let db = self.db;
-            if matches!(part.data(db), ConstTyData::TyParam(..)) {
-                return;
-            }
-            let instantiated = TyId::const_ty(db, *part).fold_with(db, self.substitution);
-            if let TyData::ConstTy(constant) = instantiated.data(db) {
-                self.used.union(db, constant_evidence(db, *constant));
-            }
-        }
-    }
-
-    let mut constants = Constants {
-        db,
-        substitution,
-        used: EvidenceSink::for_query(),
-    };
-    ty.visit_with(&mut constants);
-    constants.used.finish(db)
-}
-
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
