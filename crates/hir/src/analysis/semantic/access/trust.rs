@@ -71,8 +71,8 @@ use crate::{
                 contract_slot_bodies, declaration_const_evaluations,
                 declaration_evaluation_evidence, declared_requirement_evidence,
                 func_declared_bounds, infer_body, msg_variant_hir_impl, recv_arm_resolution,
-                where_predicate_bodies, where_predicate_goals, written_const_span,
-                written_consts_in, written_type_consts, written_type_projected,
+                where_predicate_bodies, written_const_span, written_consts_in,
+                written_predicate_goals, written_type_consts, written_type_projected,
                 written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
@@ -116,6 +116,15 @@ impl<'db> UnsafeTrust<'db> {
             trusted: db.dependency_graph().trusted_ingots_for(db, root.base(db)),
             root,
         }
+    }
+
+    /// When every graph package is allowed, no author can produce a denial.
+    /// Authors outside the graph are already allowed by `allows`.
+    pub(super) fn covers_dependency_graph(&self, db: &'db dyn HirAnalysisDb) -> bool {
+        db.dependency_graph()
+            .petgraph(db)
+            .node_weights()
+            .all(|url| is_embedded_builtin(url) || self.trusted.contains(url))
     }
 
     /// The unsafe code that `evidence` names, which this trust does not
@@ -617,11 +626,10 @@ pub(super) fn declaration_judged<'db>(
             written_body_closed_parts_evidence(db, body, TyId::bool(db)),
         ));
     }
-    // A requirement a `where` clause writes is put to every implementation of
-    // its trait that fits it: the package answers for what comparing them
-    // evaluates, where the predicate is written.
+    // A written bound is put to every implementation of its trait that fits
+    // it. The package answers for what comparing them evaluates, at the bound.
     let origin_ingot = item.top_mod(db).ingot(db);
-    for (goal, span) in where_predicate_goals(db, item) {
+    for (goal, span) in written_predicate_goals(db, item) {
         found.push((
             SemanticDiagnosticSpan::Written(span),
             candidate_charge(db, Pattern::Trait(goal), origin_ingot).evidence,

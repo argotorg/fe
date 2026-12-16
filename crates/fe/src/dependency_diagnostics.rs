@@ -506,6 +506,157 @@ mod tests {
     }
 
     #[test]
+    fn warm_database_rechecks_revoked_unsafe_grants() {
+        use common::{dependencies::DependencyArguments, stdlib::is_embedded_builtin};
+        use std::fs;
+
+        let temp = tempfile::tempdir().expect("fixture directory");
+        let fixture_root = temp.path().canonicalize().expect("fixture path");
+        let ingot = |name: &str, manifest: &str, source: &str| {
+            let dir = fixture_root.join(name);
+            fs::create_dir_all(dir.join("src")).expect("ingot directory");
+            fs::write(dir.join("fe.toml"), manifest).expect("ingot manifest");
+            fs::write(dir.join("src/lib.fe"), source).expect("ingot source");
+        };
+        ingot(
+            "u",
+            r#"[ingot]
+name = "u"
+version = "0.1.0"
+"#,
+            r#"unsafe const fn raw() -> usize { 4 }
+pub const fn peek() -> usize { unsafe { raw() } }
+"#,
+        );
+        ingot(
+            "d",
+            r#"[ingot]
+name = "d"
+version = "0.1.0"
+[dependencies]
+u = { path = "../u", allow_unsafe = true }
+"#,
+            r#"pub struct Wrap<T> {}
+pub struct End<T, const N: usize> {}
+pub struct Key<T, const N: usize> {}
+pub trait A {}
+pub trait B<const M: usize> {}
+impl<T> A for Wrap<T> where T: A {}
+impl<T, const N: usize> A for End<T, N> where Key<T, N>: B<0> {}
+impl<T> B<0> for Key<T, 3> {}
+impl<T> B<{ u::peek() - 4 }> for Key<T, 9> {}
+"#,
+        );
+        ingot(
+            "genuine_grant",
+            r#"[ingot]
+name = "genuine_grant"
+version = "0.1.0"
+[dependencies]
+d = { path = "../d", allow_unsafe = true }
+"#,
+            r#"use d::{A, End, Wrap}
+pub fn probe<T>() where Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<End<T, 9>>>>>>>: A {}
+"#,
+        );
+
+        let url =
+            |name: &str| Url::from_directory_path(fixture_root.join(name)).expect("ingot URL");
+        let root = url("genuine_grant");
+        let dependency = url("d");
+        let author = url("u");
+        let mut db = DriverDataBase::default();
+        assert!(
+            !driver::init_ingot(&mut db, &root),
+            "fixture initialization"
+        );
+
+        let check = |db: &DriverDataBase, state: &str, expected_untrusted: &[&Url]| {
+            let graph = db.dependency_graph();
+            assert!(graph.is_trust_root(db, &root), "{state}: root");
+            assert!(graph.contains_url(db, &dependency), "{state}: dependency");
+            assert!(graph.contains_url(db, &author), "{state}: unsafe author");
+
+            // Check the coverage condition on the actual graph. A granted
+            // fixture that never enters the shortcut cannot test revocation.
+            let trusted = graph.trusted_ingots_for(db, &root);
+            let dependencies = graph.petgraph(db);
+            let mut untrusted: Vec<_> = dependencies
+                .node_weights()
+                .filter(|url| !is_embedded_builtin(url) && !trusted.contains(*url))
+                .collect();
+            untrusted.sort_unstable();
+            assert_eq!(untrusted, expected_untrusted, "{state}: graph coverage");
+
+            let ingot = db
+                .workspace()
+                .containing_ingot(db, root.clone())
+                .expect("checked ingot");
+            let diagnostics = CompilationDiagnostics::for_ingot(db, ingot);
+            assert!(
+                !diagnostics.hir.has_errors(db),
+                "{state}: {}",
+                diagnostics.hir.format_diags(db),
+            );
+            let output = db.format_complete_diagnostics(&diagnostics.mir);
+            let expected = usize::from(!expected_untrusted.is_empty());
+            assert_eq!(
+                output.matches("error[").count(),
+                expected,
+                "{state}: {output}"
+            );
+            assert_eq!(
+                output.matches("error[16-0015]").count(),
+                expected,
+                "{state}: {output}"
+            );
+            assert!(diagnostics.dependencies.is_empty(), "{state}: {output}");
+            if expected != 0 {
+                let primary = output
+                    .split_once("error[16-0015]")
+                    .and_then(|(_, diagnostic)| diagnostic.lines().nth(1))
+                    .expect("trust denial primary");
+                assert!(primary.ends_with("src/lib.fe:2:25"), "{state}: {output}");
+                assert!(
+                    output.contains("this implementation in `d` is compared"),
+                    "{state}: {output}"
+                );
+            }
+            println!(
+                "{state}: covers_dependency_graph={}, denials={expected}",
+                untrusted.is_empty()
+            );
+        };
+
+        check(&db, "initial transitive grant", &[]);
+        for (alias, source, target, untrusted) in [
+            ("d", &root, &dependency, vec![&dependency, &author]),
+            ("u", &dependency, &author, vec![&author]),
+        ] {
+            let graph = db.dependency_graph();
+            graph.add_dependency(
+                &mut db,
+                source,
+                target,
+                alias.into(),
+                DependencyArguments::default(),
+            );
+            check(&db, &format!("revoked {alias}"), &untrusted);
+            graph.add_dependency(
+                &mut db,
+                source,
+                target,
+                alias.into(),
+                DependencyArguments {
+                    allow_unsafe: true,
+                    ..DependencyArguments::default()
+                },
+            );
+            check(&db, &format!("restored {alias}"), &[]);
+        }
+    }
+
+    #[test]
     fn invalid_root_stops_before_source_dependency_analysis() {
         let (db, root_url) = db_with_source_dependency(
             "fn root() { root_missing + }",

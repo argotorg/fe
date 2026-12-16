@@ -9922,6 +9922,122 @@ impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
+/// Bounds written inline, in a where clause, or posed by an alias application
+/// charge candidate comparisons at the source that asks for them.
+#[test]
+fn test_cli_check_charges_written_generic_and_alias_bounds() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_package_using_u(
+        root,
+        "dep_generic",
+        "pub trait Gate<const M: usize> {}
+impl<T> Gate<{ u::peek() }> for T {}
+",
+        true,
+    );
+    write_package_using_u(
+        root,
+        "dep_alias",
+        "pub struct W<const N: usize> {}
+pub trait Gate {}
+impl Gate for W<3> {}
+impl Gate for W<{ u::peek() }> {}
+pub type Needs<T: Gate> = W<3>
+",
+        true,
+    );
+    let cases = [
+        (
+            "generic_inline",
+            "dep_generic",
+            "use d::Gate
+pub fn f<T: Gate<0>>() {}
+",
+            "src/lib.fe:2:13",
+        ),
+        (
+            "generic_where",
+            "dep_generic",
+            "use d::Gate
+pub fn f<T>() where T: Gate<0> {}
+",
+            "src/lib.fe:2:21",
+        ),
+        (
+            "generic_repeated",
+            "dep_generic",
+            "use d::Gate
+pub fn f<T: Gate<0>>() where T: Gate<0> {}
+",
+            "src/lib.fe:2:13",
+        ),
+        (
+            "alias_bound",
+            "dep_alias",
+            "use d::{Needs, W}
+pub type X = Needs<W<3>>
+",
+            "src/lib.fe:2:14",
+        ),
+        (
+            "alias_parameter_bound",
+            "dep_alias",
+            "use d::{Needs, W}
+pub fn f(_ x: Needs<W<3>>) {}
+",
+            "src/lib.fe:2:15",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, dependency, source, place) in cases {
+        for granted in [false, true] {
+            let name = if granted {
+                format!("{name}_granted")
+            } else {
+                name.to_owned()
+            };
+            let package = root.join(&name);
+            let grant = if granted { ", allow_unsafe = true" } else { "" };
+            fs::create_dir_all(package.join("src")).expect("package dir");
+            fs::write(
+                package.join("fe.toml"),
+                format!(
+                    "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\nd = {{ path = \"../{dependency}\"{grant} }}\n"
+                ),
+            )
+            .expect("package manifest");
+            fs::write(package.join("src/lib.fe"), source).expect("package source");
+            let (out, rc) =
+                run_fe_check_bounded_with_env(&package, 90, &[("FE_TRUST_ORACLE", "1")])
+                    .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
+            let expected = usize::from(!granted);
+            let exact_site = out
+                .split_once("error[16-0015]")
+                .and_then(|(_, diagnostic)| diagnostic.lines().nth(1))
+                .and_then(|line| line.trim_start().strip_prefix("┌─ "))
+                == Some(place);
+            if rc != expected as i32
+                || out.matches("error[16-0015]").count() != expected
+                || out.matches("error[").count() != expected
+                || out.contains("trust-oracle:")
+                || (!granted
+                    && (!exact_site || !out.contains("this implementation in `d` is compared")))
+            {
+                failures.push(format!(
+                    "{name}: expected {expected} denial(s) at {place} (rc {rc}):\n{out}"
+                ));
+            } else if granted {
+                println!("{name}: accepted, oracle silent");
+            } else {
+                println!("{name}: one denial at {place}, oracle silent");
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
 /// A package `sl` whose `sel` calls `u::peek()` only in the arm that a `true`
 /// argument takes, with `u` as its dependency.
 fn write_selecting_package(root: &Path) {
