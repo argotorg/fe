@@ -436,6 +436,8 @@ pub(crate) struct CandidateCharge<'db> {
     /// The unsafe code used, each entry marked with the implementation whose
     /// header or `where` clause ran it.
     pub(crate) evidence: PackageEvidence<'db>,
+    /// The graph-wide guard stopped this charge before candidate discovery.
+    pub(crate) graph_is_empty: bool,
 }
 
 /// The exact charge keys contain symbolic constant terms as well as types.
@@ -582,17 +584,37 @@ fn charge<'db>(
     origin: Ingot<'db>,
 ) -> CandidateCharge<'db> {
     if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
-        return CandidateCharge::default();
+        return CandidateCharge {
+            graph_is_empty: true,
+            ..CandidateCharge::default()
+        };
     }
     let mut total = EvidenceBuilder::default();
     let mut seen: FxHashSet<(ImplementorId<'db>, Vec<(TyId<'db>, TyId<'db>)>)> =
         FxHashSet::default();
     let mut seen_generic = FxHashSet::default();
     let mut depth = ChargeDepth::new(db);
+    let mut initial_depth = None;
+    let mut exceeds_growth = |goal: TraitInstId<'db>| {
+        // Measure the original request only when an exact successor needs
+        // the growth comparison, whether the request was trait or inherent.
+        let initial_depth = *initial_depth.get_or_insert_with(|| match &root {
+            ChargeRoot::Trait(Pattern::Trait(goal) | Pattern::TraitWithHoles(goal)) => {
+                depth.measure(*goal)
+            }
+            ChargeRoot::Trait(Pattern::SelfTy { ty, .. }) | ChargeRoot::Inherent(_, ty) => {
+                depth.measure(*ty)
+            }
+            ChargeRoot::Trait(Pattern::Overlap(implementor)) => {
+                depth.measure(implementor.trait_(db))
+            }
+        });
+        type_depth_growth_exceeded(initial_depth, depth.measure(goal))
+    };
     let mut pending = VecDeque::new();
-    let initial_depth = match root {
+    match &root {
         ChargeRoot::Inherent(candidate, receiver) => {
-            let initial = depth.measure(receiver);
+            let receiver = *receiver;
             let mut found = Vec::new();
             let headers = [Some(candidate.target), candidate.explicit_receiver];
             for header in headers.into_iter().flatten() {
@@ -616,23 +638,15 @@ fn charge<'db>(
                     used,
                     &mut substitution,
                     &mut pending,
-                    &mut depth,
-                    initial,
+                    &mut exceeds_growth,
                     false,
                 ),
             );
-            initial
         }
         ChargeRoot::Trait(pattern) => {
-            let initial = match &pattern {
-                Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => depth.measure(*goal),
-                Pattern::SelfTy { ty, .. } => depth.measure(*ty),
-                Pattern::Overlap(implementor) => depth.measure(implementor.trait_(db)),
-            };
-            pending.push_back((pattern, false));
-            initial
+            pending.push_back((pattern.clone(), false));
         }
-    };
+    }
     while let Some((pattern, generic)) = pending.pop_front() {
         for candidate in candidates(db, &pattern, origin) {
             let implementor = candidate.implementor();
@@ -671,8 +685,7 @@ fn charge<'db>(
                     used,
                     &mut substitution,
                     &mut pending,
-                    &mut depth,
-                    initial_depth,
+                    &mut exceeds_growth,
                     generic,
                 ),
             );
@@ -680,18 +693,17 @@ fn charge<'db>(
     }
     CandidateCharge {
         evidence: total.finish(db),
+        graph_is_empty: false,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn charge_predicates<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: CandidateOrigin<'db>,
     mut used: EvidenceBuilder<'db>,
     substitution: &mut ParamSubstitution<'db>,
     pending: &mut VecDeque<(Pattern<'db>, bool)>,
-    depth: &mut ChargeDepth<'db>,
-    initial_depth: usize,
+    exceeds_growth: &mut impl FnMut(TraitInstId<'db>) -> bool,
     generic: bool,
 ) -> PackageEvidence<'db> {
     let owner: GenericParamOwner<'db> = match implementation {
@@ -713,7 +725,7 @@ fn charge_predicates<'db>(
             (predicate, true)
         } else {
             let goal = predicate.fold_with(db, substitution);
-            if type_depth_growth_exceeded(initial_depth, depth.measure(goal)) {
+            if exceeds_growth(goal) {
                 (predicate, true)
             } else {
                 (goal, false)
@@ -823,10 +835,10 @@ pub(crate) fn pin_charge<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     origin: Ingot<'db>,
-) -> PackageEvidence<'db> {
+) -> CandidateCharge<'db> {
     let Some(pinned) = resolve_core_trait(db, origin.root_mod(db).scope(), &["marker", "Pinned"])
     else {
-        return PackageEvidence::default();
+        return CandidateCharge::default();
     };
     candidate_charge(
         db,
@@ -837,7 +849,6 @@ pub(crate) fn pin_charge<'db>(
         },
         origin,
     )
-    .evidence
 }
 
 /// The struct and enum types with all their arguments applied that `ty` holds,

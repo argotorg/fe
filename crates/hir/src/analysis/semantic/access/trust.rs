@@ -1106,7 +1106,7 @@ fn candidate_charge_entries<'db>(
                     .map(|&goal| (goal, false)),
             );
         }
-        body.union(db, pin_charge(db, *ty, ingot));
+        body.union(db, pin_charge(db, *ty, ingot).evidence);
     }
     let (param_owner, items) = written_sources(db, owner);
     let args = key.subst(db).generic_args(db);
