@@ -1533,10 +1533,46 @@ pub(crate) fn declaration_goals<'db>(
     match item {
         // The ordinary parameter constraints deliberately omit supertraits,
         // including where clauses whose subject is Self.
-        ItemKind::Trait(trait_) => trait_.visit_super_trait_bounds(db, |goal, source| {
-            let span = source.either(|bound| bound.span().into(), |pred| pred.span().into());
-            goals.push((goal, span));
-        }),
+        ItemKind::Trait(trait_) => {
+            trait_.visit_super_trait_bounds(db, |goal, source| {
+                let span = source.either(|bound| bound.span().into(), |pred| pred.span().into());
+                goals.push((goal, span));
+            });
+            // The arguments must meet the bound trait's own requirements
+            // even before an implementation supplies the associated type.
+            visit_assoc_bounds(db, trait_, |subject, tr, assumptions, owner_self, span| {
+                let Ok(inst) = super::trait_lower::lower_trait_ref(
+                    db,
+                    subject,
+                    tr,
+                    trait_.scope(),
+                    assumptions,
+                    owner_self,
+                ) else {
+                    return;
+                };
+                if super::shape::names_shape_without_mode(db, &inst) {
+                    return;
+                }
+                let solve_cx = TraitSolveCx::new(db, trait_.scope())
+                    .with_assumptions(crate::semantic::param_env(db, item));
+                let required =
+                    super::trait_resolution::trait_requirement_goals(db, solve_cx, inst, false);
+                goals.extend(required.list(db).iter().map(|&goal| (goal, span.clone())));
+            });
+            // A provided default is itself checked against every declared bound.
+            for assoc in trait_.assoc_types(db) {
+                if assoc.bounds(db).next().is_some()
+                    && let Some(default) = assoc.default_ty(db)
+                {
+                    goals.extend(
+                        assoc
+                            .bounds_on_subject(db, default)
+                            .map(|goal| (goal, assoc.span().ty().into())),
+                    );
+                }
+            }
+        }
         // Checking an implementation proves these requirements even when no
         // expression selects it. Use the same subjects as the solver.
         ItemKind::ImplTrait(implementation) => {
@@ -1580,6 +1616,38 @@ fn written_bound_span<'db>(
     }
 }
 
+fn visit_assoc_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    t: Trait<'db>,
+    mut read: impl FnMut(
+        TyId<'db>,
+        crate::hir_def::TraitRefId<'db>,
+        PredicateListId<'db>,
+        Option<TyId<'db>>,
+        DynLazySpan<'db>,
+    ),
+) {
+    use crate::semantic::{constraints_for, trait_self_predicate};
+    for assoc in t.assoc_types(db) {
+        let Some(name) = assoc.name(db) else { continue };
+        for bound in assoc.bounds(db) {
+            let subject = TyId::assoc_ty(db, trait_self_predicate(db, t).trait_ref(db), name);
+            read(
+                subject,
+                bound.trait_ref(db),
+                constraints_for(db, t.into()),
+                Some(t.self_param(db)),
+                assoc
+                    .span()
+                    .bounds()
+                    .bound(bound.index())
+                    .trait_bound()
+                    .into(),
+            );
+        }
+    }
+}
+
 /// Read the default evaluations of each written trait reference, before
 /// identical goals coalesce or an ill-formed application loses its goal.
 /// The keys are the ones used to check these headers. Only qualified paths
@@ -1590,7 +1658,7 @@ pub(crate) fn written_trait_defaults<'db>(
     mut visit: impl FnMut(DynLazySpan<'db>, super::const_ty::RecordedConst<'db>),
 ) {
     use super::trait_lower::lower_trait_ref_with_defaults;
-    use crate::semantic::{constraints_for, header_constraints_for, trait_self_predicate};
+    use crate::semantic::header_constraints_for;
 
     let Some(owner) = GenericParamOwner::from_item_opt(item) else {
         return;
@@ -1656,25 +1724,7 @@ pub(crate) fn written_trait_defaults<'db>(
                     bound.span().into(),
                 );
             }
-            for assoc in t.assoc_types(db) {
-                let Some(name) = assoc.name(db) else { continue };
-                for bound in assoc.bounds(db) {
-                    let subject =
-                        TyId::assoc_ty(db, trait_self_predicate(db, t).trait_ref(db), name);
-                    read(
-                        subject,
-                        bound.trait_ref(db),
-                        constraints_for(db, item),
-                        Some(t.self_param(db)),
-                        assoc
-                            .span()
-                            .bounds()
-                            .bound(bound.index())
-                            .trait_bound()
-                            .into(),
-                    );
-                }
-            }
+            visit_assoc_bounds(db, t, read);
         }
         ItemKind::ImplTrait(impl_) => {
             if let Ok((subject, tr, assumptions)) = impl_.trait_ref_subject(db, false) {

@@ -1145,7 +1145,6 @@ fn trait_inst_wf<'db>(
     trait_inst: TraitInstId<'db>,
     mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
-    let self_ty = trait_inst.self_ty(db);
     let check_arg = |idx: usize, ty: TyId<'db>| match mode {
         TraitInstWfMode::All => true,
         TraitInstWfMode::Requirements { explicit_args } => {
@@ -1174,21 +1173,9 @@ fn trait_inst_wf<'db>(
         }
     }
 
-    let constraints =
-        collect_constraints(db, trait_inst.def(db).into()).instantiate(db, trait_inst.args(db));
     let assumptions = solve_cx.assumptions();
-
-    // Normalize constraints after instantiation to resolve associated types
-    let normalized_constraints = {
-        let scope = solve_cx.normalization_scope_for_trait_inst(db, trait_inst);
-        let normalized_list: Vec<_> = constraints
-            .list(db)
-            .iter()
-            .filter(|&&goal| mode.with_self() || !mentions_ty(db, goal, self_ty))
-            .map(|&goal| goal.normalize(db, scope, assumptions))
-            .collect();
-        PredicateListId::new(db, normalized_list)
-    };
+    let normalized_constraints =
+        trait_requirement_goals(db, solve_cx, trait_inst, mode.with_self());
 
     for &goal in normalized_constraints.list(db) {
         let mut table = UnificationTable::new(db);
@@ -1201,6 +1188,28 @@ fn trait_inst_wf<'db>(
     }
 
     WellFormedness::WellFormed
+}
+
+/// The same instantiated requirements drive both well-formedness and the
+/// permission check. A declaration can leave its subject to the provider.
+pub(super) fn trait_requirement_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    trait_inst: TraitInstId<'db>,
+    with_self: bool,
+) -> PredicateListId<'db> {
+    let self_ty = trait_inst.self_ty(db);
+    let constraints =
+        collect_constraints(db, trait_inst.def(db).into()).instantiate(db, trait_inst.args(db));
+    let assumptions = solve_cx.assumptions();
+    let scope = solve_cx.normalization_scope_for_trait_inst(db, trait_inst);
+    let normalized_list: Vec<_> = constraints
+        .list(db)
+        .iter()
+        .filter(|&&goal| with_self || !mentions_ty(db, goal, self_ty))
+        .map(|&goal| goal.normalize(db, scope, assumptions))
+        .collect();
+    PredicateListId::new(db, normalized_list)
 }
 
 /// Whether `value` mentions `ty`, in a projection or constant as well.

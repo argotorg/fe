@@ -13023,3 +13023,47 @@ impl<F: * -> *, X> Tr for Outer<F<X>> {{ type Out = {result} }}"
         );
     }
 }
+
+#[test]
+fn test_cli_check_charges_associated_bound_arguments_and_defaults() {
+    check_written_trust_sites(
+        "pub struct W<const N: usize> {}
+pub trait Gate {}
+impl Gate for W<3> {}
+impl Gate for W<{ u::peek() }> {}
+pub struct Safe {}
+impl Gate for Safe {}
+pub trait Requires<T: Gate> {}",
+        &[
+            (
+                "argument",
+                "pub trait Local { type Out: d::Requires<d::W<3>> }",
+                &["1:29"],
+            ),
+            (
+                "safe_argument",
+                "pub trait Local { type Out: d::Requires<d::Safe> }",
+                &[],
+            ),
+            (
+                "provided",
+                "pub trait Local { type Out: d::Gate = d::W<3> }",
+                &["1:39"],
+            ),
+            (
+                "safe_default",
+                "pub trait Local { type Out: d::Gate = d::Safe }",
+                &[],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        "pub trait Gate<const N: usize> {}
+impl<T> Gate<{ u::peek() }> for T {}",
+        &[(
+            "blanket_default",
+            "pub trait Local { type Out: d::Gate<4> = u8 }",
+            &["1:42"],
+        )],
+    );
+}
