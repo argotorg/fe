@@ -892,28 +892,68 @@ impl ToDoc for ast::TraitRef {
     fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
         let alloc = &ctx.alloc;
         if let Some(shape) = self.fn_shape() {
-            let name = shape
-                .name()
-                .map_or_else(|| alloc.nil(), |name| alloc.text(name.text().to_string()));
-            // A parameter list, not a tuple: one parameter has no comma.
-            let params = shape.params().map_or_else(Vec::new, |params| {
-                params.elem_tys().map(|ty| ty.to_doc(ctx)).collect()
-            });
-            let params = alloc
-                .text("(")
-                .append(intersperse(alloc, params, alloc.text(", ")))
-                .append(alloc.text(")"));
-            let ret = match shape.ret_ty() {
-                _ if shape.infers_ret() => alloc.text(" -> _"),
-                Some(ty) => alloc.text(" -> ").append(ty.to_doc(ctx)),
-                None => alloc.nil(),
-            };
-            return name.append(params).append(ret);
+            return shape.to_doc(ctx);
         }
         match self.path() {
             Some(p) => p.to_doc(ctx),
             None => alloc.nil(),
         }
+    }
+}
+
+impl ToDoc for ast::FnShape {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        let alloc = &ctx.alloc;
+        let indent = ctx.config.indent_width as isize;
+        let params = self.params();
+        let params_doc = |params: &ast::TupleType| {
+            if has_comment_tokens(params.syntax()) {
+                return block_list_with_comments(
+                    ctx,
+                    params.syntax(),
+                    "(",
+                    ")",
+                    ast::Type::cast,
+                    indent,
+                    false,
+                );
+            }
+            let args = params.elem_tys().map(|ty| ty.to_doc(ctx));
+            alloc
+                .text("(")
+                .append(intersperse(alloc, args, alloc.text(", ")))
+                .append(alloc.text(")"))
+        };
+        if !has_comment_tokens(self.syntax()) {
+            let name = self
+                .name()
+                .map_or_else(|| alloc.nil(), |name| alloc.text(ctx.token(&name)));
+            let params = params.as_ref().map_or_else(|| alloc.text("()"), params_doc);
+            let ret = match self.ret_ty() {
+                _ if self.infers_ret() => alloc.text(" -> _"),
+                Some(ty) => alloc.text(" -> ").append(ty.to_doc(ctx)),
+                None => alloc.nil(),
+            };
+            return name.append(params).append(ret);
+        }
+        token_doc(
+            ctx,
+            self.syntax(),
+            indent,
+            |node| {
+                if let Some(params) = params.as_ref().filter(|params| *params.syntax() == node) {
+                    return Some(TokenPiece::new(params_doc(params)));
+                }
+                ast::Type::cast(node).map(|ty| TokenPiece::new(ty.to_doc(ctx)))
+            },
+            |token| match token.kind() {
+                SyntaxKind::Arrow => Some(TokenPiece::new(alloc.text("->")).spaces()),
+                SyntaxKind::Ident | SyntaxKind::Underscore => {
+                    Some(TokenPiece::new(alloc.text(ctx.token(&token))))
+                }
+                _ => None,
+            },
+        )
     }
 }
 

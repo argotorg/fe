@@ -485,9 +485,19 @@ fn lower_trait_family<'db>(
     {
         return TyId::invalid(db, cause);
     }
-    if let Some(fault) = family_faults(db, trait_, path, scope, assumptions, lowering_cx)
-        .into_iter()
-        .next()
+    // Lowering needs only the first fault. Syntax faults for duplicate
+    // bindings or non-arguments precede the checks of their lowered values.
+    if let Some(fault) = family_faults(db, trait_, path, |name, _| {
+        parts
+            .bindings
+            .get(&AssocBinding {
+                name,
+                mode: Some(ShapeMode::Ref),
+            })
+            .copied()
+    })
+    .into_iter()
+    .next()
     {
         return TyId::invalid(db, InvalidCause::Family(Box::new(fault)));
     }
@@ -2260,6 +2270,68 @@ const fn helper() -> usize {{
                 .collect();
             assert_eq!(codes, vec![expected_code.to_string()]);
         }
+    }
+
+    #[test]
+    fn nested_ref_bindings_lower_their_payload_once() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "nested_ref_bindings.fe".into(),
+            "trait D { shape Step }\nstruct Fam<P: * -> Constraint> {}\n",
+        );
+        let (top_mod, _) = db.top_mod(file);
+        let leaf = path_hir_ty(&db, "u8");
+        let mut nested = leaf;
+        let depth = 8;
+        for _ in 0..depth {
+            let payload = TypeId::new(&db, TypeKind::Mode(TypeMode::Ref, Partial::Present(nested)));
+            let binding = GenericArg::AssocType(AssocTypeGenericArg {
+                name: Partial::Present(IdentId::new(&db, "Step".into())),
+                mode: Some(TypeMode::Ref),
+                ty: Partial::Present(payload),
+            });
+            let args = GenericArgListId::given(&db, vec![binding]);
+            let path = path_from_segs(&db, &[("D", args)]);
+            let family = TypeId::new(
+                &db,
+                TypeKind::TraitFamily(Partial::Present(TraitRefId::new(
+                    &db,
+                    Partial::Present(path),
+                ))),
+            );
+            let args = GenericArgListId::given(
+                &db,
+                vec![GenericArg::Type(TypeGenericArg {
+                    ty: Partial::Present(family),
+                })],
+            );
+            nested = TypeId::new(
+                &db,
+                TypeKind::Path(Partial::Present(path_from_segs(&db, &[("Fam", args)]))),
+            );
+        }
+        let lowering = LoweringContext::new().recording_resolutions();
+        let lowered = lower_hir_ty_with_minter(
+            &db,
+            nested,
+            top_mod.scope(),
+            PredicateListId::empty_list(&db),
+            &lowering,
+        );
+        assert!(!lowered.has_invalid(&db));
+        let resolvings = lowering.into_resolutions();
+        let resolution_count = |name: &str| {
+            resolvings
+                .iter()
+                .filter(|(path, _)| {
+                    path.ident(&db)
+                        .to_opt()
+                        .is_some_and(|id| id.data(&db).as_str() == name)
+                })
+                .count()
+        };
+        assert_eq!(resolution_count("u8"), 1);
+        assert_eq!(resolution_count("Fam"), depth);
     }
 
     #[test]

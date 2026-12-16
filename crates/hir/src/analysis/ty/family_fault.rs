@@ -15,7 +15,6 @@ use crate::{
             const_ty::{ConstBodyLowering, LoweringContext},
             diagnostics::{ImplDiag, TyDiagCollection, TyLowerDiag},
             generic_defaults::{check_argument, const_parameter_expectation},
-            shape::{lower_shape_list, lower_shape_value},
             subst::ParameterSubst,
             trait_resolution::PredicateListId,
             ty_def::{InvalidCause, ShapeMode, TyData, TyId},
@@ -514,9 +513,7 @@ pub(crate) fn family_faults<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: Trait<'db>,
     path: PathId<'db>,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-    lowering_cx: &LoweringContext<'db>,
+    mut ref_binding_value: impl FnMut(IdentId<'db>, TypeId<'db>) -> Option<TyId<'db>>,
 ) -> Vec<FamilyFault<'db>> {
     let args = path.generic_args(db).data(db);
     let mut faults = Vec::new();
@@ -606,22 +603,25 @@ pub(crate) fn family_faults<'db>(
                 if mode == TypeMode::Mut {
                     continue;
                 }
-                let value = lower_shape_value(db, ty, scope, assumptions, lowering_cx);
-                if let Some(param) = mut_grant(
-                    db,
-                    &value.at_shape_mode(db, ShapeMode::Ref).as_shape_part(db),
-                ) {
+                if let Some(value) = ref_binding_value(name, ty)
+                    && let Some(param) = mut_grant(
+                        db,
+                        &value.at_shape_mode(db, ShapeMode::Ref).as_shape_part(db),
+                    )
+                {
                     faults.push(FamilyFault::ShapeGrantsMut { arg, name, param });
                 }
             }
         }
     }
 
-    // The arguments that are shapes.
+    // A tuple with a `mut?` part is already a parameter product by syntax.
+    // Classifying other tuples by lowering their children cannot expose more
+    // `mut?` parts at this argument's shape positions.
     for (arg, generic_arg) in args.iter().enumerate() {
         if let GenericArg::Type(type_arg) = generic_arg
             && let Some(ty) = type_arg.ty.to_opt()
-            && lower_shape_list(db, ty, scope, assumptions, lowering_cx).is_some()
+            && matches!(ty.data(db), TypeKind::Tuple(_))
         {
             faults.extend(
                 maybe_mut_part_positions(db, ty)

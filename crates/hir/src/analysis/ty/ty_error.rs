@@ -704,8 +704,15 @@ impl<'db> WrittenTyChecker<'_, 'db> {
 
         let resolved_trait = match head {
             Ok(FamilyTraitHead::Trait(trait_)) => {
-                let faults =
-                    family_faults(db, trait_, path, scope, self.assumptions, self.lowering_cx);
+                let faults = family_faults(db, trait_, path, |_, ty| {
+                    Some(lower_shape_value(
+                        db,
+                        ty,
+                        scope,
+                        self.assumptions,
+                        self.lowering_cx,
+                    ))
+                });
                 for fault in faults {
                     self.diags.push(fault.diag(|site| {
                         family_fault_span(db, path, &ty_span, path_span.clone(), site)
