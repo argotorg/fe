@@ -20,8 +20,8 @@ use thin_vec::ThinVec;
 use super::effect_env as keyed_effect_env;
 use super::owner::BodyOwner;
 use super::{
-    BodyPathSite, BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, SemanticExprLowering,
-    SumShapeOp, TyChecker, TypedBody, TypedBodyTables, ValuePathRef,
+    BodyPathSite, BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, PathFamilyReceivers,
+    SemanticExprLowering, SumShapeOp, TyChecker, TypedBody, TypedBodyTables, ValuePathRef,
     callable::EffectProviderSpecialization, const_requirements::PathRequirements,
     stmt::ForLoopPlan, written_type_bounds,
 };
@@ -249,7 +249,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// passed through, each with the span of the expression or pattern whose
     /// path it is.
     path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
-    path_family_receivers: FxHashMap<BodyPathSite, Vec<TyId<'db>>>,
+    path_family_receivers: FxHashMap<BodyPathSite<'db>, PathFamilyReceivers<'db>>,
 
     /// The bounds of the alias parameters that resolving the body's paths
     /// passed through, on their arguments, each with the span of the
@@ -746,7 +746,7 @@ impl<'db> TyCheckEnv<'db> {
 
     pub(super) fn register_path_requirements(
         &mut self,
-        site_node: BodyPathSite,
+        site_node: BodyPathSite<'db>,
         site: DynLazySpan<'db>,
         requirements: PathRequirements<'db>,
     ) {
@@ -763,14 +763,21 @@ impl<'db> TyCheckEnv<'db> {
         self.path_bounds
             .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
         if !family_receivers.is_empty() {
+            let scope = self.scope();
             self.path_family_receivers
                 .entry(site_node)
-                .or_default()
+                .or_insert_with(|| PathFamilyReceivers {
+                    scope,
+                    types: Vec::new(),
+                })
+                .types
                 .extend(family_receivers);
         }
     }
 
-    pub(super) fn take_path_family_receivers(&mut self) -> FxHashMap<BodyPathSite, Vec<TyId<'db>>> {
+    pub(super) fn take_path_family_receivers(
+        &mut self,
+    ) -> FxHashMap<BodyPathSite<'db>, PathFamilyReceivers<'db>> {
         std::mem::take(&mut self.path_family_receivers)
     }
 

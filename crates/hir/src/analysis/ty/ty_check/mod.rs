@@ -1645,9 +1645,14 @@ fn typed_body_for_bodyless_func<'db>(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum BodyPathSite {
-    Expr(ExprId),
-    Pat(PatId),
+enum BodyPathSite<'db> {
+    Expr(Body<'db>, ExprId),
+    Pat(Body<'db>, PatId),
+}
+
+struct PathFamilyReceivers<'db> {
+    scope: ScopeId<'db>,
+    types: Vec<TyId<'db>>,
 }
 
 pub struct TyChecker<'db> {
@@ -3519,7 +3524,7 @@ impl<'db> TyChecker<'db> {
         // The arm's pattern doesn't resolve its path again, so what the path
         // requires is checked from here.
         self.env.register_path_requirements(
-            BodyPathSite::Pat(arm.pat),
+            BodyPathSite::Pat(self.body(), arm.pat),
             arm.pat.span(self.body()).into(),
             resolution.requirements.clone(),
         );
@@ -4553,7 +4558,7 @@ impl<'db> TyChecker<'db> {
         resolve_tail_as_value: bool,
         span: LazyPathSpan<'db>,
         site: DynLazySpan<'db>,
-        site_node: BodyPathSite,
+        site_node: BodyPathSite<'db>,
         lowering_cx: &LoweringContext<'db>,
     ) -> Result<PathRes<'db>, PathResError<'db>> {
         let db = self.db;
@@ -7901,7 +7906,7 @@ struct TyCheckerFinalizer<'db> {
     /// The alias bounds that the body's paths require, with inference's
     /// arguments (`TyCheckEnv::register_path_requirements`).
     path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
-    path_family_receivers: FxHashMap<BodyPathSite, Vec<TyId<'db>>>,
+    path_family_receivers: FxHashMap<BodyPathSite<'db>, PathFamilyReceivers<'db>>,
     diags: Vec<FuncBodyDiag<'db>>,
 }
 
@@ -7925,7 +7930,11 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
         let ty = self.body.pat_ty(self.db, pat);
         let span = ctxt.span().unwrap();
         self.check_unknown(ty, span.clone().into(), false);
-        self.check_wf(BodyPathSite::Pat(pat), None, span.clone().into());
+        self.check_wf(
+            BodyPathSite::Pat(ctxt.body(), pat),
+            None,
+            span.clone().into(),
+        );
         if let Pat::Lit(Partial::Present(LitKind::Int(int))) = pat_data
             && self.body.body() == Some(ctxt.body())
         {
@@ -7984,15 +7993,19 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
             if let Expr::Call(callee, ..) = expr_data
                 && self
                     .path_family_receivers
-                    .contains_key(&BodyPathSite::Expr(*callee))
+                    .contains_key(&BodyPathSite::Expr(ctxt.body(), *callee))
             {
                 self.check_wf(
-                    BodyPathSite::Expr(*callee),
+                    BodyPathSite::Expr(ctxt.body(), *callee),
                     checked_ty,
                     callee.span(ctxt.body()).into(),
                 );
             } else {
-                self.check_wf(BodyPathSite::Expr(expr), checked_ty, span.into());
+                self.check_wf(
+                    BodyPathSite::Expr(ctxt.body(), expr),
+                    checked_ty,
+                    span.into(),
+                );
             }
         }
 
@@ -8171,7 +8184,10 @@ impl<'db> TyCheckerFinalizer<'db> {
             .map(|(site, bound)| (site, bound.fold_with(checker.db, &mut prober)))
             .collect();
         let mut path_family_receivers = checker.env.take_path_family_receivers();
-        for receiver in path_family_receivers.values_mut().flatten() {
+        for receiver in path_family_receivers
+            .values_mut()
+            .flat_map(|entry| &mut entry.types)
+        {
             *receiver = receiver.fold_with(checker.db, &mut prober);
         }
         let mut body = checker.env.finish(&mut checker.table);
@@ -8553,17 +8569,19 @@ impl<'db> TyCheckerFinalizer<'db> {
         }
     }
 
-    fn check_wf(&mut self, site: BodyPathSite, ty: Option<TyId<'db>>, span: DynLazySpan<'db>) {
-        let receivers = self.path_family_receivers.remove(&site).unwrap_or_default();
+    fn check_wf(&mut self, site: BodyPathSite<'db>, ty: Option<TyId<'db>>, span: DynLazySpan<'db>) {
+        let receivers = self.path_family_receivers.remove(&site);
         let ty = ty.filter(|ty| {
             !ty.flags(self.db)
                 .intersects(TyFlags::HAS_INVALID | TyFlags::HAS_VAR)
         });
-        if ty.is_none() && receivers.is_empty() {
+        if ty.is_none() && receivers.is_none() {
             return;
         }
 
-        let scope = self.body.body().unwrap().scope();
+        let scope = receivers
+            .as_ref()
+            .map_or_else(|| self.body.body().unwrap().scope(), |entry| entry.scope);
         let solve_cx = TraitSolveCx::new(self.db, scope).with_assumptions(self.assumptions);
         // A bound reported where a type is written in a statement
         // (`check_written_tys`), as in `let x: Foo<Bad> = make()`, is not
@@ -8588,9 +8606,11 @@ impl<'db> TyCheckerFinalizer<'db> {
                     .any(|&stmt| self.written_unformable.contains(&(Some(stmt), err)))
             }
         };
-        let wf = match ty {
-            Some(ty) if receivers.is_empty() => check_ty_wf(self.db, solve_cx, ty),
-            _ => check_written_type_wf(self.db, solve_cx, ty, &receivers, scope, self.assumptions),
+        let wf = match receivers {
+            Some(entry) => {
+                check_written_type_wf(self.db, solve_cx, ty, &entry.types, scope, self.assumptions)
+            }
+            None => check_ty_wf(self.db, solve_cx, ty.unwrap()),
         };
         match wf {
             WellFormedness::IllFormed { goal, .. }

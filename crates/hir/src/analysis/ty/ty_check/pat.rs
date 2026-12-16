@@ -560,7 +560,7 @@ impl<'db> TyChecker<'db> {
             true,
             span.clone().path(),
             span.clone().into(),
-            BodyPathSite::Pat(pat),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         );
 
@@ -896,7 +896,7 @@ impl<'db> TyChecker<'db> {
             true,
             span.clone().path(),
             span.clone().into(),
-            BodyPathSite::Pat(pat),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         ) {
             Ok(res) => match res {
@@ -1057,7 +1057,7 @@ impl<'db> TyChecker<'db> {
             true,
             span.clone().path(),
             span.clone().into(),
-            BodyPathSite::Pat(pat),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         ) {
             Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _))

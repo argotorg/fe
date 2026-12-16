@@ -1607,6 +1607,10 @@ impl<G: (Constraint), A> Ticket<G, A> { fn make(_ x: A) -> Self { Ticket {} } }
             "App<trait Foo, NoBar>::Out::V",
         ),
         (
+            "fn bad() -> u8 {\n    let _xs: [u8; { (1 + 1) + (1 + 1) }] = [0, 0, 0, 0]\n    App<trait Foo, NoBar>::Out::V\n}",
+            "App<trait Foo, NoBar>::Out::V",
+        ),
+        (
             "fn bad() -> Choice<NoBar> { Branch<trait Foo, NoBar>::Out::Item(NoBar {}) }",
             "Branch<trait Foo, NoBar>::Out::Item",
         ),
@@ -1623,7 +1627,7 @@ impl<G: (Constraint), A> Ticket<G, A> { fn make(_ x: A) -> Self { Ticket {} } }
             "Branch<trait Foo>::Out::Item(_)",
         ),
         (
-            "fn bad() { let _x = Branch<trait Foo, NoBar>::make(NoBar {}); }",
+            "fn bad() { let _x = Branch<trait Foo, NoBar>::make(NoBar {}) }",
             "Branch<trait Foo, NoBar>::make",
         ),
     ] {
@@ -1638,7 +1642,7 @@ impl<G: (Constraint), A> Ticket<G, A> { fn make(_ x: A) -> Self { Ticket {} } }
         "fn good() -> u8 { App<trait Foo, HasBar>::Out::V }",
         "fn good() -> Choice<HasBar> { Branch<trait Foo>::Out::Item(HasBar {}) }",
         "fn good(_ x: Choice<HasBar>) -> u8 { match x { Branch<trait Foo>::Out::Item(_) => 1 } }",
-        "fn good() { let _x = Branch<trait Foo>::make(HasBar {}); }",
+        "fn good() { let _x = Branch<trait Foo>::make(HasBar {}) }",
     ] {
         let source = format!("{prelude}{declaration}\n");
         assert!(

@@ -4572,7 +4572,7 @@ impl<'db> TyChecker<'db> {
                 true,
                 path_span.clone(),
                 path_expr_span.clone().into(),
-                BodyPathSite::Expr(expr),
+                BodyPathSite::Expr(self.body(), expr),
                 &lowering_cx,
             ) {
                 Ok(r) => ResolvedPathInBody::Reso(r),
@@ -5030,7 +5030,7 @@ impl<'db> TyChecker<'db> {
             true,
             path_span.clone(),
             span.clone().into(),
-            BodyPathSite::Expr(expr),
+            BodyPathSite::Expr(self.body(), expr),
             &lowering_cx,
         ) {
             Ok(reso) => reso,
