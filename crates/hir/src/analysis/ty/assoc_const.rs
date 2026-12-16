@@ -33,6 +33,15 @@ pub(crate) struct ConstLookup<'db> {
     pub(crate) origin: Ingot<'db>,
 }
 
+impl<'db> TyVisitable<'db> for ConstLookup<'db> {
+    fn visit_with<V: TyVisitor<'db> + ?Sized>(&self, visitor: &mut V) {
+        self.receiver.visit_with(visitor);
+        if let ConstLookupKind::TraitPattern(goal) = self.kind {
+            goal.visit_with(visitor);
+        }
+    }
+}
+
 impl<'db> TyFoldable<'db> for ConstLookup<'db> {
     fn super_fold_with<F: TyFolder<'db>>(
         mut self,
