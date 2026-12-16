@@ -1958,7 +1958,7 @@ pub(crate) fn written_type_projected<'db>(
 
 /// Which written types of an impl or trait a read covers (the types of any
 /// other item have no member).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub(crate) enum Members {
     /// Everything the item writes.
     All,
@@ -2094,7 +2094,7 @@ pub(crate) fn default_written_requirements<'db>(
                 WrittenConst::in_type(
                     record,
                     ItemKind::from(owner),
-                    index,
+                    (Members::All, index),
                     written.judgment_site.clone(),
                 )
             } else {
@@ -2128,8 +2128,8 @@ pub(crate) struct WrittenConst<'db> {
 pub(crate) enum WrittenSource<'db> {
     Constant {
         item: ItemKind<'db>,
-        /// Index in written_types, absent for a constant parameter default.
-        entry: Option<usize>,
+        /// Region and index in its written types, absent for a constant parameter default.
+        entry: Option<(Members, usize)>,
         const_ty: TyId<'db>,
         expected: Option<TyId<'db>>,
     },
@@ -2156,7 +2156,7 @@ impl<'db> WrittenConst<'db> {
     fn in_type(
         record: RecordedConst<'db>,
         item: ItemKind<'db>,
-        entry: usize,
+        entry: (Members, usize),
         judgment_site: Option<DynLazySpan<'db>>,
     ) -> Self {
         let mut written = Self::from_record(record);
@@ -2236,10 +2236,10 @@ pub(crate) fn written_type_consts<'db>(
 pub(crate) fn written_const_span<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
-    entry: usize,
+    (members, entry): (Members, usize),
     const_ty: TyId<'db>,
 ) -> Option<DynLazySpan<'db>> {
-    match written_types(db, item).get(entry)? {
+    match written_types_query(db, WrittenTypeRegion::new(db, item, members)).get(entry)? {
         WrittenEntry::Projection(_) => None,
         WrittenEntry::Type(written) => Some(written.span.clone()),
         WrittenEntry::ConstBodies(bodies, _, span, _, _) => span.clone().or_else(|| {
@@ -2321,7 +2321,10 @@ fn collect_written_consts<'db>(
 ) {
     let mut arguments = FxHashSet::default();
     let mut last_seen = rustc_hash::FxHashMap::default();
-    for (index, entry) in written_types(db, item).iter().enumerate() {
+    for (index, entry) in written_types_query(db, WrittenTypeRegion::new(db, item, members))
+        .iter()
+        .enumerate()
+    {
         // The constants written in a trait reference (an impl header's, a
         // bound's), which have no type of their own: the position gives it.
         if let WrittenEntry::ConstBodies(bodies, member, _, judgment_site, is_argument) = entry {
@@ -2342,7 +2345,7 @@ fn collect_written_consts<'db>(
                     argument: is_argument.then_some(body),
                     source: Some(WrittenSource::Constant {
                         item,
-                        entry: Some(index),
+                        entry: Some((members, index)),
                         const_ty,
                         expected: Some(expected),
                     }),
@@ -2380,7 +2383,7 @@ fn collect_written_consts<'db>(
                     (index, site.clone())
                 }
             };
-            let mut constant = WrittenConst::in_type(record, item, entry, site);
+            let mut constant = WrittenConst::in_type(record, item, (members, entry), site);
             if let RecordedTerm::Constant(ty) = record.0
                 && let TyData::ConstTy(ct) = ty.data(db)
                 && let ConstTyData::UnEvaluated { body, .. } = ct.data(db)
@@ -2408,7 +2411,7 @@ fn collect_written_type_trust_goals<'db>(
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
     out: &mut Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
 ) {
-    for entry in written_types(db, item) {
+    for entry in written_types_query(db, WrittenTypeRegion::new(db, item, members)) {
         let WrittenEntry::Type(written) = entry else {
             continue;
         };
@@ -2435,6 +2438,8 @@ fn collect_written_type_trust_goals<'db>(
 struct WrittenTypeRegion<'db> {
     #[returns(copy)]
     item: ItemKind<'db>,
+    #[returns(copy)]
+    members: Members,
 }
 
 /// The types written in `item` itself, and the anonymous constants written
@@ -2447,7 +2452,7 @@ pub(super) fn written_types<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_types_query(db, WrittenTypeRegion::new(db, item))
+    written_types_query(db, WrittenTypeRegion::new(db, item, Members::All))
 }
 
 // Lowering a written type evaluates the constants in it, and evaluating them can
@@ -2457,7 +2462,7 @@ fn written_types_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEntry<'db>> {
-    collect_written(db, region.item(db), true)
+    collect_written(db, region.item(db), true, region.members(db))
 }
 
 /// Where `body` writes a type or names a projection, with nothing lowered
@@ -2470,7 +2475,10 @@ pub(super) fn written_type_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_type_sites_query(db, WrittenTypeRegion::new(db, ItemKind::Body(body)))
+    written_type_sites_query(
+        db,
+        WrittenTypeRegion::new(db, ItemKind::Body(body), Members::All),
+    )
 }
 
 #[salsa::tracked]
@@ -2478,13 +2486,14 @@ fn written_type_sites_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEntry<'db>> {
-    collect_written(db, region.item(db), false)
+    collect_written(db, region.item(db), false, region.members(db))
 }
 
 fn collect_written<'db>(
     db: &'db dyn HirAnalysisDb,
     root: ItemKind<'db>,
     lower: bool,
+    members: Members,
 ) -> Vec<WrittenEntry<'db>> {
     use crate::hir_def::{TraitRefId, TypeKind, WherePredicate};
     use crate::span::types::LazyTySpan;
@@ -2502,6 +2511,7 @@ fn collect_written<'db>(
         root: ItemKind<'db>,
         /// Whether types are lowered and their anonymous constants listed.
         lower: bool,
+        members: Members,
         entries: Vec<WrittenEntry<'db>>,
         /// Type parameter defaults, and how deep the walk is inside one.
         /// `check_generic_default_bodies` owns the anonymous constants there,
@@ -2576,6 +2586,7 @@ fn collect_written<'db>(
         ) {
             if let Some(path) = trait_ref.path(self.db).to_opt()
                 && self.lower
+                && self.members.keeps(self.member)
                 && self.default_depth == 0
             {
                 let scope = ctxt.scope();
@@ -2720,6 +2731,11 @@ fn collect_written<'db>(
             position: TypePosition,
             walk_nested: impl FnOnce(&mut Self),
         ) {
+            // Restrict the walk before even asking for assumptions. Lowering
+            // an unrelated member can already evaluate its constants.
+            if !self.members.keeps(self.member) {
+                return;
+            }
             let db = self.db;
             let in_default = span
                 .as_ref()
@@ -2784,6 +2800,7 @@ fn collect_written<'db>(
         db,
         root,
         lower,
+        members,
         entries: Vec::new(),
         defaults: FxHashSet::default(),
         default_depth: 0,
@@ -2865,7 +2882,7 @@ fn written_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db Vec<FuncBodyDiag<'db>> {
-    &written_type_check_query(db, WrittenTypeRegion::new(db, item)).diags
+    &written_type_check_query(db, WrittenTypeRegion::new(db, item, Members::All)).diags
 }
 
 /// The unsafe code used by the evaluations that discharging the requirements
@@ -2875,11 +2892,30 @@ pub(crate) fn declared_requirement_evidence<'db>(
     item: ItemKind<'db>,
     members: Members,
 ) -> Vec<(DynLazySpan<'db>, PackageEvidence<'db>)> {
-    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item))
+    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item, members), None)
         .iter()
-        .filter(|entry| members.keeps(entry.member) && !entry.evidence.is_empty())
+        .filter(|entry| !entry.evidence.is_empty())
         .map(|entry| (entry.span.clone(), entry.evidence))
         .collect()
+}
+
+/// Reapply a selected member's written requirements in the environment
+/// where it was read, including the pins and bounds of its applied ADTs.
+pub(crate) fn member_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    member: ItemMember,
+    subst: Option<CompleteSubst<'db>>,
+) -> impl Iterator<
+    Item = (
+        PackageEvidence<'db>,
+        &'db [(TraitInstId<'db>, IdentId<'db>)],
+    ),
+> {
+    let region = WrittenTypeRegion::new(db, item, Members::Only(member));
+    written_requirement_evidence_query(db, region, subst)
+        .iter()
+        .map(|entry| (entry.evidence, entry.projections.as_slice()))
 }
 
 /// Reading a projection selects a member, in addition to asking the
@@ -2888,10 +2924,11 @@ pub(crate) fn declared_requirement_evidence<'db>(
 pub(crate) fn written_projection_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
+    defaults_only: bool,
 ) -> impl Iterator<Item = (DynLazySpan<'db>, &'db [(TraitInstId<'db>, IdentId<'db>)])> {
-    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item))
+    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item, Members::All), None)
         .iter()
-        .filter(|entry| !entry.projections.is_empty())
+        .filter(move |entry| (!defaults_only || entry.in_default) && !entry.projections.is_empty())
         .map(|entry| (entry.span.clone(), entry.projections.as_slice()))
 }
 
@@ -2900,7 +2937,7 @@ struct WrittenEvidence<'db> {
     /// The index in the authored entries, including entries without evidence.
     index: usize,
     span: DynLazySpan<'db>,
-    member: Option<ItemMember>,
+    in_default: bool,
     evidence: PackageEvidence<'db>,
     projections: Vec<(TraitInstId<'db>, IdentId<'db>)>,
 }
@@ -2958,17 +2995,27 @@ impl<'db> WrittenRoots<'db> {
 fn written_requirement_evidence_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
+    subst: Option<CompleteSubst<'db>>,
 ) -> Vec<WrittenEvidence<'db>> {
     let mut roots = WrittenRoots::default();
     let mut projected_at = FxHashMap::default();
     let mut candidate_evidence = Vec::new();
     let mut graph_is_empty = false;
-    for (index, entry) in written_types(db, region.item(db)).iter().enumerate() {
+    for (index, entry) in written_types_query(db, region).iter().enumerate() {
         let WrittenEntry::Type(written) = entry else {
             continue;
         };
         let origin = || written.scope.ingot(db);
-        let adts = roots.adts(db, index, written);
+        let mut adts = roots.adts(db, index, written);
+        if let Some(subst) = &subst {
+            for ty in &mut adts {
+                *ty = substitute_complete(db, *ty, subst).unwrap_or(*ty);
+            }
+        }
+        let apply = |goal| match &subst {
+            Some(subst) => substitute_complete(db, goal, subst).unwrap_or(goal),
+            None => goal,
+        };
         let pins = adts.iter().map(|&ty| pin_charge(db, ty, origin()));
         let bounds = adts
             .iter()
@@ -2980,6 +3027,9 @@ fn written_requirement_evidence_query<'db>(
         for (alias, args) in &written.requirements.alias_uses {
             projected.extend(alias_trust_goals(db, *alias, args));
         }
+        for (goal, _) in &mut projected {
+            *goal = apply(*goal);
+        }
         projected.retain(|&goal| {
             projected_at
                 .insert(goal, index)
@@ -2988,7 +3038,7 @@ fn written_requirement_evidence_query<'db>(
         let goals = projected
             .iter()
             .map(|&(goal, _)| goal)
-            .chain(written.requirements.bounds.iter().copied())
+            .chain(written.requirements.bounds.iter().copied().map(apply))
             .chain(bounds)
             .filter(|&goal| charged.insert(goal))
             .map(|goal| candidate_charge(db, Pattern::Trait(goal), origin()));
@@ -3011,7 +3061,7 @@ fn written_requirement_evidence_query<'db>(
                 index,
                 projections,
                 span: written.evidence_span(),
-                member: written.member,
+                in_default: written.in_default,
                 evidence,
             });
         }
@@ -3047,6 +3097,7 @@ fn written_requirement_evidence_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _region: WrittenTypeRegion<'db>,
+    _subst: Option<CompleteSubst<'db>>,
 ) -> Vec<WrittenEvidence<'db>> {
     Vec::new()
 }
@@ -3071,7 +3122,7 @@ fn written_type_check_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> WrittenTypeCheck<'db> {
-    let entries = written_types(db, region.item(db));
+    let entries = written_types_query(db, region);
     let solve_cx = |scope| {
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enclosing_item(db, scope)))
     };
@@ -3082,11 +3133,6 @@ fn written_type_check_query<'db>(
     for (index, entry) in entries.iter().enumerate() {
         let mut used = EvidenceSink::for_query();
         let mut span = None;
-        let member = match entry {
-            WrittenEntry::Projection(_) => None,
-            WrittenEntry::ConstBodies(_, member, _, _, _) => *member,
-            WrittenEntry::Type(written) => written.member,
-        };
         // A use of an alias meets the bounds of its parameters, as a use of a
         // struct does (`written_bound_failures`). Its requirements are checked
         // once they hold.
@@ -3156,7 +3202,7 @@ fn written_type_check_query<'db>(
             evidence.push(WrittenEvidence {
                 index,
                 span,
-                member,
+                in_default: false,
                 evidence: found,
                 projections: Vec::new(),
             });
@@ -3202,7 +3248,7 @@ pub(crate) fn written_type_bounds<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db WrittenTypeBounds<'db> {
-    written_type_bounds_query(db, WrittenTypeRegion::new(db, item))
+    written_type_bounds_query(db, WrittenTypeRegion::new(db, item, Members::All))
 }
 
 #[salsa::tracked(returns(ref), cycle_initial = written_type_bounds_cycle_initial)]

@@ -56,12 +56,12 @@ use crate::{
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             msg_variant_item_abi_evidence,
             subst::substitute_complete,
-            trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
+            trait_def::{ImplementorOrigin, TraitInstId, selected_impl_header},
             trait_lower::{
                 impl_declaration_obligations, lower_impl_trait, lower_impl_trait_header,
             },
             trait_resolution::{
-                Selection, TraitSolveCx,
+                TraitSolveCx,
                 candidates::{
                     MemberName, Pattern, candidate_charge, inherent_candidate_charge, pin_charge,
                 },
@@ -72,8 +72,8 @@ use crate::{
                 body_requirement_evidence, contract_slot_bodies, declaration_const_evaluations,
                 declaration_evaluation_evidence, declared_requirement_evidence,
                 default_written_requirements, func_declared_bounds, generic_default_evaluations,
-                infer_body, is_candidate_header_body, msg_variant_hir_impl, recv_arm_resolution,
-                where_predicate_bodies, written_const_span, written_consts_in,
+                infer_body, is_candidate_header_body, member_requirements, msg_variant_hir_impl,
+                recv_arm_resolution, where_predicate_bodies, written_const_span, written_consts_in,
                 written_predicate_goals, written_projection_sites, written_trait_defaults,
                 written_type_consts, written_type_projected, written_type_trust_goals,
             },
@@ -83,8 +83,8 @@ use crate::{
         },
     },
     hir_def::{
-        BlockKind, Body, CallableDef, Expr, ExprId, GenericParamOwner, IdentId, ImplTrait,
-        ItemKind, Partial, TopLevelMod,
+        BlockKind, CallableDef, Expr, ExprId, GenericParamOwner, IdentId, ImplTrait, ItemKind,
+        Partial, TopLevelMod,
     },
     span::{DynLazySpan, LazySpan},
     visitor::ItemMember,
@@ -781,12 +781,13 @@ pub(super) fn declaration_judged<'db>(
     if let Some(evidence) = msg_variant_item_abi_evidence(db, item) {
         found.push((SemanticDiagnosticSpan::Item(item), evidence));
     }
-    if declaration_judges_written_types(item) {
+    let judges_types = declaration_judges_written_types(item);
+    if judges_types || matches!(item, ItemKind::Func(_)) {
         // A written goal alone never reads an associated type. Follow
         // precisely the named members of projections, with a fresh visited
         // set per requesting site and the same selection as instance reads.
         if !graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
-            for (span, projections) in written_projection_sites(db, item) {
+            for (span, projections) in written_projection_sites(db, item, !judges_types) {
                 let solve_cx =
                     TraitSolveCx::new(db, item.scope()).with_assumptions(param_env(db, item));
                 let mut reads = Reads::default();
@@ -811,6 +812,8 @@ pub(super) fn declaration_judged<'db>(
                 found.push((SemanticDiagnosticSpan::Written(span), used.finish(db)));
             }
         }
+    }
+    if judges_types {
         // The implementations that the type of a `const` selects, whether or
         // not its value is read.
         found.push((
@@ -1844,7 +1847,7 @@ fn read_projection<'db>(
     {
         return;
     }
-    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal) else {
+    let Some(resolved) = selected_impl_header(db, solve_cx, goal) else {
         return;
     };
     if let ImplementorOrigin::Hir(implementation) = resolved.selected().origin(db) {
@@ -1902,26 +1905,18 @@ fn read_assoc_ty<'db>(
             )
         }
     };
-    let members = Members::Only(member);
-    found.evidence.extend(
-        declared_requirement_evidence(db, item, members)
-            .into_iter()
-            .map(|(_, evidence)| evidence),
-    );
     found.consts.extend(instantiate_written(
         db,
-        written_consts_in(db, item, members),
+        written_consts_in(db, item, Members::Only(member)),
         Some(owner),
         args,
     ));
-    let nested = substitute_projected(
-        db,
-        written_type_projected(db, item, members),
-        Some(owner),
-        args,
-    );
-    for (goal, nested_name) in nested {
-        read_projection(db, solve_cx, goal, nested_name, found);
+    let subst = CompleteSubst::for_owner(db, owner, args.to_vec()).ok();
+    for (evidence, nested) in member_requirements(db, item, member, subst) {
+        found.evidence.push(evidence);
+        for &(goal, nested_name) in nested {
+            read_projection(db, solve_cx, goal, nested_name, found);
+        }
     }
 }
 

@@ -9554,6 +9554,21 @@ impl Tr for S {
                 &[],
             ),
             (
+                "unused",
+                "pub fn unused<T = <d::S as d::Tr>::Out>() {}\n",
+                &["1:19"],
+            ),
+            (
+                "override",
+                "pub fn f<T = <d::S as d::Tr>::Out>() {}\npub fn g() { f<u8>() }\n",
+                &["1:14"],
+            ),
+            (
+                "unused_other",
+                "pub fn unused<T = <d::S as d::Tr>::Other>() {}\n",
+                &[],
+            ),
+            (
                 "projection_siblings",
                 "pub type X = (<d::S as d::Tr>::Out, <d::S as d::Tr>::Out)\n",
                 &["1:15", "1:37"],
@@ -9583,6 +9598,46 @@ impl Tr for S {}
             "pub type X = <d::S as d::Tr>::Out\n",
             &["1:14"],
         )],
+    );
+}
+
+#[test]
+fn test_cli_check_applies_selected_member_arguments_before_charging() {
+    check_written_trust_sites(
+        r#"use core::marker::{Pinned, Storage}
+pub trait Code { const N: usize }
+pub struct Yes {}
+pub struct No {}
+impl Code for Yes { const N: usize = u::peek() }
+impl Code for No { const N: usize = 1 }
+pub struct D<T, const B: usize> {}
+impl<T: Code> Pinned for D<T, { T::N }> { type Space = Storage }
+pub trait Tr { type Out }
+pub struct W<T> {}
+impl<T: Code> Tr for W<T> { type Out = D<T, 0> }
+"#,
+        &[
+            (
+                "project",
+                "pub type X = <d::W<d::Yes> as d::Tr>::Out\n",
+                &["1:14"],
+            ),
+            ("direct", "pub type X = d::D<d::Yes, 0>\n", &["1:14"]),
+            ("safe", "pub type X = <d::W<d::No> as d::Tr>::Out\n", &[]),
+        ],
+    );
+    check_written_trust_sites(
+        r#"use core::marker::{Pinned, Storage}
+pub struct D<const A: usize, const B: usize> {}
+impl Pinned for D<3, { u::peek() }> { type Space = Storage }
+pub trait Tr { type Out }
+pub struct W<const N: usize> {}
+impl<const N: usize> Tr for W<N> { type Out = D<N, 0> }
+"#,
+        &[
+            ("exact", "pub type X = <d::W<3> as d::Tr>::Out\n", &["1:14"]),
+            ("disjoint", "pub type X = <d::W<2> as d::Tr>::Out\n", &[]),
+        ],
     );
 }
 

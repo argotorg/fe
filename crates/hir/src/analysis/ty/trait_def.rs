@@ -411,10 +411,9 @@ fn instantiate_selected_impl<'db>(
     candidate: Candidate<'db>,
     inst: TraitInstId<'db>,
 ) -> Option<ResolvedImplInstance<'db>> {
-    let selected = candidate.complete_selected(db)?;
     let mut table = UnificationTable::new(db);
-    let instantiated = selected.instantiate(&mut table);
-    bind_selected_arguments(db, selected.implementor(), instantiated, inst, table)
+    let instantiated = candidate.instantiate(&mut table);
+    bind_selected_arguments(db, candidate.implementor(), instantiated, inst, table)
 }
 
 fn instantiate_synthetic<'db>(
@@ -465,10 +464,29 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
 ) -> Selection<ResolvedImplInstance<'db>> {
-    match resolve_trait_impl_instance_query(db, solve_cx, inst) {
+    match resolve_trait_impl_instance_query(db, solve_cx, inst, ImplRead::Complete) {
         ImplSelection::Unique(resolved) => Selection::Unique(resolved),
         ImplSelection::Ambiguous => Selection::Ambiguous(IndexSet::new()),
         ImplSelection::NotFound => Selection::NotFound,
+    }
+}
+
+/// Reading the arguments that selected an associated type does not
+/// require validating every sibling definition in the implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+enum ImplRead {
+    Header,
+    Complete,
+}
+
+pub(crate) fn selected_impl_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    inst: TraitInstId<'db>,
+) -> Option<ResolvedImplInstance<'db>> {
+    match resolve_trait_impl_instance_query(db, solve_cx, inst, ImplRead::Header) {
+        ImplSelection::Unique(resolved) => Some(resolved),
+        _ => None,
     }
 }
 
@@ -486,13 +504,18 @@ fn resolve_trait_impl_instance_query<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
+    read: ImplRead,
 ) -> ImplSelection<'db> {
     let assumptions = solve_cx.assumptions();
     let norm_scope = solve_cx.normalization_scope_for_trait_inst(db, inst);
     let inst = normalize_trait_inst_preserving_validity(db, inst, norm_scope, assumptions);
     match solve_cx.select_impl(db, inst) {
         Selection::Unique(selected) => match selected.candidate(db) {
-            Some(candidate) => instantiate_selected_impl(db, candidate, inst),
+            Some(candidate) => match read {
+                ImplRead::Header => Some(candidate),
+                ImplRead::Complete => candidate.complete_selected(db),
+            }
+            .and_then(|candidate| instantiate_selected_impl(db, candidate, inst)),
             None => instantiate_synthetic(db, selected.id(), inst),
         }
         .map_or(ImplSelection::NotFound, ImplSelection::Unique),
@@ -514,6 +537,7 @@ fn resolve_trait_impl_instance_cycle_initial<'db>(
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _inst: TraitInstId<'db>,
+    _read: ImplRead,
 ) -> ImplSelection<'db> {
     ImplSelection::NotFound
 }
