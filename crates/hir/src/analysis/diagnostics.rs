@@ -4606,6 +4606,18 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 error_code,
             },
 
+            Self::MissingRecvView { primary, ty } => CompleteDiagnostic {
+                severity,
+                message: format!("cannot borrow `{}` in a `recv` pattern", ty.pretty_print(db)),
+                sub_diagnostics: vec![SubDiagnostic {
+                    style: LabelStyle::Primary,
+                    message: "expected a `DecodeView` implementation with a `#[view]` result for this input".into(),
+                    span: primary.resolve(db),
+                }],
+                notes: vec!["remove `ref` to decode an owned value".into()],
+                error_code,
+            },
+
             Self::MarkedBindingWithoutAccess { primary, marker } => {
                 let (marker, fix) = if *marker {
                     ("mut", "write `var` for a mutable value")

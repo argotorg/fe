@@ -1039,14 +1039,27 @@ pub enum InitArgsPlan<'db> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct RuntimeFieldDecoder<'db> {
+    pub decode: RuntimeInstance<'db>,
+    pub advance: Option<RuntimeInstance<'db>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum RuntimeInputPlan<'db> {
     None,
     DecodeHostPayload {
         msg_ty: TyId<'db>,
         host: TargetRootProviderBinding<'db>,
         decode_args_fn: RuntimeInstance<'db>,
+        fields: Box<[RuntimeFieldDecoder<'db>]>,
         projected_fields: Box<[u32]>,
     },
+}
+
+impl RuntimeInputPlan<'_> {
+    pub(crate) fn projects_fields(&self) -> bool {
+        matches!(self, Self::DecodeHostPayload { fields, .. } if !fields.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]

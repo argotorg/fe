@@ -384,6 +384,48 @@ two spans cannot exchange the owners they point into. A projection that
 yields a `mut` view must hold something mutably, a `mut` parameter or
 effect.
 
+## Borrowing message fields
+
+A `recv` arm can borrow a top-level field of a declared `msg` with the
+usual `ref` binding. The message still uses the owned type, so callers
+construct the same message and the ABI is unchanged.
+
+```fe
+use std::abi::{Bytes, sol}
+
+msg Checks {
+    #[selector = sol("verify(uint256,bytes)")]
+    Verify { size: u256, signature: Bytes } -> bool,
+}
+
+pub contract Reader {
+    recv Checks {
+        Verify { size, signature: ref sig } -> bool {
+            sig.len() as u256 == size
+        }
+    }
+}
+```
+
+Write `ref signature` to keep the field's name. A plain binding decodes
+the owned value. The borrowed binding reads the field's **input view**.
+For `Bytes` on the EVM this is `std::abi::CalldataBytesView`, an alias
+for `core::abi::BytesRef<CallData>`. It reads calldata directly. Use
+`len()`, `is_empty()`, `byte_at(i)`, `word_at(i)` or
+`slice(offset: i, len: n)`. A word starting inside the view is zero-padded
+at its end. Call `to_owned()` to copy the bytes for a return or another
+message.
+
+A type opts in by implementing `core::abi::DecodeView<A, I>` alongside
+`Decode<A>`, where `A` is the ABI and `I` is the host's input type.
+Its associated `View` must be a `#[view]` type. The generated receiver
+validates the message head, resolves each dynamic offset and checks room
+for the field's head before calling `decode_view_from_prechecked_head`.
+The implementation must validate the remaining payload and enforce the
+same type-specific rules as owned decoding. The receiver visits fields
+in declaration order, including omitted fields. Handwritten `MsgVariant`
+decoders retain whole-message decoding.
+
 ## Unsafe fields
 
 A field marked `unsafe` holds a value its type's safe methods trust, such as

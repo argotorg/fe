@@ -1,0 +1,37 @@
+use core::abi::DecodeView
+use std::abi::{Bytes, Sol}
+use std::evm::CallData
+
+#[abi]
+pub struct Wrapper { pub item: u256 }
+
+// A read projection alone does not make an ordinary value a view.
+impl DecodeView<Sol, CallData> for Wrapper {
+    type View = CallData
+
+    fn decode_view_from_prechecked_head(
+        _ input: CallData, _ pos: u256, _ input_len: u256,
+    ) -> ref Self::View {
+        ref input
+    }
+}
+
+msg Input {
+    #[selector = 0x01020304]
+    Number { value: u256 },
+    #[selector = 0x01020305]
+    Write { data: Bytes },
+    #[selector = 0x01020306]
+    Escape { data: Bytes } -> Bytes,
+    #[selector = 0x01020307]
+    Plain { item: Wrapper },
+}
+
+pub contract Reader {
+    recv Input {
+        Number { ref value } {}
+        Write { mut data } {}
+        Escape { ref data } -> Bytes { data }
+        Plain { ref item } {}
+    }
+}

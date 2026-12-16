@@ -1218,16 +1218,48 @@ func inline(always) private %decode_field_from_prechecked_head__g3cc8(noalias no
 
     block2:
         v7.i256 = call %impl_trait_CodeArgs__word_at v0 v2;
-        v9.i256 = call %checked_tail v1 v7;
-        v11.i256 = call %decode_from_bounded__g52b8 v0 v9 v3;
-        return v11;
+        br 0.i1 block5 block6;
 
     block3:
         jump block4;
 
     block4:
-        v14.i256 = call %impl_trait_u256__decode_from__gda3b v0 v2;
-        return v14;
+        v10.i256 = call %impl_trait_u256__decode_from__gda3b v0 v2;
+        return v10;
+
+    block5:
+        v13.i256 = add v1 32.i256;
+        v14.i1 = lt v13 v1;
+        br v14 block8 block12;
+
+    block6:
+        jump block7;
+
+    block7:
+        v17.i256 = call %checked_tail v1 v7;
+        v20.i256 = call %decode_from_bounded__g52b8 v0 v17 v3;
+        return v20;
+
+    block8:
+        call %decode_error;
+        unreachable;
+
+    block9:
+        jump block10;
+
+    block10:
+        v23.i256 = add v1 v7;
+        v26.i256 = call %decode_from_prechecked_head__g52b8 v0 v23 v3;
+        return v26;
+
+    block11:
+        v29.i256 = sub v3 v13;
+        v31.i1 = gt v7 v29;
+        br v31 block8 block9;
+
+    block12:
+        v34.i1 = gt v13 v3;
+        br v34 block8 block11;
 }
 
 func inline(always) private %decode_field_from_prechecked_head__g7f14(v0.@layout_1, v1.i256, v2.i256, v3.i256) -> i256 {
@@ -1239,16 +1271,48 @@ func inline(always) private %decode_field_from_prechecked_head__g7f14(v0.@layout
 
     block2:
         v7.i256 = call %impl_trait_CallData__word_at v0 v2;
-        v9.i256 = call %checked_tail v1 v7;
-        v11.i256 = call %decode_from_bounded__g5ccd v0 v9 v3;
-        return v11;
+        br 0.i1 block5 block6;
 
     block3:
         jump block4;
 
     block4:
-        v14.i256 = call %impl_trait_u256__decode_from__gc8cd v0 v2;
-        return v14;
+        v10.i256 = call %impl_trait_u256__decode_from__gc8cd v0 v2;
+        return v10;
+
+    block5:
+        v13.i256 = add v1 32.i256;
+        v14.i1 = lt v13 v1;
+        br v14 block8 block12;
+
+    block6:
+        jump block7;
+
+    block7:
+        v17.i256 = call %checked_tail v1 v7;
+        v20.i256 = call %decode_from_bounded__g5ccd v0 v17 v3;
+        return v20;
+
+    block8:
+        call %decode_error;
+        unreachable;
+
+    block9:
+        jump block10;
+
+    block10:
+        v23.i256 = add v1 v7;
+        v26.i256 = call %decode_from_prechecked_head__g5ccd v0 v23 v3;
+        return v26;
+
+    block11:
+        v29.i256 = sub v3 v13;
+        v31.i1 = gt v7 v29;
+        br v31 block8 block9;
+
+    block12:
+        v34.i1 = gt v13 v3;
+        br v34 block8 block11;
 }
 
 func inline(always) private %decode_field_from_prechecked_head__g6e97(noalias nocapture readonly v0.objref<@layout_1>, v1.i256, v2.i256, v3.i256) -> @layout_0 {
@@ -1260,16 +1324,48 @@ func inline(always) private %decode_field_from_prechecked_head__g6e97(noalias no
 
     block2:
         v7.i256 = call %impl_trait_CodeArgs__word_at v0 v2;
-        v9.i256 = call %checked_tail v1 v7;
-        v11.@layout_0 = call %decode_from_bounded__gc569 v0 v9 v3;
-        return v11;
+        br 0.i1 block5 block6;
 
     block3:
         jump block4;
 
     block4:
-        v14.@layout_0 = call %impl_trait_Address__decode_from__gda3b v0 v2;
-        return v14;
+        v10.@layout_0 = call %impl_trait_Address__decode_from__gda3b v0 v2;
+        return v10;
+
+    block5:
+        v13.i256 = add v1 32.i256;
+        v14.i1 = lt v13 v1;
+        br v14 block8 block12;
+
+    block6:
+        jump block7;
+
+    block7:
+        v17.i256 = call %checked_tail v1 v7;
+        v20.@layout_0 = call %decode_from_bounded__gc569 v0 v17 v3;
+        return v20;
+
+    block8:
+        call %decode_error;
+        unreachable;
+
+    block9:
+        jump block10;
+
+    block10:
+        v23.i256 = add v1 v7;
+        v26.@layout_0 = call %decode_from_prechecked_head__gc569 v0 v23 v3;
+        return v26;
+
+    block11:
+        v29.i256 = sub v3 v13;
+        v31.i1 = gt v7 v29;
+        br v31 block8 block9;
+
+    block12:
+        v34.i1 = gt v13 v3;
+        br v34 block8 block11;
 }
 
 func inline(always) private %decode_field_from_prechecked_head__g877a(v0.@layout_1, v1.i256, v2.i256, v3.i256) -> @layout_0 {
@@ -1281,16 +1377,48 @@ func inline(always) private %decode_field_from_prechecked_head__g877a(v0.@layout
 
     block2:
         v7.i256 = call %impl_trait_CallData__word_at v0 v2;
-        v9.i256 = call %checked_tail v1 v7;
-        v11.@layout_0 = call %decode_from_bounded__g447b v0 v9 v3;
-        return v11;
+        br 0.i1 block5 block6;
 
     block3:
         jump block4;
 
     block4:
-        v14.@layout_0 = call %impl_trait_Address__decode_from__gc8cd v0 v2;
-        return v14;
+        v10.@layout_0 = call %impl_trait_Address__decode_from__gc8cd v0 v2;
+        return v10;
+
+    block5:
+        v13.i256 = add v1 32.i256;
+        v14.i1 = lt v13 v1;
+        br v14 block8 block12;
+
+    block6:
+        jump block7;
+
+    block7:
+        v17.i256 = call %checked_tail v1 v7;
+        v20.@layout_0 = call %decode_from_bounded__g447b v0 v17 v3;
+        return v20;
+
+    block8:
+        call %decode_error;
+        unreachable;
+
+    block9:
+        jump block10;
+
+    block10:
+        v23.i256 = add v1 v7;
+        v26.@layout_0 = call %decode_from_prechecked_head__g447b v0 v23 v3;
+        return v26;
+
+    block11:
+        v29.i256 = sub v3 v13;
+        v31.i1 = gt v7 v29;
+        br v31 block8 block9;
+
+    block12:
+        v34.i1 = gt v13 v3;
+        br v34 block8 block11;
 }
 
 func inline(always) private %impl_trait_Address__decode_from__gda3b(noalias nocapture readonly v0.objref<@layout_1>, v1.i256) -> @layout_0 {
@@ -1710,6 +1838,24 @@ func inline(always) private %decode_from_prechecked_head__g4830(v0.@layout_1, v1
         return v5;
 }
 
+func inline(always) private %decode_from_prechecked_head__gc569(noalias nocapture readonly v0.objref<@layout_1>, v1.i256, v2.i256) -> @layout_0 {
+    block0:
+        jump block1;
+
+    block1:
+        v5.@layout_0 = call %impl_trait_Address__decode_from__gda3b v0 v1;
+        return v5;
+}
+
+func inline(always) private %decode_from_prechecked_head__g5ccd(v0.@layout_1, v1.i256, v2.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v5.i256 = call %impl_trait_u256__decode_from__gc8cd v0 v1;
+        return v5;
+}
+
 func inline(always) private %decode_from_prechecked_head__g7bad(v0.@layout_1, v1.i256, v2.i256) -> @layout_3 {
     block0:
         jump block1;
@@ -1743,6 +1889,24 @@ func inline(always) private %decode_from_prechecked_head__g1a5b(v0.@layout_1, v1
 
     block1:
         v5.@layout_4 = call %impl_trait_TransferFrom__decode_from__g8f43 v0 v1;
+        return v5;
+}
+
+func inline(always) private %decode_from_prechecked_head__g52b8(noalias nocapture readonly v0.objref<@layout_1>, v1.i256, v2.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v5.i256 = call %impl_trait_u256__decode_from__gda3b v0 v1;
+        return v5;
+}
+
+func inline(always) private %decode_from_prechecked_head__g447b(v0.@layout_1, v1.i256, v2.i256) -> @layout_0 {
+    block0:
+        jump block1;
+
+    block1:
+        v5.@layout_0 = call %impl_trait_Address__decode_from__gc8cd v0 v1;
         return v5;
 }
 

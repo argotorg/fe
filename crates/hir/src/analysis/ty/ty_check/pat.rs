@@ -4,12 +4,14 @@ use crate::core::hir_def::{
     BindingMarker, Func, IdentId, IntegerId, ItemKind, LitKind, Partial, Pat, PatId, PathId,
     TupleTypeId, VariantKind, scope_graph::ScopeId,
 };
+use crate::semantic::RecvArmView;
 use crate::span::{DynLazySpan, HirOrigin};
 use either::Either;
 use num_bigint::BigUint;
 
 use super::{
-    BodyOwner, BodyPathSite, ConstRef, RecordLike, TyChecker, env::LocalBinding,
+    BodyOwner, BodyPathSite, ConstRef, RecordLike, TyChecker,
+    env::{LocalBinding, PatBindingMode},
     path::RecordInitChecker,
 };
 use crate::analysis::{
@@ -35,7 +37,7 @@ use crate::analysis::{
         },
         trait_def::TraitInstId,
         trait_resolution::{GoalSatisfiability, TraitSolveCx, is_goal_satisfiable},
-        ty_def::{InvalidCause, Kind, TyFlags, TyId, TyVarSort},
+        ty_def::{BorrowKind, InvalidCause, Kind, TyFlags, TyId, TyVarSort},
         visitor::collect_flags,
     },
 };
@@ -1116,7 +1118,7 @@ impl<'db> TyChecker<'db> {
         };
 
         let analysis = match record_like {
-            Some(record_like) => self.check_record_pat_fields(record_like, pat, actual),
+            Some(record_like) => self.check_record_pat_fields(record_like, pat, actual, None),
             None => {
                 self.check_unknown_record_pat_fields(pat);
                 PatternAnalysisStatus::Invalid
@@ -1132,6 +1134,7 @@ impl<'db> TyChecker<'db> {
     /// the recv block reports.
     pub(super) fn check_recv_arm_pat(
         &mut self,
+        arm: RecvArmView<'db>,
         pat: PatId,
         expected: TyId<'db>,
     ) -> PatCheckResult<'db> {
@@ -1151,7 +1154,7 @@ impl<'db> TyChecker<'db> {
             ),
             Partial::Present(Pat::Record(..)) if record_like.is_record(self.db) => (
                 expected,
-                self.check_record_pat_fields(record_like, pat, expected),
+                self.check_record_pat_fields(record_like, pat, expected, Some(arm)),
             ),
             Partial::Present(Pat::Record(..)) => {
                 self.check_unknown_record_pat_fields(pat);
@@ -1188,6 +1191,7 @@ impl<'db> TyChecker<'db> {
         record_like: RecordLike<'db>,
         pat: PatId,
         semantic_ty: TyId<'db>,
+        recv: Option<RecvArmView<'db>>,
     ) -> PatternAnalysisStatus {
         let Partial::Present(Pat::Record(_, fields)) = pat.data(self.db, self.body()) else {
             unreachable!()
@@ -1232,7 +1236,34 @@ impl<'db> TyChecker<'db> {
                 };
             let field_idx = label.and_then(|label| record_like.record_field_idx(hir_db, label));
 
-            let result = rec_checker.tc.check_pat(field_pat.pat, expected);
+            let binding = field_pat.pat;
+            let result = if let Some(arm) = recv
+                && matches!(
+                    binding.data(hir_db, rec_checker.tc.body()),
+                    Partial::Present(Pat::Path(_, BindingMarker::Ref))
+                )
+                && arm.has_generated_decoder(hir_db)
+                && !expected.has_invalid(hir_db)
+            {
+                let view = arm.field_view_ty(hir_db, expected).unwrap_or_else(|| {
+                    rec_checker.tc.push_diag(BodyDiag::MissingRecvView {
+                        primary: binding.span(rec_checker.tc.body()).into(),
+                        ty: expected,
+                    });
+                    TyId::invalid(hir_db, InvalidCause::Other)
+                });
+                let result = rec_checker.tc.check_pat(binding, view);
+                rec_checker.tc.env.set_pat_binding_mode(
+                    binding,
+                    PatBindingMode::Access {
+                        kind: BorrowKind::Ref,
+                        authority: false,
+                    },
+                );
+                result
+            } else {
+                rec_checker.tc.check_pat(binding, expected)
+            };
             if let Some(field_idx) = field_idx {
                 field_status_by_idx.insert(field_idx, result.analysis);
             }

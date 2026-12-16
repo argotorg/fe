@@ -358,7 +358,8 @@ impl<'a, 'db> Analysis<'a, 'db> {
             let value_id = NValueId::new(index);
             let origin = SemOrigin::Body(body.template_owner);
             let held = if let Some((kind, target)) = value.ty.as_capability(self.db)
-                && param < self.param_count
+                // Receiver fields are entry locals rather than function parameters.
+                && (param < self.param_count || matches!(value.source, Some(LocalBinding::Local { .. })))
             {
                 let mode = match kind {
                     CapabilityKind::Mut => BorrowKind::Mut,

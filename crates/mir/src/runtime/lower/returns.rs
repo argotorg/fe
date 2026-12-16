@@ -41,7 +41,7 @@ use super::{
     },
     interface::{runtime_visible_binding_local, runtime_visible_binding_plans},
     semantic_body::{RuntimeOperand, RuntimeSemanticBody},
-    type_info::{RuntimeTypeEnv, stored_class_for_ty_in_env},
+    type_info::{RuntimeTypeEnv, runtime_zero_sized_transport_ty, stored_class_for_ty_in_env},
 };
 use crate::runtime::synthetic::runtime_synthetic_exit_behavior;
 
@@ -808,8 +808,17 @@ pub(crate) fn static_runtime_return_decision<'db>(
     semantic: SemanticInstance<'db>,
 ) -> StaticRuntimeReturnDecision<'db> {
     let typed_body = semantic.key(db).typed_body(db);
-    if semantic_return_ty(db, semantic) == TyId::unit(db) {
+    let result = semantic_return_ty(db, semantic);
+    if result == TyId::unit(db) {
         return StaticRuntimeReturnDecision::Known(None);
+    }
+    // A zero-sized view still opens a projection session. Erase the
+    // grant before inferring transports from the individual yield sites.
+    if semantic.is_projection(db) && result.as_borrow(db).is_some_and(|(_, ty)| ty.is_view(db)) {
+        let env = RuntimeTypeEnv::for_semantic(db, semantic);
+        if runtime_zero_sized_transport_ty(db, result, env.scope, env.assumptions) {
+            return StaticRuntimeReturnDecision::Known(None);
+        }
     }
     if !typed_body.forwarded_return_sources(db).is_empty() {
         return StaticRuntimeReturnDecision::Dynamic;

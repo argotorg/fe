@@ -1804,7 +1804,11 @@ impl<'db> TyChecker<'db> {
             let (pat_ty, ret_ty) =
                 self.resolve_recv_arm_types(contract, recv_idx, arm_idx, arm, arm_span);
             self.expected = ret_ty;
-            self.check_recv_arm_pat(arm.pat, pat_ty);
+            let view = contract
+                .recv(self.db, recv_idx)
+                .and_then(|recv| recv.arm(self.db, arm_idx))
+                .expect("recv arm exists");
+            self.check_recv_arm_pat(view, arm.pat, pat_ty);
             // A message selects its arm by its variant alone, so the arm's
             // pattern must match every value of that variant.
             if let Some(root) = self.env.pattern_store().root(arm.pat)

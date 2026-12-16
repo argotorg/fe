@@ -1,0 +1,35 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/recv_view.fe
+---
+error[8-0000]: type mismatch
+   ┌─ recv_view.fe:34:40
+   │
+34 │         Escape { ref data } -> Bytes { data }
+   │                                        ^^^^ expected `Bytes`, but `BytesRef<CallData>` is given
+
+error[8-0120]: a `mut` binding needs a place or an access
+   ┌─ recv_view.fe:33:17
+   │
+33 │         Write { mut data } {}
+   │                 ^^^^^^^^ this binds an owned value
+   │
+   = write `var` for a mutable value
+
+error[8-0164]: cannot borrow `u256` in a `recv` pattern
+   ┌─ recv_view.fe:32:18
+   │
+32 │         Number { ref value } {}
+   │                  ^^^^^^^^^ expected a `DecodeView` implementation with a `#[view]` result for this input
+   │
+   = remove `ref` to decode an owned value
+
+error[8-0164]: cannot borrow `Wrapper` in a `recv` pattern
+   ┌─ recv_view.fe:35:17
+   │
+35 │         Plain { ref item } {}
+   │                 ^^^^^^^^ expected a `DecodeView` implementation with a `#[view]` result for this input
+   │
+   = remove `ref` to decode an owned value
