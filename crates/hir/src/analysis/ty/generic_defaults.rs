@@ -494,16 +494,17 @@ impl<'db> GenericParamTypeSet<'db> {
                     diagnostic_owner: None,
                 },
             )?;
-            if from_default
-                && let Some(lowering_cx) = application.lowering_cx()
-                && arg.flags(db).intersects(
-                    TyFlags::HAS_PARAM
-                        | TyFlags::HAS_VAR
-                        | TyFlags::HAS_PROJECTION
-                        | TyFlags::HAS_FAMILY,
-                )
-            {
-                lowering_cx.record_formed_types(|terms| terms.push(arg));
+            if from_default && let Some(lowering_cx) = application.lowering_cx() {
+                lowering_cx.record_formed_types(|terms| {
+                    if arg.flags(db).intersects(
+                        TyFlags::HAS_PARAM
+                            | TyFlags::HAS_VAR
+                            | TyFlags::HAS_PROJECTION
+                            | TyFlags::HAS_FAMILY,
+                    ) {
+                        terms.push(arg);
+                    }
+                });
             }
             args.push(arg);
         }

@@ -3701,7 +3701,6 @@ mod m {
 }
 
 #[test]
-#[test]
 fn formed_open_family_receivers_check_structural_bounds() {
     let prelude = "\
 trait Bar {}
