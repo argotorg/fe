@@ -17,7 +17,7 @@ use crate::analysis::{
         fold::TyFoldable,
         instantiate_trait_self,
         trait_def::TraitInstId,
-        trait_lower::{lower_impl_trait, lower_trait_ref, lower_trait_ref_with_minter},
+        trait_lower::{lower_trait_ref, lower_trait_ref_with_minter},
         trait_resolution::PredicateListId,
         ty_def::{TyBase, TyData, TyId, TyVarSort},
         ty_lower::{collect_generic_params, lower_hir_ty, lower_hir_ty_with_minter},
@@ -206,7 +206,9 @@ pub(crate) fn collect_func_decl_constraint_pairs<'db>(
         Some(ItemKind::Impl(impl_)) => decl_constraint_pairs(db, impl_.into()),
 
         Some(ItemKind::ImplTrait(impl_trait)) => {
-            if lower_impl_trait(db, impl_trait).is_none() {
+            // Only the checked trait reference determines whether the parent's
+            // bounds apply. Completing unrelated associated types can run CTFE.
+            if impl_trait.trait_inst_result(db).is_err() {
                 return decl_constraint_pairs(db, hir_func.into()).clone();
             }
             decl_constraint_pairs(db, impl_trait.into())
