@@ -29,8 +29,7 @@ use crate::{
             adt_def::AdtRef,
             canonical::Canonical,
             const_ty::{
-                ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId,
-                type_constants_evidence, written_body_closed_parts_evidence,
+                ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, type_constants_evidence,
             },
             corelib::resolve_core_trait,
             fold::{TyFoldable, TyFolder},
@@ -44,7 +43,7 @@ use crate::{
                 complete_selected_impl,
             },
             trait_resolution::constraint::collect_candidate_constraints,
-            ty_check::where_predicate_bodies,
+            ty_check::{candidate_written_terms, where_predicate_bodies},
             ty_def::{PrimTy, TyBase, TyData, TyId},
             unify::{UnificationStore, UnificationTableBase},
             visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_sem_const, walk_ty},
@@ -950,15 +949,23 @@ fn charge_predicates<'db>(
         CandidateOrigin::Trait(i) => i.into(),
         CandidateOrigin::Inherent(i) => i.into(),
     };
+    let predicates = collect_candidate_constraints(db, owner).instantiate_identity();
+    for term in candidate_written_terms(db, owner.into(), predicates) {
+        used.union(db, type_constants_evidence(db, term, substitution));
+    }
     for body in where_predicate_bodies(db, owner.into()) {
+        let term = ConstTyId::from_body(db, body, Some(TyId::bool(db)), None);
         used.union(
             db,
-            written_body_closed_parts_evidence(db, body, TyId::bool(db)),
+            type_constants_evidence(db, TyId::const_ty(db, term), substitution),
         );
     }
-    let predicates = collect_candidate_constraints(db, owner).instantiate_identity();
     for &predicate in predicates.list(db) {
-        for &arg in predicate.args(db) {
+        for &arg in predicate
+            .args(db)
+            .iter()
+            .chain(predicate.assoc_type_bindings(db).values())
+        {
             used.union(db, type_constants_evidence(db, arg, substitution));
         }
         let (goal, generic) = if generic {

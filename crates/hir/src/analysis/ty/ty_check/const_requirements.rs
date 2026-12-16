@@ -3263,6 +3263,104 @@ pub(super) fn written_type_const_args<'db>(
     finder.found
 }
 
+/// Recover computations erased by expansion of an alias in an admitted
+/// implementation. The ordinary written-type query eagerly checks members
+/// and defaults too. Here resolve only header paths, with bodies deferred,
+/// under the same assumptions as the candidate constraints.
+pub(crate) fn candidate_written_terms<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    assumptions: PredicateListId<'db>,
+) -> Vec<TyId<'db>> {
+    use crate::visitor::{
+        Visitor, VisitorCtxt,
+        prelude::{LazyBodySpan, LazyGenericParamSpan, LazyItemSpan, LazyTySpan},
+        walk_item, walk_type,
+    };
+    struct Header<'db> {
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+        terms: Vec<TyId<'db>>,
+        member: bool,
+    }
+    impl<'db> Visitor<'db> for Header<'db> {
+        // Methods, member types and constant values belong to their own uses.
+        fn visit_item(&mut self, _: &mut VisitorCtxt<'db, LazyItemSpan<'db>>, _: ItemKind<'db>) {}
+        fn visit_body(&mut self, _: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, _: Body<'db>) {}
+        fn enter_member(&mut self, _: ItemMember) {
+            self.member = true;
+        }
+        fn exit_member(&mut self) {
+            self.member = false;
+        }
+
+        fn visit_generic_param(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyGenericParamSpan<'db>>,
+            param: &GenericParam<'db>,
+        ) {
+            if let GenericParam::Type(param) = param
+                && let Some(span) = ctxt.span()
+            {
+                let mut bounds =
+                    VisitorCtxt::new(self.db, ctxt.scope(), span.into_type_param().bounds());
+                self.visit_type_bound_list(&mut bounds, &param.bounds);
+            }
+        }
+
+        fn visit_ty(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+            ty: crate::hir_def::TypeId<'db>,
+        ) {
+            if self.member {
+                return;
+            }
+            let db = self.db;
+            if let crate::hir_def::TypeKind::Path(Partial::Present(path)) = ty.data(db)
+                && std::iter::successors(Some(*path), |p| p.parent(db))
+                    .any(|p| !p.generic_args(db).is_empty(db))
+            {
+                let (_, resolutions, _, _) = lower_hir_ty_with_resolutions(
+                    db,
+                    ty,
+                    ctxt.scope(),
+                    self.assumptions,
+                    TypePosition::Type,
+                    ConstBodyLowering::Deferred,
+                );
+                // Read explicit bodies with the type given by the written
+                // position, even if argument completion failed. Non-body
+                // arguments (including named constants and nested types)
+                // survive in the alias application before expansion.
+                for (body, expected) in segment_const_args(db, *path, &resolutions) {
+                    let term = ConstTyId::from_body(db, body, Some(expected), None);
+                    self.terms.push(TyId::const_ty(db, term));
+                }
+                for (segment, res) in resolutions {
+                    if let PathRes::TyAlias(_, _, Some(args)) = res {
+                        let written = segment.generic_args(db).data(db);
+                        for (i, arg) in args.into_iter().enumerate() {
+                            if !matches!(written.get(i), Some(GenericArg::Const(_))) {
+                                self.terms.push(arg);
+                            }
+                        }
+                    }
+                }
+            }
+            walk_type(self, ctxt, ty);
+        }
+    }
+    let mut header = Header {
+        db,
+        assumptions,
+        terms: Vec::new(),
+        member: false,
+    };
+    walk_item(&mut header, &mut VisitorCtxt::with_item(db, item), item);
+    header.terms
+}
+
 /// The anonymous constants passed to the segments of a trait reference's
 /// path, such as `{ n }` in `Tr<{ n }>`, each with the type of the parameter
 /// it is passed to (`segment_const_args`).

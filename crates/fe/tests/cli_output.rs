@@ -9521,6 +9521,62 @@ pub fn f<T>() where Wrap<T>: A {}
             &[],
         ),
         (
+            "predicate_disjoint",
+            "d",
+            r#"pub struct Wrap<T> {}
+pub struct Other<T> {}
+pub trait A {}
+pub trait B { type Out }
+impl<T> A for Wrap<T> where T: B<Out = [u8; { u::peek() }]> {}
+"#,
+            r#"use d::{Other, A}
+pub fn f<T>() where Other<T>: A {}
+"#,
+            &[],
+        ),
+        (
+            "predicate_deny",
+            "d",
+            r#"pub struct Wrap<T> {}
+pub struct Other<T> {}
+pub trait A {}
+pub trait B { type Out }
+impl<T> A for Wrap<T> where T: B<Out = [u8; { u::peek() }]> {}
+"#,
+            r#"use d::{Wrap, A}
+pub fn f<T>() where Wrap<T>: A {}
+"#,
+            &["src/lib.fe:2:21"],
+        ),
+        (
+            "erase_disjoint",
+            "d",
+            r#"pub struct S<T> {}
+pub trait Tr<T, const N: usize> {}
+type Erase<const N: usize> = u8
+const fn four() -> usize { 4 }
+impl<T> Tr<Erase<{ u::peek() }>, { four() }> for S<T> {}
+"#,
+            r#"use d::{S, Tr}
+pub fn f<T>() where S<T>: Tr<u16, 3> {}
+"#,
+            &[],
+        ),
+        (
+            "erase_deny",
+            "d",
+            r#"pub struct S<T> {}
+pub trait Tr<T, const N: usize> {}
+type Erase<const N: usize> = u8
+const fn four() -> usize { 4 }
+impl<T> Tr<Erase<{ u::peek() }>, { four() }> for S<T> {}
+"#,
+            r#"use d::{S, Tr}
+pub fn f<T>() where S<T>: Tr<u8, 3> {}
+"#,
+            &["src/lib.fe:2:21"],
+        ),
+        (
             "s1_where_goal",
             "e",
             r#"pub struct W<const N: usize> {}
@@ -9985,6 +10041,8 @@ impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
                 ("boolean_computed_control", false) => Some("d"),
                 ("boolean_generic_deny", false) => Some("d"),
                 ("unbound_successor", false) => Some("d"),
+                ("predicate_deny", false) => Some("d"),
+                ("erase_deny", false) => Some("d"),
                 ("s1_where_goal", false) => Some("e"),
                 ("p1a_method", false) => Some("d1"),
                 ("p5_overcharge", false) => Some("lanes"),
