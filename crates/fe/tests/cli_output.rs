@@ -13422,3 +13422,70 @@ pub trait Pair<A, B = <S as Project>::Out> {}",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_compares_default_proofs_in_declaration_coordinates() {
+    let helper = "pub trait Inner<const N: usize> {}
+pub struct S {}
+pub struct Safe {}
+impl Inner<{ u::peek() }> for S {}
+pub struct Bounded<T: Inner<4>> {}
+pub trait Project { type Out }
+impl Project for S { type Out = Bounded<S> }
+impl Project for Safe { type Out = u8 }
+pub struct W<const N: usize> {}
+pub trait Gate { type Out }
+impl Gate for W<3> { type Out = u8 }
+impl Gate for W<{ u::peek() }> { type Out = u16 }
+pub const N: usize = 3
+pub const fn index() -> usize { u::peek() - 1 }";
+    let qualified = |arg: &str| {
+        format!(
+            "pub trait Local<A = <d::W<{arg}> as d::Gate>::Out> {{ type X }}
+pub struct S {{}}
+impl Local<u8> for S {{ type X = u8 }}
+pub type Result = <S as Local>::X"
+        )
+    };
+    check_written_trust_sites(
+        helper,
+        &[
+            (
+                "projected_adt",
+                "pub trait Local<A = <d::S as d::Project>::Out> {}
+pub fn f<T: Local>() {}
+pub fn g<T: Local>() {}",
+                &["1:21"],
+            ),
+            (
+                "changed_adt",
+                "pub trait Local<X: d::Project, A = <X as d::Project>::Out> {}
+pub fn f<T: Local<d::S>>() {}
+pub fn g<T: Local<d::Safe>>() {}",
+                &["2:13"],
+            ),
+            (
+                "mixed",
+                "pub trait Local<X: d::Project, A = (<d::S as d::Project>::Out, X)> {}
+pub fn f<T: Local<d::S>>() {}
+pub fn g<T: Local<d::Safe>>() {}",
+                &["1:37"],
+            ),
+            ("literal", &qualified("3"), &["1:21"]),
+            ("named", &qualified("d::N"), &["1:21"]),
+            (
+                "independent",
+                &qualified("{ d::index() }"),
+                &["1:1", "1:21"],
+            ),
+            (
+                "changed_path",
+                "pub trait Local<T: d::Gate, A = <T as d::Gate>::Out> { type X }
+pub struct S {}
+impl Local<d::W<3>, u8> for S { type X = u8 }
+pub type Result = <S as Local<d::W<3>>>::X",
+                &["3:6", "4:19"],
+            ),
+        ],
+    );
+}

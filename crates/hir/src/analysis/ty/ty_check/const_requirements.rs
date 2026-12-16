@@ -2034,6 +2034,25 @@ fn collect_alias_trust_goals<'db>(
     }
 }
 
+/// A local default already owns the comparison its declaration made.
+/// Compare the goal after substitution and keep the named member read
+/// separate, since it can still reveal additional requirements.
+pub(crate) fn default_owns_projection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin: crate::Ingot<'db>,
+    goal: TraitInstId<'db>,
+    name: Option<ProjectionName<'db>>,
+) -> bool {
+    let Some((owner, index)) = name.and_then(|p| p.source) else {
+        return false;
+    };
+    owner.scope().ingot(db) == origin
+        && default_written_requirements(db, owner, index)
+            .0
+            .iter()
+            .any(|&(original, _)| original == goal)
+}
+
 /// What the written default of the type parameter `param_idx` of `owner`
 /// requires and evaluates, as written (in terms of the owner's parameters):
 /// the trait goals that reliance proves (bounds, projections and an alias's)
@@ -3046,7 +3065,9 @@ fn written_requirement_evidence_query<'db>(
         });
         let goals = projected
             .iter()
-            .map(|&(goal, _)| goal)
+            .filter_map(|&(goal, name)| {
+                (!default_owns_projection(db, origin(), goal, name)).then_some(goal)
+            })
             .chain(written.requirements.bounds.iter().copied().map(apply))
             .chain(bounds)
             .filter(|&goal| charged.insert(goal))

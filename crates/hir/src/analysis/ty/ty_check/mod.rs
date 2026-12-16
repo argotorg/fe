@@ -4,10 +4,10 @@ use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
 pub(crate) use const_requirements::{
     Members, WrittenConst, WrittenSource, candidate_written_terms,
-    check_declared_type_requirements, declared_requirement_evidence, default_written_requirements,
-    is_candidate_header_body, member_requirements, written_const_span, written_consts_in,
-    written_projection_sites, written_type_bounds, written_type_consts, written_type_projected,
-    written_type_trust_goals,
+    check_declared_type_requirements, declared_requirement_evidence, default_owns_projection,
+    default_written_requirements, is_candidate_header_body, member_requirements,
+    written_const_span, written_consts_in, written_projection_sites, written_type_bounds,
+    written_type_consts, written_type_projected, written_type_trust_goals,
 };
 mod contract;
 mod effect_env;
@@ -1682,7 +1682,20 @@ impl<'db> TraitRequirements<'db> {
                 && let Ok(Some(GenericDefault::Type(template))) =
                     generic_default(db, inst.def(db).into(), index)
             {
-                let original: FxHashSet<_> = adt_goals(template.instantiate_identity()).collect();
+                // Compare the proofs of the normalized declaration, including
+                // ADTs supplied by a projection, in its own parameter scope.
+                let declared = template.instantiate_identity();
+                let declared = if declared.has_projection(db) {
+                    normalize_ty(
+                        db,
+                        declared,
+                        inst.def(db).scope(),
+                        PredicateListId::empty_list(db),
+                    )
+                } else {
+                    declared
+                };
+                let original: FxHashSet<_> = adt_goals(declared).collect();
                 self.goals.extend(goals.filter(|g| !original.contains(g)));
             } else {
                 self.goals.extend(goals);

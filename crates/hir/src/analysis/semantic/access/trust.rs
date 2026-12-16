@@ -69,9 +69,10 @@ use crate::{
                 BodyOwner, ConstRef, Members, TypedBody, WrittenConst, WrittenSource,
                 body_requirement_evidence, contract_slot_bodies, declaration_const_evaluations,
                 declaration_evaluation_evidence, declaration_goals, declared_requirement_evidence,
-                default_written_requirements, func_declared_bounds, generic_default_evaluations,
-                infer_body, is_candidate_header_body, member_requirements, msg_variant_hir_impl,
-                recv_arm_resolution, where_predicate_bodies, written_const_span, written_consts_in,
+                default_owns_projection, default_written_requirements, func_declared_bounds,
+                generic_default_evaluations, infer_body, is_candidate_header_body,
+                member_requirements, msg_variant_hir_impl, recv_arm_resolution,
+                where_predicate_bodies, written_const_span, written_consts_in,
                 written_projection_sites, written_trait_defaults, written_type_consts,
                 written_type_projected, written_type_trust_goals,
             },
@@ -808,13 +809,7 @@ pub(super) fn declaration_judged<'db>(
             }
             if !site.projections.is_empty() {
                 for &(goal, name) in &site.projections {
-                    if let Some((owner, index)) = name.source
-                        && owner.scope().ingot(db) == origin_ingot
-                        && default_written_requirements(db, owner, index)
-                            .0
-                            .iter()
-                            .any(|&(original, _)| original == goal)
-                    {
+                    if default_owns_projection(db, origin_ingot, goal, Some(name)) {
                         continue;
                     }
                     used.union(
@@ -1793,6 +1788,14 @@ fn written_sources<'db>(
         // bindings. Reopening the declaration here would check its entire
         // header again with identity arguments, including sibling predicates.
         BodyOwner::AnonConstBody { body, .. } => body.scope().parent_item(db).filter(|item| {
+            // A default is judged with its trait. Retain the constant body
+            // itself above without charging the enclosing header again.
+            if let Some(owner @ GenericParamOwner::Trait(_)) = param_owner
+                && crate::analysis::ty::generic_defaults::default_param_of_body(db, owner, body)
+                    .is_some()
+            {
+                return false;
+            }
             !matches!(GenericParamOwner::from_item_opt(*item),
                 Some(owner @ (GenericParamOwner::ImplTrait(_) | GenericParamOwner::Impl(_)))
                     if is_candidate_header_body(db, owner, body))
