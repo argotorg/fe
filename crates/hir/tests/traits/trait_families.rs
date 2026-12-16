@@ -892,6 +892,10 @@ type ByteOf<P: * -> Constraint> = u8
                 "type ScopeFixed<const K: usize> = Three\n        while i < N + ScopeFixed<{STEP}>::END - 3",
             ),
         ),
+        (
+            "const N: usize",
+            loop_.replace("i += 1", "i += bump<String<{ if true { 1 } else { N } }>>()"),
+        ),
     ];
     let mut wrong = Vec::new();
     for (formals, computation) in closed_cases {
@@ -921,6 +925,10 @@ type ByteOf<P: * -> Constraint> = u8
                 "while i < N",
                 "type ScopeFixed<const K: usize> = Three\n        while i < N + ScopeFixed<{M}>::END - 3",
             ),
+        ),
+        (
+            open,
+            loop_.replace("i += 1", "i += bump<String<{ if true { 1 } else { M } }>>()"),
         ),
     ] {
         assert!(check(formals, "", &computation, alias).is_empty());

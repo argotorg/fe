@@ -1103,7 +1103,7 @@ impl<'db> TyId<'db> {
     }
 
     pub fn app(db: &'db dyn HirAnalysisDb, lhs: Self, rhs: Self) -> TyId<'db> {
-        Self::app_reporting(db, lhs, rhs, |_| {})
+        Self::app_reporting(db, lhs, rhs, |_| {}, |_, _| {})
     }
 
     fn app_reporting(
@@ -1111,6 +1111,7 @@ impl<'db> TyId<'db> {
         lhs: Self,
         rhs: Self,
         mut report: impl FnMut(&InvalidCause<'db>),
+        mut observe: impl FnMut(TyId<'db>, Option<TyId<'db>>),
     ) -> TyId<'db> {
         let mut invalid = |cause| {
             report(&cause);
@@ -1122,6 +1123,7 @@ impl<'db> TyId<'db> {
                 given: rhs,
             });
         };
+        observe(rhs, applicable_ty.const_ty);
 
         let rhs = rhs
             .check_argument_const(
@@ -1286,13 +1288,23 @@ impl<'db> TyId<'db> {
 
     pub(crate) fn foldl_reporting(
         db: &'db dyn HirAnalysisDb,
+        base: Self,
+        args: &[Self],
+        report: impl FnMut(usize, &InvalidCause<'db>),
+    ) -> Self {
+        Self::foldl_reporting_operands(db, base, args, report, |_, _| {})
+    }
+
+    pub(crate) fn foldl_reporting_operands(
+        db: &'db dyn HirAnalysisDb,
         mut base: Self,
         args: &[Self],
         mut report: impl FnMut(usize, &InvalidCause<'db>),
+        mut observe: impl FnMut(TyId<'db>, Option<TyId<'db>>),
     ) -> Self {
         for (i, arg) in args.iter().enumerate() {
             if base.applicable_ty(db).is_some() {
-                base = Self::app_reporting(db, base, *arg, |cause| report(i, cause));
+                base = Self::app_reporting(db, base, *arg, |cause| report(i, cause), &mut observe);
             } else {
                 let cause = InvalidCause::TooManyGenericArgs {
                     expected: i,

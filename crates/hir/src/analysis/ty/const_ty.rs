@@ -188,6 +188,10 @@ impl<'db> LoweringContext<'db> {
         self
     }
 
+    pub(crate) fn records_const_dependencies(&self) -> bool {
+        self.const_dependencies.is_some()
+    }
+
     pub(crate) fn record_const_dependencies(&self, record: impl FnOnce(&mut Vec<TyId<'db>>)) {
         if let Some(dependencies) = &self.const_dependencies {
             record(&mut dependencies.borrow_mut());

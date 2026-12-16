@@ -1822,6 +1822,7 @@ struct AssociatedTypeCandidate<'db> {
     normalized: TyId<'db>,
     nameable: bool,
     faults: Vec<SegmentApplicationFault<'db>>,
+    operands: Vec<(TyId<'db>, Option<TyId<'db>>)>,
 }
 
 #[inline(never)]
@@ -2176,11 +2177,17 @@ fn resolve_type_member<'db>(
         let seg_args =
             lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
         let mut faults = Vec::new();
-        let assoc_ty = TyId::foldl_reporting(db, assoc_ty, &seg_args, |index, cause| {
-            if reports.is_some() {
-                faults.push((index, cause.clone()));
-            }
-        });
+        let assoc_ty = TyId::foldl_reporting_operands(
+            db,
+            assoc_ty,
+            &seg_args,
+            |index, cause| {
+                if reports.is_some() {
+                    faults.push((index, cause.clone()));
+                }
+            },
+            |arg, expected| lowering_cx.record_const_operand(db, arg, expected),
+        );
         if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
             assoc_ty.data(db)
         {
@@ -2240,6 +2247,7 @@ fn resolve_type_member<'db>(
         lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
     let evidence = assoc_ty_candidate_evidence(db, ty, assumptions);
     let mut dedup: IndexMap<TyId<'db>, AssociatedTypeCandidate<'db>> = IndexMap::new();
+    let record_operands = lowering_cx.records_const_dependencies();
     for (inst, ty_candidate) in assoc_tys.iter().copied() {
         // A concrete type's associated shape is its projection, as
         // `<T as Tr>::Step`'s is, which its mode applies to; the
@@ -2254,6 +2262,7 @@ fn resolve_type_member<'db>(
             _ => ty_candidate,
         };
         let mut faults = Vec::new();
+        let mut operands = Vec::new();
         let mut report = |index, cause: &InvalidCause<'db>| {
             if reports.is_some() {
                 faults.push(SegmentApplicationFault {
@@ -2266,7 +2275,17 @@ fn resolve_type_member<'db>(
         let applied = match assoc_at_mode_arg(db, ty_candidate, path, &mut report) {
             Some(res) => res?,
             None if seg_args.is_empty() => ty_candidate,
-            None => TyId::foldl_reporting(db, ty_candidate, &seg_args, &mut report),
+            None => TyId::foldl_reporting_operands(
+                db,
+                ty_candidate,
+                &seg_args,
+                &mut report,
+                |arg, expected| {
+                    if record_operands {
+                        operands.push((arg, expected));
+                    }
+                },
+            ),
         };
         if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
             applied.data(db)
@@ -2301,6 +2320,7 @@ fn resolve_type_member<'db>(
             normalized: norm,
             nameable: false,
             faults,
+            operands,
         };
         if assoc_trait_nameable.is_some() {
             let needs_check = dedup.get(&norm).is_none_or(|existing| !existing.nameable);
@@ -2331,6 +2351,9 @@ fn resolve_type_member<'db>(
             }
             if let Some(reports) = reports {
                 reports.applications.borrow_mut().extend(candidate.faults);
+            }
+            for (arg, expected) in candidate.operands {
+                lowering_cx.record_const_operand(db, arg, expected);
             }
             Ok(PathRes::Ty(candidate.applied))
         }
@@ -3156,7 +3179,13 @@ fn resolve_name_res_reporting<'db>(
     report: impl Fn(Option<usize>, &InvalidCause<'db>),
 ) -> PathResolutionResult<'db, PathRes<'db>> {
     let apply = |ty, args: &[TyId<'db>]| {
-        TyId::foldl_reporting(db, ty, args, |index, cause| report(Some(index), cause))
+        TyId::foldl_reporting_operands(
+            db,
+            ty,
+            args,
+            |index, cause| report(Some(index), cause),
+            |arg, expected| lowering_cx.record_const_operand(db, arg, expected),
+        )
     };
     // Lowered only by the resolutions that apply them: lowering arguments that
     // are then rejected or ignored repeats the whole nested lowering whenever a

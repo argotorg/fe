@@ -993,6 +993,11 @@ mod tests {
                 "let _: ByteOf<trait FixedN<{M}>> = 0",
                 &[0, 1][..],
             ),
+            (
+                "const M: usize = 4",
+                "let _: String<{ if true { 1 } else { M } }> = \"x\"",
+                &[0, 1][..],
+            ),
             ("STEP = u8", "let _: Byte<STEP> = 0", &[0][..]),
         ] {
             let mut db = HirAnalysisTestDb::default();
