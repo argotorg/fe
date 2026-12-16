@@ -3701,6 +3701,7 @@ mod m {
 }
 
 #[test]
+#[test]
 fn formed_open_family_receivers_check_structural_bounds() {
     let prelude = "\
 trait Bar {}
@@ -3712,15 +3713,14 @@ struct Fam<P: * -> Constraint> {}
 struct Ticket<F: * -> Constraint, A> {}
 type Branch<P: * -> * -> Constraint> = Ticket<P<Bad>, Fam<P<Good>>>
 type Valid<P: * -> * -> Constraint> = Ticket<P<Good>, Fam<P<Good>>>
-trait Provider { type Family: * -> * -> Constraint }
+trait Provider { type Argument }
 struct Source {}
-impl Provider for Source { type Family = trait Foo }
+impl Provider for Source { type Argument = Fam<trait Foo<Good>> }
 impl<F: * -> Constraint, A> Ticket<F, A> { fn consume(_ x: A) -> u8 { 7 } }
 ";
     let cases: &[(&str, &[&str])] = &[
-        ("type BadType = Branch<trait Foo>", &["6-0003"]),
         (
-            "fn bad(_ x: Fam<trait Foo<Good>>) -> u8 { Branch<trait Foo>::consume(x) }",
+            "type BadType = Ticket<trait Foo<Bad>, Fam<trait Foo<Good>>>",
             &["6-0003"],
         ),
         (
@@ -3728,15 +3728,19 @@ impl<F: * -> Constraint, A> Ticket<F, A> { fn consume(_ x: A) -> u8 { 7 } }
             &["6-0003"],
         ),
         (
-            "fn bad(_ x: Fam<trait Foo<Good>>) -> u8 { Branch<<Source as Provider>::Family>::consume(x) }",
+            "fn bad(_ x: <Source as Provider>::Argument) -> u8 { Branch::consume(x) }",
             &["6-0003"],
+        ),
+        (
+            "type ValidType = Ticket<trait Foo<Good>, Fam<trait Foo<Good>>>",
+            &[],
         ),
         (
             "fn good(_ x: Fam<trait Foo<Good>>) -> u8 { Valid::consume(x) }",
             &[],
         ),
         (
-            "fn good(_ x: Fam<trait Foo<Good>>) -> u8 { Valid<<Source as Provider>::Family>::consume(x) }",
+            "fn good(_ x: <Source as Provider>::Argument) -> u8 { Valid::consume(x) }",
             &[],
         ),
     ];
@@ -3744,6 +3748,84 @@ impl<F: * -> Constraint, A> Ticket<F, A> { fn consume(_ x: A) -> u8 { 7 } }
     for &(declaration, expected) in cases {
         let source = format!("{prelude}{declaration}\n");
         let actual = primary_span_texts("formed_open_receivers.fe", &source);
+        if actual
+            .iter()
+            .map(|(code, _)| code.as_str())
+            .collect::<Vec<_>>()
+            != expected
+        {
+            unexpected.push((declaration, actual));
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+#[test]
+fn formed_family_types_in_callable_defaults_are_checked_at_the_call() {
+    let prelude = "\
+trait Bar {}
+struct NoBar {}
+struct HasBar {}
+impl Bar for HasBar {}
+trait Foo<T: Bar = Self> {}
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+type DropArg<P: * -> Constraint, A = App<P, NoBar>> = u8
+fn accept<P: * -> Constraint, T = App<P, NoBar>>() {}
+fn inferred<P: * -> Constraint, T = App<P, NoBar>>(_ x: Fam<P>) {}
+fn erased<P: * -> Constraint, T = DropArg<P>>() {}
+struct Target {}
+impl Target {
+    fn static_call<P: * -> Constraint, T = App<P, NoBar>>() {}
+    fn method_call<P: * -> Constraint, T = DropArg<P>>(self, _ x: Fam<P>) {}
+}
+trait Invoke {
+    fn invoke<P: * -> Constraint, T = App<P, NoBar>>(self) {}
+}
+impl Invoke for Target {}
+";
+    let cases: &[(&str, &[&str])] = &[
+        ("fn bad() { accept<trait Foo>() }", &["6-0003"]),
+        (
+            "fn bad() { accept<trait Foo, App<trait Foo, NoBar>>() }",
+            &["6-0003"],
+        ),
+        ("fn bad(_ x: Fam<trait Foo>) { inferred(x) }", &["6-0003"]),
+        ("fn bad() { erased<trait Foo>() }", &["6-0003"]),
+        ("fn bad() { Target::static_call<trait Foo>() }", &["6-0003"]),
+        (
+            "fn bad(_ x: Fam<trait Foo>) { Target {}.method_call<trait Foo>(x) }",
+            &["6-0003"],
+        ),
+        (
+            "fn bad(_ x: Fam<trait Foo>) { Target {}.method_call(x) }",
+            &["6-0003"],
+        ),
+        (
+            "fn bad() { <Target as Invoke>::invoke<trait Foo>(Target {}) }",
+            &["6-0003"],
+        ),
+        ("fn good() { accept<trait Foo, u8>() }", &[]),
+        ("fn good(_ x: Fam<trait Foo<HasBar>>) { inferred(x) }", &[]),
+        ("fn good() { erased<trait Foo<HasBar>>() }", &[]),
+        (
+            "fn good() { Target::static_call<trait Foo<HasBar>>() }",
+            &[],
+        ),
+        (
+            "fn good(_ x: Fam<trait Foo<HasBar>>) { Target {}.method_call(x) }",
+            &[],
+        ),
+        (
+            "fn good() { <Target as Invoke>::invoke<trait Foo<HasBar>>(Target {}) }",
+            &[],
+        ),
+    ];
+    let mut unexpected = Vec::new();
+    for &(declaration, expected) in cases {
+        let source = format!("{prelude}{declaration}\n");
+        let actual = primary_span_texts("formed_callable_defaults.fe", &source);
         if actual
             .iter()
             .map(|(code, _)| code.as_str())

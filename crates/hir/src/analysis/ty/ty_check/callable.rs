@@ -12,8 +12,8 @@ use crate::{
 use salsa::SalsaValue;
 
 use super::{
-    BodyOwner, EffectParamSite, ExprProp, LocalBinding, TraitObligationOutcome, TyChecker,
-    ValuePathRef,
+    BodyOwner, BodyPathSite, EffectParamSite, ExprProp, LocalBinding, TraitObligationOutcome,
+    TyChecker, ValuePathRef,
     env::{ClosureExpectation, func_declared_bounds, func_signature},
 };
 use crate::analysis::{
@@ -55,7 +55,7 @@ pub(super) enum CallGenericArgUnifyError<'db> {
 #[derive(Clone, Copy)]
 pub(super) enum CallGenericArgPhase {
     Probe,
-    Check,
+    Check(ExprId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -282,7 +282,10 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
     mut unify_arg: impl FnMut(&mut TyChecker<'db>, usize, TyId<'db>, &mut TyId<'db>) -> bool,
 ) -> Result<(), CallGenericArgUnifyError<'db>> {
     let db = tc.db;
-    let lowering_cx = LoweringContext::new();
+    let lowering_cx = match phase {
+        CallGenericArgPhase::Probe => LoweringContext::new(),
+        CallGenericArgPhase::Check(_) => LoweringContext::new().recording_formed_types(),
+    };
     let offset = callable.callable_def.offset_to_explicit_params_position(db);
     let explicit_arg_count = callable.generic_args.len() - offset;
     let given = args.data(db);
@@ -322,18 +325,24 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
                         CallGenericArgPhase::Probe => {
                             DefaultApplication::StructuralMetadata(&lowering_cx)
                         }
-                        CallGenericArgPhase::Check => {
+                        CallGenericArgPhase::Check(_) => {
                             DefaultApplication::CheckedMetadata(&lowering_cx)
                         }
                     },
                 )
-                .map_err(CallGenericArgUnifyError::InvalidArgument)?
+                .map_err(CallGenericArgUnifyError::InvalidArgument)
         }
         CallableDef::VariantCtor(_) | CallableDef::StructCtor(_) => {
             provided.extend_from_slice(&inferred[given_count..]);
-            provided
+            Ok(provided)
         }
     };
+    if let CallGenericArgPhase::Check(expr) = phase {
+        let site = BodyPathSite::Expr(tc.body(), expr);
+        tc.env
+            .register_path_formed_types(site, lowering_cx.take_formed_types());
+    }
+    let completed_args = completed_args?;
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
 
     for (idx, (completed, current)) in completed_args
@@ -735,6 +744,7 @@ impl<'db> Callable<'db> {
     pub(super) fn unify_generic_args(
         &mut self,
         tc: &mut TyChecker<'db>,
+        expr: ExprId,
         args: GenericArgListId<'db>,
         span: LazyGenericArgListSpan<'db>,
     ) -> bool {
@@ -742,7 +752,7 @@ impl<'db> Callable<'db> {
             self,
             tc,
             args,
-            CallGenericArgPhase::Check,
+            CallGenericArgPhase::Check(expr),
             |tc, idx, given, current| {
                 *current = tc.equate_ty(given, *current, span.clone().arg(idx).into());
                 true

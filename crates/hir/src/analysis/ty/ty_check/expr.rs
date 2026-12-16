@@ -4396,7 +4396,8 @@ impl<'db> TyChecker<'db> {
             }
         };
 
-        if !callable.unify_generic_args(self, *generic_args, call_span.clone().generic_args()) {
+        if !callable.unify_generic_args(self, expr, *generic_args, call_span.clone().generic_args())
+        {
             return ExprProp::invalid(self.db);
         }
 
@@ -4560,7 +4561,7 @@ impl<'db> TyChecker<'db> {
         let generic_args_span = path_span.clone().segment(idx).generic_args();
         let lowering_cx = LoweringContext::new().recording_formed_types();
         let unify_generic_args = |tc: &mut Self, callable: &mut Callable<'db>| {
-            callable.unify_generic_args(tc, generic_args, generic_args_span.clone())
+            callable.unify_generic_args(tc, expr, generic_args, generic_args_span.clone())
         };
 
         let res = if path.is_bare_ident(self.db) {

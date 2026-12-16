@@ -3135,7 +3135,12 @@ impl<'db> TyChecker<'db> {
             call_span.into_call_expr().args()
         } else {
             let call_span = call_span.into_method_call_expr();
-            if !callable.unify_generic_args(self, generic_args, call_span.clone().generic_args()) {
+            if !callable.unify_generic_args(
+                self,
+                expr,
+                generic_args,
+                call_span.clone().generic_args(),
+            ) {
                 return;
             }
             call_span.args()

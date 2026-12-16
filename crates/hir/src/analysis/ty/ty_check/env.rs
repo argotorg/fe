@@ -762,6 +762,14 @@ impl<'db> TyCheckEnv<'db> {
         );
         self.path_bounds
             .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
+        self.register_path_formed_types(site_node, formed_types);
+    }
+
+    pub(super) fn register_path_formed_types(
+        &mut self,
+        site_node: BodyPathSite<'db>,
+        formed_types: Vec<TyId<'db>>,
+    ) {
         if !formed_types.is_empty() {
             let scope = self.scope();
             self.path_formed_types
