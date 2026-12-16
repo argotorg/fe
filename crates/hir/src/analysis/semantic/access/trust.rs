@@ -50,7 +50,8 @@ use crate::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
             assoc_const::ConstLookupKind,
             const_ty::{
-                ConstTyData, ConstTyId, closed_parts_evidence, written_body_closed_parts_evidence,
+                ConstTyData, ConstTyId, RecordedTerm, closed_parts_evidence,
+                written_body_closed_parts_evidence,
             },
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             msg_variant_item_abi_evidence,
@@ -70,10 +71,11 @@ use crate::{
                 BodyOwner, ConstRef, Members, TypedBody, WrittenConst, body_requirement_evidence,
                 contract_slot_bodies, declaration_const_evaluations,
                 declaration_evaluation_evidence, declared_requirement_evidence,
-                func_declared_bounds, infer_body, msg_variant_hir_impl, recv_arm_resolution,
-                where_predicate_bodies, written_const_span, written_consts_in,
-                written_predicate_goals, written_trait_defaults, written_type_consts,
-                written_type_projected, written_type_trust_goals,
+                func_declared_bounds, generic_default_evaluations, infer_body,
+                msg_variant_hir_impl, recv_arm_resolution, where_predicate_bodies,
+                written_const_span, written_consts_in, written_predicate_goals,
+                written_trait_defaults, written_type_consts, written_type_projected,
+                written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -377,21 +379,27 @@ fn lowering_entries<'db>(
         .into_iter()
         .chain(reads.consts)
     {
-        let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
-            continue;
-        };
-        let evidence = written_const_evidence(db, *const_ty, &written);
+        let evidence = written_const_evidence(db, &written);
         if !evidence.is_empty() {
             // The package that wrote it judges a closed constant of its own
             // declaration where it is declared.
-            let declared_in = written.source.map(|source| DeclaredIn {
-                ingot: source.item.top_mod(db).ingot(db),
-                judged_with: JudgedWith::WrittenConst {
-                    item: source.item,
-                    const_ty: source.const_ty,
-                    expected: source.expected,
-                },
-            });
+            let declared_in = written
+                .source
+                .map(|source| DeclaredIn {
+                    ingot: source.item.top_mod(db).ingot(db),
+                    judged_with: JudgedWith::WrittenConst {
+                        item: source.item,
+                        const_ty: source.const_ty,
+                        expected: source.expected,
+                    },
+                })
+                .or_else(|| match written.term {
+                    RecordedTerm::AppliedType { owner, index } => Some(DeclaredIn {
+                        ingot: ItemKind::from(owner).top_mod(db).ingot(db),
+                        judged_with: JudgedWith::TypeDefault { owner, index },
+                    }),
+                    _ => None,
+                });
             found.push((origin, evidence, declared_in));
         }
     }
@@ -489,9 +497,14 @@ fn instance_lowering_evidence_cycle_initial<'db>(
 /// failed one has run what it ran: all of it counts.
 pub(super) fn written_const_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
-    const_ty: ConstTyId<'db>,
     written: &WrittenConst<'db>,
 ) -> PackageEvidence<'db> {
+    let RecordedTerm::Constant(ty) = written.term else {
+        return written.applied;
+    };
+    let &TyData::ConstTy(const_ty) = ty.data(db) else {
+        return written.applied;
+    };
     // A constant written as an array length or a generic argument has no type
     // of its own; its position gives it one.
     let ty = const_ty.ty(db);
@@ -542,6 +555,10 @@ pub(crate) enum JudgedWith<'db> {
     Never,
     /// The check of this item (`declaration_judged`).
     Item(ItemKind<'db>),
+    TypeDefault {
+        owner: GenericParamOwner<'db>,
+        index: usize,
+    },
     /// The declaration's written constant, uninstantiated, judged with the
     /// item when `declaration_judges_written_types` says its check does.
     WrittenConst {
@@ -578,6 +595,9 @@ impl<'db> DeclaredIn<'db> {
         let item = match self.judged_with {
             JudgedWith::Never => return None,
             JudgedWith::Item(item) => item,
+            JudgedWith::TypeDefault { owner, index } => {
+                return Some(type_default_judgment(db, owner, index));
+            }
             JudgedWith::WrittenConst { item, .. } => {
                 if !declaration_judges_written_types(item) {
                     return None;
@@ -590,6 +610,35 @@ impl<'db> DeclaredIn<'db> {
             judged.union(db, evidence);
         }
         Some(judged.finish(db))
+    }
+}
+
+// Only this parameter's own declaration can cover a local type default.
+// Its body checks do not ask for the defining item's bounds again.
+fn type_default_judgment<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: usize,
+) -> PackageEvidence<'db> {
+    let mut judged = EvidenceBuilder::default();
+    for evaluation in generic_default_evaluations(db, owner, index) {
+        judged.union(db, declaration_evaluation_evidence(db, evaluation));
+    }
+    judged.finish(db)
+}
+
+fn subtract_local_type_default<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root: Ingot<'db>,
+    term: RecordedTerm<'db>,
+    evidence: PackageEvidence<'db>,
+) -> PackageEvidence<'db> {
+    if let RecordedTerm::AppliedType { owner, index } = term
+        && ItemKind::from(owner).top_mod(db).ingot(db) == root
+    {
+        evidence.without_authors(db, type_default_judgment(db, owner, index))
+    } else {
+        evidence
     }
 }
 
@@ -633,7 +682,8 @@ pub(super) fn declaration_judged<'db>(
     // it. The package answers for what comparing them evaluates, at the bound.
     let origin_ingot = item.top_mod(db).ingot(db);
     if !graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
-        written_trait_defaults(db, item, |span, (_, _, source, mut evidence)| {
+        written_trait_defaults(db, item, |span, (term, _, source, mut evidence)| {
+            evidence = subtract_local_type_default(db, origin_ingot, term, evidence);
             // A local default can already have run at its declaration. Subtract
             // only that body's judgment, without asking for the item's bounds
             // again (the declaration can itself refer to this trait).
@@ -686,10 +736,12 @@ pub(super) fn declaration_judged<'db>(
             written_proofs_evidence(db, item),
         ));
         for written in written_type_consts(db, item) {
-            let TyData::ConstTy(const_ty) = written.const_ty.data(db) else {
-                continue;
-            };
-            let evidence = written_const_evidence(db, *const_ty, &written);
+            let evidence = subtract_local_type_default(
+                db,
+                origin_ingot,
+                written.term,
+                written_const_evidence(db, &written),
+            );
             found.push((
                 written.where_predicate.map_or(
                     SemanticDiagnosticSpan::Item(item),
@@ -1291,9 +1343,7 @@ fn selection_declaration_evidence<'db>(
         Some(GenericParamOwner::ImplTrait(implementation)),
         args,
     ) {
-        if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
-            used.union(db, written_const_evidence(db, *const_ty, &written));
-        }
+        used.union(db, written_const_evidence(db, &written));
     }
     used.union(db, impl_bound_evidence(db, implementation));
     used.finish(db)
@@ -1323,9 +1373,7 @@ fn impl_bound_evidence<'db>(
         Some(GenericParamOwner::Trait(hir_trait)),
         declared.args(db),
     ) {
-        if let TyData::ConstTy(const_ty) = written.const_ty.data(db) {
-            used.union(db, written_const_evidence(db, *const_ty, &written));
-        }
+        used.union(db, written_const_evidence(db, &written));
     }
     for (item, members) in [
         (ItemKind::ImplTrait(implementation), Members::Header),

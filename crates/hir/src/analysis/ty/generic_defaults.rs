@@ -7,7 +7,7 @@ use super::{
     binder::Binder,
     const_ty::{
         ConstBodyLowering, ConstCanonEnv, ConstCanonMode, ConstCaptureEnv, ConstTyId,
-        LoweringContext, UnevaluatedConstPolicy, canonicalize_ty_for_mode,
+        LoweringContext, RecordedTerm, UnevaluatedConstPolicy, canonicalize_ty_for_mode,
     },
     diagnostics::{TyDiagCollection, TyLowerDiag},
     shape::Shape,
@@ -419,11 +419,9 @@ fn carry_default_requirements<'db>(
         }
     }
     for written in consts {
-        if let Some(written) = written.substituted(db, subst)
-            && let TyData::ConstTy(const_ty) = written.const_ty.data(db)
-        {
+        if let Some(written) = written.substituted(db, subst) {
             lowering_cx.record_const_with_evidence((
-                *const_ty,
+                written.term,
                 written.expected,
                 written.source,
                 written.applied,
@@ -493,22 +491,28 @@ impl<'db> GenericParamTypeSet<'db> {
             // evaluated where the use is, as the parameter's type says, so it
             // is a written constant of the use. An overridden default is never
             // instantiated, so never recorded.
+            let evaluate =
+                application.evaluates() || (!from_default && !arg.preserves_const_arg_metadata(db));
             let mut recorded = None;
             if let Some(lowering_cx) = application.lowering_cx()
-                && let TyData::ConstTy(const_ty) = arg.data(db)
+                && matches!(arg.data(db), TyData::ConstTy(_))
             {
                 // A default that the use applies belongs to the declaration
                 // that wrote it where that declaration evaluates it itself.
                 let source = from_default
                     .then(|| const_default_source(db, owner, index))
                     .flatten();
-                if from_default
+                // An alias can erase an argument while a default's written
+                // type is lowered. Keep the check's own evidence before
+                // expanding the alias, even when no constant survives.
+                if (from_default
                     && matches!(owner, GenericParamOwner::Trait(_))
-                    && lowering_cx.captures_trait_defaults()
+                    && lowering_cx.captures_trait_defaults())
+                    || (evaluate && lowering_cx.captures_arguments())
                 {
-                    recorded = Some((lowering_cx, *const_ty, source));
+                    recorded = Some((lowering_cx, source));
                 } else {
-                    lowering_cx.record_const(*const_ty, expected, source);
+                    lowering_cx.record_const(arg, expected, source);
                 }
             }
             // An omitted argument takes the default, which brings what the
@@ -521,16 +525,19 @@ impl<'db> GenericParamTypeSet<'db> {
             // Explicit eager const arguments must have the same identity
             // here as after TyId::app; later defaults capture this prefix.
             // Deferred metadata and omitted defaults stay unevaluated.
-            let evaluate =
-                application.evaluates() || (!from_default && !arg.preserves_const_arg_metadata(db));
             // Both resolutions of a trait reference can run defaults, first
             // with formal Self and then with its actual subject. Preserve
             // what each ran even if checking the argument fails.
             let mut sink = recorded.map(|_| EvidenceSink::for_query());
             let checked =
                 check_argument(db, arg, formal.kind(db), expected, evaluate, sink.as_mut());
-            if let (Some((cx, ct, source)), Some(sink)) = (recorded, sink) {
-                cx.record_const_with_evidence((ct, expected, source, sink.finish(db)));
+            if let (Some((cx, source)), Some(sink)) = (recorded, sink) {
+                cx.record_const_with_evidence((
+                    RecordedTerm::Constant(arg),
+                    expected,
+                    source,
+                    sink.finish(db),
+                ));
             }
             let arg = checked.map_err(|cause| GenericArgError {
                 index: source_param_idx,
@@ -602,7 +609,7 @@ fn default_arg<'db>(
     })?;
     Ok(default.map(|default| match default {
         GenericDefault::Type(template) => {
-            instantiate_type_default(db, owner, *template, subst, application)
+            instantiate_type_default(db, owner, index, *template, subst, application)
         }
         GenericDefault::Const { value, expected } => {
             instantiate_const_default(db, owner, index, *value, *expected, subst, application)
@@ -613,6 +620,7 @@ fn default_arg<'db>(
 fn instantiate_type_default<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
     template: Binder<'db, TyId<'db>>,
     subst: &CompleteSubst<'db>,
     application: DefaultApplication<'_, 'db>,
@@ -620,15 +628,36 @@ fn instantiate_type_default<'db>(
     let applied = template
         .instantiate_subst(db, subst)
         .unwrap_or_else(|error| panic!("invalid default template for {owner:?}: {error:?}"));
-    if matches!(application, DefaultApplication::Evaluate(_)) {
-        // TODO(S7): thread to the result of this query
-        canonicalize_ty_for_mode(
+    if let DefaultApplication::Evaluate(cx) = application {
+        let record = cx.captures_trait_defaults() || cx.captures_arguments();
+        let mut sink = if record {
+            EvidenceSink::for_query()
+        } else {
+            EvidenceSink::escape(Escape::Unthreaded)
+        };
+        let canonical = canonicalize_ty_for_mode(
             db,
             applied,
             ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None),
             ConstCanonMode::Identity,
-            &mut EvidenceSink::escape(Escape::Unthreaded),
-        )
+            &mut sink,
+        );
+        if !record {
+            return canonical;
+        }
+        let evidence = sink.finish(db);
+        if !evidence.is_empty() {
+            cx.record_const_with_evidence((
+                RecordedTerm::AppliedType {
+                    owner,
+                    index: index.0,
+                },
+                None,
+                None,
+                evidence,
+            ));
+        }
+        canonical
     } else {
         applied
     }

@@ -11088,6 +11088,19 @@ fn test_cli_check_judges_applied_trait_defaults_at_each_written_reference() {
 pub trait Fixed<const N: usize = { u::peek() }> {}
 pub trait Add<const K: usize, const N: usize = { K + u::peek() }> {}
 pub trait Bad<const K: usize, const N: usize = { u::peek() / K }> {}
+pub trait Typed<T = [u8; u::peek()]> {}
+pub trait Shift<const K: usize, T = [u8; K + u::peek()]> {}
+pub type Len<const K: usize> = [u8; K + u::peek()]
+pub trait Via<const K: usize, T = Len<K>> {}
+pub type Forget<const N: usize> = u8
+pub trait Erased<T = Forget<{ u::peek() }>> {}
+pub struct VecN<const N: usize> {}
+pub trait Wrapped<T = VecN<{ u::peek() }>> {}
+pub struct Inner<const N: usize = { u::peek() }> {}
+pub trait Nested<T = Inner> {}
+pub trait BadType<const K: usize, T = [u8; u::peek() / K]> {}
+pub trait WithOut<T = [u8; u::peek()]> { type Out }
+impl WithOut<[u8; 4]> for S { type Out = u8 }
 pub trait Has { const N: usize }
 pub trait Read<const N: usize = { Self::N }>: Has {
     type Out
@@ -11105,6 +11118,48 @@ impl Read<4> for S {
     let mut failures = Vec::new();
     for (name, src, places, ordinary) in [
         ("bound", "fn f<X: helper::Fixed>() {}", &["1:9"][..], None),
+        ("typed", "fn f<X: helper::Typed>() {}", &["1:9"], None),
+        ("shift", "fn f<X: helper::Shift<2>>() {}", &["1:9"], None),
+        ("via", "fn f<X: helper::Via<2>>() {}", &["1:9"], None),
+        ("erased", "fn f<X: helper::Erased>() {}", &["1:9"], None),
+        ("wrapped", "fn f<X: helper::Wrapped>() {}", &["1:9"], None),
+        ("nested", "fn f<X: helper::Nested>() {}", &["1:9"], None),
+        (
+            "typed_override",
+            "fn f<X: helper::Typed<[u8; 4]>>() {}",
+            &[],
+            None,
+        ),
+        (
+            "erased_override",
+            "fn f<X: helper::Erased<u8>>() {}",
+            &[],
+            None,
+        ),
+        (
+            "typed_explicit",
+            "fn f<X: helper::Typed<[u8; helper::value()]>>() {}",
+            &["1:23"],
+            None,
+        ),
+        (
+            "typed_qualified",
+            "type Result = <helper::S as helper::WithOut>::Out",
+            &["1:1"],
+            None,
+        ),
+        (
+            "typed_local",
+            "trait Own<T = [u8; helper::value()]> {}\nfn f<X: Own>() {}\nfn g<X: Own>() {}",
+            &["1:1"],
+            None,
+        ),
+        (
+            "typed_failed",
+            "fn f<X: helper::BadType<0>>() {}",
+            &[],
+            Some("3-0073"),
+        ),
         (
             "qualified_pattern",
             "fn f(v: usize) -> usize { match v {\n <helper::S as helper::Read>::V => 1\n _ => 0\n} }",

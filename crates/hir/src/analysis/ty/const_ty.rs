@@ -122,10 +122,21 @@ pub(crate) enum ConstBodyLowering {
     Deferred,
 }
 
-/// A constant written in a type, its expected type, its declaration and
-/// evidence already obtained while applying an omitted trait argument.
+/// An applied type default has already run, even if normalization erased
+/// every constant from its result. Only a constant can need further folding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum RecordedTerm<'db> {
+    Constant(TyId<'db>),
+    AppliedType {
+        owner: GenericParamOwner<'db>,
+        index: usize,
+    },
+    SubstitutionFailed,
+}
+
+/// A term, its expected type, its declaration and evidence already obtained.
 pub(crate) type RecordedConst<'db> = (
-    ConstTyId<'db>,
+    RecordedTerm<'db>,
     Option<TyId<'db>>,
     Option<crate::analysis::ty::ty_check::WrittenSource<'db>>,
     PackageEvidence<'db>,
@@ -225,6 +236,10 @@ impl<'db> LoweringContext<'db> {
         self.only_trait_defaults && !self.recording_paused.get()
     }
 
+    pub(super) fn captures_arguments(&self) -> bool {
+        self.consts.is_some() && !self.only_trait_defaults && !self.recording_paused.get()
+    }
+
     /// Called by path resolution for each segment it resolves.
     pub(crate) fn record_resolution(&self, path: PathId<'db>, res: &PathRes<'db>) {
         if let Some(resolutions) = &self.resolutions
@@ -260,11 +275,16 @@ impl<'db> LoweringContext<'db> {
     /// type of its own, and evaluating it needs one.
     pub(crate) fn record_const(
         &self,
-        const_ty: ConstTyId<'db>,
+        const_ty: TyId<'db>,
         expected: Option<TyId<'db>>,
         source: Option<crate::analysis::ty::ty_check::WrittenSource<'db>>,
     ) {
-        self.record_const_with_evidence((const_ty, expected, source, PackageEvidence::default()));
+        self.record_const_with_evidence((
+            RecordedTerm::Constant(const_ty),
+            expected,
+            source,
+            PackageEvidence::default(),
+        ));
     }
 
     /// Forward a qualified trait's applied default through surrounding
