@@ -9532,6 +9532,63 @@ impl Tr for S {
 }
 
 #[test]
+fn test_cli_check_borrowed_recv_field_reaches_its_decode_view_body() {
+    check_written_trust_sites(
+        r#"use core::abi::DecodeView
+use std::abi::Sol
+use std::evm::CallData
+#[abi]
+pub struct Pair { pub left: bool, pub right: u256 }
+#[view]
+pub struct PairView { pub word: u256 }
+impl DecodeView<Sol, CallData> for Pair {
+    type View = PairView
+    fn decode_view_from_prechecked_head(
+        _ input: CallData,
+        _ pos: u256,
+        _ input_len: u256,
+    ) -> ref Self::View {
+        let pair = PairView { word: u::peek() as u256 }
+        ref pair
+    }
+}
+"#,
+        &[
+            (
+                "borrowed",
+                r#"use d::Pair
+msg Pairs {
+    #[selector = 0x12345678]
+    Read { pair: Pair } -> u256,
+}
+pub contract Reader {
+    recv Pairs {
+        Read { ref pair } -> u256 { pair.word }
+    }
+}
+"#,
+                &["8:35"],
+            ),
+            (
+                "owned",
+                r#"use d::Pair
+msg Pairs {
+    #[selector = 0x12345678]
+    Read { pair: Pair } -> u256,
+}
+pub contract Reader {
+    recv Pairs {
+        Read { pair } -> u256 { pair.right }
+    }
+}
+"#,
+                &[],
+            ),
+        ],
+    );
+}
+
+#[test]
 fn test_cli_check_possible_pins_freshen_generic_arguments() {
     let temp = tempdir().unwrap();
     let root = temp.path();
