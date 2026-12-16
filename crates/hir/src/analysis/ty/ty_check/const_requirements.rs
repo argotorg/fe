@@ -3555,12 +3555,23 @@ pub(crate) fn candidate_written_terms<'db>(
     let mut terms = Vec::new();
     let mut defaults = EvidenceSink::for_query();
     let mut retain = |records: Vec<RecordedConst<'db>>, terms: &mut Vec<TyId<'db>>| {
-        for (term, _, source, applied) in records {
+        for (term, expected, source, applied) in records {
             defaults.union(db, applied);
             if source.is_some()
                 && let RecordedTerm::Constant(ty) = term
             {
-                terms.push(ty);
+                // An anonymous argument erased by an alias has no type
+                // outside its position. Keep the capture that completion
+                // already instantiated with the preceding arguments.
+                let term = match (ty.data(db), expected) {
+                    (TyData::ConstTy(ct), Some(expected))
+                        if matches!(ct.data(db), ConstTyData::UnEvaluated { ty: None, .. }) =>
+                    {
+                        TyId::const_ty(db, ct.with_ty(db, expected))
+                    }
+                    _ => ty,
+                };
+                terms.push(term);
             }
         }
     };
