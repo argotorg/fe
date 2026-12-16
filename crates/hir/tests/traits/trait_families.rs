@@ -3836,3 +3836,98 @@ impl Invoke for Target {}
     }
     assert!(unexpected.is_empty(), "{unexpected:#?}");
 }
+
+#[test]
+fn qualified_trait_path_checks_erased_default_types() {
+    let prelude = "\
+trait Bar {}
+struct NoBar {}
+struct HasBar {}
+impl Bar for HasBar {}
+trait Foo<T: Bar = Self> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+type DropArg<P: * -> Constraint, A = App<P, NoBar>> = u8
+trait Bound<P: * -> Constraint, A = DropArg<P>> { type Out }
+struct S {}
+impl Bound<trait Foo, u8> for S { type Out = u8 }
+trait Value<P: * -> Constraint, A = DropArg<P>> { const V: u8 }
+impl Value<trait Foo, u8> for S { const V: u8 = 7 }
+struct Good {}
+impl Bound<trait Foo<HasBar>, u8> for Good { type Out = u8 }
+";
+    let cases: &[(&str, &[&str])] = &[
+        ("type Bad = DropArg<trait Foo>", &["6-0003"]),
+        ("type Bad = <S as Bound<trait Foo>>::Out", &["6-0003"]),
+        ("type GoodType = <S as Bound<trait Foo, u8>>::Out", &[]),
+        (
+            "type GoodType = <Good as Bound<trait Foo<HasBar>>>::Out",
+            &[],
+        ),
+        ("fn bad() -> u8 { <S as Value<trait Foo>>::V }", &["6-0003"]),
+        ("fn good() -> u8 { <S as Value<trait Foo, u8>>::V }", &[]),
+        ("type Bad = <S as Bound<Missing>>::Out", &["2-0002"]),
+    ];
+    let mut unexpected = Vec::new();
+    for &(declaration, expected) in cases {
+        let source = format!("{prelude}{declaration}\n");
+        let actual = primary_span_texts("qualified_trait_erased_defaults.fe", &source);
+        if actual
+            .iter()
+            .map(|(code, _)| code.as_str())
+            .collect::<Vec<_>>()
+            != expected
+        {
+            unexpected.push((declaration, actual));
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+#[test]
+fn trait_path_default_types_use_the_inferred_self() {
+    let prelude = "\
+trait Bar {}
+struct Good {}
+impl Bar for Good {}
+struct Bad {}
+trait Foo<T: Bar = Self> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+type DropArg<P: * -> Constraint, S, A = App<P, S>> = u8
+trait Run<P: * -> Constraint, A = App<P, Self>> { fn run(_ x: Self) }
+impl Run<trait Foo> for Good { fn run(_ x: Self) {} }
+trait Erased<P: * -> Constraint, A = DropArg<P, Self>> { fn run(_ x: Self) }
+impl Erased<trait Foo, u8> for Good { fn run(_ x: Self) {} }
+impl Erased<trait Foo, u8> for Bad { fn run(_ x: Self) {} }
+";
+    let cases: &[(&str, &[&str])] = &[
+        ("fn good() { Run<trait Foo>::run(Good {}) }", &[]),
+        ("fn good() { <Good as Run<trait Foo>>::run(Good {}) }", &[]),
+        (
+            "fn good() { Run<trait Foo, App<trait Foo, Good>>::run(Good {}) }",
+            &[],
+        ),
+        ("fn good() { Erased<trait Foo>::run(Good {}) }", &[]),
+        ("fn bad() { Erased<trait Foo>::run(Bad {}) }", &["6-0003"]),
+        (
+            "fn bad() { <Bad as Erased<trait Foo>>::run(Bad {}) }",
+            &["6-0003"],
+        ),
+        ("fn good() { Erased<trait Foo, u8>::run(Bad {}) }", &[]),
+    ];
+    let mut unexpected = Vec::new();
+    for &(declaration, expected) in cases {
+        let source = format!("{prelude}{declaration}\n");
+        let actual = primary_span_texts("trait_default_inferred_self.fe", &source);
+        if actual
+            .iter()
+            .map(|(code, _)| code.as_str())
+            .collect::<Vec<_>>()
+            != expected
+        {
+            unexpected.push((declaration, actual));
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}

@@ -129,6 +129,8 @@ fn constraint_before_a_newline_names_a_trait() {
 #[test]
 fn trait_family_callable_shapes_accept_only_fn_and_fn_mut() {
     for source in [
+        "fn f() { accept<trait Fn(u8) -> u16>() }",
+        "fn f() { accept<<T as Trait<trait FnMut(u8) -> u16>>::Out>() }",
         "struct Fam<P: * -> Constraint> {}\nfn f(_ x: Fam<trait Fn(u8) -> u8>) {}",
         "struct Fam<P: * -> Constraint> {}\nfn f(_ x: Fam<trait FnMut(u8) -> u8>) {}",
     ] {

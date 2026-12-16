@@ -11,6 +11,33 @@ pub const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/highlights.scm");
 #[cfg(test)]
 mod tests {
     #[test]
+    fn callable_family_arguments_in_expression_paths() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let mut failures = Vec::new();
+        for (source, expected_node) in [
+            (
+                "fn f() { accept<trait Fn(u8) -> u16>() }",
+                "trait_family_type",
+            ),
+            (
+                "fn f() { accept<<T as Trait<trait FnMut(u8) -> u16>>::Out>() }",
+                "trait_family_type",
+            ),
+            ("fn f(a: u8, b: u8) { let n = a < b }", "binary_expression"),
+            ("fn f(a: u8, b: u8) { let n = a << b }", "binary_expression"),
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            let parsed = root.to_sexp();
+            if root.has_error() || !parsed.contains(expected_node) {
+                failures.push((source, parsed));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
     fn test_can_load_grammar() {
         let mut parser = tree_sitter::Parser::new();
         parser
