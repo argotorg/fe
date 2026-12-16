@@ -30,8 +30,8 @@ use super::{
         },
     },
     ty_def::{
-        ArgumentFailureOrigin, FamilyCon, InvalidCause, Kind, TyBase, TyData, TyFlags, TyId,
-        TyParam,
+        ArgumentFailureOrigin, FamilyCon, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags,
+        TyId, TyParam,
     },
     visitor::TyVisitor,
 };
@@ -2286,7 +2286,7 @@ const fn helper() -> usize {{
         for _ in 0..depth {
             let payload = TypeId::new(&db, TypeKind::Mode(TypeMode::Ref, Partial::Present(nested)));
             let binding = GenericArg::AssocType(AssocTypeGenericArg {
-                name: Partial::Present(IdentId::new(&db, "Step".into())),
+                name: Partial::Present(IdentId::new(&db, "Step")),
                 mode: Some(TypeMode::Ref),
                 ty: Partial::Present(payload),
             });
