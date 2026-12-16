@@ -459,6 +459,31 @@ fn spine_admits<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'
     }
 }
 
+/// Walk paired applications in constructor-first order. Alias expansion can
+/// share both children, so expand each pair at most once per comparison.
+/// A leaf is a position where at least one side is no longer an application.
+fn all_application_leaves<'db>(
+    db: &'db dyn HirAnalysisDb,
+    left: TyId<'db>,
+    right: TyId<'db>,
+    mut visit: impl FnMut(TyId<'db>, TyId<'db>) -> bool,
+) -> bool {
+    let mut pending = smallvec1::SmallVec::<[_; 8]>::new();
+    let mut seen = FxHashSet::default();
+    pending.push((left, right));
+    while let Some((a, b)) = pending.pop() {
+        if let (TyData::TyApp(f, x), TyData::TyApp(g, y)) = (a.data(db), b.data(db)) {
+            if seen.insert((a, b)) {
+                pending.push((*x, *y));
+                pending.push((*f, *g));
+            }
+        } else if !visit(a, b) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether `header`, a type written in an implementation, can unify with `goal`
 /// as far as shape tells. Overlap compares two open headers (`None`).
 /// Otherwise only the listed parameters in the goal are holes.
@@ -471,38 +496,36 @@ pub(crate) fn shape_admits<'db>(
     if header.has_invalid(db) || goal.has_invalid(db) {
         return true;
     }
-    match (header.data(db), goal.data(db)) {
-        (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
-            shape_admits(db, *header_abs, *goal_abs, holes)
-                && shape_admits(db, *header_arg, *goal_arg, holes)
-        }
-        (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
-            header == goal
-        }
-        // Two literal constants unify only when they are the same value; any
-        // other constant (computed, a parameter, a variable) is a hole.
-        (TyData::ConstTy(header_const), TyData::ConstTy(goal_const)) => {
-            match (
-                header_const.literal_scalar(db),
-                goal_const.literal_scalar(db),
-            ) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
+    all_application_leaves(db, header, goal, |header, goal| {
+        match (header.data(db), goal.data(db)) {
+            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
+                header == goal
             }
+            // Two literal constants unify only when they are the same value; any
+            // other constant (computed, a parameter, a variable) is a hole.
+            (TyData::ConstTy(header_const), TyData::ConstTy(goal_const)) => {
+                match (
+                    header_const.literal_scalar(db),
+                    goal_const.literal_scalar(db),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+            }
+            // A concrete header cannot unify with a rigid type parameter of the
+            // goal, except shape evaluations whose reduction can yield a parameter
+            // or variable, and the `Self` of an implementation.
+            (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
+                if holes.is_some_and(|holes| !holes.contains(&goal))
+                    && !is_shape_eval_head(db, header)
+                    && (!param.is_trait_self()
+                        || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
+            {
+                false
+            }
+            _ => true,
         }
-        // A concrete header cannot unify with a rigid type parameter of the
-        // goal, except shape evaluations whose reduction can yield a parameter
-        // or variable, and the `Self` of an implementation.
-        (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
-            if holes.is_some_and(|holes| !holes.contains(&goal))
-                && !is_shape_eval_head(db, header)
-                && (!param.is_trait_self()
-                    || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
-        {
-            false
-        }
-        _ => true,
-    }
+    })
 }
 
 // Candidates and their charge --------------------------------------------------
@@ -1076,15 +1099,15 @@ fn same_binding<'db>(db: &'db dyn HirAnalysisDb, a: TyId<'db>, b: TyId<'db>) -> 
     if a == b {
         return true;
     }
-    match (a.data(db), b.data(db)) {
-        (TyData::TyApp(f, x), TyData::TyApp(g, y)) => {
-            same_binding(db, *f, *g) && same_binding(db, *x, *y)
-        }
-        (TyData::ConstTy(x), TyData::ConstTy(y)) => {
-            matches!((x.literal_scalar(db), y.literal_scalar(db)), (Some(a), Some(b)) if a == b)
-        }
-        _ => false,
-    }
+    all_application_leaves(db, a, b, |a, b| {
+        a == b
+            || match (a.data(db), b.data(db)) {
+                (TyData::ConstTy(x), TyData::ConstTy(y)) => {
+                    matches!((x.literal_scalar(db), y.literal_scalar(db)), (Some(a), Some(b)) if a == b)
+                }
+                _ => false,
+            }
+    })
 }
 
 fn bind<'db>(
@@ -1096,27 +1119,25 @@ fn bind<'db>(
     if goal.has_invalid(db) || header.has_invalid(db) {
         return;
     }
-    let is_param = match header.data(db) {
-        TyData::TyParam(_) => true,
-        TyData::ConstTy(const_ty) => matches!(const_ty.data(db), ConstTyData::TyParam(..)),
-        _ => false,
-    };
-    if is_param {
-        match found.iter_mut().find(|(param, _)| *param == header) {
-            Some((_, bound)) if bound.is_some_and(|previous| !same_binding(db, previous, goal)) => {
-                *bound = None
+    all_application_leaves(db, header, goal, |header, goal| {
+        let is_param = match header.data(db) {
+            TyData::TyParam(_) => true,
+            TyData::ConstTy(const_ty) => matches!(const_ty.data(db), ConstTyData::TyParam(..)),
+            _ => false,
+        };
+        if is_param {
+            match found.iter_mut().find(|(param, _)| *param == header) {
+                Some((_, bound))
+                    if bound.is_some_and(|previous| !same_binding(db, previous, goal)) =>
+                {
+                    *bound = None
+                }
+                Some(_) => {}
+                None => found.push((header, Some(goal))),
             }
-            Some(_) => {}
-            None => found.push((header, Some(goal))),
         }
-        return;
-    }
-    // Descend exactly the application pairs considered by shape_admits.
-    // The constructor can itself be a parameter or a partial application.
-    if let (TyData::TyApp(f, x), TyData::TyApp(g, y)) = (header.data(db), goal.data(db)) {
-        bind(db, *f, *g, found);
-        bind(db, *x, *y, found);
-    }
+        true
+    });
 }
 
 /// The parameters of `implementor` that `pattern` binds to a subterm of the

@@ -12531,3 +12531,26 @@ pub type C = d::A",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_compares_shared_application_pairs() {
+    for (other, sites) in [(3, &[][..]), (4, &["1:21"][..])] {
+        let helper = format!(
+            "pub struct Outer<T> {{}}
+pub struct Pair<T, A, B> {{}}
+pub struct Key<T, const N: usize> {{}}
+pub type Twice<X> = (X, X)
+pub type Four<X> = Twice<Twice<X>>
+pub trait A {{}}
+pub trait B {{}}
+pub trait C<const N: usize> {{}}
+impl<T> A for Outer<T> where Pair<T, Four<Key<T, 3>>, Four<Key<T, {other}>>>: B {{}}
+impl<T, X> B for Pair<T, X, X> where X: C<0> {{}}
+impl<T> C<{{ u::peek() }}> for Four<Key<T, 9>> {{}}"
+        );
+        check_written_trust_sites(
+            &helper,
+            &[("shared", "pub fn f<T>() where d::Outer<T>: d::A {}", sites)],
+        );
+    }
+}
