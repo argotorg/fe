@@ -773,7 +773,9 @@ struct Three {}
 impl Limit for Three { const END: usize = 3 }
 const STEP: usize = 1
 const fn step() -> usize { 7 }
+const fn bump<X>() -> usize { 1 }
 type Byte<const K: usize> = u8
+type Fixed<const K: usize> = Three
 "#;
     let check = |formals: &str, supertraits: &str, computation: &str, use_site: &str| {
         let src = format!(
@@ -834,21 +836,45 @@ type Byte<const K: usize> = u8
     );
     let shadowed = loop_.replace("i += 1", "let step: usize = 1\n            i += step");
     assert_eq!(check(open, "", &shadowed, alias), missing("trait T<3>"));
-    let with_array = loop_.replace("i += 1", "let _: [u8; {1}] = [0]\n            i += 1");
-    assert_eq!(
-        check("const N: usize", "", &with_array, alias),
-        missing("trait T<3>")
-    );
-    let collision = loop_.replace("i += 1", "i += STEP");
-    assert_eq!(
-        check("const N: usize, STEP = u8", "", &collision, alias),
-        missing("trait T<3>")
-    );
-    let erased = loop_.replace("i += 1", "let _: Byte<{1}> = 0\n            i += 1");
-    assert_eq!(
-        check("const N: usize", "", &erased, alias),
-        missing("trait T<3>")
-    );
+    let closed_cases = [
+        (
+            "const N: usize",
+            loop_.replace("i += 1", "let _: [u8; {1}] = [0]\n            i += 1"),
+        ),
+        (
+            "const N: usize, STEP = u8",
+            loop_.replace("i += 1", "i += STEP"),
+        ),
+        (
+            "const N: usize",
+            loop_.replace("i += 1", "let _: Byte<{1}> = 0\n            i += 1"),
+        ),
+        (
+            "const N: usize, bump = u8",
+            loop_.replace("i += 1", "i += bump<u8>()"),
+        ),
+        (
+            "const N: usize",
+            loop_.replace("i < N", "i < N + Fixed<{STEP}>::END - 3"),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (formals, computation) in closed_cases {
+        let diagnostics = check(formals, "", &computation, alias);
+        if diagnostics != missing("trait T<3>") {
+            wrong.push((formals, computation, diagnostics));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    for (formals, computation) in [
+        (
+            "const N: usize, bump = u8",
+            loop_.replace("i += 1", "i += bump<bump>()"),
+        ),
+        (open, loop_.replace("i < N", "i < N + Fixed<{M}>::END - 3")),
+    ] {
+        assert!(check(formals, "", &computation, alias).is_empty());
+    }
 
     let failed_block = block.replace("= N", "= N - 5");
     let failed_loop = loop_.replace("i < N", "i < N - 5");

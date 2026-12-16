@@ -1199,7 +1199,7 @@ fn check_path_application<'db>(
 /// lengths, explicit const arguments of calls, method calls and function
 /// values, and const arguments of the other path segments. Types written in
 /// the body are covered by `check_declared_type_requirements`.
-fn expression_const_bodies<'db>(
+pub(in crate::analysis::ty) fn expression_const_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     body: Body<'db>,
