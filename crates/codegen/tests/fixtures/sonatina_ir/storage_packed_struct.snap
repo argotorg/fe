@@ -431,16 +431,48 @@ func inline(always) private %decode_field_from_prechecked_head(v0.@layout_1, v1.
 
     block2:
         v7.i256 = call %word_at v0 v2;
-        v9.i256 = call %checked_tail v1 v7;
-        v11.i64 = call %decode_from_bounded v0 v9 v3;
-        return v11;
+        br 0.i1 block5 block6;
 
     block3:
         jump block4;
 
     block4:
-        v14.i64 = call %decode_from__gc8cd v0 v2;
-        return v14;
+        v10.i64 = call %decode_from__gc8cd v0 v2;
+        return v10;
+
+    block5:
+        v13.i256 = add v1 32.i256;
+        v14.i1 = lt v13 v1;
+        br v14 block8 block12;
+
+    block6:
+        jump block7;
+
+    block7:
+        v17.i256 = call %checked_tail v1 v7;
+        v20.i64 = call %decode_from_bounded v0 v17 v3;
+        return v20;
+
+    block8:
+        call %decode_error;
+        unreachable;
+
+    block9:
+        jump block10;
+
+    block10:
+        v23.i256 = add v1 v7;
+        v26.i64 = call %decode_from_prechecked_head__g4c15 v0 v23 v3;
+        return v26;
+
+    block11:
+        v29.i256 = sub v3 v13;
+        v31.i1 = gt v7 v29;
+        br v31 block8 block9;
+
+    block12:
+        v34.i1 = gt v13 v3;
+        br v34 block8 block11;
 }
 
 func inline(always) private %impl_trait_Debt__decode_from__g8f43(v0.@layout_1, v1.i256) {
@@ -506,6 +538,15 @@ func inline(always) private %decode_from_prechecked_head__gebe5(v0.@layout_1, v1
     block1:
         call %impl_trait_Open__decode_from__g8f43 v0 v1;
         return;
+}
+
+func inline(always) private %decode_from_prechecked_head__g4c15(v0.@layout_1, v1.i256, v2.i256) -> i64 {
+    block0:
+        jump block1;
+
+    block1:
+        v5.i64 = call %decode_from__gc8cd v0 v1;
+        return v5;
 }
 
 func inline(always) private %decode_from_prechecked_head__gaa67(v0.@layout_1, v1.i256, v2.i256) -> @layout_2 {
