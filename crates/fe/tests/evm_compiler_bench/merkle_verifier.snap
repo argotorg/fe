@@ -2,12 +2,12 @@
 source: crates/fe/tests/merkle_verification.rs
 expression: report
 ---
-runtime bytes: 284
+runtime bytes: 272
 verify gas by proof length:
-  0: 445
-  1: 593
-  2: 744
-  8: 1662
-  16: 2886
-  32: 5331
-  64: 10218
+  0: 424
+  1: 572
+  2: 723
+  8: 1641
+  16: 2865
+  32: 5310
+  64: 10197
