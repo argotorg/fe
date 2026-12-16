@@ -158,3 +158,65 @@ fn custom_view_checks_static_head_before_the_handler() {
         Err(HarnessError::Revert(data)) if data.0.is_empty()
     ));
 }
+
+fn assert_rejecting_projection(body: &str) {
+    let source = r#"
+use core::abi::{Abi, DecodeView}
+use std::abi::Sol
+use std::evm::CallData
+
+#[abi]
+pub struct Flag { pub value: bool }
+
+#[view]
+pub struct Checked {}
+
+impl DecodeView<Sol, CallData> for Flag {
+    type View = Checked
+
+    fn decode_view_from_prechecked_head(
+        _ input: CallData, _ pos: u256, _ input_len: u256,
+    ) -> ref Checked {
+        BODY
+    }
+}
+
+msg Checks {
+    #[selector = 0x12345678]
+    Read { flag: Flag } -> u256,
+}
+
+pub contract Reader {
+    recv Checks {
+        Read { ref flag } -> u256 { 42 }
+    }
+}
+"#
+    .replace("BODY", body);
+    let mut instance = FeContractHarness::compile("Reader", &source)
+        .unwrap()
+        .deploy_with_init()
+        .unwrap();
+    let mut input = vec![0x12, 0x34, 0x56, 0x78];
+    input.extend(encode(&[Token::Bool(true)]));
+    assert!(matches!(
+        instance.call_raw(&input, ExecutionOptions::default()),
+        Err(HarnessError::Revert(data)) if data.0.is_empty()
+    ));
+}
+
+#[test]
+fn projection_always_rejects_before_the_handler() {
+    assert_rejecting_projection("Sol::decode_error()");
+}
+
+#[test]
+fn projection_always_rejects_during_cleanup() {
+    assert_rejecting_projection(
+        r#"
+        let checked = Checked {}
+        yield ref checked
+        Sol::decode_error()
+        "#,
+    );
+}

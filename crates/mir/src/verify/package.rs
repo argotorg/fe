@@ -233,6 +233,7 @@ fn verify_synthetic_function<'db>(
                 // actually present in an inlined decoder, never an arbitrary
                 // replacement for the planned return helper.
                 let mut decoder_exits = FxHashSet::default();
+                let mut expects_return = true;
                 if let RuntimeInputPlan::DecodeHostPayload { fields, .. } = &plan.input {
                     for field in fields {
                         if !semantic(field.decode).is_some_and(|f| f.is_projection(db)) {
@@ -241,6 +242,13 @@ fn verify_synthetic_function<'db>(
                         let decoder = runtime_body_with_lane_holds(db, field.decode)
                             .as_ref()
                             .map_err(|_| VerifyError::InvalidRecvAbiWrapper)?;
+                        // Inlining prunes unreachable blocks. A projection that
+                        // never yields or always diverges on resume has no
+                        // reachable Return to continue to the ABI exit.
+                        expects_return &= decoder
+                            .blocks
+                            .iter()
+                            .any(|block| matches!(block.terminator, RTerminator::Return(_)));
                         for block in &decoder.blocks {
                             if let RTerminator::TerminalCall { callee, .. } = block.terminator
                                 && let Some(exit) = semantic(callee)
@@ -300,7 +308,7 @@ fn verify_synthetic_function<'db>(
                     }
                     returned = true;
                 }
-                returned
+                (returned == expects_return)
                     .then_some(())
                     .ok_or(VerifyError::InvalidRecvAbiWrapper)
             }
