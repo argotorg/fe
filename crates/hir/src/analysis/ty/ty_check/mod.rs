@@ -1813,7 +1813,7 @@ pub(crate) fn generic_default_evaluations<'db>(
     index: usize,
 ) -> impl Iterator<Item = DeclarationEvaluation<'db>> {
     check_generic_default_body_types(db, owner, index)
-        .into_iter()
+        .iter()
         .filter(|checked| checked.ctfe_ready)
         .map(|checked| DeclarationEvaluation {
             body: checked.body,
