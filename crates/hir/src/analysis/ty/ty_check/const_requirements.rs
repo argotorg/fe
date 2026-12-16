@@ -16,7 +16,7 @@ use crate::analysis::semantic::EvidenceSink;
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::trait_resolution::{
     candidates::{Pattern, adt_types_in, candidate_charge, pin_charge},
-    constraint::collect_constraints,
+    constraint::{collect_constraints, ty_constraints},
 };
 use crate::analysis::ty::{
     const_ty::{ConstBodyLowering, RecordedConst, RecordedTerm},
@@ -2877,6 +2877,56 @@ struct WrittenEvidence<'db> {
     evidence: PackageEvidence<'db>,
 }
 
+/// The written entries are in postorder. Keep only completed subtree roots
+/// so a parent can skip its children without suppressing equal siblings.
+#[derive(Default)]
+struct WrittenRoots<'db>(Vec<(usize, TyId<'db>)>);
+
+impl<'db> WrittenRoots<'db> {
+    fn adts(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        index: usize,
+        written: &WrittenType<'db>,
+    ) -> Vec<TyId<'db>> {
+        use crate::analysis::name_resolution::{NameResKind, resolve_type_path_definition};
+
+        let mut children = FxHashSet::default();
+        while self
+            .0
+            .last()
+            .is_some_and(|&(i, _)| i >= written.nested_from)
+        {
+            children.insert(self.0.pop().unwrap().1);
+        }
+        let Some(ty) = written.valid_lowered(db) else {
+            return Vec::new();
+        };
+        self.0.push((index, ty));
+
+        // Visit an alias's template *before* substitution. In (T, D<3>),
+        // using D<3> for T leaves the second D<3> owned by the alias use.
+        // In (T, T), both copies belong to the single argument occurrence.
+        if let Some(&(alias, ref args)) = written.requirements.alias_uses.last()
+            && let Some(path) = written.hir_ty.as_path(db)
+            && matches!(resolve_type_path_definition(db, path, written.scope),
+                Some(NameResKind::Scope(ScopeId::Item(ItemKind::TypeAlias(def)))) if def == alias)
+            && let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.clone())
+        {
+            let template = lower_type_alias(db, alias).alias_to.instantiate_identity();
+            let mut adts: Vec<_> = adt_types_in(db, template, FxHashSet::default())
+                .into_iter()
+                .filter_map(|adt| substitute_complete(db, adt, &subst).ok())
+                .collect();
+            for &arg in args.iter().skip(path.generic_args(db).len(db)) {
+                adts.extend(adt_types_in(db, arg, FxHashSet::default()));
+            }
+            return adts;
+        }
+        adt_types_in(db, ty, children)
+    }
+}
+
 /// Candidate charges belong to trust evidence. Checking the ordinary
 /// requirements of written types does not need their dependency-graph reads.
 #[salsa::tracked(returns(ref), cycle_initial = written_requirement_evidence_cycle_initial)]
@@ -2884,6 +2934,7 @@ fn written_requirement_evidence_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEvidence<'db>> {
+    let mut roots = WrittenRoots::default();
     let mut candidate_evidence = Vec::new();
     let mut graph_is_empty = false;
     for (index, entry) in written_types(db, region.item(db)).iter().enumerate() {
@@ -2891,13 +2942,11 @@ fn written_requirement_evidence_query<'db>(
             continue;
         };
         let origin = || written.scope.ingot(db);
-        // Compare the candidates for pinning, then the candidates for the
-        // distinct projection and alias-bound goals.
-        let pins = written
-            .valid_lowered(db)
-            .into_iter()
-            .flat_map(|ty| adt_types_in(db, ty))
-            .map(|ty| pin_charge(db, ty, origin()));
+        let adts = roots.adts(db, index, written);
+        let pins = adts.iter().map(|&ty| pin_charge(db, ty, origin()));
+        let bounds = adts
+            .iter()
+            .flat_map(|&ty| ty_constraints(db, ty).list(db).iter().copied());
         let mut charged = FxHashSet::default();
         let goals = written
             .requirements
@@ -2905,6 +2954,7 @@ fn written_requirement_evidence_query<'db>(
             .iter()
             .map(|&(goal, _)| goal)
             .chain(written.requirements.bounds.iter().copied())
+            .chain(bounds)
             .filter(|&goal| charged.insert(goal))
             .map(|goal| candidate_charge(db, Pattern::Trait(goal), origin()));
         let mut used = EvidenceSink::for_query();

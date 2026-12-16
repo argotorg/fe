@@ -9404,6 +9404,83 @@ fn test_cli_check_judges_a_constant_that_nothing_evaluates() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
+#[test]
+fn test_cli_check_charges_bounds_of_written_adts() {
+    check_written_trust_sites(
+        r#"pub trait Gate {}
+pub struct W<const N: usize> {}
+impl Gate for W<3> {}
+impl Gate for W<{ u::peek() }> {}
+pub struct Needs<T: Gate> {}
+"#,
+        &[
+            (
+                "adt",
+                r#"pub type X = d::Needs<d::W<3>>
+"#,
+                &["1:14"],
+            ),
+            (
+                "adt_plain",
+                r#"pub type X = d::W<3>
+"#,
+                &[],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn test_cli_check_charges_pinning_at_the_innermost_written_type() {
+    check_written_trust_sites(
+        r#"use core::marker::Pinned
+pub struct D<const N: usize> {}
+pub struct Z {}
+impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
+pub type Mix<T> = (T, D<3>)
+pub type Repeat<T> = (T, T)
+"#,
+        &[
+            (
+                "pin",
+                r#"pub type Pair = (d::D<3>, bool)
+"#,
+                &["1:18"],
+            ),
+            (
+                "pin_nested",
+                r#"pub type Pair = ((d::D<3>, bool), bool)
+"#,
+                &["1:19"],
+            ),
+            (
+                "pin_siblings",
+                r#"pub type Pair = (d::D<3>, d::D<3>)
+"#,
+                &["1:18", "1:27"],
+            ),
+            (
+                "pin_plain",
+                r#"pub type Pair = (d::Z, bool)
+"#,
+                &[],
+            ),
+            (
+                "pin_alias_mix",
+                r#"pub type Use = d::Mix<d::D<3>>
+"#,
+                &["1:16", "1:23"],
+            ),
+            (
+                "pin_alias_repeat",
+                r#"pub type Use = d::Repeat<d::D<3>>
+"#,
+                &["1:26"],
+            ),
+        ],
+    );
+}
+
 /// A requirement the package writes is put to every implementation of its trait
 /// whose shape fits it, and the package answers for the unsafe code that
 /// comparing them runs, at the place that writes the requirement, with the

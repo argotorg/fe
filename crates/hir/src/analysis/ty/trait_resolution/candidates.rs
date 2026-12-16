@@ -1138,8 +1138,12 @@ pub(crate) fn pin_charge<'db>(
 }
 
 /// The struct and enum types with all their arguments applied that `ty` holds,
-/// itself included.
-pub(crate) fn adt_types_in<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Vec<TyId<'db>> {
+/// itself included. Stop at subtrees already owned by child occurrences.
+pub(crate) fn adt_types_in<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    children: FxHashSet<TyId<'db>>,
+) -> Vec<TyId<'db>> {
     struct Found<'db> {
         db: &'db dyn HirAnalysisDb,
         found: Vec<TyId<'db>>,
@@ -1167,7 +1171,7 @@ pub(crate) fn adt_types_in<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Ve
     let mut found = Found {
         db,
         found: Vec::new(),
-        walked: FxHashSet::default(),
+        walked: children,
     };
     found.visit_ty(ty);
     found.found
