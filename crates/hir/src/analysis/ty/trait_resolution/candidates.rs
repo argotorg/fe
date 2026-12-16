@@ -339,6 +339,8 @@ pub(crate) struct CandidateCharge<'db> {
     /// The unsafe code used, each entry marked with the implementation whose
     /// header or `where` clause ran it.
     pub(crate) evidence: PackageEvidence<'db>,
+    /// The graph-wide guard stopped this charge before candidate discovery.
+    pub(crate) graph_is_empty: bool,
 }
 
 /// The exact charge keys contain symbolic constant terms as well as types.
@@ -463,7 +465,10 @@ pub(crate) fn candidate_charge<'db>(
     origin: Ingot<'db>,
 ) -> CandidateCharge<'db> {
     if graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
-        return CandidateCharge::default();
+        return CandidateCharge {
+            evidence: PackageEvidence::default(),
+            graph_is_empty: true,
+        };
     }
     let mut total = EvidenceBuilder::default();
     let mut seen: FxHashSet<(ImplementorId<'db>, Vec<(TyId<'db>, TyId<'db>)>)> =
@@ -535,6 +540,7 @@ pub(crate) fn candidate_charge<'db>(
     }
     CandidateCharge {
         evidence: total.finish(db),
+        graph_is_empty: false,
     }
 }
 
@@ -637,10 +643,10 @@ pub(crate) fn pin_charge<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     origin: Ingot<'db>,
-) -> PackageEvidence<'db> {
+) -> CandidateCharge<'db> {
     let Some(pinned) = resolve_core_trait(db, origin.root_mod(db).scope(), &["marker", "Pinned"])
     else {
-        return PackageEvidence::default();
+        return CandidateCharge::default();
     };
     candidate_charge(
         db,
@@ -650,7 +656,6 @@ pub(crate) fn pin_charge<'db>(
         },
         origin,
     )
-    .evidence
 }
 
 /// The struct and enum types with all their arguments applied that `ty` holds,

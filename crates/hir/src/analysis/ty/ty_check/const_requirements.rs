@@ -2806,6 +2806,7 @@ fn written_type_check_query<'db>(
     let mut evidence = Vec::new();
     // The failing application each entry reported, if any.
     let mut reported: Vec<Option<TyId<'db>>> = Vec::with_capacity(entries.len());
+    let mut skip_candidate_charges = false;
     for entry in entries {
         let mut used = EvidenceSink::for_query();
         let mut span = None;
@@ -2842,29 +2843,32 @@ fn written_type_check_query<'db>(
                         .unwrap_or(&written.span)
                         .clone(),
                 );
-                // Whether a type written here may be pinned is decided by comparing
-                // it with the implementations of `Pinned`.
-                if let Some(lowered) = written.valid_lowered(db) {
-                    for adt_ty in adt_types_in(db, lowered) {
-                        used.union(db, pin_charge(db, adt_ty, written.scope.ingot(db)));
-                    }
-                }
-                // A projection or a bound imposed by a written alias application
-                // puts its requirement to every implementation that fits it.
-                let path = &written.requirements;
-                let mut charged = FxHashSet::default();
-                for goal in path
-                    .projections
-                    .iter()
-                    .map(|&(goal, _)| goal)
-                    .chain(path.bounds.iter().copied())
-                {
-                    if charged.insert(goal) {
-                        used.union(
-                            db,
-                            candidate_charge(db, Pattern::Trait(goal), written.scope.ingot(db))
-                                .evidence,
-                        );
+                if !skip_candidate_charges {
+                    let origin = || written.scope.ingot(db);
+                    // Compare the candidates for pinning, then the candidates
+                    // for the distinct projection and alias-bound goals.
+                    let pins = written
+                        .valid_lowered(db)
+                        .into_iter()
+                        .flat_map(|ty| adt_types_in(db, ty))
+                        .map(|ty| pin_charge(db, ty, origin()));
+                    let path = &written.requirements;
+                    let mut charged = FxHashSet::default();
+                    let goals = path
+                        .projections
+                        .iter()
+                        .map(|&(goal, _)| goal)
+                        .chain(path.bounds.iter().copied())
+                        .filter(|&goal| charged.insert(goal))
+                        .map(|goal| candidate_charge(db, Pattern::Trait(goal), origin()));
+                    for charge in pins.chain(goals) {
+                        used.union(db, charge.evidence);
+                        // Discover the graph state at the first actual charge.
+                        // The remaining charges will also be empty in this query.
+                        if charge.graph_is_empty && !crate::analysis::trust_oracle_enabled() {
+                            skip_candidate_charges = true;
+                            break;
+                        }
                     }
                 }
                 let has_unmet_bound = !written.requirements.bounds.is_empty()
