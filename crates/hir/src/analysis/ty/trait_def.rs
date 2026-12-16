@@ -5,7 +5,8 @@ use crate::{
         method_cmp::{compare_impl_method, method_param_correspondence},
         normalize::normalize_ty,
         trait_lower::{
-            ImplSelfKey, collect_trait_impls, complete_impl_trait, lower_impl_trait_header,
+            ImplSelfKey, collect_trait_impls, complete_impl_assoc_ty, complete_impl_trait,
+            lower_impl_trait_header,
         },
         trait_resolution::{GoalSatisfiability, PredicateListId, Selection},
         ty_check::{BodyOwner, diag_depends_on_param_instantiation, infer_body},
@@ -96,6 +97,8 @@ pub(crate) fn impls_for_method<'db>(
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
+    // A method request does not assert equalities for every associated
+    // type. Its signature can project the types it actually needs.
     impls_matching(
         db,
         ingot,
@@ -105,9 +108,6 @@ pub(crate) fn impls_for_method<'db>(
         Some(member),
         |_, _| true,
     )
-    .into_iter()
-    .map(|implementor| complete_impl_trait(db, implementor))
-    .collect()
 }
 
 /// Returns all implementors for the given trait inst, searching across a
@@ -363,7 +363,9 @@ impl<'db> ResolvedImplInstance<'db> {
         db: &'db dyn HirAnalysisDb,
         name: IdentId<'db>,
     ) -> Option<TyId<'db>> {
-        self.selected.assoc_ty(db, name)
+        self.selected
+            .assoc_ty(db, name)
+            .or_else(|| complete_impl_assoc_ty(db, self.selected, name)?.assoc_ty(db, name))
     }
 
     /// The selected implementation's conditions, instantiated for the goal.
@@ -379,7 +381,16 @@ impl<'db> ResolvedImplInstance<'db> {
         db: &'db dyn HirAnalysisDb,
         name: IdentId<'db>,
     ) -> Option<TyId<'db>> {
-        self.instantiated.assoc_ty(db, name)
+        self.instantiated.assoc_ty(db, name).or_else(|| {
+            let ImplementorOrigin::Hir(impl_trait) = self.selected.origin(db) else {
+                return None;
+            };
+            let template = self.assoc_ty_template(db, name)?;
+            Some(
+                super::binder::Binder::bind(impl_trait.into(), template)
+                    .instantiate(db, self.impl_args(db)),
+            )
+        })
     }
 }
 
@@ -464,29 +475,10 @@ pub(crate) fn resolve_trait_impl_instance<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
 ) -> Selection<ResolvedImplInstance<'db>> {
-    match resolve_trait_impl_instance_query(db, solve_cx, inst, ImplRead::Complete) {
+    match resolve_trait_impl_instance_query(db, solve_cx, inst) {
         ImplSelection::Unique(resolved) => Selection::Unique(resolved),
         ImplSelection::Ambiguous => Selection::Ambiguous(IndexSet::new()),
         ImplSelection::NotFound => Selection::NotFound,
-    }
-}
-
-/// Reading the arguments that selected an associated type does not
-/// require validating every sibling definition in the implementation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-enum ImplRead {
-    Header,
-    Complete,
-}
-
-pub(crate) fn selected_impl_header<'db>(
-    db: &'db dyn HirAnalysisDb,
-    solve_cx: TraitSolveCx<'db>,
-    inst: TraitInstId<'db>,
-) -> Option<ResolvedImplInstance<'db>> {
-    match resolve_trait_impl_instance_query(db, solve_cx, inst, ImplRead::Header) {
-        ImplSelection::Unique(resolved) => Some(resolved),
-        _ => None,
     }
 }
 
@@ -504,18 +496,15 @@ fn resolve_trait_impl_instance_query<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     inst: TraitInstId<'db>,
-    read: ImplRead,
 ) -> ImplSelection<'db> {
     let assumptions = solve_cx.assumptions();
     let norm_scope = solve_cx.normalization_scope_for_trait_inst(db, inst);
     let inst = normalize_trait_inst_preserving_validity(db, inst, norm_scope, assumptions);
     match solve_cx.select_impl(db, inst) {
         Selection::Unique(selected) => match selected.candidate(db) {
-            Some(candidate) => match read {
-                ImplRead::Header => Some(candidate),
-                ImplRead::Complete => candidate.complete_selected(db),
-            }
-            .and_then(|candidate| instantiate_selected_impl(db, candidate, inst)),
+            Some(candidate) => candidate
+                .complete_selected(db)
+                .and_then(|candidate| instantiate_selected_impl(db, candidate, inst)),
             None => instantiate_synthetic(db, selected.id(), inst),
         }
         .map_or(ImplSelection::NotFound, ImplSelection::Unique),
@@ -537,7 +526,6 @@ fn resolve_trait_impl_instance_cycle_initial<'db>(
     _: salsa::Id,
     _solve_cx: TraitSolveCx<'db>,
     _inst: TraitInstId<'db>,
-    _read: ImplRead,
 ) -> ImplSelection<'db> {
     ImplSelection::NotFound
 }
@@ -1619,6 +1607,48 @@ impl<T> Foo for T where T: Marker {}
 
         let impls = impls_for_trait_def(&db, top_mod.ingot(&db), trait_);
         assert_eq!(impls.len(), 2);
+    }
+
+    #[test]
+    fn selected_proof_reads_changed_associated_types_after_source_edits() {
+        use crate::analysis::ty::evidence::prove;
+        use crate::test_db::find_func;
+        use salsa::Setter;
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("selected_proof.fe".into(), "");
+        for (definition, expected) in [("", "u16"), ("type Output = u8", "u8"), ("", "u16")] {
+            file.set_text(&mut db).to(format!(
+                "trait Projects<T> {{ type Output = T }}
+struct Wrapper<T> {{}}
+impl<T> Projects<T> for Wrapper<T> {{ {definition} }}
+fn probe(value: own Wrapper<u16>) {{}}
+"
+            ));
+            let (module, _) = db.top_mod(file);
+            let trait_ = module
+                .children_non_nested(&db)
+                .find_map(|item| match item {
+                    ItemKind::Trait(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            let probe = find_func(&db, module, "probe");
+            let ty = probe.params(&db).next().unwrap().ty(&db);
+            let goal = TraitInstId::new_simple(&db, trait_, vec![ty, ty.generic_args(&db)[0]]);
+            let read = || {
+                let proof = prove(&db, TraitSolveCx::new(&db, probe.scope()), goal).unwrap();
+                let selected = proof.answering(&db, goal).unwrap();
+                selected
+                    .instantiated_assoc_ty(&db, IdentId::new(&db, "Output"))
+                    .unwrap()
+                    .pretty_print(&db)
+                    .to_string()
+            };
+            assert_eq!(read(), expected);
+            db.assert_no_diags(module);
+            assert_eq!(read(), expected);
+        }
     }
 
     #[test]

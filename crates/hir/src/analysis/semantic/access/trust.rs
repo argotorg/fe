@@ -56,12 +56,10 @@ use crate::{
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             msg_variant_item_abi_evidence,
             subst::substitute_complete,
-            trait_def::{ImplementorOrigin, TraitInstId, selected_impl_header},
-            trait_lower::{
-                impl_declaration_obligations, lower_impl_trait, lower_impl_trait_header,
-            },
+            trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
+            trait_lower::{impl_declaration_obligations, lower_impl_trait_header},
             trait_resolution::{
-                TraitSolveCx,
+                Selection, TraitSolveCx,
                 candidates::{
                     MemberName, Pattern, candidate_charge, inherent_candidate_charge, pin_charge,
                 },
@@ -1486,10 +1484,9 @@ fn impl_bound_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: ImplTrait<'db>,
 ) -> PackageEvidence<'db> {
-    let Some(implementor) = lower_impl_trait(db, implementation) else {
+    let Ok(declared) = implementation.trait_inst_result(db) else {
         return PackageEvidence::default();
     };
-    let declared = implementor.trait_(db);
     let hir_trait = declared.def(db);
     let mut used = EvidenceBuilder::default();
     for written in instantiate_written(
@@ -1879,7 +1876,7 @@ fn read_projection<'db>(
     {
         return;
     }
-    let Some(resolved) = selected_impl_header(db, solve_cx, goal) else {
+    let Selection::Unique(resolved) = resolve_trait_impl_instance(db, solve_cx, goal) else {
         return;
     };
     if let ImplementorOrigin::Hir(implementation) = resolved.selected().origin(db) {

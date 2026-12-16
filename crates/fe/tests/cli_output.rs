@@ -9487,6 +9487,51 @@ pub type Hidden<T = D<3>> = T
 }
 
 #[test]
+fn test_cli_check_only_reads_associated_types_required_by_the_proof() {
+    check_written_trust_sites(
+        r#"pub trait Bound {}
+impl Bound for u8 {}
+pub trait Tr {
+    type Out
+    type Other: Bound
+    fn read() -> Self::Other
+    fn visit(self) -> Self::Other
+    const N: usize
+}
+pub struct S {}
+impl Tr for S {
+    type Out = [u8; u::peek()]
+    type Other = u8
+    fn read() -> u8 { 1 }
+    fn visit(self) -> u8 { 1 }
+    const N: usize = 1
+}
+"#,
+        &[
+            (
+                "plain",
+                "pub fn f<T: d::Tr>() {}\npub fn g() { f<d::S>() }\n",
+                &[],
+            ),
+            ("method", "pub fn g() -> u8 { d::S::read() }\n", &[]),
+            ("receiver", "pub fn g(_ s: d::S) -> u8 { s.visit() }\n", &[]),
+            (
+                "qualified",
+                "pub fn g() -> u8 { <d::S as d::Tr>::read() }\n",
+                &[],
+            ),
+            (
+                "constant",
+                "pub fn g() -> usize { <d::S as d::Tr>::N }\n",
+                &[],
+            ),
+            ("other", "pub type X = <d::S as d::Tr>::Other\n", &[]),
+            ("project", "pub type X = <d::S as d::Tr>::Out\n", &["1:14"]),
+        ],
+    );
+}
+
+#[test]
 fn test_cli_check_possible_pins_freshen_generic_arguments() {
     let temp = tempdir().unwrap();
     let root = temp.path();
