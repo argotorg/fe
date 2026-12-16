@@ -9838,6 +9838,18 @@ impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
 "#,
             &["src/lib.fe:1:15", "src/lib.fe:1:24"],
         ),
+        (
+            "w6_pin_other_head",
+            "d9",
+            r#"use core::marker::Pinned
+pub struct D<const N: usize> {}
+pub struct Z {}
+impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
+"#,
+            r#"pub fn f() -> d9::Z { d9::Z {} }
+"#,
+            &[],
+        ),
     ];
     let mut failures: Vec<String> = Vec::new();
     for &(name, dep, dep_src, root_src, places) in programs {

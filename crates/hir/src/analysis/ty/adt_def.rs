@@ -88,12 +88,6 @@ pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
     let may_apply = impls_for_trait_def(db, adt.ingot(db), pinned)
         .iter()
         .any(|implementor| {
-            // A pin to another space is an error at the implementation.
-            if let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db)
-                && !is_state_pin(db, impl_trait)
-            {
-                return false;
-            }
             // An implementation whose header cannot fit `ty` does not pin it,
             // and its constants are not read.
             let Some(candidate) = admit(
@@ -107,6 +101,12 @@ pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
             ) else {
                 return false;
             };
+            // A pin to another space is an error at the implementation.
+            if let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db)
+                && !is_state_pin(db, impl_trait)
+            {
+                return false;
+            }
             let mut table = UnificationTable::new(db);
             let instance = candidate.instantiate(&mut table);
             let ty = table.instantiate_with_fresh_vars(ty);
