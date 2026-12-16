@@ -13067,3 +13067,66 @@ impl<T> Gate<{ u::peek() }> for T {}",
         )],
     );
 }
+
+#[test]
+fn test_cli_check_matches_overlap_arguments_before_charging_candidates() {
+    check_written_trust_sites(
+        "pub trait Tr<const N: usize, const M: usize> {}
+const fn dependent(_ n: usize) -> usize { if n == 3 { u::peek() } else { 1 } }
+impl<T, const N: usize> Tr<N, { dependent(N) }> for T {}",
+        &[
+            (
+                "taken",
+                "pub struct S {}\nimpl d::Tr<3, 0> for S {}",
+                &["2:1"],
+            ),
+            ("untaken", "pub struct S {}\nimpl d::Tr<2, 0> for S {}", &[]),
+        ],
+    );
+    for (parameter, yes, no) in [
+        ("X", "d::Yes", "d::No"),
+        ("W<X>", "d::W<d::Yes>", "d::W<d::No>"),
+    ] {
+        let helper = format!(
+            "pub trait Code {{ const N: usize }}
+pub struct Yes {{}}
+pub struct No {{}}
+impl Code for Yes {{ const N: usize = u::peek() }}
+impl Code for No {{ const N: usize = 1 }}
+pub struct W<T> {{}}
+pub trait Tr<A, const M: usize> {{}}
+impl<T, X: Code> Tr<{parameter}, {{ X::N }}> for T {{}}"
+        );
+        let root = |arg: &str| format!("pub struct S {{}}\nimpl d::Tr<{arg}, 0> for S {{}}");
+        check_written_trust_sites(
+            &helper,
+            &[("selected", &root(yes), &["2:1"]), ("safe", &root(no), &[])],
+        );
+    }
+    // A successor may still bind an open parameter on either side. A
+    // concrete argument can rule out the successor by shape.
+    check_written_trust_sites(
+        "pub trait B<const N: usize> {}
+impl B<{ u::peek() }> for u8 {}
+pub trait Tr<A, const M: usize> {}
+const fn one() -> usize { 1 }
+impl<T, X: B<0>> Tr<X, { one() }> for T {}",
+        &[
+            (
+                "matches",
+                "pub struct S {}\nimpl d::Tr<u8, 0> for S {}",
+                &["2:1"],
+            ),
+            (
+                "disjoint",
+                "pub struct S {}\nimpl d::Tr<u16, 0> for S {}",
+                &[],
+            ),
+            (
+                "open",
+                "pub struct S {}\nimpl<X> d::Tr<X, 0> for S {}",
+                &["2:1"],
+            ),
+        ],
+    );
+}

@@ -1284,15 +1284,16 @@ fn bind_parameters<'db>(
     implementor: ImplementorId<'db>,
 ) -> Vec<(TyId<'db>, TyId<'db>)> {
     let mut found = Vec::new();
-    match pattern {
-        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal, _) => {
-            for (&header, &goal) in implementor.trait_(db).args(db).iter().zip(goal.args(db)) {
-                bind(db, header, goal, &mut found);
-            }
+    let mut bind_args = |goal: TraitInstId<'db>| {
+        for (&header, &goal) in implementor.trait_(db).args(db).iter().zip(goal.args(db)) {
+            bind(db, header, goal, &mut found);
         }
+    };
+    match pattern {
+        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal, _) => bind_args(*goal),
         Pattern::SelfTy { ty, .. } => bind_receiver(db, implementor.self_ty(db), *ty, &mut found),
         Pattern::PossiblePin(ty, _) => bind(db, implementor.self_ty(db), *ty, &mut found),
-        Pattern::Overlap(_) => {}
+        Pattern::Overlap(other) => bind_args(other.trait_(db)),
     }
     found
         .into_iter()
@@ -1307,7 +1308,9 @@ fn inherited_holes<'db>(
     bindings: &[(TyId<'db>, TyId<'db>)],
     pattern: &Pattern<'db>,
 ) -> Vec<TyId<'db>> {
-    let open = matches!(pattern, Pattern::PossiblePin(..));
+    // Both comparisons freshen the asking side too. A binding can carry
+    // one of its parameters into a successor, where it must remain open.
+    let open = matches!(pattern, Pattern::PossiblePin(..) | Pattern::Overlap(_));
     let holes = pattern.holes();
     if !open && holes.is_empty() {
         return Vec::new();
