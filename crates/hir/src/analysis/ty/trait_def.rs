@@ -5,8 +5,7 @@ use crate::{
         method_cmp::{compare_impl_method, method_param_correspondence},
         normalize::normalize_ty,
         trait_lower::{
-            ImplSelfKey, collect_trait_impls, complete_impl_trait, complete_selected_impl,
-            lower_impl_trait_header,
+            ImplSelfKey, collect_trait_impls, complete_impl_trait, lower_impl_trait_header,
         },
         trait_resolution::{GoalSatisfiability, PredicateListId, Selection},
         ty_check::{BodyOwner, diag_depends_on_param_instantiation, infer_body},
@@ -31,7 +30,7 @@ use super::{
     trait_lower::collect_implementor_methods,
     trait_resolution::{
         TraitSolveCx,
-        candidates::{MemberName, Pattern, admit},
+        candidates::{Candidate, MemberName, Pattern, admit},
         constraint::collect_candidate_constraints,
         is_goal_satisfiable, normalize_trait_inst_preserving_validity,
     },
@@ -407,7 +406,18 @@ impl<'db> TyVisitable<'db> for ResolvedImplInstance<'db> {
     }
 }
 
-pub(crate) fn instantiate_selected_impl<'db>(
+fn instantiate_selected_impl<'db>(
+    db: &'db dyn HirAnalysisDb,
+    candidate: Candidate<'db>,
+    inst: TraitInstId<'db>,
+) -> Option<ResolvedImplInstance<'db>> {
+    let selected = candidate.complete_selected(db)?;
+    let mut table = UnificationTable::new(db);
+    let instantiated = selected.instantiate(&mut table);
+    bind_selected_arguments(db, selected.implementor(), instantiated, inst, table)
+}
+
+fn instantiate_synthetic<'db>(
     db: &'db dyn HirAnalysisDb,
     selected: ImplementorId<'db>,
     inst: TraitInstId<'db>,
@@ -425,6 +435,16 @@ pub(crate) fn instantiate_selected_impl<'db>(
     // from the trait's.
     let mut table = UnificationTable::new(db);
     let instantiated = table.instantiate_with_fresh_vars(selected);
+    bind_selected_arguments(db, selected, instantiated, inst, table)
+}
+
+fn bind_selected_arguments<'db>(
+    db: &'db dyn HirAnalysisDb,
+    selected: ImplementorId<'db>,
+    instantiated: ImplementorId<'db>,
+    inst: TraitInstId<'db>,
+    mut table: UnificationTable<'db>,
+) -> Option<ResolvedImplInstance<'db>> {
     for (&impl_arg, &arg) in instantiated
         .trait_inst(db)
         .args(db)
@@ -471,9 +491,11 @@ fn resolve_trait_impl_instance_query<'db>(
     let norm_scope = solve_cx.normalization_scope_for_trait_inst(db, inst);
     let inst = normalize_trait_inst_preserving_validity(db, inst, norm_scope, assumptions);
     match solve_cx.select_impl(db, inst) {
-        Selection::Unique(selected) => complete_selected_impl(db, selected)
-            .and_then(|selected| instantiate_selected_impl(db, selected, inst))
-            .map_or(ImplSelection::NotFound, ImplSelection::Unique),
+        Selection::Unique(selected) => match selected.candidate(db) {
+            Some(candidate) => instantiate_selected_impl(db, candidate, inst),
+            None => instantiate_synthetic(db, selected.id(), inst),
+        }
+        .map_or(ImplSelection::NotFound, ImplSelection::Unique),
         // There is deliberately no resolved instance for a non-unique
         // selection. Re-unifying each candidate would both fabricate evidence
         // the caller must not consume and attempt to fold inference variables
@@ -685,24 +707,25 @@ fn impls_matching<'db>(
                 return false;
             };
             let snapshot = table.snapshot();
-            let inst = candidate.instantiate(table);
-            let matches = header_unifies(db, table, inst, ty) && applies(table, inst);
+            let matches =
+                header_unifies(db, table, candidate, ty).is_some_and(|inst| applies(table, inst));
             table.rollback_to(snapshot);
             matches
         })
         .collect()
 }
 
-/// Unifies the header of `inst`, an instantiated implementor, with `ty`.
+/// Instantiate the admitted header and return it if it unifies with `ty`.
 fn header_unifies<'db>(
     db: &'db dyn HirAnalysisDb,
     table: &mut UnificationTable<'db>,
-    inst: ImplementorId<'db>,
+    candidate: Candidate<'db>,
     ty: TyId<'db>,
-) -> bool {
+) -> Option<ImplementorId<'db>> {
+    let inst = candidate.instantiate(table);
     let impl_ty = table.instantiate_to_term(inst.self_ty(db));
     let ty = table.instantiate_to_term(ty);
-    table.unify(impl_ty, ty).is_ok()
+    table.unify(impl_ty, ty).is_ok().then_some(inst)
 }
 
 /// Returns all implementors for the given `ty`.
@@ -1160,17 +1183,9 @@ impl<'db> ImplementorId<'db> {
 /// - then check that the merged constraints are satisfiable.
 pub(crate) fn does_impl_trait_conflict<'db>(
     db: &'db dyn HirAnalysisDb,
-    a: ImplementorId<'db>,
-    b: ImplementorId<'db>,
+    a: Candidate<'db>,
+    b: Candidate<'db>,
 ) -> bool {
-    // Implementations whose headers cannot fit do not overlap, whatever the
-    // constants they compute.
-    let Some(b) = admit(db, &Pattern::Overlap(a), b) else {
-        return false;
-    };
-    let Some(a) = admit(db, &Pattern::Overlap(b.implementor()), a) else {
-        return false;
-    };
     let mut table = UnificationTable::new(db);
     let a = a.instantiate(&mut table);
     let b = b.instantiate(&mut table);

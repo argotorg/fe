@@ -3,8 +3,9 @@
 use super::{
     adt_def::AdtRef,
     corelib::resolve_core_trait,
-    trait_def::{ImplementorId, impls_for_trait_def},
+    trait_def::ImplementorId,
     trait_lower::lower_impl_trait,
+    trait_resolution::candidates::drop_header,
     ty_def::{PrimTy, ShapeCon, TyBase, TyData, TyId},
 };
 use crate::{analysis::HirAnalysisDb, hir_def::Func};
@@ -27,15 +28,7 @@ pub fn adt_drop_impl<'db>(
     adt: AdtRef<'db>,
 ) -> Option<ImplementorId<'db>> {
     let drop = resolve_core_trait(db, adt.scope(), &["ops", "Drop"])?;
-    impls_for_trait_def(db, adt.scope().ingot(db), drop)
-        .iter()
-        .copied()
-        .find(|implementor| {
-            implementor
-                .self_ty(db)
-                .adt_def(db)
-                .is_some_and(|def| def.adt_ref(db) == adt)
-        })
+    drop_header(db, adt, drop)
 }
 
 fn ty_has_drop_glue_cycle_initial<'db>(

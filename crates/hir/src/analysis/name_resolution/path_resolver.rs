@@ -52,8 +52,8 @@ use crate::analysis::{
         trait_resolution::{
             GoalSatisfiability, PredicateListId, TraitSolveCx,
             candidates::{
-                InherentCandidate, MemberName, admit_inherent, key_admits, self_key_of_base,
-                shape_admits,
+                InherentCandidate, MemberName, admit_inherent, inherent_overlap_target, key_admits,
+                raw_self_key, self_key_of_base, shape_admits,
             },
             constraint::collect_constraints,
             is_goal_satisfiable,
@@ -1866,7 +1866,10 @@ fn ingot_impl_const_index<'db>(
         if impl_.hir_consts(db).is_empty() {
             continue;
         }
-        let key = impl_.raw_self_key(db);
+        // An explicit method receiver never changes the owner of a constant.
+        let key = impl_
+            .candidate_target(db)
+            .and_then(|target| raw_self_key(db, target, impl_.scope()));
         for c in impl_.hir_consts(db) {
             if let Some(name) = c.name.to_opt() {
                 index.entry(name).or_default().push((key, impl_));
@@ -1878,25 +1881,7 @@ fn ingot_impl_const_index<'db>(
 
 /// The inherent impls of `ingot` whose target type has the head `base` and that
 /// define an associated const named `name`, in order, once for each such const.
-/// Only the impls that can be written for the head are lowered, so a lookup
-/// reads nothing of the impls written for other types.
-pub(crate) fn impls_with_const<'db>(
-    db: &'db dyn HirAnalysisDb,
-    ingot: common::ingot::Ingot<'db>,
-    base: TyBase<'db>,
-    name: IdentId<'db>,
-) -> Vec<Impl<'db>> {
-    indexed_impls_with_const(db, ingot, base, name)
-        .filter(|impl_| {
-            impl_
-                .admissible_inherent_impl_ty(db)
-                .is_some_and(|impl_ty| {
-                    matches!(impl_ty.base_ty(db).data(db), TyData::TyBase(found) if *found == base)
-                })
-        })
-        .collect()
-}
-
+/// A missing key is retained until the deferred target can be compared.
 fn indexed_impls_with_const<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: common::ingot::Ingot<'db>,
@@ -2075,21 +2060,23 @@ pub(crate) fn earliest_conflicting_inherent_const_impl<'db>(
     }
     search_ingots.insert(own_ingot);
 
-    // `ingot_impl_const_map` lists an impl once per matching const, so dedupe
+    // The index lists an impl once per matching const, so dedupe
     // while preserving the stable order used for anchoring.
     let mut ordered: IndexSet<Impl<'db>> = IndexSet::default();
     for ingot in search_ingots {
-        ordered.extend(impls_with_const(db, ingot, *base, name));
+        ordered.extend(indexed_impls_with_const(db, ingot, *base, name));
     }
     let self_idx = ordered.get_index_of(&impl_)?;
 
     // Only report against an *earlier* impl so each conflicting pair yields a
     // single diagnostic, anchored at the first definition.
-    ordered
-        .iter()
-        .take(self_idx)
-        .copied()
-        .find(|&other| inherent_impl_self_types_unify(db, impl_, other))
+    ordered.iter().take(self_idx).copied().find(|&other| {
+        let Some(other_ty) = inherent_overlap_target(db, other, self_ty) else {
+            return false;
+        };
+        matches!(other_ty.base_ty(db).data(db), TyData::TyBase(found) if found == base)
+            && inherent_impl_self_types_unify(db, impl_, self_ty, other, other_ty)
+    })
 }
 
 /// Finds an inherent associated function that an inherent const named `name`
@@ -2119,7 +2106,13 @@ pub(crate) fn shadowed_inherent_fn_for_const<'db>(
         let Some(ItemKind::Impl(fn_impl)) = func.scope().parent_item(db) else {
             continue;
         };
-        if fn_impl == impl_ || inherent_impl_self_types_unify(db, impl_, fn_impl) {
+        if fn_impl == impl_
+            || fn_impl
+                .admissible_inherent_impl_ty(db)
+                .is_some_and(|fn_ty| {
+                    inherent_impl_self_types_unify(db, impl_, self_ty, fn_impl, fn_ty)
+                })
+        {
             return Some(cand.def.name_span());
         }
     }
@@ -2132,14 +2125,10 @@ pub(crate) fn shadowed_inherent_fn_for_const<'db>(
 fn inherent_impl_self_types_unify<'db>(
     db: &'db dyn HirAnalysisDb,
     a: Impl<'db>,
+    a_ty: TyId<'db>,
     b: Impl<'db>,
+    b_ty: TyId<'db>,
 ) -> bool {
-    let (Some(a_ty), Some(b_ty)) = (
-        a.admissible_inherent_impl_ty(db),
-        b.admissible_inherent_impl_ty(db),
-    ) else {
-        return false;
-    };
     // Self types that cannot fit do not overlap, whatever constants they compute.
     if !shape_admits(db, a_ty, b_ty, true) {
         return false;

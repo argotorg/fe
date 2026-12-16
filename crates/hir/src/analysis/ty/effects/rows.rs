@@ -330,7 +330,7 @@ fn direct_row_components<'db>(
         let Selection::Unique(implementor) = solve_cx.select_impl(db, key.inst) else {
             return None;
         };
-        let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
+        let ImplementorOrigin::Hir(impl_trait) = implementor.id().origin(db) else {
             return None;
         };
         return row_effects(impl_trait).is_none().then(Vec::new);

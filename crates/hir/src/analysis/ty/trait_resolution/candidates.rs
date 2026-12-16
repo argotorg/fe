@@ -26,10 +26,11 @@ use crate::{
             ConstComputationId, EvidenceBuilder, PackageEvidence, SemConstId, graph_unsafe_ingots,
         },
         ty::{
+            adt_def::AdtRef,
             canonical::Canonical,
             const_ty::{
-                ConstCaptureEnv, ConstTyData, ConstTyId, type_constants_evidence,
-                written_body_closed_parts_evidence,
+                ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId,
+                type_constants_evidence, written_body_closed_parts_evidence,
             },
             corelib::resolve_core_trait,
             fold::{TyFoldable, TyFolder},
@@ -38,11 +39,14 @@ use crate::{
                 ImplementorId, ImplementorOrigin, TraitInstId, impls_for_trait_def,
                 impls_for_trait_in_ingots, raw_impls_for_self,
             },
-            trait_lower::ImplSelfKey,
+            trait_lower::{
+                ImplSelfKey, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
+                complete_selected_impl,
+            },
             trait_resolution::constraint::collect_candidate_constraints,
             ty_check::where_predicate_bodies,
             ty_def::{PrimTy, TyBase, TyData, TyId},
-            unify::UnificationTable,
+            unify::{UnificationStore, UnificationTableBase},
             visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_sem_const, walk_ty},
         },
     },
@@ -175,6 +179,34 @@ pub(crate) struct InherentCandidate<'db> {
     explicit_receiver: Option<TyId<'db>>,
 }
 
+fn deferred_inherent_target<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: Impl<'db>,
+) -> Option<(TyId<'db>, super::PredicateListId<'db>)> {
+    let assumptions = collect_candidate_constraints(db, impl_.into()).instantiate_identity();
+    let target = crate::analysis::ty::ty_lower::lower_hir_ty_deferred(
+        db,
+        impl_.candidate_target(db)?,
+        impl_.scope(),
+        assumptions,
+    );
+    Some((target, assumptions))
+}
+
+/// At a declaration both sides' parameters are open. A projection may
+/// change the head when normalized, so leave it for the ordinary check.
+pub(crate) fn inherent_overlap_target<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: Impl<'db>,
+    other: TyId<'db>,
+) -> Option<TyId<'db>> {
+    let (target, _) = deferred_inherent_target(db, impl_)?;
+    if !target.has_projection(db) && !shape_admits(db, target, other, true) {
+        return None;
+    }
+    impl_.admissible_inherent_impl_ty(db)
+}
+
 /// Look up the member in syntax before reading even the deferred header.
 /// A typed receiver may supply trailing arguments to a partially applied
 /// target. Both the target prefix and the actual probe key must fit.
@@ -202,13 +234,7 @@ pub(crate) fn admit_inherent<'db>(
         }
         MemberName::Callable(_) => return None,
     };
-    let assumptions = collect_candidate_constraints(db, impl_.into()).instantiate_identity();
-    let target = crate::analysis::ty::ty_lower::lower_hir_ty_deferred(
-        db,
-        impl_.candidate_target(db)?,
-        impl_.scope(),
-        assumptions,
-    );
+    let (target, assumptions) = deferred_inherent_target(db, impl_)?;
     if !spine_admits(db, target, receiver) {
         return None;
     }
@@ -256,7 +282,7 @@ pub(crate) enum Pattern<'db> {
 }
 
 /// An implementation that the candidate relation admits for a requirement.
-/// Built only by [`admit`], so that an implementation header is compared with a
+/// Established by [`admit`], so that an implementation header is compared with a
 /// requirement only after its shape fits: nothing is lowered or evaluated
 /// beyond the header for an implementation that does not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -269,9 +295,92 @@ impl<'db> Candidate<'db> {
         self.implementor
     }
 
+    /// Complete only the requested binding on the already admitted header.
+    /// The clause retains the original candidate for the selected identity.
+    pub(crate) fn with_binding(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        name: IdentId<'db>,
+        mode: ConstBodyLowering,
+    ) -> Option<Self> {
+        let implementor = match mode {
+            ConstBodyLowering::Deferred => {
+                complete_candidate_impl_assoc_ty(db, self.implementor, name)
+            }
+            ConstBodyLowering::Eager => complete_impl_assoc_ty(db, self.implementor, name),
+        }?;
+        Some(Self { implementor })
+    }
+
+    pub(crate) fn complete_selected(self, db: &'db dyn HirAnalysisDb) -> Option<Self> {
+        let implementor = complete_selected_impl(db, self.implementor)?;
+        Some(Self { implementor })
+    }
+
     /// The header with fresh inference variables for its parameters, in `table`.
-    pub(crate) fn instantiate(self, table: &mut UnificationTable<'db>) -> ImplementorId<'db> {
+    pub(crate) fn instantiate<U: UnificationStore<'db>>(
+        self,
+        table: &mut UnificationTableBase<'db, U>,
+    ) -> ImplementorId<'db> {
         table.instantiate_with_fresh_vars(self.implementor)
+    }
+}
+
+/// The solver selected either an admitted implementation, an assumption or
+/// a builtin. The interned ID already stores which: folding preserves origin,
+/// so no additional tag participates in answer identity or ordering.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, salsa::SalsaValue)]
+pub(crate) struct SelectedImpl<'db>(ImplementorId<'db>);
+
+const _: () = assert!(
+    std::mem::size_of::<SelectedImpl<'static>>() == std::mem::size_of::<ImplementorId<'static>>()
+);
+
+impl<'db> SelectedImpl<'db> {
+    pub(super) fn admitted(candidate: Candidate<'db>) -> Self {
+        Self(candidate.implementor())
+    }
+
+    pub(super) fn assumption(db: &'db dyn HirAnalysisDb, inst: TraitInstId<'db>) -> Self {
+        Self(ImplementorId::assumption(db, inst))
+    }
+
+    pub(super) fn builtin(db: &'db dyn HirAnalysisDb, id: ImplementorId<'db>) -> Self {
+        assert!(matches!(
+            id.origin(db),
+            ImplementorOrigin::Callable | ImplementorOrigin::Structural
+        ));
+        Self(id)
+    }
+
+    pub(crate) fn id(self) -> ImplementorId<'db> {
+        self.0
+    }
+
+    /// HIR and virtual contract entries only enter through an admitted
+    /// clause. Reuse its proof without matching a normalized goal again.
+    pub(crate) fn candidate(self, db: &'db dyn HirAnalysisDb) -> Option<Candidate<'db>> {
+        match self.0.origin(db) {
+            ImplementorOrigin::Hir(_) | ImplementorOrigin::VirtualContract(_) => Some(Candidate {
+                implementor: self.0,
+            }),
+            ImplementorOrigin::Assumption
+            | ImplementorOrigin::Callable
+            | ImplementorOrigin::Structural => None,
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for SelectedImpl<'db> {
+    fn super_fold_with<F: TyFolder<'db>>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self {
+        Self(self.0.fold_with(db, folder))
+    }
+}
+
+impl<'db> TyVisitable<'db> for SelectedImpl<'db> {
+    fn visit_with<V: TyVisitor<'db> + ?Sized>(&self, visitor: &mut V) {
+        self.0.visit_with(visitor);
     }
 }
 
@@ -382,6 +491,129 @@ pub(crate) fn shape_admits<'db>(
 
 // Candidates and their charge --------------------------------------------------
 
+/// The solver and the evidence walk search the same ordered, deduplicated
+/// pair of environments. The solver needs no second collection.
+pub(crate) fn goal_candidates<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin: Ingot<'db>,
+    goal: TraitInstId<'db>,
+    holes: bool,
+) -> impl Iterator<Item = Candidate<'db>> + 'db {
+    let (primary, secondary) =
+        TraitSolveCx::search_ingots_for_trait_inst_with_origin(db, origin, goal);
+    let pattern = if holes {
+        Pattern::TraitWithHoles(goal)
+    } else {
+        Pattern::Trait(goal)
+    };
+    impls_for_trait_in_ingots(db, primary, secondary, Canonical::new(db, goal))
+        .iter()
+        .filter_map(move |&header| admit(db, &pattern, header))
+}
+
+/// A pin question searches only the ADT's ingot environment.
+pub(crate) fn pin_candidates<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    ty: TyId<'db>,
+    pinned: Trait<'db>,
+) -> impl Iterator<Item = Candidate<'db>> + 'db {
+    let pattern = Pattern::SelfTy {
+        ty,
+        trait_: Some(pinned),
+        member: None,
+    };
+    impls_for_trait_def(db, ingot, pinned)
+        .iter()
+        .filter_map(move |&header| admit(db, &pattern, header))
+}
+
+/// A declaration cannot conflict with itself, including when its checked
+/// associated types differ from those on the deferred header.
+pub(crate) fn overlap_candidates<'db>(
+    db: &'db dyn HirAnalysisDb,
+    current: ImplementorId<'db>,
+) -> impl Iterator<Item = (Candidate<'db>, Candidate<'db>)> + 'db {
+    let own = current.hir_impl_trait(db);
+    let ingot = own.top_mod(db).ingot(db);
+    impls_for_trait_def(db, ingot, current.trait_(db).def(db))
+        .iter()
+        .copied()
+        .filter(move |other| other.hir_impl_trait(db) != own)
+        .filter_map(move |other| {
+            let current = admit(db, &Pattern::Overlap(other), current)?;
+            let other = admit(db, &Pattern::Overlap(current.implementor()), other)?;
+            Some((other, current))
+        })
+}
+
+/// Drop covers the whole ADT, regardless of the instantiation being dropped.
+pub(crate) fn drop_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtRef<'db>,
+    drop: Trait<'db>,
+) -> Option<ImplementorId<'db>> {
+    impls_for_trait_def(db, adt.scope().ingot(db), drop)
+        .iter()
+        .copied()
+        .find(|implementor| {
+            implementor
+                .self_ty(db)
+                .adt_def(db)
+                .is_some_and(|def| def.adt_ref(db) == adt)
+        })
+}
+
+/// A conditional Copy impl also rules out declaring Drop.
+pub(crate) fn has_copy_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    copy: Trait<'db>,
+    adt_ty: TyId<'db>,
+) -> bool {
+    impls_for_trait_def(db, ingot, copy)
+        .iter()
+        .any(|implementor| implementor.self_ty(db).base_ty(db) == adt_ty)
+}
+
+/// A negative shortcut before solving a concrete Copy goal. Unknown
+/// implementation heads must still reach the solver.
+pub(crate) fn copy_head_possible<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    inst: TraitInstId<'db>,
+    self_base: TyId<'db>,
+) -> bool {
+    let trait_def = inst.def(db);
+    let (primary, secondary) = solve_cx.search_ingots_for_trait_inst(db, inst);
+    [Some(primary), secondary]
+        .into_iter()
+        .flatten()
+        .any(|ingot| {
+            impls_for_trait_def(db, ingot, trait_def)
+                .iter()
+                .any(|implementor| copy_impl_self_may_match(db, implementor.self_ty(db), self_base))
+        })
+}
+
+fn copy_impl_self_may_match<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_self: TyId<'db>,
+    target_base: TyId<'db>,
+) -> bool {
+    let impl_base = impl_self.base_ty(db);
+    if impl_base.has_param(db)
+        || impl_base.has_var(db)
+        || matches!(
+            impl_base.data(db),
+            TyData::AssocTy(_) | TyData::QualifiedTy(_)
+        )
+    {
+        return true;
+    }
+    impl_base == target_base
+}
+
 /// The implementations that `pattern` admits, in the search scope of the
 /// requirement: a trait goal searches the environment of its self type's package
 /// (or `origin`'s, when it has none) and of the trait's; a self type searches
@@ -394,9 +626,13 @@ pub(crate) fn candidates<'db>(
 ) -> Vec<Candidate<'db>> {
     let raw: Vec<ImplementorId<'db>> = match pattern {
         Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
-            let (primary, secondary) =
-                TraitSolveCx::search_ingots_for_trait_inst_with_origin(db, origin, *goal);
-            impls_for_trait_in_ingots(db, primary, secondary, Canonical::new(db, *goal)).clone()
+            return goal_candidates(
+                db,
+                origin,
+                *goal,
+                matches!(pattern, Pattern::TraitWithHoles(_)),
+            )
+            .collect();
         }
         Pattern::SelfTy { ty, trait_, .. } => {
             let mut ingots = vec![origin];
