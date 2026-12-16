@@ -1131,12 +1131,19 @@ pub(crate) struct PathRequirements<'db> {
     /// with `type Tagged<T: Preset> = Small`. The alias's expansion does not
     /// hold them, even when it uses the parameter.
     pub(crate) bounds: Vec<TraitInstId<'db>>,
+    /// Receiver types whose applied families can disappear at member lookup.
+    pub(crate) family_receivers: Vec<TyId<'db>>,
 }
 
 impl<'db> PathRequirements<'db> {
     /// Adds what the resolution of one segment requires. This reads only
     /// declarations, so inference can call it while it resolves.
-    pub(crate) fn add(&mut self, db: &'db dyn HirAnalysisDb, res: &PathRes<'db>) {
+    pub(crate) fn add(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        res: &PathRes<'db>,
+        is_receiver: impl FnOnce() -> bool,
+    ) {
         fn collect<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, found: &mut Vec<TyId<'db>>) {
             for &arg in ty.decompose_ty_app(db).1 {
                 collect(db, arg, found);
@@ -1150,6 +1157,19 @@ impl<'db> PathRequirements<'db> {
         }
         for ty in path_res_tys(db, res.clone()) {
             collect(db, ty, &mut self.applications);
+        }
+        if let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = res {
+            let receiver = match ty.data(db) {
+                TyData::QualifiedTy(inst) => inst.self_ty(db),
+                _ => *ty,
+            };
+            if receiver
+                .flags(db)
+                .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION)
+                && is_receiver()
+            {
+                self.family_receivers.push(receiver);
+            }
         }
         if let PathRes::TyAlias(alias, _, Some(args)) = res {
             let bounds = collect_constraints(db, alias.alias.into()).instantiate(db, args);
@@ -1729,7 +1749,7 @@ fn written_applications<'db>(
                 for &ty in written
                     .valid_lowered(db)
                     .iter()
-                    .chain(&written.requirements.path.applications)
+                    .chain(&written.requirements.applications)
                 {
                     examined(db, ty, &mut found);
                 }
@@ -1788,17 +1808,9 @@ pub(super) struct WrittenType<'db> {
     /// resolves ambiguous one-segment paths to constants before types).
     position: TypePosition,
     /// What the segments of its path require.
-    requirements: WrittenTypeRequirements<'db>,
+    requirements: PathRequirements<'db>,
     /// The index of the first entry nested in this type.
     nested_from: usize,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, SalsaValue)]
-struct WrittenTypeRequirements<'db> {
-    path: PathRequirements<'db>,
-    /// Terms resolved by prefixes of the written path before member lookup
-    /// can erase their family applications.
-    family_receivers: Vec<TyId<'db>>,
 }
 
 impl<'db> WrittenType<'db> {
@@ -2142,7 +2154,7 @@ fn collect_written<'db>(
                     lower_hir_ty_with_requirements(db, hir_ty, scope, assumptions, position);
                 (Some(ty), requirements)
             } else {
-                (None, WrittenTypeRequirements::default())
+                (None, PathRequirements::default())
             };
             let nested_from = self.entries.len();
             self.type_depth += 1;
@@ -2196,7 +2208,7 @@ fn lower_hir_ty_with_requirements<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     position: TypePosition,
-) -> (TyId<'db>, WrittenTypeRequirements<'db>) {
+) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
     let (ty, resolutions, path) = match hir_ty.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
@@ -2237,25 +2249,18 @@ fn lower_hir_ty_with_requirements<'db>(
             None,
         ),
     };
-    let mut requirements = WrittenTypeRequirements::default();
+    let mut requirements = PathRequirements::default();
     let mut prefixes = None;
     for (resolved, res) in &resolutions {
-        requirements.path.add(db, res);
-        if let PathRes::Ty(receiver) | PathRes::TyAlias(_, receiver, _) = res
-            && receiver
-                .flags(db)
-                .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION)
-        {
+        requirements.add(db, res, || {
             let prefixes = prefixes.get_or_insert_with(|| {
                 std::iter::successors(path.and_then(|path| path.parent(db)), |path| {
                     path.parent(db)
                 })
                 .collect::<FxHashSet<_>>()
             });
-            if prefixes.contains(resolved) {
-                requirements.family_receivers.push(*receiver);
-            }
-        }
+            prefixes.contains(resolved)
+        });
     }
     (ty, requirements)
 }
@@ -2298,7 +2303,7 @@ fn written_type_check_query<'db>(
                 None
             }
             WrittenEntry::Type(written) => {
-                let alias_bounds = &written.requirements.path.bounds;
+                let alias_bounds = &written.requirements.bounds;
                 let has_unmet_bound = !alias_bounds.is_empty()
                     && !check_goals_wf(db, solve_cx(written.scope), alias_bounds).is_wf();
                 if has_unmet_bound {
@@ -2315,7 +2320,6 @@ fn written_type_check_query<'db>(
                         .or_else(|| {
                             written
                                 .requirements
-                                .path
                                 .applications
                                 .iter()
                                 .find_map(|&application| {
@@ -2457,7 +2461,7 @@ pub(super) fn written_bound_failures<'db>(
                 (owned.0, &owned.1)
             }
         };
-        let alias_failure = requirements.path.bounds.iter().find_map(|&bound| {
+        let alias_failure = requirements.bounds.iter().find_map(|&bound| {
             let wf = check_goals_wf(db, solve_cx, &[bound]);
             wf.diag(db, written.span.clone(), true)
                 .map(|diag| (wf, diag))

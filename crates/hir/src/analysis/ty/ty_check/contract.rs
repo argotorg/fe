@@ -476,7 +476,7 @@ fn resolve_recv_path<'db>(
     let mut observe_segment = |segment: PathId<'db>,
                                reso: &mut PathRes<'db>,
                                assoc_trait_nameable| {
-        requirements.add(db, reso);
+        requirements.add(db, reso, || segment != path);
         if invisible.is_none() && segment.segment_index(db) >= offset {
             invisible = segment_visibility_error(db, segment, reso, assoc_trait_nameable, scope);
         }

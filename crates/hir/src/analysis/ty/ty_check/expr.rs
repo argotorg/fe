@@ -16,8 +16,9 @@ use crate::core::{
 use crate::span::{DynLazySpan, types::LazyTySpan};
 
 use super::{
-    BodyOwner, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef, EffectArg,
-    EffectArgTarget, RecordLike, SemanticExprLowering, SumShapeOp, Typeable, ValuePathRef,
+    BodyOwner, BodyPathSite, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef,
+    EffectArg, EffectArgTarget, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
+    ValuePathRef,
     effect_env::{FrameLookupResult, MatchedKeyedEntry},
     env::{
         BindingAccess, ClosureExpectation, EffectOrigin, EffectParamSite, ExprProp, LocalBinding,
@@ -4571,6 +4572,7 @@ impl<'db> TyChecker<'db> {
                 true,
                 path_span.clone(),
                 path_expr_span.clone().into(),
+                BodyPathSite::Expr(expr),
                 &lowering_cx,
             ) {
                 Ok(r) => ResolvedPathInBody::Reso(r),
@@ -5028,6 +5030,7 @@ impl<'db> TyChecker<'db> {
             true,
             path_span.clone(),
             span.clone().into(),
+            BodyPathSite::Expr(expr),
             &lowering_cx,
         ) {
             Ok(reso) => reso,

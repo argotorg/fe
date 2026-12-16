@@ -1505,6 +1505,10 @@ impl<G: (Constraint)> HasMiddle for Req<G> { type Middle = Req<G> }
 trait Provider { type Fam: * -> Constraint }
 struct Source {}
 impl Provider for Source { type Fam = trait Foo }
+trait Make { type Value }
+struct Src<P: * -> Constraint> {}
+impl<P: * -> Constraint> Make for Src<P> { type Value = Req<P<NoBar>> }
+type Hidden<P: * -> Constraint> = Wrap<<Src<P> as Make>::Value>
 ";
     for (name, ty, span) in [
         (
@@ -1543,6 +1547,16 @@ impl Provider for Source { type Fam = trait Foo }
             "App<<Source as Provider>::Fam, NoBar>::Out",
             "App<<Source as Provider>::Fam, NoBar>::Out",
         ),
+        (
+            "projected_whole",
+            "Hidden<trait Foo>::Out",
+            "Hidden<trait Foo>::Out",
+        ),
+        (
+            "projected_whole_direct",
+            "Hidden<trait Foo>",
+            "Hidden<trait Foo>",
+        ),
     ] {
         let source = format!("{prelude}type Result = {ty}\n");
         assert_eq!(
@@ -1557,11 +1571,79 @@ impl Provider for Source { type Fam = trait Foo }
         "Nested<trait Foo, HasBar>::Out",
         "App<trait Foo, HasBar>::Middle::Out",
         "App<<Source as Provider>::Fam, HasBar>::Out",
+        "Hidden<trait Foo<HasBar>>::Out",
     ] {
         let source = format!("{prelude}type Result = {ty}\nconst RESULT: Result = 7\n");
         assert!(
             diagnostic_codes("family_receiver_valid.fe", &source).is_empty(),
             "{ty}"
+        );
+    }
+}
+
+#[test]
+fn applied_family_receivers_are_checked_after_value_and_pattern_inference() {
+    let prelude = "\
+trait Bar {}
+struct NoBar {}
+struct HasBar {}
+impl Bar for HasBar {}
+trait Foo<T: Bar = Self> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+trait HasOut { type Out }
+impl<G: (Constraint)> HasOut for Req<G> { type Out = u8 }
+trait Value { const V: u8 }
+impl Value for u8 { const V: u8 = 7 }
+enum Choice<A> { Item(A) }
+struct Ticket<G: (Constraint), A> {}
+type Branch<P: * -> Constraint, A> = Ticket<P<A>, A>
+impl<G: (Constraint), A> HasOut for Ticket<G, A> { type Out = Choice<A> }
+impl<G: (Constraint), A> Ticket<G, A> { fn make(_ x: A) -> Self { Ticket {} } }
+";
+    for (declaration, span) in [
+        (
+            "fn bad() -> u8 { App<trait Foo, NoBar>::Out::V }",
+            "App<trait Foo, NoBar>::Out::V",
+        ),
+        (
+            "fn bad() -> Choice<NoBar> { Branch<trait Foo, NoBar>::Out::Item(NoBar {}) }",
+            "Branch<trait Foo, NoBar>::Out::Item",
+        ),
+        (
+            "fn bad() -> Choice<NoBar> { Branch<trait Foo>::Out::Item(NoBar {}) }",
+            "Branch<trait Foo>::Out::Item",
+        ),
+        (
+            "fn bad(_ x: Choice<NoBar>) -> u8 { match x { Branch<trait Foo, NoBar>::Out::Item(_) => 1 } }",
+            "Branch<trait Foo, NoBar>::Out::Item(_)",
+        ),
+        (
+            "fn bad(_ x: Choice<NoBar>) -> u8 { match x { Branch<trait Foo>::Out::Item(_) => 1 } }",
+            "Branch<trait Foo>::Out::Item(_)",
+        ),
+        (
+            "fn bad() { let _x = Branch<trait Foo, NoBar>::make(NoBar {}); }",
+            "Branch<trait Foo, NoBar>::make",
+        ),
+    ] {
+        let source = format!("{prelude}{declaration}\n");
+        assert_eq!(
+            primary_span_texts("family_receiver_value.fe", &source),
+            vec![("6-0003".into(), span.into())],
+            "{declaration}"
+        );
+    }
+    for declaration in [
+        "fn good() -> u8 { App<trait Foo, HasBar>::Out::V }",
+        "fn good() -> Choice<HasBar> { Branch<trait Foo>::Out::Item(HasBar {}) }",
+        "fn good(_ x: Choice<HasBar>) -> u8 { match x { Branch<trait Foo>::Out::Item(_) => 1 } }",
+        "fn good() { let _x = Branch<trait Foo>::make(HasBar {}); }",
+    ] {
+        let source = format!("{prelude}{declaration}\n");
+        assert!(
+            diagnostic_codes("family_receiver_value_valid.fe", &source).is_empty(),
+            "{declaration}"
         );
     }
 }
