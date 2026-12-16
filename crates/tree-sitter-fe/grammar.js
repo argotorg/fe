@@ -45,6 +45,7 @@ module.exports = grammar({
   ],
 
   word: $ => $.identifier,
+  inline: $ => [$._contextual_identifier],
 
   supertypes: $ => [
     $._type,
