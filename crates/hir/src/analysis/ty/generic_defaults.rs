@@ -5,7 +5,7 @@ use salsa::SalsaValue;
 use super::{
     binder::Binder,
     const_ty::{
-        ConstBodyLowering, ConstCanonEnv, ConstCanonMode, ConstCaptureEnv, ConstTyId,
+        ConstBodyLowering, ConstCanonEnv, ConstCanonMode, ConstCaptureEnv, ConstTyData, ConstTyId,
         LoweringContext, UnevaluatedConstPolicy, canonicalize_ty_for_mode,
     },
     diagnostics::{TyDiagCollection, TyLowerDiag},
@@ -27,7 +27,7 @@ use super::{
         SourceParamIndex, SubstError, collect_generic_params, lower_hir_ty_with_resolutions,
         param_schema,
     },
-    visitor::{TyVisitable, TyVisitor, walk_ty},
+    visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty},
 };
 
 use crate::{
@@ -39,17 +39,17 @@ use crate::{
     },
     hir_def::{
         Body, Expr, ExprId, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, Pat,
-        PatId, PathId, scope_graph::ScopeId,
+        PatId, PathId, TypeId, TypeKind, scope_graph::ScopeId,
     },
     semantic::trait_self_predicate,
-    span::{item::LazyBodySpan, path::LazyPathSpan},
+    span::{item::LazyBodySpan, path::LazyPathSpan, types::LazyTySpan},
     visitor::{
         Visitor, VisitorCtxt,
         prelude::{LazyExprSpan, LazyPatSpan},
-        walk_body, walk_expr, walk_pat, walk_path,
+        walk_body, walk_expr, walk_pat, walk_path, walk_type,
     },
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Unelaborated declaration predicates. No caller or effect-provider predicates
 /// are allowed to influence name resolution within a default.
@@ -852,6 +852,7 @@ pub(crate) fn const_body_parameter_dependencies<'db>(
         schema: param_schema(db, owner, ParamBasis::Full),
         keys: Default::default(),
         seen: Default::default(),
+        nested_expected: Default::default(),
         opaque: false,
     };
     collector.visit_body(&mut VisitorCtxt::with_body(db, body), body);
@@ -874,6 +875,7 @@ struct ConstBodyDependencies<'db> {
     schema: ParamSchemaId<'db>,
     keys: common::indexmap::IndexSet<ParamKey<'db>>,
     seen: FxHashSet<TyId<'db>>,
+    nested_expected: FxHashMap<Body<'db>, TyId<'db>>,
     opaque: bool,
 }
 
@@ -890,17 +892,43 @@ impl<'db> TyVisitor<'db> for ConstBodyDependencies<'db> {
             walk_ty(self, ty);
         }
     }
+
+    fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+        if let ConstTyData::UnEvaluated {
+            body,
+            template_ty,
+            ty,
+            ..
+        } = const_ty.data(self.db)
+            && let Some(expected) = template_ty.or(*ty)
+        {
+            self.nested_expected.insert(*body, expected);
+        }
+        walk_const_ty(self, const_ty);
+    }
 }
 
 impl<'db> Visitor<'db> for ConstBodyDependencies<'db> {
     fn visit_body(&mut self, ctxt: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
         if self.typed.body() == Some(body) {
             walk_body(self, ctxt, body);
+        } else if let Some(keys) = self.nested_expected.get(&body).and_then(|&expected| {
+            const_body_parameter_dependencies(self.db, body, expected, self.schema.owner(self.db))
+                .as_ref()
+        }) {
+            self.keys.extend(keys.iter().copied());
         } else {
-            // This template has no resolved operands for a separately inferred
-            // anonymous body inside one of its written types.
+            // A separately inferred body whose expected type was erased before
+            // inference needs a type template to resolve implicit operands.
             self.opaque = true;
         }
+    }
+
+    fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, ty: TypeId<'db>) {
+        if let TypeKind::Array(_, Partial::Present(length)) = ty.data(self.db) {
+            self.nested_expected.insert(*length, TyId::usize(self.db));
+        }
+        walk_type(self, ctxt, ty);
     }
 
     fn visit_expr(
@@ -909,6 +937,9 @@ impl<'db> Visitor<'db> for ConstBodyDependencies<'db> {
         expr: ExprId,
         data: &Expr<'db>,
     ) {
+        if let Expr::ArrayRep(_, Partial::Present(length)) = data {
+            self.nested_expected.insert(*length, TyId::usize(self.db));
+        }
         if self.typed.body() == Some(ctxt.body()) {
             let typed = self.typed;
             typed.expr_ty(self.db, expr).visit_with(self);

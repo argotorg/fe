@@ -831,6 +831,11 @@ impl Limit for Three { const END: usize = 3 }
     );
     let shadowed = loop_.replace("i += 1", "let M: usize = 1\n            i += M");
     assert_eq!(check(open, "", &shadowed, alias), missing("trait T<3>"));
+    let with_array = loop_.replace("i += 1", "let _: [u8; {1}] = [0]\n            i += 1");
+    assert_eq!(
+        check("const N: usize", "", &with_array, alias),
+        missing("trait T<3>")
+    );
 
     let failed_block = block.replace("= N", "= N - 5");
     let failed_loop = loop_.replace("i < N", "i < N - 5");
