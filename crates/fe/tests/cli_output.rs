@@ -9439,8 +9439,11 @@ pub struct Z {}
 impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
 pub type Mix<T> = (T, D<3>)
 pub type Repeat<T> = (T, T)
+pub type Hidden<T = D<3>> = T
 "#,
         &[
+            ("pin_hidden", "pub type Use = d::Hidden\n", &["1:16"]),
+            ("pin_explicit", "pub type Use = d::Hidden<d::Z>\n", &[]),
             (
                 "pin",
                 r#"pub type Pair = (d::D<3>, bool)
@@ -9535,6 +9538,71 @@ impl Tr for S {}
             "pub type X = <d::S as d::Tr>::Out\n",
             &["1:14"],
         )],
+    );
+}
+
+#[test]
+fn test_cli_check_charges_only_applied_candidate_defaults() {
+    check_written_trust_sites(
+        r#"pub type Forget<const N: usize> = u8
+pub trait Gate<X = Forget<{ u::peek() }>> {}
+pub struct W<T> {}
+impl<T> Gate for W<T> {}
+pub trait Entry {}
+pub struct Wrap<T> {}
+impl<T> Entry for Wrap<T> where T: Gate {}
+"#,
+        &[
+            (
+                "erased",
+                "pub fn f<T>() where d::W<T>: d::Gate<u8> {}\n",
+                &["1:21"],
+            ),
+            (
+                "erased_plain",
+                "pub fn f<T>() where d::W<T>: d::Gate<u16> {}\n",
+                &[],
+            ),
+            (
+                "erased_predicate",
+                "pub fn f<T>() where d::Wrap<T>: d::Entry {}\n",
+                &["1:21"],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        r#"pub type Forget<const N: usize> = u8
+pub trait Gate<X = Forget<{ u::peek() }>> {}
+pub struct W<T> {}
+impl<T> Gate<u8> for W<T> {}
+"#,
+        &[(
+            "erased_override",
+            "pub fn f<T>() where d::W<T>: d::Gate<u8> {}\n",
+            &[],
+        )],
+    );
+    check_written_trust_sites(
+        r#"pub type Forget<const N: usize> = u8
+const fn dependent(_ n: usize) -> usize {
+    if n == 3 { u::peek() } else { 0 }
+}
+pub trait Gate<const N: usize, X = Forget<{ dependent(N) }>> {}
+pub struct W<T, const N: usize> {}
+impl<T, const N: usize> Gate<N> for W<T, N> {}
+"#,
+        &[
+            (
+                "default_generic",
+                "pub fn f<T>() where d::W<T, 3>: d::Gate<3, u8> {}\n",
+                &["1:21"],
+            ),
+            (
+                "default_safe",
+                "pub fn f<T>() where d::W<T, 2>: d::Gate<2, u8> {}\n",
+                &[],
+            ),
+        ],
     );
 }
 

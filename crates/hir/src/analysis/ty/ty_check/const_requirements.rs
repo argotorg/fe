@@ -3490,12 +3490,28 @@ pub(crate) fn is_candidate_header_body<'db>(
 pub(crate) fn candidate_written_terms<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
-) -> Vec<TyId<'db>> {
-    use crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints;
+) -> (Vec<TyId<'db>>, PackageEvidence<'db>) {
+    use crate::analysis::ty::trait_resolution::constraint::{
+        collect_candidate_constraints, record_candidate_trait_refs,
+    };
     let assumptions = collect_candidate_constraints(db, owner).instantiate_identity();
     let mut terms = Vec::new();
+    let mut defaults = EvidenceSink::for_query();
+    let mut retain = |records: Vec<RecordedConst<'db>>, terms: &mut Vec<TyId<'db>>| {
+        for (term, _, source, applied) in records {
+            defaults.union(db, applied);
+            if source.is_some()
+                && let RecordedTerm::Constant(ty) = term
+            {
+                terms.push(ty);
+            }
+        }
+    };
+    let cx = LoweringContext::deferred().recording_resolutions();
+    record_candidate_trait_refs(db, owner, assumptions, &cx);
+    retain(cx.into_recorded().2, &mut terms);
     for &(ty, path, scope) in &candidate_header_sites(db, owner).paths {
-        let (_, resolutions, _, _) = lower_hir_ty_with_resolutions(
+        let (_, resolutions, _, records) = lower_hir_ty_with_resolutions(
             db,
             ty,
             scope,
@@ -3503,6 +3519,7 @@ pub(crate) fn candidate_written_terms<'db>(
             TypePosition::Type,
             ConstBodyLowering::Deferred,
         );
+        retain(records, &mut terms);
         // Read explicit bodies with the type given by the written
         // position, even if argument completion failed. Non-body
         // arguments (including named constants and nested types)
@@ -3524,7 +3541,7 @@ pub(crate) fn candidate_written_terms<'db>(
     }
     let mut seen = FxHashSet::default();
     terms.retain(|&term| seen.insert(term));
-    terms
+    (terms, defaults.finish(db))
 }
 
 /// The anonymous constants passed to the segments of a trait reference's

@@ -522,7 +522,13 @@ impl<'db> GenericParamTypeSet<'db> {
             // default writes: the bounds, projections and constants the
             // lowered default no longer holds (an alias's bounds, a
             // constant already evaluated). They hold of the use.
-            if from_default && let Some(lowering_cx) = application.lowering_cx() {
+            // Structural discovery has no consumer for the written
+            // requirements. Reading them would eagerly check a default
+            // before knowing whether the implementation is a candidate.
+            if from_default
+                && let Some(lowering_cx) = application.lowering_cx()
+                && (lowering_cx.captures_arguments() || lowering_cx.captures_trait_defaults())
+            {
                 carry_default_requirements(db, owner, index, &subst, lowering_cx);
             }
             // Explicit eager const arguments must have the same identity
