@@ -609,9 +609,11 @@ pub(super) fn declaration_judged<'db>(
         ItemKind::Contract(contract) => contract_slot_bodies(db, contract).collect(),
         _ => Vec::new(),
     };
+    let predicates = where_predicate_bodies(db, item);
     for evaluation in declaration_const_evaluations(db, item) {
-        // A contract's slot is reported where it is written.
-        let place = if slots.contains(&evaluation.body) {
+        // A closed predicate is evaluated here and also judged as written
+        // below. Both routes report the same author at the same predicate.
+        let place = if slots.contains(&evaluation.body) || predicates.contains(&evaluation.body) {
             SemanticDiagnosticSpan::Written(evaluation.body.span().into())
         } else {
             SemanticDiagnosticSpan::Item(item)
@@ -620,7 +622,7 @@ pub(super) fn declaration_judged<'db>(
     }
     // A condition of the `where` clause that depends on a parameter is checked
     // where the declaration is used, and what it writes is judged here.
-    for body in where_predicate_bodies(db, item) {
+    for body in predicates {
         found.push((
             SemanticDiagnosticSpan::Written(body.span().into()),
             written_body_closed_parts_evidence(db, body, TyId::bool(db)),

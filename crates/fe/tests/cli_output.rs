@@ -10941,3 +10941,71 @@ impl Foreign<{ u::peek() }> {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
+
+/// A closed predicate is evaluated when checking the declaration and when
+/// judging what was written. Both evaluations point at the same predicate.
+#[test]
+fn test_cli_check_reports_a_closed_const_predicate_once_where_written() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    write_package_using_u(
+        root,
+        "helper",
+        "pub const fn test(_ n: usize) -> bool {
+    if n == 3 { u::peek() == 4 } else { true }
+}
+",
+        true,
+    );
+    for (name, params, place) in [
+        ("closed", "", "src/lib.fe:1:18"),
+        ("generic", "<T>", "src/lib.fe:1:21"),
+    ] {
+        for n in [3, 2] {
+            for grant in [false, true] {
+                let case = format!("{name}_{n}_{grant}");
+                let package = root.join(&case);
+                let permission = if grant { ", allow_unsafe = true" } else { "" };
+                fs::create_dir_all(package.join("src")).expect("create predicate case");
+                fs::write(
+                    package.join("fe.toml"),
+                    format!(
+                        "[ingot]\nname = \"{case}\"\nversion = \"0.1.0\"\n[dependencies]\nhelper = {{ path = \"../helper\"{permission} }}\n"
+                    ),
+                ).expect("write predicate manifest");
+                fs::write(
+                    package.join("src/lib.fe"),
+                    format!("pub fn f{params}() where {{ helper::test({n}) }} {{}}\n"),
+                )
+                .expect("write predicate source");
+                let (out, rc) =
+                    run_fe_check_bounded_with_env(&package, 90, &[("FE_TRUST_ORACLE", "1")])
+                        .unwrap_or_else(|| panic!("{case}: check timed out"));
+                let denied = n == 3 && !grant;
+                assert_eq!(rc, i32::from(denied), "{case}: {out}");
+                assert_eq!(
+                    out.matches("error[").count(),
+                    usize::from(denied),
+                    "{case}: {out}"
+                );
+                assert!(!out.contains("trust-oracle:"), "{case}: {out}");
+                if denied {
+                    assert!(
+                        out.contains("error[16-0015]: call reaches unsafe code in `u`"),
+                        "{case}: {out}"
+                    );
+                    let primary = out.lines().find(|line| line.contains("src/lib.fe:"));
+                    assert!(
+                        primary.is_some_and(|line| line.ends_with(place)),
+                        "{case}: {out}"
+                    );
+                    assert!(
+                        !out.contains("is compared with the requirement here"),
+                        "{case}: {out}"
+                    );
+                }
+            }
+        }
+    }
+}
