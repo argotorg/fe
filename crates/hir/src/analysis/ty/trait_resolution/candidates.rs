@@ -819,6 +819,62 @@ enum ChargeRoot<'db> {
     Inherent(InherentCandidate<'db>, TyId<'db>),
 }
 
+/// One worklist per root, with the table solver's resource limits.
+/// Depth alone permits exponentially many siblings. A repeated edge
+/// still takes a step, even if the candidate key has already been seen.
+/// Exhaustion is a failed check, never a completed generic proof.
+struct ChargeQueue<T> {
+    pending: VecDeque<T>,
+    limits: tablesolve::Limits,
+    exhausted: bool,
+}
+
+impl<T> ChargeQueue<T> {
+    fn new(limits: tablesolve::Limits) -> Self {
+        Self {
+            limits,
+            pending: VecDeque::new(),
+            exhausted: false,
+        }
+    }
+
+    fn step(&mut self) -> bool {
+        if let Some(remaining) = &mut self.limits.max_steps {
+            if *remaining == 0 {
+                self.exhausted = true;
+                return false;
+            }
+            *remaining -= 1;
+        }
+        !self.exhausted
+    }
+
+    fn admit(&mut self, distinct: usize) -> bool {
+        self.exhausted |= self.limits.max_tables.is_some_and(|limit| distinct > limit);
+        !self.exhausted
+    }
+
+    fn push(&mut self, item: T) {
+        if self
+            .limits
+            .max_pending_work
+            .is_some_and(|limit| self.pending.len() >= limit)
+        {
+            self.exhausted = true;
+        } else if self.step() {
+            self.pending.push_back(item);
+        }
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        if self.exhausted {
+            None
+        } else {
+            self.pending.pop_front()
+        }
+    }
+}
+
 fn charge<'db>(
     db: &'db dyn HirAnalysisDb,
     root: ChargeRoot<'db>,
@@ -850,7 +906,7 @@ fn charge<'db>(
         });
         type_depth_growth_exceeded(initial_depth, depth.measure(goal))
     };
-    let mut pending = VecDeque::new();
+    let mut pending = ChargeQueue::new(tablesolve::Limits::default());
     match &root {
         ChargeRoot::Inherent(candidate, receiver) => {
             let receiver = *receiver;
@@ -884,11 +940,14 @@ fn charge<'db>(
             );
         }
         ChargeRoot::Trait(pattern) => {
-            pending.push_back((pattern.clone(), false));
+            pending.push((pattern.clone(), false));
         }
     }
-    while let Some((pattern, generic)) = pending.pop_front() {
+    while let Some((pattern, generic)) = pending.pop() {
         for candidate in candidates(db, &pattern, origin) {
+            if !pending.step() {
+                break;
+            }
             let implementor = candidate.implementor();
             let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
                 continue;
@@ -908,6 +967,9 @@ fn charge<'db>(
                 }
                 (bindings, holes)
             };
+            if !pending.admit(seen.len() + seen_generic.len()) {
+                break;
+            }
             let mut substitution = ParamSubstitution {
                 bindings: bindings.into_iter().collect(),
                 holes,
@@ -935,6 +997,9 @@ fn charge<'db>(
             );
         }
     }
+    if pending.exhausted {
+        total.mark_incomplete_charge();
+    }
     CandidateCharge {
         evidence: total.finish(db),
         graph_is_empty: false,
@@ -946,7 +1011,7 @@ fn charge_predicates<'db>(
     implementation: CandidateOrigin<'db>,
     mut used: EvidenceBuilder<'db>,
     substitution: &mut ParamSubstitution<'db>,
-    pending: &mut VecDeque<(Pattern<'db>, bool)>,
+    pending: &mut ChargeQueue<(Pattern<'db>, bool)>,
     exceeds_growth: &mut impl FnMut(TraitInstId<'db>) -> bool,
     generic: bool,
 ) -> PackageEvidence<'db> {
@@ -967,6 +1032,9 @@ fn charge_predicates<'db>(
         );
     }
     for &predicate in predicates.list(db) {
+        if pending.exhausted {
+            break;
+        }
         for &arg in predicate
             .args(db)
             .iter()
@@ -997,7 +1065,7 @@ fn charge_predicates<'db>(
                 holes.push(param);
             }
         }
-        pending.push_back((Pattern::TraitWithHoles(goal, holes), generic));
+        pending.push((Pattern::TraitWithHoles(goal, holes), generic));
     }
     used.finish(db).through(db, implementation)
 }
@@ -1202,6 +1270,54 @@ mod tests {
         },
         test_db::HirAnalysisTestDb,
     };
+
+    #[test]
+    fn charge_limits_bound_branching_and_repeated_work_per_root() {
+        use tablesolve::Limits;
+        let binary = |limit| {
+            let mut work = ChargeQueue::new(Limits {
+                max_tables: Some(limit),
+                ..Limits::UNBOUNDED
+            });
+            work.push(1usize);
+            let mut seen = FxHashSet::default();
+            let mut charged = 0;
+            while let Some(key) = work.pop() {
+                assert!(seen.insert(key));
+                if !work.admit(seen.len()) {
+                    break;
+                }
+                charged += 1;
+                if key < 256 {
+                    work.push(key * 2);
+                    work.push(key * 2 + 1);
+                }
+            }
+            (charged, work.exhausted)
+        };
+        assert_eq!(binary(32), (32, true));
+        assert_eq!(binary(511), (511, false));
+
+        let mut repeated = ChargeQueue::new(Limits {
+            max_steps: Some(3),
+            ..Limits::UNBOUNDED
+        });
+        for _ in 0..3 {
+            repeated.push(());
+            assert_eq!(repeated.pop(), Some(()));
+        }
+        repeated.push(());
+        assert!(repeated.exhausted);
+
+        let mut wide = ChargeQueue::new(Limits {
+            max_pending_work: Some(1),
+            ..Limits::UNBOUNDED
+        });
+        wide.push(());
+        wide.push(());
+        assert!(wide.exhausted);
+        assert_eq!(wide.pending.len(), 1);
+    }
 
     #[test]
     fn charge_depth_walks_deep_shared_terms() {

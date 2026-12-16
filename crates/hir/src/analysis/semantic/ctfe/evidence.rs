@@ -45,6 +45,10 @@ pub struct Reliance<'db> {
 pub struct EvidenceSet<'db> {
     #[returns(ref)]
     pub entries: Box<[Reliance<'db>]>,
+    /// The candidate charge stopped before it could account for every
+    /// comparison. This belongs to the request, independently of authors.
+    #[returns(copy)]
+    incomplete_charge: bool,
 }
 
 /// The packages whose unsafe code an evaluation used, one entry per author
@@ -56,6 +60,12 @@ pub struct PackageEvidence<'db>(Option<EvidenceSet<'db>>);
 impl<'db> PackageEvidence<'db> {
     pub fn is_empty(self) -> bool {
         self.0.is_none()
+    }
+
+    /// Whether a candidate worklist exhausted its budget. The entries
+    /// remain evidence of the comparisons reached before that point.
+    pub fn incomplete_charge(self, db: &'db dyn HirAnalysisDb) -> bool {
+        self.0.is_some_and(|set| set.incomplete_charge(db))
     }
 
     pub fn entries(self, db: &'db dyn HirAnalysisDb) -> &'db [Reliance<'db>] {
@@ -75,7 +85,10 @@ impl<'db> PackageEvidence<'db> {
         if self.is_empty() {
             return self;
         }
-        let mut marked = EvidenceBuilder::default();
+        let mut marked = EvidenceBuilder {
+            incomplete_charge: self.incomplete_charge(db),
+            ..EvidenceBuilder::default()
+        };
         for &reliance in self.entries(db) {
             marked.push(Reliance {
                 via: reliance.via.or(Some(implementation)),
@@ -93,7 +106,10 @@ impl<'db> PackageEvidence<'db> {
             return self;
         }
         let owned = other.entries(db);
-        let mut remaining = EvidenceBuilder::default();
+        let mut remaining = EvidenceBuilder {
+            incomplete_charge: self.incomplete_charge(db),
+            ..EvidenceBuilder::default()
+        };
         for &reliance in self.entries(db) {
             if !owned.iter().any(|entry| entry.author == reliance.author) {
                 remaining.push(reliance);
@@ -136,9 +152,14 @@ impl<'db, T> Evaluated<'db, T> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EvidenceBuilder<'db> {
     entries: Vec<Reliance<'db>>,
+    incomplete_charge: bool,
 }
 
 impl<'db> EvidenceBuilder<'db> {
+    pub(crate) fn mark_incomplete_charge(&mut self) {
+        self.incomplete_charge = true;
+    }
+
     /// Adds `reliance` unless an entry of its author is already present.
     pub(crate) fn push(&mut self, reliance: Reliance<'db>) {
         if !self
@@ -151,19 +172,21 @@ impl<'db> EvidenceBuilder<'db> {
     }
 
     pub(crate) fn union(&mut self, db: &'db dyn HirAnalysisDb, evidence: PackageEvidence<'db>) {
+        self.incomplete_charge |= evidence.incomplete_charge(db);
         for &reliance in evidence.entries(db) {
             self.push(reliance);
         }
     }
 
     pub(crate) fn union_builder(&mut self, other: &EvidenceBuilder<'db>) {
+        self.incomplete_charge |= other.incomplete_charge;
         for &reliance in &other.entries {
             self.push(reliance);
         }
     }
 
     pub(crate) fn finish(&self, db: &'db dyn HirAnalysisDb) -> PackageEvidence<'db> {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && !self.incomplete_charge {
             PackageEvidence::default()
         } else {
             if oracle::enabled() {
@@ -174,6 +197,7 @@ impl<'db> EvidenceBuilder<'db> {
             PackageEvidence(Some(EvidenceSet::new(
                 db,
                 self.entries.clone().into_boxed_slice(),
+                self.incomplete_charge,
             )))
         }
     }
@@ -253,13 +277,17 @@ impl<'db> EvidenceSink<'db> {
     pub(crate) fn finish(mut self, db: &'db dyn HirAnalysisDb) -> PackageEvidence<'db> {
         let evidence = self.builder.finish(db);
         self.builder.entries.clear();
+        self.builder.incomplete_charge = false;
         evidence
     }
 }
 
 impl Drop for EvidenceSink<'_> {
     fn drop(&mut self) {
-        if self.escape.is_none() && !self.builder.entries.is_empty() && oracle::enabled() {
+        if self.escape.is_none()
+            && (self.builder.incomplete_charge || !self.builder.entries.is_empty())
+            && oracle::enabled()
+        {
             eprintln!("trust-oracle: a sink dropped its evidence without finishing it");
         }
     }
@@ -697,5 +725,27 @@ fn evidence_in_embedded_libraries<'db>(
                 .iter()
                 .all(|&cond| evidence_in_embedded_libraries(db, cond))
         }
+    }
+}
+
+#[cfg(test)]
+mod charge_tests {
+    use super::*;
+    use crate::test_db::HirAnalysisTestDb;
+
+    #[test]
+    fn incomplete_charge_survives_union_and_author_subtraction() {
+        let db = HirAnalysisTestDb::default();
+        let mut initial = EvidenceBuilder::default();
+        initial.mark_incomplete_charge();
+        let mut joined = EvidenceBuilder::default();
+        joined.union_builder(&initial);
+        let incomplete = joined.finish(&db);
+        assert!(!incomplete.is_empty());
+        assert!(incomplete.entries(&db).is_empty());
+        let mut sink = EvidenceSink::for_query();
+        sink.union(&db, incomplete.without_authors(&db, incomplete));
+        assert_eq!(sink.finish(&db), incomplete);
+        assert!(incomplete.incomplete_charge(&db));
     }
 }

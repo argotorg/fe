@@ -156,6 +156,30 @@ impl<'db> UnsafeTrust<'db> {
             .collect()
     }
 
+    /// A work limit is a failure of the request itself. Keep it separate
+    /// from permission denials and from requests made only by the oracle.
+    pub(super) fn judge_request(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        evidence: PackageEvidence<'db>,
+        requesting: SemanticDiagnosticSpan<'db>,
+        seen: &mut FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+        incomplete: &mut FxHashSet<SemanticDiagnosticSpan<'db>>,
+    ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+        let mut diagnostics: Vec<_> = self
+            .judge_evidence(db, evidence, requesting.clone(), seen)
+            .into_iter()
+            .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>)
+            .collect();
+        if evidence.incomplete_charge(db)
+            && !self.covers_dependency_graph(db)
+            && incomplete.insert(requesting.clone())
+        {
+            diagnostics.push(Box::new(CandidateLimit(requesting)));
+        }
+        diagnostics
+    }
+
     /// The completeness check (`FE_TRUST_ORACLE`): prints, to the error
     /// stream, each package whose unsafe code evidence named while this root was
     /// checked, that is neither trusted nor in `denied`. It over-reports
@@ -1338,6 +1362,13 @@ fn candidate_charge_entries<'db>(
             } else {
                 candidate_charge(db, Pattern::Trait(goal), *caller).evidence
             };
+            if evidence.incomplete_charge(db) {
+                if supplied.incomplete_charge(db) {
+                    forwarded.mark_incomplete_charge();
+                } else {
+                    body.mark_incomplete_charge();
+                }
+            }
             for &entry in evidence.entries(db) {
                 if supplied.entries(db).contains(&entry) {
                     forwarded.push(entry);
@@ -2159,6 +2190,24 @@ pub struct UntrustedUnsafeUse<'db> {
     /// The implementation, in another package, that the compiler compared with a
     /// requirement of this one, and whose header or `where` clause ran the code.
     pub through: Option<CandidateOrigin<'db>>,
+}
+
+struct CandidateLimit<'db>(SemanticDiagnosticSpan<'db>);
+
+impl DiagnosticVoucher for CandidateLimit<'_> {
+    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        CompleteDiagnostic::new(
+            Severity::Error,
+            "trait candidate permission check exceeded its work limit".into(),
+            vec![SubDiagnostic::new(
+                LabelStyle::Primary,
+                "checking this requirement reached too many candidate comparisons".into(),
+                self.0.resolve(db),
+            )],
+            vec!["simplify the bounds or make recursive implementation requirements decrease in size".into()],
+            GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 19),
+        )
+    }
 }
 
 impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {

@@ -498,6 +498,7 @@ fn collect_semantic_access_with_blocked<'db>(
     let mut seen = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
+    let mut incomplete = FxHashSet::default();
     let mut seen_contracts = FxHashSet::default();
     // An instance reached both as run-time code and as compile-time code is
     // walked in each state for trust, but its ordinary warnings are reported once.
@@ -514,12 +515,13 @@ fn collect_semantic_access_with_blocked<'db>(
             .filter(|item| item.top_mod(db) == top_mod)
         {
             for (place, evidence) in declaration_judged(db, item) {
-                diags.extend(
-                    trust
-                        .judge_evidence(db, evidence, place, &mut seen_untrusted)
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
+                diags.extend(trust.judge_request(
+                    db,
+                    evidence,
+                    place,
+                    &mut seen_untrusted,
+                    &mut incomplete,
+                ));
             }
         }
     }
@@ -567,17 +569,13 @@ fn collect_semantic_access_with_blocked<'db>(
                         .map(|(_, evaluation)| evaluation),
                 );
             for evaluation in evaluations {
-                diags.extend(
-                    trust
-                        .judge_evidence(
-                            db,
-                            declaration_evaluation_evidence(db, evaluation),
-                            requesting.clone(),
-                            &mut seen_untrusted,
-                        )
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
+                diags.extend(trust.judge_request(
+                    db,
+                    declaration_evaluation_evidence(db, evaluation),
+                    requesting.clone(),
+                    &mut seen_untrusted,
+                    &mut incomplete,
+                ));
             }
         }
         // The constants it names run at compile time, wherever its code
@@ -632,26 +630,17 @@ fn collect_semantic_access_with_blocked<'db>(
                 // Only the self-test copies the denials.
                 let mut hidden = hide_denials.then(|| seen_untrusted.clone());
                 let seen = hidden.as_mut().unwrap_or(&mut seen_untrusted);
-                diags.extend(
-                    trust
-                        .judge_evidence(db, evidence, requesting, seen)
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
+                diags.extend(trust.judge_request(db, evidence, requesting, seen, &mut incomplete));
                 reported_here.union(db, evidence);
             }
             if let Some((caller, _)) = incoming {
-                diags.extend(
-                    trust
-                        .judge_evidence(
-                            db,
-                            *forwarded,
-                            body_span(caller.owner(db)),
-                            &mut seen_untrusted,
-                        )
-                        .into_iter()
-                        .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                );
+                diags.extend(trust.judge_request(
+                    db,
+                    *forwarded,
+                    body_span(caller.owner(db)),
+                    &mut seen_untrusted,
+                    &mut incomplete,
+                ));
             }
         }
         match body_check(db, instance) {
@@ -671,12 +660,13 @@ fn collect_semantic_access_with_blocked<'db>(
                         let requesting = call
                             .clone()
                             .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });
-                        diags.extend(
-                            trust
-                                .judge_evidence(db, evidence, requesting, &mut seen_untrusted)
-                                .into_iter()
-                                .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>),
-                        );
+                        diags.extend(trust.judge_request(
+                            db,
+                            evidence,
+                            requesting,
+                            &mut seen_untrusted,
+                            &mut incomplete,
+                        ));
                     }
                 }
                 let entry_call = call.clone();
