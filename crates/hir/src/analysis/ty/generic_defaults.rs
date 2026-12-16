@@ -573,6 +573,7 @@ fn const_default_source<'db>(
     };
     let expected = expected.instantiate_identity();
     Some(WrittenSource::Constant {
+        entry: None,
         item: ItemKind::from(owner),
         const_ty: TyId::const_ty(db, ConstTyId::from_body(db, *value, Some(expected), None)),
         expected: Some(expected),

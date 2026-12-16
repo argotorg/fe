@@ -383,24 +383,7 @@ fn lowering_entries<'db>(
         if !evidence.is_empty() {
             // The package that wrote it judges a closed constant of its own
             // declaration where it is declared.
-            let declared_in = written.source.map(|source| match source {
-                WrittenSource::Constant {
-                    item,
-                    const_ty,
-                    expected,
-                } => DeclaredIn {
-                    ingot: item.top_mod(db).ingot(db),
-                    judged_with: JudgedWith::WrittenConst {
-                        item,
-                        const_ty,
-                        expected,
-                    },
-                },
-                WrittenSource::TypeDefault { owner, index } => DeclaredIn {
-                    ingot: ItemKind::from(owner).top_mod(db).ingot(db),
-                    judged_with: JudgedWith::TypeDefault { owner, index },
-                },
-            });
+            let declared_in = written.source.map(|source| DeclaredIn::written(db, source));
             found.push((origin, evidence, declared_in));
         }
     }
@@ -556,27 +539,30 @@ pub(crate) enum JudgedWith<'db> {
     Never,
     /// The check of this item (`declaration_judged`).
     Item(ItemKind<'db>),
-    TypeDefault {
-        owner: GenericParamOwner<'db>,
-        index: usize,
-    },
-    /// The declaration's written constant, uninstantiated, judged with the
-    /// item when `declaration_judges_written_types` says its check does.
-    WrittenConst {
-        item: ItemKind<'db>,
-        const_ty: TyId<'db>,
-        expected: Option<TyId<'db>>,
-    },
+    Written(WrittenSource<'db>),
 }
 
 impl<'db> DeclaredIn<'db> {
+    fn written(db: &'db dyn HirAnalysisDb, source: WrittenSource<'db>) -> Self {
+        let item = match source {
+            WrittenSource::Constant { item, .. } => item,
+            WrittenSource::TypeDefault { owner, .. } => ItemKind::from(owner),
+        };
+        Self {
+            ingot: item.top_mod(db).ingot(db),
+            judged_with: JudgedWith::Written(source),
+        }
+    }
     /// Where the checked package that declares it wrote the constant, if it
     /// is a written constant.
     pub(super) fn written_span(self, db: &'db dyn HirAnalysisDb) -> Option<DynLazySpan<'db>> {
         match self.judged_with {
-            JudgedWith::WrittenConst { item, const_ty, .. } => {
-                written_const_span(db, item, const_ty)
-            }
+            JudgedWith::Written(WrittenSource::Constant {
+                item,
+                const_ty,
+                entry: Some(entry),
+                ..
+            }) => written_const_span(db, item, entry, const_ty),
             _ => None,
         }
     }
@@ -596,15 +582,7 @@ impl<'db> DeclaredIn<'db> {
         let item = match self.judged_with {
             JudgedWith::Never => return None,
             JudgedWith::Item(item) => item,
-            JudgedWith::TypeDefault { owner, index } => {
-                return Some(type_default_judgment(db, owner, index));
-            }
-            JudgedWith::WrittenConst { item, .. } => {
-                if !declaration_judges_written_types(item) {
-                    return None;
-                }
-                item
-            }
+            JudgedWith::Written(source) => return source_judgment(db, source),
         };
         let mut judged = EvidenceBuilder::default();
         for (_, evidence) in declaration_judged(db, item) {
@@ -614,7 +592,7 @@ impl<'db> DeclaredIn<'db> {
     }
 }
 
-/// An omitted argument in a type default is a written application even when
+/// A named constant or omitted argument in a type default is judged even when
 /// nothing takes the enclosing default. Read only the applications recorded
 /// by its lowering. Direct anonymous bodies have their own declaration check.
 fn nested_default_applications<'db>(
@@ -645,34 +623,73 @@ fn type_default_judgment<'db>(
     judged.finish(db)
 }
 
-fn subtract_local_default<'db>(
+/// The check of a written occurrence, with its original parameters. An alias
+/// can forward the same term with new arguments. Only the evidence that was
+/// already present before substitution belongs to its declaration.
+fn source_judgment<'db>(
     db: &'db dyn HirAnalysisDb,
-    root: Ingot<'db>,
+    source: WrittenSource<'db>,
+) -> Option<PackageEvidence<'db>> {
+    match source {
+        WrittenSource::TypeDefault { owner, index } => {
+            Some(type_default_judgment(db, owner, index))
+        }
+        WrittenSource::Constant {
+            item,
+            const_ty,
+            expected,
+            entry: Some(_),
+        } => declaration_judges_written_types(item).then(|| {
+            let original = WrittenConst::from_record((
+                RecordedTerm::Constant(const_ty),
+                expected,
+                None,
+                PackageEvidence::default(),
+            ));
+            written_const_evidence(db, &original)
+        }),
+        // Parameter defaults have a declaration evaluation. Do not revisit
+        // their item's bounds, which can refer back to the same trait.
+        WrittenSource::Constant {
+            item,
+            const_ty,
+            entry: None,
+            ..
+        } => {
+            let TyData::ConstTy(ct) = const_ty.data(db) else {
+                return None;
+            };
+            let ConstTyData::UnEvaluated { body, .. } = ct.data(db) else {
+                return None;
+            };
+            declaration_const_evaluations(db, item)
+                .into_iter()
+                .find(|evaluation| evaluation.body == *body)
+                .map(|evaluation| declaration_evaluation_evidence(db, evaluation))
+        }
+    }
+}
+
+fn subtract_local_source<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
     source: Option<WrittenSource<'db>>,
     evidence: PackageEvidence<'db>,
 ) -> PackageEvidence<'db> {
     if evidence.is_empty() {
         return evidence;
     }
-    match source {
-        Some(WrittenSource::TypeDefault { owner, index })
-            if ItemKind::from(owner).top_mod(db).ingot(db) == root =>
-        {
-            evidence.without_authors(db, type_default_judgment(db, owner, index))
-        }
-        // Subtract only the body checked by the declaration. Asking for
-        // its bounds again could revisit a reference to this very trait.
-        Some(WrittenSource::Constant { item, const_ty, .. })
-            if item.top_mod(db).ingot(db) == root
-                && let TyData::ConstTy(ct) = const_ty.data(db)
-                && let ConstTyData::UnEvaluated { body, .. } = ct.data(db)
-                && let Some(evaluation) = declaration_const_evaluations(db, item)
-                    .into_iter()
-                    .find(|evaluation| evaluation.body == *body) =>
-        {
-            evidence.without_authors(db, declaration_evaluation_evidence(db, evaluation))
-        }
-        _ => evidence,
+    let Some(source) = source else {
+        return evidence;
+    };
+    // The declaration must still judge its own written term.
+    if matches!(source, WrittenSource::Constant { item: owner, entry: Some(_), .. } if owner == item)
+    {
+        return evidence;
+    }
+    match DeclaredIn::written(db, source).judged_evidence(db, item.top_mod(db).ingot(db)) {
+        Some(judged) => evidence.without_authors(db, judged),
+        None => evidence,
     }
 }
 
@@ -719,9 +736,9 @@ pub(super) fn declaration_judged<'db>(
         if let Some(owner) = GenericParamOwner::from_item_opt(item) {
             for view in owner.params(db) {
                 for written in nested_default_applications(db, owner, view.idx) {
-                    let evidence = subtract_local_default(
+                    let evidence = subtract_local_source(
                         db,
-                        origin_ingot,
+                        item,
                         written.source,
                         written_const_evidence(db, &written),
                     );
@@ -733,7 +750,7 @@ pub(super) fn declaration_judged<'db>(
             }
         }
         written_trait_defaults(db, item, |span, (_, _, source, evidence)| {
-            let evidence = subtract_local_default(db, origin_ingot, source, evidence);
+            let evidence = subtract_local_source(db, item, source, evidence);
             if !evidence.is_empty() {
                 found.push((SemanticDiagnosticSpan::Written(span), evidence));
             }
@@ -801,9 +818,9 @@ pub(super) fn declaration_judged<'db>(
             written_proofs_evidence(db, item),
         ));
         for written in written_type_consts(db, item) {
-            let evidence = subtract_local_default(
+            let evidence = subtract_local_source(
                 db,
-                origin_ingot,
+                item,
                 written.source,
                 written_const_evidence(db, &written),
             );

@@ -11913,3 +11913,69 @@ fn test_cli_check_distinguishes_written_types_inside_one_declaration() {
         ],
     );
 }
+
+#[test]
+fn test_cli_check_judges_each_written_constant_at_its_own_source() {
+    check_written_trust_sites(
+        "pub const N: usize = u::peek()
+pub const fn eval() -> usize { u::peek() }
+pub trait Has { const N: usize }
+pub struct Yes {}
+pub struct No {}
+impl Has for Yes { const N: usize = u::peek() }
+impl Has for No { const N: usize = 3 }
+",
+        &[
+            (
+                "named_unused",
+                "pub struct W<const N: usize> {}\npub struct Outer<T = W<d::N>> {}\n",
+                &["2:22"],
+            ),
+            (
+                "named_repeated",
+                "pub struct W<const N: usize> {}\npub struct Outer<T = W<d::N>> {}\npub type X = Outer\npub type Y = Outer\n",
+                &["2:22"],
+            ),
+            (
+                "named_braced",
+                "pub struct W<const N: usize> {}\npub struct Outer<T = W<{ d::N }>> {}\n",
+                &["2:1"],
+            ),
+            (
+                "sibling_lengths",
+                "pub fn f(_ a: [u8; d::eval()], _ b: [u8; d::eval()]) {}\n",
+                &["1:15", "1:37"],
+            ),
+            (
+                "one_length_twice",
+                "pub fn f(_ a: [u8; d::eval()]) {}\npub fn g() { f([0; 4])\n f([0; 4]) }\n",
+                &["1:15"],
+            ),
+            (
+                "sibling_named",
+                "pub struct W<const N: usize> {}\npub fn f(_ a: W<d::N>, _ b: W<d::N>) {}\n",
+                &["2:17", "2:31"],
+            ),
+            (
+                "alias_fields",
+                "pub type A = [u8; d::eval()]\npub struct S { a: A, b: A }\n",
+                &["1:1"],
+            ),
+            (
+                "alias_named",
+                "pub struct W<const N: usize> {}\npub type A = W<d::N>\npub struct S { a: A, b: A }\n",
+                &["2:16"],
+            ),
+            (
+                "alias_use",
+                "pub type A<T: d::Has> = [u8; T::N]\npub struct S { a: A<d::Yes>, b: A<d::Yes> }\n",
+                &["2:19", "2:33"],
+            ),
+            (
+                "alias_safe",
+                "pub type A<T: d::Has> = [u8; T::N]\npub struct S { a: A<d::No> }\n",
+                &[],
+            ),
+        ],
+    );
+}

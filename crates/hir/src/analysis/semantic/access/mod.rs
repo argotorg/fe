@@ -611,19 +611,21 @@ fn collect_semantic_access_with_blocked<'db>(
                 if evidence.is_empty() {
                     continue;
                 }
-                // A body reports an author once: what an earlier entry of this
-                // instance reported (the typing of a closed part, the same part
-                // as a written constant) is left out, as another denial for the
-                // author is emitted.
-                let evidence = evidence.without_authors(db, reported_here.finish(db));
+                // Written occurrences have their own place, even when an earlier
+                // occurrence names the same author. Only a fallback body entry
+                // can be covered by an earlier report without a written site.
+                let written = constant_ingot
+                    .filter(|declared| declared.ingot == top_mod.ingot(db))
+                    .and_then(|declared| declared.written_span(db));
+                let evidence = if written.is_some() {
+                    evidence
+                } else {
+                    evidence.without_authors(db, reported_here.finish(db))
+                };
                 if evidence.is_empty() {
                     continue;
                 }
-                // A constant that the checked package wrote is reported where it
-                // wrote it; the place must be in the requesting package.
-                let requesting = constant_ingot
-                    .filter(|declared| declared.ingot == top_mod.ingot(db))
-                    .and_then(|declared| declared.written_span(db))
+                let requesting = written
                     .map(SemanticDiagnosticSpan::Written)
                     .or_else(|| call.clone())
                     .unwrap_or(SemanticDiagnosticSpan::Origin { owner, origin });

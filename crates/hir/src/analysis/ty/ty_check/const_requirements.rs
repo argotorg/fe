@@ -2066,7 +2066,12 @@ pub(crate) fn default_written_requirements<'db>(
     let mut goals = Vec::new();
     let mut consts = Vec::new();
     let mut visited = FxHashSet::default();
-    for entry in &entries[top_entry.nested_from..=top] {
+    for (index, entry) in entries
+        .iter()
+        .enumerate()
+        .take(top + 1)
+        .skip(top_entry.nested_from)
+    {
         let WrittenEntry::Type(written) = entry else {
             continue;
         };
@@ -2078,17 +2083,24 @@ pub(crate) fn default_written_requirements<'db>(
                 .map(|&bound| (bound, None)),
         );
         goals.extend(written.requirements.projections.iter().copied());
-        // Keep explicit arguments source-less here. Their anonymous bodies
-        // are checked by generic_default_evaluations. Only applications of
-        // other declarations carry an origin before this default is applied.
-        consts.extend(
-            written
-                .requirements
-                .consts
-                .iter()
-                .copied()
-                .map(WrittenConst::from_record),
-        );
+        // A named argument has a written type entry of its own. Give it the
+        // same occurrence as any other written constant. Braced arguments
+        // and array lengths have anonymous bodies checked by the parameter.
+        let named = written
+            .lowered
+            .is_some_and(|ty| matches!(ty.data(db), TyData::ConstTy(_)));
+        for &record in &written.requirements.consts {
+            consts.push(if named {
+                WrittenConst::in_type(
+                    record,
+                    ItemKind::from(owner),
+                    index,
+                    written.judgment_site.clone(),
+                )
+            } else {
+                WrittenConst::from_record(record)
+            });
+        }
         for (alias, args) in &written.requirements.alias_uses {
             collect_alias_trust_goals(db, *alias, args, &mut visited, &mut goals);
             collect_alias_consts(db, *alias, args, &mut visited, &mut consts);
@@ -2116,6 +2128,8 @@ pub(crate) struct WrittenConst<'db> {
 pub(crate) enum WrittenSource<'db> {
     Constant {
         item: ItemKind<'db>,
+        /// Index in written_types, absent for a constant parameter default.
+        entry: Option<usize>,
         const_ty: TyId<'db>,
         expected: Option<TyId<'db>>,
     },
@@ -2128,7 +2142,7 @@ pub(crate) enum WrittenSource<'db> {
 }
 
 impl<'db> WrittenConst<'db> {
-    pub(super) fn from_record((term, expected, source, applied): RecordedConst<'db>) -> Self {
+    pub(crate) fn from_record((term, expected, source, applied): RecordedConst<'db>) -> Self {
         Self {
             term,
             expected,
@@ -2142,6 +2156,7 @@ impl<'db> WrittenConst<'db> {
     fn in_type(
         record: RecordedConst<'db>,
         item: ItemKind<'db>,
+        entry: usize,
         judgment_site: Option<DynLazySpan<'db>>,
     ) -> Self {
         let mut written = Self::from_record(record);
@@ -2149,6 +2164,7 @@ impl<'db> WrittenConst<'db> {
         if let RecordedTerm::Constant(const_ty) = written.term {
             written.source.get_or_insert(WrittenSource::Constant {
                 item,
+                entry: Some(entry),
                 const_ty,
                 expected: written.expected,
             });
@@ -2215,38 +2231,25 @@ pub(crate) fn written_type_consts<'db>(
     written_consts_in(db, item, Members::All)
 }
 
-/// Where the constant `const_ty` is written in `item`: the written type that
-/// carries it, or, in a trait reference, the anonymous constant itself. The
-/// type that carries an anonymous constant and the constant it lowers to are one
-/// written constant, so both are placed at that type.
+/// Index the original occurrence, even when several references name the
+/// same constant. The entry is from the same tracked list as the source.
 pub(crate) fn written_const_span<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
+    entry: usize,
     const_ty: TyId<'db>,
 ) -> Option<DynLazySpan<'db>> {
-    written_types(db, item)
-        .iter()
-        .find_map(|entry| match entry {
-            WrittenEntry::Type(written)
-                if written
-                    .requirements
-                    .consts
-                    .iter()
-                    .any(|&(written_const, _, _, _)| {
-                        written_const == RecordedTerm::Constant(const_ty)
-                    }) =>
-            {
-                Some(written.span.clone())
-            }
-            WrittenEntry::ConstBodies(bodies, _, span, _, _) => {
-                bodies.iter().find_map(|&(body, expected)| {
-                    (TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None))
-                        == const_ty)
-                        .then(|| span.clone().unwrap_or_else(|| body.span().into()))
-                })
-            }
-            _ => None,
-        })
+    match written_types(db, item).get(entry)? {
+        WrittenEntry::Projection(_) => None,
+        WrittenEntry::Type(written) => Some(written.span.clone()),
+        WrittenEntry::ConstBodies(bodies, _, span, _, _) => span.clone().or_else(|| {
+            bodies.iter().find_map(|&(body, expected)| {
+                (TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None))
+                    == const_ty)
+                    .then(|| body.span().into())
+            })
+        }),
+    }
 }
 
 /// The constants written in the types of `item` that `members` selects.
@@ -2339,6 +2342,7 @@ fn collect_written_consts<'db>(
                     argument: is_argument.then_some(body),
                     source: Some(WrittenSource::Constant {
                         item,
+                        entry: Some(index),
                         const_ty,
                         expected: Some(expected),
                     }),
@@ -2359,14 +2363,24 @@ fn collect_written_consts<'db>(
         // types. Only the innermost occurrence owns a repeated record. Two
         // siblings are outside each other's nested ranges and keep both sites.
         for &record in &written.requirements.consts {
-            if last_seen
-                .get(&record)
-                .is_some_and(|&prior| written.nested_from <= prior && prior < index)
-            {
-                continue;
-            }
-            last_seen.insert(record, index);
-            let mut constant = WrittenConst::in_type(record, item, written.judgment_site.clone());
+            // Resolving an argument and checking it against a parameter can
+            // record different expectations or evidence for the same term.
+            // Keep both contributions at the original child's occurrence.
+            let key = (record.0, record.2);
+            let (entry, site) = match last_seen.get(&key) {
+                Some(&(prior, previous, site)) if written.nested_from <= prior && prior < index => {
+                    if previous == record {
+                        continue;
+                    }
+                    (prior, Option::clone(site))
+                }
+                _ => {
+                    let site = &written.judgment_site;
+                    last_seen.insert(key, (index, record, site));
+                    (index, site.clone())
+                }
+            };
+            let mut constant = WrittenConst::in_type(record, item, entry, site);
             if let RecordedTerm::Constant(ty) = record.0
                 && let TyData::ConstTy(ct) = ty.data(db)
                 && let ConstTyData::UnEvaluated { body, .. } = ct.data(db)
