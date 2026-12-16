@@ -9426,6 +9426,21 @@ fn test_cli_check_charges_the_implementations_a_requirement_is_compared_with() {
     };
     // (name, dependency, the dependency's source, the root's source, the places)
     type Program<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [&'a str]);
+    let erased = r#"pub struct W<T, const N: usize> {}
+pub trait Tr {}
+pub trait Named<T> {}
+pub trait Member { type Out }
+pub trait Checked {}
+type Erase<const N: usize> = u8
+const VALUE: usize = u::peek()
+const fn dependent(_ n: usize) -> usize {
+    if n == 3 { u::peek() } else { 0 }
+}
+impl<T, const N: usize> Tr for W<(T, Erase<{ dependent(N) }>), N> {}
+impl<T> Named<Erase<VALUE>> for W<T, 0> {}
+impl<T> Member for W<T, 0> { type Out = Erase<{ u::peek() }> }
+impl<T, const N: usize> Checked for W<T, N> where { dependent(N) >= 0 } {}
+"#;
     let programs: &[Program<'_>] = &[
         (
             "boolean_integer_control",
@@ -9573,6 +9588,60 @@ impl<T> Tr<Erase<{ u::peek() }>, { four() }> for S<T> {}
 "#,
             r#"use d::{S, Tr}
 pub fn f<T>() where S<T>: Tr<u8, 3> {}
+"#,
+            &["src/lib.fe:2:21"],
+        ),
+        (
+            "predicate_safe",
+            "d",
+            erased,
+            r#"use d::{W, Tr, Named, Member, Checked}
+pub fn f<T>() where W<T, 2>: Checked {}
+"#,
+            &[],
+        ),
+        (
+            "predicate_substituted",
+            "d",
+            erased,
+            r#"use d::{W, Tr, Named, Member, Checked}
+pub fn f<T>() where W<T, 3>: Checked {}
+"#,
+            &["src/lib.fe:2:21"],
+        ),
+        (
+            "member_erased",
+            "d",
+            erased,
+            r#"use d::{W, Tr, Named, Member, Checked}
+pub fn f<T>() where W<T, 0>: Member {}
+"#,
+            &[],
+        ),
+        (
+            "named_erased",
+            "d",
+            erased,
+            r#"use d::{W, Tr, Named, Member, Checked}
+pub fn f<T>() where W<T, 0>: Named<u8> {}
+"#,
+            &["src/lib.fe:2:21"],
+        ),
+        (
+            "self_erased_safe",
+            "d",
+            erased,
+            r#"use d::{W, Tr, Named, Member, Checked}
+pub fn f<T>() where W<(T, u8), 2>: Tr {}
+"#,
+            &[],
+        ),
+        (
+            "self_erased",
+            "d",
+            erased,
+            r#"use d::{W, Tr, Named, Member, Checked}
+pub fn f<T>() where W<(T, u8), 3>: Tr {}
 "#,
             &["src/lib.fe:2:21"],
         ),
@@ -10043,6 +10112,9 @@ impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
                 ("unbound_successor", false) => Some("d"),
                 ("predicate_deny", false) => Some("d"),
                 ("erase_deny", false) => Some("d"),
+                ("self_erased", false) => Some("d"),
+                ("named_erased", false) => Some("d"),
+                ("predicate_substituted", false) => Some("d"),
                 ("s1_where_goal", false) => Some("e"),
                 ("p1a_method", false) => Some("d1"),
                 ("p5_overcharge", false) => Some("lanes"),

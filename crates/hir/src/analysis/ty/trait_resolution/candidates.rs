@@ -950,7 +950,7 @@ fn charge_predicates<'db>(
         CandidateOrigin::Inherent(i) => i.into(),
     };
     let predicates = collect_candidate_constraints(db, owner).instantiate_identity();
-    for term in candidate_written_terms(db, owner.into(), predicates) {
+    for &term in candidate_written_terms(db, owner) {
         used.union(db, type_constants_evidence(db, term, substitution));
     }
     for body in where_predicate_bodies(db, owner.into()) {

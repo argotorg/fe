@@ -3267,11 +3267,12 @@ pub(super) fn written_type_const_args<'db>(
 /// implementation. The ordinary written-type query eagerly checks members
 /// and defaults too. Here resolve only header paths, with bodies deferred,
 /// under the same assumptions as the candidate constraints.
+#[salsa::tracked]
 pub(crate) fn candidate_written_terms<'db>(
     db: &'db dyn HirAnalysisDb,
-    item: ItemKind<'db>,
-    assumptions: PredicateListId<'db>,
+    owner: GenericParamOwner<'db>,
 ) -> Vec<TyId<'db>> {
+    use crate::analysis::ty::trait_resolution::constraint::collect_candidate_constraints;
     use crate::visitor::{
         Visitor, VisitorCtxt,
         prelude::{LazyBodySpan, LazyGenericParamSpan, LazyItemSpan, LazyTySpan},
@@ -3351,13 +3352,16 @@ pub(crate) fn candidate_written_terms<'db>(
             walk_type(self, ctxt, ty);
         }
     }
+    let item = owner.into();
     let mut header = Header {
         db,
-        assumptions,
+        assumptions: collect_candidate_constraints(db, owner).instantiate_identity(),
         terms: Vec::new(),
         member: false,
     };
     walk_item(&mut header, &mut VisitorCtxt::with_item(db, item), item);
+    let mut seen = FxHashSet::default();
+    header.terms.retain(|&term| seen.insert(term));
     header.terms
 }
 
