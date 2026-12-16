@@ -4027,3 +4027,44 @@ fn f<T: Provider<P>, X = Erase<T::Item>, P: * -> Constraint = trait Foo>() {}
         );
     }
 }
+
+#[test]
+fn structural_family_defaults_check_projected_erased_operands() {
+    let prelude = "\
+trait Bar {}
+struct Good {}
+impl Bar for Good {}
+struct Bad {}
+trait Foo<T: Bar> {}
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+type Erase<T> = u8
+trait Provider<P: * -> * -> Constraint> { type Item }
+struct BadSource {}
+struct GoodSource {}
+impl<P: * -> * -> Constraint> Provider<P> for BadSource { type Item = Fam<P<Bad>> }
+impl<P: * -> * -> Constraint> Provider<P> for GoodSource { type Item = Fam<P<Good>> }
+trait BadDefault<P: * -> * -> Constraint, A = Erase<<BadSource as Provider<P>>::Item>> {}
+trait GoodDefault<P: * -> * -> Constraint, A = Erase<<GoodSource as Provider<P>>::Item>> {}
+fn bad_default<P: * -> * -> Constraint, A = App<trait BadDefault<P>, u8>>(_ x: Fam<P<Good>>) {}
+fn good_default<P: * -> * -> Constraint, A = App<trait GoodDefault<P>, u8>>(_ x: Fam<P<Good>>) {}
+";
+    for (declaration, expected) in [
+        (
+            "fn bad(_ x: Fam<trait Foo<Good>>) { bad_default(x) }",
+            vec!["6-0003"],
+        ),
+        (
+            "fn good(_ x: Fam<trait Foo<Good>>) { good_default(x) }",
+            vec![],
+        ),
+    ] {
+        let source = format!("{prelude}{declaration}\n");
+        assert_eq!(
+            diagnostic_codes("family_goal_erased_projection.fe", &source),
+            expected,
+            "{declaration}",
+        );
+    }
+}
