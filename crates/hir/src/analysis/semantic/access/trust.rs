@@ -72,10 +72,10 @@ use crate::{
                 body_requirement_evidence, contract_slot_bodies, declaration_const_evaluations,
                 declaration_evaluation_evidence, declared_requirement_evidence,
                 default_written_requirements, func_declared_bounds, generic_default_evaluations,
-                infer_body, msg_variant_hir_impl, recv_arm_resolution, where_predicate_bodies,
-                written_const_span, written_consts_in, written_predicate_goals,
-                written_trait_defaults, written_type_consts, written_type_projected,
-                written_type_trust_goals,
+                infer_body, is_candidate_header_body, msg_variant_hir_impl, recv_arm_resolution,
+                where_predicate_bodies, written_const_span, written_consts_in,
+                written_predicate_goals, written_trait_defaults, written_type_consts,
+                written_type_projected, written_type_trust_goals,
             },
             ty_def::{TyData, TyFlags, TyId},
             ty_lower::CompleteSubst,
@@ -87,7 +87,7 @@ use crate::{
         ItemKind, Partial, TopLevelMod,
     },
     span::{DynLazySpan, LazySpan},
-    visitor::{ItemMember, Visitor, VisitorCtxt, prelude::LazyBodySpan},
+    visitor::ItemMember,
 };
 
 /// The ingots whose unsafe code may run, for a walk from a trust root.
@@ -1619,9 +1619,13 @@ fn written_sources<'db>(
     // value writes types of its own (its header, its associated types).
     let declaring = match owner {
         BodyOwner::Func(func, _) => func.scope().parent_item(db),
+        // A header constant is already being checked with the caller's
+        // bindings. Reopening the declaration here would check its entire
+        // header again with identity arguments, including sibling predicates.
         BodyOwner::AnonConstBody { body, .. } => body.scope().parent_item(db).filter(|item| {
-            !matches!(item, ItemKind::ImplTrait(implementation)
-                if impl_header_contains_const(db, *implementation, body))
+            !matches!(GenericParamOwner::from_item_opt(*item),
+                Some(owner @ (GenericParamOwner::ImplTrait(_) | GenericParamOwner::Impl(_)))
+                    if is_candidate_header_body(db, owner, body))
         }),
         _ => None,
     };
@@ -1632,42 +1636,6 @@ fn written_sources<'db>(
         )
     }));
     (param_owner, items)
-}
-
-/// A constant being evaluated as part of a trait impl's header already has
-/// the bindings supplied by the comparison. Its instance must not lower the
-/// enclosing header again under identity arguments. The declaration and the
-/// comparison judge the header, including its other constants, in their own
-/// contexts.
-fn impl_header_contains_const<'db>(
-    db: &'db dyn HirAnalysisDb,
-    implementation: ImplTrait<'db>,
-    body: Body<'db>,
-) -> bool {
-    struct Finder<'db> {
-        body: Body<'db>,
-        found: bool,
-    }
-
-    impl<'db> Visitor<'db> for Finder<'db> {
-        fn visit_body(&mut self, _: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
-            self.found |= body == self.body;
-        }
-    }
-
-    let mut finder = Finder { body, found: false };
-    let scope = implementation.scope();
-    if let Some(trait_ref) = implementation.hir_trait_ref(db).to_opt() {
-        let mut ctxt = VisitorCtxt::new(db, scope, implementation.span().trait_ref());
-        finder.visit_trait_ref(&mut ctxt, trait_ref);
-    }
-    if !finder.found
-        && let Some(ty) = implementation.type_ref(db).to_opt()
-    {
-        let mut ctxt = VisitorCtxt::new(db, scope, implementation.span().ty());
-        finder.visit_ty(&mut ctxt, ty);
-    }
-    finder.found
 }
 
 /// The constants written in the types that `instance`'s code uses, as
