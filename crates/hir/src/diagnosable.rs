@@ -43,7 +43,7 @@ use crate::hir_def::{
 use crate::span::DynLazySpan;
 
 use crate::analysis::ty::adt_def::AdtRef;
-use crate::analysis::ty::trait_def::{ImplementorId, impls_for_trait_def};
+use crate::analysis::ty::trait_def::ImplementorId;
 use crate::semantic::{
     EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
     VariantView, WherePredicateBoundView, WherePredicateView, assoc_ty_value_diags,
@@ -1297,10 +1297,7 @@ impl<'db> ImplTrait<'db> {
         // the type's own ingot can implement a core trait for it.
         let copy = ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Copy"])?;
         let adt_ty = ty.base_ty(db);
-        if impls_for_trait_def(db, adt.ingot(db), copy)
-            .iter()
-            .any(|implementor| implementor.self_ty(db).base_ty(db) == adt_ty)
-        {
+        if ty::trait_resolution::candidates::has_copy_header(db, adt.ingot(db), copy, adt_ty) {
             return Some(ty::diagnostics::ImplDiag::DropOnCopy { primary, ty }.into());
         }
         let declared =

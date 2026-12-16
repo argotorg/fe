@@ -26,6 +26,7 @@ use crate::{
             ConstComputationId, EvidenceBuilder, PackageEvidence, SemConstId, graph_unsafe_ingots,
         },
         ty::{
+            adt_def::AdtRef,
             canonical::Canonical,
             const_ty::{
                 ConstCaptureEnv, ConstTyData, ConstTyId, type_constants_evidence,
@@ -382,6 +383,124 @@ pub(crate) fn shape_admits<'db>(
 
 // Candidates and their charge --------------------------------------------------
 
+/// The solver and the evidence walk search the same ordered, deduplicated
+/// pair of environments. The solver needs no second collection.
+pub(crate) fn goal_candidates<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin: Ingot<'db>,
+    goal: TraitInstId<'db>,
+    holes: bool,
+) -> impl Iterator<Item = Candidate<'db>> + 'db {
+    let (primary, secondary) =
+        TraitSolveCx::search_ingots_for_trait_inst_with_origin(db, origin, goal);
+    let pattern = if holes {
+        Pattern::TraitWithHoles(goal)
+    } else {
+        Pattern::Trait(goal)
+    };
+    impls_for_trait_in_ingots(db, primary, secondary, Canonical::new(db, goal))
+        .iter()
+        .filter_map(move |&header| admit(db, &pattern, header))
+}
+
+/// A pin question searches only the ADT's ingot environment.
+pub(crate) fn pin_candidates<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    ty: TyId<'db>,
+    pinned: Trait<'db>,
+) -> impl Iterator<Item = Candidate<'db>> + 'db {
+    let pattern = Pattern::SelfTy {
+        ty,
+        trait_: Some(pinned),
+        member: None,
+    };
+    impls_for_trait_def(db, ingot, pinned)
+        .iter()
+        .filter_map(move |&header| admit(db, &pattern, header))
+}
+
+/// A declaration cannot conflict with itself, including when its checked
+/// associated types differ from those on the deferred header.
+pub(crate) fn overlap_headers<'db>(
+    db: &'db dyn HirAnalysisDb,
+    current: ImplementorId<'db>,
+) -> impl Iterator<Item = ImplementorId<'db>> + 'db {
+    let own = current.hir_impl_trait(db);
+    let ingot = own.top_mod(db).ingot(db);
+    impls_for_trait_def(db, ingot, current.trait_(db).def(db))
+        .iter()
+        .copied()
+        .filter(move |other| other.hir_impl_trait(db) != own)
+}
+
+/// Drop covers the whole ADT, regardless of the instantiation being dropped.
+pub(crate) fn drop_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtRef<'db>,
+    drop: Trait<'db>,
+) -> Option<ImplementorId<'db>> {
+    impls_for_trait_def(db, adt.scope().ingot(db), drop)
+        .iter()
+        .copied()
+        .find(|implementor| {
+            implementor
+                .self_ty(db)
+                .adt_def(db)
+                .is_some_and(|def| def.adt_ref(db) == adt)
+        })
+}
+
+/// A conditional Copy impl also rules out declaring Drop.
+pub(crate) fn has_copy_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    copy: Trait<'db>,
+    adt_ty: TyId<'db>,
+) -> bool {
+    impls_for_trait_def(db, ingot, copy)
+        .iter()
+        .any(|implementor| implementor.self_ty(db).base_ty(db) == adt_ty)
+}
+
+/// A negative shortcut before solving a concrete Copy goal. Unknown
+/// implementation heads must still reach the solver.
+pub(crate) fn copy_head_possible<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    inst: TraitInstId<'db>,
+    self_base: TyId<'db>,
+) -> bool {
+    let trait_def = inst.def(db);
+    let (primary, secondary) = solve_cx.search_ingots_for_trait_inst(db, inst);
+    [Some(primary), secondary]
+        .into_iter()
+        .flatten()
+        .any(|ingot| {
+            impls_for_trait_def(db, ingot, trait_def)
+                .iter()
+                .any(|implementor| copy_impl_self_may_match(db, implementor.self_ty(db), self_base))
+        })
+}
+
+fn copy_impl_self_may_match<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_self: TyId<'db>,
+    target_base: TyId<'db>,
+) -> bool {
+    let impl_base = impl_self.base_ty(db);
+    if impl_base.has_param(db)
+        || impl_base.has_var(db)
+        || matches!(
+            impl_base.data(db),
+            TyData::AssocTy(_) | TyData::QualifiedTy(_)
+        )
+    {
+        return true;
+    }
+    impl_base == target_base
+}
+
 /// The implementations that `pattern` admits, in the search scope of the
 /// requirement: a trait goal searches the environment of its self type's package
 /// (or `origin`'s, when it has none) and of the trait's; a self type searches
@@ -394,9 +513,13 @@ pub(crate) fn candidates<'db>(
 ) -> Vec<Candidate<'db>> {
     let raw: Vec<ImplementorId<'db>> = match pattern {
         Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
-            let (primary, secondary) =
-                TraitSolveCx::search_ingots_for_trait_inst_with_origin(db, origin, *goal);
-            impls_for_trait_in_ingots(db, primary, secondary, Canonical::new(db, *goal)).clone()
+            return goal_candidates(
+                db,
+                origin,
+                *goal,
+                matches!(pattern, Pattern::TraitWithHoles(_)),
+            )
+            .collect();
         }
         Pattern::SelfTy { ty, trait_, .. } => {
             let mut ingots = vec![origin];

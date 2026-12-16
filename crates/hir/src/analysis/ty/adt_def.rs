@@ -13,12 +13,10 @@ use super::{
     fold::TyFoldable,
     normalize::normalize_ty,
     provider::{AddressSpace, is_state_pin, pinned_space},
-    trait_def::{ImplementorOrigin, impls_for_trait_def},
+    trait_def::ImplementorOrigin,
     trait_resolution::{
-        GoalSatisfiability, PredicateListId, TraitSolveCx,
-        candidates::{Pattern, admit},
-        constraint::collect_constraints,
-        is_goal_satisfiable,
+        GoalSatisfiability, PredicateListId, TraitSolveCx, candidates::pin_candidates,
+        constraint::collect_constraints, is_goal_satisfiable,
     },
     ty_def::{InvalidCause, PrimTy, TyBase, TyData, TyId},
     ty_lower::{
@@ -85,39 +83,25 @@ pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
         return Pin::Pinned(space);
     }
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(PredicateListId::empty_list(db));
-    let may_apply = impls_for_trait_def(db, adt.ingot(db), pinned)
-        .iter()
-        .any(|implementor| {
-            // An implementation whose header cannot fit `ty` does not pin it,
-            // and its constants are not read.
-            let Some(candidate) = admit(
-                db,
-                &Pattern::SelfTy {
-                    ty,
-                    trait_: Some(pinned),
-                    member: None,
-                },
-                *implementor,
-            ) else {
-                return false;
-            };
-            // A pin to another space is an error at the implementation.
-            if let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db)
-                && !is_state_pin(db, impl_trait)
-            {
-                return false;
-            }
-            let mut table = UnificationTable::new(db);
-            let instance = candidate.instantiate(&mut table);
-            let ty = table.instantiate_with_fresh_vars(ty);
-            table.unify(instance.self_ty(db), ty).is_ok()
-                && instance.constraints(db).list(db).iter().all(|constraint| {
-                    !matches!(
-                        is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, &mut table)),
-                        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
-                    )
-                })
-        });
+    let may_apply = pin_candidates(db, adt.ingot(db), ty, pinned).any(|candidate| {
+        let implementor = candidate.implementor();
+        // A pin to another space is an error at the implementation.
+        if let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db)
+            && !is_state_pin(db, impl_trait)
+        {
+            return false;
+        }
+        let mut table = UnificationTable::new(db);
+        let instance = candidate.instantiate(&mut table);
+        let ty = table.instantiate_with_fresh_vars(ty);
+        table.unify(instance.self_ty(db), ty).is_ok()
+            && instance.constraints(db).list(db).iter().all(|constraint| {
+                !matches!(
+                    is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, &mut table)),
+                    GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
+                )
+            })
+    });
     if may_apply {
         Pin::Undecided
     } else {

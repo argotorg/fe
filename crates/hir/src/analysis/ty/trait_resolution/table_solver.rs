@@ -17,7 +17,7 @@ use tablesolve::{
     solve_with_options,
 };
 
-use super::candidates::{Pattern, admit};
+use super::candidates::goal_candidates;
 use super::{
     CanonicalSolverGoal, EitherNormalizeAnswer, EitherSide, GoalSatisfiability, NormalizeAnswer,
     NormalizeQuery, NormalizeSource, PredicateListId, ProjectionStep, SolverGoal,
@@ -39,10 +39,7 @@ use crate::analysis::{
         normalize::PROJECTION_WORK_LIMIT,
         shape::Shape,
         sol_codec::{sol_codec_elem, sol_codec_implementor},
-        trait_def::{
-            AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId, TraitRefId,
-            impls_for_trait_in_ingots,
-        },
+        trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId, TraitRefId},
         trait_lower::{complete_candidate_impl_assoc_ty, complete_impl_assoc_ty},
         ty_def::{
             AssocTy, BorrowKind, ClosureTy, ShapeCon, ShapeMode, TyBase, TyData, TyFlags, TyId,
@@ -2631,26 +2628,11 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     clauses.push(Clause::NormalizeGoalProjection(assoc));
                 }
 
-                let (primary, secondary) = TraitSolveCx::search_ingots_for_trait_inst_with_origin(
-                    self.db,
-                    self.origin_ingot,
-                    structural_goal,
-                );
-                let implementors = impls_for_trait_in_ingots(
-                    self.db,
-                    primary,
-                    secondary,
-                    Canonical::new(self.db, structural_goal),
-                );
                 let goal_is_mut = structural_goal.is_mut(self.db);
                 clauses.extend(
-                    implementors
-                        .iter()
-                        .copied()
-                        .filter(|&impl_| {
-                            admit(self.db, &Pattern::Trait(structural_goal), impl_).is_some()
-                                && (!goal_is_mut || impl_.gives_mut(self.db))
-                        })
+                    goal_candidates(self.db, self.origin_ingot, structural_goal, false)
+                        .map(|candidate| candidate.implementor())
+                        .filter(|impl_| !goal_is_mut || impl_.gives_mut(self.db))
                         .map(Clause::Implementor),
                 );
                 if callable_implementor(self.db, structural_goal).is_some() {
@@ -2751,25 +2733,10 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
 
                     let has_non_impl_clauses = !clauses.is_empty();
                     let trait_inst = structural_trait_ref.as_predicate(self.db);
-                    let (primary, secondary) =
-                        TraitSolveCx::search_ingots_for_trait_inst_with_origin(
-                            self.db,
-                            self.origin_ingot,
-                            trait_inst,
-                        );
-                    let implementors = impls_for_trait_in_ingots(
-                        self.db,
-                        primary,
-                        secondary,
-                        Canonical::new(self.db, trait_inst),
-                    );
-                    let matching_impls: Vec<_> = implementors
-                        .iter()
-                        .copied()
-                        .filter(|&impl_| {
-                            admit(self.db, &Pattern::Trait(trait_inst), impl_).is_some()
-                        })
-                        .collect();
+                    let matching_impls: Vec<_> =
+                        goal_candidates(self.db, self.origin_ingot, trait_inst, false)
+                            .map(|candidate| candidate.implementor())
+                            .collect();
                     let sole_impl_candidate = matching_impls.len() == 1 && !has_non_impl_clauses;
                     clauses.extend(
                         matching_impls
