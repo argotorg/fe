@@ -191,9 +191,9 @@ pub(crate) fn admit_inherent<'db>(
             let func = impl_
                 .funcs(db)
                 .find(|func| func.name(db).to_opt() == Some(name))?;
-            func.params_list(db)
-                .to_opt()
-                .and_then(|params| params.data(db).first())
+            func.params(db)
+                .next()
+                .and_then(|param| param.hir(db))
                 .filter(|param| param.is_self_param(db) && !param.self_ty_fallback)
                 .and_then(|param| param.ty.to_opt()?.without_mode(db).to_opt())
                 .map(|ty| (func, ty))
@@ -203,7 +203,7 @@ pub(crate) fn admit_inherent<'db>(
     let assumptions = collect_candidate_constraints(db, impl_.into()).instantiate_identity();
     let target = crate::analysis::ty::ty_lower::lower_hir_ty_deferred(
         db,
-        impl_.type_ref(db).to_opt()?,
+        impl_.candidate_target(db)?,
         impl_.scope(),
         assumptions,
     );

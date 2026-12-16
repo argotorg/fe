@@ -4383,6 +4383,11 @@ pub(crate) enum InherentImplAdmissibility<'db> {
 }
 
 impl<'db> Impl<'db> {
+    /// The written target for deferred lowering during member lookup.
+    pub(crate) fn candidate_target(self, db: &'db dyn HirDb) -> Option<TypeId<'db>> {
+        self.type_ref(db).to_opt()
+    }
+
     /// Semantic implementor type of this inherent impl, normalized (see
     /// [`normalize_impl_self_ty`]).
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
