@@ -10565,3 +10565,127 @@ impl Pair<3> where W<{ u::peek() }>: Pack {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
+
+#[test]
+fn test_cli_trust_assoc_const_candidate_requirements() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    write_unsafe_peek_package(root);
+    let receiver = "pub struct W<const N: usize> {}\n";
+    let selected_trait = "pub trait Select { const C: usize }
+impl Select for W<3> { const C: usize = 3 }
+";
+    for (name, declarations) in [
+        (
+            "inherent_wrong",
+            "impl W<3> { pub const C: usize = 3 }
+impl W<{ u::peek() }> { pub const OTHER: usize = 4 }
+"
+            .to_owned(),
+        ),
+        (
+            "inherent_same",
+            "impl W<3> { pub const C: usize = 3 }
+impl W<{ u::peek() }> { pub const C: usize = 4 }
+"
+            .to_owned(),
+        ),
+        (
+            "trait_same",
+            format!(
+                "{selected_trait}impl Select for W<{{ u::peek() }}> {{ const C: usize = 4 }}\n"
+            ),
+        ),
+        (
+            "trait_other_name",
+            format!(
+                "{selected_trait}pub trait Other {{ const OTHER: usize }}\nimpl Other for W<{{ u::peek() }}> {{ const OTHER: usize = 4 }}\n"
+            ),
+        ),
+        (
+            "trait_other_same",
+            format!(
+                "{selected_trait}pub trait Other {{ const C: usize }}\nimpl Other for W<{{ u::peek() }}> {{ const C: usize = 4 }}\n"
+            ),
+        ),
+        (
+            "fallback",
+            format!("{selected_trait}impl W<{{ u::peek() }}> {{ pub const C: usize = 4 }}\n"),
+        ),
+        (
+            "visibility",
+            "pub trait Visible { const C: bool }
+pub trait Hidden { const C: usize }
+const fn four() -> usize { 4 }
+impl Visible for W<{ four() }> { const C: bool = true }
+impl Hidden for W<3> { const C: usize = 3 }
+"
+            .to_owned(),
+        ),
+    ] {
+        write_package_using_u(root, name, &format!("{receiver}{declarations}"), true);
+    }
+
+    let mut failures = Vec::new();
+    for (dep, lookup, refused) in [
+        ("inherent_wrong", "W<3>::C", false),
+        ("inherent_same", "W<3>::C", true),
+        ("trait_same", "<W<3> as Select>::C", true),
+        ("trait_same", "W<3>::C", true),
+        ("trait_other_name", "W<3>::C", false),
+        ("trait_other_same", "W<3>::C", true),
+        ("trait_other_same", "<W<3> as Select>::C", false),
+        ("fallback", "W<3>::C", true),
+        ("fallback", "<W<3> as Select>::C", false),
+        ("visibility", "W<3>::C", false),
+    ] {
+        let imports = match dep {
+            "visibility" => "use d::{W, Visible}",
+            dep if dep.starts_with("inherent") => "use d::W",
+            _ => "use d::{W, Select}",
+        };
+        for granted in [false, true] {
+            if granted && !refused {
+                continue;
+            }
+            let package = tempfile::tempdir_in(root).expect("create associated const probe");
+            let dir = package.path();
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            fs::create_dir_all(dir.join("src")).expect("create source directory");
+            fs::write(
+                dir.join("fe.toml"),
+                format!(
+                    "[ingot]\nname = \"probe\"\nversion = \"0.1.0\"\n[dependencies]\nd = {{ path = \"../{dep}\"{allow} }}\n"
+                ),
+            )
+            .expect("write associated const probe manifest");
+            fs::write(
+                dir.join("src/lib.fe"),
+                format!("{imports}\npub fn f() -> usize {{ {lookup} }}\n"),
+            )
+            .expect("write associated const probe source");
+            let Some((out, rc)) =
+                run_fe_check_bounded_with_env(dir, 90, &[("FE_TRUST_ORACLE", "1")])
+            else {
+                failures.push(format!(
+                    "{dep} {lookup}: checking did not finish within 90 s"
+                ));
+                continue;
+            };
+            let expected = usize::from(refused && !granted);
+            if out.matches("error[").count() != expected
+                || (rc == 0) != (expected == 0)
+                || out.contains("trust-oracle:")
+                || (expected == 1
+                    && (!out.contains("error[16-0015]")
+                        || !out.lines().any(|line| line.ends_with("src/lib.fe:2:21"))
+                        || !out.contains("this implementation in `d` is compared")))
+            {
+                failures.push(format!(
+                    "{dep} {lookup}, granted={granted}: expected {expected} denial(s):\n{out}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}

@@ -4960,6 +4960,7 @@ impl<'db> TyChecker<'db> {
                         return ExprProp::invalid(self.db);
                     }
 
+                    self.env.record_path_goal(inst, None);
                     self.env.register_const_ref(
                         expr,
                         ConstRef::TraitConst {

@@ -155,6 +155,7 @@ pub(crate) struct LoweringContext<'db> {
     /// Trait instances selected to project associated types while resolving
     /// paths in this lowering, when `recording_resolutions` is enabled.
     projections: Option<std::cell::RefCell<Vec<ProjectionGoal<'db>>>>,
+    const_lookups: std::cell::RefCell<Vec<super::assoc_const::ConstLookup<'db>>>,
     /// The constants written in the lowered types (unevaluated), when
     /// `recording_resolutions` is enabled: an array length or a constant
     /// argument. Evaluating them runs the code they name.
@@ -182,6 +183,7 @@ impl<'db> LoweringContext<'db> {
             impl_assoc_type: None,
             resolutions: None,
             projections: None,
+            const_lookups: Default::default(),
             consts: None,
             recording_paused: std::cell::Cell::new(false),
         }
@@ -224,6 +226,16 @@ impl<'db> LoweringContext<'db> {
         {
             projections.borrow_mut().push((inst, name));
         }
+    }
+
+    pub(crate) fn record_const_lookup(&self, lookup: super::assoc_const::ConstLookup<'db>) {
+        if self.resolutions.is_some() && !self.recording_paused.get() {
+            self.const_lookups.borrow_mut().push(lookup);
+        }
+    }
+
+    pub(crate) fn take_const_lookups(&self) -> Vec<super::assoc_const::ConstLookup<'db>> {
+        std::mem::take(&mut *self.const_lookups.borrow_mut())
     }
 
     /// Called by lowering for each constant it writes into a type, with the

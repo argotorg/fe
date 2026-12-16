@@ -625,6 +625,7 @@ impl<'db> TyChecker<'db> {
                     );
                 }
 
+                self.env.record_path_goal(inst, None);
                 if let Some(const_view) = trait_.const_(self.db, name)
                     && let Some(ty_binder) = const_view.ty_binder(self.db)
                 {

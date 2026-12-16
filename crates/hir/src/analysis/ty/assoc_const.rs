@@ -1,3 +1,4 @@
+use common::ingot::Ingot;
 use salsa::SalsaValue;
 
 use super::ty_def::TyId;
@@ -11,6 +12,23 @@ use crate::{
     analysis::HirAnalysisDb,
     hir_def::{IdentId, Impl, scope_graph::ScopeId},
 };
+
+/// The two searches an unqualified associated constant name can pose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum ConstLookupKind {
+    Inherent,
+    Trait,
+}
+
+/// A lookup attempted while resolving a value path. A rejected lookup can
+/// still pose a requirement, so this is kept separately from its resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct ConstLookup<'db> {
+    pub(crate) kind: ConstLookupKind,
+    pub(crate) receiver: TyId<'db>,
+    pub(crate) name: IdentId<'db>,
+    pub(crate) origin: Ingot<'db>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub struct AssocConstUse<'db> {

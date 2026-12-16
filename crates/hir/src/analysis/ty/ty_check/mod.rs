@@ -95,7 +95,7 @@ use crate::core::semantic::ProviderSource;
 
 use super::{
     adt_def::ConcreteTypeView,
-    assoc_const::{AssocConstUse, InherentConstUse},
+    assoc_const::{AssocConstUse, ConstLookup, InherentConstUse},
     canonical::Canonical,
     diagnostics::{
         BodyDiag, CallConstraintDiagInfo, FuncBodyDiag, MarkerPosition, RevealedBy,
@@ -2078,6 +2078,7 @@ fn typed_body_for_bodyless_func<'db>(
         path_applications: Vec::new(),
         method_lookups: Vec::new(),
         path_trust_goals: Vec::new(),
+        const_lookups: Vec::new(),
 
         path_consts: Vec::new(),
         ctfe_evidence: Vec::new(),
@@ -5044,6 +5045,7 @@ impl<'db> TyChecker<'db> {
             &mut observe_segment,
             &local_cx,
         );
+        let mut const_lookups = local_cx.take_const_lookups();
         let (_, projections, consts) = local_cx.into_recorded();
         requirements.projections.extend(projections);
         requirements.consts.extend(consts);
@@ -5092,17 +5094,32 @@ impl<'db> TyChecker<'db> {
 
         let res = res?;
         self.env.register_path_requirements(site, requirements);
-        Ok(match res {
+        // The lookup and the resolved path use the same receiver variables
+        // when inference fills in arguments the path omitted.
+        let mut update_lookups = |receiver, applied| {
+            for lookup in &mut const_lookups {
+                if lookup.receiver == receiver {
+                    lookup.receiver = applied;
+                }
+            }
+            applied
+        };
+        let res = match res {
             // The receiver of a trait constant is the trait's `Self`, so it is
             // applied only as far as that `Self` is. A container-kinded trait
             // takes `Pair`, where an ordinary trait takes `Pair<_>`.
             PathRes::TraitConst(ty, inst, name) => {
                 let self_kind = inst.def(self.db).self_param(self.db).kind(self.db);
-                let ty = self.table.instantiate_to_kind(ty, self_kind);
-                PathRes::TraitConst(ty, inst, name)
+                let applied = self.table.instantiate_to_kind(ty, self_kind);
+                PathRes::TraitConst(update_lookups(ty, applied), inst, name)
+            }
+            res @ (PathRes::InherentConst(..) | PathRes::Method(..)) => {
+                res.map_over_ty(|ty| update_lookups(ty, self.instantiate_to_term(ty)))
             }
             res => res.map_over_ty(|ty| self.instantiate_to_term(ty)),
-        })
+        };
+        self.env.register_const_lookups(const_lookups);
+        Ok(res)
     }
 
     fn instantiate_to_term(&mut self, ty: TyId<'db>) -> TyId<'db> {
@@ -5562,6 +5579,7 @@ mod typed_body_tables {
         /// Alias bounds and written associated-type projections recorded while
         /// resolving the body's paths, for unsafe-impl reliance checking.
         pub(super) path_trust_goals: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
+        pub(super) const_lookups: Vec<ConstLookup<'db>>,
         /// The constants written in types in the body's paths, as constant
         /// types: array lengths and constant arguments, unevaluated.
         pub(super) path_consts: Vec<WrittenConst<'db>>,
@@ -6051,6 +6069,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         this.path_trust_goals
             .iter_mut()
             .for_each(|goal| goal.0 = goal.0.fold_with(db, folder));
+        this.const_lookups
+            .iter_mut()
+            .for_each(|lookup| lookup.receiver = lookup.receiver.fold_with(db, folder));
         this.path_consts.iter_mut().for_each(|written| {
             written.const_ty = written.const_ty.fold_with(db, folder);
             written.expected = written
@@ -6128,6 +6149,10 @@ impl<'db> TypedBody<'db> {
 
     pub(crate) fn path_trust_goals(&self) -> &[crate::analysis::ty::const_ty::ProjectionGoal<'db>] {
         &self.tables.path_trust_goals
+    }
+
+    pub(crate) fn const_lookups(&self) -> &[ConstLookup<'db>] {
+        &self.tables.const_lookups
     }
 
     /// The constants written in types in the body's paths, as constant types.
@@ -8121,6 +8146,7 @@ impl<'db> TypedBody<'db> {
             path_applications: Vec::new(),
             method_lookups: Vec::new(),
             path_trust_goals: Vec::new(),
+            const_lookups: Vec::new(),
 
             path_consts: Vec::new(),
             ctfe_evidence: Vec::new(),

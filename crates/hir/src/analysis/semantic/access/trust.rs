@@ -35,6 +35,7 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
+        name_resolution::path_resolver::inherent_const_candidates,
         semantic::{
             SConst, SExpr, SStmtKind, SemOrigin, SemanticInstance, SemanticInstanceKey,
             ctfe::{
@@ -47,6 +48,7 @@ use crate::{
         },
         ty::{
             adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
+            assoc_const::ConstLookupKind,
             const_ty::{
                 ConstTyData, ConstTyId, closed_parts_evidence, written_body_closed_parts_evidence,
             },
@@ -59,7 +61,9 @@ use crate::{
             },
             trait_resolution::{
                 Selection, TraitSolveCx,
-                candidates::{Pattern, candidate_charge, pin_charge},
+                candidates::{
+                    MemberName, Pattern, candidate_charge, inherent_candidate_charge, pin_charge,
+                },
                 constraint::collect_constraints,
             },
             ty_check::{
@@ -975,6 +979,41 @@ fn candidate_charge_entries<'db>(
     let mut found = Vec::new();
     let mut charged = FxHashSet::default();
     let mut body = EvidenceBuilder::default();
+    let mut const_lookups = FxHashSet::default();
+    for &lookup in typed_body.const_lookups() {
+        if !const_lookups.insert(lookup) {
+            continue;
+        }
+        match lookup.kind {
+            ConstLookupKind::Inherent => {
+                for (scope, candidates) in
+                    inherent_const_candidates(db, lookup.receiver, lookup.name, lookup.origin)
+                {
+                    for candidate in candidates {
+                        body.union(
+                            db,
+                            inherent_candidate_charge(db, candidate, lookup.receiver, scope),
+                        );
+                    }
+                }
+            }
+            ConstLookupKind::Trait => {
+                body.union(
+                    db,
+                    candidate_charge(
+                        db,
+                        Pattern::SelfTy {
+                            ty: lookup.receiver,
+                            trait_: None,
+                            member: Some(MemberName::Const(lookup.name)),
+                        },
+                        lookup.origin,
+                    )
+                    .evidence,
+                );
+            }
+        }
+    }
     let supplied = incoming.and_then(|(caller, expr)| {
         let BodyOwner::Func(func, mode) = owner else {
             return None;

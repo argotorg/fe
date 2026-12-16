@@ -631,11 +631,12 @@ pub(crate) fn impls_for_ty_with_satisfied_constraints<'db>(
     ingot: Ingot<'db>,
     ty: Canonical<TyId<'db>>,
     assumptions: PredicateListId<'db>,
+    member: Option<MemberName<'db>>,
 ) -> Vec<ImplementorId<'db>> {
     let mut table = UnificationTable::new(db);
     let ty = ty.extract_identity(&mut table);
     let solve_cx = TraitSolveCx::new(db, ingot.root_mod(db).scope()).with_assumptions(assumptions);
-    impls_matching(db, ingot, &mut table, ty, None, None, |table, inst| {
+    impls_matching(db, ingot, &mut table, ty, None, member, |table, inst| {
         inst.constraints(db).list(db).iter().all(|&constraint| {
             matches!(
                 is_goal_satisfiable(db, solve_cx, constraint.fold_with(db, table)),

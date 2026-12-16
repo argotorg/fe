@@ -262,6 +262,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// resolving the body's paths, retained on `TypedBody` for unsafe-impl
     /// reliance checking.
     path_trust_goals: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
+    const_lookups: Vec<super::ConstLookup<'db>>,
 
     /// The constants written in types in the body's paths (array lengths and
     /// constant arguments, as constant types), whose evaluation runs the code
@@ -445,6 +446,7 @@ impl<'db> TyCheckEnv<'db> {
             path_bounds: Vec::new(),
             method_lookups: Vec::new(),
             path_trust_goals: Vec::new(),
+            const_lookups: Vec::new(),
             path_consts: Vec::new(),
             ctfe_evidence: Default::default(),
         };
@@ -849,6 +851,10 @@ impl<'db> TyCheckEnv<'db> {
         }
         self.path_bounds
             .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
+    }
+
+    pub(super) fn register_const_lookups(&mut self, lookups: Vec<super::ConstLookup<'db>>) {
+        self.const_lookups.extend(lookups);
     }
 
     pub(super) fn take_path_bounds(&mut self) -> Vec<(DynLazySpan<'db>, TraitInstId<'db>)> {
@@ -1860,6 +1866,9 @@ impl<'db> TyCheckEnv<'db> {
         self.path_trust_goals
             .iter_mut()
             .for_each(|goal| goal.0 = goal.0.fold_with(self.db, &mut prober));
+        self.const_lookups
+            .iter_mut()
+            .for_each(|lookup| lookup.receiver = lookup.receiver.fold_with(self.db, &mut prober));
         self.path_consts.iter_mut().for_each(|written| {
             written.const_ty = written.const_ty.fold_with(self.db, &mut prober);
             written.expected = written
@@ -1931,6 +1940,7 @@ impl<'db> TyCheckEnv<'db> {
             path_applications: self.path_applications,
             method_lookups: self.method_lookups,
             path_trust_goals: self.path_trust_goals,
+            const_lookups: self.const_lookups,
             path_consts: self.path_consts,
             ctfe_evidence: self.ctfe_evidence.into_inner(),
         }
