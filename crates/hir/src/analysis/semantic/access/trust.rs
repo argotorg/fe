@@ -800,9 +800,9 @@ pub(super) fn declaration_judged<'db>(
                 for written in reads.consts {
                     used.union(
                         db,
-                        subtract_local_default(
+                        subtract_local_source(
                             db,
-                            origin_ingot,
+                            item,
                             written.source,
                             written_const_evidence(db, &written),
                         ),
