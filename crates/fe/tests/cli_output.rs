@@ -12243,3 +12243,121 @@ fn test_cli_check_keeps_the_written_sites_of_supertraits() {
         ],
     );
 }
+
+#[test]
+fn test_cli_check_binds_candidate_applications_and_repeated_literals() {
+    check_written_trust_sites(
+        "pub struct Outer<T> {}
+pub struct Pair<T, const A: usize, const B: usize> {}
+pub struct Key<T, const N: usize> {}
+pub trait A {}
+pub trait B {}
+pub trait C<const N: usize> {}
+impl<T> A for Outer<T> where Pair<T, 3, 3>: B {}
+impl<T, const N: usize> B for Pair<T, N, N> where Key<T, N>: C<0> {}
+impl<T> C<{ u::peek() }> for Key<T, 9> {}",
+        &[("repeated", "pub fn f<T>() where d::Outer<T>: d::A {}", &[])],
+    );
+    check_written_trust_sites(
+        "pub struct Outer<T> {}
+pub struct Pair<T, const A: usize, const B: usize> {}
+pub struct Key<T, const N: usize> {}
+pub trait A {}
+pub trait B {}
+pub trait C<const N: usize> {}
+impl<T> A for Outer<T> where Pair<T, 3, 4>: B {}
+impl<T, const N: usize> B for Pair<T, N, N> where Key<T, N>: C<0> {}
+impl<T> C<{ u::peek() }> for Key<T, 9> {}",
+        &[(
+            "different",
+            "pub fn f<T>() where d::Outer<T>: d::A {}",
+            &["1:21"],
+        )],
+    );
+    check_written_trust_sites(
+        "pub struct Outer<T> {}
+pub struct Pair<T, const A: usize, const B: usize> {}
+pub struct Key<T, const N: usize> {}
+pub trait A {}
+pub trait B {}
+pub trait C<const N: usize> {}
+impl<T> A for Outer<T> where Pair<T, 9, 9>: B {}
+impl<T, const N: usize> B for Pair<T, N, N> where Key<T, N>: C<0> {}
+impl<T> C<{ u::peek() }> for Key<T, 9> {}",
+        &[(
+            "matched",
+            "pub fn f<T>() where d::Outer<T>: d::A {}",
+            &["1:21"],
+        )],
+    );
+    check_written_trust_sites(
+        "pub struct Outer<T> {}
+pub struct Pair<T, A, B> {}
+pub struct Key<T, const N: usize> {}
+pub trait A {}
+pub trait B {}
+pub trait C<const N: usize> {}
+impl<T> A for Outer<T> where Pair<T, Key<T, 3>, Key<T, 3>>: B {}
+impl<T, X> B for Pair<T, X, X> where X: C<0> {}
+impl<T> C<{ u::peek() }> for Key<T, 9> {}",
+        &[(
+            "nested_literal",
+            "pub fn f<T>() where d::Outer<T>: d::A {}",
+            &[],
+        )],
+    );
+    check_written_trust_sites(
+        "pub struct Outer<T> {}
+pub struct Wrap<T> {}
+pub trait A {}
+pub trait B<const N: usize> {}
+impl<F: * -> *, X> A for Outer<F<X>> where X: B<0> {}
+impl B<{ u::peek() }> for u8 {}",
+        &[(
+            "higher",
+            "pub fn f<T>() where d::Outer<d::Wrap<T>>: d::A {}",
+            &[],
+        )],
+    );
+    check_written_trust_sites(
+        "pub struct Outer<T, U> {}
+pub struct Wrap<T> {}
+pub trait A {}
+pub trait B<const N: usize> {}
+impl<F: * -> *, X, Y> A for Outer<F<X>, Y> where X: B<0> {}
+impl B<{ u::peek() }> for u8 {}",
+        &[
+            (
+                "higher_hit",
+                "pub fn f<T>() where d::Outer<d::Wrap<u8>, T>: d::A {}",
+                &["1:21"],
+            ),
+            (
+                "higher_miss",
+                "pub fn f<T>() where d::Outer<d::Wrap<u16>, T>: d::A {}",
+                &[],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        "pub struct Outer<T> {}
+pub struct Wrap<T> {}
+pub trait A {}
+pub trait B<const N: usize> {}
+impl<F: * -> *, X> A for Outer<F<X>> where F<u8>: B<0> {}
+impl B<{ u::peek() }> for Other<u8> {}
+pub struct Other<T> {}",
+        &[
+            (
+                "higher_head",
+                "pub fn f<T>() where d::Outer<d::Wrap<T>>: d::A {}",
+                &[],
+            ),
+            (
+                "higher_head_hit",
+                "pub fn f<T>() where d::Outer<d::Other<T>>: d::A {}",
+                &["1:21"],
+            ),
+        ],
+    );
+}

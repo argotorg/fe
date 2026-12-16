@@ -1070,6 +1070,23 @@ fn charge_predicates<'db>(
     used.finish(db).through(db, implementation)
 }
 
+/// Repeated bindings must agree, even if equal literal leaves came from
+/// distinct anonymous bodies. Other computations remain opaque.
+fn same_binding<'db>(db: &'db dyn HirAnalysisDb, a: TyId<'db>, b: TyId<'db>) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.data(db), b.data(db)) {
+        (TyData::TyApp(f, x), TyData::TyApp(g, y)) => {
+            same_binding(db, *f, *g) && same_binding(db, *x, *y)
+        }
+        (TyData::ConstTy(x), TyData::ConstTy(y)) => {
+            matches!((x.literal_scalar(db), y.literal_scalar(db)), (Some(a), Some(b)) if a == b)
+        }
+        _ => false,
+    }
+}
+
 fn bind<'db>(
     db: &'db dyn HirAnalysisDb,
     header: TyId<'db>,
@@ -1086,18 +1103,19 @@ fn bind<'db>(
     };
     if is_param {
         match found.iter_mut().find(|(param, _)| *param == header) {
-            Some((_, bound)) if *bound != Some(goal) => *bound = None,
+            Some((_, bound)) if bound.is_some_and(|previous| !same_binding(db, previous, goal)) => {
+                *bound = None
+            }
             Some(_) => {}
             None => found.push((header, Some(goal))),
         }
         return;
     }
-    let (header_head, header_args) = header.decompose_ty_app(db);
-    let (goal_head, goal_args) = goal.decompose_ty_app(db);
-    if header_head == goal_head {
-        for (&header, &goal) in header_args.iter().zip(goal_args) {
-            bind(db, header, goal, found);
-        }
+    // Descend exactly the application pairs considered by shape_admits.
+    // The constructor can itself be a parameter or a partial application.
+    if let (TyData::TyApp(f, x), TyData::TyApp(g, y)) = (header.data(db), goal.data(db)) {
+        bind(db, *f, *g, found);
+        bind(db, *x, *y, found);
     }
 }
 
