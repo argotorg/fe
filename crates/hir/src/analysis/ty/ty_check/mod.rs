@@ -4599,7 +4599,7 @@ impl<'db> TyChecker<'db> {
                         })
                     });
                 }
-                requirements.add(db, reso, || segment != path);
+                requirements.add(db, segment, reso, || segment != path);
                 if invisible.is_some() {
                     return;
                 }

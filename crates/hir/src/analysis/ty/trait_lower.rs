@@ -634,14 +634,18 @@ pub(crate) fn lower_trait_ref_impl_with_minter<'db>(
     if parts.has_non_arguments {
         return Err(TraitArgError::Ignored);
     }
-    let args = complete_trait_args_reporting(
-        db,
-        t,
-        t.self_param(db),
-        &parts.explicit,
-        lowering_cx,
-        report_invalid_type_arg,
-    )?;
+    // This path still names the trait with its formal Self. Qualified uses
+    // and selected trait methods record the defaults with their real subject.
+    let args = lowering_cx.without_recording(|| {
+        complete_trait_args_reporting(
+            db,
+            t,
+            t.self_param(db),
+            &parts.explicit,
+            lowering_cx,
+            report_invalid_type_arg,
+        )
+    })?;
     if let Some((expected, given)) = parts.assoc_kind_err {
         return Err(TraitArgError::AssocArgKindMismatch { expected, given });
     }

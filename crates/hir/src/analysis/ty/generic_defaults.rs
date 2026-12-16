@@ -11,6 +11,7 @@ use super::{
     diagnostics::{TyDiagCollection, TyLowerDiag},
     shape::Shape,
     subst::ParameterSubst,
+    trait_def::TraitInstId,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
     ty_check::check_generic_default_body_types,
     ty_def::{
@@ -600,6 +601,24 @@ pub(super) fn completed_default_formed_types<'db>(
     let subst = CompleteSubst::new(domain, db, prefix.to_vec())
         .expect("completed default has all preceding arguments");
     instantiate_formed_default_types(db, formed_types, &subst)
+}
+
+/// Visits the finalized default arguments of a trait reference and the types
+/// their templates formed along the way.
+pub(crate) fn visit_trait_default_types<'db>(
+    db: &'db dyn HirAnalysisDb,
+    inst: TraitInstId<'db>,
+    explicit_args: usize,
+    mut visit: impl FnMut(TyId<'db>),
+) {
+    let args = inst.args(db);
+    let owner = inst.def(db).into();
+    for (index, &arg) in args.iter().enumerate().skip(explicit_args + 1) {
+        visit(arg);
+        for ty in completed_default_formed_types(db, owner, index - 1, &args[..index]) {
+            visit(ty);
+        }
+    }
 }
 
 fn instantiate_type_default<'db>(

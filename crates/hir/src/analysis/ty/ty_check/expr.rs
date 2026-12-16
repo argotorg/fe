@@ -8,8 +8,8 @@ use crate::core::{
     hir_def::{
         ArithBinOp, BinOp, BindingMarker, CallArg as HirCallArg, CallableDef, CompBinOp, Cond,
         CondId, Expr, ExprId, FieldIndex, Func, FuncParam, FuncParamListId, FuncParamMode, IdentId,
-        IntegerId, LitKind, LogicalBinOp, ModeMarker, Partial, Pat, PatId, PathId, Stmt, StmtId,
-        TypeId as HirTyId, TypeKind, TypeMode, UnOp, VariantKind, WithBinding,
+        IntegerId, LitKind, LogicalBinOp, ModeMarker, Partial, Pat, PatId, PathId, PathKind, Stmt,
+        StmtId, TypeId as HirTyId, TypeKind, TypeMode, UnOp, VariantKind, WithBinding,
     },
     semantic::{EffectRequirement, EffectRequirementKey as SemanticEffectRequirementKey},
 };
@@ -66,6 +66,7 @@ use crate::analysis::ty::{
         stored_value_contains_implicit_layout_params, stored_value_contains_out_of_scope_params,
     },
     fold::{TyFoldable as _, TyFolder},
+    generic_defaults::visit_trait_default_types,
     instantiate_trait_self,
     normalize::normalize_with_trait_evidence,
     provider::provider_semantics_for_specialized_call,
@@ -76,14 +77,15 @@ use crate::analysis::ty::{
     trait_def::TraitInstId,
     trait_lower::{complete_impl_trait, lower_impl_trait},
     trait_resolution::{
-        GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx, is_goal_satisfiable,
+        GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx,
+        explicit_trait_path_arg_count, is_goal_satisfiable,
     },
     ty_check::callable::{
         Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
     },
     ty_def::{
         BorrowKind, ClosureDef, ClosureTy, MAX_INLINE_STRING_BYTES, PrimTy, TyBase, TyData,
-        TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
+        TyFlags, TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
     },
     ty_error::{
         WrittenPath, diag_from_invalid_cause, first_invalid_ty_cause, generic_arg_list_diags,
@@ -4875,6 +4877,22 @@ impl<'db> TyChecker<'db> {
                     } else {
                         trait_inst
                     };
+
+                    if let Some(trait_path) = path.parent(self.db)
+                        && matches!(trait_path.kind(self.db), PathKind::Ident { .. })
+                    {
+                        let mut formed = Vec::new();
+                        let explicit = explicit_trait_path_arg_count(self.db, trait_path);
+                        visit_trait_default_types(self.db, inst, explicit, |ty| {
+                            if ty.flags(self.db).intersects(
+                                TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR,
+                            ) {
+                                formed.push(ty);
+                            }
+                        });
+                        let site = BodyPathSite::Expr(self.body(), expr);
+                        self.env.register_path_formed_types(site, formed);
+                    }
 
                     self.env.register_trait_obligation(TraitObligation {
                         goal: inst,

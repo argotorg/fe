@@ -142,7 +142,7 @@ impl<'db> LoweredTypePaths<'db> {
             .filter_map(|(path, _)| path.parent(db))
             .collect();
         for (path, res) in self.resolutions {
-            res.add_formed_types(db, flags, || prefixes.contains(&path), &mut formed);
+            res.add_formed_types(db, path, flags, || prefixes.contains(&path), &mut formed);
         }
         let mut seen = FxHashSet::default();
         formed.retain(|&ty| ty != self.ty && ty.flags(db).intersects(flags) && seen.insert(ty));

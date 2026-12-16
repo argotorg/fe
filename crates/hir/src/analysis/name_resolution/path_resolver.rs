@@ -36,7 +36,7 @@ use crate::analysis::{
         const_ty::{ConstBodyLowering, LoweringContext},
         diagnostics::{RevealedBy, TyDiagCollection, TyLowerDiag},
         fold::TyFoldable as _,
-        generic_defaults::DefaultApplication,
+        generic_defaults::{DefaultApplication, visit_trait_default_types},
         method_table::{MethodProbe, probe_method},
         normalize::normalize_ty,
         trait_def::{
@@ -51,7 +51,7 @@ use crate::analysis::{
         },
         trait_resolution::{
             GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
-            is_goal_satisfiable,
+            explicit_trait_ref_arg_count, is_goal_satisfiable,
         },
         ty_def::{
             ArgumentFailureOrigin, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags, TyId,
@@ -721,6 +721,7 @@ impl<'db> PathRes<'db> {
     pub(crate) fn add_formed_types(
         &self,
         db: &'db dyn HirAnalysisDb,
+        path: PathId<'db>,
         flags: TyFlags,
         is_receiver: impl FnOnce() -> bool,
         found: &mut Vec<TyId<'db>>,
@@ -746,7 +747,17 @@ impl<'db> PathRes<'db> {
             && is_receiver()
         {
             if let TyData::QualifiedTy(inst) = ty.data(db) {
-                inst.args(db).iter().copied().for_each(&mut add);
+                if let PathKind::QualifiedType { trait_, .. } = path.kind(db) {
+                    let explicit = explicit_trait_ref_arg_count(db, trait_);
+                    inst.args(db)
+                        .iter()
+                        .copied()
+                        .take(explicit + 1)
+                        .for_each(&mut add);
+                    visit_trait_default_types(db, *inst, explicit, &mut add);
+                } else {
+                    inst.args(db).iter().copied().for_each(&mut add);
+                }
                 inst.assoc_type_bindings(db).values().copied().for_each(add);
             } else {
                 add(*ty);

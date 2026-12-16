@@ -1141,6 +1141,7 @@ impl<'db> PathRequirements<'db> {
     pub(crate) fn add(
         &mut self,
         db: &'db dyn HirAnalysisDb,
+        path: PathId<'db>,
         res: &PathRes<'db>,
         is_receiver: impl FnOnce() -> bool,
     ) {
@@ -1160,6 +1161,7 @@ impl<'db> PathRequirements<'db> {
         }
         res.add_formed_types(
             db,
+            path,
             TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR,
             is_receiver,
             &mut self.formed_types,
@@ -2254,7 +2256,7 @@ fn lower_hir_ty_with_requirements<'db>(
     });
     let mut prefixes = None;
     for (resolved, res) in &resolutions {
-        requirements.add(db, res, || {
+        requirements.add(db, *resolved, res, || {
             let prefixes = prefixes.get_or_insert_with(|| {
                 std::iter::successors(path.and_then(|path| path.parent(db)), |path| {
                     path.parent(db)

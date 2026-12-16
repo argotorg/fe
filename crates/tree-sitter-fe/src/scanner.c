@@ -331,6 +331,10 @@ static bool scan_qualified_path_after_lshift(TSLexer *lexer) {
         }
         advance(lexer);
         continue;
+      case '-':
+        advance(lexer);
+        if (lexer->lookahead == '>') advance(lexer);
+        continue;
       case '>':
         if (paren_depth != 0 || bracket_depth != 0 || brace_depth != 0) {
           advance(lexer);
@@ -594,6 +598,12 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               } else {
                 advance(lexer);
               }
+              continue;
+            case '-':
+              if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) last_top_char = c;
+              advance(lexer);
+              // A callable return arrow does not close generic arguments.
+              if (lexer->lookahead == '>') advance(lexer);
               continue;
             case '>':
               if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) {

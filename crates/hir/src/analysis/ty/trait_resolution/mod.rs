@@ -705,7 +705,7 @@ fn written_goal_wf<'db>(
     struct Applications<'db> {
         db: &'db dyn HirAnalysisDb,
         seen: FxHashSet<TyId<'db>>,
-        found: Vec<TyId<'db>>,
+        found: Vec<(TyId<'db>, usize)>,
     }
     impl<'db> TyVisitor<'db> for Applications<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -720,7 +720,7 @@ fn written_goal_wf<'db>(
             if let TyData::TyBase(TyBase::TraitFamily(family)) = head.data(self.db)
                 && args.len() == family.subject_slot(self.db) + 1
             {
-                self.found.push(ty);
+                self.found.push((ty, usize::from(family.written(self.db))));
             }
             walk_ty(self, ty);
         }
@@ -734,10 +734,15 @@ fn written_goal_wf<'db>(
     for ty in roots {
         applications.visit_ty(ty);
     }
-    for applied in applications.found {
+    for (applied, explicit_args) in applications.found {
         match family_goal(db, applied) {
             Some(Ok(goal)) => {
-                let wf = trait_inst_wf(db, solve_cx, *goal, TraitInstWfMode::AllStructural);
+                let wf = trait_inst_wf(
+                    db,
+                    solve_cx,
+                    *goal,
+                    TraitInstWfMode::AllStructural { explicit_args },
+                );
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -1168,7 +1173,7 @@ impl<'db> WellFormedness<'db> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 enum TraitInstWfMode {
     All,
-    AllStructural,
+    AllStructural { explicit_args: usize },
     Requirements { explicit_args: usize },
     RequirementsWithoutSelf { explicit_args: usize },
 }
@@ -1177,16 +1182,16 @@ impl TraitInstWfMode {
     fn with_self(self) -> bool {
         matches!(
             self,
-            Self::All | Self::AllStructural | Self::Requirements { .. }
+            Self::All | Self::AllStructural { .. } | Self::Requirements { .. }
         )
     }
 
     fn with_args(self) -> bool {
-        matches!(self, Self::All | Self::AllStructural)
+        matches!(self, Self::All | Self::AllStructural { .. })
     }
 
     fn structural(self) -> bool {
-        matches!(self, Self::AllStructural)
+        matches!(self, Self::AllStructural { .. })
     }
 }
 
@@ -1314,7 +1319,7 @@ fn trait_inst_wf<'db>(
 ) -> WellFormedness<'db> {
     let self_ty = trait_inst.self_ty(db);
     let check_arg = |idx: usize, ty: TyId<'db>| match mode {
-        TraitInstWfMode::All | TraitInstWfMode::AllStructural => true,
+        TraitInstWfMode::All | TraitInstWfMode::AllStructural { .. } => true,
         TraitInstWfMode::Requirements { explicit_args } => {
             idx > explicit_args || ty.is_const_ty(db)
         }
@@ -1323,7 +1328,8 @@ fn trait_inst_wf<'db>(
         }
     };
     let explicit_args = match mode {
-        TraitInstWfMode::Requirements { explicit_args }
+        TraitInstWfMode::AllStructural { explicit_args }
+        | TraitInstWfMode::Requirements { explicit_args }
         | TraitInstWfMode::RequirementsWithoutSelf { explicit_args } => Some(explicit_args),
         _ => None,
     };
@@ -1351,6 +1357,12 @@ fn trait_inst_wf<'db>(
                 });
             let wf = if formed_types.is_empty() {
                 check_ty(ty)
+            } else if mode.structural() {
+                std::iter::once(ty)
+                    .chain(formed_types)
+                    .map(check_ty)
+                    .find(|wf| !wf.is_wf())
+                    .unwrap_or(WellFormedness::WellFormed)
             } else {
                 check_written_type_wf(
                     db,

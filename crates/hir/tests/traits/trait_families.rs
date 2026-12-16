@@ -3931,3 +3931,40 @@ impl Erased<trait Foo, u8> for Bad { fn run(_ x: Self) {} }
     }
     assert!(unexpected.is_empty(), "{unexpected:#?}");
 }
+
+#[test]
+fn family_goal_checks_erased_defaults_at_its_structural_tier() {
+    let prelude = "\
+trait Bar {}
+struct Good {}
+impl Bar for Good {}
+struct Bad {}
+trait Foo<T: Bar> {}
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+type DropBad<P: * -> * -> Constraint, A = Fam<P<Bad>>> = u8
+type DropGood<P: * -> * -> Constraint, A = Fam<P<Good>>> = u8
+trait BadDefault<P: * -> * -> Constraint, A = DropBad<P>> {}
+trait GoodDefault<P: * -> * -> Constraint, A = DropGood<P>> {}
+fn bad_default<P: * -> * -> Constraint, A = App<trait BadDefault<P>, u8>>(_ x: Fam<P<Good>>) {}
+fn good_default<P: * -> * -> Constraint, A = App<trait GoodDefault<P>, u8>>(_ x: Fam<P<Good>>) {}
+";
+    for (declaration, expected) in [
+        (
+            "fn bad(_ x: Fam<trait Foo<Good>>) { bad_default(x) }",
+            vec!["6-0003"],
+        ),
+        (
+            "fn good(_ x: Fam<trait Foo<Good>>) { good_default(x) }",
+            vec![],
+        ),
+    ] {
+        let source = format!("{prelude}{declaration}\n");
+        assert_eq!(
+            diagnostic_codes("family_goal_erased_defaults.fe", &source),
+            expected,
+            "{declaration}",
+        );
+    }
+}
