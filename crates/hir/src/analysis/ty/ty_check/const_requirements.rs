@@ -2315,6 +2315,7 @@ fn written_type_check_query<'db>(
                         .or_else(|| {
                             written
                                 .requirements
+                                .path
                                 .applications
                                 .iter()
                                 .find_map(|&application| {
