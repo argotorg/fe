@@ -12,10 +12,13 @@ use crate::analysis::name_resolution::{
 };
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::family_fault::{first_non_plain_const_param, refused_family_params};
-use crate::analysis::ty::trait_resolution::constraint::collect_constraints;
+use crate::analysis::ty::trait_resolution::{
+    check_written_type_wf, constraint::collect_constraints,
+};
 use crate::analysis::ty::{
     const_ty::ConstBodyLowering,
     subst::substitute_complete,
+    ty_def::TyFlags,
     ty_error::{check_written_ty, has_non_visibility_written_ty_error},
     ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
 };
@@ -1726,7 +1729,7 @@ fn written_applications<'db>(
                 for &ty in written
                     .valid_lowered(db)
                     .iter()
-                    .chain(&written.requirements.applications)
+                    .chain(&written.requirements.path.applications)
                 {
                     examined(db, ty, &mut found);
                 }
@@ -1785,9 +1788,17 @@ pub(super) struct WrittenType<'db> {
     /// resolves ambiguous one-segment paths to constants before types).
     position: TypePosition,
     /// What the segments of its path require.
-    requirements: PathRequirements<'db>,
+    requirements: WrittenTypeRequirements<'db>,
     /// The index of the first entry nested in this type.
     nested_from: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, SalsaValue)]
+struct WrittenTypeRequirements<'db> {
+    path: PathRequirements<'db>,
+    /// Terms resolved by prefixes of the written path before member lookup
+    /// can erase their family applications.
+    family_receivers: Vec<TyId<'db>>,
 }
 
 impl<'db> WrittenType<'db> {
@@ -2131,7 +2142,7 @@ fn collect_written<'db>(
                     lower_hir_ty_with_requirements(db, hir_ty, scope, assumptions, position);
                 (Some(ty), requirements)
             } else {
-                (None, PathRequirements::default())
+                (None, WrittenTypeRequirements::default())
             };
             let nested_from = self.entries.len();
             self.type_depth += 1;
@@ -2185,9 +2196,9 @@ fn lower_hir_ty_with_requirements<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     position: TypePosition,
-) -> (TyId<'db>, PathRequirements<'db>) {
+) -> (TyId<'db>, WrittenTypeRequirements<'db>) {
     use crate::hir_def::TypeKind;
-    let (ty, resolutions) = match hir_ty.data(db) {
+    let (ty, resolutions, path) = match hir_ty.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
             let (ty, resolutions) = lower_hir_ty_with_resolutions(
                 db,
@@ -2205,7 +2216,7 @@ fn lower_hir_ty_with_requirements<'db>(
                     .rfind(|(resolved, _)| resolved == path);
                 own.into_iter().collect()
             };
-            (ty, resolutions)
+            (ty, resolutions, Some(path))
         }
         _ => (
             match position {
@@ -2223,11 +2234,26 @@ fn lower_hir_ty_with_requirements<'db>(
                 }
             },
             Vec::new(),
+            None,
         ),
     };
-    let mut requirements = PathRequirements::default();
-    for (_, res) in &resolutions {
-        requirements.add(db, res);
+    let mut requirements = WrittenTypeRequirements::default();
+    let mut prefixes = None;
+    for (resolved, res) in &resolutions {
+        requirements.path.add(db, res);
+        if let PathRes::Ty(receiver) | PathRes::TyAlias(_, receiver, _) = res
+            && receiver.flags(db).contains(TyFlags::HAS_FAMILY)
+        {
+            let prefixes = prefixes.get_or_insert_with(|| {
+                std::iter::successors(path.and_then(|path| path.parent(db)), |path| {
+                    path.parent(db)
+                })
+                .collect::<FxHashSet<_>>()
+            });
+            if prefixes.contains(resolved) {
+                requirements.family_receivers.push(*receiver);
+            }
+        }
     }
     (ty, requirements)
 }
@@ -2270,9 +2296,9 @@ fn written_type_check_query<'db>(
                 None
             }
             WrittenEntry::Type(written) => {
-                let has_unmet_bound = !written.requirements.bounds.is_empty()
-                    && !check_goals_wf(db, solve_cx(written.scope), &written.requirements.bounds)
-                        .is_wf();
+                let alias_bounds = &written.requirements.path.bounds;
+                let has_unmet_bound = !alias_bounds.is_empty()
+                    && !check_goals_wf(db, solve_cx(written.scope), alias_bounds).is_wf();
                 if has_unmet_bound {
                     None
                 } else {
@@ -2428,30 +2454,32 @@ pub(super) fn written_bound_failures<'db>(
                 (owned.0, &owned.1)
             }
         };
-        let alias_failure = requirements.bounds.iter().find_map(|&bound| {
+        let alias_failure = requirements.path.bounds.iter().find_map(|&bound| {
             let wf = check_goals_wf(db, solve_cx, &[bound]);
             wf.diag(db, written.span.clone(), true)
                 .map(|diag| (wf, diag))
         });
         let failure = alias_failure.or_else(|| {
-            if ty.has_invalid(db) {
-                return None;
-            }
-            let normalized = ty
-                .has_projection(db)
-                .then(|| normalize_ty(db, ty, written.scope, assumptions));
-            if normalized.is_some_and(|n| n.has_invalid(db)) {
-                return None;
-            }
-            let wf = check_ty_wf(db, solve_cx, ty);
+            let resolved = (!ty.has_invalid(db)).then_some(ty);
+            let normalized = resolved
+                .filter(|ty| ty.has_projection(db))
+                .map(|ty| normalize_ty(db, ty, written.scope, assumptions));
+            let resolved = resolved.filter(|_| !normalized.is_some_and(|n| n.has_invalid(db)));
+            let wf = if requirements.family_receivers.is_empty() {
+                check_ty_wf(db, solve_cx, resolved?)
+            } else {
+                check_written_type_wf(db, solve_cx, resolved, &requirements.family_receivers)
+            };
             wf.diag(db, written.span.clone(), true)
                 .map(|diag| (wf, diag))
                 .or_else(|| {
-                    normalized.filter(|&n| n != ty).and_then(|n| {
-                        let wf = check_ty_wf(db, solve_cx, n);
-                        wf.diag(db, written.span.clone(), true)
-                            .map(|diag| (wf, diag))
-                    })
+                    normalized
+                        .filter(|&n| resolved.is_some() && n != ty)
+                        .and_then(|n| {
+                            let wf = check_ty_wf(db, solve_cx, n);
+                            wf.diag(db, written.span.clone(), true)
+                                .map(|diag| (wf, diag))
+                        })
                 })
         });
         // Not every error makes a type invalid, as a function named as a type

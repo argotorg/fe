@@ -1486,6 +1486,78 @@ type Trigger = Box<App<trait Loop, u8>>
 }
 
 #[test]
+fn applied_family_requirements_survive_associated_type_lookup() {
+    let prelude = "\
+trait Bar {}
+struct NoBar {}
+struct HasBar {}
+impl Bar for HasBar {}
+trait Foo<T: Bar = Self> {}
+struct Req<G: (Constraint)> {}
+struct Wrap<T> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+type Nested<P: * -> Constraint, A> = Wrap<Req<P<A>>>
+trait HasOut { type Out }
+impl<G: (Constraint)> HasOut for Req<G> { type Out = u8 }
+impl<T> HasOut for Wrap<T> { type Out = u8 }
+trait HasMiddle { type Middle }
+impl<G: (Constraint)> HasMiddle for Req<G> { type Middle = Req<G> }
+";
+    for (name, ty, span) in [
+        (
+            "erased",
+            "App<trait Foo, NoBar>::Out",
+            "App<trait Foo, NoBar>::Out",
+        ),
+        ("direct", "App<trait Foo, NoBar>", "App<trait Foo, NoBar>"),
+        (
+            "retained",
+            "App<trait Foo, NoBar>::Middle",
+            "App<trait Foo, NoBar>::Middle",
+        ),
+        (
+            "segments",
+            "App<trait Foo, NoBar>::Middle::Out",
+            "App<trait Foo, NoBar>::Middle::Out",
+        ),
+        (
+            "nested",
+            "Nested<trait Foo, NoBar>::Out",
+            "Nested<trait Foo, NoBar>::Out",
+        ),
+        (
+            "wrapped",
+            "Wrap<App<trait Foo, NoBar>::Out>",
+            "App<trait Foo, NoBar>::Out",
+        ),
+        (
+            "explicit_bad",
+            "App<trait Foo<NoBar>, NoBar>::Out",
+            "trait Foo<NoBar>",
+        ),
+    ] {
+        let source = format!("{prelude}type Result = {ty}\n");
+        assert_eq!(
+            primary_span_texts(&format!("family_receiver_{name}.fe"), &source),
+            vec![("6-0003".into(), span.into())],
+            "{name}"
+        );
+    }
+    for ty in [
+        "App<trait Foo, HasBar>::Out",
+        "App<trait Foo<HasBar>, NoBar>::Out",
+        "Nested<trait Foo, HasBar>::Out",
+        "App<trait Foo, HasBar>::Middle::Out",
+    ] {
+        let source = format!("{prelude}type Result = {ty}\nconst RESULT: Result = 7\n");
+        assert!(
+            diagnostic_codes("family_receiver_valid.fe", &source).is_empty(),
+            "{ty}"
+        );
+    }
+}
+
+#[test]
 fn family_defaults_defer_const_bodies_across_all_arg_forms() {
     let cases = [
         (

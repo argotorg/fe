@@ -652,10 +652,32 @@ pub(crate) fn check_ty_wf<'db>(
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
     let wf = check_ty_wf_structural(db, solve_cx, ty);
-    if !wf.is_wf() {
+    if !wf.is_wf() || !ty.flags(db).contains(TyFlags::HAS_FAMILY) {
         return wf;
     }
-    written_goal_wf(db, solve_cx, ty)
+    written_goal_wf(db, solve_cx, std::iter::once(ty))
+}
+
+/// An associated-type lookup can erase a written receiver. Its applied
+/// families still form their goals at this use, together with those in the
+/// resolved type.
+pub(crate) fn check_written_type_wf<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: Option<TyId<'db>>,
+    receivers: &[TyId<'db>],
+) -> WellFormedness<'db> {
+    if let Some(ty) = ty {
+        let wf = check_ty_wf_structural(db, solve_cx, ty);
+        if !wf.is_wf() {
+            return wf;
+        }
+    }
+    written_goal_wf(
+        db,
+        solve_cx,
+        ty.into_iter().chain(receivers.iter().copied()),
+    )
 }
 
 /// Checks the trait reference of each applied trait family in `ty`, as
@@ -666,7 +688,7 @@ pub(crate) fn check_ty_wf<'db>(
 fn written_goal_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
-    ty: TyId<'db>,
+    roots: impl Iterator<Item = TyId<'db>>,
 ) -> WellFormedness<'db> {
     struct Applications<'db> {
         db: &'db dyn HirAnalysisDb,
@@ -692,15 +714,14 @@ fn written_goal_wf<'db>(
         }
     }
 
-    if !ty.flags(db).contains(TyFlags::HAS_FAMILY) {
-        return WellFormedness::WellFormed;
-    }
     let mut applications = Applications {
         db,
         seen: FxHashSet::default(),
         found: Vec::new(),
     };
-    applications.visit_ty(ty);
+    for ty in roots {
+        applications.visit_ty(ty);
+    }
     for applied in applications.found {
         match family_goal(db, applied) {
             Some(Ok(goal)) => {
