@@ -9431,6 +9431,8 @@ pub trait Tr {}
 pub trait Named<T> {}
 pub trait Member { type Out }
 pub trait Checked {}
+type Size = usize
+pub trait Bound { type Out }
 type Erase<const N: usize> = u8
 const VALUE: usize = u::peek()
 const fn dependent(_ n: usize) -> usize {
@@ -9439,7 +9441,7 @@ const fn dependent(_ n: usize) -> usize {
 impl<T, const N: usize> Tr for W<(T, Erase<{ dependent(N) }>), N> {}
 impl<T> Named<Erase<VALUE>> for W<T, 0> {}
 impl<T> Member for W<T, 0> { type Out = Erase<{ u::peek() }> }
-impl<T, const N: usize> Checked for W<T, N> where { dependent(N) >= 0 } {}
+impl<T, const N: Size> Checked for W<T, N> where T: Bound<Out = [u8; { dependent(N) }]> {}
 "#;
     let programs: &[Program<'_>] = &[
         (
@@ -9615,6 +9617,15 @@ pub fn f<T>() where W<T, 3>: Checked {}
             erased,
             r#"use d::{W, Tr, Named, Member, Checked}
 pub fn f<T>() where W<T, 0>: Member {}
+"#,
+            &[],
+        ),
+        (
+            "named_disjoint",
+            "d",
+            erased,
+            r#"use d::{W, Named}
+pub fn f<T>() where W<T, 0>: Named<u16> {}
 "#,
             &[],
         ),

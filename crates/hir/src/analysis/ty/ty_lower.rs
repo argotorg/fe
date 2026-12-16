@@ -447,7 +447,14 @@ pub(crate) fn lower_type_position_path<'db>(
         PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) | PathRes::Func(ty) => ty,
         PathRes::Const(const_def, ty) => {
             if let Some(body) = const_def.body(db).to_opt() {
-                let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
+                // A named constant passed as a type argument has the same
+                // deferral boundary as a braced argument.
+                let policy = match lowering_cx.const_bodies() {
+                    ConstBodyLowering::Deferred => UnevaluatedConstPolicy::DeferValidation,
+                    ConstBodyLowering::Eager => UnevaluatedConstPolicy::Evaluate,
+                };
+                let const_ty =
+                    ConstTyId::from_body_with_policy(db, body, Some(ty), Some(const_def), policy);
                 let ty = TyId::const_ty(db, const_ty);
                 lowering_cx.record_const(ty, None, None);
                 ty
@@ -1720,7 +1727,15 @@ impl<'db> TyParamPrecursor<'db> {
         let Variant::Const(Some(ty)) = self.variant else {
             return None;
         };
-        let assumptions = generic_param_owner_assumptions(db, scope);
+        // The parameter list is needed while indexing an implementation.
+        // Resolve its declared types under the deferred header constraints.
+        // The declaration check still validates the full predicates.
+        let assumptions = match GenericParamOwner::from_item_opt(scope.item()) {
+            Some(owner @ (GenericParamOwner::Impl(_) | GenericParamOwner::ImplTrait(_))) => {
+                collect_candidate_constraints(db, owner).instantiate_identity()
+            }
+            _ => generic_param_owner_assumptions(db, scope),
+        };
         Some(lower_const_ty_ty(db, scope, ty, assumptions))
     }
 }

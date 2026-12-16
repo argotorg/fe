@@ -3226,7 +3226,12 @@ impl<'db> ConstTyId<'db> {
         {
             return Some(value.clone());
         }
-        let ConstTyData::UnEvaluated { body, .. } = self.data(db) else {
+        let ConstTyData::UnEvaluated {
+            body,
+            const_def: None,
+            ..
+        } = self.data(db)
+        else {
             return None;
         };
         let mut expr = body.expr(db);
@@ -3393,13 +3398,23 @@ impl<'db> ConstTyId<'db> {
         ty: Option<TyId<'db>>,
         const_def: Option<Const<'db>>,
     ) -> Self {
+        Self::from_body_with_policy(db, body, ty, const_def, UnevaluatedConstPolicy::Evaluate)
+    }
+
+    pub(super) fn from_body_with_policy(
+        db: &'db dyn HirAnalysisDb,
+        body: Body<'db>,
+        ty: Option<TyId<'db>>,
+        const_def: Option<Const<'db>>,
+        policy: UnevaluatedConstPolicy,
+    ) -> Self {
         let data = ConstTyData::UnEvaluated {
             body,
             ty,
             template_ty: ty,
             const_def,
             capture: ConstCaptureEnv::identity_for_body(db, body),
-            policy: UnevaluatedConstPolicy::Evaluate,
+            policy,
         };
         Self::new(db, data)
     }

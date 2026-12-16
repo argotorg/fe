@@ -29,7 +29,8 @@ use crate::{
             adt_def::AdtRef,
             canonical::Canonical,
             const_ty::{
-                ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId, type_constants_evidence,
+                ConstBodyLowering, ConstCaptureEnv, ConstTyData, ConstTyId,
+                type_constants_evidence, written_body_closed_parts_evidence,
             },
             corelib::resolve_core_trait,
             fold::{TyFoldable, TyFolder},
@@ -954,10 +955,9 @@ fn charge_predicates<'db>(
         used.union(db, type_constants_evidence(db, term, substitution));
     }
     for body in where_predicate_bodies(db, owner.into()) {
-        let term = ConstTyId::from_body(db, body, Some(TyId::bool(db)), None);
         used.union(
             db,
-            type_constants_evidence(db, TyId::const_ty(db, term), substitution),
+            written_body_closed_parts_evidence(db, body, TyId::bool(db)),
         );
     }
     for &predicate in predicates.list(db) {
