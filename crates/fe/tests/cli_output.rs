@@ -3988,6 +3988,7 @@ const EVM_ONLY_FE_TESTS: &[&str] = &[
     "abi_decode_input_len_bound",
     "abi_dynamic_payload",
     "abi_nested_msg_decode_bounds",
+    "abi_recv_view",
     "abi_signed_int_boundary",
     "abi_struct",
     "abi_unpadded_dynamic_payload",

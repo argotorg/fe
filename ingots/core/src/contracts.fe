@@ -58,6 +58,41 @@ pub fn decode_runtime_args<H, A, T>(_ host: mut H) -> T
     T::decode_from_prechecked_head(input, base, len)
 }
 
+/// Mixed receivers validate the complete message head once, then decode
+/// every field in declaration order, including omitted fields.
+#[inline(always)]
+pub fn runtime_input<H: ContractHost, A: Abi, M: AbiSize>(_ host: mut H) -> H::Input {
+    let input = host.input()
+    A::validate_runtime_head(input_len: input.len(), base: A::SELECTOR_SIZE, head_size: M::HEAD_SIZE)
+    input
+}
+
+#[inline(always)]
+pub fn runtime_next_field<T: AbiSize>(_ offset: u256) -> u256 {
+    offset + super::abi::abi_field_head_size<T>()
+}
+
+#[inline(always)]
+pub fn runtime_field<A: Abi, I: ByteInput, T: Decode<A>>(_ input: I, _ offset: u256) -> T {
+    let base = A::SELECTOR_SIZE
+    super::abi::decode_msg_field_from<A, T, I>(input, base: base, head_pos: base + offset, input_len: input.len())
+}
+
+#[inline(always)]
+pub fn runtime_view<A: Abi, I: ByteInput, T: super::abi::DecodeView<A, I>>(_ input: I, _ offset: u256) -> ref T::View {
+    let base = A::SELECTOR_SIZE
+    let head = base + offset
+    let len = input.len()
+    let pos = if T::IS_DYNAMIC {
+        let tail = super::abi::checked_tail<A>(base, input.word_at(head))
+        super::abi::checked_frame_end<A>(tail, T::HEAD_SIZE, len)
+        tail
+    } else {
+        head
+    }
+    T::decode_view_from_prechecked_head(input, pos, len)
+}
+
 /// Target configuration used by compiler-generated contract entrypoints.
 pub trait Target {
     type RootEffect: ContractHost

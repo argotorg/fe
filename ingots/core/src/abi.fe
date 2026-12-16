@@ -777,6 +777,69 @@ fn decode_string_payload_after_head<A: Abi, I: ByteInput, const N: usize>(_ inpu
     packed as String<N>
 }
 
+/// Optional read projection of an ABI field. The caller has checked the
+/// field's head at `pos` (the tail head for a dynamic field). Validate the
+/// payload exactly as for owned decoding, including any type-specific checks.
+/// Receivers require the associated type to be a `#[view]` type.
+pub trait DecodeView<A: Abi, I: ByteInput>: Decode<A> {
+    type View
+
+    fn decode_view_from_prechecked_head(_ input: I, _ pos: u256, _ input_len: u256) -> ref Self::View
+}
+
+/// Read access to a bytes payload in the receiver's input.
+#[view]
+pub struct BytesRef<I> {
+    data: BytesView<I>,
+}
+
+impl<I: ByteInput + Copy> BytesRef<I> {
+    pub fn len(self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub fn byte_at(self, _ offset: usize) -> u8 {
+        self.data.byte_at(offset)
+    }
+
+    /// Zeroes bytes past the end. The first byte must be in range.
+    pub fn word_at(self, _ offset: usize) -> u256 {
+        self.data.word_at(offset)
+    }
+
+    pub fn slice(self, offset: usize, len: usize) -> ref Self {
+        let part = Self { data: self.data.slice(offset, len) }
+        ref part
+    }
+
+    pub fn to_owned(self) -> Bytes {
+        let len = self.len()
+        let (data, size) = Bytes::allocate_for_copy(len)
+        // The allocation holds a length and initialized padding. Fill
+        // exactly the payload, including when this view is a subslice.
+        unsafe {
+            self.data.copy_to_memory(dest: ptr::offset_bytes(data, 32), src_offset: 0, len: len as u256)
+            Bytes::from_validated_abi_tail(data: data, len: len, size: size)
+        }
+    }
+}
+
+impl<A: Abi, I: ByteInput + Copy> DecodeView<A, I> for Bytes {
+    type View = BytesRef<I>
+
+    #[inline(always)]
+    fn decode_view_from_prechecked_head(_ input: I, _ pos: u256, _ input_len: u256) -> ref Self::View {
+        let (len, _) = checked_dynamic_payload_after_head<A, I>(input, pos, input_len)
+        let data = BytesView { input, start: pos + 32, len: word_to_usize(len) }
+        let result = BytesRef { data }
+        ref result
+    }
+}
+
 pub struct BytesView<I> {
     input: I,
     start: u256,
@@ -1165,19 +1228,25 @@ impl Bytes {
         }
     }
 
-    pub fn from_payload(source: ptr::MemSpan) -> Self {
-        let len = source.len()
+    // Initialize only the length and final padding. The caller fills
+    // all `len` bytes before turning the allocation into a Bytes.
+    #[inline(always)]
+    fn allocate_for_copy(_ len: usize) -> (*u8, u256) {
         let size = 32 + round_up_words(len as u256)
         let data = ptr::alloc_bytes(ptr::allocation_len(size))
         unsafe {
-            // The length and payload overwrite everything except final padding.
-            // size >= 32, including the empty tail whose length word follows.
+            // The length word follows even for an empty tail.
             store_word(ptr: ptr_offset(data, size - 32), value: 0)
             store_word(ptr: data, value: len as u256)
-            ptr::copy(dest: ptr::offset_bytes(data, 32), source)
         }
-        // The tail was allocated and written above.
+        (data, size)
+    }
+
+    pub fn from_payload(source: ptr::MemSpan) -> Self {
+        let len = source.len()
+        let (data, size) = Self::allocate_for_copy(len)
         unsafe {
+            ptr::copy(dest: ptr::offset_bytes(data, 32), source)
             Self::from_validated_abi_tail(data: data, len: len, size: size)
         }
     }
