@@ -7,8 +7,9 @@ use hir::{
     analysis::{
         semantic::{
             GeneratedCallError, ManualContractSection, RootSemanticInstanceError, SemanticInstance,
-            contract_init_decode_key, recv_arm_decode_args_key, recv_arm_host_ty,
-            recv_arm_return_value_key, root_semantic_instance_key, same_owner_effect_binding,
+            contract_init_decode_key, recv_arm_decode_args_key, recv_arm_field_decoders,
+            recv_arm_host_ty, recv_arm_return_value_key, root_semantic_instance_key,
+            same_owner_effect_binding,
         },
         ty::{
             const_ty::ConstTyData,
@@ -55,11 +56,11 @@ use crate::{
         ConstRegionId, ContractInitAbiPlan, ContractRecvAbiPlan, DispatchArm, DispatchDefault,
         EntryEffectArgPlan, EntrySemanticArgsPlan, InitArgsPlan, LayoutId, LayoutKey, RawPointeeId,
         RefKind, RefView, ResolvedCodeRegion, RuntimeClass, RuntimeCodeRegion,
-        RuntimeCodeRegionKey, RuntimeFunction, RuntimeFunctionOwner, RuntimeInlineHint,
-        RuntimeInputPlan, RuntimeInterfaceSignature, RuntimeLinkage, RuntimeObject, RuntimePackage,
-        RuntimePackagePlan, RuntimeReturnPlan, RuntimeSection, RuntimeSectionName,
-        RuntimeSectionRef, RuntimeSyntheticSpec, ScalarClass, ScalarRepr, ScalarRole,
-        TargetRootProviderBinding, TargetRootProviderMaterialization,
+        RuntimeCodeRegionKey, RuntimeFieldDecoder, RuntimeFunction, RuntimeFunctionOwner,
+        RuntimeInlineHint, RuntimeInputPlan, RuntimeInterfaceSignature, RuntimeLinkage,
+        RuntimeObject, RuntimePackage, RuntimePackagePlan, RuntimeReturnPlan, RuntimeSection,
+        RuntimeSectionName, RuntimeSectionRef, RuntimeSyntheticSpec, ScalarClass, ScalarRepr,
+        ScalarRole, TargetRootProviderBinding, TargetRootProviderMaterialization,
     },
     verify::verify_runtime_package,
 };
@@ -1425,27 +1426,38 @@ fn contract_recv_wrapper<'db>(
     } else {
         None
     };
-    let input =
-        match recv_arm_decode_args_key(db, arm).map_err(|error| generated_call_error(db, error))? {
-            Some(decode_args) => {
-                let host = host.clone().expect("non-unit recv args require a host");
-                let host_class = host.class.clone();
-                RuntimeInputPlan::DecodeHostPayload {
-                    msg_ty: abi_info.args_ty,
-                    decode_args_fn: runtime_instance_for_semantic_with_visible_param_overrides(
-                        db,
-                        SemanticInstance::new(db, decode_args),
-                        |entry| {
-                            matches!(entry.binding, LocalBinding::Param { idx: 0, .. })
-                                .then(|| host_class.clone())
-                        },
-                    ),
-                    host,
-                    projected_fields,
-                }
+    let input = match recv_arm_decode_args_key(db, arm)
+        .map_err(|error| generated_call_error(db, error))?
+    {
+        Some(decode_args) => {
+            let host = host.clone().expect("non-unit recv args require a host");
+            let host_class = host.class.clone();
+            let runtime = |key| runtime_instance_for_semantic(db, SemanticInstance::new(db, key));
+            let fields = recv_arm_field_decoders(db, arm)
+                .map_err(|error| generated_call_error(db, error))?
+                .into_iter()
+                .map(|field| RuntimeFieldDecoder {
+                    decode: runtime(field.decode),
+                    advance: field.advance.map(runtime),
+                })
+                .collect();
+            RuntimeInputPlan::DecodeHostPayload {
+                fields,
+                msg_ty: abi_info.args_ty,
+                decode_args_fn: runtime_instance_for_semantic_with_visible_param_overrides(
+                    db,
+                    SemanticInstance::new(db, decode_args),
+                    |entry| {
+                        matches!(entry.binding, LocalBinding::Param { idx: 0, .. })
+                            .then(|| host_class.clone())
+                    },
+                ),
+                host,
+                projected_fields,
             }
-            None => RuntimeInputPlan::None,
-        };
+        }
+        None => RuntimeInputPlan::None,
+    };
     let ret = match recv_arm_return_value_key(db, arm)
         .map_err(|error| generated_call_error(db, error))?
     {
@@ -2517,14 +2529,24 @@ fn runtime_input_plan_key<'db>(
             msg_ty,
             host,
             decode_args_fn,
+            fields,
             projected_fields,
-        } => format!(
-            "decode:{}:{}:{}:[{}]",
-            type_identity(db, *msg_ty),
-            target_root_provider_binding_sort_key(db, host),
-            runtime_instance_key_in_mode(db, *decode_args_fn, mode),
-            projected_fields_sort_key(projected_fields),
-        ),
+        } => {
+            let mut key = format!(
+                "decode:{}:{}:{}:[{}]",
+                type_identity(db, *msg_ty),
+                target_root_provider_binding_sort_key(db, host),
+                runtime_instance_key_in_mode(db, *decode_args_fn, mode),
+                projected_fields_sort_key(projected_fields),
+            );
+            for field in fields {
+                for callee in [Some(field.decode), field.advance].into_iter().flatten() {
+                    key.push(':');
+                    key.push_str(&runtime_instance_key_in_mode(db, callee, mode));
+                }
+            }
+            key
+        }
     }
 }
 

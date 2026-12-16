@@ -34,6 +34,7 @@ use crate::{
             boundary::{RuntimeValueAddress, RuntimeValueSource},
             classify::semantic_return_ty,
             conversion::{RuntimeConversionEmitter, emit_runtime_coercion},
+            inline::inline_projections,
             interface::runtime_visible_binding_plans,
             realize::{
                 RuntimeValueArgSelectionCx, RuntimeValueArgSelector, RuntimeValueUseEmitter,
@@ -111,6 +112,8 @@ pub(crate) fn lower_synthetic_runtime_body<'db>(
             "contract code needs the Evm compilation target, not {target:?}"
         )));
     }
+    let projects = matches!(&spec, RuntimeSyntheticSpec::ContractRecvAbi { plan }
+        if plan.input.projects_fields());
     let mut builder = SyntheticBodyBuilder::new(db, instance);
     match spec {
         RuntimeSyntheticSpec::MainRoot { callee, entry_args }
@@ -138,7 +141,11 @@ pub(crate) fn lower_synthetic_runtime_body<'db>(
             builder.build_dispatch_root(&dispatch, DispatchDefault::RevertEmpty)
         }
     }
-    Ok(builder.finish())
+    let mut body = builder.finish();
+    if projects {
+        inline_projections(db, &mut body)?;
+    }
+    Ok(body)
 }
 
 struct SyntheticBodyBuilder<'db> {
@@ -573,7 +580,9 @@ impl<'db> SyntheticBodyBuilder<'db> {
         };
 
         let mut call_args = Vec::new();
+        let mut sessions = Vec::new();
         if let RuntimeInputPlan::DecodeHostPayload {
+            fields,
             msg_ty,
             host,
             decode_args_fn,
@@ -582,13 +591,43 @@ impl<'db> SyntheticBodyBuilder<'db> {
         {
             let host = self.emit_target_root_provider(cont_bb, &host)?;
             if let Some(decoded) = self.push_call(cont_bb, decode_args_fn, vec![host]) {
-                call_args.extend(self.extract_selected_tuple_fields(
-                    cont_bb,
-                    decoded,
-                    msg_ty,
-                    plan.contract.scope(),
-                    &projected_fields,
-                ));
+                if fields.is_empty() {
+                    call_args.extend(self.extract_selected_tuple_fields(
+                        cont_bb,
+                        decoded,
+                        msg_ty,
+                        plan.contract.scope(),
+                        &projected_fields,
+                    ));
+                } else {
+                    // The checked input is shared by all fields. A projection stays
+                    // open through the handler, even when later fields are owned.
+                    let mut offset = zero;
+                    let mut values = Vec::with_capacity(fields.len());
+                    for field in fields {
+                        let value = self.push_call(cont_bb, field.decode, vec![decoded, offset]);
+                        if field
+                            .decode
+                            .key(self.db)
+                            .semantic(self.db)
+                            .is_some_and(|f| f.is_projection(self.db))
+                            && let Some(session) = value
+                        {
+                            sessions.push(session);
+                        }
+                        values.push(value);
+                        if let Some(advance) = field.advance {
+                            offset = self
+                                .push_call(cont_bb, advance, vec![offset])
+                                .expect("field offset");
+                        }
+                    }
+                    call_args.extend(
+                        projected_fields
+                            .iter()
+                            .map(|&index| values[index as usize].expect("visible recv field")),
+                    );
+                }
             }
         }
         call_args.extend(self.owner_call_args(
@@ -599,6 +638,9 @@ impl<'db> SyntheticBodyBuilder<'db> {
         )?);
 
         let ret = self.push_call(cont_bb, plan.user_recv, call_args);
+        for session in sessions.into_iter().rev() {
+            self.push_stmt(cont_bb, RStmt::End { session });
+        }
         match plan.ret {
             RuntimeReturnPlan::Unit => {
                 self.blocks[cont_bb.index()].terminator = RTerminator::ReturnData {
@@ -988,32 +1030,22 @@ impl<'db> SyntheticBodyBuilder<'db> {
         args: Vec<RLocalId>,
     ) -> Option<RLocalId> {
         let (callee, sig, args) = self.prepare_call(bb, callee, args);
+        // Even an erased projection has a session local. Its End runs
+        // the decoder's cleanup after the receiver finishes.
+        let semantic = callee.key(self.db).semantic(self.db);
+        let returns = sig.ret.is_some() || semantic.is_some_and(|f| f.is_projection(self.db));
         let dst = if let Some(class) = sig.ret {
-            let semantic_ty = callee
-                .key(self.db)
-                .semantic(self.db)
+            let semantic_ty = semantic
                 .map(|semantic| semantic_return_ty(self.db, semantic))
                 .unwrap_or_else(|| TyId::invalid(self.db, InvalidCause::Other));
-            Some(self.push_local(
+            self.push_local(
                 semantic_ty,
                 RuntimeCarrier::Value(class),
                 RuntimeLocalRoot::None,
-            ))
+            )
         } else {
-            let dst = self.push_erased_local(TyId::unit(self.db));
-            self.push_stmt(
-                bb,
-                RStmt::Assign {
-                    dst,
-                    expr: RExpr::Call {
-                        callee,
-                        args: args.into_boxed_slice(),
-                    },
-                },
-            );
-            return None;
+            self.push_erased_local(TyId::unit(self.db))
         };
-        let dst = dst.expect("value-returning call should allocate a destination");
         self.push_stmt(
             bb,
             RStmt::Assign {
@@ -1024,7 +1056,7 @@ impl<'db> SyntheticBodyBuilder<'db> {
                 },
             },
         );
-        Some(dst)
+        returns.then_some(dst)
     }
 
     fn push_ignored_call(

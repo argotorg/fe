@@ -3,12 +3,12 @@ use rustc_hash::FxHashSet;
 
 use crate::{
     db::MirDb,
-    instance::RuntimeInstance,
+    instance::{RuntimeInstance, runtime::runtime_body_with_lane_holds},
     runtime::{
-        ConstScalar, DispatchArm, DispatchDefault, RBlock, RExpr, RLocalId, RStmt, RTerminator,
-        ResolvedCodeRegion, RuntimeBuiltin, RuntimeCodeRegion, RuntimeFunctionOwner,
-        RuntimeLinkage, RuntimeObject, RuntimePackage, RuntimeProgramView, RuntimeReturnPlan,
-        RuntimeSyntheticSpec,
+        ConstScalar, DispatchArm, DispatchDefault, RBlock, RBlockId, RExpr, RLocalId, RStmt,
+        RTerminator, ResolvedCodeRegion, RuntimeBuiltin, RuntimeCodeRegion, RuntimeFunctionOwner,
+        RuntimeInputPlan, RuntimeLinkage, RuntimeObject, RuntimePackage, RuntimeProgramView,
+        RuntimeReturnPlan, RuntimeSyntheticSpec,
         code_region::{code_region_runtime_entry, code_region_section_name, code_region_symbol},
     },
     verify::{VerifyError, storage_layout::verify_contract_storage_seam, verify_runtime_body},
@@ -163,16 +163,10 @@ fn verify_synthetic_function<'db>(
                 )
             }),
             RuntimeSyntheticSpec::ContractRecvAbi { plan } => {
-                // A recv wrapper is straight-line code: a nonpayable wrapper's
-                // entry block reverts when `callvalue != 0` and otherwise jumps
-                // to the block that calls the handler once and exits through the
-                // planned ABI return; a payable wrapper does all of this in its
-                // entry block. Unit arms return no data. Other operands are fixed
-                // by construction, so this checks the control flow, payment
-                // policy, return and callees the plan prescribes. Call
-                // preparation may specialize runtime carriers, so callees are
-                // compared by semantic instance, which retains generic arguments
-                // such as the returned type.
+                // The payment guard precedes every decoder. Inlining a borrowed
+                // field projection can introduce branches before and after the
+                // handler. Check every reachable exit, comparing calls by
+                // semantic instance since their carriers may be specialized.
                 let semantic = |callee: RuntimeInstance<'db>| callee.key(db).semantic(db);
                 let is_zero = |def: Option<(usize, &RExpr<'db>)>| {
                     matches!(
@@ -194,8 +188,13 @@ fn verify_synthetic_function<'db>(
                 let Some(entry) = body.blocks.first() else {
                     return Err(VerifyError::InvalidRecvAbiWrapper);
                 };
-                let exit = if plan.payable {
-                    entry
+                let start = if plan.payable {
+                    // A projection ramp starts with a jump. No payable
+                    // wrapper starts with a conditional payment guard.
+                    if matches!(entry.terminator, RTerminator::Branch { .. }) {
+                        return Err(VerifyError::InvalidRecvAbiWrapper);
+                    }
+                    RBlockId::from_u32(0)
                 } else {
                     let RTerminator::Branch {
                         cond,
@@ -227,27 +226,83 @@ fn verify_synthetic_function<'db>(
                     if !guarded || !reverts || handler_calls(entry) != 0 {
                         return Err(VerifyError::InvalidRecvAbiWrapper);
                     }
-                    body.block(else_bb)
-                        .ok_or(VerifyError::MissingRuntimeBlock(else_bb))?
+                    else_bb
                 };
-                let returns = match (&plan.ret, &exit.terminator) {
-                    // The exit block runs after the entry block (they are the
-                    // same block when payable), so its assignments are later.
-                    (RuntimeReturnPlan::Unit, RTerminator::ReturnData { len, .. }) => is_zero(
-                        last_assignment(&exit.stmts, *len)
-                            .or_else(|| last_assignment(&entry.stmts, *len)),
-                    ),
-                    (
-                        RuntimeReturnPlan::Value { return_value, .. },
-                        RTerminator::TerminalCall { callee, .. },
-                    ) => semantic(*callee) == semantic(*return_value),
-                    _ => false,
-                };
-                if returns && handler_calls(exit) == 1 {
-                    Ok(())
-                } else {
-                    Err(VerifyError::InvalidRecvAbiWrapper)
+                // A projection may reject its input through a diverging call
+                // (e.g. Sol::decode_error). Only accept terminal callees
+                // actually present in an inlined decoder, never an arbitrary
+                // replacement for the planned return helper.
+                let mut decoder_exits = FxHashSet::default();
+                if let RuntimeInputPlan::DecodeHostPayload { fields, .. } = &plan.input {
+                    for field in fields {
+                        if !semantic(field.decode).is_some_and(|f| f.is_projection(db)) {
+                            continue;
+                        }
+                        let decoder = runtime_body_with_lane_holds(db, field.decode)
+                            .as_ref()
+                            .map_err(|_| VerifyError::InvalidRecvAbiWrapper)?;
+                        for block in &decoder.blocks {
+                            if let RTerminator::TerminalCall { callee, .. } = block.terminator
+                                && let Some(exit) = semantic(callee)
+                            {
+                                decoder_exits.insert(exit);
+                            }
+                        }
+                    }
                 }
+                let mut work = vec![(start, false)];
+                let mut seen = FxHashSet::default();
+                let mut returned = false;
+                while let Some((id, called)) = work.pop() {
+                    if !seen.insert((id, called)) {
+                        continue;
+                    }
+                    let block = body.block(id).ok_or(VerifyError::MissingRuntimeBlock(id))?;
+                    let called = match (called, handler_calls(block)) {
+                        (called, 0) => called,
+                        (false, 1) => true,
+                        _ => return Err(VerifyError::InvalidRecvAbiWrapper),
+                    };
+                    let successors = block.terminator.successors();
+                    if !successors.is_empty() {
+                        if !plan.input.projects_fields() {
+                            return Err(VerifyError::InvalidRecvAbiWrapper);
+                        }
+                        work.extend(successors.into_iter().map(|&next| (next, called)));
+                        continue;
+                    }
+                    let returns = match (&plan.ret, &block.terminator) {
+                        (
+                            _,
+                            RTerminator::RevertEmpty
+                            | RTerminator::Revert { .. }
+                            | RTerminator::Trap(_)
+                            | RTerminator::Panic { .. },
+                        ) => continue,
+                        (_, RTerminator::TerminalCall { callee, .. })
+                            if semantic(*callee)
+                                .is_some_and(|exit| decoder_exits.contains(&exit)) =>
+                        {
+                            continue;
+                        }
+                        (RuntimeReturnPlan::Unit, RTerminator::ReturnData { len, .. }) => is_zero(
+                            last_assignment(&block.stmts, *len)
+                                .or_else(|| last_assignment(&entry.stmts, *len)),
+                        ),
+                        (
+                            RuntimeReturnPlan::Value { return_value, .. },
+                            RTerminator::TerminalCall { callee, .. },
+                        ) => semantic(*callee) == semantic(*return_value),
+                        _ => false,
+                    };
+                    if !called || !returns {
+                        return Err(VerifyError::InvalidRecvAbiWrapper);
+                    }
+                    returned = true;
+                }
+                returned
+                    .then_some(())
+                    .ok_or(VerifyError::InvalidRecvAbiWrapper)
             }
             RuntimeSyntheticSpec::MainRoot { .. }
             | RuntimeSyntheticSpec::TestRoot { .. }
@@ -455,7 +510,7 @@ fn resolve_package_object<'db>(
 mod tests {
     use super::*;
     use crate::runtime::{
-        ContractRecvAbiPlan, RBlockId, RuntimeBody, synthetic::lower_synthetic_runtime_body,
+        ContractRecvAbiPlan, RuntimeBody, synthetic::lower_synthetic_runtime_body,
     };
     use common::InputDb;
     use cranelift_entity::EntityRef;
@@ -471,8 +526,31 @@ mod tests {
             Url::parse(SOURCE_URL).unwrap(),
             Some(
                 r#"
-use std::abi::sol
+use std::abi::{Bytes, Sol, sol}
+use std::evm::CallData
+use core::abi::{Abi, ByteSource, DecodeView}
+
+#[abi]
+pub struct Flag { pub flag: bool }
+
+#[view]
+pub struct Checked {}
+
+impl DecodeView<Sol, CallData> for Flag {
+    type View = Checked
+
+    fn decode_view_from_prechecked_head(_ input: CallData, _ pos: u256, _ input_len: u256) -> ref Checked {
+        if input.word_at(pos) > 1 { Sol::decode_error() }
+        let checked = Checked {}
+        ref checked
+    }
+}
+
 msg M {
+    #[selector = sol("read((bool),bytes)")]
+    Read { flag: Flag, data: Bytes } -> String<8>,
+    #[selector = sol("send(bytes)")]
+    Send { data: Bytes },
     #[selector = sol("wide()")]
     Wide -> String<8>,
     #[selector = sol("narrow()")]
@@ -486,6 +564,12 @@ msg M {
 }
 pub contract C {
     recv M {
+        Read { ref flag, ref data } -> String<8> {
+            assert!(data.is_empty())
+            "COOL"
+        }
+        #[payable]
+        Send { ref data } { assert!(data.is_empty()) }
         Wide -> String<8> { "COOL" }
         Narrow -> String<4> { "COOL" }
         #[payable]
@@ -553,11 +637,9 @@ pub contract C {
             .instance(&db);
         let helpers: Vec<_> = wrappers
             .iter()
-            .filter_map(|(_, _, body)| {
-                body.blocks.iter().find_map(|block| match block.terminator {
-                    RTerminator::TerminalCall { callee, .. } => Some(callee),
-                    _ => None,
-                })
+            .filter_map(|(_, plan, _)| match plan.ret {
+                RuntimeReturnPlan::Value { return_value, .. } => Some(return_value),
+                RuntimeReturnPlan::Unit => None,
             })
             .collect();
         let (mut units, mut values) = (false, false);
@@ -569,11 +651,13 @@ pub contract C {
             let exit = original
                 .blocks
                 .iter()
-                .position(|block| {
-                    matches!(
-                        block.terminator,
-                        RTerminator::ReturnData { .. } | RTerminator::TerminalCall { .. }
-                    )
+                .position(|block| match (&plan.ret, &block.terminator) {
+                    (RuntimeReturnPlan::Unit, RTerminator::ReturnData { .. }) => true,
+                    (
+                        RuntimeReturnPlan::Value { return_value, .. },
+                        RTerminator::TerminalCall { callee, .. },
+                    ) => return_value.key(&db).semantic(&db) == callee.key(&db).semantic(&db),
+                    _ => false,
                 })
                 .unwrap();
             let mut wrong = vec![
@@ -647,6 +731,47 @@ pub contract C {
             }
         }
         assert!(units && values);
+    }
+
+    #[test]
+    fn a_decoder_exit_cannot_call_an_unrelated_terminal_helper() {
+        let db = recv_test_db();
+        let (package, wrappers) = recv_wrappers(&db);
+        let root = package
+            .functions(&db)
+            .iter()
+            .find(|function| {
+                matches!(
+                    function.owner(&db),
+                    RuntimeFunctionOwner::Synthetic(
+                        RuntimeSyntheticSpec::ContractRuntimeRoot { .. }
+                    )
+                )
+            })
+            .unwrap()
+            .instance(&db);
+        for (owner, plan, mut body) in wrappers {
+            let RuntimeReturnPlan::Value { return_value, .. } = plan.ret else {
+                continue;
+            };
+            if let Some(block) = body.blocks.iter_mut().find(|block| {
+                matches!(
+                    block.terminator, RTerminator::TerminalCall { callee, .. }
+                    if callee.key(&db).semantic(&db) != return_value.key(&db).semantic(&db)
+                )
+            }) {
+                block.terminator = RTerminator::TerminalCall {
+                    callee: root,
+                    args: Box::default(),
+                };
+                assert_eq!(
+                    verify_synthetic_function(&db, owner, &body),
+                    Err(VerifyError::InvalidRecvAbiWrapper)
+                );
+                return;
+            }
+        }
+        panic!("expected the custom decoder's rejection path");
     }
 
     #[test]

@@ -4,7 +4,8 @@ mod template;
 
 pub use const_ref::{
     GeneratedCallError, contract_init_decode_key, core_method_callee_key, generated_callee_key,
-    recv_arm_decode_args_key, recv_arm_host_ty, recv_arm_return_value_key, trait_method_callee_key,
+    recv_arm_decode_args_key, recv_arm_field_decoders, recv_arm_host_ty, recv_arm_return_value_key,
+    trait_method_callee_key,
 };
 pub(crate) use const_ref::{
     provisional_semantic_callee_key, resolve_semantic_const_ref,

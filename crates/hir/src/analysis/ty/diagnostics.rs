@@ -956,6 +956,11 @@ pub enum BodyDiag<'db> {
         ty: TyId<'db>,
     },
 
+    MissingRecvView {
+        primary: DynLazySpan<'db>,
+        ty: TyId<'db>,
+    },
+
     /// A `ref` or `mut` binding of an owned value, which has no access to
     /// hold. `marker` is `true` for `mut`.
     MarkedBindingWithoutAccess {
@@ -1669,6 +1674,7 @@ impl<'db> BodyDiag<'db> {
             Self::UnsafeSplitOperand { .. } => 118,
             Self::RefBindingRequired { .. } => 119,
             Self::MutBindingRequired { .. } => 129,
+            Self::MissingRecvView { .. } => 164,
             Self::MarkedBindingWithoutAccess { .. } => 120,
             Self::MutAccessCopied { .. } => 121,
             Self::VarOfAccess { .. } => 122,
