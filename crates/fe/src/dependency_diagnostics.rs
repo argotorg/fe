@@ -657,6 +657,85 @@ pub fn probe<T>() where Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<End<T, 9>>>>>>>: A {}
     }
 
     #[test]
+    fn warm_written_type_rechecks_candidate_evidence_after_edits() {
+        use common::dependencies::DependencyArguments;
+
+        let mut db = db_with_ingots(&[
+            (
+                "root",
+                "root",
+                &[("src/lib.fe", "pub type Written = Option<d::D<3>>")],
+            ),
+            (
+                "d",
+                "d",
+                &[(
+                    "src/lib.fe",
+                    "use core::marker::Pinned\n\
+                     pub struct D<const N: usize> {}\n\
+                     impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }",
+                )],
+            ),
+            (
+                "u",
+                "u",
+                &[("src/lib.fe", "pub const fn peek() -> usize { 4 }")],
+            ),
+        ]);
+        let root = Url::parse("file:///root/").unwrap();
+        let dependency = Url::parse("file:///d/").unwrap();
+        let author = Url::parse("file:///u/").unwrap();
+        let root_file = root.join("src/lib.fe").unwrap();
+        let graph = db.dependency_graph();
+        graph.register_root_ingot(&mut db, &root);
+        let grant = |allow_unsafe| DependencyArguments {
+            allow_unsafe,
+            ..DependencyArguments::default()
+        };
+        graph.add_dependency(&mut db, &root, &dependency, "d".into(), grant(false));
+        graph.add_dependency(&mut db, &dependency, &author, "u".into(), grant(true));
+
+        let check = |db: &DriverDataBase, reason: &str, denied| {
+            let diagnostics = collect(db, &root_file);
+            let output = db.format_complete_diagnostics(&diagnostics.mir);
+            assert!(
+                diagnostics.hir.is_empty(),
+                "{reason}: {}",
+                diagnostics.hir.format_diags(db)
+            );
+            assert!(
+                diagnostics.dependencies.is_empty(),
+                "{reason}: {}",
+                diagnostics.dependencies.format(db)
+            );
+            assert_eq!(diagnostics.mir_has_errors(), denied, "{reason}: {output}");
+            assert_eq!(
+                output.matches("error[").count(),
+                output.matches("error[16-0015]").count(),
+                "{reason}: {output}"
+            );
+            if denied {
+                assert!(
+                    output.contains("this implementation in `d` is compared"),
+                    "{reason}: {output}"
+                );
+            }
+        };
+
+        check(&db, "safe header dependency", false);
+        db.workspace().update(
+            &mut db,
+            author.join("src/lib.fe").unwrap(),
+            "unsafe const fn raw() -> usize { 4 }\npub const fn peek() -> usize { unsafe { raw() } }".into(),
+        );
+        check(&db, "author source now uses unsafe code", true);
+        graph.add_dependency(&mut db, &root, &dependency, "d".into(), grant(true));
+        check(&db, "transitive grant", false);
+        graph.add_dependency(&mut db, &dependency, &author, "u".into(), grant(false));
+        check(&db, "revoked transitive grant", true);
+    }
+
+    #[test]
     fn invalid_root_stops_before_source_dependency_analysis() {
         let (db, root_url) = db_with_source_dependency(
             "fn root() { root_missing + }",
