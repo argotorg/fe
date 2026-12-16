@@ -53,8 +53,8 @@ use crate::{
         },
     },
     core::hir_def::{
-        GenericParamOwner, HirIngot, IdentId, Impl, ImplTrait, ItemKind, Trait, TypeId as HirTyId,
-        TypeKind as HirTyKind, TypeMode, scope_graph::ScopeId,
+        Func, GenericParamOwner, HirIngot, IdentId, Impl, ImplTrait, ItemKind, Trait,
+        TypeId as HirTyId, TypeKind as HirTyKind, TypeMode, scope_graph::ScopeId,
     },
 };
 
@@ -178,7 +178,14 @@ pub(crate) struct InherentCandidate<'db> {
     pub(crate) impl_: Impl<'db>,
     pub(crate) target: TyId<'db>,
     /// The only part of the method signature compared during lookup.
-    explicit_receiver: Option<TyId<'db>>,
+    explicit_receiver: Option<ExplicitReceiver<'db>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExplicitReceiver<'db> {
+    key: TyId<'db>,
+    function: Func<'db>,
+    written: HirTyId<'db>,
 }
 
 fn deferred_inherent_target<'db>(
@@ -253,7 +260,11 @@ pub(crate) fn admit_inherent<'db>(
         if !spine_admits(db, key, receiver) {
             return None;
         }
-        Some(key)
+        Some(ExplicitReceiver {
+            key,
+            function: func,
+            written: hir_ty,
+        })
     } else {
         None
     };
@@ -971,7 +982,10 @@ fn charge<'db>(
         ChargeRoot::Inherent(candidate, receiver) => {
             let receiver = *receiver;
             let mut found = Vec::new();
-            let headers = [Some(candidate.target), candidate.explicit_receiver];
+            let headers = [
+                Some(candidate.target),
+                candidate.explicit_receiver.map(|receiver| receiver.key),
+            ];
             for header in headers.into_iter().flatten() {
                 bind_receiver(db, header, receiver, &mut found);
             }
@@ -991,6 +1005,7 @@ fn charge<'db>(
                 charge_predicates(
                     db,
                     CandidateOrigin::Inherent(candidate.impl_),
+                    candidate.explicit_receiver,
                     used,
                     &mut substitution,
                     &mut pending,
@@ -1096,6 +1111,7 @@ fn charge<'db>(
                 charge_predicates(
                     db,
                     CandidateOrigin::Trait(impl_trait),
+                    None,
                     used,
                     &mut substitution,
                     &mut pending,
@@ -1114,9 +1130,11 @@ fn charge<'db>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn charge_predicates<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: CandidateOrigin<'db>,
+    receiver: Option<ExplicitReceiver<'db>>,
     mut used: EvidenceBuilder<'db>,
     substitution: &mut ParamSubstitution<'db>,
     pending: &mut ChargeQueue<(Pattern<'db>, bool)>,
@@ -1128,7 +1146,8 @@ fn charge_predicates<'db>(
         CandidateOrigin::Inherent(i) => i.into(),
     };
     let predicates = collect_candidate_constraints(db, owner).instantiate_identity();
-    let (terms, projections, applied) = candidate_written_terms(db, owner);
+    let (terms, projections, applied) =
+        candidate_written_terms(db, owner, receiver.map(|r| (r.function, r.written)));
     if !projections.is_empty() {
         let projections = projections
             .iter()

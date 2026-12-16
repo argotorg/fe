@@ -3464,6 +3464,7 @@ struct HeaderSites<'db> {
 fn candidate_header_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
+    receiver: Option<(crate::hir_def::Func<'db>, HirTyId<'db>)>,
 ) -> HeaderSites<'db> {
     use crate::visitor::{
         Visitor, VisitorCtxt,
@@ -3526,6 +3527,12 @@ fn candidate_header_sites<'db>(
         member: false,
     };
     walk_item(&mut header, &mut VisitorCtxt::with_item(db, item), item);
+    // The probe compares the written receiver after the target fits.
+    // Keep the rest of the method signature outside this request.
+    if let Some((func, ty)) = receiver {
+        let span = func.span().params().param(0).ty();
+        header.visit_ty(&mut VisitorCtxt::new(db, func.scope(), span), ty);
+    }
     header.sites
 }
 
@@ -3534,7 +3541,9 @@ pub(crate) fn is_candidate_header_body<'db>(
     owner: GenericParamOwner<'db>,
     body: Body<'db>,
 ) -> bool {
-    candidate_header_sites(db, owner).bodies.contains(&body)
+    candidate_header_sites(db, owner, None)
+        .bodies
+        .contains(&body)
 }
 
 /// Recover computations erased by expansion of an alias in an admitted
@@ -3545,6 +3554,7 @@ pub(crate) fn is_candidate_header_body<'db>(
 pub(crate) fn candidate_written_terms<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
+    receiver: Option<(crate::hir_def::Func<'db>, HirTyId<'db>)>,
 ) -> (
     Vec<TyId<'db>>,
     Vec<(TraitInstId<'db>, ProjectionName<'db>)>,
@@ -3582,7 +3592,7 @@ pub(crate) fn candidate_written_terms<'db>(
     let (_, mut projected, records) = cx.into_recorded();
     retain(records, &mut terms);
     let mut aliases = FxHashSet::default();
-    for &(ty, path, scope) in &candidate_header_sites(db, owner).paths {
+    for &(ty, path, scope) in &candidate_header_sites(db, owner, receiver).paths {
         // An unqualified alias can hide a projection even with no arguments.
         // Keep the syntax index independent of resolution during inference.
         if path.parent(db).is_none() && path.generic_args(db).is_empty(db) {

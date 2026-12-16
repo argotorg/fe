@@ -9981,6 +9981,80 @@ impl Tr for S {
 }
 
 #[test]
+fn test_cli_check_reads_only_projections_of_the_admitted_explicit_receiver() {
+    let helper = r#"pub trait Inner { type Value }
+pub struct W<const N: usize> {}
+impl Inner for W<3> { type Value = u8 }
+impl Inner for W<{ u::peek() }> { type Value = u8 }
+pub struct Pair<T, U> {}
+pub trait Pick {
+    fn pick(self) -> usize
+    fn other(self) -> usize
+}
+impl Pick for Pair<u8, u16> {
+    fn pick(self) -> usize { 3 }
+    fn other(self) -> usize { 7 }
+}
+impl Pair<u8> {
+    pub fn pick(self: Pair<u8, <W<3> as Inner>::Value>) -> usize { 9 }
+}
+"#;
+    let probe = "use d::{Pair, Pick}\npub fn call() -> usize { Pair<u8, u16> {}.pick() }\n";
+    check_written_trust_sites(
+        helper,
+        &[
+            ("rejected", probe, &["2:24"]),
+            (
+                "selected",
+                "use d::{Pair, Pick}\npub fn call() -> usize { Pair<u8, u8> {}.pick() }\n",
+                &["2:24", "2:26"],
+            ),
+            (
+                "sibling",
+                "use d::{Pair, Pick}\npub fn call() -> usize { Pair<u8, u16> {}.other() }\n",
+                &[],
+            ),
+        ],
+    );
+    let projected = "<W<3> as Inner>::Value";
+    let alias = helper.replace(projected, "Alias") + "pub type Alias = <W<3> as Inner>::Value\n";
+    let wrong = helper
+        .replace("impl Pair<u8>", "impl Pair<u32>")
+        .replace("self: Pair<u8,", "self: Pair<u32,");
+    let unrelated = helper
+        .replace(projected, "u8")
+        .replace(" -> usize { 9 }", " -> <W<3> as Inner>::Value { 9 }");
+    check_written_trust_sites(&alias, &[("alias", probe, &["2:24"])]);
+    check_written_trust_sites(&wrong, &[("wrong", probe, &[])]);
+    check_written_trust_sites(&unrelated, &[("unrelated", probe, &[])]);
+    check_written_trust_sites(
+        r#"const fn dependent(_ n: usize) -> usize { if n == 3 { u::peek() } else { 4 } }
+pub trait Inner { type Value }
+pub struct W<const N: usize> {}
+impl<const N: usize> Inner for W<N> { type Value = [u8; dependent(N)] }
+pub struct Pair<const N: usize, U> {}
+pub trait Pick { fn pick(self) -> usize }
+impl<const N: usize> Pick for Pair<N, u16> { fn pick(self) -> usize { 3 } }
+impl<const N: usize> Pair<N> {
+    pub fn pick(self: Pair<N, <W<N> as Inner>::Value>) -> usize { 9 }
+}
+"#,
+        &[
+            (
+                "recv_generic",
+                "use d::{Pair, Pick}\npub fn call() -> usize { Pair<3, u16> {}.pick() }\n",
+                &["2:24"],
+            ),
+            (
+                "recv_generic_safe",
+                "use d::{Pair, Pick}\npub fn call() -> usize { Pair<2, u16> {}.pick() }\n",
+                &[],
+            ),
+        ],
+    );
+}
+
+#[test]
 fn test_cli_check_possible_pins_freshen_generic_arguments() {
     let temp = tempdir().unwrap();
     let root = temp.path();
