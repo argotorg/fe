@@ -588,16 +588,27 @@ pub fn demand_concrete_array_length<'db>(
 }
 
 pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
-    match ty.data(db) {
-        TyData::TyVar(_)
-        | TyData::TyParam(_)
-        | TyData::AssocTy(_)
-        | TyData::QualifiedTy(_)
-        | TyData::Invalid(_) => false,
-        TyData::TyApp(abs, arg) => ty_is_fully_ground(db, *abs) && ty_is_fully_ground(db, *arg),
-        TyData::ConstTy(const_ty) => const_ty_is_fully_ground(db, *const_ty),
-        TyData::TyBase(_) | TyData::Never => true,
+    // A closed capture can share the same subtree in both tuple slots.
+    // Short-circuit on the first open leaf, as in the unshared case.
+    fn ground<'db>(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        seen: &mut FxHashSet<TyId<'db>>,
+    ) -> bool {
+        match ty.data(db) {
+            TyData::TyVar(_)
+            | TyData::TyParam(_)
+            | TyData::AssocTy(_)
+            | TyData::QualifiedTy(_)
+            | TyData::Invalid(_) => false,
+            TyData::TyApp(abs, arg) => {
+                !seen.insert(ty) || (ground(db, *abs, seen) && ground(db, *arg, seen))
+            }
+            TyData::ConstTy(const_ty) => const_ty_is_fully_ground(db, *const_ty),
+            TyData::TyBase(_) | TyData::Never => true,
+        }
     }
+    ground(db, ty, &mut FxHashSet::default())
 }
 
 fn trait_inst_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId<'db>) -> bool {
@@ -1096,6 +1107,70 @@ pub(crate) fn evaluate_type_level_const_ty<'db>(
     concrete.unwrap_or(evaluated)
 }
 
+// A capture may be a DAG. Evidence is a union for this one occurrence,
+// so revisiting the same instantiated type cannot contribute a new part.
+struct ClosedParts<'db> {
+    db: &'db dyn HirAnalysisDb,
+    used: EvidenceSink<'db>,
+    seen: FxHashSet<TyId<'db>>,
+    #[cfg(test)]
+    visits: usize,
+}
+
+impl<'db> ClosedParts<'db> {
+    fn new(db: &'db dyn HirAnalysisDb) -> Self {
+        Self {
+            db,
+            used: EvidenceSink::for_query(),
+            seen: FxHashSet::default(),
+            #[cfg(test)]
+            visits: 0,
+        }
+    }
+}
+
+impl<'db> TyVisitor<'db> for ClosedParts<'db> {
+    fn visit_ty(&mut self, ty: TyId<'db>) {
+        #[cfg(test)]
+        {
+            self.visits += 1;
+        }
+        if self.seen.insert(ty) {
+            super::visitor::walk_ty(self, ty);
+        }
+    }
+    fn db(&self) -> &'db dyn HirAnalysisDb {
+        self.db
+    }
+    fn visit_const_ty(&mut self, part: &ConstTyId<'db>) {
+        let db = self.db;
+        let largest = matches!(
+            part.data(db),
+            ConstTyData::Abstract(..)
+                | ConstTyData::Computation { .. }
+                | ConstTyData::UnEvaluated { .. }
+        ) && const_ty_is_fully_ground(db, *part);
+        if !largest {
+            super::visitor::walk_const_ty(self, part);
+            return;
+        }
+        let evaluated = part.evaluate_with_evidence(db, Some(part.ty(db)));
+        self.used.union(db, evaluated.evidence);
+        if matches!(
+            evaluated.value.data(db),
+            ConstTyData::Abstract(..) | ConstTyData::Computation { .. }
+        ) {
+            let forced = force_const_term_value(
+                db,
+                evaluated.value,
+                CtfeConfig::default(),
+                SemOrigin::Synthetic,
+            );
+            self.used.union(db, forced.evidence);
+        }
+    }
+}
+
 /// The unsafe code used by the largest parameter-free parts of `const_ty`,
 /// each evaluated whole: a part with no parameter and no variable has a value
 /// whether or not the expression around it waits on a parameter. In
@@ -1107,50 +1182,8 @@ pub(crate) fn closed_parts_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
 ) -> PackageEvidence<'db> {
-    use super::visitor::{TyVisitor, walk_const_ty};
-
-    struct Closed<'db> {
-        db: &'db dyn HirAnalysisDb,
-        used: EvidenceSink<'db>,
-    }
-    impl<'db> TyVisitor<'db> for Closed<'db> {
-        fn db(&self) -> &'db dyn HirAnalysisDb {
-            self.db
-        }
-        fn visit_const_ty(&mut self, part: &ConstTyId<'db>) {
-            let db = self.db;
-            let largest = matches!(
-                part.data(db),
-                ConstTyData::Abstract(..)
-                    | ConstTyData::Computation { .. }
-                    | ConstTyData::UnEvaluated { .. }
-            ) && const_ty_is_fully_ground(db, *part);
-            if !largest {
-                walk_const_ty(self, part);
-                return;
-            }
-            let evaluated = part.evaluate_with_evidence(db, Some(part.ty(db)));
-            self.used.union(db, evaluated.evidence);
-            if matches!(
-                evaluated.value.data(db),
-                ConstTyData::Abstract(..) | ConstTyData::Computation { .. }
-            ) {
-                let forced = force_const_term_value(
-                    db,
-                    evaluated.value,
-                    CtfeConfig::default(),
-                    SemOrigin::Synthetic,
-                );
-                self.used.union(db, forced.evidence);
-            }
-        }
-    }
-
-    let mut closed = Closed {
-        db,
-        used: EvidenceSink::for_query(),
-    };
-    walk_const_ty(&mut closed, &const_ty);
+    let mut closed = ClosedParts::new(db);
+    super::visitor::walk_const_ty(&mut closed, &const_ty);
     closed.used.finish(db)
 }
 
@@ -3959,6 +3992,34 @@ mod tests {
         let name = IdentId::new(db, "N".to_string());
         let param = TyParam::normal_param(name, 0, Kind::Star, module.scope(), Some(0));
         ConstTyId::new(db, ConstTyData::TyParam(param, ty))
+    }
+
+    #[test]
+    fn shared_bound_capture_expands_each_application_once() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("capture.fe".into(), "fn f<T>() {}");
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, "f");
+        let schema = param_schema(&db, func.into(), ParamBasis::Full);
+        let domain = ParamDomainId::full(&db, schema);
+        let slot = domain.slots(&db).next().unwrap();
+        for (mut ty, ground) in [
+            (TyId::bool(&db), true),
+            (schema.formal_at(&db, slot).unwrap(), false),
+        ] {
+            for depth in 1..=8 {
+                ty = TyId::tuple_with_elems(&db, &[ty, ty]);
+                let subst = CompleteSubst::for_owner(&db, func.into(), vec![ty]).unwrap();
+                let capture = ConstCaptureEnv::Bound(subst);
+                let mut closed = ClosedParts::new(&db);
+                capture.visit_with(&mut closed);
+                // Each tuple adds two applications around the same tuple
+                // constructor and ultimately the same leaf.
+                assert_eq!(closed.seen.len(), 2 * depth + 2);
+                assert_eq!(closed.visits, 4 * depth + 1);
+                assert_eq!(ty_is_fully_ground(&db, ty), ground);
+            }
+        }
     }
 
     #[test]
