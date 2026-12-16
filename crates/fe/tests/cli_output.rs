@@ -10301,7 +10301,7 @@ pub fn g() -> usize { k<{ u::peek() }>() }
                 _ => &[],
             };
             if !granted {
-                for place in places {
+                for &place in places {
                     if !out.lines().any(|line| line.ends_with(place)) {
                         failures.push(format!("{dir}: expected the denial at {place}:\n{out}"));
                     }
@@ -10323,16 +10323,20 @@ pub fn g() -> usize { k<{ u::peek() }>() }
     write_package_using_u(
         root,
         "candidate",
-        "pub struct W<const N: usize> {}
+        "pub struct W<T, const N: usize> {}
 pub struct P<const N: usize> {}
 pub trait Tr<T> {}
-impl<const N: usize> Tr<P<{ N + u::peek() }>> for W<N> {}
+const fn dependent(_ n: usize) -> usize {
+    if n == 3 { u::peek() } else { 0 }
+}
+impl<T, const N: usize> Tr<P<{ dependent(N) }>> for W<T, N> {}
 ",
         true,
     );
-    for (name, allow) in [
-        ("candidate_denied", ""),
-        ("candidate_granted", ", allow_unsafe = true"),
+    for (name, subject, result, allow, expected) in [
+        ("candidate_denied", 3, 4, "", 1),
+        ("candidate_granted", 3, 4, ", allow_unsafe = true", 0),
+        ("candidate_safe", 2, 0, "", 0),
     ] {
         let package = root.join(name);
         fs::create_dir_all(package.join("src")).expect("create candidate control");
@@ -10345,17 +10349,18 @@ impl<const N: usize> Tr<P<{ N + u::peek() }>> for W<N> {}
         .expect("write candidate control manifest");
         fs::write(
             package.join("src/lib.fe"),
-            "use candidate::{P, Tr, W}\npub fn f() where W<3>: Tr<P<7>> {}\n",
+            format!(
+                "use candidate::{{P, Tr, W}}\npub fn f<T>() where W<T, {subject}>: Tr<P<{result}>> {{}}\n"
+            ),
         )
         .expect("write candidate control source");
         let (out, rc) = run_fe_check_bounded_with_env(&package, 90, &[("FE_TRUST_ORACLE", "1")])
             .unwrap_or_else(|| panic!("{name}: checking did not finish within 90 s"));
-        let expected = usize::from(allow.is_empty());
         if out.matches("error[16-0015]").count() != expected
             || (rc == 0) != (expected == 0)
             || out.contains("trust-oracle:")
             || (expected == 1
-                && (!out.lines().any(|line| line.ends_with("src/lib.fe:2:18"))
+                && (!out.lines().any(|line| line.ends_with("src/lib.fe:2:21"))
                     || !out.contains("this implementation in `candidate` is compared")))
         {
             failures.push(format!(
