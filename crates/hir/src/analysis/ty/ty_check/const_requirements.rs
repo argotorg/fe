@@ -723,7 +723,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             body,
             premise_owner: requirement_premise_owner(db, owner),
             direct_callees,
-            written: written_applications(db, owner),
+            written: written_applications(db, owner, typed.assumptions()),
             entered: FxHashSet::default(),
             check: RequirementCheck::default(),
             used: EvidenceSink::for_query(),
@@ -1805,6 +1805,7 @@ fn enclosing_item<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> ItemK
 fn written_applications<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
+    assumptions: PredicateListId<'db>,
 ) -> FxHashSet<TyId<'db>> {
     fn examined<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, found: &mut FxHashSet<TyId<'db>>) {
         if found.insert(ty) {
@@ -1823,13 +1824,20 @@ fn written_applications<'db>(
         .into_iter()
         .chain(owner.body(db).map(ItemKind::Body))
     {
-        for entry in written_types(db, item) {
+        // Lowering an anonymous constant's enclosing declaration may have
+        // requested this very body. As in check_written_tys, list its syntax
+        // first and use the assumptions under which inference checked it.
+        let entries = match owner {
+            BodyOwner::AnonConstBody { body, .. } => written_type_sites(db, body),
+            _ => written_types(db, item),
+        };
+        for entry in entries {
             if let WrittenEntry::Type(written) = entry {
-                for &ty in written
-                    .valid_lowered(db)
-                    .iter()
-                    .chain(&written.requirements.applications)
-                {
+                let (ty, requirements) = written.lower_in(db, assumptions);
+                if !ty.has_invalid(db) {
+                    examined(db, ty, &mut found);
+                }
+                for &ty in &requirements.applications {
                     examined(db, ty, &mut found);
                 }
             }
@@ -1908,6 +1916,18 @@ pub(super) struct WrittenType<'db> {
 }
 
 impl<'db> WrittenType<'db> {
+    fn lower_in(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+    ) -> (TyId<'db>, std::borrow::Cow<'_, PathRequirements<'db>>) {
+        if let Some(ty) = self.lowered {
+            return (ty, std::borrow::Cow::Borrowed(&self.requirements));
+        }
+        let (ty, requirements) =
+            lower_hir_ty_with_requirements(db, self.hir_ty, self.scope, assumptions, self.position);
+        (ty, std::borrow::Cow::Owned(requirements))
+    }
     fn valid_lowered(&self, db: &dyn HirAnalysisDb) -> Option<TyId<'db>> {
         self.lowered.filter(|ty| !ty.has_invalid(db))
     }
@@ -3455,20 +3475,7 @@ pub(super) fn written_bound_failures<'db>(
             continue;
         }
         let (assumptions, solve_cx) = env(written.scope);
-        let owned;
-        let (ty, requirements) = match written.lowered {
-            Some(ty) => (ty, &written.requirements),
-            None => {
-                owned = lower_hir_ty_with_requirements(
-                    db,
-                    written.hir_ty,
-                    written.scope,
-                    assumptions,
-                    written.position,
-                );
-                (owned.0, &owned.1)
-            }
-        };
+        let (ty, requirements) = written.lower_in(db, assumptions);
         let alias_failure = requirements.bounds.iter().find_map(|&bound| {
             check_goals_wf(db, solve_cx, &[bound]).diag(written.span.clone(), true)
         });

@@ -13801,3 +13801,35 @@ pub trait ChainNested<A = <<Bounded<S> as Id>::Out as Id>::Out> {}",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_uses_body_assumptions_in_anonymous_header_arguments() {
+    let helper = "pub struct Pair {}
+pub struct W<const N: usize> {}
+pub trait Pack {}
+impl Pack for W<4> {}
+pub trait Q {}
+pub trait Code { const N: usize }
+pub struct Key {}
+impl Code for Key { const N: usize = 4 }
+pub struct Wrap<T> {}
+impl<T: Code> Q for Wrap<T> where W<{ read<T>() }>: Pack {}
+const fn read<T: Code>() -> usize { T::N }";
+    let caller = "pub fn need<T: d::Q>() {}
+pub fn f() { need<d::Wrap<d::Key>>() }";
+    check_written_trust_sites(
+        helper,
+        &[
+            ("no_caller", "pub fn f() {}", &[]),
+            ("generic_call", caller, &[]),
+        ],
+    );
+    check_written_trust_sites(
+        &helper.replace(">: Pack {}", ">: Pack, W<{ u::peek() }>: Pack {}"),
+        &[("generic_call_sibling", caller, &["2:12", "2:14"])],
+    );
+    check_written_trust_sites(
+        &helper.replace("usize = 4", "usize = u::peek()"),
+        &[("unsafe_bound", caller, &["2:12", "2:14"])],
+    );
+}
