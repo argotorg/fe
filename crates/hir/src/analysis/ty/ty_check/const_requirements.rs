@@ -2849,14 +2849,23 @@ fn written_type_check_query<'db>(
                         used.union(db, pin_charge(db, adt_ty, written.scope.ingot(db)));
                     }
                 }
-                // A projection written here puts its trait requirement to every
-                // implementation of the trait that fits it.
-                for &(goal, _) in &written.requirements.projections {
-                    used.union(
-                        db,
-                        candidate_charge(db, Pattern::Trait(goal), written.scope.ingot(db))
-                            .evidence,
-                    );
+                // A projection or a bound imposed by a written alias application
+                // puts its requirement to every implementation that fits it.
+                let path = &written.requirements;
+                let mut charged = FxHashSet::default();
+                for goal in path
+                    .projections
+                    .iter()
+                    .map(|&(goal, _)| goal)
+                    .chain(path.bounds.iter().copied())
+                {
+                    if charged.insert(goal) {
+                        used.union(
+                            db,
+                            candidate_charge(db, Pattern::Trait(goal), written.scope.ingot(db))
+                                .evidence,
+                        );
+                    }
                 }
                 let has_unmet_bound = !written.requirements.bounds.is_empty()
                     && !check_goals_wf(db, solve_cx(written.scope), &written.requirements.bounds)

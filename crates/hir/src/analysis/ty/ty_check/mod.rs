@@ -1516,9 +1516,9 @@ pub(crate) fn inherent_impl_const_bodies<'db>(
         .collect()
 }
 
-/// The trait requirements that `item`'s `where` clause writes, each with the span
-/// of the predicate that writes it.
-pub(crate) fn where_predicate_goals<'db>(
+/// The trait requirements written on `item`'s parameters and in its `where`
+/// clause, with the source retained by the declaration's constraint list.
+pub(crate) fn written_predicate_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> Vec<(TraitInstId<'db>, DynLazySpan<'db>)> {
@@ -1527,34 +1527,44 @@ pub(crate) fn where_predicate_goals<'db>(
     };
     decl_constraint_pairs(db, owner)
         .iter()
-        .filter_map(|(goal, source)| {
-            let PredicateSource::WherePredicateBound {
-                owner, pred_idx, ..
-            } = source
-            else {
-                return None;
+        .map(|(goal, source)| {
+            let span: DynLazySpan<'db> = match *source {
+                PredicateSource::GenericParamBound {
+                    owner,
+                    param_idx,
+                    bound_idx,
+                } => owner
+                    .param_view(db, param_idx)
+                    .span()
+                    .into_type_param()
+                    .bounds()
+                    .bound(bound_idx)
+                    .trait_bound()
+                    .into(),
+                PredicateSource::WherePredicateBound {
+                    owner, pred_idx, ..
+                } => match owner {
+                    WhereClauseOwner::Func(func) => {
+                        func.span().where_clause().predicate(pred_idx).into()
+                    }
+                    WhereClauseOwner::Struct(item) => {
+                        item.span().where_clause().predicate(pred_idx).into()
+                    }
+                    WhereClauseOwner::Enum(item) => {
+                        item.span().where_clause().predicate(pred_idx).into()
+                    }
+                    WhereClauseOwner::Impl(item) => {
+                        item.span().where_clause().predicate(pred_idx).into()
+                    }
+                    WhereClauseOwner::Trait(item) => {
+                        item.span().where_clause().predicate(pred_idx).into()
+                    }
+                    WhereClauseOwner::ImplTrait(item) => {
+                        item.span().where_clause().predicate(pred_idx).into()
+                    }
+                },
             };
-            let span: DynLazySpan<'db> = match owner {
-                WhereClauseOwner::Func(func) => {
-                    func.span().where_clause().predicate(*pred_idx).into()
-                }
-                WhereClauseOwner::Struct(item) => {
-                    item.span().where_clause().predicate(*pred_idx).into()
-                }
-                WhereClauseOwner::Enum(item) => {
-                    item.span().where_clause().predicate(*pred_idx).into()
-                }
-                WhereClauseOwner::Impl(item) => {
-                    item.span().where_clause().predicate(*pred_idx).into()
-                }
-                WhereClauseOwner::Trait(item) => {
-                    item.span().where_clause().predicate(*pred_idx).into()
-                }
-                WhereClauseOwner::ImplTrait(item) => {
-                    item.span().where_clause().predicate(*pred_idx).into()
-                }
-            };
-            Some((*goal, span))
+            (*goal, span)
         })
         .collect()
 }
