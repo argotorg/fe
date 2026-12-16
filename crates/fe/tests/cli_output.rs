@@ -9728,6 +9728,85 @@ impl Tr for S { type Out = Forget<{ u::peek() }> }
 }
 
 #[test]
+fn test_cli_check_charges_projection_candidates_in_binding_comparisons() {
+    check_written_trust_sites(
+        r#"pub trait Inner { type Value }
+pub struct W<const N: usize> {}
+impl Inner for W<3> { type Value = u8 }
+impl Inner for W<{ u::peek() }> { type Value = u8 }
+pub trait Tr {
+    type Out
+    type Other
+}
+pub struct S {}
+impl Tr for S {
+    type Out = <W<3> as Inner>::Value
+    type Other = u8
+}
+"#,
+        &[
+            (
+                "inner_proof",
+                "pub fn need<T: d::Tr<Out = u8>>() {}\npub fn call() { need<d::S>() }\n",
+                &["2:15"],
+            ),
+            (
+                "inner_sibling",
+                "pub fn need<T: d::Tr<Other = u8>>() {}\npub fn call() { need<d::S>() }\n",
+                &[],
+            ),
+            (
+                "inner_explicit",
+                "pub type X = <d::S as d::Tr>::Out\n",
+                &["1:14"],
+            ),
+        ],
+    );
+    check_written_trust_sites(
+        r#"pub trait Inner { type Value }
+pub struct W<const N: usize> {}
+impl Inner for W<3> { type Value = u8 }
+pub struct Y<const N: usize> {}
+impl Inner for Y<{ u::peek() }> { type Value = u8 }
+pub trait Tr {
+    type Out
+    type Other
+}
+pub struct S {}
+impl Tr for S {
+    type Out = <W<3> as Inner>::Value
+    type Other = u8
+}
+"#,
+        &[(
+            "inner_wrong_shape",
+            "pub fn need<T: d::Tr<Out = u8>>() {}\npub fn call() { need<d::S>() }\n",
+            &[],
+        )],
+    );
+    check_written_trust_sites(
+        r#"pub trait Inner { type Value }
+pub struct W<const N: usize> {}
+impl Inner for W<3> { type Value = u8 }
+impl Inner for W<{ u::peek() }> { type Value = u8 }
+pub trait Tr {
+    type Out = <W<3> as Inner>::Value
+    type Other
+}
+pub struct S {}
+impl Tr for S {
+    type Other = u8
+}
+"#,
+        &[(
+            "inner_default",
+            "pub fn need<T: d::Tr<Out = u8>>() {}\npub fn call() { need<d::S>() }\n",
+            &["2:15"],
+        )],
+    );
+}
+
+#[test]
 fn test_cli_check_possible_pins_freshen_generic_arguments() {
     let temp = tempdir().unwrap();
     let root = temp.path();

@@ -946,8 +946,8 @@ fn charge<'db>(
         };
     }
     let mut total = EvidenceBuilder::default();
-    let mut seen = FxHashSet::default();
-    let mut seen_generic = FxHashSet::default();
+    let mut seen = FxHashMap::default();
+    let mut read_members = FxHashSet::default();
     let mut depth = ChargeDepth::new(db);
     let mut initial_depth = None;
     let mut exceeds_growth = |goal: TraitInstId<'db>| {
@@ -1011,17 +1011,22 @@ fn charge<'db>(
             let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
                 continue;
             };
-            let (bindings, holes, fresh) = if generic {
-                (Vec::new(), Vec::new(), seen_generic.insert(implementor))
+            let (bindings, holes) = if generic {
+                (Vec::new(), Vec::new())
             } else {
                 let bindings = bind_parameters(db, &pattern, implementor);
                 // A term can reach this implementation both as a rigid
                 // request and as an unbound parameter of a prior candidate.
                 let holes = inherited_holes(db, &bindings, &pattern);
-                let fresh = seen.insert((implementor, bindings.clone(), holes.clone()));
-                (bindings, holes, fresh)
+                (bindings, holes)
             };
-            if !pending.admit(seen.len() + seen_generic.len()) {
+            // An admission has one predicate expansion and at most one
+            // expansion per requested name, even on cyclic projection paths.
+            let next = seen.len();
+            let admission = *seen
+                .entry((implementor, generic, bindings.clone(), holes.clone()))
+                .or_insert(next);
+            if !pending.admit(seen.len()) {
                 break;
             }
             let mut substitution = ParamSubstitution {
@@ -1047,6 +1052,9 @@ fn charge<'db>(
                     if !pending.step() {
                         break;
                     }
+                    if !read_members.insert((admission, binding.name)) {
+                        continue;
+                    }
                     used.union(
                         db,
                         candidate_binding_evidence(
@@ -1055,12 +1063,29 @@ fn charge<'db>(
                             applied,
                             binding.name,
                             &args,
-                            |goal| pending.projection_step(exceeds_growth(goal)),
+                            |goal| {
+                                if !pending.projection_step(exceeds_growth(goal)) {
+                                    return false;
+                                }
+                                // Selection reads one member. Its comparison also
+                                // consults the other admitted headers and predicates.
+                                pending.push((
+                                    successor_pattern(
+                                        db,
+                                        goal,
+                                        impl_trait.into(),
+                                        &substitution,
+                                        generic,
+                                    ),
+                                    generic,
+                                ));
+                                !pending.exhausted
+                            },
                         ),
                     );
                 }
             }
-            if !fresh {
+            if admission != next {
                 total.union(
                     db,
                     used.finish(db)
@@ -1144,22 +1169,35 @@ fn charge_predicates<'db>(
                 (goal, false)
             }
         };
-        let mut holes = if generic {
-            Vec::new()
-        } else {
-            substitution.holes.clone()
-        };
-        for &param in crate::analysis::ty::ty_lower::collect_generic_params(db, owner).params(db) {
-            if matches!(param.data(db), TyData::TyParam(_))
-                && (generic || !substitution.bindings.contains_key(&param))
-                && !holes.contains(&param)
-            {
-                holes.push(param);
-            }
-        }
-        pending.push((Pattern::TraitWithHoles(goal, holes), generic));
+        pending.push((
+            successor_pattern(db, goal, owner, substitution, generic),
+            generic,
+        ));
     }
     used.finish(db).through(db, implementation)
+}
+
+fn successor_pattern<'db>(
+    db: &'db dyn HirAnalysisDb,
+    goal: TraitInstId<'db>,
+    owner: GenericParamOwner<'db>,
+    substitution: &ParamSubstitution<'db>,
+    generic: bool,
+) -> Pattern<'db> {
+    let mut holes = if generic {
+        Vec::new()
+    } else {
+        substitution.holes.clone()
+    };
+    for &param in crate::analysis::ty::ty_lower::collect_generic_params(db, owner).params(db) {
+        if matches!(param.data(db), TyData::TyParam(_))
+            && (generic || !substitution.bindings.contains_key(&param))
+            && !holes.contains(&param)
+        {
+            holes.push(param);
+        }
+    }
+    Pattern::TraitWithHoles(goal, holes)
 }
 
 /// Repeated bindings must agree, even if equal literal leaves came from
