@@ -2629,7 +2629,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
 
                 let goal_is_mut = structural_goal.is_mut(self.db);
                 clauses.extend(
-                    goal_candidates(self.db, self.origin_ingot, structural_goal, false)
+                    goal_candidates(self.db, self.origin_ingot, structural_goal, Vec::new())
                         .filter(|candidate| {
                             !goal_is_mut || candidate.implementor().gives_mut(self.db)
                         })
@@ -2734,7 +2734,8 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     let has_non_impl_clauses = !clauses.is_empty();
                     let trait_inst = structural_trait_ref.as_predicate(self.db);
                     let matching_impls: Vec<_> =
-                        goal_candidates(self.db, self.origin_ingot, trait_inst, false).collect();
+                        goal_candidates(self.db, self.origin_ingot, trait_inst, Vec::new())
+                            .collect();
                     let sole_impl_candidate = matching_impls.len() == 1 && !has_non_impl_clauses;
                     clauses.extend(
                         matching_impls

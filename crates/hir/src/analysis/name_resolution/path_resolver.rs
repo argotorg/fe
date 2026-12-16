@@ -2138,7 +2138,7 @@ fn inherent_impl_self_types_unify<'db>(
     b_ty: TyId<'db>,
 ) -> bool {
     // Self types that cannot fit do not overlap, whatever constants they compute.
-    if !shape_admits(db, a_ty, b_ty, true) {
+    if !shape_admits(db, a_ty, b_ty, None) {
         return false;
     }
     let mut table = UnificationTable::new(db);

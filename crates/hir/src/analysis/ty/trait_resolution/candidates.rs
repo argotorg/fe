@@ -201,7 +201,7 @@ pub(crate) fn inherent_overlap_target<'db>(
     other: TyId<'db>,
 ) -> Option<TyId<'db>> {
     let (target, _) = deferred_inherent_target(db, impl_)?;
-    if !target.has_projection(db) && !shape_admits(db, target, other, true) {
+    if !target.has_projection(db) && !shape_admits(db, target, other, None) {
         return None;
     }
     impl_.admissible_inherent_impl_ty(db)
@@ -269,7 +269,7 @@ pub(crate) enum Pattern<'db> {
     Trait(TraitInstId<'db>),
     /// A goal that an implementation's `where` clause poses: the parameters of
     /// that implementation that the requirement did not bind are holes.
-    TraitWithHoles(TraitInstId<'db>),
+    TraitWithHoles(TraitInstId<'db>, Vec<TyId<'db>>),
     /// An implementation of any trait, or of the one trait, for a self type.
     SelfTy {
         ty: TyId<'db>,
@@ -279,6 +279,15 @@ pub(crate) enum Pattern<'db> {
     /// The implementations that an implementation is checked against for
     /// overlap: the parameters of both are holes.
     Overlap(ImplementorId<'db>),
+}
+
+impl<'db> Pattern<'db> {
+    fn holes(&self) -> &[TyId<'db>] {
+        match self {
+            Self::TraitWithHoles(_, holes) => holes,
+            _ => &[],
+        }
+    }
 }
 
 /// An implementation that the candidate relation admits for a requirement.
@@ -395,8 +404,7 @@ pub(crate) fn admit<'db>(
     implementor: ImplementorId<'db>,
 ) -> Option<Candidate<'db>> {
     let admitted = match pattern {
-        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
-            let holes = matches!(pattern, Pattern::TraitWithHoles(_));
+        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal, _) => {
             let inst = implementor.trait_(db);
             inst.args(db)
                 .iter()
@@ -407,7 +415,7 @@ pub(crate) fn admit<'db>(
                     .args(db)
                     .iter()
                     .zip(goal.args(db))
-                    .all(|(&header, &goal)| shape_admits(db, header, goal, holes))
+                    .all(|(&header, &goal)| shape_admits(db, header, goal, Some(pattern.holes())))
         }
         Pattern::SelfTy { ty, trait_, member } => {
             trait_.is_none_or(|trait_| implementor.trait_(db).def(db) == trait_)
@@ -419,7 +427,7 @@ pub(crate) fn admit<'db>(
             .args(db)
             .iter()
             .zip(other.trait_(db).args(db))
-            .all(|(&a, &b)| shape_admits(db, a, b, true)),
+            .all(|(&a, &b)| shape_admits(db, a, b, None)),
     };
     admitted.then_some(Candidate { implementor })
 }
@@ -440,28 +448,27 @@ fn spine_admits<'db>(db: &'db dyn HirAnalysisDb, header: TyId<'db>, goal: TyId<'
         (TyData::TyBase(_), TyData::TyBase(_)) => header_args
             .iter()
             .zip(goal_args)
-            .all(|(&header, &goal)| shape_admits(db, header, goal, false)),
+            .all(|(&header, &goal)| shape_admits(db, header, goal, Some(&[]))),
         _ => true,
     }
 }
 
 /// Whether `header`, a type written in an implementation, can unify with `goal`
-/// as far as shape tells. `params_are_holes`: a type parameter on either side
-/// is a hole (both sides are implementation headers), else a rigid parameter
-/// of the asking item in `goal` does not unify with a concrete header.
+/// as far as shape tells. Overlap compares two open headers (`None`).
+/// Otherwise only the listed parameters in the goal are holes.
 pub(crate) fn shape_admits<'db>(
     db: &'db dyn HirAnalysisDb,
     header: TyId<'db>,
     goal: TyId<'db>,
-    params_are_holes: bool,
+    holes: Option<&[TyId<'db>]>,
 ) -> bool {
     if header.has_invalid(db) || goal.has_invalid(db) {
         return true;
     }
     match (header.data(db), goal.data(db)) {
         (TyData::TyApp(header_abs, header_arg), TyData::TyApp(goal_abs, goal_arg)) => {
-            shape_admits(db, *header_abs, *goal_abs, params_are_holes)
-                && shape_admits(db, *header_arg, *goal_arg, params_are_holes)
+            shape_admits(db, *header_abs, *goal_abs, holes)
+                && shape_admits(db, *header_arg, *goal_arg, holes)
         }
         (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyBase(_) | TyData::TyApp(..)) => {
             header == goal
@@ -481,7 +488,7 @@ pub(crate) fn shape_admits<'db>(
         // goal, except shape evaluations whose reduction can yield a parameter
         // or variable, and the `Self` of an implementation.
         (TyData::TyBase(_) | TyData::TyApp(..), TyData::TyParam(param))
-            if !params_are_holes
+            if holes.is_some_and(|holes| !holes.contains(&goal))
                 && !is_shape_eval_head(db, header)
                 && (!param.is_trait_self()
                     || param.owner.resolve_to::<ImplTrait>(db).is_none()) =>
@@ -500,15 +507,11 @@ pub(crate) fn goal_candidates<'db>(
     db: &'db dyn HirAnalysisDb,
     origin: Ingot<'db>,
     goal: TraitInstId<'db>,
-    holes: bool,
+    holes: Vec<TyId<'db>>,
 ) -> impl Iterator<Item = Candidate<'db>> + 'db {
     let (primary, secondary) =
         TraitSolveCx::search_ingots_for_trait_inst_with_origin(db, origin, goal);
-    let pattern = if holes {
-        Pattern::TraitWithHoles(goal)
-    } else {
-        Pattern::Trait(goal)
-    };
+    let pattern = Pattern::TraitWithHoles(goal, holes);
     impls_for_trait_in_ingots(db, primary, secondary, Canonical::new(db, goal))
         .iter()
         .filter_map(move |&header| admit(db, &pattern, header))
@@ -628,14 +631,8 @@ pub(crate) fn candidates<'db>(
     origin: Ingot<'db>,
 ) -> Vec<Candidate<'db>> {
     let raw: Vec<ImplementorId<'db>> = match pattern {
-        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
-            return goal_candidates(
-                db,
-                origin,
-                *goal,
-                matches!(pattern, Pattern::TraitWithHoles(_)),
-            )
-            .collect();
+        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal, _) => {
+            return goal_candidates(db, origin, *goal, pattern.holes().to_vec()).collect();
         }
         Pattern::SelfTy { ty, trait_, .. } => {
             let mut ingots = vec![origin];
@@ -829,8 +826,7 @@ fn charge<'db>(
         };
     }
     let mut total = EvidenceBuilder::default();
-    let mut seen: FxHashSet<(ImplementorId<'db>, Vec<(TyId<'db>, TyId<'db>)>)> =
-        FxHashSet::default();
+    let mut seen = FxHashSet::default();
     let mut seen_generic = FxHashSet::default();
     let mut depth = ChargeDepth::new(db);
     let mut initial_depth = None;
@@ -838,7 +834,7 @@ fn charge<'db>(
         // Measure the original request only when an exact successor needs
         // the growth comparison, whether the request was trait or inherent.
         let initial_depth = *initial_depth.get_or_insert_with(|| match &root {
-            ChargeRoot::Trait(Pattern::Trait(goal) | Pattern::TraitWithHoles(goal)) => {
+            ChargeRoot::Trait(Pattern::Trait(goal) | Pattern::TraitWithHoles(goal, _)) => {
                 depth.measure(*goal)
             }
             ChargeRoot::Trait(Pattern::SelfTy { ty, .. }) | ChargeRoot::Inherent(_, ty) => {
@@ -860,6 +856,7 @@ fn charge<'db>(
                 bind(db, header, receiver, &mut found);
             }
             let mut substitution = ParamSubstitution {
+                holes: Vec::new(),
                 bindings: found
                     .into_iter()
                     .filter_map(|(p, t)| Some((p, t?)))
@@ -892,20 +889,24 @@ fn charge<'db>(
             let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
                 continue;
             };
-            let bindings = if generic {
+            let (bindings, holes) = if generic {
                 if !seen_generic.insert(implementor) {
                     continue;
                 }
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else {
                 let bindings = bind_parameters(db, &pattern, implementor);
-                if !seen.insert((implementor, bindings.clone())) {
+                // A term can reach this implementation both as a rigid
+                // request and as an unbound parameter of a prior candidate.
+                let holes = inherited_holes(db, &bindings, pattern.holes());
+                if !seen.insert((implementor, bindings.clone(), holes.clone())) {
                     continue;
                 }
-                bindings
+                (bindings, holes)
             };
             let mut substitution = ParamSubstitution {
-                bindings: bindings.iter().copied().collect(),
+                bindings: bindings.into_iter().collect(),
+                holes,
             };
             let mut used = EvidenceBuilder::default();
             let header = implementor.trait_(db);
@@ -970,7 +971,20 @@ fn charge_predicates<'db>(
                 (goal, false)
             }
         };
-        pending.push_back((Pattern::TraitWithHoles(goal), generic));
+        let mut holes = if generic {
+            Vec::new()
+        } else {
+            substitution.holes.clone()
+        };
+        for &param in crate::analysis::ty::ty_lower::collect_generic_params(db, owner).params(db) {
+            if matches!(param.data(db), TyData::TyParam(_))
+                && (generic || !substitution.bindings.contains_key(&param))
+                && !holes.contains(&param)
+            {
+                holes.push(param);
+            }
+        }
+        pending.push_back((Pattern::TraitWithHoles(goal, holes), generic));
     }
     used.finish(db).through(db, implementation)
 }
@@ -1016,7 +1030,7 @@ fn bind_parameters<'db>(
 ) -> Vec<(TyId<'db>, TyId<'db>)> {
     let mut found = Vec::new();
     match pattern {
-        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal) => {
+        Pattern::Trait(goal) | Pattern::TraitWithHoles(goal, _) => {
             for (&header, &goal) in implementor.trait_(db).args(db).iter().zip(goal.args(db)) {
                 bind(db, header, goal, &mut found);
             }
@@ -1030,8 +1044,34 @@ fn bind_parameters<'db>(
         .collect()
 }
 
+/// Only a hole passed on through a binding can affect later admission.
+/// Follow just the application nodes that shape matching can inspect.
+fn inherited_holes<'db>(
+    db: &'db dyn HirAnalysisDb,
+    bindings: &[(TyId<'db>, TyId<'db>)],
+    holes: &[TyId<'db>],
+) -> Vec<TyId<'db>> {
+    if holes.is_empty() {
+        return Vec::new();
+    }
+    let mut pending: Vec<_> = bindings.iter().map(|&(_, ty)| ty).collect();
+    let mut seen = FxHashSet::default();
+    let mut inherited = Vec::new();
+    while let Some(ty) = pending.pop() {
+        if ty.has_param(db) && seen.insert(ty) {
+            match ty.data(db) {
+                TyData::TyApp(head, arg) => pending.extend([*head, *arg]),
+                TyData::TyParam(_) if holes.contains(&ty) => inherited.push(ty),
+                _ => {}
+            }
+        }
+    }
+    inherited
+}
+
 /// Replaces implementation parameters by the terms a requirement binds them to.
 struct ParamSubstitution<'db> {
+    holes: Vec<TyId<'db>>,
     bindings: FxHashMap<TyId<'db>, TyId<'db>>,
 }
 

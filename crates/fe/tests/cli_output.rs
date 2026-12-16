@@ -9477,6 +9477,50 @@ pub fn f<const N: usize, T>() where W<false, T>: Tr<N> {}
             &["src/lib.fe:2:37"],
         ),
         (
+            "rigid_direct",
+            "d",
+            r#"pub struct Wrap<T> {}
+pub trait A {}
+pub trait B<const N: usize> {}
+impl<X> A for Wrap<X> where X: B<0> {}
+impl B<{ u::peek() }> for u8 {}
+"#,
+            r#"use d::B
+pub fn f<T>() where T: B<0> {}
+"#,
+            &[],
+        ),
+        (
+            "unbound_successor",
+            "d",
+            r#"pub struct Wrap<T, U> {}
+pub trait A {}
+pub trait B {}
+pub trait C<const N: usize> {}
+impl<X> A for Wrap<X, X> where X: B {}
+impl<Y> B for Y where Y: C<0> {}
+impl C<{ u::peek() }> for u8 {}
+"#,
+            r#"use d::{Wrap, A}
+pub fn f<T>() where Wrap<T, u16>: A {}
+"#,
+            &["src/lib.fe:2:21"],
+        ),
+        (
+            "rigid_deny",
+            "d",
+            r#"pub struct Wrap<T> {}
+pub trait A {}
+pub trait B<const N: usize> {}
+impl<X> A for Wrap<X> where X: B<0> {}
+impl B<{ u::peek() }> for u8 {}
+"#,
+            r#"use d::{Wrap, A}
+pub fn f<T>() where Wrap<T>: A {}
+"#,
+            &[],
+        ),
+        (
             "s1_where_goal",
             "e",
             r#"pub struct W<const N: usize> {}
@@ -9940,6 +9984,7 @@ impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
             let through = match (name, granted) {
                 ("boolean_computed_control", false) => Some("d"),
                 ("boolean_generic_deny", false) => Some("d"),
+                ("unbound_successor", false) => Some("d"),
                 ("s1_where_goal", false) => Some("e"),
                 ("p1a_method", false) => Some("d1"),
                 ("p5_overcharge", false) => Some("lanes"),
