@@ -431,6 +431,7 @@ pub(crate) fn lower_trait_ref<'db>(
 type LoweredTraitRef<'db> = (
     Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
     Vec<super::const_ty::RecordedConst<'db>>,
+    Vec<super::const_ty::ProjectionGoal<'db>>,
 );
 
 /// The solver reads just the instance. Its written site also reads the
@@ -447,7 +448,8 @@ pub(crate) fn lower_trait_ref_with_defaults<'db>(
     let cx = LoweringContext::for_trait_reference();
     let result =
         lower_trait_ref_with_minter(db, self_ty, trait_ref, scope, assumptions, owner_self, &cx);
-    (result, cx.into_recorded().2)
+    let (_, projections, defaults) = cx.into_recorded();
+    (result, defaults, projections)
 }
 
 pub(crate) fn lower_trait_ref_deferred<'db>(
@@ -570,7 +572,7 @@ fn lower_trait_ref_cycle_initial<'db>(
     _assumptions: PredicateListId<'db>,
     _owner_self: Option<TyId<'db>>,
 ) -> LoweredTraitRef<'db> {
-    (Err(TraitRefLowerError::Cycle), Vec::new())
+    (Err(TraitRefLowerError::Cycle), Vec::new(), Vec::new())
 }
 
 pub(crate) enum TraitArgError<'db> {
@@ -976,7 +978,10 @@ fn probe<X: Fixed<{args}>>() {{}}
             None,
         );
 
-        assert_eq!(result, (Err(TraitRefLowerError::Cycle), Vec::new()));
+        assert_eq!(
+            result,
+            (Err(TraitRefLowerError::Cycle), Vec::new(), Vec::new())
+        );
     }
 
     #[test]

@@ -1416,8 +1416,11 @@ fn resolve_segment<'db>(
         }
         let trait_inst_result = match lowering_cx.const_bodies() {
             ConstBodyLowering::Eager => {
-                let (result, defaults) =
+                let (result, defaults, projections) =
                     lower_trait_ref_with_defaults(db, ty, trait_, scope, assumptions, None);
+                for &(goal, name) in projections {
+                    lowering_cx.record_projection_goal(goal, name);
+                }
                 for &record in defaults {
                     lowering_cx.record_const_with_evidence(record);
                 }

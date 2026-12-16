@@ -945,6 +945,20 @@ pub(crate) fn invalid_effect_key_diags<'db>(
     diags
 }
 
+fn effect_trait_instance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: &ResolvedEffectKey<'db>,
+) -> Option<TraitInstId<'db>> {
+    let ResolvedEffectKey::Trait(schema) = key else {
+        return None;
+    };
+    Some(instantiate_trait_self(
+        db,
+        schema.clone().into_trait_inst(db),
+        schema.def.self_param(db),
+    ))
+}
+
 /// The diagnostic for an effect key that names a trait whose requirements its
 /// arguments do not meet. The types a key writes have their bounds checked
 /// with the item's written types (`written_type_bounds`). A trait key's
@@ -985,17 +999,11 @@ pub(crate) fn effect_key_wf_diag<'db>(
         };
         diags.into_iter().map(FuncBodyDiag::Ty).for_each(report);
     }
-    let ResolvedEffectKey::Trait(schema) = key else {
-        return None;
-    };
+    let inst = effect_trait_instance(db, key)?;
     let wf = check_trait_requirements_without_self(
         db,
         solve_cx,
-        instantiate_trait_self(
-            db,
-            schema.clone().into_trait_inst(db),
-            schema.def.self_param(db),
-        ),
+        inst,
         explicit_trait_ty_arg_count(db, key_ty),
     );
     wf.diag(span.into(), true).map(FuncBodyDiag::Ty)
@@ -1538,28 +1546,6 @@ pub(crate) fn declaration_goals<'db>(
                 let span = source.either(|bound| bound.span().into(), |pred| pred.span().into());
                 goals.push((goal, span));
             });
-            // The arguments must meet the bound trait's own requirements
-            // even before an implementation supplies the associated type.
-            visit_assoc_bounds(db, trait_, |subject, tr, assumptions, owner_self, span| {
-                let Ok(inst) = super::trait_lower::lower_trait_ref(
-                    db,
-                    subject,
-                    tr,
-                    trait_.scope(),
-                    assumptions,
-                    owner_self,
-                ) else {
-                    return;
-                };
-                if super::shape::names_shape_without_mode(db, &inst) {
-                    return;
-                }
-                let solve_cx = TraitSolveCx::new(db, trait_.scope())
-                    .with_assumptions(crate::semantic::param_env(db, item));
-                let required =
-                    super::trait_resolution::trait_requirement_goals(db, solve_cx, inst, false);
-                goals.extend(required.list(db).iter().map(|&goal| (goal, span.clone())));
-            });
             // A provided default is itself checked against every declared bound.
             for assoc in trait_.assoc_types(db) {
                 if assoc.bounds(db).next().is_some()
@@ -1648,6 +1634,157 @@ fn visit_assoc_bounds<'db>(
     }
 }
 
+/// Proofs and projections at the reference completing a trait's arguments.
+/// The constants are retained separately, including on failed lowering.
+pub(crate) struct TraitRequirements<'db> {
+    pub(crate) span: DynLazySpan<'db>,
+    pub(crate) goals: Vec<TraitInstId<'db>>,
+    pub(crate) projections: Vec<(TraitInstId<'db>, super::const_ty::ProjectionName<'db>)>,
+}
+
+impl<'db> TraitRequirements<'db> {
+    fn new(span: DynLazySpan<'db>) -> Self {
+        Self {
+            span,
+            goals: Vec::new(),
+            projections: Vec::new(),
+        }
+    }
+
+    fn require(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        solve_cx: TraitSolveCx<'db>,
+        inst: TraitInstId<'db>,
+        mode: super::trait_resolution::TraitInstWfMode,
+    ) {
+        use super::trait_resolution::{
+            candidates::adt_types_in, trait_requirement_goals, type_requirement_goals,
+        };
+        // Explicit type arguments have their own written sites. Only the
+        // arguments checked at this reference can introduce more proofs here.
+        let adt_goals = |arg| {
+            adt_types_in(db, arg, FxHashSet::default(), None, None)
+                .into_iter()
+                .flat_map(|ty| type_requirement_goals(db, ty).list(db).iter().copied())
+        };
+        for (index, arg) in mode.arguments(db, inst) {
+            // A local default owns proofs it already poses as written. Use
+            // the source parameter slot, so an identical argument in another
+            // slot cannot hide a new proof introduced by substitution.
+            let mut goals = adt_goals(arg).peekable();
+            if goals.peek().is_none() {
+                continue;
+            }
+            if let Some(index) = index
+                && !arg.is_const_ty(db)
+                && inst.def(db).scope().ingot(db) == solve_cx.origin_ingot()
+                && let Ok(Some(GenericDefault::Type(template))) =
+                    generic_default(db, inst.def(db).into(), index)
+            {
+                let original: FxHashSet<_> = adt_goals(template.instantiate_identity()).collect();
+                self.goals.extend(goals.filter(|g| !original.contains(g)));
+            } else {
+                self.goals.extend(goals);
+            }
+        }
+        self.goals.extend_from_slice(
+            trait_requirement_goals(db, solve_cx, inst, mode.with_self()).list(db),
+        );
+    }
+}
+
+fn effect_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    sites: &mut Vec<TraitRequirements<'db>>,
+) {
+    use super::trait_resolution::TraitInstWfMode;
+    let mut read = |owner: EffectParamOwner<'db>, assumptions| {
+        let scope = item.scope();
+        for (idx, effect) in owner.effects(db).data(db).iter().enumerate() {
+            let Some(ty) = effect.key_ty.to_opt() else {
+                continue;
+            };
+            // Expanded rows are checked at the row. An unnamed contract
+            // body effect is a field reference, not a trait key.
+            if matches!(owner, EffectParamOwner::Func(f) if f.effect_from_row(db, idx))
+                || (matches!(
+                    owner,
+                    EffectParamOwner::ContractInit { .. }
+                        | EffectParamOwner::ContractRecvArm { .. }
+                ) && effect.name.is_none())
+                || owner.key_is_ill_formed(db, ty)
+            {
+                continue;
+            }
+            let key = resolve_effect_key(db, ty, scope, assumptions);
+            let Some(inst) = effect_trait_instance(db, &key) else {
+                continue;
+            };
+            let mut site = TraitRequirements::new(owner.effect_param_ty_span(db, idx).into());
+            site.require(
+                db,
+                TraitSolveCx::new(db, scope).with_assumptions(assumptions),
+                inst,
+                TraitInstWfMode::RequirementsWithoutSelf {
+                    explicit_args: explicit_trait_ty_arg_count(db, ty),
+                },
+            );
+            if !site.goals.is_empty() {
+                sites.push(site)
+            }
+        }
+    };
+    match item {
+        ItemKind::Func(f) if !f.effects(db).data(db).is_empty() => {
+            for &mode in f.modes(db) {
+                let assumptions = if f.body(db).is_some() {
+                    func_signature(db, f, mode)
+                } else {
+                    crate::semantic::func_body_assumptions(db, f)
+                        .at_mode(db, mode)
+                        .extend_all_bounds(db)
+                };
+                read(EffectParamOwner::Func(f), assumptions);
+            }
+        }
+        ItemKind::ImplTrait(impl_trait) => {
+            for (idx, row) in impl_trait.rows(db).iter().enumerate() {
+                if row.effects.is_some() && lower_impl_trait(db, impl_trait).is_some() {
+                    read(
+                        EffectParamOwner::ImplTraitRow {
+                            impl_trait,
+                            row_idx: idx as u32,
+                        },
+                        crate::semantic::param_env(db, item),
+                    );
+                }
+            }
+        }
+        ItemKind::Contract(contract) => {
+            let empty = PredicateListId::empty_list(db);
+            read(EffectParamOwner::Contract(contract), empty);
+            if contract.init(db).is_some() {
+                read(EffectParamOwner::ContractInit { contract }, empty);
+            }
+            for (i, recv) in contract.recvs(db).data(db).iter().enumerate() {
+                for j in 0..recv.arms.data(db).len() {
+                    read(
+                        EffectParamOwner::ContractRecvArm {
+                            contract,
+                            recv_idx: i as u32,
+                            arm_idx: j as u32,
+                        },
+                        empty,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Read the default evaluations of each written trait reference, before
 /// identical goals coalesce or an ill-formed application loses its goal.
 /// The keys are the ones used to check these headers. Only qualified paths
@@ -1656,19 +1793,68 @@ pub(crate) fn written_trait_defaults<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
     mut visit: impl FnMut(DynLazySpan<'db>, super::const_ty::RecordedConst<'db>),
-) {
+) -> Vec<TraitRequirements<'db>> {
     use super::trait_lower::lower_trait_ref_with_defaults;
     use crate::semantic::header_constraints_for;
 
+    use super::trait_resolution::{TraitInstWfMode, explicit_trait_ref_arg_count};
+    enum Subject<'db> {
+        Ordinary,
+        Provider,
+        Implementation(ImplTrait<'db>),
+    }
+    let mut sites = Vec::new();
+    effect_requirements(db, item, &mut sites);
     let Some(owner) = GenericParamOwner::from_item_opt(item) else {
-        return;
+        return sites;
     };
     let header = || header_constraints_for(db, item);
-    let mut read = |subject, tr, assumptions, owner_self, span: DynLazySpan<'db>| {
-        let (_, defaults) =
+    let mut read = |subject,
+                    tr,
+                    assumptions,
+                    owner_self: Option<TyId<'db>>,
+                    span: DynLazySpan<'db>,
+                    kind: Subject<'db>| {
+        let (result, defaults, projections) =
             lower_trait_ref_with_defaults(db, subject, tr, item.scope(), assumptions, owner_self);
         for &record in defaults {
             visit(span.clone(), record);
+        }
+        let mut site = TraitRequirements::new(span);
+        site.projections.extend(
+            projections
+                .iter()
+                .filter_map(|&(goal, name)| Some((goal, name?))),
+        );
+        if let Ok(&inst) = result.as_ref() {
+            let inst = match kind {
+                Subject::Implementation(i) => lower_impl_trait(db, i).map(|imp| imp.trait_(db)),
+                _ if super::shape::names_shape_without_mode(db, &inst)
+                    || (owner_self.is_none()
+                        && inst.self_ty(db).contains_assoc_ty_of_param(db)) =>
+                {
+                    None
+                }
+                _ => Some(inst),
+            };
+            if let Some(inst) = inst {
+                let explicit_args = explicit_trait_ref_arg_count(db, tr);
+                let mode = if matches!(kind, Subject::Provider) {
+                    TraitInstWfMode::RequirementsWithoutSelf { explicit_args }
+                } else {
+                    TraitInstWfMode::Requirements { explicit_args }
+                };
+                site.require(
+                    db,
+                    TraitSolveCx::new(db, item.scope())
+                        .with_assumptions(crate::semantic::param_env(db, item)),
+                    inst,
+                    mode,
+                );
+            }
+        }
+        if !site.goals.is_empty() || !site.projections.is_empty() {
+            sites.push(site);
         }
     };
     for view in owner.params(db) {
@@ -1685,7 +1871,14 @@ pub(crate) fn written_trait_defaults<'db>(
                     param_idx: view.idx,
                     bound_idx: idx,
                 };
-                read(subject, *tr, header(), None, written_bound_span(db, source));
+                read(
+                    subject,
+                    *tr,
+                    header(),
+                    None,
+                    written_bound_span(db, source),
+                    Subject::Ordinary,
+                );
             }
         }
     }
@@ -1709,6 +1902,11 @@ pub(crate) fn written_trait_defaults<'db>(
                     header(),
                     None,
                     written_bound_span(db, source),
+                    if matches!(item, ItemKind::Trait(_)) && predicate.is_self_subject(db) {
+                        Subject::Provider
+                    } else {
+                        Subject::Ordinary
+                    },
                 );
             }
         }
@@ -1722,9 +1920,12 @@ pub(crate) fn written_trait_defaults<'db>(
                     header(),
                     None,
                     bound.span().into(),
+                    Subject::Ordinary,
                 );
             }
-            visit_assoc_bounds(db, t, read);
+            visit_assoc_bounds(db, t, |s, tr, a, o, span| {
+                read(s, tr, a, o, span, Subject::Provider)
+            });
         }
         ItemKind::ImplTrait(impl_) => {
             if let Ok((subject, tr, assumptions)) = impl_.trait_ref_subject(db, false) {
@@ -1734,11 +1935,13 @@ pub(crate) fn written_trait_defaults<'db>(
                     assumptions,
                     None,
                     impl_.span().trait_ref().into(),
+                    Subject::Implementation(impl_),
                 );
             }
         }
         _ => {}
     }
+    sites
 }
 
 /// The bodies of the constant conditions that `item`'s `where` clause writes,

@@ -240,6 +240,7 @@ impl<'db> LoweringContext<'db> {
     pub(super) fn for_trait_reference() -> Self {
         Self {
             only_trait_defaults: true,
+            projections: Some(Default::default()),
             consts: Some(Default::default()),
             ..Self::new()
         }
@@ -274,7 +275,10 @@ impl<'db> LoweringContext<'db> {
         inst: TraitInstId<'db>,
         name: Option<ProjectionName<'db>>,
     ) {
+        // Explicit arguments have their own written sites. Anonymous bounds
+        // are checked on the completed type, after alias expansion.
         if let Some(projections) = &self.projections
+            && (!self.only_trait_defaults || name.is_some_and(|p| p.source.is_some()))
             && !self.recording_paused.get()
         {
             projections.borrow_mut().push((inst, name));

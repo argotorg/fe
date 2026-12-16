@@ -1017,14 +1017,44 @@ impl<'db> WellFormedness<'db> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-enum TraitInstWfMode {
+pub(super) enum TraitInstWfMode {
     All,
     Requirements { explicit_args: usize },
     RequirementsWithoutSelf { explicit_args: usize },
 }
 
 impl TraitInstWfMode {
-    fn with_self(self) -> bool {
+    /// Source parameter index and argument, in checking order. The subject
+    /// and associated bindings have no positional source parameter.
+    pub(super) fn arguments<'db>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        inst: TraitInstId<'db>,
+    ) -> impl Iterator<Item = (Option<usize>, TyId<'db>)> {
+        let positional = inst
+            .args(db)
+            .iter()
+            .enumerate()
+            .filter_map(move |(idx, &ty)| {
+                let required = match self {
+                    Self::All => true,
+                    Self::Requirements { explicit_args }
+                    | Self::RequirementsWithoutSelf { explicit_args } => {
+                        (idx > 0 || self.with_self()) && (idx > explicit_args || ty.is_const_ty(db))
+                    }
+                };
+                required.then_some((idx.checked_sub(1), ty))
+            });
+        positional.chain(
+            inst.assoc_type_bindings(db)
+                .values()
+                .copied()
+                .filter(move |ty| self.with_args() || ty.is_const_ty(db))
+                .map(|ty| (None, ty)),
+        )
+    }
+
+    pub(super) fn with_self(self) -> bool {
         matches!(self, Self::All | Self::Requirements { .. })
     }
 
@@ -1155,28 +1185,7 @@ fn trait_inst_wf<'db>(
     trait_inst: TraitInstId<'db>,
     mode: TraitInstWfMode,
 ) -> WellFormedness<'db> {
-    let check_arg = |idx: usize, ty: TyId<'db>| match mode {
-        TraitInstWfMode::All => true,
-        TraitInstWfMode::Requirements { explicit_args } => {
-            idx > explicit_args || ty.is_const_ty(db)
-        }
-        TraitInstWfMode::RequirementsWithoutSelf { explicit_args } => {
-            idx > 0 && (idx > explicit_args || ty.is_const_ty(db))
-        }
-    };
-    for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
-        if check_arg(idx, ty) {
-            let wf = check_ty_wf(db, solve_cx, ty);
-            if !wf.is_wf() {
-                return wf;
-            }
-        }
-    }
-    for &ty in trait_inst
-        .assoc_type_bindings(db)
-        .values()
-        .filter(|ty| mode.with_args() || ty.is_const_ty(db))
-    {
+    for (_, ty) in mode.arguments(db, trait_inst) {
         let wf = check_ty_wf(db, solve_cx, ty);
         if !wf.is_wf() {
             return wf;

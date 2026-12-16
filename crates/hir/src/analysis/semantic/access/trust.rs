@@ -792,12 +792,40 @@ pub(super) fn declaration_judged<'db>(
                 }
             }
         }
-        written_trait_defaults(db, item, |span, (_, _, source, evidence)| {
+        let sites = written_trait_defaults(db, item, |span, (_, _, source, evidence)| {
             let evidence = subtract_local_source(db, item, source, evidence);
             if !evidence.is_empty() {
                 found.push((SemanticDiagnosticSpan::Written(span), evidence));
             }
         });
+        for site in sites {
+            let mut used = EvidenceBuilder::default();
+            for goal in site.goals {
+                used.union(
+                    db,
+                    candidate_charge(db, Pattern::Trait(goal), origin_ingot).evidence,
+                );
+            }
+            if !site.projections.is_empty() {
+                for &(goal, name) in &site.projections {
+                    if let Some((owner, index)) = name.source
+                        && owner.scope().ingot(db) == origin_ingot
+                        && default_written_requirements(db, owner, index)
+                            .0
+                            .iter()
+                            .any(|&(original, _)| original == goal)
+                    {
+                        continue;
+                    }
+                    used.union(
+                        db,
+                        candidate_charge(db, Pattern::Trait(goal), origin_ingot).evidence,
+                    );
+                }
+                used.union(db, written_projection_evidence(db, item, &site.projections));
+            }
+            found.push((SemanticDiagnosticSpan::Written(site.span), used.finish(db)));
+        }
 
         for (goal, span) in declaration_goals(db, item) {
             found.push((
@@ -832,28 +860,10 @@ pub(super) fn declaration_judged<'db>(
         // set per requesting site and the same selection as instance reads.
         if !graph_unsafe_ingots(db, db.dependency_graph()).is_empty() {
             for (span, projections) in written_projection_sites(db, item, !judges_types) {
-                let solve_cx =
-                    TraitSolveCx::new(db, item.scope()).with_assumptions(param_env(db, item));
-                let mut reads = Reads::default();
-                for &(goal, name) in projections {
-                    read_projection(db, solve_cx, goal, name, &mut reads);
-                }
-                let mut used = EvidenceBuilder::default();
-                for (evidence, source) in reads.evidence {
-                    used.union(db, subtract_local_source(db, item, source, evidence));
-                }
-                for written in reads.consts {
-                    used.union(
-                        db,
-                        subtract_local_source(
-                            db,
-                            item,
-                            written.source,
-                            written_const_evidence(db, &written),
-                        ),
-                    );
-                }
-                found.push((SemanticDiagnosticSpan::Written(span), used.finish(db)));
+                found.push((
+                    SemanticDiagnosticSpan::Written(span),
+                    written_projection_evidence(db, item, projections),
+                ));
             }
         }
     }
@@ -2006,6 +2016,34 @@ fn substitute_projected<'db>(
             None => Some((goal, name)),
         })
         .collect()
+}
+
+fn written_projection_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    projections: &[(TraitInstId<'db>, ProjectionName<'db>)],
+) -> PackageEvidence<'db> {
+    let solve_cx = TraitSolveCx::new(db, item.scope()).with_assumptions(param_env(db, item));
+    let mut reads = Reads::default();
+    for &(goal, name) in projections {
+        read_projection(db, solve_cx, goal, name, &mut reads);
+    }
+    let mut used = EvidenceBuilder::default();
+    for (evidence, source) in reads.evidence {
+        used.union(db, subtract_local_source(db, item, source, evidence));
+    }
+    for written in reads.consts {
+        used.union(
+            db,
+            subtract_local_source(
+                db,
+                item,
+                written.source,
+                written_const_evidence(db, &written),
+            ),
+        );
+    }
+    used.finish(db)
 }
 
 /// Reads what the implementation that answers `goal` writes as the

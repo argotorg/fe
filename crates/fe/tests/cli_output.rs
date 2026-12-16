@@ -13289,3 +13289,101 @@ impl Pinned for Pair<W<{ u::peek() }>, u8> { type Space = Storage }",
         ],
     );
 }
+
+#[test]
+fn test_cli_check_charges_instantiated_trait_requirements_at_the_reference() {
+    let helper = "pub trait Inner<const N: usize> {}
+pub struct S {}
+pub struct Safe {}
+impl Inner<{ u::peek() }> for S {}
+impl Inner<4> for Safe {}
+pub struct Bounded<T: Inner<4>> {}";
+    for (declaration, argument) in [
+        ("pub trait Outer<A: Inner<4>> {}", "<d::S>"),
+        ("pub trait Outer<A = Bounded<S>> {}", ""),
+    ] {
+        let reference = format!("d::Outer{argument}");
+        check_written_trust_sites(
+            &format!("{helper}\n{declaration}"),
+            &[
+                (
+                    "generic",
+                    &format!("pub fn f<T: {reference}>() {{}}"),
+                    &["1:13"],
+                ),
+                (
+                    "predicate",
+                    &format!("pub fn f<T>() where T: {reference} {{}}"),
+                    &["1:21"],
+                ),
+                (
+                    "provider",
+                    &format!("pub trait Local where Self: {reference} {{}}"),
+                    &["1:23"],
+                ),
+                (
+                    "super_bound",
+                    &format!("pub trait Local: {reference} {{}}"),
+                    &["1:18"],
+                ),
+                (
+                    "associated",
+                    &format!("pub trait Local {{ type V: {reference} }}"),
+                    &["1:27"],
+                ),
+                (
+                    "header",
+                    &format!("pub struct Local {{}}\nimpl {reference} for Local {{}}"),
+                    &["2:6"],
+                ),
+                (
+                    "effect",
+                    &format!("pub fn f() uses (key: {reference}) {{}}"),
+                    &["1:23"],
+                ),
+                (
+                    "bodyless",
+                    &format!("pub trait Local {{ fn f() uses (key: {reference}) }}"),
+                    &["1:37"],
+                ),
+                ("override_arg", "pub fn f<T: d::Outer<d::Safe>>() {}", &[]),
+                (
+                    "override_effect",
+                    "pub fn f() uses (key: d::Outer<d::Safe>) {}",
+                    &[],
+                ),
+            ],
+        );
+    }
+    check_written_trust_sites(
+        &format!(
+            "{helper}
+pub trait Project {{ type Out }}
+impl Project for S {{ type Out = [u8; u::peek()] }}
+pub trait Projected<A = <S as Project>::Out> {{}}
+pub trait Nested<A = (Bounded<S>, bool)> {{}}
+pub type Alias<T: Inner<4>> = u8
+pub trait Erased<A = Alias<S>> {{}}"
+        ),
+        &[
+            ("projected", "pub fn f<T: d::Projected>() {}", &["1:13"]),
+            (
+                "projected_override",
+                "pub fn f<T: d::Projected<u8>>() {}",
+                &[],
+            ),
+            ("nested", "pub fn f<T: d::Nested>() {}", &["1:13"]),
+            ("erased", "pub fn f<T: d::Erased>() {}", &[]),
+            (
+                "local",
+                "pub trait Local<A = d::Bounded<d::S>> {}\npub fn f<T: Local>() {}",
+                &["1:21"],
+            ),
+            (
+                "substituted",
+                "pub trait Local<A: d::Inner<4>, B = d::Bounded<A>> {}\npub fn f<T: Local<d::S>>() {}",
+                &["2:13"],
+            ),
+        ],
+    );
+}
