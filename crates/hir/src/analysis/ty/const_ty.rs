@@ -3218,13 +3218,13 @@ impl<'db> ConstTyId<'db> {
         const_ty_from_sem_const(db, int_const(db, ty, value))
     }
 
-    /// The value of this constant when it is a plain integer literal: an
-    /// evaluated integer, or a body that is only an integer literal (as the
-    /// deferred lowering of an implementation header leaves `9`). Nothing is
-    /// evaluated or lowered; any other constant has no literal value.
-    pub(crate) fn literal_int(self, db: &'db dyn HirAnalysisDb) -> Option<BigInt> {
-        if let Some(value) = self.integer_value(db) {
-            return Some(value);
+    /// Compare evaluated scalars and single literals in deferred headers
+    /// without lowering a body or evaluating a computation.
+    pub(crate) fn literal_scalar(self, db: &'db dyn HirAnalysisDb) -> Option<SemConstScalar> {
+        if let Some(value @ (SemConstScalar::Int { .. } | SemConstScalar::Bool(_))) =
+            self.scalar_value(db)
+        {
+            return Some(value.clone());
         }
         let ConstTyData::UnEvaluated { body, .. } = self.data(db) else {
             return None;
@@ -3242,7 +3242,12 @@ impl<'db> ConstTyId<'db> {
                     expr = *inner;
                 }
                 Partial::Present(Expr::Lit(LitKind::Int(value))) => {
-                    return Some(BigInt::from(value.data(db).clone()));
+                    return Some(SemConstScalar::Int {
+                        value: BigInt::from(value.data(db).clone()),
+                    });
+                }
+                Partial::Present(Expr::Lit(LitKind::Bool(value))) => {
+                    return Some(SemConstScalar::Bool(*value));
                 }
                 _ => return None,
             }
@@ -3250,16 +3255,20 @@ impl<'db> ConstTyId<'db> {
     }
 
     pub fn integer_value(self, db: &'db dyn HirAnalysisDb) -> Option<BigInt> {
+        match self.scalar_value(db)? {
+            SemConstScalar::Int { value } => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    fn scalar_value(self, db: &'db dyn HirAnalysisDb) -> Option<&'db SemConstScalar> {
         let value = match self.data(db) {
             ConstTyData::Value(value) => value.value(),
             ConstTyData::Description(value) => *value,
             _ => return None,
         };
         match value.value(db) {
-            SemConstValue::Scalar {
-                value: SemConstScalar::Int { value },
-                ..
-            } => Some(value.clone()),
+            SemConstValue::Scalar { value, .. } => Some(value),
             _ => None,
         }
     }

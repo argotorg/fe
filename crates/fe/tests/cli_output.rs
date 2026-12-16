@@ -9428,6 +9428,55 @@ fn test_cli_check_charges_the_implementations_a_requirement_is_compared_with() {
     type Program<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [&'a str]);
     let programs: &[Program<'_>] = &[
         (
+            "boolean_integer_control",
+            "d",
+            r#"pub struct W<const B: usize, T> {}
+pub trait Tr<const N: usize> {}
+impl<T> Tr<{ u::peek() }> for W<2, T> {}
+"#,
+            r#"use d::{W, Tr}
+pub fn f<const N: usize, T>() where W<1, T>: Tr<N> {}
+"#,
+            &[],
+        ),
+        (
+            "boolean_computed_control",
+            "d",
+            r#"pub struct W<const B: bool, T> {}
+pub trait Tr<const N: usize> {}
+impl<T> Tr<{ u::peek() }> for W<{ flag() }, T> {}
+const fn flag() -> bool { false }
+"#,
+            r#"use d::{W, Tr}
+pub fn f<const N: usize, T>() where W<true, T>: Tr<N> {}
+"#,
+            &["src/lib.fe:2:37"],
+        ),
+        (
+            "boolean_generic_disjoint",
+            "d",
+            r#"pub struct W<const B: bool, T> {}
+pub trait Tr<const N: usize> {}
+impl<T> Tr<{ u::peek() }> for W<false, T> {}
+"#,
+            r#"use d::{W, Tr}
+pub fn f<const N: usize, T>() where W<true, T>: Tr<N> {}
+"#,
+            &[],
+        ),
+        (
+            "boolean_generic_deny",
+            "d",
+            r#"pub struct W<const B: bool, T> {}
+pub trait Tr<const N: usize> {}
+impl<T> Tr<{ u::peek() }> for W<false, T> {}
+"#,
+            r#"use d::{W, Tr}
+pub fn f<const N: usize, T>() where W<false, T>: Tr<N> {}
+"#,
+            &["src/lib.fe:2:37"],
+        ),
+        (
             "s1_where_goal",
             "e",
             r#"pub struct W<const N: usize> {}
@@ -9889,6 +9938,8 @@ impl Pinned for D<{ u::peek() }> { type Space = core::marker::Storage }
             actual_places.sort_unstable();
             let expected_places = if granted { &[][..] } else { places };
             let through = match (name, granted) {
+                ("boolean_computed_control", false) => Some("d"),
+                ("boolean_generic_deny", false) => Some("d"),
                 ("s1_where_goal", false) => Some("e"),
                 ("p1a_method", false) => Some("d1"),
                 ("p5_overcharge", false) => Some("lanes"),

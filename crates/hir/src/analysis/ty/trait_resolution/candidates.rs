@@ -469,7 +469,10 @@ pub(crate) fn shape_admits<'db>(
         // Two literal constants unify only when they are the same value; any
         // other constant (computed, a parameter, a variable) is a hole.
         (TyData::ConstTy(header_const), TyData::ConstTy(goal_const)) => {
-            match (header_const.literal_int(db), goal_const.literal_int(db)) {
+            match (
+                header_const.literal_scalar(db),
+                goal_const.literal_scalar(db),
+            ) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
             }
