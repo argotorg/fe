@@ -1,3 +1,4 @@
+use super::generic_defaults::completed_default_formed_types;
 use super::{
     binder::Binder,
     canonical::{Canonical, Canonicalized, Solution},
@@ -658,36 +659,37 @@ pub(crate) fn check_ty_wf<'db>(
     written_goal_wf(db, solve_cx, std::iter::once(ty))
 }
 
-/// An associated-type lookup can erase a written receiver. Its applied
-/// families still form their goals at this use, together with those in the
-/// resolved type.
+/// Checks the types that a use formed, including the part the result erased.
+/// Raw terms still carry their original obligations. A projection can also
+/// produce a family, so validate its normalized term in the same use context.
 pub(crate) fn check_written_type_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     ty: Option<TyId<'db>>,
-    receivers: &[TyId<'db>],
+    formed_types: &[TyId<'db>],
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
 ) -> WellFormedness<'db> {
-    if let Some(ty) = ty {
+    let mut terms = IndexSet::new();
+    for ty in ty.into_iter().chain(formed_types.iter().copied()) {
+        if !terms.insert(ty) {
+            continue;
+        }
         let wf = check_ty_wf_structural(db, solve_cx, ty);
         if !wf.is_wf() {
             return wf;
         }
+        if ty.has_projection(db) {
+            let normalized = normalize_ty(db, ty, scope, assumptions);
+            if terms.insert(normalized) {
+                let wf = check_ty_wf_structural(db, solve_cx, normalized);
+                if !wf.is_wf() {
+                    return wf;
+                }
+            }
+        }
     }
-    // An associated projection can produce a complete type containing an
-    // applied family. Normalize the receiver as we would a written type.
-    let mut seen = FxHashSet::default();
-    let normalized = receivers
-        .iter()
-        .copied()
-        .filter(|receiver| receiver.has_projection(db) && seen.insert(*receiver))
-        .map(|receiver| normalize_ty(db, receiver, scope, assumptions));
-    written_goal_wf(
-        db,
-        solve_cx,
-        receivers.iter().copied().chain(ty).chain(normalized),
-    )
+    written_goal_wf(db, solve_cx, terms.into_iter())
 }
 
 /// Checks the trait reference of each applied trait family in `ty`, as
@@ -1320,6 +1322,11 @@ fn trait_inst_wf<'db>(
             idx > 0 && (idx > explicit_args || ty.is_const_ty(db))
         }
     };
+    let explicit_args = match mode {
+        TraitInstWfMode::Requirements { explicit_args }
+        | TraitInstWfMode::RequirementsWithoutSelf { explicit_args } => Some(explicit_args),
+        _ => None,
+    };
     let scope = solve_cx.normalization_scope_for_trait_inst(db, trait_inst);
     let check_ty = |ty: TyId<'db>| {
         if mode.structural() {
@@ -1328,19 +1335,32 @@ fn trait_inst_wf<'db>(
         if !ty.has_projection(db) {
             return check_ty_wf(db, solve_cx, ty);
         }
-        let wf = check_ty_wf_structural(db, solve_cx, ty);
-        if !wf.is_wf() {
-            return wf;
-        }
-        // A completed default can acquire its family from an associated
-        // equality known at this use. Check the resulting applications
-        // at the same depth as the ones already present in the argument.
-        let normalized = normalize_ty(db, ty, scope, solve_cx.assumptions());
-        written_goal_wf(db, solve_cx, [ty, normalized].into_iter())
+        check_written_type_wf(db, solve_cx, Some(ty), &[], scope, solve_cx.assumptions())
     };
     for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
         if check_arg(idx, ty) {
-            let wf = check_ty(ty);
+            let formed_types = explicit_args
+                .filter(|&explicit| idx > explicit)
+                .map_or_else(Vec::new, |_| {
+                    completed_default_formed_types(
+                        db,
+                        trait_inst.def(db).into(),
+                        idx - 1,
+                        &trait_inst.args(db)[..idx],
+                    )
+                });
+            let wf = if formed_types.is_empty() {
+                check_ty(ty)
+            } else {
+                check_written_type_wf(
+                    db,
+                    solve_cx,
+                    Some(ty),
+                    &formed_types,
+                    scope,
+                    solve_cx.assumptions(),
+                )
+            };
             if !wf.is_wf() {
                 return wf;
             }

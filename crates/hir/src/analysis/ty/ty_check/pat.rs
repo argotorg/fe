@@ -556,7 +556,7 @@ impl<'db> TyChecker<'db> {
             }
         }
 
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = LoweringContext::new().recording_formed_types();
         let res = self.resolve_path(
             *path,
             true,
@@ -892,7 +892,7 @@ impl<'db> TyChecker<'db> {
         path: PathId<'db>,
     ) -> TupleVariantResolution<'db> {
         let span = pat.span(self.body()).into_path_tuple_pat();
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = LoweringContext::new().recording_formed_types();
         match self.resolve_path(
             path,
             true,
@@ -1053,7 +1053,7 @@ impl<'db> TyChecker<'db> {
 
         // The record the pattern names, with its type, or the diagnostic for
         // a path that names no record.
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = LoweringContext::new().recording_formed_types();
         let (actual, record_like) = match self.resolve_path(
             *path,
             true,

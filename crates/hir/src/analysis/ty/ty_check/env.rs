@@ -20,7 +20,7 @@ use thin_vec::ThinVec;
 use super::effect_env as keyed_effect_env;
 use super::owner::BodyOwner;
 use super::{
-    BodyPathSite, BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, PathFamilyReceivers,
+    BodyPathSite, BuiltinOp, Callable, ConstIntrinsicKind, ConstRef, PathFormedTypes,
     SemanticExprLowering, SumShapeOp, TyChecker, TypedBody, TypedBodyTables, ValuePathRef,
     callable::EffectProviderSpecialization, const_requirements::PathRequirements,
     stmt::ForLoopPlan, written_type_bounds,
@@ -249,7 +249,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// passed through, each with the span of the expression or pattern whose
     /// path it is.
     path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
-    path_family_receivers: FxHashMap<BodyPathSite<'db>, PathFamilyReceivers<'db>>,
+    path_formed_types: FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>>,
 
     /// The bounds of the alias parameters that resolving the body's paths
     /// passed through, on their arguments, each with the span of the
@@ -381,7 +381,7 @@ impl<'db> TyCheckEnv<'db> {
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
             path_applications: Vec::new(),
-            path_family_receivers: FxHashMap::default(),
+            path_formed_types: FxHashMap::default(),
             path_bounds: Vec::new(),
         };
 
@@ -753,7 +753,7 @@ impl<'db> TyCheckEnv<'db> {
         let PathRequirements {
             applications,
             bounds,
-            family_receivers,
+            formed_types,
         } = requirements;
         self.path_applications.extend(
             applications
@@ -762,23 +762,23 @@ impl<'db> TyCheckEnv<'db> {
         );
         self.path_bounds
             .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
-        if !family_receivers.is_empty() {
+        if !formed_types.is_empty() {
             let scope = self.scope();
-            self.path_family_receivers
+            self.path_formed_types
                 .entry(site_node)
-                .or_insert_with(|| PathFamilyReceivers {
+                .or_insert_with(|| PathFormedTypes {
                     scope,
                     types: Vec::new(),
                 })
                 .types
-                .extend(family_receivers);
+                .extend(formed_types);
         }
     }
 
-    pub(super) fn take_path_family_receivers(
+    pub(super) fn take_path_formed_types(
         &mut self,
-    ) -> FxHashMap<BodyPathSite<'db>, PathFamilyReceivers<'db>> {
-        std::mem::take(&mut self.path_family_receivers)
+    ) -> FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>> {
+        std::mem::take(&mut self.path_formed_types)
     }
 
     pub(super) fn take_path_bounds(&mut self) -> Vec<(DynLazySpan<'db>, TraitInstId<'db>)> {

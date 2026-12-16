@@ -1131,8 +1131,8 @@ pub(crate) struct PathRequirements<'db> {
     /// with `type Tagged<T: Preset> = Small`. The alias's expansion does not
     /// hold them, even when it uses the parameter.
     pub(crate) bounds: Vec<TraitInstId<'db>>,
-    /// Receiver types whose applied families can disappear at member lookup.
-    pub(crate) family_receivers: Vec<TyId<'db>>,
+    /// Types formed along the path whose obligations the result can discard.
+    pub(crate) formed_types: Vec<TyId<'db>>,
 }
 
 impl<'db> PathRequirements<'db> {
@@ -1158,20 +1158,12 @@ impl<'db> PathRequirements<'db> {
         for ty in path_res_tys(db, res.clone()) {
             collect(db, ty, &mut self.applications);
         }
-        if let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = res {
-            let receiver = match ty.data(db) {
-                TyData::QualifiedTy(inst) => inst.self_ty(db),
-                _ => *ty,
-            };
-            if receiver
-                .flags(db)
-                .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR)
-                && is_receiver()
-            {
-                // Inference can supply the family head as well as its subject.
-                self.family_receivers.push(receiver);
-            }
-        }
+        res.add_formed_types(
+            db,
+            TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR,
+            is_receiver,
+            &mut self.formed_types,
+        );
         if let PathRes::TyAlias(alias, _, Some(args)) = res {
             let bounds = collect_constraints(db, alias.alias.into()).instantiate(db, args);
             self.bounds.extend(bounds.list(db));
@@ -2211,9 +2203,9 @@ fn lower_hir_ty_with_requirements<'db>(
     position: TypePosition,
 ) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
-    let (ty, resolutions, path) = match hir_ty.data(db) {
+    let (ty, resolutions, formed_types, path) = match hir_ty.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
-            let (ty, resolutions) = lower_hir_ty_with_resolutions(
+            let lowered = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,
@@ -2221,6 +2213,7 @@ fn lower_hir_ty_with_requirements<'db>(
                 position,
                 ConstBodyLowering::Eager,
             );
+            let resolutions = lowered.resolutions;
             let resolutions = if path.len(db) > 1 {
                 resolutions
             } else {
@@ -2229,7 +2222,7 @@ fn lower_hir_ty_with_requirements<'db>(
                     .rfind(|(resolved, _)| resolved == path);
                 own.into_iter().collect()
             };
-            (ty, resolutions, Some(path))
+            (lowered.ty, resolutions, lowered.formed_types, Some(path))
         }
         _ => (
             match position {
@@ -2243,14 +2236,22 @@ fn lower_hir_ty_with_requirements<'db>(
                         TypePosition::GenericArg,
                         ConstBodyLowering::Eager,
                     )
-                    .0
+                    .ty
                 }
             },
+            Vec::new(),
             Vec::new(),
             None,
         ),
     };
-    let mut requirements = PathRequirements::default();
+    let mut requirements = PathRequirements {
+        formed_types,
+        ..Default::default()
+    };
+    requirements.formed_types.retain(|ty| {
+        ty.flags(db)
+            .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION)
+    });
     let mut prefixes = None;
     for (resolved, res) in &resolutions {
         requirements.add(db, res, || {
@@ -2469,22 +2470,24 @@ pub(super) fn written_bound_failures<'db>(
         });
         let failure = alias_failure.or_else(|| {
             let resolved = (!ty.has_invalid(db)).then_some(ty);
+            if !requirements.formed_types.is_empty() {
+                let wf = check_written_type_wf(
+                    db,
+                    solve_cx,
+                    resolved,
+                    &requirements.formed_types,
+                    written.scope,
+                    assumptions,
+                );
+                return wf
+                    .diag(db, written.span.clone(), true)
+                    .map(|diag| (wf, diag));
+            }
             let normalized = resolved
                 .filter(|ty| ty.has_projection(db))
                 .map(|ty| normalize_ty(db, ty, written.scope, assumptions));
             let resolved = resolved.filter(|_| !normalized.is_some_and(|n| n.has_invalid(db)));
-            let wf = if requirements.family_receivers.is_empty() {
-                check_ty_wf(db, solve_cx, resolved?)
-            } else {
-                check_written_type_wf(
-                    db,
-                    solve_cx,
-                    resolved,
-                    &requirements.family_receivers,
-                    written.scope,
-                    assumptions,
-                )
-            };
+            let wf = check_ty_wf(db, solve_cx, resolved?);
             wf.diag(db, written.span.clone(), true)
                 .map(|diag| (wf, diag))
                 .or_else(|| {
@@ -2738,7 +2741,7 @@ fn written_const_args<'db>(
             .into_iter()
             .collect(),
         TypeKind::Path(Partial::Present(path)) if !path_const_bodies(db, *path).is_empty() => {
-            let (_, resolutions) = lower_hir_ty_with_resolutions(
+            let lowered = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,
@@ -2746,7 +2749,7 @@ fn written_const_args<'db>(
                 TypePosition::Type,
                 ConstBodyLowering::Deferred,
             );
-            segment_const_args(db, *path, &resolutions)
+            segment_const_args(db, *path, &lowered.resolutions)
         }
         _ => Vec::new(),
     }

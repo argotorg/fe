@@ -433,7 +433,7 @@ mod tests {
         db.assert_no_diags(module);
         let func = find_func(&db, module, "f");
         let params = CallableDef::Func(func).params(&db);
-        let GenericDefault::Type(default) = generic_default(&db, func.into(), 2)
+        let GenericDefault::Type { ty: default, .. } = generic_default(&db, func.into(), 2)
             .as_ref()
             .unwrap()
             .as_ref()

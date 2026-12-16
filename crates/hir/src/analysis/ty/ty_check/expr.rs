@@ -4558,7 +4558,7 @@ impl<'db> TyChecker<'db> {
         let idx = path.segment_index(self.db);
         let generic_args = path.generic_args(self.db);
         let generic_args_span = path_span.clone().segment(idx).generic_args();
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = LoweringContext::new().recording_formed_types();
         let unify_generic_args = |tc: &mut Self, callable: &mut Callable<'db>| {
             callable.unify_generic_args(tc, generic_args, generic_args_span.clone())
         };
@@ -5024,7 +5024,7 @@ impl<'db> TyChecker<'db> {
         };
 
         let path_span = span.clone().path();
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = LoweringContext::new().recording_formed_types();
         let reso = match self.resolve_path(
             *path,
             true,

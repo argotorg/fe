@@ -15,12 +15,12 @@ use super::{
     ty_check::check_generic_default_body_types,
     ty_def::{
         ArgumentFailure, ArgumentFailureOrigin, BorrowKind, InvalidCause, Kind, PrimTy, TyBase,
-        TyData, TyId, TyParam,
+        TyData, TyFlags, TyId, TyParam,
     },
     ty_error::{check_written_ty, emit_invalid_ty_error, first_invalid_ty_cause},
     ty_lower::{
         CompleteSubst, GenericParamTypeSet, ParamBasis, SourceParamIndex, SubstError,
-        collect_generic_params, lower_hir_ty_with_minter, param_schema,
+        collect_generic_params, lower_hir_ty_with_resolutions, param_schema,
     },
     visitor::{TyVisitable, TyVisitor},
 };
@@ -28,7 +28,9 @@ use super::{
 use crate::{
     analysis::{
         HirAnalysisDb,
-        name_resolution::{EarlyNameQueryId, NameResKind, QueryDirective, resolve_query},
+        name_resolution::{
+            EarlyNameQueryId, NameResKind, QueryDirective, TypePosition, resolve_query,
+        },
     },
     hir_def::{
         Body, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, PathId,
@@ -64,7 +66,10 @@ pub(crate) fn default_assumptions<'db>(
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub(crate) enum GenericDefault<'db> {
-    Type(Binder<'db, TyId<'db>>),
+    Type {
+        ty: Binder<'db, TyId<'db>>,
+        formed_types: Binder<'db, Vec<TyId<'db>>>,
+    },
     Const {
         value: Body<'db>,
         expected: Binder<'db, TyId<'db>>,
@@ -138,14 +143,15 @@ pub(crate) fn generic_default<'db>(
             let Some(hir_ty) = param.default_ty else {
                 return Ok(None);
             };
-            let lowering_cx = LoweringContext::deferred();
-            let ty = lower_hir_ty_with_minter(
+            let lowered = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 owner.scope(),
                 default_assumptions(db, owner),
-                &lowering_cx,
+                TypePosition::Type,
+                ConstBodyLowering::Deferred,
             );
+            let ty = lowered.ty;
             let set = collect_generic_params(db, owner);
             let formal = set
                 .param_by_original_idx(db, param_idx)
@@ -153,7 +159,10 @@ pub(crate) fn generic_default<'db>(
             reject_forward_dependency(db, set, param_idx, ty)?;
             let ty = check_argument(db, ty, formal.kind(db), None, false)
                 .map_err(|failure| DefaultLowerError::new(db, failure.into_cause(), None))?;
-            Ok(Some(GenericDefault::Type(Binder::bind(owner, ty))))
+            Ok(Some(GenericDefault::Type {
+                ty: Binder::bind(owner, ty),
+                formed_types: Binder::bind(owner, lowered.into_template_types(db)),
+            }))
         }
         GenericParam::Const(param) => {
             let Some(value) = param.default else {
@@ -485,6 +494,17 @@ impl<'db> GenericParamTypeSet<'db> {
                     diagnostic_owner: None,
                 },
             )?;
+            if from_default
+                && let Some(lowering_cx) = application.lowering_cx()
+                && arg.flags(db).intersects(
+                    TyFlags::HAS_PARAM
+                        | TyFlags::HAS_VAR
+                        | TyFlags::HAS_PROJECTION
+                        | TyFlags::HAS_FAMILY,
+                )
+            {
+                lowering_cx.record_formed_types(|terms| terms.push(arg));
+            }
             args.push(arg);
         }
         Ok(args.split_off(offset))
@@ -530,13 +550,55 @@ fn default_arg<'db>(
         }
     })?;
     Ok(default.map(|default| match default {
-        GenericDefault::Type(template) => {
-            instantiate_type_default(db, owner, *template, subst, application)
+        GenericDefault::Type { ty, formed_types } => {
+            if let Some(lowering_cx) = application.lowering_cx() {
+                lowering_cx.record_formed_types(|terms| {
+                    terms.extend(instantiate_formed_default_types(db, formed_types, subst));
+                });
+            }
+            instantiate_type_default(db, owner, *ty, subst, application)
         }
         GenericDefault::Const { value, expected } => {
             instantiate_const_default(db, owner, index, *value, *expected, subst, application)
         }
     }))
+}
+
+fn instantiate_formed_default_types<'db>(
+    db: &'db dyn HirAnalysisDb,
+    formed_types: &Binder<'db, Vec<TyId<'db>>>,
+    subst: &CompleteSubst<'db>,
+) -> Vec<TyId<'db>> {
+    if formed_types.skip_binder().is_empty() {
+        return Vec::new();
+    }
+    formed_types
+        .clone()
+        .instantiate_subst(db, subst)
+        .expect("recorded default types use the same substitution as the default")
+}
+
+/// A trait instance retains the argument that its default produced. Its use
+/// also validates any types the default formed and erased while producing it.
+pub(super) fn completed_default_formed_types<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: usize,
+    prefix: &[TyId<'db>],
+) -> Vec<TyId<'db>> {
+    let Ok(Some(GenericDefault::Type { formed_types, .. })) = generic_default(db, owner, index)
+    else {
+        return Vec::new();
+    };
+    if formed_types.skip_binder().is_empty() {
+        return Vec::new();
+    }
+    let domain = param_schema(db, owner, ParamBasis::Full)
+        .allowed_default_dependencies(db, SourceParamIndex(index))
+        .expect("completed default has a parameter slot");
+    let subst = CompleteSubst::new(domain, db, prefix.to_vec())
+        .expect("completed default has all preceding arguments");
+    instantiate_formed_default_types(db, formed_types, &subst)
 }
 
 fn instantiate_type_default<'db>(
@@ -723,7 +785,7 @@ fn array<const N: usize, T = [u8; { N + 1 }]>() {}
             .unwrap()
             .as_ref()
             .unwrap();
-        let GenericDefault::Type(template) = default else {
+        let GenericDefault::Type { ty: template, .. } = default else {
             panic!("type default")
         };
         let ty = template.instantiate_identity();
@@ -896,7 +958,7 @@ fn ok_fixed<P: * -> * = Fixed<4>>() {}
             assert!(
                 matches!(
                     validation,
-                    Some(DefaultValidation::Checked(GenericDefault::Type(_)))
+                    Some(DefaultValidation::Checked(GenericDefault::Type { .. }))
                 ),
                 "expected checked symbolic default: {validation:?}"
             );
@@ -915,7 +977,7 @@ fn ok_fixed<P: * -> * = Fixed<4>>() {}
         db.assert_no_diags(module);
         let f = find_func(&db, module, "f");
         let g = find_func(&db, module, "g");
-        let Some(GenericDefault::Type(template)) =
+        let Some(GenericDefault::Type { ty: template, .. }) =
             generic_default(&db, f.into(), 1).as_ref().unwrap().as_ref()
         else {
             panic!("type default")

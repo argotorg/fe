@@ -3611,3 +3611,147 @@ trait Symbolic<T, const N: <Token<T> as HasTy>::Ty> {}
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+#[test]
+fn formed_family_types_survive_alias_and_default_expansion() {
+    let prelude = "\
+trait Bar {}
+struct NoBar {}
+struct HasBar {}
+impl Bar for HasBar {}
+trait Foo<T: Bar = Self> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+type DropArg<P: * -> Constraint, T = App<P, NoBar>> = u8
+type Outer<P: * -> Constraint> = DropArg<P>
+type Twice<P: * -> Constraint> = (Outer<P>, Outer<P>)
+type ThroughDefault<P: * -> Constraint, T = DropArg<P>> = T
+struct Adt<P: * -> Constraint, A = DropArg<P>> {}
+trait Bound<P: * -> Constraint, A = DropArg<P>> {}
+trait Value { const V: u8 }
+impl Value for u8 { const V: u8 = 7 }
+enum Choice<A> { Item(A) }
+type ChoiceAlias<P: * -> Constraint, T = App<P, NoBar>> = Choice<u8>
+mod m {
+    pub type Nested<P: * -> Constraint> = super::Outer<P>
+}
+";
+    let cases: &[(&str, &[&str])] = &[
+        ("type Bad = App<trait Foo, NoBar>", &["6-0003"]),
+        ("type Bad = DropArg<trait Foo>", &["6-0003"]),
+        (
+            "type Bad = DropArg<trait Foo, App<trait Foo, NoBar>>",
+            &["6-0003"],
+        ),
+        ("type Bad = Outer<trait Foo>", &["6-0003"]),
+        ("type Bad = Twice<trait Foo>", &["6-0003"]),
+        ("type Bad = m::Nested<trait Foo>", &["6-0003"]),
+        ("type Bad = ThroughDefault<trait Foo>", &["6-0003"]),
+        ("type Bad = Adt<trait Foo>", &["6-0003"]),
+        ("fn bad<T: Bound<trait Foo>>() {}", &["6-0003"]),
+        ("fn bad<T>() where T: Bound<trait Foo> {}", &["6-0003"]),
+        ("fn bad() -> u8 { DropArg<trait Foo>::V }", &["6-0003"]),
+        (
+            "fn bad() -> u8 { <DropArg<trait Foo> as Value>::V }",
+            &["6-0003"],
+        ),
+        (
+            "fn bad(_ x: Choice<u8>) -> u8 { match x { ChoiceAlias<trait Foo>::Item(_) => 1 } }",
+            &["6-0003"],
+        ),
+        (
+            "struct Default<const N: u8 = { DropArg<trait Foo>::V }> {}",
+            &["6-0003"],
+        ),
+        ("type Good = DropArg<trait Foo, u8>", &[]),
+        ("type Good = Twice<trait Foo<HasBar>>", &[]),
+        ("type Good = ThroughDefault<trait Foo<HasBar>>", &[]),
+        ("type Good = Adt<trait Foo, u8>", &[]),
+        ("fn good<T: Bound<trait Foo, u8>>() {}", &[]),
+        (
+            "fn good() -> u8 { <DropArg<trait Foo, u8> as Value>::V }",
+            &[],
+        ),
+        (
+            "struct Default<const N: u8 = { DropArg<trait Foo, u8>::V }> {}",
+            &[],
+        ),
+        (
+            "type DropOrdinary<T = u8> = u8\ntype Good = DropOrdinary",
+            &[],
+        ),
+        (
+            "type DropOrdinary<T = u8> = u8\ntype Bad = DropOrdinary<NoSuch>",
+            &["2-0002"],
+        ),
+    ];
+    let mut unexpected = Vec::new();
+    for &(declaration, expected) in cases {
+        let source = format!("{prelude}{declaration}\n");
+        let actual = primary_span_texts("formed_family_types.fe", &source);
+        if actual
+            .iter()
+            .map(|(code, _)| code.as_str())
+            .collect::<Vec<_>>()
+            != expected
+        {
+            unexpected.push((declaration, actual));
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}
+
+#[test]
+fn formed_open_family_receivers_check_structural_bounds() {
+    let prelude = "\
+trait Bar {}
+struct Good {}
+impl Bar for Good {}
+struct Bad {}
+trait Foo<T: Bar> {}
+struct Fam<P: * -> Constraint> {}
+struct Ticket<F: * -> Constraint, A> {}
+type Branch<P: * -> * -> Constraint> = Ticket<P<Bad>, Fam<P<Good>>>
+type Valid<P: * -> * -> Constraint> = Ticket<P<Good>, Fam<P<Good>>>
+trait Provider { type Family: * -> * -> Constraint }
+struct Source {}
+impl Provider for Source { type Family = trait Foo }
+impl<F: * -> Constraint, A> Ticket<F, A> { fn consume(_ x: A) -> u8 { 7 } }
+";
+    let cases: &[(&str, &[&str])] = &[
+        ("type BadType = Branch<trait Foo>", &["6-0003"]),
+        (
+            "fn bad(_ x: Fam<trait Foo<Good>>) -> u8 { Branch<trait Foo>::consume(x) }",
+            &["6-0003"],
+        ),
+        (
+            "fn bad(_ x: Fam<trait Foo<Good>>) -> u8 { Branch::consume(x) }",
+            &["6-0003"],
+        ),
+        (
+            "fn bad(_ x: Fam<trait Foo<Good>>) -> u8 { Branch<<Source as Provider>::Family>::consume(x) }",
+            &["6-0003"],
+        ),
+        (
+            "fn good(_ x: Fam<trait Foo<Good>>) -> u8 { Valid::consume(x) }",
+            &[],
+        ),
+        (
+            "fn good(_ x: Fam<trait Foo<Good>>) -> u8 { Valid<<Source as Provider>::Family>::consume(x) }",
+            &[],
+        ),
+    ];
+    let mut unexpected = Vec::new();
+    for &(declaration, expected) in cases {
+        let source = format!("{prelude}{declaration}\n");
+        let actual = primary_span_texts("formed_open_receivers.fe", &source);
+        if actual
+            .iter()
+            .map(|(code, _)| code.as_str())
+            .collect::<Vec<_>>()
+            != expected
+        {
+            unexpected.push((declaration, actual));
+        }
+    }
+    assert!(unexpected.is_empty(), "{unexpected:#?}");
+}

@@ -4,6 +4,7 @@ use crate::core::hir_def::{
     TypeAlias as HirTypeAlias, TypeBound, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
     scope_graph::ScopeId,
 };
+use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 use smallvec::smallvec;
 
@@ -28,7 +29,10 @@ use super::{
             collect_candidate_constraints, collect_constraints, collect_func_decl_constraints,
         },
     },
-    ty_def::{ArgumentFailureOrigin, FamilyCon, InvalidCause, Kind, TyBase, TyData, TyId, TyParam},
+    ty_def::{
+        ArgumentFailureOrigin, FamilyCon, InvalidCause, Kind, TyBase, TyData, TyFlags, TyId,
+        TyParam,
+    },
     visitor::TyVisitor,
 };
 use crate::analysis::name_resolution::{
@@ -122,6 +126,30 @@ fn lower_hir_ty_impl<'db>(
     }
 }
 
+pub(crate) struct LoweredTypePaths<'db> {
+    pub(crate) ty: TyId<'db>,
+    pub(crate) resolutions: Vec<(PathId<'db>, PathRes<'db>)>,
+    pub(crate) formed_types: Vec<TyId<'db>>,
+}
+
+impl<'db> LoweredTypePaths<'db> {
+    pub(crate) fn into_template_types(self, db: &'db dyn HirAnalysisDb) -> Vec<TyId<'db>> {
+        let mut formed = self.formed_types;
+        let flags = TyFlags::HAS_PARAM | TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION;
+        let prefixes: FxHashSet<_> = self
+            .resolutions
+            .iter()
+            .filter_map(|(path, _)| path.parent(db))
+            .collect();
+        for (path, res) in self.resolutions {
+            res.add_formed_types(db, flags, || prefixes.contains(&path), &mut formed);
+        }
+        let mut seen = FxHashSet::default();
+        formed.retain(|&ty| ty != self.ty && ty.flags(db).intersects(flags) && seen.insert(ty));
+        formed
+    }
+}
+
 /// Lowers `ty`, written at `position`, as [`lower_hir_ty`] or
 /// [`lower_hir_ty_deferred`] does, as `const_bodies` says, or as a type
 /// argument is lowered (`lower_type_arg`), and returns every path segment the
@@ -136,7 +164,7 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
     assumptions: PredicateListId<'db>,
     position: TypePosition,
     const_bodies: ConstBodyLowering,
-) -> (TyId<'db>, Vec<(PathId<'db>, PathRes<'db>)>) {
+) -> LoweredTypePaths<'db> {
     let lowering_cx = LoweringContext::for_const_bodies(const_bodies).recording_resolutions();
     let lowered = match position {
         TypePosition::Type => lower_hir_ty_impl(db, ty, scope, assumptions, &lowering_cx),
@@ -144,7 +172,12 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
             lower_type_arg(db, Partial::Present(ty), scope, assumptions, &lowering_cx)
         }
     };
-    (lowered, lowering_cx.into_resolutions())
+    let formed_types = lowering_cx.take_formed_types();
+    LoweredTypePaths {
+        ty: lowered,
+        resolutions: lowering_cx.into_resolutions(),
+        formed_types,
+    }
 }
 
 /// Lowers `ty` with the caller's lowering context, which sets how const
@@ -848,6 +881,7 @@ fn lower_type_alias_from_hir_in_mode<'db>(
             alias,
             alias_to: Binder::bind(alias.into(), TyId::invalid(db, InvalidCause::ParseError)),
             param_set,
+            formed_types: Binder::bind(alias.into(), Vec::new()),
         };
     };
 
@@ -856,13 +890,15 @@ fn lower_type_alias_from_hir_in_mode<'db>(
         ConstBodyLowering::Deferred => collect_candidate_constraints(db, alias.into()),
     }
     .instantiate_identity();
-    let lowering_cx = LoweringContext::for_const_bodies(const_bodies);
-    let alias_to = match const_bodies {
-        ConstBodyLowering::Eager => lower_hir_ty(db, hir_ty, alias.scope(), assumptions),
-        ConstBodyLowering::Deferred => {
-            lower_hir_ty_impl(db, hir_ty, alias.scope(), assumptions, &lowering_cx)
-        }
-    };
+    let lowered = lower_hir_ty_with_resolutions(
+        db,
+        hir_ty,
+        alias.scope(),
+        assumptions,
+        TypePosition::Type,
+        const_bodies,
+    );
+    let alias_to = lowered.ty;
     let alias_to = if let TyData::Invalid(InvalidCause::AliasCycle(cycle)) = alias_to.data(db) {
         if cycle.contains(&alias) {
             alias_to
@@ -882,9 +918,11 @@ fn lower_type_alias_from_hir_in_mode<'db>(
     } else {
         alias_to
     };
+    let formed_types = lowered.into_template_types(db);
     TyAlias {
         alias,
         alias_to: Binder::bind(alias.into(), alias_to),
+        formed_types: Binder::bind(alias.into(), formed_types),
         param_set,
     }
 }
@@ -901,6 +939,7 @@ fn lower_type_alias_cycle_initial<'db>(
             TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias])),
         ),
         param_set: GenericParamTypeSet::empty(db, alias.scope()),
+        formed_types: Binder::bind(alias.into(), Vec::new()),
     }
 }
 
@@ -945,6 +984,7 @@ fn evaluate_params_precursor_cycle_initial<'db>(
 pub struct TyAlias<'db> {
     pub alias: HirTypeAlias<'db>,
     pub alias_to: Binder<'db, TyId<'db>>,
+    pub(crate) formed_types: Binder<'db, Vec<TyId<'db>>>,
     pub param_set: GenericParamTypeSet<'db>,
 }
 

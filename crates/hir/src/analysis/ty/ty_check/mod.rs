@@ -495,7 +495,7 @@ pub(crate) fn check_generic_default_body_types<'db>(
             };
             // Refusal rejects the family but still leaves types for some of
             // its written const slots. Check those even if no default formed.
-            let slots = if matches!(default, Ok(Some(GenericDefault::Type(_)))) {
+            let slots = if matches!(default, Ok(Some(GenericDefault::Type { .. }))) {
                 const_requirements::TypeDefaultConstSlots::All
             } else {
                 const_requirements::TypeDefaultConstSlots::RefusedFamilies
@@ -1650,7 +1650,7 @@ enum BodyPathSite<'db> {
     Pat(Body<'db>, PatId),
 }
 
-struct PathFamilyReceivers<'db> {
+struct PathFormedTypes<'db> {
     scope: ScopeId<'db>,
     types: Vec<TyId<'db>>,
 }
@@ -4655,6 +4655,9 @@ impl<'db> TyChecker<'db> {
         }
 
         let res = res?;
+        requirements
+            .formed_types
+            .extend(lowering_cx.take_formed_types());
         self.env
             .register_path_requirements(site_node, site, requirements);
         Ok(match res {
@@ -7910,7 +7913,7 @@ struct TyCheckerFinalizer<'db> {
     /// The alias bounds that the body's paths require, with inference's
     /// arguments (`TyCheckEnv::register_path_requirements`).
     path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
-    path_family_receivers: FxHashMap<BodyPathSite<'db>, PathFamilyReceivers<'db>>,
+    path_formed_types: FxHashMap<BodyPathSite<'db>, PathFormedTypes<'db>>,
     diags: Vec<FuncBodyDiag<'db>>,
 }
 
@@ -7996,7 +7999,7 @@ impl<'db> Visitor<'db> for TyCheckerFinalizer<'db> {
             // span for that path.
             if let Expr::Call(callee, ..) = expr_data
                 && self
-                    .path_family_receivers
+                    .path_formed_types
                     .contains_key(&BodyPathSite::Expr(ctxt.body(), *callee))
             {
                 self.check_wf(
@@ -8187,8 +8190,8 @@ impl<'db> TyCheckerFinalizer<'db> {
             .into_iter()
             .map(|(site, bound)| (site, bound.fold_with(checker.db, &mut prober)))
             .collect();
-        let mut path_family_receivers = checker.env.take_path_family_receivers();
-        path_family_receivers.retain(|_, entry| {
+        let mut path_formed_types = checker.env.take_path_formed_types();
+        path_formed_types.retain(|_, entry| {
             entry.types.retain_mut(|receiver| {
                 *receiver = receiver.fold_with(checker.db, &mut prober);
                 receiver
@@ -8238,7 +8241,7 @@ impl<'db> TyCheckerFinalizer<'db> {
             written_unformable: FxHashSet::default(),
             stmts: Vec::new(),
             path_bounds,
-            path_family_receivers,
+            path_formed_types,
             diags: checker.diags,
         }
     }
@@ -8577,7 +8580,7 @@ impl<'db> TyCheckerFinalizer<'db> {
     }
 
     fn check_wf(&mut self, site: BodyPathSite<'db>, ty: Option<TyId<'db>>, span: DynLazySpan<'db>) {
-        let receivers = self.path_family_receivers.remove(&site);
+        let receivers = self.path_formed_types.remove(&site);
         let ty = ty.filter(|ty| {
             !ty.flags(self.db)
                 .intersects(TyFlags::HAS_INVALID | TyFlags::HAS_VAR)

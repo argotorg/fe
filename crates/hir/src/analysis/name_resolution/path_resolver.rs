@@ -53,7 +53,9 @@ use crate::analysis::{
             GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
             is_goal_satisfiable,
         },
-        ty_def::{ArgumentFailureOrigin, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyId},
+        ty_def::{
+            ArgumentFailureOrigin, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags, TyId,
+        },
         ty_error::emit_invalid_ty_error,
         ty_lower::{
             TyAlias, collect_generic_params, lower_generic_arg_list,
@@ -710,6 +712,45 @@ impl<'db> PathRes<'db> {
             | PathRes::TraitMethod(..)
             | PathRes::Mod(_)
             | PathRes::FuncParam(..)) => r,
+        }
+    }
+
+    /// Records types that can be lost when an alias expands or path lookup
+    /// proceeds through a receiver. Templates also keep parameter-dependent
+    /// operands so their later substitution can reveal a family.
+    pub(crate) fn add_formed_types(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        flags: TyFlags,
+        is_receiver: impl FnOnce() -> bool,
+        found: &mut Vec<TyId<'db>>,
+    ) {
+        let mut add = |ty: TyId<'db>| {
+            if ty.flags(db).intersects(flags) {
+                found.push(ty);
+            }
+        };
+        if let PathRes::TyAlias(alias, _, Some(args)) = self {
+            args.iter().copied().for_each(&mut add);
+            if !alias.formed_types.skip_binder().is_empty() {
+                alias
+                    .formed_types
+                    .clone()
+                    .instantiate(db, args)
+                    .into_iter()
+                    .for_each(&mut add);
+            }
+        }
+        if let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = self
+            && ty.flags(db).intersects(flags)
+            && is_receiver()
+        {
+            if let TyData::QualifiedTy(inst) = ty.data(db) {
+                inst.args(db).iter().copied().for_each(&mut add);
+                inst.assoc_type_bindings(db).values().copied().for_each(add);
+            } else {
+                add(*ty);
+            }
         }
     }
 

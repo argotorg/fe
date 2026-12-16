@@ -131,6 +131,7 @@ pub(crate) struct LoweringContext<'db> {
     /// Every path segment this lowering resolved, in resolution order, when
     /// the caller asked for them (`recording_resolutions`).
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
+    formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
     /// writes (`without_recording`).
     recording_paused: std::cell::Cell<bool>,
@@ -153,6 +154,7 @@ impl<'db> LoweringContext<'db> {
             const_bodies,
             impl_assoc_type: None,
             resolutions: None,
+            formed_types: None,
             recording_paused: std::cell::Cell::new(false),
         }
     }
@@ -171,7 +173,26 @@ impl<'db> LoweringContext<'db> {
     /// resolution, for `into_resolutions`.
     pub(crate) fn recording_resolutions(mut self) -> Self {
         self.resolutions = Some(Default::default());
+        self.recording_formed_types()
+    }
+
+    pub(crate) fn recording_formed_types(mut self) -> Self {
+        self.formed_types = Some(Default::default());
         self
+    }
+
+    pub(crate) fn record_formed_types(&self, collect: impl FnOnce(&mut Vec<TyId<'db>>)) {
+        if let Some(terms) = &self.formed_types
+            && !self.recording_paused.get()
+        {
+            collect(&mut terms.borrow_mut());
+        }
+    }
+
+    pub(crate) fn take_formed_types(&self) -> Vec<TyId<'db>> {
+        self.formed_types
+            .as_ref()
+            .map_or_else(Vec::new, |types| types.take())
     }
 
     /// Called by path resolution for each segment it resolves.
