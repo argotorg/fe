@@ -340,7 +340,11 @@ impl<'db> TypeBound<'db> {
             }
             TypeBound::Kind(kind) => {
                 let kind = unwrap_partial_ref(kind, "TypeBound::Kind");
-                kind.pretty_print()
+                match kind {
+                    // A bare Constraint in a bound names a trait.
+                    KindBound::Constraint => "(Constraint)".to_string(),
+                    _ => kind.pretty_print(),
+                }
             }
         }
     }
