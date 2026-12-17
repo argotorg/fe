@@ -1464,6 +1464,34 @@ fn resolve_segment<'db>(
 
     match parent_res {
         Some(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => {
+            // Qualification and lexical Self choose the projection. Both
+            // still apply the arguments written on the associated item.
+            let apply_assoc = |assoc_ty| {
+                if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path) {
+                    return Ok(PathRes::Ty(res?));
+                }
+                let seg_args = lower_generic_arg_list(
+                    db,
+                    path.generic_args(db),
+                    scope,
+                    assumptions,
+                    lowering_cx,
+                );
+                let assoc_ty = TyId::foldl(db, assoc_ty, &seg_args);
+                if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
+                    assoc_ty.data(db)
+                {
+                    return Err(PathResError::new(
+                        PathResErrorKind::ArgNumMismatch {
+                            expected: *expected,
+                            given: *given,
+                        },
+                        path,
+                    ));
+                }
+                Ok(PathRes::Ty(assoc_ty))
+            };
+
             // Fast paths for qualified types `<A as Trait>::...`.
             //
             // NOTE: This must run before generic associated-const probing, otherwise
@@ -1473,10 +1501,7 @@ fn resolve_segment<'db>(
             if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
                 // Associated type projection
                 if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
-                    return Ok(PathRes::Ty(match assoc_at_mode_arg(db, assoc_ty, path) {
-                        Some(res) => res?,
-                        None => assoc_ty,
-                    }));
+                    return apply_assoc(assoc_ty);
                 }
 
                 // Associated function on a specific trait instance
@@ -1621,29 +1646,7 @@ fn resolve_segment<'db>(
             };
 
             if let Some(assoc_ty) = impl_self_assoc {
-                if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path) {
-                    return Ok(PathRes::Ty(res?));
-                }
-                let seg_args = lower_generic_arg_list(
-                    db,
-                    path.generic_args(db),
-                    scope,
-                    assumptions,
-                    lowering_cx,
-                );
-                let assoc_ty = TyId::foldl(db, assoc_ty, &seg_args);
-                if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
-                    assoc_ty.data(db)
-                {
-                    return Err(PathResError::new(
-                        PathResErrorKind::ArgNumMismatch {
-                            expected: *expected,
-                            given: *given,
-                        },
-                        path,
-                    ));
-                }
-                return Ok(PathRes::Ty(assoc_ty));
+                return apply_assoc(assoc_ty);
             }
 
             // Find raw associated types, then dedup by normalized result here.
