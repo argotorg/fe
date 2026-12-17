@@ -40,8 +40,8 @@ use crate::{
     },
     core::semantic::storage_slot_span,
     hir_def::{
-        ArithBinOp, Body, CallArg, CallableDef, Cond, CondId, Expr, ExprId, Field as HirField,
-        LitKind, MatchArm, Partial, Pat, PatId, PathId, Stmt, StmtId,
+        ArithBinOp, BlockKind, Body, CallArg, CallableDef, Cond, CondId, Expr, ExprId,
+        Field as HirField, LitKind, MatchArm, Partial, Pat, PatId, PathId, Stmt, StmtId,
         expr::{BinOp, LogicalBinOp, UnOp},
         params::FuncParamMode,
     },
@@ -1030,7 +1030,9 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             }
             // The block's bindings belong to the enclosing scope: the access
             // it evaluates to may view them, so they live as long as it may.
-            Partial::Present(Expr::Block(stmts, _)) => {
+            Partial::Present(Expr::Block(stmts, kind)) => {
+                let start = (*kind == BlockKind::Unsafe && !self.is_terminated(self.current))
+                    .then(|| (self.current, self.blocks[self.current.index()].stmts.len()));
                 let (tail, head) = stmts.split_last().expect("an access block has a tail");
                 for stmt in head {
                     self.lower_stmt(*stmt);
@@ -1038,7 +1040,11 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 let Partial::Present(Stmt::Expr(tail)) = tail.data(self.db, self.body) else {
                     panic!("an access block ends in an expression")
                 };
-                self.lower_access(*tail)
+                let value = self.lower_access(*tail);
+                if let Some((start_block, start_stmts)) = start {
+                    self.ensure_unsafe_block_marker(expr, start_block, start_stmts);
+                }
+                value
             }
             // `mut d.at()` with an opaque result is the call at that mode.
             Partial::Present(Expr::Un(inner, UnOp::Mut | UnOp::MaybeMut | UnOp::Ref))
@@ -1687,7 +1693,7 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 }
                 self.unit_value()
             }
-            Expr::Block(stmts, _) => self.lower_block_expr(expr, stmts),
+            Expr::Block(stmts, kind) => self.lower_block_expr(expr, stmts, *kind),
             Expr::If(cond, then_expr, else_expr) => {
                 self.lower_if_expr(expr, *cond, *then_expr, *else_expr)
             }
@@ -2864,14 +2870,59 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
     /// A block's scope holds its bindings and its tail's temporaries; its
     /// value passes to the enclosing scope. A yield site whose tail does not
     /// yield, a block ending in a statement, yields `()` within its scope.
-    fn lower_block_expr(&mut self, expr: ExprId, stmts: &[StmtId]) -> SValueId {
+    fn lower_block_expr(&mut self, expr: ExprId, stmts: &[StmtId], kind: BlockKind) -> SValueId {
         self.push_drop_scope(true);
+        let start = (kind == BlockKind::Unsafe && !self.is_terminated(self.current))
+            .then(|| (self.current, self.blocks[self.current.index()].stmts.len()));
         let value = self.lower_block_stmts(expr, stmts);
+        if let Some((start_block, start_stmts)) = start {
+            self.ensure_unsafe_block_marker(expr, start_block, start_stmts);
+        }
         if self.typed_body.yield_shape(expr).is_some() && !self.is_terminated(self.current) {
             self.yield_unit(expr);
         }
         self.pop_drop_scope(Some(value));
         value
+    }
+
+    /// Ensures entering an `unsafe` block executes at least one statement or
+    /// terminator attributed inside the block, even when lowering its
+    /// contents reuses an existing local or emits only synthetic transitions.
+    fn ensure_unsafe_block_marker(
+        &mut self,
+        block: ExprId,
+        start_block: SBlockId,
+        start_stmts: usize,
+    ) {
+        let entry = &self.blocks[start_block.index()];
+        let recorded = entry.stmts[start_stmts..]
+            .iter()
+            .any(|stmt| matches!(stmt.origin, SemOrigin::Expr(_) | SemOrigin::Stmt(_)))
+            || entry
+                .terminator
+                .as_ref()
+                .is_some_and(|term| matches!(term.origin, SemOrigin::Expr(_) | SemOrigin::Stmt(_)));
+        if recorded {
+            return;
+        }
+        if self.current == start_block && entry.terminator.is_none() {
+            let _ = self.block_unit_value(block);
+            return;
+        }
+        let dst = self.alloc_temp(TyId::unit(self.db));
+        let id = SStmtId::from_u32(self.next_stmt_id);
+        self.next_stmt_id = self
+            .next_stmt_id
+            .checked_add(1)
+            .expect("semantic statement id overflow");
+        self.blocks[start_block.index()].stmts.push(SStmt {
+            id,
+            origin: SemOrigin::Expr(block),
+            kind: SStmtKind::Assign {
+                dst,
+                expr: SExpr::Const(SConst::from_trusted_source(self.db, unit_const(self.db))),
+            },
+        });
     }
 
     /// The `()` that a block yields when it ends without a value is made at the

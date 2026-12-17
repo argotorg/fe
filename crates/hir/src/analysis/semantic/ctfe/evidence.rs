@@ -485,10 +485,19 @@ pub(crate) mod oracle {
         static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
-    /// Whether evidence is being recorded: on while the checked package is
-    /// checked, off while the diagnostics of its dependencies run afterwards,
-    /// so that a recorded evaluation is one the package's own check caused.
+    /// Switches evidence recording. Enabling recording begins a fresh check
+    /// scope for one workspace member, clearing prior member records so
+    /// evidence from one member is never judged against another member's
+    /// trust set. Disabling it keeps dependency diagnostics out of the
+    /// recorded set.
     pub(crate) fn set_recording(on: bool) {
+        if on {
+            PRODUCED.with(|produced| produced.borrow_mut().clear());
+            DENIED.with(|denied| denied.borrow_mut().clear());
+            ESCAPES.with(|escapes| escapes.borrow_mut().clear());
+            SEEN.with(|seen| seen.borrow_mut().clear());
+            TAKEN.with(|taken| taken.borrow_mut().clear());
+        }
         RECORDING.with(|recording| recording.set(on));
     }
 
@@ -499,12 +508,14 @@ pub(crate) mod oracle {
     thread_local! {
         static PRODUCED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
         static DENIED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+        static SEEN: RefCell<FxHashSet<(String, Vec<String>)>> =
+            RefCell::new(FxHashSet::default());
+        static TAKEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
     }
 
-    /// Notes that a check denied the package at `url`. The record lasts for the
-    /// thread, like `PRODUCED`, so a package denied for one checked package is
-    /// not reported as unjudged for another: the check is exact for one checked
-    /// package, and in a workspace it reports only what no member denied.
+    /// Notes that the current checked package denied the package at `url`.
+    /// Records are scoped to one checked package and cleared when the next
+    /// workspace member begins.
     pub(crate) fn record_denied(url: String) {
         DENIED.with(|denied| {
             denied.borrow_mut().insert(url);
@@ -541,13 +552,6 @@ pub(crate) mod oracle {
     ) {
         if !recording() {
             return;
-        }
-        thread_local! {
-            static SEEN: RefCell<FxHashSet<(String, Vec<String>)>> =
-                RefCell::new(FxHashSet::default());
-        }
-        thread_local! {
-            static TAKEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
         }
         // A site with the same packages is looked at once: the chain above it is
         // the point, and a different package at the same site is looked at again.

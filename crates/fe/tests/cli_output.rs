@@ -8518,6 +8518,153 @@ fn test_cli_check_denies_both_reads_of_same_external_constant_in_one_function() 
     }
 }
 
+#[test]
+fn test_cli_check_judges_unsafe_block_reusing_local_only_when_taken() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "pub const fn pass(_ flag: bool, _ x: usize) -> usize {\n\
+             if flag {\n\
+                 (unsafe { x }) + 1\n\
+             } else {\n\
+                 x + 1\n\
+             }\n\
+         }\n\
+         pub const fn pass_match(_ flag: bool, _ x: usize) -> usize {\n\
+             if flag {\n\
+                 (unsafe { match x { _ => x } }) + 1\n\
+             } else {\n\
+                 x + 1\n\
+             }\n\
+         }\n",
+    );
+    let cases = [
+        (
+            "pass_taken_denied",
+            false,
+            "pub const V: usize = u::pass(true, 4)\n",
+            true,
+        ),
+        (
+            "pass_taken_allowed",
+            true,
+            "pub const V: usize = u::pass(true, 4)\n",
+            false,
+        ),
+        (
+            "pass_untaken_denied",
+            false,
+            "pub const V: usize = u::pass(false, 4)\n",
+            false,
+        ),
+        (
+            "pass_match_taken_denied",
+            false,
+            "pub const V: usize = u::pass_match(true, 4)\n",
+            true,
+        ),
+        (
+            "pass_match_untaken_denied",
+            false,
+            "pub const V: usize = u::pass_match(false, 4)\n",
+            false,
+        ),
+    ];
+    for (dir, granted, src, expect_denial) in cases {
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\nu = {{ path = \"../u\"{allow} }}\n"
+            ),
+        );
+        write_file(
+            &format!("{dir}/src/lib.fe"),
+            &format!("{src}pub fn f() -> usize {{ V }}\n"),
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(dir), 90)
+            .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+        if expect_denial {
+            assert_ne!(rc, 0, "{dir}: expected trust denial:\n{out}");
+            assert!(
+                out.contains("error[16-0015]") && out.contains("unsafe code in `u`"),
+                "{dir}: expected error[16-0015] naming `u`:\n{out}"
+            );
+        } else {
+            assert_eq!(rc, 0, "{dir}: expected acceptance:\n{out}");
+            assert!(
+                !out.contains("error[16-0015]"),
+                "{dir}: unexpected denial:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_cli_trust_oracle_isolates_workspace_members() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "ws/fe.toml",
+        "[workspace]\nmembers = [\"member_a\", \"member_b\", \"member_c\"]\n",
+    );
+    write_file(
+        "ws/member_a/fe.toml",
+        "[ingot]\nname = \"member_a\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nu = { path = \"../../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "ws/member_a/src/lib.fe",
+        "pub const K: usize = u::peek()\npub fn f() -> usize { K }\n",
+    );
+    write_file(
+        "ws/member_b/fe.toml",
+        "[ingot]\nname = \"member_b\"\nversion = \"0.1.0\"\n",
+    );
+    write_file("ws/member_b/src/lib.fe", "pub fn g() -> usize { 1 }\n");
+    write_file(
+        "ws/member_c/fe.toml",
+        "[ingot]\nname = \"member_c\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nu = { path = \"../../u\" }\n",
+    );
+    write_file("ws/member_c/src/lib.fe", "pub fn h() -> usize { 2 }\n");
+    let (out, rc) =
+        run_fe_check_bounded_with_env(&root.join("ws"), 90, &[("FE_TRUST_ORACLE", "1")])
+            .unwrap_or_else(|| panic!("workspace checking did not finish within 90 s"));
+    assert_eq!(rc, 0, "workspace check failed:\n{out}");
+    assert!(
+        trust_oracle_packages(&out).is_empty(),
+        "unexpected oracle packages:\n{out}"
+    );
+    assert!(
+        !out.contains("trust-oracle:"),
+        "unexpected trust-oracle output:\n{out}"
+    );
+}
+
 /// Reading the checked package's own closed associated constant relies on the
 /// `unsafe impl` that selecting the implementation uses, though the constant's
 /// own body is judged where it is declared. The same reliance is refused when
