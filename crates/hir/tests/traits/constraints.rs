@@ -492,3 +492,32 @@ fn probe() {
     let (top_mod, _) = db.top_mod(file);
     db.assert_no_diags(top_mod);
 }
+
+#[test]
+fn qualified_application_checks_arguments() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "qualified_application_errors.fe".into(),
+        r#"
+trait Transform {
+    type Out: * -> *
+    type Scalar
+}
+fn over<S: Transform>(_ x: own <S as Transform>::Out<u32, u8>) {}
+fn wrong<S: Transform>(_ x: own <S as Transform>::Out<4>) {}
+fn named<S: Transform>(_ x: own <S as Transform>::Out<Item = u8>) {}
+fn extra<S: Transform>(_ x: own <S as Transform>::Scalar<u32>) {}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert_eq!(diags.len(), 4, "{diags:#?}");
+    for expected in [
+        "expected a normal type",
+        "an associated type binding names a trait's associated type",
+        "incorrect number of generic arguments for `Out`; expected 1, given 2",
+        "incorrect number of generic arguments for `Scalar`; expected 0, given 1",
+    ] {
+        assert!(diags.iter().any(|d| d.message == expected), "{diags:#?}");
+    }
+}
