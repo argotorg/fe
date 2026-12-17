@@ -74,16 +74,32 @@ generic function is still checked at its declaration; conditions that mention
 parameters become obligations of the callers.
 
 A concrete condition is evaluated with ordinary compile-time evaluation and its
-limits. A generic caller discharges a condition only by stating the same
-condition itself: after substituting the call's arguments, the two resolved,
-typed expressions must be identical. Parameter names do not matter; declaration
-identities, parameter positions and operations do, including whether an
-operation's arithmetic is checked or wrapping. Forwarded
-expressions may use literals, const paths, unary and binary operations, casts
-and calls to const functions. This is exact forwarding, not implication:
-`N > 1` does not establish `N > 0`. Blocks and control flow can be evaluated
-with concrete arguments but cannot be forwarded. A requirement cannot
-establish itself.
+limits. A generic caller can forward an identical resolved, typed expression
+after substituting the call's arguments. Parameter names do not matter.
+Declaration identities, parameter positions and operations do, including
+whether arithmetic is checked or wrapping. Forwarded expressions may use
+literals, const paths, unary and binary operations, casts and calls to const
+functions. Blocks and control flow can be evaluated with concrete arguments
+but cannot be forwarded. A requirement cannot establish itself.
+
+Built-in equality between simple `usize` paths also supports symmetry and
+transitivity. Each path must resolve to a const parameter or a trait
+associated constant. Each link must be a condition available to the caller.
+
+```fe
+fn same<const A: usize, const B: usize>() where A == B {}
+
+fn use_chain<const A: usize, const B: usize, const C: usize>()
+    where A == B, C == B {
+    same<A, C>()
+}
+```
+
+For a transform, `S::Out::SIZE == S::SIZE` and `S::SIZE == N` establish
+`S::Out::SIZE == N`. The constructors can still be different. This rule
+does not apply to overloaded comparisons, arithmetic or casts. Other
+conditions still require an exact match. For example, `N > 1` does not
+establish `N > 0`.
 
 Anonymous constants in an ordinary function's signature or body can forward
 that function's conditions. A predicate cannot use any of the function's
@@ -114,8 +130,8 @@ logic, and no backend has its own evaluator for them.
 
 A generic struct can state conditions. Every concrete use must satisfy them,
 including construction, unused type annotations, defaults, aliases, fields and
-trait arguments. A generic use needs an exactly matching condition after
-substitution, as with generic function calls.
+trait arguments. Generic uses follow the same forwarding rules as generic
+function calls after substitution.
 
 ```fe
 struct Bounded<const N: usize> where N > 0 { value: u256 }

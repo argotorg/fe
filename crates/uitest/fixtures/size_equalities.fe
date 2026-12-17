@@ -1,0 +1,18 @@
+trait Shape where Self: * -> * {
+    const SIZE: usize
+}
+trait Transform: Shape where Self: * -> * {
+    type Out: * -> * + Shape
+}
+fn expect<S: * -> * + Shape, const N: usize>() where S::SIZE == N {}
+fn consume<S: * -> * + Transform, const N: usize>()
+    where S::SIZE == N, S::Out::SIZE == S::SIZE {
+    expect<S::Out, N>()
+}
+
+fn same<const A: usize, const B: usize>() where A == B {}
+fn chain<const A: usize, const B: usize, const C: usize, const D: usize>()
+    where D == C, B == C, B == A {
+    same<A, D>()
+    same<C, B>()
+}

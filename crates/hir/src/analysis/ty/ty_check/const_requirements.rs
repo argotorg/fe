@@ -22,7 +22,9 @@ use crate::analysis::ty::{
     ty_error::{check_written_ty, has_non_visibility_written_ty_error},
     ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
 };
-use crate::hir_def::{GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId};
+use crate::hir_def::{
+    CompBinOp, GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId,
+};
 use crate::semantic::{constraints_for, param_env};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,66 @@ enum PredicateTerm<'db> {
     Unary(UnOp, Box<PredicateKey<'db>>),
     Cast(Box<PredicateKey<'db>>),
     Call(Vec<PredicateKey<'db>>),
+}
+
+/// Only primitive size equalities on resolved paths can compose. In
+/// particular, a user-defined equality need not be transitive.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SizePath<'db> {
+    Param(TyId<'db>),
+    Associated(TraitInstId<'db>, crate::hir_def::IdentId<'db>),
+}
+
+impl<'db> PredicateKey<'db> {
+    fn size_path(&self, db: &'db dyn HirAnalysisDb) -> Option<SizePath<'db>> {
+        if self.ty != TyId::usize(db) || self.operation.is_some() || self.builtin.is_some() {
+            return None;
+        }
+        match self.term {
+            PredicateTerm::TypeConst(ty) => {
+                let TyData::ConstTy(id) = ty.data(db) else {
+                    return None;
+                };
+                matches!(id.data(db), ConstTyData::TyParam(..)).then_some(SizePath::Param(ty))
+            }
+            PredicateTerm::TraitConst(inst, name) => Some(SizePath::Associated(inst, name)),
+            _ => None,
+        }
+    }
+
+    fn size_equality(&self, db: &'db dyn HirAnalysisDb) -> Option<(SizePath<'db>, SizePath<'db>)> {
+        let PredicateTerm::Binary(BinOp::Comp(CompBinOp::Eq), left, right) = &self.term else {
+            return None;
+        };
+        if self.operation.is_some()
+            || self.builtin != Some(BuiltinOp::Binary(BinaryOp::Comp(CompBinOp::Eq)))
+        {
+            return None;
+        }
+        Some((left.size_path(db)?, right.size_path(db)?))
+    }
+}
+
+/// Search only the caller's established equalities. Even reflexive
+/// goals require evidence, since an associated constant can fail to evaluate.
+fn sizes_connected<'db>(
+    edges: &FxHashMap<SizePath<'db>, Vec<SizePath<'db>>>,
+    start: SizePath<'db>,
+    end: SizePath<'db>,
+) -> bool {
+    let mut pending = vec![start];
+    let mut seen = FxHashSet::default();
+    while let Some(path) = pending.pop() {
+        if seen.insert(path)
+            && let Some(neighbors) = edges.get(&path)
+        {
+            if neighbors.contains(&end) {
+                return true;
+            }
+            pending.extend(neighbors.iter().copied());
+        }
+    }
+    false
 }
 
 // A declaration's full parameter schema also resolves the parameters that
@@ -1641,6 +1703,8 @@ fn discharge_requirement<'db>(
             let Ok(premises) = caller_premises(db, caller) else {
                 return not_instantiable;
             };
+            let size_goal = key.size_equality(db);
+            let mut edges = FxHashMap::<_, Vec<_>>::default();
             for (premise, premise_subst) in premises {
                 let Some(premise_typed) = check_predicate_formation(db, premise).well_formed()
                 else {
@@ -1653,6 +1717,17 @@ fn discharge_requirement<'db>(
                 if premise_key.as_ref() == Some(key) {
                     return Discharge::Holds;
                 }
+                if size_goal.is_some()
+                    && let Some((a, b)) = premise_key.and_then(|p| p.size_equality(db))
+                {
+                    edges.entry(a).or_default().push(b);
+                    edges.entry(b).or_default().push(a);
+                }
+            }
+            if let Some((a, b)) = size_goal
+                && sizes_connected(&edges, a, b)
+            {
+                return Discharge::Holds;
             }
         }
         return Discharge::Fails(if key.is_some() {
