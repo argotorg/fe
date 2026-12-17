@@ -17,6 +17,7 @@ pub contract Reader {
     recv Checks {
         Verify { signature: ref sig, ref key, message, tag } -> u256 {
             let part = sig.slice(offset: 1, len: 1)
+            assert!(part.start() == sig.start() + 1)
             tag + first(key) + first(part) + message.len() as u256
         }
         Echo { ref data } -> Bytes { data.to_owned() }

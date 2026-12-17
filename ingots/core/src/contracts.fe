@@ -84,13 +84,24 @@ pub fn runtime_view<A: Abi, I: ByteInput, T: super::abi::DecodeView<A, I>>(_ inp
     let head = base + offset
     let len = input.len()
     let pos = if T::IS_DYNAMIC {
-        let tail = super::abi::checked_tail<A>(base, input.word_at(head))
-        super::abi::checked_frame_end<A>(tail, T::HEAD_SIZE, len)
-        tail
+        checked_view_tail<A>(base, input.word_at(head), T::HEAD_SIZE, len)
     } else {
         head
     }
     T::decode_view_from_prechecked_head(input, pos, len)
+}
+
+// Reserve room for the tail head before adding the relative offset.
+// View decoding combines the last two checks into one branch. If the
+// subtraction wraps, end > input_len already rejects the offset.
+#[arithmetic(unchecked)]
+#[inline(always)]
+fn checked_view_tail<A: Abi>(_ base: u256, _ rel: u256, _ head_size: u256, _ input_len: u256) -> u256 {
+    let end = base + head_size
+    if end < base || ((end > input_len) | (rel > input_len - end)) {
+        A::decode_error()
+    }
+    base + rel
 }
 
 /// Target configuration used by compiler-generated contract entrypoints.
