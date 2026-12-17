@@ -398,6 +398,6 @@ fn size_equalities_compose_only_through_shared_paths() {
     );
     assert_eq!(
         errors,
-        ["error[8-0093]: const requirement is not satisfied"; 4]
+        ["error[8-0093]: const requirement is not satisfied"; 5]
     );
 }

@@ -1703,35 +1703,43 @@ fn discharge_requirement<'db>(
         let Ok(key) = predicate_key(db, predicate, typed, &subst) else {
             return not_instantiable;
         };
-        if let (Some(key), Some(caller)) = (&key, caller) {
-            let Ok(premises) = caller_premises(db, caller) else {
-                return not_instantiable;
-            };
+        if let Some(key) = &key {
             let size_goal = key.size_equality(db);
-            let mut edges = FxHashMap::<_, Vec<_>>::default();
-            for (premise, premise_subst) in premises {
-                let Some(premise_typed) = check_predicate_formation(db, premise).well_formed()
-                else {
-                    continue;
-                };
-                let Ok(premise_key) = predicate_key(db, premise, premise_typed, &premise_subst)
-                else {
-                    return not_instantiable;
-                };
-                if premise_key.as_ref() == Some(key) {
-                    return Discharge::Holds;
-                }
-                if size_goal.is_some()
-                    && let Some((a, b)) = premise_key.and_then(|p| p.size_equality(db))
-                {
-                    edges.entry(a).or_default().push(b);
-                    edges.entry(b).or_default().push(a);
-                }
-            }
             if let Some((a, b)) = size_goal
-                && sizes_connected(&edges, a, b)
+                && a == b
+                && matches!(a, SizePath::Param(_))
             {
                 return Discharge::Holds;
+            }
+            if let Some(caller) = caller {
+                let Ok(premises) = caller_premises(db, caller) else {
+                    return not_instantiable;
+                };
+                let mut edges = FxHashMap::<_, Vec<_>>::default();
+                for (premise, premise_subst) in premises {
+                    let Some(premise_typed) = check_predicate_formation(db, premise).well_formed()
+                    else {
+                        continue;
+                    };
+                    let Ok(premise_key) = predicate_key(db, premise, premise_typed, &premise_subst)
+                    else {
+                        return not_instantiable;
+                    };
+                    if premise_key.as_ref() == Some(key) {
+                        return Discharge::Holds;
+                    }
+                    if size_goal.is_some()
+                        && let Some((a, b)) = premise_key.and_then(|p| p.size_equality(db))
+                    {
+                        edges.entry(a).or_default().push(b);
+                        edges.entry(b).or_default().push(a);
+                    }
+                }
+                if let Some((a, b)) = size_goal
+                    && sizes_connected(&edges, a, b)
+                {
+                    return Discharge::Holds;
+                }
             }
         }
         return Discharge::Fails(if key.is_some() {

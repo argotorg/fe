@@ -19,3 +19,8 @@ fn unrelated_substitution<S: Shape, T: Shape, const X: usize, const Y: usize>()
     where S::SIZE == X, T::SIZE == Y {
     require_size<T, Y, X>()
 }
+
+const fn valid_same_assoc<S: Shape>() -> bool where S::SIZE == S::SIZE {
+    true
+}
+fn assoc_identity_in_where<T: Shape>() where valid_same_assoc<T>() {}

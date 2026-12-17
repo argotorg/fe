@@ -30,3 +30,8 @@ fn swapped<S: * -> * + Shape, T: * -> * + Shape, const X: usize, const Y: usize>
     where S::SIZE == X, T::SIZE == Y, X == Y {
     expect<T, X>()
 }
+
+const fn valid_same<const A: usize, const B: usize>() -> bool where A == B {
+    true
+}
+fn identity_in_where<const M: usize>() where valid_same<M, M>() {}
