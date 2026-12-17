@@ -84,7 +84,7 @@ but cannot be forwarded. A requirement cannot establish itself.
 
 Built-in equality between simple `usize` paths also supports symmetry and
 transitivity. Each path must resolve to a const parameter or a trait
-associated constant. Each link must be a condition available to the caller.
+associated constant. A const parameter equals itself. Every other link must be a condition available to the caller.
 
 ```fe
 fn same<const A: usize, const B: usize>() where A == B {}

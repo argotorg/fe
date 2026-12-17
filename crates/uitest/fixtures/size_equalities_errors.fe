@@ -13,3 +13,9 @@ fn disconnected<const A: usize, const B: usize, const C: usize>() where A == B, 
 fn false_at_use() {
     same<2, 3>()
 }
+
+fn require_size<S: Shape, const A: usize, const B: usize>() where S::SIZE == A, A == B {}
+fn unrelated_substitution<S: Shape, T: Shape, const X: usize, const Y: usize>()
+    where S::SIZE == X, T::SIZE == Y {
+    require_size<T, Y, X>()
+}

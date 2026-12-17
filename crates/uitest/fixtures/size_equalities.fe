@@ -16,3 +16,17 @@ fn chain<const A: usize, const B: usize, const C: usize, const D: usize>()
     same<A, D>()
     same<C, B>()
 }
+
+fn identity<const M: usize>() {
+    same<M, M>()
+}
+
+fn relay<A: * -> * + Transform, B: * -> * + Transform, const M: usize>()
+    where A::SIZE == B::SIZE, B::SIZE == M, A::Out::SIZE == A::SIZE {
+    consume<A, M>()
+}
+
+fn swapped<S: * -> * + Shape, T: * -> * + Shape, const X: usize, const Y: usize>()
+    where S::SIZE == X, T::SIZE == Y, X == Y {
+    expect<T, X>()
+}

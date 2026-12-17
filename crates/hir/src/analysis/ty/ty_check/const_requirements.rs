@@ -92,13 +92,17 @@ impl<'db> PredicateKey<'db> {
     }
 }
 
-/// Search only the caller's established equalities. Even reflexive
-/// goals require evidence, since an associated constant can fail to evaluate.
+/// Search only the caller's established equalities. A const parameter
+/// already denotes a value. An associated constant can fail to evaluate,
+/// so even a reflexive goal on that path needs evidence.
 fn sizes_connected<'db>(
     edges: &FxHashMap<SizePath<'db>, Vec<SizePath<'db>>>,
     start: SizePath<'db>,
     end: SizePath<'db>,
 ) -> bool {
+    if start == end && matches!(start, SizePath::Param(_)) {
+        return true;
+    }
     let mut pending = vec![start];
     let mut seen = FxHashSet::default();
     while let Some(path) = pending.pop() {
