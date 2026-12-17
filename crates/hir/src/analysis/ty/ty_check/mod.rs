@@ -1834,6 +1834,7 @@ impl<'db> TyChecker<'db> {
             let ty = ty.fold_with(self.db, &mut self.table);
             let ty = self.normalize_ty(ty);
             if !ty.has_var(self.db) && !ty.has_invalid(self.db) && !self.ty_is_copy(ty) {
+                self.env.reject_expr_for_lowering(expr);
                 self.push_diag(BodyDiag::AccessCapture {
                     primary: expr.span(self.body()).into(),
                     name: binding.binding_name(&self.env),

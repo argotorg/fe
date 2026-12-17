@@ -4652,9 +4652,11 @@ impl<'db> TyChecker<'db> {
                     // A value of an opaque shape is only passed on, never
                     // copied into a closure.
                     if let Some(Shape::Opaque(shape)) = self.env.param_product(&binding) {
+                        let shape = *shape;
+                        self.env.reject_expr_for_lowering(expr);
                         self.push_diag(BodyDiag::OpaqueShapeBound {
                             primary: path_expr_span.clone().into(),
-                            shape: *shape,
+                            shape,
                         });
                     }
                     // A known product's accesses are captured as any access
@@ -4667,6 +4669,7 @@ impl<'db> TyChecker<'db> {
                     if is_access && ty.has_var(self.db) {
                         self.env.record_access_capture(expr, binding, ty);
                     } else if is_access && !self.ty_is_copy(ty) {
+                        self.env.reject_expr_for_lowering(expr);
                         self.push_diag(BodyDiag::AccessCapture {
                             primary: path_expr_span.into(),
                             name: binding.binding_name(&self.env),
