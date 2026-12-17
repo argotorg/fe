@@ -1613,6 +1613,7 @@ fn typed_body_for_bodyless_func<'db>(
         operator_assigns: FxHashSet::default(),
         matched_places: FxHashSet::default(),
         inspected_places: FxHashSet::default(),
+        rejected_effect_calls: FxHashSet::default(),
         covered_providers: FxHashSet::default(),
         const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
@@ -5067,6 +5068,8 @@ mod typed_body_tables {
         pub(super) matched_places: FxHashSet<ExprId>,
         /// The matched places whose patterns have no `ref` or `mut` binding.
         pub(super) inspected_places: FxHashSet<ExprId>,
+        /// Calls that could not supply all of the callee's effects.
+        pub(super) rejected_effect_calls: FxHashSet<env::PendingEffectsTarget>,
         /// `with` values whose resources the function's own authority covers.
         pub(super) covered_providers: FxHashSet<ExprId>,
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
@@ -5728,6 +5731,13 @@ impl<'db> TypedBody<'db> {
         expr: ExprId,
         expr_data: &Expr<'db>,
     ) -> Option<SmirLoweringIssue> {
+        if self
+            .tables
+            .rejected_effect_calls
+            .contains(&env::PendingEffectsTarget::Call(expr))
+        {
+            return Some(SmirLoweringIssue::InvalidExpr(expr));
+        }
         let expr_ty = self.expr_ty(db, expr);
         let missing_plan = || {
             Some(if expr_ty.has_invalid(db) || expr_ty.has_var(db) {
@@ -5813,6 +5823,13 @@ impl<'db> TypedBody<'db> {
         stmt: StmtId,
         stmt_data: &Stmt<'db>,
     ) -> Option<SmirLoweringIssue> {
+        if self
+            .tables
+            .rejected_effect_calls
+            .contains(&env::PendingEffectsTarget::Loop(stmt))
+        {
+            return Some(SmirLoweringIssue::InvalidStmt(stmt));
+        }
         match stmt_data {
             Stmt::For(pat, expr, ..) if self.for_loop_plan(stmt).is_none() => {
                 let iterable_ty = self.expr_ty(db, *expr);
@@ -7594,6 +7611,7 @@ impl<'db> TypedBody<'db> {
             operator_assigns: FxHashSet::default(),
             matched_places: FxHashSet::default(),
             inspected_places: FxHashSet::default(),
+            rejected_effect_calls: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),

@@ -237,6 +237,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// The compound assignments that assign their operator method's result
     /// (`x = x.wrapping_add(y)`) rather than call an `*Assign` method.
     operator_assigns: FxHashSet<ExprId>,
+    rejected_effect_calls: FxHashSet<PendingEffectsTarget>,
     covered_providers: FxHashSet<ExprId>,
     /// The part of a projection's return shape each yield site grants.
     yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
@@ -375,6 +376,7 @@ impl<'db> TyCheckEnv<'db> {
             value_calls: FxHashSet::default(),
             builtin_ops: FxHashMap::default(),
             operator_assigns: FxHashSet::default(),
+            rejected_effect_calls: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
@@ -1108,6 +1110,10 @@ impl<'db> TyCheckEnv<'db> {
         &self.effect_env
     }
 
+    pub(super) fn reject_effect_call(&mut self, call: PendingEffectsTarget) {
+        self.rejected_effect_calls.insert(call);
+    }
+
     pub(super) fn call_effect_args_mut(
         &mut self,
         call_expr: ExprId,
@@ -1804,6 +1810,7 @@ impl<'db> TyCheckEnv<'db> {
             operator_assigns: self.operator_assigns,
             matched_places: self.matched_places,
             inspected_places: self.inspected_places,
+            rejected_effect_calls: self.rejected_effect_calls,
             covered_providers: self.covered_providers,
             const_refs: self.const_refs,
             value_path_refs: self.value_path_refs,
@@ -2728,7 +2735,7 @@ pub(super) struct PendingEffects<'db> {
     pub site: CallSite<'db>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PendingEffectsTarget {
     Call(ExprId),
     Loop(StmtId),

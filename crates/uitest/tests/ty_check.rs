@@ -257,7 +257,6 @@ mod wasm {
         db.run_on_top_mod(top_mod);
     }
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn effect_blanket_provider() {
@@ -283,5 +282,33 @@ fn effect_blanket_provider() {
             "error[8-0036]: missing effect `Access<H>` required by `read`",
             "error[8-0075]: keyed effect binding `Access<u32>` requires `bool` to implement `Access<u32>`",
         ]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn partial_providers_report_the_missing_effect_before_const_evaluation() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/partial_providers.fe");
+    let source = include_str!("../fixtures/partial_providers.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["error[8-0036]: missing effect `Left` required by `total`"]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn partial_providers_on_loop_steps_report_missing_effects() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/partial_loop_providers.fe"
+    );
+    let source = include_str!("../fixtures/partial_loop_providers.fe");
+    let errors = error_headlines(&mut DriverDataBase::default(), path, source);
+    assert_eq!(
+        errors,
+        ["start", "has", "next", "at"]
+            .map(|step| format!("error[8-0036]: missing effect `Left` required by `{step}`"))
     );
 }
