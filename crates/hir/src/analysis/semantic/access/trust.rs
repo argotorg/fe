@@ -755,6 +755,37 @@ pub(super) fn declaration_judged<'db>(
         _ => Vec::new(),
     };
     let predicates = where_predicate_bodies(db, item);
+    let judges_types = declaration_judges_written_types(item);
+    let mut written_consts = Vec::new();
+    let mut header_const_args = EvidenceBuilder::default();
+    if judges_types {
+        for written in written_type_consts(db, item) {
+            let evidence = subtract_local_source(
+                db,
+                item,
+                written.source,
+                written_const_evidence(db, &written),
+            );
+            let span = match written.argument {
+                Some(body) => {
+                    if written.judgment_site.is_none() {
+                        header_const_args.union(db, evidence);
+                    }
+                    SemanticDiagnosticSpan::ConstArgument {
+                        item,
+                        site: written.judgment_site,
+                        body,
+                    }
+                }
+                None => written.judgment_site.map_or(
+                    SemanticDiagnosticSpan::Item(item),
+                    SemanticDiagnosticSpan::Written,
+                ),
+            };
+            written_consts.push((span, evidence));
+        }
+    }
+    let item_const_arg_evidence = header_const_args.finish(db);
     for evaluation in declaration_const_evaluations(db, item) {
         // A closed predicate is evaluated here and also judged as written
         // below. Both routes report the same author at the same predicate.
@@ -763,7 +794,13 @@ pub(super) fn declaration_judged<'db>(
         } else {
             SemanticDiagnosticSpan::Item(item)
         };
-        found.push((place, declaration_evaluation_evidence(db, evaluation)));
+        let mut evidence = declaration_evaluation_evidence(db, evaluation);
+        if matches!(place, SemanticDiagnosticSpan::Item(_)) && !item_const_arg_evidence.is_empty() {
+            evidence = evidence.without_authors(db, item_const_arg_evidence);
+        }
+        if !evidence.is_empty() {
+            found.push((place, evidence));
+        }
     }
     // A condition of the `where` clause that depends on a parameter is checked
     // where the declaration is used, and what it writes is judged here.
@@ -851,7 +888,6 @@ pub(super) fn declaration_judged<'db>(
     if let Some(evidence) = msg_variant_item_abi_evidence(db, item) {
         found.push((SemanticDiagnosticSpan::Item(item), evidence));
     }
-    let judges_types = declaration_judges_written_types(item);
     if judges_types || matches!(item, ItemKind::Func(_)) {
         // A written goal alone never reads an associated type. Follow
         // precisely the named members of projections, with a fresh visited
@@ -872,28 +908,7 @@ pub(super) fn declaration_judged<'db>(
             SemanticDiagnosticSpan::Item(item),
             written_proofs_evidence(db, item),
         ));
-        for written in written_type_consts(db, item) {
-            let evidence = subtract_local_source(
-                db,
-                item,
-                written.source,
-                written_const_evidence(db, &written),
-            );
-            found.push((
-                match written.argument {
-                    Some(body) => SemanticDiagnosticSpan::ConstArgument {
-                        item,
-                        site: written.judgment_site,
-                        body,
-                    },
-                    None => written.judgment_site.map_or(
-                        SemanticDiagnosticSpan::Item(item),
-                        SemanticDiagnosticSpan::Written,
-                    ),
-                },
-                evidence,
-            ));
-        }
+        found.extend(written_consts);
     }
     found
 }
