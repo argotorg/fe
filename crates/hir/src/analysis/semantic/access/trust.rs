@@ -30,7 +30,7 @@ use url::Url;
 
 use crate::analysis::ty::trait_resolution::candidates::CandidateOrigin;
 use crate::hir_def::HirIngot;
-use crate::semantic::{adt_grows, param_env};
+use crate::semantic::{adt_field_graph_grows, adt_grows, param_env};
 use crate::{
     analysis::{
         HirAnalysisDb,
@@ -2231,12 +2231,6 @@ pub(super) fn collect_concrete_adts<'db>(
     seen: &mut FxHashSet<TyId<'db>>,
     found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
 ) {
-    // `growing_cycles_from` ignores zero-length and symbolic arrays, so an
-    // illegal recursive type like `struct Grow<T> { next: [Grow<(T, T)>; 0] }`
-    // is not marked `adt_grows`. Cap repeated appearances of the same ADT on an
-    // active field-expansion path so trust collection always terminates.
-    const MAX_REPEATED_ADT_ANCESTORS: usize = 4;
-
     struct Collector<'a, 'db> {
         db: &'db dyn HirAnalysisDb,
         include_abstract: bool,
@@ -2275,11 +2269,10 @@ pub(super) fn collect_concrete_adts<'db>(
     ) {
         found.push((adt, ty));
         // A growing type, rejected where it is defined, reaches a new type
-        // through each field, so its fields are never searched. Recursive
-        // cycles skipped by `adt_grows` remain bounded by active ancestor depth.
-        if adt_grows(db, adt)
-            || ancestors.iter().filter(|&&prev| prev == adt).count() >= MAX_REPEATED_ADT_ANCESTORS
-        {
+        // through each field, so its fields are never searched. A cycle that
+        // grows only through zero-length/symbolic arrays or unexposed ADT
+        // arguments is expanded once and stopped before re-entering the same ADT.
+        if adt_grows(db, adt) || (ancestors.contains(&adt) && adt_field_graph_grows(db, adt)) {
             return;
         }
         let mut collector = Collector {

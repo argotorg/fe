@@ -612,16 +612,20 @@ fn collect_semantic_access_with_blocked<'db>(
                 if evidence.is_empty() {
                     continue;
                 }
-                // Written occurrences have their own place, even when an earlier
-                // occurrence names the same author. Only a fallback body entry
-                // can be covered by an earlier report without a written site.
+                // Written occurrences and specific expression/statement origins have
+                // their own requesting span, even when an earlier entry names the same
+                // author; `judge_request` deduplicates by `(author, requesting)`. Only
+                // a fallback body entry can be covered by an earlier report without a
+                // specific site.
                 let written = constant_ingot
                     .filter(|declared| declared.ingot == top_mod.ingot(db))
                     .and_then(|declared| declared.written_span(db));
-                let evidence = if written.is_some() {
-                    evidence
-                } else {
+                let fallback_body = written.is_none()
+                    && matches!(origin, SemOrigin::Body(_) | SemOrigin::Synthetic);
+                let evidence = if fallback_body {
                     evidence.without_authors(db, reported_here.finish(db))
+                } else {
+                    evidence
                 };
                 if evidence.is_empty() {
                     continue;

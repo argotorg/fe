@@ -8331,7 +8331,7 @@ fn test_cli_check_ends_on_a_growing_recursive_type_where_unsafe_code_is_in_the_g
     );
     write_file(
         "app/fe.toml",
-        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
     );
     write_file(
         "app/src/lib.fe",
@@ -8366,7 +8366,7 @@ fn test_cli_check_ends_on_a_zero_length_growing_recursive_type() {
     );
     write_file(
         "app/fe.toml",
-        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
     );
     write_file(
         "app/src/lib.fe",
@@ -8381,6 +8381,141 @@ fn test_cli_check_ends_on_a_zero_length_growing_recursive_type() {
         out.contains("recursive type definition"),
         "expected the recursive type error:\n{out}"
     );
+}
+
+#[test]
+fn test_cli_check_preserves_trust_evidence_across_finite_recursive_adt_cycle() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("d/fe.toml", "[ingot]\nname = \"d\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "d/src/lib.fe",
+        "unsafe const fn raw() -> usize { 1 }\n\
+         pub trait HasLen { const LEN: usize }\n\
+         pub struct M0 {}\n\
+         pub struct M1 {}\n\
+         pub struct M2 {}\n\
+         pub struct M3 {}\n\
+         pub struct M4 {}\n\
+         pub struct M5 {}\n\
+         impl HasLen for M0 { const LEN: usize = 1 }\n\
+         impl HasLen for M1 { const LEN: usize = 1 }\n\
+         impl HasLen for M2 { const LEN: usize = 1 }\n\
+         impl HasLen for M3 { const LEN: usize = 1 }\n\
+         impl HasLen for M4 { const LEN: usize = 1 }\n\
+         impl HasLen for M5 { const LEN: usize = unsafe { raw() } }\n\
+         pub struct Payload<T: HasLen> { pub buf: [u8; T::LEN] }\n\
+         pub struct Node<A: HasLen, B: HasLen, C: HasLen, D: HasLen, E: HasLen, F: HasLen> {\n\
+             pub next: *Node<B, C, D, E, F, A>,\n\
+             pub payload: Payload<A>,\n\
+         }\n\
+         pub struct Phantom<X> {}\n\
+         pub struct GrowPhantom<T> {\n\
+             pub next: Phantom<GrowPhantom<(T, T)>>,\n\
+         }\n",
+    );
+    write_file(
+        "app_safe/fe.toml",
+        "[ingot]\nname = \"app_safe\"\nversion = \"0.1.0\"\n[dependencies]\nd = { path = \"../d\" }\n",
+    );
+    write_file(
+        "app_safe/src/lib.fe",
+        "use d::{Node, GrowPhantom, M0, M1, M2, M3, M4}\n\
+         pub fn f(_ n: Node<M0, M1, M2, M3, M4, M0>, _ g: GrowPhantom<u8>) -> usize { 1 }\n",
+    );
+    let (out, rc) = run_fe_check_bounded(&root.join("app_safe"), 90)
+        .unwrap_or_else(|| panic!("app_safe: checking did not finish within 90 s"));
+    assert_eq!(rc, 0, "app_safe: expected acceptance without M5:\n{out}");
+    for granted in [false, true] {
+        let dir = if granted { "app_allowed" } else { "app_denied" };
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\nd = {{ path = \"../d\"{allow} }}\n"
+            ),
+        );
+        write_file(
+            &format!("{dir}/src/lib.fe"),
+            "use d::{Node, GrowPhantom, M0, M1, M2, M3, M4, M5}\n\
+             pub fn f(_ n: Node<M0, M1, M2, M3, M4, M5>, _ g: GrowPhantom<u8>) -> usize { 1 }\n",
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(dir), 90)
+            .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+        if granted {
+            assert_eq!(
+                rc, 0,
+                "{dir}: expected acceptance with allow_unsafe:\n{out}"
+            );
+        } else {
+            assert_ne!(rc, 0, "{dir}: expected trust denial:\n{out}");
+            assert!(
+                out.contains("error[16-0015]"),
+                "{dir}: expected error[16-0015] from Payload<M5>:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_cli_check_denies_both_reads_of_same_external_constant_in_one_function() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("l/fe.toml", "[ingot]\nname = \"l\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "l/src/lib.fe",
+        "unsafe const fn raw() -> usize { 7 }\n\
+         pub const NAMED: usize = unsafe { raw() }\n",
+    );
+    for granted in [false, true] {
+        let dir = if granted { "app_allowed" } else { "app_denied" };
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\nl = {{ path = \"../l\"{allow} }}\n"
+            ),
+        );
+        write_file(
+            &format!("{dir}/src/lib.fe"),
+            "pub fn f() -> usize { l::NAMED + l::NAMED }\n",
+        );
+        let (out, rc) = run_fe_main(&["check", root.join(dir).to_str().expect("utf-8")]);
+        if granted {
+            assert_eq!(
+                rc, 0,
+                "{dir}: expected acceptance with allow_unsafe:\n{out}"
+            );
+            assert_eq!(
+                out.matches("error[16-0015]").count(),
+                0,
+                "{dir}: expected zero denials:\n{out}"
+            );
+        } else {
+            assert_ne!(rc, 0, "{dir}: expected trust denial:\n{out}");
+            assert_eq!(
+                out.matches("error[16-0015]").count(),
+                2,
+                "{dir}: expected two denials for two constant reads:\n{out}"
+            );
+        }
+    }
 }
 
 /// Reading the checked package's own closed associated constant relies on the

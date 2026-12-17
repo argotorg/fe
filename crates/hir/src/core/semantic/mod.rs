@@ -3997,7 +3997,7 @@ pub fn ingot_growing_cycles<'db>(
         .filter_map(AdtRef::try_from_item)
         .map(|adt| lower_adt(db, adt))
         .collect();
-    growing_cycles_from(db, adts)
+    growing_cycles_from(db, adts, false)
 }
 
 /// The growing recursive cycles among the ADTs that `roots` reach through
@@ -4007,6 +4007,7 @@ pub fn ingot_growing_cycles<'db>(
 fn growing_cycles_from<'db>(
     db: &'db dyn HirAnalysisDb,
     adts: Vec<AdtDef<'db>>,
+    include_all_fields: bool,
 ) -> GrowingCycles<'db> {
     // The array lengths in field types are written in them, and are judged where
     // they are written; what the growth analysis computes of them is judged nowhere.
@@ -4126,13 +4127,13 @@ fn growing_cycles_from<'db>(
             });
         }
         let gate = match head.data(db) {
-            TyData::TyBase(TyBase::Adt(applied)) => {
-                Some(params.get_index_of(&applied.params(db)[arity - 1]).unwrap())
-            }
+            TyData::TyBase(TyBase::Adt(applied)) => (!include_all_fields)
+                .then(|| params.get_index_of(&applied.params(db)[arity - 1]).unwrap()),
             TyData::TyBase(TyBase::Prim(_)) => None,
+            _ if include_all_fields => None,
             _ => continue,
         };
-        let array = head.is_array(db) && arity == 2;
+        let array = !include_all_fields && head.is_array(db) && arity == 2;
         if matches!(lhs.data(db), TyData::TyApp(..))
             && (!array
                 || matches!(ArrayLength::from_ty(db, *rhs, &mut sink), Some(ArrayLength::Known(n)) if n > 0))
@@ -4331,7 +4332,24 @@ pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bo
 /// build. The rest of the package is not lowered.
 #[salsa::tracked(cycle_initial = adt_growing_cycles_cycle_initial)]
 fn adt_growing_cycles<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> GrowingCycles<'db> {
-    growing_cycles_from(db, vec![adt])
+    growing_cycles_from(db, vec![adt], false)
+}
+
+/// Whether `adt` is part of a growing cycle across all types written in its
+/// fields, including zero-length or symbolic arrays and unexposed ADT
+/// arguments. Used by trust collection, which visits every field type
+/// rather than only values reachable at runtime.
+#[salsa::tracked(returns(copy))]
+pub(crate) fn adt_field_graph_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
+    adt_field_graph_growing_cycles(db, adt).adts.contains(&adt)
+}
+
+#[salsa::tracked(cycle_initial = adt_growing_cycles_cycle_initial)]
+fn adt_field_graph_growing_cycles<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtDef<'db>,
+) -> GrowingCycles<'db> {
+    growing_cycles_from(db, vec![adt], true)
 }
 
 fn adt_growing_cycles_cycle_initial<'db>(
