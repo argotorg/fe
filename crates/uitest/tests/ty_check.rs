@@ -257,3 +257,31 @@ mod wasm {
         db.run_on_top_mod(top_mod);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn effect_blanket_provider() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/effect_blanket_provider.fe"
+    );
+    let source = include_str!("../fixtures/effect_blanket_provider.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+
+    let errors = error_headlines(
+        &mut DriverDataBase::default(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/effect_blanket_errors.fe"
+        ),
+        include_str!("../fixtures/effect_blanket_errors.fe"),
+    );
+    assert_eq!(
+        errors,
+        [
+            "error[8-0036]: missing effect `Access<H>` required by `read`",
+            "error[8-0075]: keyed effect binding `Access<u32>` requires `bool` to implement `Access<u32>`",
+        ]
+    );
+}
