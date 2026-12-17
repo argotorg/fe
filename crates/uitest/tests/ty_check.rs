@@ -284,7 +284,6 @@ fn effect_blanket_provider() {
         ]
     );
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn partial_providers_report_the_missing_effect_before_const_evaluation() {
@@ -310,5 +309,26 @@ fn partial_providers_on_loop_steps_report_missing_effects() {
         errors,
         ["start", "has", "next", "at"]
             .map(|step| format!("error[8-0036]: missing effect `Left` required by `{step}`"))
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn array_repeat_diagnostics() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/array_repeat_diagnostics.fe"
+    );
+    let content = include_str!("../fixtures/array_repeat_diagnostics.fe");
+    let mut headlines = error_headlines(&mut DriverDataBase::default(), path, content);
+    headlines.sort();
+    assert_eq!(
+        headlines,
+        [
+            "error[8-0000]: type mismatch",
+            "error[8-0071]: array repetition requires `Copy`",
+            "error[8-0071]: array repetition requires `Copy`",
+            "error[8-0071]: array repetition requires `Copy`",
+        ]
     );
 }

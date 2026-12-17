@@ -1603,6 +1603,7 @@ fn typed_body_for_bodyless_func<'db>(
         assumptions,
         pat_ty: SecondaryMap::new(),
         expr_ty: SecondaryMap::new(),
+        rejected_exprs: FxHashSet::default(),
         yield_shapes: SecondaryMap::new(),
         place_entries: FxHashSet::default(),
         never_coercions: FxHashSet::default(),
@@ -5042,6 +5043,8 @@ mod typed_body_tables {
         pub(super) assumptions: PredicateListId<'db>,
         pub(super) pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
         pub(super) expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
+        /// Diagnosed expressions whose types remain available for error recovery.
+        pub(super) rejected_exprs: FxHashSet<ExprId>,
         pub(super) yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
         /// Index expressions naming an entry of a collection whose elements
         /// are places.
@@ -5735,6 +5738,7 @@ impl<'db> TypedBody<'db> {
             .tables
             .rejected_effect_calls
             .contains(&env::PendingEffectsTarget::Call(expr))
+            || self.tables.rejected_exprs.contains(&expr)
         {
             return Some(SmirLoweringIssue::InvalidExpr(expr));
         }
@@ -7601,6 +7605,7 @@ impl<'db> TypedBody<'db> {
             assumptions: PredicateListId::empty_list(db),
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
+            rejected_exprs: FxHashSet::default(),
             yield_shapes: SecondaryMap::new(),
             place_entries: FxHashSet::default(),
             never_coercions: FxHashSet::default(),
