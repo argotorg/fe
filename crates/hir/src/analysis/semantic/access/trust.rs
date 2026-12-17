@@ -2431,14 +2431,33 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
                 implementation.span().resolve(db),
             ),
         };
-        let is_body = matches!(
-            self.call,
+        let primary_span = self.call.resolve(db);
+        let is_body = match &self.call {
             SemanticDiagnosticSpan::Origin {
                 origin: SemOrigin::Body(_),
                 ..
-            } | SemanticDiagnosticSpan::Item(_)
-                | SemanticDiagnosticSpan::ConstArgument { site: None, .. }
-        );
+            }
+            | SemanticDiagnosticSpan::Item(_)
+            | SemanticDiagnosticSpan::ConstArgument { site: None, .. } => true,
+            // A field has its own label within the declaration body. Keep
+            // the same place key as other reads of that written type.
+            SemanticDiagnosticSpan::Written(site)
+            | SemanticDiagnosticSpan::ConstArgument {
+                site: Some(site), ..
+            } => {
+                let fields = match site.scope().map(|scope| scope.item()) {
+                    Some(ItemKind::Struct(s)) => s.span().fields().resolve(db),
+                    Some(ItemKind::Enum(e)) => e.span().variants().resolve(db),
+                    _ => None,
+                };
+                fields
+                    .zip(primary_span.as_ref())
+                    .is_some_and(|(fields, site)| {
+                        fields.file == site.file && fields.range.contains_range(site.range)
+                    })
+            }
+            _ => false,
+        };
         let subject = if is_body { "body" } else { "call" };
         let (title, primary) = match self.site {
             TrustSite::Origin(_) => (
@@ -2455,7 +2474,7 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
             ),
         };
         let mut labels = vec![
-            SubDiagnostic::new(LabelStyle::Primary, primary, self.call.resolve(db)),
+            SubDiagnostic::new(LabelStyle::Primary, primary, primary_span),
             SubDiagnostic::new(LabelStyle::Secondary, secondary_text, secondary),
         ];
         if let SemanticDiagnosticSpan::ConstArgument { body, .. } = self.call {
