@@ -52,7 +52,7 @@ use crate::{
         },
         ty::{
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
-            drop_glue::{adt_drop_impl, ty_has_drop_glue},
+            drop_glue::{DestructorStatus, adt_drop_impl, ty_destructor_status},
             provider::AddressSpace,
             ty_check::{BodyOwner, ReturnProjectionStep},
         },
@@ -755,7 +755,10 @@ fn generated_callees<'db>(
                 // field by field.
                 let mut parts = vec![instance.normalized_ty(db, ty)];
                 while let Some(ty) = parts.pop() {
-                    if !dropped.insert(ty) || !ty_has_drop_glue(db, ty) {
+                    if !dropped.insert(ty)
+                        || ty_destructor_status(db, scope, assumptions, ty)
+                            == DestructorStatus::Trivial
+                    {
                         continue;
                     }
                     if ty
