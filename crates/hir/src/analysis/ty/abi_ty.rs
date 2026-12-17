@@ -583,10 +583,10 @@ fn declared_sol_compat_name<'db>(
         BodyOwner::AnonConstBody { body, expected },
         GenericSubst::complete(db, subst),
     );
+    evidence.union(db, evaluated.evidence);
     let EvalOutcome::Ready(value) = evaluated.outcome else {
         return None;
     };
-    evidence.union(db, evaluated.evidence);
 
     // `SolCompat::S` is any `AsBytes` type, so read the bytes the way the
     // event `TOPIC0` hash does: through its `as_bytes` method.
@@ -605,10 +605,10 @@ fn declared_sol_compat_name<'db>(
         GenericSubst::complete(db, subst),
         vec![value],
     );
+    evidence.union(db, evaluated.evidence);
     let EvalOutcome::Ready(bytes) = evaluated.outcome else {
         return None;
     };
-    evidence.union(db, evaluated.evidence);
     // The result is a `PackedBytes<N>`: its first `N` bytes, big-endian
     // across its `u256` words.
     let len = concrete_usize(db, *sem_const_ty(db, bytes).generic_args(db).first()?)?;

@@ -2231,6 +2231,12 @@ pub(super) fn collect_concrete_adts<'db>(
     seen: &mut FxHashSet<TyId<'db>>,
     found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
 ) {
+    // `growing_cycles_from` ignores zero-length and symbolic arrays, so an
+    // illegal recursive type like `struct Grow<T> { next: [Grow<(T, T)>; 0] }`
+    // is not marked `adt_grows`. Cap repeated appearances of the same ADT on an
+    // active field-expansion path so trust collection always terminates.
+    const MAX_REPEATED_ADT_ANCESTORS: usize = 4;
+
     struct Collector<'a, 'db> {
         db: &'db dyn HirAnalysisDb,
         include_abstract: bool,
@@ -2257,20 +2263,31 @@ pub(super) fn collect_concrete_adts<'db>(
             walk_ty(self, ty);
         }
     }
-    let mut collector = Collector {
-        db,
-        include_abstract,
-        seen,
-        work: Vec::new(),
-    };
-    typed_body.visit_body_types(&mut collector);
-    while let Some((adt, ty)) = collector.work.pop() {
+
+    fn expand_adt<'db>(
+        db: &'db dyn HirAnalysisDb,
+        adt: AdtDef<'db>,
+        ty: TyId<'db>,
+        include_abstract: bool,
+        seen: &mut FxHashSet<TyId<'db>>,
+        ancestors: &mut Vec<AdtDef<'db>>,
+        found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
+    ) {
         found.push((adt, ty));
         // A growing type, rejected where it is defined, reaches a new type
-        // through each field, so its fields are never searched.
-        if adt_grows(db, adt) {
-            continue;
+        // through each field, so its fields are never searched. Recursive
+        // cycles skipped by `adt_grows` remain bounded by active ancestor depth.
+        if adt_grows(db, adt)
+            || ancestors.iter().filter(|&&prev| prev == adt).count() >= MAX_REPEATED_ADT_ANCESTORS
+        {
+            return;
         }
+        let mut collector = Collector {
+            db,
+            include_abstract,
+            seen,
+            work: Vec::new(),
+        };
         let args = ty.generic_args(db);
         for (variant_idx, variant) in adt.fields(db).iter().enumerate() {
             for field_idx in 0..variant.num_types() {
@@ -2278,6 +2295,33 @@ pub(super) fn collect_concrete_adts<'db>(
                 field_ty.visit_with(&mut collector);
             }
         }
+        let next = collector.work;
+        ancestors.push(adt);
+        for (field_adt, field_ty) in next {
+            expand_adt(
+                db,
+                field_adt,
+                field_ty,
+                include_abstract,
+                seen,
+                ancestors,
+                found,
+            );
+        }
+        ancestors.pop();
+    }
+
+    let mut collector = Collector {
+        db,
+        include_abstract,
+        seen,
+        work: Vec::new(),
+    };
+    typed_body.visit_body_types(&mut collector);
+    let initial = collector.work;
+    let mut ancestors = Vec::new();
+    for (adt, ty) in initial {
+        expand_adt(db, adt, ty, include_abstract, seen, &mut ancestors, found);
     }
 }
 

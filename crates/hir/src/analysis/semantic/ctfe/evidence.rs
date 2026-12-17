@@ -543,7 +543,8 @@ pub(crate) mod oracle {
             return;
         }
         thread_local! {
-            static SEEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
+            static SEEN: RefCell<FxHashSet<(String, Vec<String>)>> =
+                RefCell::new(FxHashSet::default());
         }
         thread_local! {
             static TAKEN: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
@@ -583,7 +584,7 @@ pub(crate) mod oracle {
             location.line(),
             queries.join(" > ")
         );
-        if SEEN.with(|seen| seen.borrow_mut().insert(report.clone())) {
+        if SEEN.with(|seen| seen.borrow_mut().insert((report.clone(), named))) {
             ESCAPES.with(|escapes| escapes.borrow_mut().push((report, authors)));
         }
     }
