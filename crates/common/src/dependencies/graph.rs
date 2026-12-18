@@ -610,6 +610,21 @@ impl DependencyGraph {
         idx: Option<NodeIndex>,
         authorized_only: bool,
     ) -> Vec<Url> {
+        self.implicit_builtin_targets_with_aliases(db, graph, members, url, idx, authorized_only)
+            .into_iter()
+            .map(|(_, target_url)| target_url)
+            .collect()
+    }
+
+    fn implicit_builtin_targets_with_aliases(
+        &self,
+        db: &dyn InputDb,
+        graph: &DiGraph<Url, EdgeWeight>,
+        members: &HashMap<Url, Url>,
+        url: &Url,
+        idx: Option<NodeIndex>,
+        authorized_only: bool,
+    ) -> Vec<(DependencyAlias, Url)> {
         let Some(node_ws) = members.get(url) else {
             return Vec::new();
         };
@@ -635,7 +650,7 @@ impl DependencyGraph {
             && let Some(core_url) =
                 self.selected_workspace_builtin(db, node_ws, "core", authorized_only)
         {
-            targets.push(core_url);
+            targets.push((SmolStr::new_inline("core"), core_url));
         }
         if !is_core
             && !is_std
@@ -643,7 +658,7 @@ impl DependencyGraph {
             && let Some(std_url) =
                 self.selected_workspace_builtin(db, node_ws, "std", authorized_only)
         {
-            targets.push(std_url);
+            targets.push((SmolStr::new_inline("std"), std_url));
         }
         targets
     }
@@ -901,7 +916,36 @@ impl DependencyGraph {
     pub fn cyclic_subgraph(&self, db: &dyn InputDb) -> DiGraph<Url, EdgeWeight> {
         use petgraph::algo::tarjan_scc;
 
-        let graph = self.graph(db);
+        let original_graph = self.graph(db);
+        let graph_node_map = self.node_map(db);
+        let members = self.workspace_root_by_member(db);
+        let mut graph = original_graph.clone();
+
+        for node_idx in original_graph.node_indices() {
+            let url = &original_graph[node_idx];
+            if self.is_workspace_root(db, url) {
+                continue;
+            }
+            for (alias, target_url) in self.implicit_builtin_targets_with_aliases(
+                db,
+                original_graph,
+                members,
+                url,
+                Some(node_idx),
+                false,
+            ) {
+                if let Some(&target_idx) = graph_node_map.get(&target_url)
+                    && graph.find_edge(node_idx, target_idx).is_none()
+                {
+                    graph.add_edge(
+                        node_idx,
+                        target_idx,
+                        (alias, DependencyArguments::default()),
+                    );
+                }
+            }
+        }
+
         let sccs = tarjan_scc(&graph);
 
         let mut cyclic_nodes = HashSet::new();
@@ -935,18 +979,19 @@ impl DependencyGraph {
         }
 
         let mut subgraph = DiGraph::new();
-        let mut node_map = HashMap::new();
+        let mut subgraph_nodes = HashMap::new();
 
         for &node_idx in &nodes_to_include {
             let url = &graph[node_idx];
             let new_idx = subgraph.add_node(url.clone());
-            node_map.insert(node_idx, new_idx);
+            subgraph_nodes.insert(node_idx, new_idx);
         }
 
         for edge in graph.edge_references() {
-            if let (Some(&from_new), Some(&to_new)) =
-                (node_map.get(&edge.source()), node_map.get(&edge.target()))
-            {
+            if let (Some(&from_new), Some(&to_new)) = (
+                subgraph_nodes.get(&edge.source()),
+                subgraph_nodes.get(&edge.target()),
+            ) {
                 subgraph.add_edge(from_new, to_new, edge.weight().clone());
             }
         }
@@ -1278,5 +1323,71 @@ mod tests {
             graph.implicit_builtin_dependents(&db, &dep_std.url),
             vec![dep_lib.url]
         );
+    }
+
+    #[test]
+    fn cyclic_subgraph_includes_cycles_reachable_through_implicit_workspace_builtins() {
+        let mut db = TestDatabase::default();
+        let graph = DependencyGraph::default(&db);
+        let ws = Url::parse("file:///ws/").unwrap();
+        let cyc_a = Url::parse("file:///ext/cyc_a/").unwrap();
+        let cyc_b = Url::parse("file:///ext/cyc_b/").unwrap();
+        let custom_std = Url::parse("file:///ext/custom_std/").unwrap();
+        let member = |name: &str| WorkspaceMemberRecord {
+            name: name.into(),
+            version: None,
+            path: camino::Utf8PathBuf::from(name),
+            url: ws.join(&format!("{name}/")).unwrap(),
+        };
+        let core = member("core");
+        let std = member("std");
+        let app = member("app");
+        let override_app = member("override_app");
+        for record in [&core, &std, &app, &override_app] {
+            graph.register_workspace_member(&mut db, &ws, record.clone());
+        }
+        graph.register_root_ingot(&mut db, &ws);
+        graph.ensure_node(&mut db, &core.url);
+        graph.ensure_node(&mut db, &app.url);
+        graph.add_dependency(
+            &mut db,
+            &override_app.url,
+            &custom_std,
+            "std".into(),
+            DependencyArguments::default(),
+        );
+        graph.add_dependency(
+            &mut db,
+            &std.url,
+            &cyc_a,
+            "cyc_a".into(),
+            DependencyArguments::default(),
+        );
+        graph.add_dependency(
+            &mut db,
+            &cyc_a,
+            &cyc_b,
+            "cyc_b".into(),
+            DependencyArguments::default(),
+        );
+        graph.add_dependency(
+            &mut db,
+            &cyc_b,
+            &cyc_a,
+            "cyc_a".into(),
+            DependencyArguments::default(),
+        );
+
+        let cyclic = graph.cyclic_subgraph(&db);
+        let cyclic_urls: HashSet<Url> = cyclic
+            .node_indices()
+            .map(|idx| cyclic[idx].clone())
+            .collect();
+        assert!(cyclic_urls.contains(&app.url));
+        assert!(cyclic_urls.contains(&std.url));
+        assert!(cyclic_urls.contains(&cyc_a));
+        assert!(cyclic_urls.contains(&cyc_b));
+        assert!(!cyclic_urls.contains(&core.url));
+        assert!(!cyclic_urls.contains(&override_app.url));
     }
 }

@@ -39,7 +39,6 @@ pub struct IngotHandler<'a> {
     forced_dependency_arithmetic_sources: HashMap<Url, DependencyArithmeticRequest>,
     emitted_diagnostics: HashSet<String>,
     validated_workspace_builtins: HashSet<Url>,
-    pending_implicit_builtins: Vec<Url>,
     pending_workspace_member_updates: Vec<(Url, Vec<WorkspaceMemberRecord>)>,
 }
 
@@ -99,7 +98,6 @@ impl<'a> IngotHandler<'a> {
             forced_dependency_arithmetic_sources: HashMap::new(),
             emitted_diagnostics: HashSet::new(),
             validated_workspace_builtins: HashSet::new(),
-            pending_implicit_builtins: Vec::new(),
             pending_workspace_member_updates: Vec::new(),
         }
     }
@@ -112,8 +110,76 @@ impl<'a> IngotHandler<'a> {
         self.ingot_urls.values().cloned().collect()
     }
 
-    pub fn pop_pending_implicit_builtin(&mut self) -> Option<Url> {
-        self.pending_implicit_builtins.pop()
+    pub fn next_pending_implicit_builtin(
+        &self,
+        resolved_urls: &HashSet<Url>,
+        failed_builtins: &HashSet<Url>,
+    ) -> Option<Url> {
+        let mut ordered_urls: Vec<&Url> = resolved_urls.iter().collect();
+        ordered_urls.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        for member_url in ordered_urls {
+            if self
+                .db
+                .dependency_graph()
+                .is_workspace_root(self.db, member_url)
+            {
+                continue;
+            }
+            let Some(workspace_root) = self
+                .db
+                .dependency_graph()
+                .workspace_root_for_member(self.db, member_url)
+            else {
+                continue;
+            };
+            let records = self
+                .pending_workspace_member_updates
+                .iter()
+                .find(|(ws, _)| ws == &workspace_root)
+                .map(|(_, pending)| pending.clone())
+                .unwrap_or_else(|| {
+                    self.db
+                        .dependency_graph()
+                        .workspace_member_records(self.db, &workspace_root)
+                });
+            let core_url = records
+                .iter()
+                .find(|record| record.name.as_str() == "core")
+                .map(|record| &record.url);
+            let std_url = records
+                .iter()
+                .find(|record| record.name.as_str() == "std")
+                .map(|record| &record.url);
+            let is_core = core_url == Some(member_url);
+            let is_std = std_url == Some(member_url);
+            let explicit_deps = self
+                .db
+                .dependency_graph()
+                .direct_dependencies(self.db, member_url);
+            let has_explicit = |alias: &str| {
+                explicit_deps
+                    .iter()
+                    .any(|(dep_alias, _)| dep_alias == alias)
+            };
+            if !is_core
+                && !has_explicit("core")
+                && let Some(core_url) = core_url
+                && !resolved_urls.contains(core_url)
+                && !failed_builtins.contains(core_url)
+            {
+                return Some(core_url.clone());
+            }
+            if !is_core
+                && !is_std
+                && !has_explicit("std")
+                && let Some(std_url) = std_url
+                && !resolved_urls.contains(std_url)
+                && !failed_builtins.contains(std_url)
+            {
+                return Some(std_url.clone());
+            }
+        }
+        None
     }
 
     pub fn publish_pending_workspace_members(&mut self, failed_builtins: &HashSet<Url>) {
@@ -1189,41 +1255,15 @@ impl<'a> IngotHandler<'a> {
                                     });
                                 }
                             }
-                            let existing_selected = self
-                                .db
-                                .dependency_graph()
-                                .workspace_member_records(self.db, workspace_root);
-                            let mut needs_builtin_resolution = false;
-                            for record in &selected_records {
-                                if matches!(record.name.as_str(), "core" | "std")
-                                    && !existing_selected.iter().any(|existing| {
-                                        existing.url == record.url && existing.name == record.name
-                                    })
-                                    && !self.ingot_urls.values().any(|url| url == &record.url)
-                                {
-                                    needs_builtin_resolution = true;
-                                    if !self.pending_implicit_builtins.contains(&record.url) {
-                                        self.pending_implicit_builtins.push(record.url.clone());
-                                    }
-                                }
-                            }
-                            if needs_builtin_resolution {
-                                if let Some((_, pending)) = self
-                                    .pending_workspace_member_updates
-                                    .iter_mut()
-                                    .find(|(ws, _)| ws == workspace_root)
-                                {
-                                    *pending = selected_records;
-                                } else {
-                                    self.pending_workspace_member_updates
-                                        .push((workspace_root.clone(), selected_records));
-                                }
+                            if let Some((_, pending)) = self
+                                .pending_workspace_member_updates
+                                .iter_mut()
+                                .find(|(ws, _)| ws == workspace_root)
+                            {
+                                *pending = selected_records;
                             } else {
-                                self.db.dependency_graph().replace_workspace_members(
-                                    self.db,
-                                    workspace_root,
-                                    selected_records,
-                                );
+                                self.pending_workspace_member_updates
+                                    .push((workspace_root.clone(), selected_records));
                             }
                         }
                         Err(_) => {

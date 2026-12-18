@@ -2349,3 +2349,197 @@ members = ["std"]
     assert!(!refreshed_trusted.contains(&std_url));
     assert!(!refreshed_trusted.contains(&ext_url));
 }
+
+#[test]
+fn direct_member_reinit_refreshes_revoked_allow_unsafe_on_selected_std() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let ws = root.join("ws");
+    let std = ws.join("ingots/std");
+    let app = ws.join("ingots/app");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/std"]
+"#,
+    );
+    let std_trusted_toml = r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#;
+    write_file(&std.join("fe.toml"), std_trusted_toml);
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+    let initial_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(initial_trusted.contains(&std_url));
+    assert!(initial_trusted.contains(&ext_url));
+
+    let std_untrusted_toml = r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#;
+    write_file(&std.join("fe.toml"), std_untrusted_toml);
+    db.workspace().update(
+        &mut db,
+        std_url.join("fe.toml").unwrap(),
+        std_untrusted_toml.to_string(),
+    );
+
+    assert!(!init_ingot(&mut db, &app_url));
+    let refreshed_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(refreshed_trusted.contains(&std_url));
+    assert!(
+        !refreshed_trusted.contains(&ext_url),
+        "direct member recheck must refresh already-selected workspace std outgoing grants"
+    );
+}
+
+#[test]
+fn direct_member_reinit_reports_cycle_through_newly_selected_implicit_std() {
+    use std::collections::HashSet;
+
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let cyc_a = root.join("cyc_a");
+    let cyc_b = root.join("cyc_b");
+    let ws = root.join("ws");
+    let std = ws.join("ingots/std");
+    let app = ws.join("ingots/app");
+
+    write_file(
+        &cyc_a.join("fe.toml"),
+        r#"
+[ingot]
+name = "cyc_a"
+version = "0.1.0"
+
+[dependencies]
+cyc_b = { path = "../cyc_b" }
+"#,
+    );
+    write_file(&cyc_a.join("src/lib.fe"), "pub fn a() {}\n");
+
+    write_file(
+        &cyc_b.join("fe.toml"),
+        r#"
+[ingot]
+name = "cyc_b"
+version = "0.1.0"
+
+[dependencies]
+cyc_a = { path = "../cyc_a" }
+"#,
+    );
+    write_file(&cyc_b.join("src/lib.fe"), "pub fn b() {}\n");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/std"]
+default-members = ["ingots/app"]
+"#,
+    );
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+cyc_a = { path = "../../../cyc_a" }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+
+    let cyc_a_url = Url::from_directory_path(cyc_a.as_std_path()).unwrap();
+    let cyc_b_url = Url::from_directory_path(cyc_b.as_std_path()).unwrap();
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+
+    let restored_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/std"]
+"#;
+    write_file(&ws.join("fe.toml"), restored_ws_toml);
+    db.workspace().update(
+        &mut db,
+        ws_url.join("fe.toml").unwrap(),
+        restored_ws_toml.to_string(),
+    );
+
+    assert!(
+        init_ingot(&mut db, &app_url),
+        "direct member recheck must report cycle reachable through newly selected implicit std"
+    );
+    let cyclic = db.dependency_graph().cyclic_subgraph(&db);
+    let cyclic_urls: HashSet<Url> = cyclic
+        .node_indices()
+        .map(|idx| cyclic[idx].clone())
+        .collect();
+    assert!(cyclic_urls.contains(&app_url));
+    assert!(cyclic_urls.contains(&std_url));
+    assert!(cyclic_urls.contains(&cyc_a_url));
+    assert!(cyclic_urls.contains(&cyc_b_url));
+}
