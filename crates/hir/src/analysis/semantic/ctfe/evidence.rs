@@ -157,6 +157,16 @@ impl<'db> PackageEvidence<'db> {
         }
         remaining.finish(db)
     }
+
+    /// Replays cached evidence entries into the thread-local trust oracle when
+    /// oracle recording is active for the current check scope.
+    pub(crate) fn record_for_oracle(self, db: &'db dyn HirAnalysisDb) {
+        if oracle::enabled() && !self.is_empty() {
+            for &reliance in self.entries(db) {
+                oracle::record(db, reliance.author);
+            }
+        }
+    }
 }
 
 /// A value computed at compile time, with the evidence of the unsafe code
@@ -220,6 +230,7 @@ impl<'db> EvidenceBuilder<'db> {
     }
 
     pub(crate) fn union(&mut self, db: &'db dyn HirAnalysisDb, evidence: PackageEvidence<'db>) {
+        evidence.record_for_oracle(db);
         self.mark_incomplete(evidence.incomplete_charge_reason(db));
         for &reliance in evidence.entries(db) {
             self.push(reliance);
@@ -598,7 +609,40 @@ pub(crate) mod oracle {
         DENIED.with(|denied| denied.borrow().contains(url))
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static FORCE_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(crate) struct TestOracleGuard(bool);
+
+    #[cfg(test)]
+    impl TestOracleGuard {
+        pub(crate) fn enable() -> Self {
+            let prev = FORCE_ENABLED.with(|flag| {
+                let prev = flag.get();
+                flag.set(true);
+                prev
+            });
+            set_recording(true);
+            Self(prev)
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for TestOracleGuard {
+        fn drop(&mut self) {
+            set_recording(true);
+            FORCE_ENABLED.with(|flag| flag.set(self.0));
+        }
+    }
+
     pub(crate) fn enabled() -> bool {
+        #[cfg(test)]
+        if FORCE_ENABLED.with(std::cell::Cell::get) {
+            return true;
+        }
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("FE_TRUST_ORACLE").is_some())
     }
@@ -940,5 +984,75 @@ mod charge_tests {
         let (unsafe_const_mod, _) = db.top_mod(unsafe_const);
         assert!(module_has_unsafe(&db, unsafe_const_mod));
         assert!(!module_has_unsafe_impl(&db, unsafe_const_mod));
+    }
+
+    #[test]
+    fn oracle_replays_cached_evidence_after_recording_reset() {
+        use crate::{
+            analysis::semantic::{GenericSubst, ctfe::eval_body_owner_const},
+            analysis::ty::ty_check::BodyOwner,
+            hir_def::ItemKind,
+        };
+
+        use common::{
+            InputDb,
+            dependencies::{DependencyAlias, DependencyArguments},
+            stdlib::{HasBuiltinCore, HasBuiltinStd},
+        };
+
+        let _guard = oracle::TestOracleGuard::enable();
+        let mut db = HirAnalysisTestDb::default();
+        db.initialize_builtin_core();
+        db.initialize_builtin_std();
+        let base_url = url::Url::parse("file:///cached_oracle/").expect("valid base url");
+        let index = db.workspace();
+        index.touch(
+            &mut db,
+            base_url.join("fe.toml").expect("fe.toml url"),
+            Some("[ingot]\nname = \"cached_oracle\"\nversion = \"0.1.0\"\n".to_string()),
+        );
+        let file = index.touch(
+            &mut db,
+            base_url.join("src/lib.fe").expect("lib.fe url"),
+            Some(
+                "unsafe const fn raw() -> usize { 7 }\n\
+                 pub const K: usize = unsafe { raw() }\n"
+                    .to_string(),
+            ),
+        );
+        db.dependency_graph().add_dependency(
+            &mut db,
+            &base_url,
+            &base_url,
+            DependencyAlias::new("self_dep"),
+            DependencyArguments::default(),
+        );
+        let (module, _) = db.top_mod(file);
+        let k = module
+            .all_items(&db)
+            .into_iter()
+            .find_map(|item| match item {
+                ItemKind::Const(c) if c.name(&db).to_opt().is_some_and(|n| n.data(&db) == "K") => {
+                    Some(c)
+                }
+                _ => None,
+            })
+            .expect("const K");
+        let owner = BodyOwner::Const(*k);
+        let subst = GenericSubst::none(&db);
+        let expected_author = module.ingot(&db).base(&db).to_string();
+
+        let first = eval_body_owner_const(&db, owner, subst);
+        assert!(!first.evidence.is_empty());
+        assert_eq!(oracle::produced(), vec![expected_author.clone()]);
+
+        // Simulate moving to another workspace member: oracle recording resets,
+        // while Salsa's cached `eval_body_owner_const` entry stays warm.
+        oracle::set_recording(true);
+        assert!(oracle::produced().is_empty());
+
+        let cached = eval_body_owner_const(&db, owner, subst);
+        assert_eq!(cached, first);
+        assert_eq!(oracle::produced(), vec![expected_author]);
     }
 }

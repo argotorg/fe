@@ -137,13 +137,30 @@ struct CycleBudgetState<'db> {
     total_recursive_expansions: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum PinnedPartOutcome<'db> {
+    Unpinned,
+    Pinned(TyId<'db>),
+    BudgetExhausted,
+}
+
 /// The type that is or may be pinned that `ty` is or holds in a field, or
 /// in a tuple or array element; see `TyId::pinned_part`.
-#[salsa::tracked(returns(copy), cycle_initial = ty_pinned_part_cycle_initial)]
-pub(crate) fn ty_pinned_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
+#[salsa::tracked(returns(copy), cycle_initial = ty_pinned_part_outcome_cycle_initial)]
+pub(crate) fn ty_pinned_part_outcome<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> PinnedPartOutcome<'db> {
     let mut seen = FxHashSet::default();
     let mut cycles = CycleBudgetState::default();
     walk_pinned_part(db, ty, None, &mut seen, &mut cycles, false, false)
+}
+
+pub(crate) fn ty_pinned_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
+    match ty_pinned_part_outcome(db, ty) {
+        PinnedPartOutcome::Pinned(pinned) => Some(pinned),
+        PinnedPartOutcome::Unpinned | PinnedPartOutcome::BudgetExhausted => None,
+    }
 }
 
 fn walk_pinned_part<'db>(
@@ -154,33 +171,33 @@ fn walk_pinned_part<'db>(
     cycles: &mut CycleBudgetState<'db>,
     via_cyclic_field: bool,
     via_projection: bool,
-) -> Option<TyId<'db>> {
+) -> PinnedPartOutcome<'db> {
     const MAX_CYCLIC_ADT_EXPANSIONS: usize = 64;
     const MAX_RECURSIVE_ADT_DEPTH: usize = 64;
     const MAX_PROJECTION_EXPANSION_DEPTH: usize = 64;
     const MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS: usize = 4096;
 
     if !seen.insert(ty) {
-        return None;
+        return PinnedPartOutcome::Unpinned;
     }
     match ty.base_ty(db).data(db) {
         TyData::TyBase(TyBase::Adt(adt)) => {
             if ty.may_be_pinned(db) {
-                return Some(ty);
+                return PinnedPartOutcome::Pinned(ty);
             }
             // A type not applied to all its arguments has no values. A
             // growing type, rejected where it is defined, reaches a new type
             // through each pointer, so its fields are never searched.
             let args = ty.generic_args(db);
             if args.len() != adt.params(db).len() {
-                return None;
+                return PinnedPartOutcome::Unpinned;
             }
             let g = match growing {
                 Some(g) if g.checked.contains(adt) => g,
                 _ => adt_growing_cycles(db, *adt),
             };
             if g.adts.contains(adt) {
-                return None;
+                return PinnedPartOutcome::Unpinned;
             }
             let scc = g.cyclic_scc.get(adt).copied();
             let repeating_adt = cycles.active_adts.contains_key(adt);
@@ -198,7 +215,8 @@ fn walk_pinned_part<'db>(
                 || (is_recursive
                     && cycles.total_recursive_expansions >= MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS)
             {
-                return Some(ty);
+                seen.remove(&ty);
+                return PinnedPartOutcome::BudgetExhausted;
             }
             if is_recursive {
                 cycles.total_recursive_expansions += 1;
@@ -220,48 +238,60 @@ fn walk_pinned_part<'db>(
             // Expand non-cyclic fields before cyclic fields so finite nested
             // instances unwind without sharing recursive depth with cyclic edges.
             // A field of an associated type holds the type it names.
-            let result = [false, true].into_iter().find_map(|cyclic_pass| {
-                adt.fields(db)
-                    .iter()
-                    .enumerate()
-                    .find_map(|(variant_idx, variant)| {
-                        (0..variant.num_types()).find_map(|field_idx| {
-                            let member = AdtCycleMember {
-                                adt: *adt,
-                                field_idx: variant_idx,
-                                ty_idx: field_idx,
-                            };
-                            let is_cyclic_field = g.cyclic_fields.contains(&member);
-                            if is_cyclic_field != cyclic_pass {
-                                return None;
+            let mut exhausted = false;
+            let mut pinned = None;
+            'walk: for cyclic_pass in [false, true] {
+                for (variant_idx, variant) in adt.fields(db).iter().enumerate() {
+                    for field_idx in 0..variant.num_types() {
+                        let member = AdtCycleMember {
+                            adt: *adt,
+                            field_idx: variant_idx,
+                            ty_idx: field_idx,
+                        };
+                        let is_cyclic_field = g.cyclic_fields.contains(&member);
+                        if is_cyclic_field != cyclic_pass {
+                            continue;
+                        }
+                        let suspend_scc = scc.filter(|_| !is_cyclic_field);
+                        let suspended = suspend_scc.and_then(|s| cycles.active_budgets.remove(&s));
+                        let raw_field_ty = variant.ty(db, field_idx).instantiate(db, args);
+                        let field_ty = normalize_ty(
+                            db,
+                            raw_field_ty,
+                            adt.scope(db),
+                            PredicateListId::empty_list(db),
+                        );
+                        let field_via_projection = field_ty != raw_field_ty;
+                        let found = walk_pinned_part(
+                            db,
+                            field_ty,
+                            Some(g),
+                            seen,
+                            cycles,
+                            is_cyclic_field,
+                            field_via_projection,
+                        );
+                        if let (Some(s), Some(prev)) = (suspend_scc, suspended) {
+                            cycles.active_budgets.insert(s, prev);
+                        }
+                        match found {
+                            PinnedPartOutcome::Pinned(ty) => {
+                                pinned = Some(ty);
+                                break 'walk;
                             }
-                            let suspend_scc = scc.filter(|_| !is_cyclic_field);
-                            let suspended =
-                                suspend_scc.and_then(|s| cycles.active_budgets.remove(&s));
-                            let raw_field_ty = variant.ty(db, field_idx).instantiate(db, args);
-                            let field_ty = normalize_ty(
-                                db,
-                                raw_field_ty,
-                                adt.scope(db),
-                                PredicateListId::empty_list(db),
-                            );
-                            let field_via_projection = field_ty != raw_field_ty;
-                            let found = walk_pinned_part(
-                                db,
-                                field_ty,
-                                Some(g),
-                                seen,
-                                cycles,
-                                is_cyclic_field,
-                                field_via_projection,
-                            );
-                            if let (Some(s), Some(prev)) = (suspend_scc, suspended) {
-                                cycles.active_budgets.insert(s, prev);
+                            PinnedPartOutcome::BudgetExhausted => {
+                                exhausted = true;
                             }
-                            found
-                        })
-                    })
-            });
+                            PinnedPartOutcome::Unpinned => {}
+                        }
+                    }
+                }
+            }
+            let result = match pinned {
+                Some(ty) => PinnedPartOutcome::Pinned(ty),
+                None if exhausted => PinnedPartOutcome::BudgetExhausted,
+                None => PinnedPartOutcome::Unpinned,
+            };
             match cycles.active_adts.get_mut(adt) {
                 Some(count) if *count > 1 => *count -= 1,
                 _ => {
@@ -293,8 +323,9 @@ fn walk_pinned_part<'db>(
             result
         }
         TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array)) => {
-            ty.generic_args(db).iter().find_map(|elem| {
-                walk_pinned_part(
+            let mut exhausted = false;
+            for elem in ty.generic_args(db) {
+                match walk_pinned_part(
                     db,
                     *elem,
                     growing,
@@ -302,32 +333,44 @@ fn walk_pinned_part<'db>(
                     cycles,
                     via_cyclic_field,
                     via_projection,
-                )
-            })
+                ) {
+                    PinnedPartOutcome::Pinned(ty) => return PinnedPartOutcome::Pinned(ty),
+                    PinnedPartOutcome::BudgetExhausted => exhausted = true,
+                    PinnedPartOutcome::Unpinned => {}
+                }
+            }
+            if exhausted {
+                PinnedPartOutcome::BudgetExhausted
+            } else {
+                PinnedPartOutcome::Unpinned
+            }
         }
         // A memory pointer's target lies in memory, where a pinned type never
         // does; a state pointer is a handle to a place in state.
         TyData::TyBase(TyBase::Prim(PrimTy::Ptr(
             AddressSpace::Memory | AddressSpace::Calldata | AddressSpace::Code,
-        ))) => walk_pinned_part(
-            db,
-            ty.as_ptr(db)?.0,
-            growing,
-            seen,
-            cycles,
-            via_cyclic_field,
-            via_projection,
-        ),
-        _ => None,
+        ))) => match ty.as_ptr(db) {
+            Some((target, _)) => walk_pinned_part(
+                db,
+                target,
+                growing,
+                seen,
+                cycles,
+                via_cyclic_field,
+                via_projection,
+            ),
+            None => PinnedPartOutcome::Unpinned,
+        },
+        _ => PinnedPartOutcome::Unpinned,
     }
 }
 
-fn ty_pinned_part_cycle_initial<'db>(
+fn ty_pinned_part_outcome_cycle_initial<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _: TyId<'db>,
-) -> Option<TyId<'db>> {
-    None
+) -> PinnedPartOutcome<'db> {
+    PinnedPartOutcome::Unpinned
 }
 
 /// The `#[view]` type `ty` holds as a part: an argument of a tuple, an array
@@ -874,8 +917,19 @@ mod tests {
             }
         }
         src.push_str(
-            "pub type MutualRingAlias = MutualRing0\n\
-             pub type PinMutualRingAlias = PinMutualRing0\n",
+            "pub struct Ring65<T, const N: usize> {\n\
+                 pub next: *Ring65<T, { (N + 1) % 65 }>,\n\
+                 pub item: T,\n\
+             }\n\
+             pub struct HasRing65AndPin {\n\
+                 pub r: Ring65<u8, 0>,\n\
+                 pub p: PinTy,\n\
+             }\n\
+             pub type MutualRingAlias = MutualRing0\n\
+             pub type PinMutualRingAlias = PinMutualRing0\n\
+             pub type Ring65Alias = Ring65<u8, 0>\n\
+             pub type PinRing65Alias = Ring65<PinTy, 0>\n\
+             pub type HasRing65AndPinAlias = HasRing65AndPin\n",
         );
         let file = db.new_stand_alone("pinned_siblings.fe".into(), &src);
         let (module, _) = db.top_mod(file);
@@ -956,6 +1010,18 @@ mod tests {
             alias_ty("PinMutualRingAlias").pinned_part(&db).is_some(),
             "70-struct mutual pointer ring containing PinTy must remain pinned"
         );
+        assert!(
+            alias_ty("Ring65Alias").pinned_part(&db).is_none(),
+            "finite 65-element unpinned Ring65 cycle must not be classified as pinned"
+        );
+        assert!(
+            alias_ty("PinRing65Alias").pinned_part(&db).is_some(),
+            "65-element Ring65 cycle holding PinTy must remain pinned"
+        );
+        assert!(
+            alias_ty("HasRing65AndPinAlias").pinned_part(&db).is_some(),
+            "budget exhaustion on an earlier field must not mask a later pinned field"
+        );
         for bounded in [
             "ZeroPtr",
             "ZeroBadWrap",
@@ -963,9 +1029,15 @@ mod tests {
             "ZeroPerm",
             "ZeroProjWrap",
         ] {
+            let ty = alias_ty(bounded);
+            assert_eq!(
+                ty_pinned_part_outcome(&db, ty),
+                PinnedPartOutcome::BudgetExhausted,
+                "{bounded}: computed recursion should report budget exhaustion"
+            );
             assert!(
-                alias_ty(bounded).pinned_part(&db).is_some(),
-                "{bounded}: exhausted computed recursion should be conservatively treated as pinned"
+                ty.pinned_part(&db).is_none(),
+                "{bounded}: budget exhaustion must not manufacture a pinned type"
             );
         }
     }

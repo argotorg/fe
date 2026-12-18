@@ -315,6 +315,21 @@ type TrustEntry<'db> = (
     Option<DeclaredIn<'db>>,
 );
 
+pub(super) fn instance_ctfe_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    incoming: Option<DirectCall<'db>>,
+) -> &'db (Vec<TrustEntry<'db>>, PackageEvidence<'db>) {
+    let result = instance_ctfe_evidence_cached(db, instance, incoming);
+    if crate::analysis::semantic::ctfe::oracle::enabled() {
+        for &(_, evidence, _) in &result.0 {
+            evidence.record_for_oracle(db);
+        }
+        result.1.record_for_oracle(db);
+    }
+    result
+}
+
 /// The unsafe code that the compile-time evaluations `instance` makes use,
 /// each with the place that asks for the value, whoever the checked root is:
 /// - the constants its body names (`SConst::Ref`), which the machine runs
@@ -326,7 +341,7 @@ type TrustEntry<'db> = (
 /// an error, and a blocked value is judged where it is forced later. An
 /// unexecuted branch of a constant's body contributes nothing.
 #[salsa::tracked(returns(ref))]
-pub(super) fn instance_ctfe_evidence<'db>(
+fn instance_ctfe_evidence_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
     incoming: Option<DirectCall<'db>>,
@@ -494,8 +509,17 @@ fn lowering_entries<'db>(
 /// instance runs these evaluations' results, so entering it during evaluation
 /// adds their evidence. Evaluating such a value can reach the instance again;
 /// the cycle starts from nothing.
-#[salsa::tracked(returns(copy), cycle_initial = instance_lowering_evidence_cycle_initial)]
 pub(crate) fn instance_lowering_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    let evidence = instance_lowering_evidence_cached(db, instance);
+    evidence.record_for_oracle(db);
+    evidence
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = instance_lowering_evidence_cycle_initial)]
+fn instance_lowering_evidence_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> PackageEvidence<'db> {
@@ -1037,8 +1061,17 @@ pub(super) fn written_proofs_evidence<'db>(
 /// call that supplies the implementation. The embedded libraries are trusted
 /// for every root and are not recorded; which of the packages named is
 /// trusted is the root's policy (`UnsafeTrust::judge_evidence`).
-#[salsa::tracked(returns(copy), cycle_initial = instance_impl_reliance_cycle_initial)]
 pub(crate) fn instance_impl_reliance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    let evidence = instance_impl_reliance_cached(db, instance);
+    evidence.record_for_oracle(db);
+    evidence
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = instance_impl_reliance_cycle_initial)]
+fn instance_impl_reliance_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> PackageEvidence<'db> {
@@ -1575,8 +1608,17 @@ fn candidate_charge_entries<'db>(
 /// The unsafe code used by the declarations of the implementations that the
 /// proofs of `instance` select, for an evaluation that enters it. Evaluating
 /// them can reach the instance again; the cycle starts from nothing.
-#[salsa::tracked(returns(copy), cycle_initial = instance_lowering_evidence_cycle_initial)]
 pub(crate) fn instance_selected_impl_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    let evidence = instance_selected_impl_evidence_cached(db, instance);
+    evidence.record_for_oracle(db);
+    evidence
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = instance_lowering_evidence_cycle_initial)]
+fn instance_selected_impl_evidence_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> PackageEvidence<'db> {
@@ -1638,8 +1680,17 @@ fn selection_declaration_evidence<'db>(
 /// what the requirements of its header and of its trait's header and bounds
 /// evaluate. Keyed by the implementation, so it creates no keys of its own; an
 /// evaluation that reaches it again is a cycle that starts from nothing.
-#[salsa::tracked(returns(copy), cycle_initial = impl_bound_evidence_cycle_initial)]
 fn impl_bound_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+) -> PackageEvidence<'db> {
+    let evidence = impl_bound_evidence_cached(db, implementation);
+    evidence.record_for_oracle(db);
+    evidence
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = impl_bound_evidence_cycle_initial)]
+fn impl_bound_evidence_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: ImplTrait<'db>,
 ) -> PackageEvidence<'db> {

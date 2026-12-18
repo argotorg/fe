@@ -178,8 +178,17 @@ enum EvmModularArithmetic {
 // initial value; the machine's ref site keeps that error shape stable across
 // iterations (see `SExpr::Const(SConst::Ref(..))` in `eval_expr`), so the
 // cycle converges to a recursion error instead of panicking.
-#[salsa::tracked(returns(clone), cycle_initial=eval_const_instance_cycle_initial)]
 pub fn eval_const_instance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> Evaluated<'db, SemConstId<'db>> {
+    let evaluated = eval_const_instance_cached(db, instance);
+    evaluated.evidence.record_for_oracle(db);
+    evaluated
+}
+
+#[salsa::tracked(returns(clone), cycle_initial=eval_const_instance_cycle_initial)]
+fn eval_const_instance_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> Evaluated<'db, SemConstId<'db>> {
@@ -204,8 +213,17 @@ fn eval_const_instance_cycle_initial<'db>(
     )))
 }
 
-#[salsa::tracked(returns(clone), cycle_initial=eval_const_ref_cycle_initial)]
 pub fn eval_const_ref<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cref: SemanticConstRef<'db>,
+) -> Evaluated<'db, SemConstId<'db>> {
+    let evaluated = eval_const_ref_cached(db, cref);
+    evaluated.evidence.record_for_oracle(db);
+    evaluated
+}
+
+#[salsa::tracked(returns(clone), cycle_initial=eval_const_ref_cycle_initial)]
+fn eval_const_ref_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     cref: SemanticConstRef<'db>,
 ) -> Evaluated<'db, SemConstId<'db>> {
@@ -230,8 +248,18 @@ fn eval_const_ref_cycle_initial<'db>(
     )))
 }
 
-#[salsa::tracked(returns(clone), cycle_initial=eval_body_owner_const_cycle_initial)]
 pub fn eval_body_owner_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    subst: GenericSubst<'db>,
+) -> Evaluated<'db, SemConstId<'db>> {
+    let evaluated = eval_body_owner_const_cached(db, owner, subst);
+    evaluated.evidence.record_for_oracle(db);
+    evaluated
+}
+
+#[salsa::tracked(returns(clone), cycle_initial=eval_body_owner_const_cycle_initial)]
+fn eval_body_owner_const_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
@@ -260,8 +288,19 @@ fn eval_body_owner_const_cycle_initial<'db>(
     )))
 }
 
-#[salsa::tracked(returns(clone), cycle_initial=eval_body_owner_const_with_args_cycle_initial)]
 pub fn eval_body_owner_const_with_args<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    subst: GenericSubst<'db>,
+    args: Vec<SemConstId<'db>>,
+) -> Evaluated<'db, SemConstId<'db>> {
+    let evaluated = eval_body_owner_const_with_args_cached(db, owner, subst, args);
+    evaluated.evidence.record_for_oracle(db);
+    evaluated
+}
+
+#[salsa::tracked(returns(clone), cycle_initial=eval_body_owner_const_with_args_cycle_initial)]
+fn eval_body_owner_const_with_args_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,

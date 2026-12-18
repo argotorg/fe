@@ -1281,7 +1281,13 @@ pub(crate) fn body_requirement_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
 ) -> &'db Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
-    body_requirement_evidence_query(db, BodyInferenceKey::new(db, owner))
+    let entries = body_requirement_evidence_query(db, BodyInferenceKey::new(db, owner));
+    if crate::analysis::semantic::ctfe::oracle::enabled() {
+        for &(_, evidence) in entries {
+            evidence.record_for_oracle(db);
+        }
+    }
+    entries
 }
 
 #[salsa::tracked(returns(ref))]
@@ -1826,10 +1832,20 @@ fn default_adt_goals<'db>(
     goals
 }
 
+fn declared_default_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    template: TyId<'db>,
+) -> &'db (Vec<TraitInstId<'db>>, PackageEvidence<'db>) {
+    let result = declared_default_goals_cached(db, owner, template);
+    result.1.record_for_oracle(db);
+    result
+}
+
 /// Only queried for an applied local type default introducing requirements.
 /// Keep the declaration's canonicalization evidence with its source.
 #[salsa::tracked(returns(ref))]
-fn declared_default_goals<'db>(
+fn declared_default_goals_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     template: TyId<'db>,

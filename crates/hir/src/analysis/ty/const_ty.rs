@@ -2232,8 +2232,18 @@ pub struct EvaluatedConstTy<'db> {
     pub evidence: PackageEvidence<'db>,
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=evaluate_const_ty_cycle_initial)]
 pub(crate) fn evaluate_const_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+) -> EvaluatedConstTy<'db> {
+    let evaluated = evaluate_const_ty_cached(db, const_ty, expected_ty);
+    evaluated.evidence.record_for_oracle(db);
+    evaluated
+}
+
+#[salsa::tracked(returns(copy), cycle_initial=evaluate_const_ty_cycle_initial)]
+fn evaluate_const_ty_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,

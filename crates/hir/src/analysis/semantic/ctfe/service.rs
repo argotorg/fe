@@ -1739,8 +1739,18 @@ pub fn force_const_computation<'db>(
     force_const_computation_with_cost(db, computation, config).0
 }
 
+pub(super) fn force_const_computation_with_cost<'db>(
+    db: &'db dyn HirAnalysisDb,
+    computation: ConstComputationId<'db>,
+    config: CtfeConfig,
+) -> (Evaluated<'db, VerifiedConstValueId<'db>>, usize) {
+    let result = force_const_computation_with_cost_cached(db, computation, config);
+    result.0.evidence.record_for_oracle(db);
+    result
+}
+
 #[salsa::tracked(returns(clone), cycle_initial=force_const_computation_cycle_initial)]
-fn force_const_computation_with_cost<'db>(
+fn force_const_computation_with_cost_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     computation: ConstComputationId<'db>,
     config: CtfeConfig,

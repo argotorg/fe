@@ -305,8 +305,19 @@ pub fn state_index_lanes<'db>(
     state_index_lanes_evaluated(db, scope, assumptions, collection_ty).lanes
 }
 
-#[salsa::tracked(returns(copy))]
 pub fn state_index_lanes_evaluated<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    collection_ty: TyId<'db>,
+) -> StateIndexLanesEvaluated<'db> {
+    let evaluated = state_index_lanes_evaluated_cached(db, scope, assumptions, collection_ty);
+    evaluated.evidence.record_for_oracle(db);
+    evaluated
+}
+
+#[salsa::tracked(returns(copy))]
+fn state_index_lanes_evaluated_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,

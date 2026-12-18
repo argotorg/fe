@@ -9140,6 +9140,38 @@ fn test_cli_check_deeply_nested_finite_wrapper_is_not_pinned_or_truncated() {
 }
 
 #[test]
+fn test_cli_check_finite_65_element_ring_is_not_pinned() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let app = root.join("app");
+    fs::create_dir_all(app.join("src")).expect("mkdir");
+    fs::write(
+        app.join("fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write fe.toml");
+    fs::write(
+        app.join("src/lib.fe"),
+        "pub struct Ring65<T, const N: usize> {\n\
+             pub next: *Ring65<T, { (N + 1) % 65 }>,\n\
+             pub item: T,\n\
+         }\n\
+         pub fn f(_ r: Ring65<u8, 0>) -> usize { 1 }\n",
+    )
+    .expect("write lib.fe");
+
+    let (out, rc) = run_fe_check_bounded(&app, 30).expect("app check did not finish in 30 s");
+    assert_eq!(
+        rc, 0,
+        "finite 65-element unpinned Ring65 parameter should check cleanly:\n{out}"
+    );
+    assert!(
+        !out.contains("state-only"),
+        "finite 65-element unpinned Ring65 must not be classified as pinned:\n{out}"
+    );
+}
+
+#[test]
 fn test_cli_trust_oracle_waits_for_all_modules_in_package() {
     let temp = tempdir().expect("tempdir");
     let root = temp.path();
@@ -9973,6 +10005,97 @@ fn test_cli_trust_oracle_fires_on_a_known_hole() {
         trust_oracle_packages(&out),
         std::collections::BTreeSet::from(["u2".to_string()]),
         "the check prints the ungranted package:\n{out}"
+    );
+}
+
+#[test]
+fn test_cli_trust_oracle_replays_cached_evidence_across_workspace_members() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("t/fe.toml", "[ingot]\nname = \"t\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "t/src/lib.fe",
+        "pub trait HasX { const X: usize }\n\
+         pub trait Get { const V: usize }\n",
+    );
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "dep/fe.toml",
+        "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nt = { path = \"../t\" }\n\
+         u = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "dep/src/lib.fe",
+        "pub struct D {}\n\
+         impl t::HasX for D { const X: usize = u::peek() }\n",
+    );
+    write_file(
+        "ws/fe.toml",
+        "[workspace]\nmembers = [\"member_a\", \"member_b\"]\n",
+    );
+    write_file(
+        "ws/member_a/fe.toml",
+        "[ingot]\nname = \"member_a\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nt = { path = \"../../t\" }\n\
+         u = { path = \"../../u\", allow_unsafe = true }\n\
+         dep = { path = \"../../dep\" }\n",
+    );
+    write_file(
+        "ws/member_a/src/lib.fe",
+        "pub struct A<T> { pub t: T }\n\
+         impl<T: t::HasX> t::Get for A<T> { const V: usize = T::X }\n\
+         pub fn a() -> usize { <A<dep::D> as t::Get>::V }\n",
+    );
+    write_file(
+        "ws/member_b/fe.toml",
+        "[ingot]\nname = \"member_b\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nt = { path = \"../../t\" }\n\
+         u = { path = \"../../u\" }\n\
+         dep = { path = \"../../dep\" }\n",
+    );
+    write_file(
+        "ws/member_b/src/lib.fe",
+        "pub struct B<T> { pub t: T }\n\
+         impl<T: t::HasX> t::Get for B<T> { const V: usize = T::X }\n\
+         pub fn b() -> usize { <B<dep::D> as t::Get>::V }\n",
+    );
+
+    let ws = root.join("ws");
+    let (out, rc) =
+        run_fe_check_bounded_with_env(&ws, 90, &[("FE_TRUST_ORACLE", "1")]).expect("finishes");
+    assert_ne!(rc, 0, "member_b must refuse untrusted u:\n{out}");
+    assert!(
+        trust_oracle_packages(&out).is_empty(),
+        "nothing is unjudged when member_b judges u:\n{out}"
+    );
+
+    let (out, rc) = run_fe_check_bounded_with_env(
+        &ws,
+        90,
+        &[
+            ("FE_TRUST_ORACLE", "1"),
+            ("FE_TRUST_ORACLE_SELFTEST", "hide-use-denials"),
+        ],
+    )
+    .expect("finishes");
+    assert_ne!(rc, 0, "verdict does not change under selftest:\n{out}");
+    assert_eq!(
+        trust_oracle_packages(&out),
+        std::collections::BTreeSet::from(["u".to_string()]),
+        "oracle must report u for member_b even when member_a evaluated dep first:\n{out}"
     );
 }
 

@@ -215,8 +215,17 @@ fn field_abi_failures_evaluated<'db>(
 /// The unsafe code that checking the fields of the msg variant `struct_`
 /// used: the evaluation of the `SolCompat` types of its fields, which the
 /// check of the variant's fields and of its `sol("...")` signature make.
-#[salsa::tracked(returns(copy))]
 pub(crate) fn msg_variant_abi_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    struct_: Struct<'db>,
+) -> PackageEvidence<'db> {
+    let evidence = msg_variant_abi_evidence_cached(db, struct_);
+    evidence.record_for_oracle(db);
+    evidence
+}
+
+#[salsa::tracked(returns(copy))]
+fn msg_variant_abi_evidence_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     struct_: Struct<'db>,
 ) -> PackageEvidence<'db> {

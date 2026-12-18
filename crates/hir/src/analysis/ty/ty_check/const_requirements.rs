@@ -3132,10 +3132,25 @@ impl<'db> WrittenRoots<'db> {
     }
 }
 
+fn written_requirement_evidence_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    region: WrittenTypeRegion<'db>,
+    subst: Option<CompleteSubst<'db>>,
+    requester: Option<crate::Ingot<'db>>,
+) -> &'db Vec<WrittenEvidence<'db>> {
+    let entries = written_requirement_evidence_query_cached(db, region, subst, requester);
+    if crate::analysis::semantic::ctfe::oracle::enabled() {
+        for entry in entries {
+            entry.evidence.record_for_oracle(db);
+        }
+    }
+    entries
+}
+
 /// Candidate charges belong to trust evidence. Checking the ordinary
 /// requirements of written types does not need their dependency-graph reads.
 #[salsa::tracked(returns(ref), cycle_initial = written_requirement_evidence_cycle_initial)]
-fn written_requirement_evidence_query<'db>(
+fn written_requirement_evidence_query_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
     subst: Option<CompleteSubst<'db>>,
@@ -3685,12 +3700,26 @@ pub(crate) fn is_candidate_header_body<'db>(
         .contains(&body)
 }
 
+pub(crate) fn candidate_written_terms<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    receiver: Option<(crate::hir_def::Func<'db>, HirTyId<'db>)>,
+) -> &'db (
+    Vec<TyId<'db>>,
+    Vec<(TraitInstId<'db>, ProjectionName<'db>)>,
+    PackageEvidence<'db>,
+) {
+    let result = candidate_written_terms_cached(db, owner, receiver);
+    result.2.record_for_oracle(db);
+    result
+}
+
 /// Recover computations erased by expansion of an alias in an admitted
 /// implementation. The ordinary written-type query eagerly checks members
 /// and defaults too. Here resolve only header paths, with bodies deferred,
 /// under the same assumptions as the candidate constraints.
-#[salsa::tracked]
-pub(crate) fn candidate_written_terms<'db>(
+#[salsa::tracked(returns(ref))]
+fn candidate_written_terms_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
     receiver: Option<(crate::hir_def::Func<'db>, HirTyId<'db>)>,
