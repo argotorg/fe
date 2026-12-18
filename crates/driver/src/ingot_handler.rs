@@ -186,6 +186,14 @@ impl<'a> IngotHandler<'a> {
         let updates = std::mem::take(&mut self.pending_workspace_member_updates);
         for (workspace_root, mut records) in updates {
             records.retain(|record| {
+                if self
+                    .db
+                    .dependency_graph()
+                    .workspace_root_for_member(self.db, &record.url)
+                    .is_some_and(|owner| owner != workspace_root)
+                {
+                    return false;
+                }
                 if !matches!(record.name.as_str(), "core" | "std") {
                     return true;
                 }
@@ -197,6 +205,31 @@ impl<'a> IngotHandler<'a> {
                 .replace_workspace_members(self.db, &workspace_root, records);
             self.revalidate_checked_workspace_builtin_entries(&workspace_root);
         }
+    }
+
+    fn expected_member_metadata_map(
+        &self,
+        workspace_root: &Url,
+        members: &[crate::ExpandedWorkspaceMember],
+    ) -> HashMap<Url, (SmolStr, common::ingot::Version)> {
+        members
+            .iter()
+            .filter_map(|member| {
+                if member.url == *workspace_root
+                    || self
+                        .db
+                        .dependency_graph()
+                        .workspace_root_for_member(self.db, &member.url)
+                        .is_some_and(|owner| owner != *workspace_root)
+                {
+                    return None;
+                }
+                let (Some(name), Some(version)) = (&member.name, &member.version) else {
+                    return None;
+                };
+                Some((member.url.clone(), (name.clone(), version.clone())))
+            })
+            .collect()
     }
 
     fn record_dependency_context(
@@ -766,7 +799,7 @@ impl<'a> IngotHandler<'a> {
         self.validated_workspace_builtins
             .insert(resource.ingot_url.clone());
 
-        let (mut members, all_member_urls) = match selection {
+        let (mut members, all_member_urls, expected_by_member) = match selection {
             WorkspaceMemberSelection::All => {
                 match crate::expand_workspace_members(
                     &workspace,
@@ -779,7 +812,9 @@ impl<'a> IngotHandler<'a> {
                             .filter(|member| member.url != resource.ingot_url)
                             .map(|member| member.url.clone())
                             .collect();
-                        (members, urls)
+                        let expected =
+                            self.expected_member_metadata_map(&resource.ingot_url, &members);
+                        (members, urls, expected)
                     }
                     Err(error) => {
                         self.db.dependency_graph().reconcile_workspace_member_roots(
@@ -796,16 +831,21 @@ impl<'a> IngotHandler<'a> {
                 }
             }
             _ => {
-                let urls = match crate::expand_workspace_members(
+                let (urls, expected) = match crate::expand_workspace_members(
                     &workspace,
                     &resource.ingot_url,
                     WorkspaceMemberSelection::All,
                 ) {
-                    Ok(all_members) => all_members
-                        .into_iter()
-                        .filter(|member| member.url != resource.ingot_url)
-                        .map(|member| member.url)
-                        .collect(),
+                    Ok(all_members) => {
+                        let expected =
+                            self.expected_member_metadata_map(&resource.ingot_url, &all_members);
+                        let urls = all_members
+                            .into_iter()
+                            .filter(|member| member.url != resource.ingot_url)
+                            .map(|member| member.url)
+                            .collect();
+                        (urls, expected)
+                    }
                     Err(error) => {
                         self.db.dependency_graph().reconcile_workspace_member_roots(
                             self.db,
@@ -838,7 +878,7 @@ impl<'a> IngotHandler<'a> {
                         return Vec::new();
                     }
                 };
-                (members, urls)
+                (members, urls, expected)
             }
         };
         self.db.dependency_graph().reconcile_workspace_member_roots(
@@ -846,6 +886,13 @@ impl<'a> IngotHandler<'a> {
             &resource.ingot_url,
             &all_member_urls,
         );
+        self.db
+            .dependency_graph()
+            .reconcile_workspace_expected_member_metadata(
+                self.db,
+                &resource.ingot_url,
+                &expected_by_member,
+            );
 
         for member in &mut members {
             let explicit_name = member.name.clone();
@@ -1170,6 +1217,8 @@ impl<'a> IngotHandler<'a> {
                         WorkspaceMemberSelection::All,
                     ) {
                         Ok(all_members) => {
+                            let expected_by_member =
+                                self.expected_member_metadata_map(workspace_root, &all_members);
                             let all_member_urls: HashSet<Url> = all_members
                                 .into_iter()
                                 .filter(|member| member.url != *workspace_root)
@@ -1180,6 +1229,13 @@ impl<'a> IngotHandler<'a> {
                                 workspace_root,
                                 &all_member_urls,
                             );
+                            self.db
+                                .dependency_graph()
+                                .reconcile_workspace_expected_member_metadata(
+                                    self.db,
+                                    workspace_root,
+                                    &expected_by_member,
+                                );
                         }
                         Err(_) => {
                             self.db
@@ -1533,6 +1589,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
             if let Some(previous_ws) = previous_workspace_root.as_ref()
                 && previous_ws != workspace_root
             {
+                self.db
+                    .dependency_graph()
+                    .clear_expected_member_metadata(self.db, &ingot_url);
                 self.db
                     .dependency_graph()
                     .unregister_checked_workspace_builtin_member(

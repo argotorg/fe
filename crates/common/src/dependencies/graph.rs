@@ -321,12 +321,13 @@ impl DependencyGraph {
             self.set_workspace_members(db).to(members);
         }
 
-        // Ensure reverse member roots exist for all newly selected records.
+        // Ensure reverse member roots exist for newly selected records without
+        // overwriting ownership already assigned to another workspace.
         let missing_roots: Vec<Url> = {
             let roots = self.workspace_root_by_member(db);
             records
                 .iter()
-                .filter(|record| roots.get(&record.url) != Some(workspace_root))
+                .filter(|record| !roots.contains_key(&record.url))
                 .map(|record| record.url.clone())
                 .collect()
         };
@@ -485,6 +486,50 @@ impl DependencyGraph {
         url: &Url,
     ) -> Option<(SmolStr, Version)> {
         self.expected_member_metadata(db).get(url).cloned()
+    }
+
+    pub fn clear_expected_member_metadata(&self, db: &mut dyn InputDb, url: &Url) {
+        if !self.expected_member_metadata(db).contains_key(url) {
+            return;
+        }
+        let mut map = self.expected_member_metadata(db).clone();
+        map.remove(url);
+        self.set_expected_member_metadata(db).to(map);
+    }
+
+    pub fn reconcile_workspace_expected_member_metadata(
+        &self,
+        db: &mut dyn InputDb,
+        workspace_root: &Url,
+        expected_by_member: &HashMap<Url, (SmolStr, Version)>,
+    ) {
+        let roots = self.workspace_root_by_member(db);
+        let current = self.expected_member_metadata(db);
+        let to_remove: Vec<Url> = roots
+            .iter()
+            .filter(|&(member_url, ws)| {
+                ws == workspace_root
+                    && !expected_by_member.contains_key(member_url)
+                    && current.contains_key(member_url)
+            })
+            .map(|(member_url, _)| member_url.clone())
+            .collect();
+        let to_upsert: Vec<(Url, (SmolStr, Version))> = expected_by_member
+            .iter()
+            .filter(|&(member_url, desired)| current.get(member_url) != Some(desired))
+            .map(|(member_url, desired)| (member_url.clone(), desired.clone()))
+            .collect();
+        if to_remove.is_empty() && to_upsert.is_empty() {
+            return;
+        }
+        let mut updated = current.clone();
+        for member_url in to_remove {
+            updated.remove(&member_url);
+        }
+        for (member_url, desired) in to_upsert {
+            updated.insert(member_url, desired);
+        }
+        self.set_expected_member_metadata(db).to(updated);
     }
 
     pub fn contains_url(&self, db: &dyn InputDb, url: &Url) -> bool {
