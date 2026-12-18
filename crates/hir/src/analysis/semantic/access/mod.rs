@@ -1149,6 +1149,9 @@ impl<'db> EvaluationTrust<'db> {
                 if !visited.insert(dependent.clone()) {
                     continue;
                 }
+                if graph.is_workspace_root(db, &dependent) {
+                    continue;
+                }
                 if graph.is_trust_root(db, &dependent)
                     && seen.insert(dependent.clone())
                     && let Some(root) = db.workspace().containing_ingot(db, dependent.clone())

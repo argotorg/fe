@@ -359,12 +359,24 @@ impl DependencyGraph {
         }
     }
 
+    /// Whether `url` is a workspace container manifest rather than an ingot.
+    pub fn is_workspace_root(&self, db: &dyn InputDb, url: &Url) -> bool {
+        self.workspace_members(db).contains_key(url)
+            || self
+                .workspace_root_by_member(db)
+                .values()
+                .any(|workspace_root| workspace_root == url)
+    }
+
     /// Whether `url` is the user's own code rather than a dependency: an
     /// ingot a build was asked for or a member of its workspace, an ingot
     /// nothing in the graph depends on, or one the graph does not know (a
-    /// standalone file). A member of a dependency's own workspace is a
-    /// dependency.
+    /// standalone file). Workspace container manifests and members of a
+    /// dependency's workspace are not trust roots.
     pub fn is_trust_root(&self, db: &dyn InputDb, url: &Url) -> bool {
+        if self.is_workspace_root(db, url) {
+            return false;
+        }
         let Some(&idx) = self.node_map(db).get(url) else {
             return true;
         };
@@ -450,10 +462,63 @@ impl DependencyGraph {
         let mut pending = Vec::new();
         let mut collected = HashSet::new();
 
+        let workspace_core =
+            root_workspace.and_then(|ws| self.workspace_builtin_member(db, ws, "core"));
+        let workspace_std =
+            root_workspace.and_then(|ws| self.workspace_builtin_member(db, ws, "std"));
+        let implicit_workspace_builtin = |name: &str, builtin_url: Option<&Url>| -> Option<Url> {
+            let workspace_root = root_workspace?;
+            let builtin_url = builtin_url?;
+            let registered =
+                self.workspace_members_by_name(db, workspace_root, &SmolStr::new(name));
+            matches!(registered.as_slice(), [member] if member.url == *builtin_url)
+                .then(|| builtin_url.clone())
+        };
+        let implicit_core = implicit_workspace_builtin("core", workspace_core.as_ref());
+        let implicit_std = implicit_workspace_builtin("std", workspace_std.as_ref());
+        let push_url = |url: &Url, pending: &mut Vec<NodeIndex>, collected: &mut HashSet<Url>| {
+            if let Some(&idx) = node_map.get(url) {
+                if !collected.contains(url) {
+                    pending.push(idx);
+                }
+            } else {
+                collected.insert(url.clone());
+            }
+        };
+        let enqueue_implicit_builtins =
+            |url: &Url,
+             idx: Option<NodeIndex>,
+             pending: &mut Vec<NodeIndex>,
+             collected: &mut HashSet<Url>| {
+                if root_workspace.is_none() || members.get(url) != root_workspace {
+                    return;
+                }
+                let has_explicit = |alias: &str| {
+                    idx.is_some_and(|idx| graph.edges(idx).any(|edge| edge.weight().0 == alias))
+                };
+                let is_core = workspace_core.as_ref() == Some(url);
+                let is_std = workspace_std.as_ref() == Some(url);
+                // `core` is not given `std`, as the embedded one is not: a grant
+                // that `std` makes is no grant to `core`.
+                if !is_core
+                    && !has_explicit("core")
+                    && let Some(core_url) = implicit_core.as_ref()
+                {
+                    push_url(core_url, pending, collected);
+                }
+                if !is_core
+                    && !is_std
+                    && !has_explicit("std")
+                    && let Some(std_url) = implicit_std.as_ref()
+                {
+                    push_url(std_url, pending, collected);
+                }
+            };
+
         if let Some(&idx) = node_map.get(root) {
             pending.push(idx);
-        } else {
-            collected.insert(root.clone());
+        } else if collected.insert(root.clone()) {
+            enqueue_implicit_builtins(root, None, &mut pending, &mut collected);
         }
 
         for idx in graph.node_indices() {
@@ -462,27 +527,10 @@ impl DependencyGraph {
             }
         }
 
-        if let Some(workspace_root) = root_workspace {
-            let unique = |name: &str| self.workspace_builtin_member(db, workspace_root, name);
-            // `core` is not given `std`, as the embedded one is not: a grant
-            // that `std` makes is no grant to `core`.
-            let root_is_core = unique("core").as_ref() == Some(root);
-            for name in ["core", "std"] {
-                if name == "std" && root_is_core {
-                    continue;
-                }
-                if let Some(member_url) = unique(name) {
-                    if let Some(&idx) = node_map.get(&member_url) {
-                        pending.push(idx);
-                    } else {
-                        collected.insert(member_url);
-                    }
-                }
-            }
-        }
-
         while let Some(idx) = pending.pop() {
-            if collected.insert(graph[idx].clone()) {
+            let url = &graph[idx];
+            if collected.insert(url.clone()) {
+                enqueue_implicit_builtins(url, Some(idx), &mut pending, &mut collected);
                 pending.extend(
                     graph
                         .edges(idx)
@@ -495,11 +543,12 @@ impl DependencyGraph {
     }
 
     /// The ingots whose unsafe code `root` may use: `root` itself, embedded
-    /// `core` and `std`, any unique workspace `core` or `std` member of
-    /// `root`'s workspace, and every dependency reached from a trusted ingot
-    /// either with `allow_unsafe = true` or as a member of `root`'s own
-    /// workspace. An unrelated sibling's `allow_unsafe = true` grants nothing
-    /// to `root`, and an untrusted ingot's `allow_unsafe` grants nothing.
+    /// `core` and `std`, any unique workspace `core` or `std` member resolved
+    /// for a member of `root`'s workspace, and every dependency reached from a
+    /// trusted ingot either with `allow_unsafe = true` or as a member of
+    /// `root`'s own workspace. An unrelated sibling's `allow_unsafe = true`
+    /// grants nothing to `root`, and an untrusted ingot's `allow_unsafe` grants
+    /// nothing.
     pub fn trusted_ingots_for(&self, db: &dyn InputDb, root: &Url) -> HashSet<Url> {
         self.collect_ingots_for(db, root, |graph, root_workspace, members, edge| {
             edge.weight().1.allow_unsafe
@@ -508,8 +557,8 @@ impl DependencyGraph {
     }
 
     /// Every ingot reachable from `root`, including embedded `core` and `std`,
-    /// any unique workspace `core` or `std` member of `root`'s workspace, and
-    /// transitive dependencies following outgoing edges.
+    /// any unique workspace `core` or `std` member resolved for a member of
+    /// `root`'s workspace, and transitive dependencies following outgoing edges.
     pub fn reachable_ingots_for(&self, db: &dyn InputDb, root: &Url) -> HashSet<Url> {
         self.collect_ingots_for(db, root, |_, _, _, _| true)
     }
@@ -836,5 +885,59 @@ mod tests {
         assert!(app_trusted.contains(&std.url) && app_trusted.contains(&ext));
         let std_trusted = graph.trusted_ingots_for(&db, &std.url);
         assert!(std_trusted.contains(&core.url) && std_trusted.contains(&ext));
+    }
+
+    #[test]
+    fn explicit_std_override_does_not_inherit_workspace_std_grants() {
+        let mut db = TestDatabase::default();
+        let graph = DependencyGraph::default(&db);
+        let ws = Url::parse("file:///ws/").unwrap();
+        let ext = Url::parse("file:///ext/u/").unwrap();
+        let custom_std = Url::parse("file:///ext/custom_std/").unwrap();
+        let member = |name: &str| WorkspaceMemberRecord {
+            name: name.into(),
+            version: None,
+            path: camino::Utf8PathBuf::from(name),
+            url: ws.join(&format!("{name}/")).unwrap(),
+        };
+        let (std, app, other) = (member("std"), member("app"), member("other"));
+        for record in [&std, &app, &other] {
+            graph.register_workspace_member(&mut db, &ws, record.clone());
+        }
+        graph.register_root_ingot(&mut db, &ws);
+        graph.add_dependency(
+            &mut db,
+            &std.url,
+            &ext,
+            "u".into(),
+            DependencyArguments {
+                allow_unsafe: true,
+                ..Default::default()
+            },
+        );
+        graph.add_dependency(
+            &mut db,
+            &app.url,
+            &custom_std,
+            "std".into(),
+            DependencyArguments::default(),
+        );
+        for user in [&app, &other] {
+            graph.add_dependency(
+                &mut db,
+                &user.url,
+                &ext,
+                "u".into(),
+                DependencyArguments::default(),
+            );
+        }
+
+        let app_trusted = graph.trusted_ingots_for(&db, &app.url);
+        assert!(!app_trusted.contains(&std.url));
+        assert!(!app_trusted.contains(&ext));
+
+        let other_trusted = graph.trusted_ingots_for(&db, &other.url);
+        assert!(other_trusted.contains(&std.url));
+        assert!(other_trusted.contains(&ext));
     }
 }

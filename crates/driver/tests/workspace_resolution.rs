@@ -1381,3 +1381,109 @@ version = "0.1.0"
             .contains(&std_url)
     );
 }
+
+#[test]
+fn non_default_builtin_grants_apply_only_to_members_that_resolve_it() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let ws = root.join("ws");
+    let app_a = ws.join("ingots/app_a");
+    let app_b = ws.join("ingots/app_b");
+    let std = ws.join("ingots/std");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/*"]
+default-members = ["ingots/app_a", "ingots/app_b"]
+"#,
+    );
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_helper() {}\n");
+    write_file(
+        &app_a.join("fe.toml"),
+        r#"
+[ingot]
+name = "app_a"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "../std" }
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app_a.join("src/lib.fe"), "pub fn a() {}\n");
+    write_file(
+        &app_b.join("fe.toml"),
+        r#"
+[ingot]
+name = "app_b"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app_b.join("src/lib.fe"), "pub fn b() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let app_a_url = Url::from_directory_path(app_a.as_std_path()).unwrap();
+    let app_b_url = Url::from_directory_path(app_b.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+
+    let members = db.dependency_graph().workspace_member_records(&db, &ws_url);
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().any(|record| record.url == app_a_url));
+    assert!(members.iter().any(|record| record.url == app_b_url));
+    assert!(!members.iter().any(|record| record.url == std_url));
+
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws_url, "std"),
+        Some(std_url.clone())
+    );
+    let std_ingot = std_url
+        .ingot(&db)
+        .expect("std dependency ingot should be indexed");
+    assert!(is_authorized_builtin_library(
+        &db,
+        std_ingot,
+        BuiltinLibrary::Std
+    ));
+
+    let app_a_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_a_url);
+    assert!(app_a_trusted.contains(&std_url));
+    assert!(app_a_trusted.contains(&ext_url));
+
+    let app_b_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_b_url);
+    assert!(!app_b_trusted.contains(&std_url));
+    assert!(!app_b_trusted.contains(&ext_url));
+}

@@ -11,7 +11,7 @@ use common::{
     diagnostics::{DiagnosticPass, GlobalErrorCode},
     stdlib::{HasBuiltinCore, HasBuiltinStd},
 };
-use fe_driver::{DriverDataBase, init_ingot};
+use fe_driver::{DriverDataBase, init_ingot, init_workspace};
 use hir::{
     analysis::semantic::{
         EvaluationTrust, GenericSubst, IncompleteCharge, SemanticDiagnosticSpan,
@@ -286,4 +286,149 @@ fn incomplete_charge_is_reported_per_untrusted_root() {
             "a repeated incomplete request is not reported again"
         );
     }
+}
+
+#[test]
+fn inferred_roots_exclude_workspace_container_after_init_workspace() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write(
+        &root.join("l/fe.toml"),
+        "[ingot]\nname = \"l\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root.join("l/src/lib.fe"),
+        "pub unsafe const fn raw() -> usize { 7 }\n\
+         pub const fn through() -> usize { unsafe { raw() } }\n\
+         pub const NAMED: usize = through()\n",
+    );
+    let leaf_url = Url::from_directory_path(root.join("l")).unwrap();
+
+    // Workspace where the sole member grants `allow_unsafe = true` must not
+    // synthesize a denial from the workspace manifest node itself.
+    let ws_granted = root.join("ws_granted");
+    write(
+        &ws_granted.join("fe.toml"),
+        "[workspace]\nname = \"ws_granted\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\"]\n",
+    );
+    write(
+        &ws_granted.join("ingots/app/fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nl = { path = \"../../../l\", allow_unsafe = true }\n",
+    );
+    write(&ws_granted.join("ingots/app/src/lib.fe"), "pub fn f() {}\n");
+
+    let ws_granted_url = Url::from_directory_path(&ws_granted).unwrap();
+    let mut granted_db = DriverDataBase::default();
+    granted_db.initialize_builtin_core();
+    granted_db.initialize_builtin_std();
+    assert!(!init_workspace(&mut granted_db, &ws_granted_url));
+    assert!(
+        granted_db
+            .dependency_graph()
+            .is_workspace_root(&granted_db, &ws_granted_url)
+    );
+    assert!(
+        !granted_db
+            .dependency_graph()
+            .is_trust_root(&granted_db, &ws_granted_url)
+    );
+
+    let leaf = granted_db
+        .workspace()
+        .containing_ingot(&granted_db, leaf_url.clone())
+        .expect("leaf ingot");
+    let named = leaf
+        .all_modules(&granted_db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_items(&granted_db).iter().copied())
+        .find_map(|item| match item {
+            ItemKind::Const(const_) => Some(const_),
+            _ => None,
+        })
+        .expect("the leaf declares a constant");
+    let evaluated = eval_body_owner_const(
+        &granted_db,
+        BodyOwner::Const(named),
+        GenericSubst::none(&granted_db),
+    );
+    assert!(!evaluated.evidence.is_empty());
+    let trust = EvaluationTrust::new(&granted_db, leaf.all_modules(&granted_db)[0]);
+    let mut seen = FxHashSet::default();
+    let mut incomplete = FxHashSet::default();
+    let judgment = trust.judge_evidence(
+        &granted_db,
+        evaluated.evidence,
+        SemanticDiagnosticSpan::Item(ItemKind::Const(named)),
+        &mut seen,
+        &mut incomplete,
+    );
+    assert!(judgment.denied.is_empty());
+    assert!(judgment.incomplete.is_empty());
+
+    // Mixed workspace where one member grants and one denies must report only
+    // the denying member, never the workspace container or granting member.
+    let ws_mixed = root.join("ws_mixed");
+    write(
+        &ws_mixed.join("fe.toml"),
+        "[workspace]\nname = \"ws_mixed\"\nversion = \"0.1.0\"\nmembers = [\"ingots/granted\", \"ingots/denied\"]\n",
+    );
+    write(
+        &ws_mixed.join("ingots/granted/fe.toml"),
+        "[ingot]\nname = \"granted\"\nversion = \"0.1.0\"\n\n[dependencies]\nl = { path = \"../../../l\", allow_unsafe = true }\n",
+    );
+    write(
+        &ws_mixed.join("ingots/granted/src/lib.fe"),
+        "pub fn g() {}\n",
+    );
+    write(
+        &ws_mixed.join("ingots/denied/fe.toml"),
+        "[ingot]\nname = \"denied\"\nversion = \"0.1.0\"\n\n[dependencies]\nl = { path = \"../../../l\" }\n",
+    );
+    write(
+        &ws_mixed.join("ingots/denied/src/lib.fe"),
+        "pub fn d() {}\n",
+    );
+
+    let ws_mixed_url = Url::from_directory_path(&ws_mixed).unwrap();
+    let mut mixed_db = DriverDataBase::default();
+    mixed_db.initialize_builtin_core();
+    mixed_db.initialize_builtin_std();
+    assert!(!init_workspace(&mut mixed_db, &ws_mixed_url));
+
+    let leaf = mixed_db
+        .workspace()
+        .containing_ingot(&mixed_db, leaf_url)
+        .expect("leaf ingot");
+    let named = leaf
+        .all_modules(&mixed_db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_items(&mixed_db).iter().copied())
+        .find_map(|item| match item {
+            ItemKind::Const(const_) => Some(const_),
+            _ => None,
+        })
+        .expect("the leaf declares a constant");
+    let evaluated = eval_body_owner_const(
+        &mixed_db,
+        BodyOwner::Const(named),
+        GenericSubst::none(&mixed_db),
+    );
+    assert!(!evaluated.evidence.is_empty());
+    let trust = EvaluationTrust::new(&mixed_db, leaf.all_modules(&mixed_db)[0]);
+    let mut seen = FxHashSet::default();
+    let mut incomplete = FxHashSet::default();
+    let judgment = trust.judge_evidence(
+        &mixed_db,
+        evaluated.evidence,
+        SemanticDiagnosticSpan::Item(ItemKind::Const(named)),
+        &mut seen,
+        &mut incomplete,
+    );
+    assert!(judgment.incomplete.is_empty());
+    let denied_names: Vec<_> = judgment
+        .denied
+        .iter()
+        .map(|used| ingot_name(&mixed_db, used.root))
+        .collect();
+    assert_eq!(denied_names, vec!["denied"]);
 }
