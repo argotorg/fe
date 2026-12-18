@@ -4257,8 +4257,8 @@ fn growing_cycles_from<'db>(
     // walk from one of its parameters across a growing flow.
     let mut reported = vec![false; components];
     let mut cycles = IndexMap::default();
-    let growing_adts = adts
-        .iter()
+    let growing_adts = fields
+        .keys()
         .copied()
         .filter(|adt| {
             adt.params(db)
@@ -4291,10 +4291,134 @@ fn growing_cycles_from<'db>(
             .collect();
         cycles.insert(adt, cycle);
     }
+    let checked: IndexSet<AdtDef<'db>> = fields.keys().copied().collect();
+    let computed_cyclic = computed_cyclic_adts(db, &fields, &terms);
     GrowingCycles {
         cycles,
         adts: growing_adts,
+        checked,
+        computed_cyclic,
     }
+}
+
+fn computed_cyclic_adts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    fields: &IndexMap<AdtDef<'db>, Vec<(AdtCycleMember<'db>, TyId<'db>)>>,
+    terms: &IndexMap<TyId<'db>, (TyId<'db>, usize)>,
+) -> IndexSet<AdtDef<'db>> {
+    if fields.is_empty() {
+        return IndexSet::default();
+    }
+    let mut term_computed = vec![false; terms.len()];
+    for (idx, (&ty, _)) in terms.iter().enumerate() {
+        term_computed[idx] = match ty.data(db) {
+            TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
+            TyData::ConstTy(value) => matches!(
+                value.data(db),
+                ConstTyData::Abstract(..)
+                    | ConstTyData::Computation { .. }
+                    | ConstTyData::UnEvaluated { .. }
+            ),
+            TyData::TyApp(lhs, rhs) => {
+                term_computed[terms.get_index_of(lhs).unwrap()]
+                    || term_computed[terms.get_index_of(rhs).unwrap()]
+            }
+            _ => false,
+        };
+    }
+
+    let n = fields.len();
+    let mut adt_edges: Vec<(usize, usize, bool)> = Vec::new();
+    let mut outgoing = vec![Vec::new(); n];
+    let mut incoming = vec![Vec::new(); n];
+    for (adt_idx, (_, adt_fields)) in fields.iter().enumerate() {
+        let mut visited = FxHashSet::default();
+        let mut stack: Vec<TyId<'db>> = adt_fields.iter().map(|(_, ty)| *ty).collect();
+        while let Some(ty) = stack.pop() {
+            if !visited.insert(ty) {
+                continue;
+            }
+            match ty.data(db) {
+                TyData::TyApp(lhs, rhs) => {
+                    let (head, _) = terms[&ty];
+                    if let TyData::TyBase(TyBase::Adt(target)) = head.data(db)
+                        && let Some(target_idx) = fields.get_index_of(target)
+                    {
+                        let is_computed = term_computed[terms.get_index_of(rhs).unwrap()];
+                        let edge_idx = adt_edges.len();
+                        adt_edges.push((adt_idx, target_idx, is_computed));
+                        outgoing[adt_idx].push(edge_idx);
+                        incoming[target_idx].push(edge_idx);
+                    }
+                    stack.push(*lhs);
+                    stack.push(*rhs);
+                }
+                TyData::TyBase(TyBase::Adt(target)) => {
+                    if let Some(target_idx) = fields.get_index_of(target) {
+                        let edge_idx = adt_edges.len();
+                        adt_edges.push((adt_idx, target_idx, false));
+                        outgoing[adt_idx].push(edge_idx);
+                        incoming[target_idx].push(edge_idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut finished = Vec::with_capacity(n);
+    let mut visited = vec![false; n];
+    for root in 0..n {
+        if visited[root] {
+            continue;
+        }
+        visited[root] = true;
+        let mut stack = vec![(root, 0)];
+        while let Some(&(node, next)) = stack.last() {
+            if let Some(&edge_idx) = outgoing[node].get(next) {
+                stack.last_mut().expect("non-empty").1 += 1;
+                let to = adt_edges[edge_idx].1;
+                if !visited[to] {
+                    visited[to] = true;
+                    stack.push((to, 0));
+                }
+            } else {
+                finished.push(node);
+                stack.pop();
+            }
+        }
+    }
+    let mut scc = vec![usize::MAX; n];
+    let mut scc_count = 0;
+    for &root in finished.iter().rev() {
+        if scc[root] != usize::MAX {
+            continue;
+        }
+        scc[root] = scc_count;
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            for &edge_idx in &incoming[node] {
+                let from = adt_edges[edge_idx].0;
+                if scc[from] == usize::MAX {
+                    scc[from] = scc_count;
+                    stack.push(from);
+                }
+            }
+        }
+        scc_count += 1;
+    }
+
+    let mut computed_sccs = vec![false; scc_count];
+    for &(from, to, is_computed) in &adt_edges {
+        if is_computed && scc[from] == scc[to] {
+            computed_sccs[scc[from]] = true;
+        }
+    }
+    fields
+        .keys()
+        .enumerate()
+        .filter_map(|(idx, adt)| computed_sccs[scc[idx]].then_some(*adt))
+        .collect()
 }
 
 // Type checking a field type's const body asks which ADTs grow; until the
@@ -4307,6 +4431,8 @@ fn ingot_growing_cycles_cycle_initial<'db>(
     GrowingCycles {
         cycles: IndexMap::default(),
         adts: IndexSet::default(),
+        checked: IndexSet::default(),
+        computed_cyclic: IndexSet::default(),
     }
 }
 
@@ -4317,6 +4443,10 @@ pub struct GrowingCycles<'db> {
     pub cycles: IndexMap<AdtDef<'db>, Vec<AdtCycleMember<'db>>>,
     /// The ADTs with a parameter in a growing component.
     pub adts: IndexSet<AdtDef<'db>>,
+    /// All ADTs reachable through fields from the query roots.
+    pub checked: IndexSet<AdtDef<'db>>,
+    /// ADTs in a field cycle carrying computed type/const arguments.
+    pub computed_cyclic: IndexSet<AdtDef<'db>>,
 }
 
 /// Whether `adt` is part of a growing recursive cycle, so its applications
@@ -4330,26 +4460,41 @@ pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bo
 /// `adt` grows depends on those ADTs only: a parameter lies in a component of the
 /// flow graph that its own field types, and the fields of the ADTs they name,
 /// build. The rest of the package is not lowered.
-#[salsa::tracked(cycle_initial = adt_growing_cycles_cycle_initial)]
-fn adt_growing_cycles<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> GrowingCycles<'db> {
-    growing_cycles_from(db, vec![adt], false)
-}
-
-/// Whether `adt` is part of a growing cycle across all types written in its
-/// fields, including zero-length or symbolic arrays and unexposed ADT
-/// arguments. Used by trust collection, which visits every field type
-/// rather than only values reachable at runtime.
-#[salsa::tracked(returns(copy))]
-pub(crate) fn adt_field_graph_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    adt_field_graph_growing_cycles(db, adt).adts.contains(&adt)
-}
-
-#[salsa::tracked(cycle_initial = adt_growing_cycles_cycle_initial)]
-fn adt_field_graph_growing_cycles<'db>(
+#[salsa::tracked(returns(ref), cycle_initial = adt_growing_cycles_cycle_initial)]
+pub(crate) fn adt_growing_cycles<'db>(
     db: &'db dyn HirAnalysisDb,
     adt: AdtDef<'db>,
 ) -> GrowingCycles<'db> {
-    growing_cycles_from(db, vec![adt], true)
+    growing_cycles_from(db, vec![adt], false)
+}
+
+pub(crate) struct FieldGraphGrowth<'db> {
+    pub value_growing: IndexSet<AdtDef<'db>>,
+    pub field_growing: IndexSet<AdtDef<'db>>,
+    pub computed_cyclic: IndexSet<AdtDef<'db>>,
+}
+
+/// Computes growth classification once across the entire ADT subgraph
+/// reachable through fields from `roots`, without lowering unrelated
+/// declarations.
+pub(crate) fn field_graph_growth<'db>(
+    db: &'db dyn HirAnalysisDb,
+    roots: Vec<AdtDef<'db>>,
+) -> FieldGraphGrowth<'db> {
+    if roots.is_empty() {
+        return FieldGraphGrowth {
+            value_growing: IndexSet::default(),
+            field_growing: IndexSet::default(),
+            computed_cyclic: IndexSet::default(),
+        };
+    }
+    let value_growing = growing_cycles_from(db, roots.clone(), false).adts;
+    let all_fields = growing_cycles_from(db, roots, true);
+    FieldGraphGrowth {
+        value_growing,
+        field_growing: all_fields.adts,
+        computed_cyclic: all_fields.computed_cyclic,
+    }
 }
 
 fn adt_growing_cycles_cycle_initial<'db>(
@@ -4360,6 +4505,8 @@ fn adt_growing_cycles_cycle_initial<'db>(
     GrowingCycles {
         cycles: IndexMap::default(),
         adts: IndexSet::default(),
+        checked: IndexSet::default(),
+        computed_cyclic: IndexSet::default(),
     }
 }
 

@@ -25,7 +25,8 @@ use super::{
     unify::UnificationTable,
 };
 use crate::analysis::HirAnalysisDb;
-use crate::semantic::adt_grows;
+use crate::semantic::{GrowingCycles, adt_growing_cycles};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Represents a ADT type definition.
 #[salsa::tracked]
@@ -131,6 +132,23 @@ fn ty_pin_cycle_fn<'db>(
 /// in a tuple or array element; see `TyId::pinned_part`.
 #[salsa::tracked(returns(copy), cycle_initial = ty_pinned_part_cycle_initial)]
 pub(crate) fn ty_pinned_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
+    let mut seen = FxHashSet::default();
+    let mut computed_expansions = FxHashMap::default();
+    walk_pinned_part(db, ty, None, &mut seen, &mut computed_expansions)
+}
+
+fn walk_pinned_part<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    growing: Option<&GrowingCycles<'db>>,
+    seen: &mut FxHashSet<TyId<'db>>,
+    computed_expansions: &mut FxHashMap<AdtDef<'db>, usize>,
+) -> Option<TyId<'db>> {
+    const MAX_COMPUTED_RECURSIVE_EXPANSIONS: usize = 64;
+
+    if !seen.insert(ty) {
+        return None;
+    }
     match ty.base_ty(db).data(db) {
         TyData::TyBase(TyBase::Adt(adt)) => {
             if ty.may_be_pinned(db) {
@@ -140,32 +158,46 @@ pub(crate) fn ty_pinned_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
             // growing type, rejected where it is defined, reaches a new type
             // through each pointer, so its fields are never searched.
             let args = ty.generic_args(db);
-            if args.len() != adt.params(db).len() || adt_grows(db, *adt) {
+            if args.len() != adt.params(db).len() {
                 return None;
+            }
+            let g = match growing {
+                Some(g) if g.checked.contains(adt) => g,
+                _ => adt_growing_cycles(db, *adt),
+            };
+            if g.adts.contains(adt) {
+                return None;
+            }
+            if g.computed_cyclic.contains(adt) {
+                let count = computed_expansions.entry(*adt).or_insert(0);
+                if *count >= MAX_COMPUTED_RECURSIVE_EXPANSIONS {
+                    return None;
+                }
+                *count += 1;
             }
             // A field of an associated type holds the type it names.
             adt.fields(db)
                 .iter()
                 .flat_map(|variant| variant.iter_types(db))
                 .find_map(|field| {
-                    normalize_ty(
+                    let field_ty = normalize_ty(
                         db,
                         field.instantiate(db, args),
                         adt.scope(db),
                         PredicateListId::empty_list(db),
-                    )
-                    .pinned_part(db)
+                    );
+                    walk_pinned_part(db, field_ty, Some(g), seen, computed_expansions)
                 })
         }
         TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array)) => ty
             .generic_args(db)
             .iter()
-            .find_map(|elem| elem.pinned_part(db)),
+            .find_map(|elem| walk_pinned_part(db, *elem, growing, seen, computed_expansions)),
         // A memory pointer's target lies in memory, where a pinned type never
         // does; a state pointer is a handle to a place in state.
         TyData::TyBase(TyBase::Prim(PrimTy::Ptr(
             AddressSpace::Memory | AddressSpace::Calldata | AddressSpace::Code,
-        ))) => ty.as_ptr(db)?.0.pinned_part(db),
+        ))) => walk_pinned_part(db, ty.as_ptr(db)?.0, growing, seen, computed_expansions),
         _ => None,
     }
 }

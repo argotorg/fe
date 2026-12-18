@@ -8665,6 +8665,36 @@ fn test_cli_trust_oracle_isolates_workspace_members() {
     );
 }
 
+#[test]
+fn test_cli_check_ends_on_computed_recursive_adt_argument() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "app/src/lib.fe",
+        "pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n\
+         pub fn f(_ n: PtrNode<0>) -> usize { 1 }\n",
+    );
+    let _ = run_fe_check_bounded(&root.join("app"), 90)
+        .unwrap_or_else(|| panic!("checking did not finish within 90 s"));
+}
+
 /// Reading the checked package's own closed associated constant relies on the
 /// `unsafe impl` that selecting the implementation uses, though the constant's
 /// own body is judged where it is declared. The same reliance is refused when

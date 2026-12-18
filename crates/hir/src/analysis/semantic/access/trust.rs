@@ -30,7 +30,7 @@ use url::Url;
 
 use crate::analysis::ty::trait_resolution::candidates::CandidateOrigin;
 use crate::hir_def::HirIngot;
-use crate::semantic::{adt_field_graph_grows, adt_grows, param_env};
+use crate::semantic::{field_graph_growth, param_env};
 use crate::{
     analysis::{
         HirAnalysisDb,
@@ -2219,6 +2219,38 @@ fn prove_written_goals<'db>(
     }
 }
 
+struct AdtCollector<'a, 'db> {
+    db: &'db dyn HirAnalysisDb,
+    include_abstract: bool,
+    visited_tys: &'a mut FxHashSet<TyId<'db>>,
+    seen: &'a mut FxHashSet<TyId<'db>>,
+    work: Vec<(AdtDef<'db>, TyId<'db>)>,
+}
+
+impl<'db> TyVisitor<'db> for AdtCollector<'_, 'db> {
+    fn db(&self) -> &'db dyn HirAnalysisDb {
+        self.db
+    }
+
+    fn visit_ty(&mut self, ty: TyId<'db>) {
+        if !self.visited_tys.insert(ty) {
+            return;
+        }
+        // `walk_ty` visits curried partial `TyApp` nodes of multi-parameter
+        // ADTs (e.g. `Result<E>` inside `Result<E, T>`); only record fully
+        // applied concrete ADTs whose arguments match `adt.params`.
+        if (self.include_abstract || !ty.has_param(self.db))
+            && !ty.has_invalid(self.db)
+            && let Some(adt) = ty.adt_def(self.db)
+            && ty.generic_args(self.db).len() == adt.params(self.db).len()
+            && self.seen.insert(ty)
+        {
+            self.work.push((adt, ty));
+        }
+        walk_ty(self, ty);
+    }
+}
+
 /// Collects every struct or enum type referenced in `typed_body` with all its
 /// arguments applied, and recursively the types of their instantiated fields.
 /// A type with a generic parameter among its arguments is collected only when
@@ -2231,53 +2263,68 @@ pub(super) fn collect_concrete_adts<'db>(
     seen: &mut FxHashSet<TyId<'db>>,
     found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
 ) {
-    struct Collector<'a, 'db> {
-        db: &'db dyn HirAnalysisDb,
-        include_abstract: bool,
-        seen: &'a mut FxHashSet<TyId<'db>>,
-        work: Vec<(AdtDef<'db>, TyId<'db>)>,
-    }
-    impl<'db> TyVisitor<'db> for Collector<'_, 'db> {
-        fn db(&self) -> &'db dyn HirAnalysisDb {
-            self.db
-        }
+    const MAX_COMPUTED_RECURSIVE_EXPANSIONS: usize = 64;
 
-        fn visit_ty(&mut self, ty: TyId<'db>) {
-            // `walk_ty` visits curried partial `TyApp` nodes of multi-parameter
-            // ADTs (e.g. `Result<E>` inside `Result<E, T>`); only record fully
-            // applied concrete ADTs whose arguments match `adt.params`.
-            if (self.include_abstract || !ty.has_param(self.db))
-                && !ty.has_invalid(self.db)
-                && let Some(adt) = ty.adt_def(self.db)
-                && ty.generic_args(self.db).len() == adt.params(self.db).len()
-                && self.seen.insert(ty)
-            {
-                self.work.push((adt, ty));
-            }
-            walk_ty(self, ty);
-        }
+    let mut visited_tys = FxHashSet::default();
+    let mut collector = AdtCollector {
+        db,
+        include_abstract,
+        visited_tys: &mut visited_tys,
+        seen,
+        work: Vec::new(),
+    };
+    typed_body.visit_body_types(&mut collector);
+    let initial = collector.work;
+    if initial.is_empty() {
+        return;
     }
 
-    fn expand_adt<'db>(
-        db: &'db dyn HirAnalysisDb,
-        adt: AdtDef<'db>,
-        ty: TyId<'db>,
-        include_abstract: bool,
-        seen: &mut FxHashSet<TyId<'db>>,
-        ancestors: &mut Vec<AdtDef<'db>>,
-        found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
-    ) {
+    let mut root_seen = FxHashSet::default();
+    let root_adts: Vec<_> = initial
+        .iter()
+        .filter_map(|&(adt, _)| root_seen.insert(adt).then_some(adt))
+        .collect();
+    let growth = field_graph_growth(db, root_adts);
+
+    enum Step<'db> {
+        Enter(AdtDef<'db>, TyId<'db>),
+        Leave,
+    }
+
+    let mut ancestors: Vec<AdtDef<'db>> = Vec::new();
+    let mut computed_expansions: FxHashMap<AdtDef<'db>, usize> = FxHashMap::default();
+    let mut stack: Vec<Step<'db>> = initial
+        .into_iter()
+        .rev()
+        .map(|(adt, ty)| Step::Enter(adt, ty))
+        .collect();
+
+    while let Some(step) = stack.pop() {
+        let Step::Enter(adt, ty) = step else {
+            ancestors.pop();
+            continue;
+        };
         found.push((adt, ty));
         // A growing type, rejected where it is defined, reaches a new type
         // through each field, so its fields are never searched. A cycle that
         // grows only through zero-length/symbolic arrays or unexposed ADT
         // arguments is expanded once and stopped before re-entering the same ADT.
-        if adt_grows(db, adt) || (ancestors.contains(&adt) && adt_field_graph_grows(db, adt)) {
-            return;
+        if growth.value_growing.contains(&adt)
+            || (ancestors.contains(&adt) && growth.field_growing.contains(&adt))
+        {
+            continue;
         }
-        let mut collector = Collector {
+        if growth.computed_cyclic.contains(&adt) {
+            let count = computed_expansions.entry(adt).or_insert(0);
+            if *count >= MAX_COMPUTED_RECURSIVE_EXPANSIONS {
+                continue;
+            }
+            *count += 1;
+        }
+        let mut collector = AdtCollector {
             db,
             include_abstract,
+            visited_tys: &mut visited_tys,
             seen,
             work: Vec::new(),
         };
@@ -2288,33 +2335,13 @@ pub(super) fn collect_concrete_adts<'db>(
                 field_ty.visit_with(&mut collector);
             }
         }
-        let next = collector.work;
-        ancestors.push(adt);
-        for (field_adt, field_ty) in next {
-            expand_adt(
-                db,
-                field_adt,
-                field_ty,
-                include_abstract,
-                seen,
-                ancestors,
-                found,
-            );
+        if !collector.work.is_empty() {
+            ancestors.push(adt);
+            stack.push(Step::Leave);
+            for (field_adt, field_ty) in collector.work.into_iter().rev() {
+                stack.push(Step::Enter(field_adt, field_ty));
+            }
         }
-        ancestors.pop();
-    }
-
-    let mut collector = Collector {
-        db,
-        include_abstract,
-        seen,
-        work: Vec::new(),
-    };
-    typed_body.visit_body_types(&mut collector);
-    let initial = collector.work;
-    let mut ancestors = Vec::new();
-    for (adt, ty) in initial {
-        expand_adt(db, adt, ty, include_abstract, seen, &mut ancestors, found);
     }
 }
 
@@ -2645,4 +2672,43 @@ fn ingot_name(db: &dyn HirAnalysisDb, url: &Url) -> String {
         .containing_ingot(db, url.clone())
         .and_then(|ingot| ingot.config(db).as_ref()?.metadata.name.clone())
         .map_or_else(|| url.to_string(), |name| name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        analysis::ty::{
+            adt_def::AdtRef,
+            ty_def::{PrimTy, TyBase, TyData},
+        },
+        core::adt_lower::lower_adt,
+        test_db::HirAnalysisTestDb,
+    };
+
+    #[test]
+    fn collect_concrete_adts_deduplicates_shared_type_dag() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("shared_dag.fe".into(), "pub struct Pair<A, B> {}\n");
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let pair_adt = lower_adt(&db, AdtRef::Struct(module.all_structs(&db)[0]));
+        let pair_base = TyId::adt(&db, pair_adt);
+        let mut ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U8)));
+        for _ in 0..30 {
+            ty = TyId::app(&db, TyId::app(&db, pair_base, ty), ty);
+        }
+        let mut visited_tys = FxHashSet::default();
+        let mut seen = FxHashSet::default();
+        let mut collector = AdtCollector {
+            db: &db,
+            include_abstract: true,
+            visited_tys: &mut visited_tys,
+            seen: &mut seen,
+            work: Vec::new(),
+        };
+        ty.visit_with(&mut collector);
+        assert_eq!(collector.work.len(), 30);
+        assert_eq!(visited_tys.len(), 62);
+    }
 }
