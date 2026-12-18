@@ -1456,7 +1456,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 match body_check(self.db, instance) {
                     SemanticAccessCheckResult::Ok { drops, .. } => {
                         if let Some(diagnostic) =
-                            first_non_trivial_drop_diag(self.db, instance, &drops)
+                            first_non_trivial_drop_diag(self.db, instance, drops)
                         {
                             return Err(CtfeError::BodyCheckFailed {
                                 origin: SemOrigin::Body(owner),

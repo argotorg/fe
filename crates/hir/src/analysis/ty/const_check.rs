@@ -17,11 +17,10 @@ use crate::span::DynLazySpan;
 pub(crate) enum EvalProfile {
     /// Pure compile-time evaluation for types, constants, array lengths,
     /// `where` predicates, and opportunistic folding.
+    ///
+    /// Future metaprogramming or proof-checking profiles must be added here
+    /// alongside their own distinct capability and sealing boundaries.
     PureType,
-    /// Metaprogramming evaluation (`Generate`, `Derive`) with sealed
-    /// reflection and typed item-emission sinks.
-    #[allow(dead_code)]
-    MetaGen,
 }
 
 /// Admission outcome for calling a function under an `EvalProfile`.
@@ -56,18 +55,22 @@ impl EvalProfile {
         func: Func<'_>,
         mode: Option<BorrowKind>,
     ) -> CalleeAdmission {
-        if func.is_extern(db) {
-            if ctfe_extern_intrinsic_kind(db, func).is_some() {
-                CalleeAdmission::Executable
-            } else if func.is_const(db) {
-                CalleeAdmission::SymbolicExtern
-            } else {
-                CalleeAdmission::DisallowedExtern
+        match self {
+            Self::PureType => {
+                if func.is_extern(db) {
+                    if ctfe_extern_intrinsic_kind(db, func).is_some() {
+                        CalleeAdmission::Executable
+                    } else if func.is_const(db) {
+                        CalleeAdmission::SymbolicExtern
+                    } else {
+                        CalleeAdmission::DisallowedExtern
+                    }
+                } else if const_effects_supported(db, func, mode) {
+                    CalleeAdmission::Executable
+                } else {
+                    CalleeAdmission::UnsupportedEffects
+                }
             }
-        } else if const_effects_supported(db, func, mode) {
-            CalleeAdmission::Executable
-        } else {
-            CalleeAdmission::UnsupportedEffects
         }
     }
 
@@ -79,29 +82,37 @@ impl EvalProfile {
         db: &'db dyn HirAnalysisDb,
         key: SemanticInstanceKey<'db>,
     ) -> InstanceEffects<'db> {
-        let requirements = match key.owner(db) {
-            BodyOwner::Func(func, mode) => const_fn_requirements(db, func, mode),
-            BodyOwner::Closure { def, .. } => {
-                let requirements =
-                    EffectEnvView::new(EffectParamSite::Closure(def)).requirements(db);
-                requirements
+        match self {
+            Self::PureType => {
+                let requirements = match key.owner(db) {
+                    BodyOwner::Func(func, mode) => const_fn_requirements(db, func, mode),
+                    BodyOwner::Closure { def, .. } => {
+                        let requirements =
+                            EffectEnvView::new(EffectParamSite::Closure(def)).requirements(db);
+                        requirements
+                            .iter()
+                            .all(const_declaration_requirement)
+                            .then_some(requirements)
+                    }
+                    _ => None,
+                };
+                let Some(requirements) = requirements else {
+                    return InstanceEffects::Unsupported;
+                };
+                let has_providers = requirements.iter().any(memory_effect_requirement);
+                if requirements
                     .iter()
-                    .all(const_declaration_requirement)
-                    .then_some(requirements)
+                    .any(|requirement| requirement.key.key_row().is_some())
+                {
+                    return classify_expanded_effects(
+                        db,
+                        row_expansion_for_key(db, key),
+                        has_providers,
+                    );
+                }
+                provider_effects(has_providers)
             }
-            _ => None,
-        };
-        let Some(requirements) = requirements else {
-            return InstanceEffects::Unsupported;
-        };
-        let has_providers = requirements.iter().any(memory_effect_requirement);
-        if requirements
-            .iter()
-            .any(|requirement| requirement.key.key_row().is_some())
-        {
-            return classify_expanded_effects(db, &row_expansion_for_key(db, key), has_providers);
         }
-        provider_effects(has_providers)
     }
 }
 
