@@ -1,7 +1,7 @@
 use core::bytes::{AsBytes, PackedBytes, WordPrefix, keccak}
 use core::hint::black_box
 use std::abi::{Bytes4, Bytes20, Bytes32, FixedBytes}
-use std::evm::packed::{encode_packed, keccak_packed}
+use std::evm::packed::{EncodePacked, Packed, encode_packed, keccak_packed}
 
 const P4: WordPrefix<4> = WordPrefix<4>::from_word(0x01ffc9a7deadbeef000000000000000000000000000000000000000000000000)
 const P4_UINT: WordPrefix<4> = WordPrefix<4>::from_uint(0x01ffc9a7)
@@ -62,6 +62,14 @@ fn fixed_bytes_and_encode_packed_roundtrip() {
     var buf = encode_packed((dirty, 0xaa as u8))
     assert!(buf.len() == 21)
     assert!(buf.span().byte_at(20) == 0xaa)
+
+    // pack_into agrees with write_packed across widths
+    let p_in = dirty.pack_into(Packed::new())
+    assert!(p_in.len() == 20)
+    assert!(p_in.keccak256() == keccak_packed(dirty))
+    let p4_in = P4.pack_into(Packed::new())
+    assert!(p4_in.len() == 4)
+    assert!(p4_in.keccak256() == keccak_packed(P4))
 }
 
 #[test(should_revert)]

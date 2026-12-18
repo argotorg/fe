@@ -5,7 +5,7 @@ use ingot::clone::Clone
 use ingot::hash::{Hash, Hasher, hash_bytes}
 use ingot::intrinsic::size_of
 use ingot::mem::forget
-use ingot::num::{IntDowncast, IntWord, WordValue, div_ceil, from_be, max, next_multiple_of, to_be, word_to_usize}
+use ingot::num::{FixedWidthInt, IntDowncast, WordValue, from_be, max, next_multiple_of, to_be, word_to_usize}
 use ingot::{ptr, string::StringBytes}
 use ingot::ops::{Drop, Eq, Ord}
 
@@ -77,11 +77,14 @@ impl<I: ByteSource> ByteInput for I {
 #[inline(always)]
 pub fn read_packed<const N: usize, I: ByteInput>(_ input: I, _ pos: u256) -> PackedBytes<N> {
     var out = PackedBytes<N>::zeroed()
-    let words = div_ceil(N, 32)
+    let full = N / 32
     var i: usize = 0
-    while i < words {
-        out.set_word(i, input.word_at(pos + (i * 32) as u256))
+    while i < full {
+        out.set_word_raw(i, input.word_at(pos + (i * 32) as u256))
         i += 1
+    }
+    if N % 32 != 0 {
+        out.set_word(full, input.word_at(pos + (full * 32) as u256))
     }
     out
 }
@@ -174,11 +177,11 @@ impl<I> Cursor<I>
         w
     }
 
-    /// Reads the next `size_of<T>()` bytes as a big-endian integer and advances
-    /// the cursor by that width.
+    /// Reads the next `size_of<T>()` bytes as a fixed-width big-endian integer
+    /// and advances the cursor by that width.
     #[arithmetic(unchecked)]
     #[inline(always)]
-    pub fn read_be<T: IntWord>(mut self) -> T {
+    pub fn read_be<T: FixedWidthInt>(mut self) -> T {
         let width = size_of<T>()
         let word = self.input.word_at(self.pos) >> (((32 - width) * 8) as u256)
         self.pos = self.pos + width as u256
@@ -1022,7 +1025,8 @@ impl<I> BytesView<I>
     #[arithmetic(unchecked)]
     #[inline(always)]
     pub fn padded_end(self) -> u256 {
-        self.start + next_multiple_of(self.len as u256, 32)
+        // `self.len` fits `usize` and `self.start + self.len <= input.len() < 2**64`.
+        self.start + (((self.len as u256) + 31) & !31)
     }
 
     /// Whether the trailing ABI zero-padding bytes in `end()..padded_end()` are

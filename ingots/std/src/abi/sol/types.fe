@@ -413,6 +413,11 @@ impl<A: Abi, const N: usize> Encode<A> for FixedBytes<N> {
     }
 }
 
+/// Constant big-endian serialization of a canonical `FixedBytes<N>`.
+///
+/// Unlike runtime `word()` and `EncodePacked` (which revert empty), a
+/// non-canonical `val` or unsupported width triggers `assert!` (`Panic(0x01)`
+/// at runtime, or a CTFE failure at compile time).
 impl<const N: usize> AsBytes for FixedBytes<N> {
     const N: usize = N
     #[inline(always)]

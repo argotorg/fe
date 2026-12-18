@@ -105,11 +105,6 @@ impl<const N: usize> PackedBytes<N> {
         Self { words: [0; word_len(N)] }
     }
 
-    #[inline(always)]
-    pub(ingot) const fn zero() -> Self {
-        Self::zeroed()
-    }
-
     /// Construct from big-endian numeric words, clearing any unused tail bytes
     /// in the final word.
     #[inline(always)]
@@ -145,6 +140,13 @@ impl<const N: usize> PackedBytes<N> {
             value
         }
         self.words[index] = masked
+    }
+
+    /// Replaces word `index` without tail masking. Callers must only use this
+    /// for complete 32-byte words or already-masked final words.
+    #[inline(always)]
+    pub(ingot) const fn set_word_raw(mut self, _ index: usize, _ value: u256) {
+        self.words[index] = value
     }
 
     /// Extracts an MSB-first unsigned bitfield of `width` bits (`0..=256`)
@@ -226,7 +228,7 @@ pub struct ByteWriter<const M: usize> { bytes: PackedBytes<M>, len: usize }
 impl<const M: usize> ByteWriter<M> {
     #[inline(always)]
     pub(ingot) const fn new() -> Self {
-        Self { bytes: PackedBytes<M>::zero(), len: 0 }
+        Self { bytes: PackedBytes<M>::zeroed(), len: 0 }
     }
 
     #[inline(always)]

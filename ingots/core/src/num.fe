@@ -705,6 +705,37 @@ impl Unsigned for u256 {}
 impl UnsignedSeal for usize {}
 impl Unsigned for usize {}
 
+trait FixedWidthIntSeal {}
+
+/// Marker for fixed-width primitive integer types (`u8` through `u256` and
+/// `i8` through `i256`), excluding target-dependent `usize` and `isize`.
+pub trait FixedWidthInt: IntWord + FixedWidthIntSeal {}
+
+impl FixedWidthIntSeal for u8 {}
+impl FixedWidthInt for u8 {}
+impl FixedWidthIntSeal for u16 {}
+impl FixedWidthInt for u16 {}
+impl FixedWidthIntSeal for u32 {}
+impl FixedWidthInt for u32 {}
+impl FixedWidthIntSeal for u64 {}
+impl FixedWidthInt for u64 {}
+impl FixedWidthIntSeal for u128 {}
+impl FixedWidthInt for u128 {}
+impl FixedWidthIntSeal for u256 {}
+impl FixedWidthInt for u256 {}
+impl FixedWidthIntSeal for i8 {}
+impl FixedWidthInt for i8 {}
+impl FixedWidthIntSeal for i16 {}
+impl FixedWidthInt for i16 {}
+impl FixedWidthIntSeal for i32 {}
+impl FixedWidthInt for i32 {}
+impl FixedWidthIntSeal for i64 {}
+impl FixedWidthInt for i64 {}
+impl FixedWidthIntSeal for i128 {}
+impl FixedWidthInt for i128 {}
+impl FixedWidthIntSeal for i256 {}
+impl FixedWidthInt for i256 {}
+
 pub trait WordValue {
     fn to_word(self) -> u256
 }

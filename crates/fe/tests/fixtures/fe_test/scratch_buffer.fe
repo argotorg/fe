@@ -55,3 +55,12 @@ fn scratch_write_byte_oob_reverts() {
     var buf = ScratchBuffer<16>::zeroed()
     buf.write_byte(offset: black_box(16), value: 1)
 }
+
+#[test]
+fn scratch_zero_capacity_has_slack_word() {
+    var buf = ScratchBuffer<0>::zeroed()
+    assert!(buf.capacity() == 0)
+    assert!(buf.head(0).len() == 0)
+    buf.write_word(offset: 0, value: 0xdeadbeef)
+    assert!(buf.read_word(0) == 0xdeadbeef)
+}

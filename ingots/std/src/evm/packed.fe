@@ -668,6 +668,7 @@ impl<const N: usize> EncodePacked for PackedBytes<N> {
         }
         p
     }
+    #[arithmetic(unchecked)]
     #[inline(always)]
     unsafe fn write_packed(own self, _ dest: *u8, room: u256) -> u256 {
         check_room(width: N as u256, room)

@@ -2,7 +2,7 @@ use core::abi::{Bytes, read_packed}
 use core::bytes::{AsBytes, PackedBytes, keccak}
 use core::hint::black_box
 use std::abi::{Bytes4, Bytes32, FixedBytes}
-use std::evm::packed::{encode_packed, keccak_packed}
+use std::evm::packed::{EncodePacked, Packed, encode_packed, keccak_packed}
 
 const FRAME_160: PackedBytes<20> = (0 as u8, 18 as u8, "leanSPHINCS:160-v1").as_bytes()
 const CONTEXT_160: String<18> = "leanSPHINCS:160-v1"
@@ -94,4 +94,41 @@ fn read_packed_and_encode_packed_roundtrip() {
 fn non_canonical_fixed_bytes_as_bytes_reverts() {
     let dirty = FixedBytes<4> { val: black_box(0x100000000) }
     let _ = dirty.as_bytes()
+}
+
+#[test]
+fn pack_into_and_edge_cases() {
+    // PackedBytes<0>
+    let empty = PackedBytes<0>::zeroed()
+    assert!(empty.len() == 0)
+    assert!(empty.bits(offset: 0, width: 0) == 0)
+    let empty_packed = empty.pack_into(Packed::new())
+    assert!(empty_packed.len() == 0)
+
+    // pack_into agrees with write_packed for N = 20, 36, 64
+    let p20 = FRAME_160.pack_into(Packed::new())
+    assert!(p20.len() == 20)
+    assert!(p20.keccak256() == keccak_packed(FRAME_160))
+
+    let p36 = FROM_WORDS_36.pack_into(Packed::new())
+    assert!(p36.len() == 36)
+    assert!(p36.keccak256() == keccak_packed(FROM_WORDS_36))
+
+    let p64_val = PackedBytes<64>::from_words([
+        0x1111111111111111111111111111111111111111111111111111111111111111,
+        0x2222222222222222222222222222222222222222222222222222222222222222,
+    ])
+    let p64 = p64_val.pack_into(Packed::new())
+    assert!(p64.len() == 64)
+    assert!(p64.keccak256() == keccak_packed(p64_val))
+
+    // read_packed from a short MemSpan zero-extends trailing bytes
+    let short_src = Bytes::from_word_prefix(word: 0xaabbcc0000000000000000000000000000000000000000000000000000000000, len: 3)
+    let padded = read_packed<36>(short_src.span(), 0)
+    assert!(padded.word(0) == 0xaabbcc0000000000000000000000000000000000000000000000000000000000)
+    assert!(padded.word(1) == 0)
+
+    // bits at exact end boundary of a 36-byte (288-bit) sequence
+    assert!(FROM_WORDS_36.bits(offset: 280, width: 8) == 0xdd)
+    assert!(FROM_WORDS_36.bits(offset: 288, width: 0) == 0)
 }

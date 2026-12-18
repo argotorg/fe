@@ -2034,9 +2034,9 @@ impl<const N: usize> StackBuffer<N> {
 /// slack so any full-word big-endian read or write starting within `0..=CAP`
 /// stays inside the allocation.
 ///
-/// Backed by `StackBuffer<{ CAP + 32 }>`: on EVM it lowers to a non-escaping
-/// fixed allocation in the static transient arena; natively and on WebAssembly
-/// it stays on the stack without heap allocation.
+/// Backed by `StackBuffer<{ CAP + 32 }>`: on EVM it can be placed in the
+/// static transient arena when non-escaping; natively and on WebAssembly it
+/// stays on the stack without heap allocation.
 pub struct ScratchBuffer<const CAP: usize> {
     buf: StackBuffer<{ CAP + 32 }>,
 }
@@ -2050,10 +2050,12 @@ impl<const CAP: usize> ScratchBuffer<CAP> {
     }
 
     /// A scratch buffer of `CAP` usable bytes (plus 32 bytes of trailing
-    /// slack) with uninitialized contents on EVM (zero-filled natively and on
-    /// WebAssembly).
+    /// slack) whose bytes start with arbitrary stable values on EVM (zero-filled
+    /// natively and on WebAssembly).
     ///
-    /// Callers must write every byte before reading it back.
+    /// Callers must write every byte whose value is significant before reading
+    /// or hashing it; unwritten trailing slack bytes read by a full-word load
+    /// hold unspecified values rather than causing undefined behavior.
     #[inline(always)]
     pub unsafe fn uninit() -> Self {
         Self { buf: StackBuffer<{ CAP + 32 }>::uninit() }
