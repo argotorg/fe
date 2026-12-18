@@ -1,5 +1,6 @@
-use core::ByteWriter
 use core::AsBytes
+use core::ByteWriter
+use core::WordPrefix
 use core::abi::{
     Abi,
     AbiDecoder,
@@ -368,6 +369,18 @@ impl<const N: usize> FixedBytes<N> {
     #[arithmetic(unchecked)]
     pub fn word(self) -> u256 {
         encode_fixed_bytes_word(value: self.val, len: N as u256)
+    }
+
+    /// Convert a validated `FixedBytes<N>` into a left-aligned `WordPrefix<N>`.
+    #[inline(always)]
+    pub fn to_prefix(self) -> WordPrefix<N> {
+        WordPrefix<N>::from_word(self.word())
+    }
+
+    /// Convert a `WordPrefix<N>` into a canonical `FixedBytes<N>`.
+    #[inline(always)]
+    pub const fn from_prefix(_ prefix: WordPrefix<N>) -> Self {
+        FixedBytes { val: prefix.to_uint() }
     }
 }
 

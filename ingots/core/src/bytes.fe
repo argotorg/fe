@@ -8,6 +8,90 @@ const fn word_len(_ n: usize) -> usize {
     div_ceil(n, 32)
 }
 
+const fn prefix_shift(_ n: usize) -> u256 {
+    assert!(n > 0 && n <= 32)
+    ((32 - n) * 8) as u256
+}
+
+/// A left-aligned `N`-byte value (`1 <= N <= 32`) held in the high `N` bytes of
+/// a `u256`.
+///
+/// The low `32 - N` slack bytes are unspecified so callers can wrap raw word
+/// loads or hash outputs without masking on every step. `Eq` compares only the
+/// top `N` bytes; `to_word`, `to_uint`, `to_packed`, and `AsBytes` ignore or
+/// clear the slack.
+pub struct WordPrefix<const N: usize> {
+    word: u256,
+}
+
+impl<const N: usize> Copy for WordPrefix<N> {}
+
+impl<const N: usize> WordPrefix<N> {
+    const SHIFT: u256 = prefix_shift(N)
+
+    /// Wraps a word whose top `N` bytes hold the value, keeping any low slack
+    /// bytes intact.
+    #[inline(always)]
+    pub const fn from_word(_ word: u256) -> Self {
+        let _ = Self::SHIFT
+        Self { word }
+    }
+
+    /// Wraps the low `N` bytes of a right-aligned integer.
+    #[inline(always)]
+    pub const fn from_uint(_ value: u256) -> Self {
+        Self { word: value << Self::SHIFT }
+    }
+
+    /// Returns the left-aligned word with the low `32 - N` slack bytes zeroed.
+    #[inline(always)]
+    pub const fn to_word(self) -> u256 {
+        (self.word >> Self::SHIFT) << Self::SHIFT
+    }
+
+    /// Returns the `N` bytes right-aligned in the low `N` bytes of a `u256`.
+    #[inline(always)]
+    pub const fn to_uint(self) -> u256 {
+        self.word >> Self::SHIFT
+    }
+
+    /// Returns the raw backing word without clearing low slack bytes.
+    #[inline(always)]
+    pub const fn word_unmasked(self) -> u256 {
+        let _ = Self::SHIFT
+        self.word
+    }
+
+    /// Converts into a zero-padded `PackedBytes<N>`.
+    #[inline(always)]
+    pub const fn to_packed(self) -> PackedBytes<N> {
+        var out = PackedBytes<N>::zeroed()
+        out.set_word(0, self.word)
+        out
+    }
+}
+
+impl<const N: usize> Eq for WordPrefix<N> {
+    #[inline(always)]
+    const fn eq(self, _ other: Self) -> bool {
+        ((self.word ^ other.word) >> Self::SHIFT) == 0
+    }
+
+    #[inline(always)]
+    const fn ne(self, _ other: Self) -> bool {
+        !self.eq(other)
+    }
+}
+
+impl<const N: usize> AsBytes for WordPrefix<N> {
+    const N: usize = N
+
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        out.push_word(self.to_uint(), width: N)
+    }
+}
+
 /// An owned, fixed-width byte sequence stored in big-endian numeric words.
 /// Byte zero is the most significant byte of word zero. Unused tail bytes are zero.
 /// Ordinary byte arrays cross this boundary explicitly through `from_array`/`to_array`.

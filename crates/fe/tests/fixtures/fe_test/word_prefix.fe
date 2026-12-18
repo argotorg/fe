@@ -1,0 +1,71 @@
+use core::bytes::{AsBytes, PackedBytes, WordPrefix, keccak}
+use core::hint::black_box
+use std::abi::{Bytes4, Bytes20, Bytes32, FixedBytes}
+use std::evm::packed::{encode_packed, keccak_packed}
+
+const P4: WordPrefix<4> = WordPrefix<4>::from_word(0x01ffc9a7deadbeef000000000000000000000000000000000000000000000000)
+const P4_UINT: WordPrefix<4> = WordPrefix<4>::from_uint(0x01ffc9a7)
+const P4_PACKED: PackedBytes<4> = P4.to_packed()
+const P4_PAIR: PackedBytes<8> = (P4, P4_UINT).as_bytes()
+
+#[test]
+fn const_word_prefix() {
+    assert!(P4 == P4_UINT)
+    assert!(P4.to_uint() == 0x01ffc9a7)
+    assert!(P4.to_word() == 0x01ffc9a700000000000000000000000000000000000000000000000000000000)
+    assert!(P4_PACKED.word(0) == P4.to_word())
+    assert!(P4_PAIR.word(0) == 0x01ffc9a701ffc9a7000000000000000000000000000000000000000000000000)
+}
+
+#[test]
+fn eq_ignores_slack_and_checks_prefix() {
+    let a = WordPrefix<18>::from_word(
+        black_box(0x11223344556677889900aabbccddeeff12340000000000000000000000000000),
+    )
+    let b = WordPrefix<18>::from_word(
+        black_box(0x11223344556677889900aabbccddeeff1234ffffffffffffffffffffffffffff),
+    )
+    let c = WordPrefix<18>::from_word(
+        black_box(0x11223344556677889900aabbccddeeff12350000000000000000000000000000),
+    )
+    assert!(a == b)
+    assert!(a != c)
+    assert!(b.to_word() == a.word_unmasked())
+    assert!(b.to_packed() == a.to_packed())
+}
+
+#[test]
+fn full_32_byte_prefix() {
+    let w: u256 = black_box(0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20)
+    let p = WordPrefix<32>::from_word(w)
+    assert!(p.to_word() == w)
+    assert!(p.to_uint() == w)
+    assert!(p.word_unmasked() == w)
+    assert!(Bytes32::from_prefix(p).val == w)
+    assert!(Bytes32 { val: w }.to_prefix() == p)
+}
+
+#[test]
+fn fixed_bytes_and_encode_packed_roundtrip() {
+    let fb = Bytes4 { val: black_box(0x01ffc9a7) }
+    let pref = fb.to_prefix()
+    assert!(pref == P4)
+    assert!(Bytes4::from_prefix(pref).val == 0x01ffc9a7)
+
+    let dirty = WordPrefix<20>::from_word(
+        black_box(0x11223344556677889900aabbccddeeff00112233ffffffffffffffffffffffff),
+    )
+    let clean = Bytes20::from_prefix(dirty)
+    assert!(keccak_packed((dirty, 0xaa as u8)) == keccak_packed((clean, 0xaa as u8)))
+    assert!(keccak_packed((dirty, 0xaa as u8)) == keccak((dirty, 0xaa as u8)))
+
+    var buf = encode_packed((dirty, 0xaa as u8))
+    assert!(buf.len() == 21)
+    assert!(buf.span().byte_at(20) == 0xaa)
+}
+
+#[test(should_revert)]
+fn dirty_fixed_bytes_to_prefix_reverts() {
+    let dirty = FixedBytes<4> { val: black_box(0x100000000) }
+    let _ = dirty.to_prefix()
+}

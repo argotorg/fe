@@ -44,7 +44,7 @@
 /// - No decoding counterpart: packed encoding is not self-describing,
 ///   and Solidity has none either.
 use core::abi::{Bytes, ptr_offset, store_word}
-use core::bytes::PackedBytes
+use core::bytes::{PackedBytes, WordPrefix}
 use core::num::{IntDowncast, div_ceil, next_multiple_of, to_be}
 use core::ptr::{self, MemSpan}
 use core::result::Result
@@ -635,6 +635,21 @@ impl<const N: usize> EncodePacked for FixedBytes<N> {
             ops::revert_empty()
         }
         write_word_prefix(dest, self.val, N as u256, room)
+    }
+}
+
+impl<const N: usize> EncodePacked for WordPrefix<N> {
+    #[inline(always)]
+    fn packed_width(self) -> u256 { N as u256 }
+    fn pack_into(own self, var _ p: own Packed) -> Packed {
+        p.append_word(value: self.to_uint(), width: N as u256)
+        p
+    }
+    #[inline(always)]
+    unsafe fn write_packed(own self, _ dest: *u8, room: u256) -> u256 {
+        check_room(width: N as u256, room)
+        store_word(ptr: dest, value: self.word_unmasked())
+        N as u256
     }
 }
 
