@@ -719,6 +719,13 @@ mod tests {
                 "pub struct Chain{i}<T> {{ pub next: Chain{next}<T> }}\n"
             ));
         }
+        src.push_str("pub struct ChainToCycle99<T> { pub next: Ring<T, 0> }\n");
+        for i in (0..99).rev() {
+            let next = i + 1;
+            src.push_str(&format!(
+                "pub struct ChainToCycle{i}<T> {{ pub next: ChainToCycle{next}<T> }}\n"
+            ));
+        }
         src.push_str(
             "pub struct Ring65<T, const N: usize> {\n\
                  pub next: *Ring65<T, { (N + 1) % 65 }>,\n\
@@ -732,6 +739,8 @@ mod tests {
              pub type PinMutualRingAlias = PinMutualRing0\n\
              pub type AcyclicChainUnpinned = Chain0<u8>\n\
              pub type AcyclicChainPinned = Chain0<PinTy>\n\
+             pub type ChainToCycleUnpinned = ChainToCycle0<u8>\n\
+             pub type ChainToCyclePinned = ChainToCycle0<PinTy>\n\
              pub type Ring65Alias = Ring65<u8, 0>\n\
              pub type PinRing65Alias = Ring65<PinTy, 0>\n\
              pub type HasRing65AndPinAlias = HasRing65AndPin\n",
@@ -757,6 +766,16 @@ mod tests {
             !adt_grows(&db, chain0_adt),
             "acyclic 100-struct chain must not be reported as growing"
         );
+        for i in 0..100 {
+            let node_adt = lower_adt(
+                &db,
+                AdtRef::Struct(find_struct(&format!("ChainToCycle{i}"))),
+            );
+            assert!(
+                !adt_grows(&db, node_adt),
+                "generic chain ChainToCycle{i} ending in Ring must not be reported as growing"
+            );
+        }
         let alias_ty = |name: &str| {
             let alias = module
                 .all_type_aliases(&db)
@@ -833,6 +852,14 @@ mod tests {
         assert!(
             alias_ty("AcyclicChainPinned").pinned_part(&db).is_some(),
             "acyclic 100-struct chain holding PinTy must remain pinned"
+        );
+        assert!(
+            alias_ty("ChainToCycleUnpinned").pinned_part(&db).is_none(),
+            "generic chain ending in unpinned Ring must remain unpinned"
+        );
+        assert!(
+            alias_ty("ChainToCyclePinned").pinned_part(&db).is_some(),
+            "generic chain ending in Ring<PinTy, 0> must remain pinned"
         );
         assert!(
             alias_ty("Ring65Alias").pinned_part(&db).is_none(),

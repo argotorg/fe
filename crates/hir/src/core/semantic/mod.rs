@@ -4485,7 +4485,7 @@ pub struct GrowingCycles<'db> {
 /// reach infinitely many distinct types through their fields.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    if adt.params(db).is_empty() || !adt_reaches_cycle(db, adt) {
+    if adt.params(db).is_empty() {
         return false;
     }
     let Some(rep) = adt_cyclic_scc_rep(db, adt) else {
@@ -4533,7 +4533,14 @@ fn adt_reaches_cycle_initial<'db>(_: &'db dyn HirAnalysisDb, _: salsa::Id, _: Ad
     true
 }
 
-fn adt_cyclic_scc_rep<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>) -> Option<AdtDef<'db>> {
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+struct AdtCyclicScc<'db> {
+    rep: AdtDef<'db>,
+    members: IndexSet<AdtDef<'db>>,
+}
+
+#[salsa::tracked(returns(ref))]
+fn adt_scc_of_cyclic_node<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>) -> AdtCyclicScc<'db> {
     use salsa::plumbing::AsId;
     let mut forward = FxHashSet::default();
     let mut rev: FxHashMap<AdtDef<'db>, Vec<AdtDef<'db>>> = FxHashMap::default();
@@ -4555,10 +4562,13 @@ fn adt_cyclic_scc_rep<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>) -> Opt
         }
     }
     if !returns_to_root {
-        return None;
+        return AdtCyclicScc {
+            rep: root,
+            members: IndexSet::default(),
+        };
     }
-    let mut scc = FxHashSet::default();
-    scc.insert(root);
+    let mut members = IndexSet::default();
+    members.insert(root);
     let mut best = root;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -4567,13 +4577,34 @@ fn adt_cyclic_scc_rep<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>) -> Opt
         }
         if let Some(preds) = rev.get(&node) {
             for &pred in preds {
-                if scc.insert(pred) {
+                if members.insert(pred) {
                     stack.push(pred);
                 }
             }
         }
     }
-    Some(best)
+    AdtCyclicScc { rep: best, members }
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = adt_cyclic_scc_rep_cycle_initial)]
+fn adt_cyclic_scc_rep<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Option<AdtDef<'db>> {
+    for &next in adt_direct_field_adts(db, adt) {
+        if let Some(hit) = adt_cyclic_scc_rep(db, next) {
+            let scc = adt_scc_of_cyclic_node(db, hit);
+            if scc.members.contains(&adt) {
+                return Some(scc.rep);
+            }
+        }
+    }
+    None
+}
+
+fn adt_cyclic_scc_rep_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    adt: AdtDef<'db>,
+) -> Option<AdtDef<'db>> {
+    Some(adt)
 }
 
 #[salsa::tracked(returns(ref), cycle_initial = scc_growing_adts_cycle_initial)]
