@@ -44,7 +44,7 @@
 /// - No decoding counterpart: packed encoding is not self-describing,
 ///   and Solidity has none either.
 use core::abi::{Bytes, ptr_offset, store_word}
-use core::num::{IntDowncast, to_be}
+use core::num::{IntDowncast, next_multiple_of, to_be}
 use core::ptr::{self, MemSpan}
 use core::result::Result
 use ingot::abi::FixedBytes
@@ -283,7 +283,7 @@ impl Packed {
     /// allocation: length word + zero-padded payload words).
     pub fn as_bytes(self) -> Bytes {
         let len = self.len()
-        let padded = (len + 31) / 32 * 32
+        let padded = next_multiple_of(len, 32)
         let data = ptr::alloc_bytes(32 + padded)
         unsafe { store_word(ptr: data, value: len as u256) }
         if padded != 0 {

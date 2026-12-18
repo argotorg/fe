@@ -1,11 +1,11 @@
 use super::intrinsic
 use super::marker::Copy
-use super::num::IntDowncast
+use super::num::{IntDowncast, div_ceil}
 use super::ops::{Eq, Index}
 
 /// Number of words needed for a fixed-width byte sequence, without rounding overflow.
 const fn word_len(_ n: usize) -> usize {
-    n / 32 + if n % 32 == 0 { 0 } else { 1 }
+    div_ceil(n, 32)
 }
 
 /// An owned, fixed-width byte sequence stored in big-endian numeric words.

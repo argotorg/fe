@@ -3,7 +3,7 @@ use ingot::Option
 use ingot::clone::Clone
 use ingot::hash::{Hash, Hasher, hash_bytes}
 use ingot::mem::forget
-use ingot::num::{IntDowncast, WordValue, from_be, to_be, word_to_usize}
+use ingot::num::{IntDowncast, WordValue, from_be, max, next_multiple_of, to_be, word_to_usize}
 use ingot::{ptr, string::StringBytes}
 use ingot::ops::{Drop, Eq, Ord}
 
@@ -565,14 +565,6 @@ pub fn encode_return_alloc<A: Abi, T>(_ value: own T) -> ptr::MemBuffer
     encode_single_root_alloc<A, T>(value)
 }
 
-fn max_u256(a: u256, b: u256) -> u256 {
-    if a >= b {
-        a
-    } else {
-        b
-    }
-}
-
 /// `ptr` advanced by the word `offset`, which lies within `ptr`'s
 /// allocation and so fits `usize`.
 #[inline(always)]
@@ -599,7 +591,7 @@ pub fn abi_record_field_end<A: Abi, T, I>(_ input: I, _ frame: u256, _ head_pos:
     where T: AbiSpan<A> + AbiSize,
           I: ByteInput
 {
-    max_u256(a: end, b: abi_field_end_with_input_len<A, T, I>(input, base: frame, pos: head_pos, input_len: input_len))
+    max(end, abi_field_end_with_input_len<A, T, I>(input, base: frame, pos: head_pos, input_len: input_len))
 }
 
 pub fn abi_field_end_with_input_len<A: Abi, T, I>(_ input: I, base: u256, pos: u256, input_len: u256) -> u256
@@ -623,10 +615,7 @@ pub fn abi_field_end_with_input_len<A: Abi, T, I>(_ input: I, base: u256, pos: u
 }
 
 fn round_up_words(_ len: u256) -> u256 {
-    if len == 0 {
-        return 0
-    }
-    (((len - 1) / 32) + 1) * 32
+    next_multiple_of(len, 32)
 }
 
 /// The largest word-aligned allocation. Decoders reject a payload that does
@@ -2839,8 +2828,8 @@ impl<A: Abi, T0, T1> AbiSpan<A> for (T0, T1)
 {
     fn payload_end<I: ByteInput>(_ input: I, base: u256, pos: u256) -> u256 {
         var end = pos + abi_field_head_size<T0>() + abi_field_head_size<T1>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: pos + abi_field_head_size<T0>()))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: pos + abi_field_head_size<T0>()))
         end
     }
 
@@ -2848,8 +2837,8 @@ impl<A: Abi, T0, T1> AbiSpan<A> for (T0, T1)
         let _ = base
         checked_frame_end<A>(pos, Self::HEAD_SIZE, input_len)
         var end = pos + abi_field_head_size<T0>() + abi_field_head_size<T1>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: pos + abi_field_head_size<T0>(), input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: pos + abi_field_head_size<T0>(), input_len: input_len))
         end
     }
 }
@@ -2918,9 +2907,9 @@ impl<A: Abi, T0, T1, T2> AbiSpan<A> for (T0, T1, T2)
         let field1 = pos + abi_field_head_size<T0>()
         let field2 = field1 + abi_field_head_size<T1>()
         var end = field2 + abi_field_head_size<T2>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
         end
     }
 
@@ -2930,9 +2919,9 @@ impl<A: Abi, T0, T1, T2> AbiSpan<A> for (T0, T1, T2)
         let field1 = pos + abi_field_head_size<T0>()
         let field2 = field1 + abi_field_head_size<T1>()
         var end = field2 + abi_field_head_size<T2>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
         end
     }
 }
@@ -3013,10 +3002,10 @@ impl<A: Abi, T0, T1, T2, T3> AbiSpan<A> for (T0, T1, T2, T3)
         let field2 = field1 + abi_field_head_size<T1>()
         let field3 = field2 + abi_field_head_size<T2>()
         var end = field3 + abi_field_head_size<T3>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
         end
     }
 
@@ -3027,10 +3016,10 @@ impl<A: Abi, T0, T1, T2, T3> AbiSpan<A> for (T0, T1, T2, T3)
         let field2 = field1 + abi_field_head_size<T1>()
         let field3 = field2 + abi_field_head_size<T2>()
         var end = field3 + abi_field_head_size<T3>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
         end
     }
 }
@@ -3127,11 +3116,11 @@ impl<A: Abi, T0, T1, T2, T3, T4> AbiSpan<A> for (T0, T1, T2, T3, T4)
         let field3 = field2 + abi_field_head_size<T2>()
         let field4 = field3 + abi_field_head_size<T3>()
         var end = field4 + abi_field_head_size<T4>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
         end
     }
 
@@ -3143,11 +3132,11 @@ impl<A: Abi, T0, T1, T2, T3, T4> AbiSpan<A> for (T0, T1, T2, T3, T4)
         let field3 = field2 + abi_field_head_size<T2>()
         let field4 = field3 + abi_field_head_size<T3>()
         var end = field4 + abi_field_head_size<T4>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
         end
     }
 }
@@ -3255,12 +3244,12 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5> AbiSpan<A> for (T0, T1, T2, T3, T4, T5)
         let field4 = field3 + abi_field_head_size<T3>()
         let field5 = field4 + abi_field_head_size<T4>()
         var end = field5 + abi_field_head_size<T5>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
         end
     }
 
@@ -3273,12 +3262,12 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5> AbiSpan<A> for (T0, T1, T2, T3, T4, T5)
         let field4 = field3 + abi_field_head_size<T3>()
         let field5 = field4 + abi_field_head_size<T4>()
         var end = field5 + abi_field_head_size<T5>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
         end
     }
 }
@@ -3397,13 +3386,13 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6> AbiSpan<A> for (T0, T1, T2, T3, T4, T5,
         let field5 = field4 + abi_field_head_size<T4>()
         let field6 = field5 + abi_field_head_size<T5>()
         var end = field6 + abi_field_head_size<T6>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
         end
     }
 
@@ -3417,13 +3406,13 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6> AbiSpan<A> for (T0, T1, T2, T3, T4, T5,
         let field5 = field4 + abi_field_head_size<T4>()
         let field6 = field5 + abi_field_head_size<T5>()
         var end = field6 + abi_field_head_size<T6>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
         end
     }
 }
@@ -3553,14 +3542,14 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7> AbiSpan<A> for (T0, T1, T2, T3, T4,
         let field6 = field5 + abi_field_head_size<T5>()
         let field7 = field6 + abi_field_head_size<T6>()
         var end = field7 + abi_field_head_size<T7>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
-        end = max_u256(a: end, b: abi_field_end<A, T7, I>(input, base: pos, pos: field7))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T7, I>(input, base: pos, pos: field7))
         end
     }
 
@@ -3575,14 +3564,14 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7> AbiSpan<A> for (T0, T1, T2, T3, T4,
         let field6 = field5 + abi_field_head_size<T5>()
         let field7 = field6 + abi_field_head_size<T6>()
         var end = field7 + abi_field_head_size<T7>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
         end
     }
 }
@@ -3723,15 +3712,15 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8> AbiSpan<A> for (T0, T1, T2, T3,
         let field7 = field6 + abi_field_head_size<T6>()
         let field8 = field7 + abi_field_head_size<T7>()
         var end = field8 + abi_field_head_size<T8>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
-        end = max_u256(a: end, b: abi_field_end<A, T7, I>(input, base: pos, pos: field7))
-        end = max_u256(a: end, b: abi_field_end<A, T8, I>(input, base: pos, pos: field8))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T7, I>(input, base: pos, pos: field7))
+        end = max(end, abi_field_end<A, T8, I>(input, base: pos, pos: field8))
         end
     }
 
@@ -3747,15 +3736,15 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8> AbiSpan<A> for (T0, T1, T2, T3,
         let field7 = field6 + abi_field_head_size<T6>()
         let field8 = field7 + abi_field_head_size<T7>()
         var end = field8 + abi_field_head_size<T8>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
         end
     }
 }
@@ -3910,16 +3899,16 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9> AbiSpan<A>
         let field8 = field7 + abi_field_head_size<T7>()
         let field9 = field8 + abi_field_head_size<T8>()
         var end = field9 + abi_field_head_size<T9>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
-        end = max_u256(a: end, b: abi_field_end<A, T7, I>(input, base: pos, pos: field7))
-        end = max_u256(a: end, b: abi_field_end<A, T8, I>(input, base: pos, pos: field8))
-        end = max_u256(a: end, b: abi_field_end<A, T9, I>(input, base: pos, pos: field9))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T7, I>(input, base: pos, pos: field7))
+        end = max(end, abi_field_end<A, T8, I>(input, base: pos, pos: field8))
+        end = max(end, abi_field_end<A, T9, I>(input, base: pos, pos: field9))
         end
     }
 
@@ -3936,16 +3925,16 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9> AbiSpan<A>
         let field8 = field7 + abi_field_head_size<T7>()
         let field9 = field8 + abi_field_head_size<T8>()
         var end = field9 + abi_field_head_size<T9>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
         end
     }
 }
@@ -4111,17 +4100,17 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> AbiSpan<A>
         let field9 = field8 + abi_field_head_size<T8>()
         let field10 = field9 + abi_field_head_size<T9>()
         var end = field10 + abi_field_head_size<T10>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
-        end = max_u256(a: end, b: abi_field_end<A, T7, I>(input, base: pos, pos: field7))
-        end = max_u256(a: end, b: abi_field_end<A, T8, I>(input, base: pos, pos: field8))
-        end = max_u256(a: end, b: abi_field_end<A, T9, I>(input, base: pos, pos: field9))
-        end = max_u256(a: end, b: abi_field_end<A, T10, I>(input, base: pos, pos: field10))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T7, I>(input, base: pos, pos: field7))
+        end = max(end, abi_field_end<A, T8, I>(input, base: pos, pos: field8))
+        end = max(end, abi_field_end<A, T9, I>(input, base: pos, pos: field9))
+        end = max(end, abi_field_end<A, T10, I>(input, base: pos, pos: field10))
         end
     }
 
@@ -4139,17 +4128,17 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> AbiSpan<A>
         let field9 = field8 + abi_field_head_size<T8>()
         let field10 = field9 + abi_field_head_size<T9>()
         var end = field10 + abi_field_head_size<T10>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
         end
     }
 }
@@ -4326,18 +4315,18 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> AbiSpan<A>
         let field10 = field9 + abi_field_head_size<T9>()
         let field11 = field10 + abi_field_head_size<T10>()
         var end = field11 + abi_field_head_size<T11>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
-        end = max_u256(a: end, b: abi_field_end<A, T7, I>(input, base: pos, pos: field7))
-        end = max_u256(a: end, b: abi_field_end<A, T8, I>(input, base: pos, pos: field8))
-        end = max_u256(a: end, b: abi_field_end<A, T9, I>(input, base: pos, pos: field9))
-        end = max_u256(a: end, b: abi_field_end<A, T10, I>(input, base: pos, pos: field10))
-        end = max_u256(a: end, b: abi_field_end<A, T11, I>(input, base: pos, pos: field11))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T7, I>(input, base: pos, pos: field7))
+        end = max(end, abi_field_end<A, T8, I>(input, base: pos, pos: field8))
+        end = max(end, abi_field_end<A, T9, I>(input, base: pos, pos: field9))
+        end = max(end, abi_field_end<A, T10, I>(input, base: pos, pos: field10))
+        end = max(end, abi_field_end<A, T11, I>(input, base: pos, pos: field11))
         end
     }
 
@@ -4356,18 +4345,18 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> AbiSpan<A>
         let field10 = field9 + abi_field_head_size<T9>()
         let field11 = field10 + abi_field_head_size<T10>()
         var end = field11 + abi_field_head_size<T11>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
         end
     }
 }
@@ -4555,19 +4544,19 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12> AbiSpan<A>
         let field11 = field10 + abi_field_head_size<T10>()
         let field12 = field11 + abi_field_head_size<T11>()
         var end = field12 + abi_field_head_size<T12>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
-        end = max_u256(a: end, b: abi_field_end<A, T7, I>(input, base: pos, pos: field7))
-        end = max_u256(a: end, b: abi_field_end<A, T8, I>(input, base: pos, pos: field8))
-        end = max_u256(a: end, b: abi_field_end<A, T9, I>(input, base: pos, pos: field9))
-        end = max_u256(a: end, b: abi_field_end<A, T10, I>(input, base: pos, pos: field10))
-        end = max_u256(a: end, b: abi_field_end<A, T11, I>(input, base: pos, pos: field11))
-        end = max_u256(a: end, b: abi_field_end<A, T12, I>(input, base: pos, pos: field12))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T7, I>(input, base: pos, pos: field7))
+        end = max(end, abi_field_end<A, T8, I>(input, base: pos, pos: field8))
+        end = max(end, abi_field_end<A, T9, I>(input, base: pos, pos: field9))
+        end = max(end, abi_field_end<A, T10, I>(input, base: pos, pos: field10))
+        end = max(end, abi_field_end<A, T11, I>(input, base: pos, pos: field11))
+        end = max(end, abi_field_end<A, T12, I>(input, base: pos, pos: field12))
         end
     }
 
@@ -4587,19 +4576,19 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12> AbiSpan<A>
         let field11 = field10 + abi_field_head_size<T10>()
         let field12 = field11 + abi_field_head_size<T11>()
         var end = field12 + abi_field_head_size<T12>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T12, I>(input, base: pos, pos: field12, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T12, I>(input, base: pos, pos: field12, input_len: input_len))
         end
     }
 }
@@ -4798,20 +4787,20 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13> AbiSpan
         let field12 = field11 + abi_field_head_size<T11>()
         let field13 = field12 + abi_field_head_size<T12>()
         var end = field13 + abi_field_head_size<T13>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
-        end = max_u256(a: end, b: abi_field_end<A, T7, I>(input, base: pos, pos: field7))
-        end = max_u256(a: end, b: abi_field_end<A, T8, I>(input, base: pos, pos: field8))
-        end = max_u256(a: end, b: abi_field_end<A, T9, I>(input, base: pos, pos: field9))
-        end = max_u256(a: end, b: abi_field_end<A, T10, I>(input, base: pos, pos: field10))
-        end = max_u256(a: end, b: abi_field_end<A, T11, I>(input, base: pos, pos: field11))
-        end = max_u256(a: end, b: abi_field_end<A, T12, I>(input, base: pos, pos: field12))
-        end = max_u256(a: end, b: abi_field_end<A, T13, I>(input, base: pos, pos: field13))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T7, I>(input, base: pos, pos: field7))
+        end = max(end, abi_field_end<A, T8, I>(input, base: pos, pos: field8))
+        end = max(end, abi_field_end<A, T9, I>(input, base: pos, pos: field9))
+        end = max(end, abi_field_end<A, T10, I>(input, base: pos, pos: field10))
+        end = max(end, abi_field_end<A, T11, I>(input, base: pos, pos: field11))
+        end = max(end, abi_field_end<A, T12, I>(input, base: pos, pos: field12))
+        end = max(end, abi_field_end<A, T13, I>(input, base: pos, pos: field13))
         end
     }
 
@@ -4832,20 +4821,20 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13> AbiSpan
         let field12 = field11 + abi_field_head_size<T11>()
         let field13 = field12 + abi_field_head_size<T12>()
         var end = field13 + abi_field_head_size<T13>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T12, I>(input, base: pos, pos: field12, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T13, I>(input, base: pos, pos: field13, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T12, I>(input, base: pos, pos: field12, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T13, I>(input, base: pos, pos: field13, input_len: input_len))
         end
     }
 }
@@ -5055,21 +5044,21 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14> Ab
         let field13 = field12 + abi_field_head_size<T12>()
         let field14 = field13 + abi_field_head_size<T13>()
         var end = field14 + abi_field_head_size<T14>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
-        end = max_u256(a: end, b: abi_field_end<A, T7, I>(input, base: pos, pos: field7))
-        end = max_u256(a: end, b: abi_field_end<A, T8, I>(input, base: pos, pos: field8))
-        end = max_u256(a: end, b: abi_field_end<A, T9, I>(input, base: pos, pos: field9))
-        end = max_u256(a: end, b: abi_field_end<A, T10, I>(input, base: pos, pos: field10))
-        end = max_u256(a: end, b: abi_field_end<A, T11, I>(input, base: pos, pos: field11))
-        end = max_u256(a: end, b: abi_field_end<A, T12, I>(input, base: pos, pos: field12))
-        end = max_u256(a: end, b: abi_field_end<A, T13, I>(input, base: pos, pos: field13))
-        end = max_u256(a: end, b: abi_field_end<A, T14, I>(input, base: pos, pos: field14))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T7, I>(input, base: pos, pos: field7))
+        end = max(end, abi_field_end<A, T8, I>(input, base: pos, pos: field8))
+        end = max(end, abi_field_end<A, T9, I>(input, base: pos, pos: field9))
+        end = max(end, abi_field_end<A, T10, I>(input, base: pos, pos: field10))
+        end = max(end, abi_field_end<A, T11, I>(input, base: pos, pos: field11))
+        end = max(end, abi_field_end<A, T12, I>(input, base: pos, pos: field12))
+        end = max(end, abi_field_end<A, T13, I>(input, base: pos, pos: field13))
+        end = max(end, abi_field_end<A, T14, I>(input, base: pos, pos: field14))
         end
     }
 
@@ -5091,21 +5080,21 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14> Ab
         let field13 = field12 + abi_field_head_size<T12>()
         let field14 = field13 + abi_field_head_size<T13>()
         var end = field14 + abi_field_head_size<T14>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T12, I>(input, base: pos, pos: field12, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T13, I>(input, base: pos, pos: field13, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T14, I>(input, base: pos, pos: field14, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T12, I>(input, base: pos, pos: field12, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T13, I>(input, base: pos, pos: field13, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T14, I>(input, base: pos, pos: field14, input_len: input_len))
         end
     }
 }
@@ -5326,22 +5315,22 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T1
         let field14 = field13 + abi_field_head_size<T13>()
         let field15 = field14 + abi_field_head_size<T14>()
         var end = field15 + abi_field_head_size<T15>()
-        end = max_u256(a: end, b: abi_field_end<A, T0, I>(input, base: pos, pos: pos))
-        end = max_u256(a: end, b: abi_field_end<A, T1, I>(input, base: pos, pos: field1))
-        end = max_u256(a: end, b: abi_field_end<A, T2, I>(input, base: pos, pos: field2))
-        end = max_u256(a: end, b: abi_field_end<A, T3, I>(input, base: pos, pos: field3))
-        end = max_u256(a: end, b: abi_field_end<A, T4, I>(input, base: pos, pos: field4))
-        end = max_u256(a: end, b: abi_field_end<A, T5, I>(input, base: pos, pos: field5))
-        end = max_u256(a: end, b: abi_field_end<A, T6, I>(input, base: pos, pos: field6))
-        end = max_u256(a: end, b: abi_field_end<A, T7, I>(input, base: pos, pos: field7))
-        end = max_u256(a: end, b: abi_field_end<A, T8, I>(input, base: pos, pos: field8))
-        end = max_u256(a: end, b: abi_field_end<A, T9, I>(input, base: pos, pos: field9))
-        end = max_u256(a: end, b: abi_field_end<A, T10, I>(input, base: pos, pos: field10))
-        end = max_u256(a: end, b: abi_field_end<A, T11, I>(input, base: pos, pos: field11))
-        end = max_u256(a: end, b: abi_field_end<A, T12, I>(input, base: pos, pos: field12))
-        end = max_u256(a: end, b: abi_field_end<A, T13, I>(input, base: pos, pos: field13))
-        end = max_u256(a: end, b: abi_field_end<A, T14, I>(input, base: pos, pos: field14))
-        end = max_u256(a: end, b: abi_field_end<A, T15, I>(input, base: pos, pos: field15))
+        end = max(end, abi_field_end<A, T0, I>(input, base: pos, pos: pos))
+        end = max(end, abi_field_end<A, T1, I>(input, base: pos, pos: field1))
+        end = max(end, abi_field_end<A, T2, I>(input, base: pos, pos: field2))
+        end = max(end, abi_field_end<A, T3, I>(input, base: pos, pos: field3))
+        end = max(end, abi_field_end<A, T4, I>(input, base: pos, pos: field4))
+        end = max(end, abi_field_end<A, T5, I>(input, base: pos, pos: field5))
+        end = max(end, abi_field_end<A, T6, I>(input, base: pos, pos: field6))
+        end = max(end, abi_field_end<A, T7, I>(input, base: pos, pos: field7))
+        end = max(end, abi_field_end<A, T8, I>(input, base: pos, pos: field8))
+        end = max(end, abi_field_end<A, T9, I>(input, base: pos, pos: field9))
+        end = max(end, abi_field_end<A, T10, I>(input, base: pos, pos: field10))
+        end = max(end, abi_field_end<A, T11, I>(input, base: pos, pos: field11))
+        end = max(end, abi_field_end<A, T12, I>(input, base: pos, pos: field12))
+        end = max(end, abi_field_end<A, T13, I>(input, base: pos, pos: field13))
+        end = max(end, abi_field_end<A, T14, I>(input, base: pos, pos: field14))
+        end = max(end, abi_field_end<A, T15, I>(input, base: pos, pos: field15))
         end
     }
 
@@ -5364,22 +5353,22 @@ impl<A: Abi, T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T1
         let field14 = field13 + abi_field_head_size<T13>()
         let field15 = field14 + abi_field_head_size<T14>()
         var end = field15 + abi_field_head_size<T15>()
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T12, I>(input, base: pos, pos: field12, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T13, I>(input, base: pos, pos: field13, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T14, I>(input, base: pos, pos: field14, input_len: input_len))
-        end = max_u256(a: end, b: abi_field_end_with_input_len<A, T15, I>(input, base: pos, pos: field15, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T0, I>(input, base: pos, pos: pos, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T1, I>(input, base: pos, pos: field1, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T2, I>(input, base: pos, pos: field2, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T3, I>(input, base: pos, pos: field3, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T4, I>(input, base: pos, pos: field4, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T5, I>(input, base: pos, pos: field5, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T6, I>(input, base: pos, pos: field6, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T7, I>(input, base: pos, pos: field7, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T8, I>(input, base: pos, pos: field8, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T9, I>(input, base: pos, pos: field9, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T10, I>(input, base: pos, pos: field10, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T11, I>(input, base: pos, pos: field11, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T12, I>(input, base: pos, pos: field12, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T13, I>(input, base: pos, pos: field13, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T14, I>(input, base: pos, pos: field14, input_len: input_len))
+        end = max(end, abi_field_end_with_input_len<A, T15, I>(input, base: pos, pos: field15, input_len: input_len))
         end
     }
 }
@@ -5461,11 +5450,11 @@ impl<A: Abi, T, const N: usize> AbiSpan<A> for [T; N]
         var end = pos
         var i: usize = 0
         while i < N {
-            end = max_u256(a: end, b: abi_field_end<A, T, I>(input, base: pos, pos: head_pos))
+            end = max(end, abi_field_end<A, T, I>(input, base: pos, pos: head_pos))
             head_pos += abi_field_head_size<T>()
             i += 1
         }
-        max_u256(a: end, b: head_pos)
+        max(end, head_pos)
     }
 
     fn payload_end_with_input_len<I: ByteInput>(_ input: I, base: u256, pos: u256, input_len: u256) -> u256 {
@@ -5475,11 +5464,11 @@ impl<A: Abi, T, const N: usize> AbiSpan<A> for [T; N]
         var end = pos
         var i: usize = 0
         while i < N {
-            end = max_u256(a: end, b: abi_field_end_with_input_len<A, T, I>(input, base: pos, pos: head_pos, input_len: input_len))
+            end = max(end, abi_field_end_with_input_len<A, T, I>(input, base: pos, pos: head_pos, input_len: input_len))
             head_pos += abi_field_head_size<T>()
             i += 1
         }
-        max_u256(a: end, b: head_pos)
+        max(end, head_pos)
     }
 }
 
