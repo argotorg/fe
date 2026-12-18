@@ -39,9 +39,9 @@ use crate::{
         semantic::{
             SConst, SExpr, SStmtKind, SemOrigin, SemanticInstance, SemanticInstanceKey,
             ctfe::{
-                CtfeConfig, EvidenceBuilder, PackageEvidence, Reliance, eval_const_ref,
-                force_const_term_value, graph_unsafe_impl_ingots, graph_unsafe_ingots,
-                instance_in_embedded_libraries, within_embedded_libraries,
+                CtfeConfig, EvidenceBuilder, IncompleteCharge, PackageEvidence, Reliance,
+                eval_const_ref, force_const_term_value, graph_unsafe_impl_ingots,
+                graph_unsafe_ingots, instance_in_embedded_libraries, within_embedded_libraries,
             },
             diagnostics::SemanticDiagnosticSpan,
             instantiated_effect_env,
@@ -125,12 +125,12 @@ impl<'db> UnsafeTrust<'db> {
         self.root
     }
 
-    /// When every graph package is allowed, no author can produce a denial.
-    /// Authors outside the graph are already allowed by `allows`.
+    /// When every package reachable from this root is allowed, no author the
+    /// root can reach can produce a denial.
     pub(super) fn covers_dependency_graph(&self, db: &'db dyn HirAnalysisDb) -> bool {
         db.dependency_graph()
-            .petgraph(db)
-            .node_weights()
+            .reachable_ingots_for(db, self.root.base(db))
+            .iter()
             .all(|url| is_embedded_builtin(url) || self.trusted.contains(url))
     }
 
@@ -183,6 +183,7 @@ impl<'db> UnsafeTrust<'db> {
             diagnostics.push(Box::new(IncompleteTrustCheck {
                 root: self.root,
                 call: requesting,
+                reason: evidence.incomplete_charge_reason(db),
             }));
         }
         diagnostics
@@ -410,7 +411,7 @@ fn lowering_entries<'db>(
     let (written_consts, truncated) = written_consts_of(db, key, typed_body);
     if truncated {
         let mut incomplete = EvidenceBuilder::default();
-        incomplete.mark_incomplete_charge();
+        incomplete.mark_incomplete_recursive_type();
         found.push((origin, incomplete.finish(db), None));
     }
     for written in written_consts.into_iter().chain(reads.consts) {
@@ -1186,11 +1187,20 @@ fn partition_supplied<'db>(
     forwarded: &mut EvidenceBuilder<'db>,
     local: &mut EvidenceBuilder<'db>,
 ) {
-    if evidence.incomplete_charge(db) {
-        if supplied.incomplete_charge(db) {
+    let ev = evidence.incomplete_charge_reason(db);
+    let sup = supplied.incomplete_charge_reason(db);
+    if ev.candidate_limit {
+        if sup.candidate_limit {
             forwarded.mark_incomplete_charge();
         } else {
             local.mark_incomplete_charge();
+        }
+    }
+    if ev.recursive_type_limit {
+        if sup.recursive_type_limit {
+            forwarded.mark_incomplete_recursive_type();
+        } else {
+            local.mark_incomplete_recursive_type();
         }
     }
     for &entry in evidence.entries(db) {
@@ -1434,7 +1444,7 @@ fn candidate_charge_entries<'db>(
     let mut seen_adts = FxHashSet::default();
     let mut adts = Vec::new();
     if collect_concrete_adts(db, typed_body, true, &mut seen_adts, &mut adts) {
-        body.mark_incomplete_charge();
+        body.mark_incomplete_recursive_type();
     }
     for (adt, ty) in &adts {
         let args = ty.generic_args(db);
@@ -2612,27 +2622,49 @@ pub struct UntrustedUnsafeUse<'db> {
     pub through: Option<CandidateOrigin<'db>>,
 }
 
-/// A permission check exhausted its candidate work limit for a root that
-/// does not allow every package in the dependency graph.
+/// A permission check exhausted its work limit for a root that does not allow
+/// every package reachable from it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct IncompleteTrustCheck<'db> {
     /// The trust root whose permission check was incomplete.
     pub root: Ingot<'db>,
     /// The requesting site whose check exhausted its work limit.
     pub call: SemanticDiagnosticSpan<'db>,
+    /// Which work limit was exhausted.
+    pub reason: IncompleteCharge,
 }
 
 impl DiagnosticVoucher for IncompleteTrustCheck<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        let (title, primary, hint) = match (
+            self.reason.candidate_limit,
+            self.reason.recursive_type_limit,
+        ) {
+            (false, true) => (
+                "recursive type permission check exceeded its work limit",
+                "checking this item reached too many recursive type instantiations",
+                "simplify the recursive type definitions or bound how their type arguments expand",
+            ),
+            (true, true) => (
+                "permission check exceeded its work limit",
+                "checking this item reached too many candidate comparisons and recursive type instantiations",
+                "simplify the bounds or recursive type definitions so expansion finishes within the limit",
+            ),
+            (true, false) | (false, false) => (
+                "trait candidate permission check exceeded its work limit",
+                "checking this requirement reached too many candidate comparisons",
+                "simplify the bounds or make recursive implementation requirements decrease in size",
+            ),
+        };
         CompleteDiagnostic::new(
             Severity::Error,
-            "trait candidate permission check exceeded its work limit".into(),
+            title.into(),
             vec![SubDiagnostic::new(
                 LabelStyle::Primary,
-                "checking this requirement reached too many candidate comparisons".into(),
+                primary.into(),
                 self.call.resolve(db),
             )],
-            vec!["simplify the bounds or make recursive implementation requirements decrease in size".into()],
+            vec![hint.into()],
             GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 19),
         )
     }

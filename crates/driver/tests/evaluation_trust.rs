@@ -14,7 +14,8 @@ use common::{
 use fe_driver::{DriverDataBase, init_ingot};
 use hir::{
     analysis::semantic::{
-        EvaluationTrust, GenericSubst, SemanticDiagnosticSpan, eval_body_owner_const,
+        EvaluationTrust, GenericSubst, IncompleteCharge, SemanticDiagnosticSpan,
+        eval_body_owner_const,
     },
     analysis::ty::ty_check::BodyOwner,
     hir_def::{HirIngot, ItemKind},
@@ -216,87 +217,73 @@ fn incomplete_charge_is_reported_per_untrusted_root() {
         (temp, db)
     };
 
-    // Case A: a root that allows the whole dependency graph suppresses the limit.
-    {
-        let (temp, db) = setup(&[("a", true)]);
-        let (leaf, named, evaluated) = eval_incomplete(&db, temp.path());
-        let a = db
-            .workspace()
+    // Case A & B: a root whose reachable dependencies are all allowed suppresses
+    // the work limit even when untrusted siblings exist in the same database,
+    // while untrusted roots report 16-0019 in root order with the limit reason.
+    let (temp, db) = setup(&[("a", true), ("b", false), ("c", false)]);
+    let (leaf, named, evaluated) = eval_incomplete(&db, temp.path());
+    let ingot = |name: &str| {
+        db.workspace()
             .containing_ingot(
                 &db,
-                Url::from_directory_path(temp.path().join("a")).unwrap(),
+                Url::from_directory_path(temp.path().join(name)).unwrap(),
             )
-            .unwrap();
-        let trust = EvaluationTrust::for_roots(&db, leaf.all_modules(&db)[0], &[a]);
+            .unwrap()
+    };
+    let requesting = SemanticDiagnosticSpan::Item(ItemKind::Const(named));
+    let top_mod = leaf.all_modules(&db)[0];
+    for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "a", "c"]] {
+        let roots: Vec<_> = order.iter().map(|name| ingot(name)).collect();
+        let trust = EvaluationTrust::for_roots(&db, top_mod, &roots);
         let mut seen = FxHashSet::default();
         let mut incomplete = FxHashSet::default();
         let judgment = trust.judge_evidence(
             &db,
             evaluated.evidence,
-            SemanticDiagnosticSpan::Item(ItemKind::Const(named)),
+            requesting.clone(),
             &mut seen,
             &mut incomplete,
         );
-        assert!(
-            judgment.is_empty(),
-            "root covering the dependency graph should not report incomplete check"
-        );
-    }
-
-    // Case B: roots without dependency trust report 16-0019 in order, once per request.
-    {
-        let (temp, db) = setup(&[("b", false), ("c", false)]);
-        let (leaf, named, evaluated) = eval_incomplete(&db, temp.path());
-        let ingot = |name: &str| {
-            db.workspace()
-                .containing_ingot(
-                    &db,
-                    Url::from_directory_path(temp.path().join(name)).unwrap(),
-                )
-                .unwrap()
-        };
-        let requesting = SemanticDiagnosticSpan::Item(ItemKind::Const(named));
-        let top_mod = leaf.all_modules(&db)[0];
-        for order in [["b", "c"], ["c", "b"]] {
-            let roots: Vec<_> = order.iter().map(|name| ingot(name)).collect();
-            let trust = EvaluationTrust::for_roots(&db, top_mod, &roots);
-            let mut seen = FxHashSet::default();
-            let mut incomplete = FxHashSet::default();
-            let judgment = trust.judge_evidence(
-                &db,
-                evaluated.evidence,
-                requesting.clone(),
-                &mut seen,
-                &mut incomplete,
+        assert!(judgment.denied.is_empty());
+        assert!(!judgment.is_empty());
+        let expected: Vec<_> = order
+            .iter()
+            .filter(|name| **name != "a")
+            .map(|name| name.to_string())
+            .collect();
+        let names: Vec<_> = judgment
+            .incomplete
+            .iter()
+            .map(|limit| {
+                assert_eq!(limit.reason, IncompleteCharge::RECURSIVE_TYPE_LIMIT);
+                ingot_name(&db, limit.root)
+            })
+            .collect();
+        assert_eq!(names, expected, "incomplete limits for the roots {order:?}");
+        let diagnostics = judgment.into_diagnostics();
+        assert_eq!(diagnostics.len(), 2);
+        for diag in diagnostics {
+            let complete = diag.to_complete(&db);
+            assert_eq!(
+                complete.error_code,
+                GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 19)
             );
-            assert!(judgment.denied.is_empty());
-            assert!(!judgment.is_empty());
-            let names: Vec<_> = judgment
-                .incomplete
-                .iter()
-                .map(|limit| ingot_name(&db, limit.root))
-                .collect();
-            assert_eq!(names, order);
-            let diagnostics = judgment.into_diagnostics();
-            assert_eq!(diagnostics.len(), 2);
-            for diag in diagnostics {
-                assert_eq!(
-                    diag.to_complete(&db).error_code,
-                    GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 19)
-                );
-            }
-            assert!(
-                trust
-                    .judge_evidence(
-                        &db,
-                        evaluated.evidence,
-                        requesting.clone(),
-                        &mut seen,
-                        &mut incomplete,
-                    )
-                    .is_empty(),
-                "a repeated incomplete request is not reported again"
+            assert_eq!(
+                complete.message,
+                "recursive type permission check exceeded its work limit"
             );
         }
+        assert!(
+            trust
+                .judge_evidence(
+                    &db,
+                    evaluated.evidence,
+                    requesting.clone(),
+                    &mut seen,
+                    &mut incomplete,
+                )
+                .is_empty(),
+            "a repeated incomplete request is not reported again"
+        );
     }
 }

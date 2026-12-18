@@ -1170,7 +1170,8 @@ impl<'db> EvaluationTrust<'db> {
         let mut denied = Vec::new();
         let mut reported = FxHashSet::default();
         let mut incomplete_checks = Vec::new();
-        let check_incomplete = evidence.incomplete_charge(db) && !incomplete.contains(&requesting);
+        let reason = evidence.incomplete_charge_reason(db);
+        let check_incomplete = reason.is_incomplete() && !incomplete.contains(&requesting);
         for trust in &self.0 {
             // Each root judges against what was reported before this call.
             let mut local = seen.clone();
@@ -1180,6 +1181,7 @@ impl<'db> EvaluationTrust<'db> {
                 incomplete_checks.push(IncompleteTrustCheck {
                     root: trust.root(),
                     call: requesting.clone(),
+                    reason,
                 });
             }
         }

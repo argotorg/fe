@@ -269,24 +269,28 @@ impl DependencyGraph {
             .any(|root| root == workspace_root || members.get(root) == Some(workspace_root))
     }
 
-    /// The ingots whose unsafe code `root` may use: `root` itself, embedded
-    /// `core` and `std`, any unique workspace `core` or `std` member of
-    /// `root`'s workspace, and every dependency reached from a trusted ingot
-    /// either with `allow_unsafe = true` or as a member of `root`'s own
-    /// workspace. An unrelated sibling's `allow_unsafe = true` grants nothing
-    /// to `root`, and an untrusted ingot's `allow_unsafe` grants nothing.
-    pub fn trusted_ingots_for(&self, db: &dyn InputDb, root: &Url) -> HashSet<Url> {
+    fn collect_ingots_for(
+        &self,
+        db: &dyn InputDb,
+        root: &Url,
+        mut allow_edge: impl FnMut(
+            &DiGraph<Url, EdgeWeight>,
+            Option<&Url>,
+            &HashMap<Url, Url>,
+            petgraph::graph::EdgeReference<'_, EdgeWeight>,
+        ) -> bool,
+    ) -> HashSet<Url> {
         let graph = self.graph(db);
         let node_map = self.node_map(db);
         let members = self.workspace_root_by_member(db);
         let root_workspace = members.get(root);
         let mut pending = Vec::new();
-        let mut trusted = HashSet::new();
+        let mut collected = HashSet::new();
 
         if let Some(&idx) = node_map.get(root) {
             pending.push(idx);
         } else {
-            trusted.insert(root.clone());
+            collected.insert(root.clone());
         }
 
         for idx in graph.node_indices() {
@@ -315,28 +319,43 @@ impl DependencyGraph {
                     if let Some(&idx) = node_map.get(&member.url) {
                         pending.push(idx);
                     } else {
-                        trusted.insert(member.url.clone());
+                        collected.insert(member.url.clone());
                     }
                 }
             }
         }
 
         while let Some(idx) = pending.pop() {
-            if trusted.insert(graph[idx].clone()) {
+            if collected.insert(graph[idx].clone()) {
                 pending.extend(
                     graph
                         .edges(idx)
-                        .filter(|edge| {
-                            edge.weight().1.allow_unsafe
-                                || root_workspace.is_some_and(|ws| {
-                                    members.get(&graph[edge.target()]) == Some(ws)
-                                })
-                        })
+                        .filter(|&edge| allow_edge(graph, root_workspace, members, edge))
                         .map(|edge| edge.target()),
                 );
             }
         }
-        trusted
+        collected
+    }
+
+    /// The ingots whose unsafe code `root` may use: `root` itself, embedded
+    /// `core` and `std`, any unique workspace `core` or `std` member of
+    /// `root`'s workspace, and every dependency reached from a trusted ingot
+    /// either with `allow_unsafe = true` or as a member of `root`'s own
+    /// workspace. An unrelated sibling's `allow_unsafe = true` grants nothing
+    /// to `root`, and an untrusted ingot's `allow_unsafe` grants nothing.
+    pub fn trusted_ingots_for(&self, db: &dyn InputDb, root: &Url) -> HashSet<Url> {
+        self.collect_ingots_for(db, root, |graph, root_workspace, members, edge| {
+            edge.weight().1.allow_unsafe
+                || root_workspace.is_some_and(|ws| members.get(&graph[edge.target()]) == Some(ws))
+        })
+    }
+
+    /// Every ingot reachable from `root`, including embedded `core` and `std`,
+    /// any unique workspace `core` or `std` member of `root`'s workspace, and
+    /// transitive dependencies following outgoing edges.
+    pub fn reachable_ingots_for(&self, db: &dyn InputDb, root: &Url) -> HashSet<Url> {
+        self.collect_ingots_for(db, root, |_, _, _, _| true)
     }
 
     pub fn force_dependency_arithmetic(

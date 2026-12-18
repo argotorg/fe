@@ -8973,7 +8973,75 @@ fn test_cli_check_bounds_projected_recursive_adt_and_parameter_permutations() {
             out.contains("error[16-0019]"),
             "{dir}: expected error[16-0019]:\n{out}"
         );
+        assert!(
+            out.contains("recursive type permission check exceeded its work limit"),
+            "{dir}: expected recursive type work-limit message:\n{out}"
+        );
     }
+}
+
+#[test]
+fn test_cli_check_scopes_trust_coverage_to_reachable_workspace_member_dependencies() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "ws/fe.toml",
+        "[workspace]\nmembers = [\"member_self_contained\", \"member_sibling\"]\n",
+    );
+    write_file(
+        "ws/member_self_contained/fe.toml",
+        "[ingot]\nname = \"member_self_contained\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        "ws/member_self_contained/src/lib.fe",
+        "pub struct Phantom<X> {}\n\
+         pub struct P0 {}\npub struct P1 {}\npub struct P2 {}\npub struct P3 {}\n\
+         pub struct P4 {}\npub struct P5 {}\npub struct P6 {}\npub struct P7 {}\n\
+         pub struct P8 {}\npub struct P9 {}\npub struct P10 {}\n\
+         pub struct Perm<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> {\n\
+             pub rot: *Perm<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T0>,\n\
+             pub swap: *Perm<T1, T0, T2, T3, T4, T5, T6, T7, T8, T9, T10>,\n\
+         }\n\
+         pub fn f(_ p: Phantom<Perm<P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10>>) -> usize { 1 }\n",
+    );
+    write_file(
+        "ws/member_sibling/fe.toml",
+        "[ingot]\nname = \"member_sibling\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nu = { path = \"../../u\" }\n",
+    );
+    write_file(
+        "ws/member_sibling/src/lib.fe",
+        "pub fn g() -> usize { 1 }\n",
+    );
+
+    let (standalone_out, standalone_rc) =
+        run_fe_check_bounded(&root.join("ws/member_self_contained"), 30)
+            .expect("standalone check did not finish within 30 s");
+    assert_eq!(
+        standalone_rc, 0,
+        "standalone check should succeed:\n{standalone_out}"
+    );
+
+    let (ws_out, ws_rc) =
+        run_fe_check_bounded(&root.join("ws"), 30).expect("workspace check did not finish in 30 s");
+    assert_eq!(ws_rc, 0, "workspace check should succeed:\n{ws_out}");
+    assert!(
+        !ws_out.contains("error[16-0019]"),
+        "unrelated sibling unsafe dependency should not cause 16-0019:\n{ws_out}"
+    );
 }
 
 #[test]

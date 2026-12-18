@@ -11,7 +11,7 @@ pub(crate) use canonicalize::{
     canonicalize_semantic_const_refs, canonicalize_semantic_consts_for_runtime,
 };
 pub use evidence::{
-    Escape, Evaluated, EvidenceSink, PackageEvidence, Reliance, UnsafeRegions,
+    Escape, Evaluated, EvidenceSink, IncompleteCharge, PackageEvidence, Reliance, UnsafeRegions,
     graph_unsafe_impl_ingots, graph_unsafe_ingots, instance_in_embedded_libraries, unsafe_regions,
     within_embedded_libraries,
 };

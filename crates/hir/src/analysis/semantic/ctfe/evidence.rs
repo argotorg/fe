@@ -40,15 +40,49 @@ pub struct Reliance<'db> {
     pub via: Option<CandidateOrigin<'db>>,
 }
 
+/// Why a permission check stopped before accounting for every dependency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SalsaValue)]
+pub struct IncompleteCharge {
+    pub candidate_limit: bool,
+    pub recursive_type_limit: bool,
+}
+
+impl IncompleteCharge {
+    pub const NONE: Self = Self {
+        candidate_limit: false,
+        recursive_type_limit: false,
+    };
+    pub const CANDIDATE_LIMIT: Self = Self {
+        candidate_limit: true,
+        recursive_type_limit: false,
+    };
+    pub const RECURSIVE_TYPE_LIMIT: Self = Self {
+        candidate_limit: false,
+        recursive_type_limit: true,
+    };
+
+    pub fn is_incomplete(self) -> bool {
+        self.candidate_limit || self.recursive_type_limit
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            candidate_limit: self.candidate_limit || other.candidate_limit,
+            recursive_type_limit: self.recursive_type_limit || other.recursive_type_limit,
+        }
+    }
+}
+
 #[salsa::interned]
 #[derive(Debug)]
 pub struct EvidenceSet<'db> {
     #[returns(ref)]
     pub entries: Box<[Reliance<'db>]>,
-    /// The candidate charge stopped before it could account for every
-    /// comparison. This belongs to the request, independently of authors.
+    /// The check stopped before it could account for every comparison or
+    /// recursive type instantiation. This belongs to the request,
+    /// independently of authors.
     #[returns(copy)]
-    incomplete_charge: bool,
+    incomplete_charge: IncompleteCharge,
 }
 
 /// The packages whose unsafe code an evaluation used, one entry per author
@@ -62,10 +96,16 @@ impl<'db> PackageEvidence<'db> {
         self.0.is_none()
     }
 
-    /// Whether a candidate worklist exhausted its budget. The entries
-    /// remain evidence of the comparisons reached before that point.
+    /// Whether a worklist or recursive type walk exhausted its budget. The
+    /// entries remain evidence of the sites reached before that point.
     pub fn incomplete_charge(self, db: &'db dyn HirAnalysisDb) -> bool {
-        self.0.is_some_and(|set| set.incomplete_charge(db))
+        self.incomplete_charge_reason(db).is_incomplete()
+    }
+
+    /// Which budget exhaustion, if any, marked this evidence incomplete.
+    pub fn incomplete_charge_reason(self, db: &'db dyn HirAnalysisDb) -> IncompleteCharge {
+        self.0
+            .map_or(IncompleteCharge::NONE, |set| set.incomplete_charge(db))
     }
 
     pub fn entries(self, db: &'db dyn HirAnalysisDb) -> &'db [Reliance<'db>] {
@@ -86,7 +126,7 @@ impl<'db> PackageEvidence<'db> {
             return self;
         }
         let mut marked = EvidenceBuilder {
-            incomplete_charge: self.incomplete_charge(db),
+            incomplete_charge: self.incomplete_charge_reason(db),
             ..EvidenceBuilder::default()
         };
         for &reliance in self.entries(db) {
@@ -107,7 +147,7 @@ impl<'db> PackageEvidence<'db> {
         }
         let owned = other.entries(db);
         let mut remaining = EvidenceBuilder {
-            incomplete_charge: self.incomplete_charge(db),
+            incomplete_charge: self.incomplete_charge_reason(db),
             ..EvidenceBuilder::default()
         };
         for &reliance in self.entries(db) {
@@ -152,12 +192,20 @@ impl<'db, T> Evaluated<'db, T> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EvidenceBuilder<'db> {
     entries: Vec<Reliance<'db>>,
-    incomplete_charge: bool,
+    incomplete_charge: IncompleteCharge,
 }
 
 impl<'db> EvidenceBuilder<'db> {
+    pub(crate) fn mark_incomplete(&mut self, reason: IncompleteCharge) {
+        self.incomplete_charge = self.incomplete_charge.union(reason);
+    }
+
     pub(crate) fn mark_incomplete_charge(&mut self) {
-        self.incomplete_charge = true;
+        self.mark_incomplete(IncompleteCharge::CANDIDATE_LIMIT);
+    }
+
+    pub(crate) fn mark_incomplete_recursive_type(&mut self) {
+        self.mark_incomplete(IncompleteCharge::RECURSIVE_TYPE_LIMIT);
     }
 
     /// Adds `reliance` unless an entry of its author is already present.
@@ -172,21 +220,21 @@ impl<'db> EvidenceBuilder<'db> {
     }
 
     pub(crate) fn union(&mut self, db: &'db dyn HirAnalysisDb, evidence: PackageEvidence<'db>) {
-        self.incomplete_charge |= evidence.incomplete_charge(db);
+        self.mark_incomplete(evidence.incomplete_charge_reason(db));
         for &reliance in evidence.entries(db) {
             self.push(reliance);
         }
     }
 
     pub(crate) fn union_builder(&mut self, other: &EvidenceBuilder<'db>) {
-        self.incomplete_charge |= other.incomplete_charge;
+        self.mark_incomplete(other.incomplete_charge);
         for &reliance in &other.entries {
             self.push(reliance);
         }
     }
 
     pub(crate) fn finish(&self, db: &'db dyn HirAnalysisDb) -> PackageEvidence<'db> {
-        if self.entries.is_empty() && !self.incomplete_charge {
+        if self.entries.is_empty() && !self.incomplete_charge.is_incomplete() {
             PackageEvidence::default()
         } else {
             if oracle::enabled() {
@@ -277,7 +325,7 @@ impl<'db> EvidenceSink<'db> {
     pub(crate) fn finish(mut self, db: &'db dyn HirAnalysisDb) -> PackageEvidence<'db> {
         let evidence = self.builder.finish(db);
         self.builder.entries.clear();
-        self.builder.incomplete_charge = false;
+        self.builder.incomplete_charge = IncompleteCharge::NONE;
         evidence
     }
 }
@@ -285,7 +333,7 @@ impl<'db> EvidenceSink<'db> {
 impl Drop for EvidenceSink<'_> {
     fn drop(&mut self) {
         if self.escape.is_none()
-            && (self.builder.incomplete_charge || !self.builder.entries.is_empty())
+            && (self.builder.incomplete_charge.is_incomplete() || !self.builder.entries.is_empty())
             && oracle::enabled()
         {
             eprintln!("trust-oracle: a sink dropped its evidence without finishing it");
@@ -752,5 +800,17 @@ mod charge_tests {
         sink.union(&db, incomplete.without_authors(&db, incomplete));
         assert_eq!(sink.finish(&db), incomplete);
         assert!(incomplete.incomplete_charge(&db));
+        assert_eq!(
+            incomplete.incomplete_charge_reason(&db),
+            IncompleteCharge::CANDIDATE_LIMIT
+        );
+
+        let mut rec = EvidenceBuilder::default();
+        rec.mark_incomplete_recursive_type();
+        let rec_ev = rec.finish(&db);
+        assert_eq!(
+            rec_ev.incomplete_charge_reason(&db),
+            IncompleteCharge::RECURSIVE_TYPE_LIMIT
+        );
     }
 }
