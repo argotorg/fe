@@ -263,6 +263,24 @@ fn init_ingot_graph(db: &mut DriverDataBase, ingot_url: &Url) -> bool {
         return true;
     }
 
+    let mut resolved_urls = handler.resolved_ingot_urls();
+    let mut failed_builtins = HashSet::new();
+    while let Some(builtin_url) = handler.pop_pending_implicit_builtin() {
+        if !resolved_urls.insert(builtin_url.clone()) {
+            continue;
+        }
+        let builtin_checkout_root = remote_checkout_root(&builtin_url);
+        let mut builtin_resolver = GraphResolverImpl::new(ingot_resolver(builtin_checkout_root));
+        if builtin_resolver
+            .graph_resolve(&mut handler, &IngotDescriptor::Local(builtin_url.clone()))
+            .is_err()
+        {
+            failed_builtins.insert(builtin_url);
+        }
+        resolved_urls.extend(handler.resolved_ingot_urls());
+    }
+    handler.publish_pending_workspace_members(&failed_builtins);
+
     let mut had_diagnostics = handler.had_diagnostics();
 
     // Check for cycles after graph resolution (now that handler is dropped)
