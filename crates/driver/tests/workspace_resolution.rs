@@ -1982,4 +1982,146 @@ default-members = ["ingots/app"]
     assert!(!refreshed_trusted.contains(&ext_url));
     let refreshed_reachable = db.dependency_graph().reachable_ingots_for(&db, &app_url);
     assert!(!refreshed_reachable.contains(&std_url));
+
+    // Removing `default-members` and calling `init_ingot(&app_url)` directly must
+    // restore `std` in selected workspace members, `Ingot::dependencies`, and trust.
+    write_file(&ws.join("fe.toml"), initial_ws_toml);
+    db.workspace().update(
+        &mut db,
+        ws_url.join("fe.toml").unwrap(),
+        initial_ws_toml.to_string(),
+    );
+    assert!(!init_ingot(&mut db, &app_url));
+    let restored_members = db.dependency_graph().workspace_member_records(&db, &ws_url);
+    assert_eq!(restored_members.len(), 2);
+    assert!(restored_members.iter().any(|record| record.url == app_url));
+    assert!(restored_members.iter().any(|record| record.url == std_url));
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == std_url)
+    );
+    let restored_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(restored_trusted.contains(&std_url));
+    assert!(restored_trusted.contains(&ext_url));
+    let restored_reachable = db.dependency_graph().reachable_ingots_for(&db, &app_url);
+    assert!(restored_reachable.contains(&std_url));
+    assert!(restored_reachable.contains(&ext_url));
+}
+
+#[test]
+fn direct_init_of_removed_workspace_std_clears_previous_workspace_selection() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let ws = root.join("ws");
+    let std = ws.join("ingots/std");
+    let app = ws.join("ingots/app");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/std"]
+"#,
+    );
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+    let builtin_std_url = Url::parse(common::stdlib::BUILTIN_STD_BASE_URL).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == std_url)
+    );
+    let initial_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(initial_trusted.contains(&std_url));
+    assert!(initial_trusted.contains(&ext_url));
+
+    let without_std_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app"]
+"#;
+    write_file(&ws.join("fe.toml"), without_std_ws_toml);
+    db.workspace().update(
+        &mut db,
+        ws_url.join("fe.toml").unwrap(),
+        without_std_ws_toml.to_string(),
+    );
+
+    assert!(!init_ingot(&mut db, &std_url));
+    let members = db.dependency_graph().workspace_member_records(&db, &ws_url);
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].url, app_url);
+    assert!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &std_url)
+            .is_none()
+    );
+    assert!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws_url, "std")
+            .is_none()
+    );
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == builtin_std_url),
+        "removing std from workspace must restore embedded std in Ingot::dependencies"
+    );
+    let updated_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(!updated_trusted.contains(&std_url));
+    assert!(!updated_trusted.contains(&ext_url));
 }

@@ -297,29 +297,65 @@ impl DependencyGraph {
         self.reconcile_workspace_member_roots(db, workspace_root, &HashSet::new());
     }
 
-    /// Retains only selected member records under `workspace_root` whose
-    /// `(url, name)` pair is in `retained`, without adding records when the
-    /// workspace has none.
-    pub fn retain_workspace_members(
+    pub fn has_workspace_members_entry(&self, db: &dyn InputDb, workspace_root: &Url) -> bool {
+        self.workspace_members(db).contains_key(workspace_root)
+    }
+
+    /// Replaces the selected member records under `workspace_root` with `records`
+    /// (keeping `workspace_root` registered) and updates `workspace_root_by_member`
+    /// and `workspace_builtin_members` for any unique `core`/`std` entries in
+    /// `records`.
+    pub fn replace_workspace_members(
         &self,
         db: &mut dyn InputDb,
         workspace_root: &Url,
-        retained: &HashSet<(Url, SmolStr)>,
+        records: Vec<WorkspaceMemberRecord>,
     ) {
-        let Some(existing) = self.workspace_members(db).get(workspace_root) else {
-            return;
+        let unchanged = self
+            .workspace_members(db)
+            .get(workspace_root)
+            .is_some_and(|existing| existing == &records);
+        if !unchanged {
+            let mut members = self.workspace_members(db).clone();
+            members.insert(workspace_root.clone(), records.clone());
+            self.set_workspace_members(db).to(members);
+        }
+
+        // Ensure reverse member roots exist for all newly selected records.
+        let missing_roots: Vec<Url> = {
+            let roots = self.workspace_root_by_member(db);
+            records
+                .iter()
+                .filter(|record| roots.get(&record.url) != Some(workspace_root))
+                .map(|record| record.url.clone())
+                .collect()
         };
-        if existing
-            .iter()
-            .all(|record| retained.contains(&(record.url.clone(), record.name.clone())))
-        {
-            return;
+        if !missing_roots.is_empty() {
+            let mut roots = self.workspace_root_by_member(db).clone();
+            for url in missing_roots {
+                roots.insert(url, workspace_root.clone());
+            }
+            self.set_workspace_root_by_member(db).to(roots);
         }
-        let mut members = self.workspace_members(db).clone();
-        if let Some(entry) = members.get_mut(workspace_root) {
-            entry.retain(|record| retained.contains(&(record.url.clone(), record.name.clone())));
+
+        // Sync any unique selected `core`/`std` records into `workspace_builtin_members`
+        // without clobbering a valid non-default builtin already authorized under `workspace_root`.
+        for reserved in ["core", "std"] {
+            let mut matches = records
+                .iter()
+                .filter(|record| record.name.as_str() == reserved)
+                .map(|record| record.url.clone());
+            if let Some(url) = matches.next()
+                && matches.next().is_none()
+            {
+                self.register_workspace_builtin_member(
+                    db,
+                    workspace_root,
+                    SmolStr::new_inline(reserved),
+                    &url,
+                );
+            }
         }
-        self.set_workspace_members(db).to(members);
     }
 
     pub fn register_workspace_member_root(

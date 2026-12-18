@@ -592,6 +592,52 @@ impl<'a> IngotHandler<'a> {
         Ok((name, version))
     }
 
+    fn workspace_member_metadata_from_db_or_disk(
+        &mut self,
+        member: &crate::ExpandedWorkspaceMember,
+    ) -> Result<(Option<SmolStr>, Option<common::ingot::Version>), String> {
+        let config = match self.config_at_url(&member.url) {
+            Ok(config) => config,
+            Err(db_err) => {
+                let path = member.url.to_file_path().map_err(|()| db_err.clone())?;
+                let text = std::fs::read_to_string(path.join("fe.toml")).map_err(|_| db_err)?;
+                Config::parse(&text)
+                    .map_err(|err| format!("Failed to parse {}fe.toml: {err}", member.url))?
+            }
+        };
+        let Config::Ingot(ingot) = config else {
+            return Err(format!("Expected ingot config at {}", member.url));
+        };
+
+        if let Some(expected_name) = member.name.as_ref()
+            && ingot.metadata.name.as_ref() != Some(expected_name)
+        {
+            return Err(format!(
+                "Workspace member {} has mismatched metadata: name expected {expected_name} but found {}",
+                member.url,
+                ingot.metadata.name.as_deref().unwrap_or("<missing name>")
+            ));
+        }
+
+        if let Some(expected_version) = member.version.as_ref()
+            && ingot.metadata.version.as_ref() != Some(expected_version)
+        {
+            return Err(format!(
+                "Workspace member {} has mismatched metadata: version expected {expected_version} but found {}",
+                member.url,
+                ingot
+                    .metadata
+                    .version
+                    .as_ref()
+                    .map_or_else(|| "<missing version>".to_string(), ToString::to_string)
+            ));
+        }
+
+        let name = member.name.clone().or(ingot.metadata.name.clone());
+        let version = member.version.clone().or(ingot.metadata.version);
+        Ok((name, version))
+    }
+
     fn handle_workspace_config(
         &mut self,
         resource: &IngotResource,
@@ -1002,22 +1048,21 @@ impl<'a> IngotHandler<'a> {
         {
             return;
         }
-        let has_selected_members = !self
+        let has_tracked_workspace = self
             .db
             .dependency_graph()
-            .workspace_member_records(self.db, workspace_root)
-            .is_empty();
+            .has_workspace_members_entry(self.db, workspace_root);
         let has_builtins = ["core", "std"].iter().any(|name| {
             self.db
                 .dependency_graph()
                 .workspace_builtin_member(self.db, workspace_root, name)
                 .is_some()
         });
-        if !has_selected_members && !has_builtins {
+        if !has_tracked_workspace && !has_builtins {
             return;
         }
 
-        if has_selected_members {
+        if has_tracked_workspace {
             match self.config_at_url(workspace_root) {
                 Ok(Config::Workspace(workspace_config)) => {
                     let workspace = workspace_config.workspace;
@@ -1051,6 +1096,11 @@ impl<'a> IngotHandler<'a> {
                         }
                     }
 
+                    let workspace_dependency_aliases: HashSet<_> = workspace
+                        .dependencies
+                        .iter()
+                        .map(|dependency| dependency.alias.clone())
+                        .collect();
                     let selection = if workspace.default_members.is_some() {
                         WorkspaceMemberSelection::DefaultOnly
                     } else {
@@ -1058,40 +1108,53 @@ impl<'a> IngotHandler<'a> {
                     };
                     match crate::expand_workspace_members(&workspace, workspace_root, selection) {
                         Ok(selected_members) => {
-                            let is_checked = self
-                                .db
-                                .dependency_graph()
-                                .is_checked_workspace(self.db, workspace_root);
-                            let mut retained_selected = HashSet::new();
+                            let mut seen_names: HashMap<SmolStr, Url> = HashMap::new();
+                            let mut selected_records = Vec::new();
                             for member in selected_members {
                                 if member.url == *workspace_root {
                                     continue;
                                 }
-                                let Some(name) = self.workspace_member_effective_name(&member)
+                                let Ok((name, version)) =
+                                    self.workspace_member_metadata_from_db_or_disk(&member)
                                 else {
-                                    continue;
+                                    self.db
+                                        .dependency_graph()
+                                        .clear_workspace_members(self.db, workspace_root);
+                                    return;
                                 };
-                                if matches!(name.as_str(), "core" | "std") && is_checked {
-                                    let valid_builtin = match self.config_at_url(&member.url) {
-                                        Ok(Config::Ingot(cfg)) => self
-                                            .is_unique_workspace_builtin_member(
+                                if let Some(name) = name {
+                                    if workspace_dependency_aliases.contains(&name)
+                                        || seen_names
+                                            .get(&name)
+                                            .is_some_and(|existing| existing != &member.url)
+                                        || (matches!(
+                                            selection,
+                                            WorkspaceMemberSelection::DefaultOnly
+                                        ) && matches!(name.as_str(), "core" | "std")
+                                            && self.has_duplicate_workspace_member_name(
+                                                &workspace,
                                                 workspace_root,
-                                                &member.url,
                                                 &name,
-                                                cfg.metadata.version.as_ref(),
-                                            ),
-                                        _ => false,
-                                    };
-                                    if !valid_builtin {
-                                        continue;
+                                            ))
+                                    {
+                                        self.db
+                                            .dependency_graph()
+                                            .clear_workspace_members(self.db, workspace_root);
+                                        return;
                                     }
+                                    seen_names.insert(name.clone(), member.url.clone());
+                                    selected_records.push(WorkspaceMemberRecord {
+                                        name,
+                                        version,
+                                        path: member.path,
+                                        url: member.url,
+                                    });
                                 }
-                                retained_selected.insert((member.url, name));
                             }
-                            self.db.dependency_graph().retain_workspace_members(
+                            self.db.dependency_graph().replace_workspace_members(
                                 self.db,
                                 workspace_root,
-                                &retained_selected,
+                                selected_records,
                             );
                         }
                         Err(_) => {
@@ -1101,7 +1164,13 @@ impl<'a> IngotHandler<'a> {
                         }
                     }
                 }
-                _ => {
+                Ok(Config::Ingot(_)) => {
+                    self.db
+                        .dependency_graph()
+                        .remove_workspace_root(self.db, workspace_root);
+                    return;
+                }
+                Err(_) => {
                     self.db
                         .dependency_graph()
                         .clear_workspace_members(self.db, workspace_root);
@@ -1362,6 +1431,7 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                         None,
                         &ingot_url,
                     );
+                self.revalidate_checked_workspace_builtins(&previous_ws);
             }
         }
 
