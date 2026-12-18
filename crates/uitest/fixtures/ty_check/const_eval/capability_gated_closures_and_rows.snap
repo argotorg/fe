@@ -1,0 +1,43 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/capability_gated_closures_and_rows.fe
+---
+error[3-0023]: the expression cannot be evaluated at compile time
+    ┌─ capability_gated_closures_and_rows.fe:109:17
+    │
+109 │       let _: [u8; {
+    │ ╭─────────────────^
+110 │ │         let f = |x: usize| x
+111 │ │         f(1)
+112 │ │     }] = [0; 1]
+    │ ╰─────^ unsupported in const evaluation
+
+error[3-0024]: non-const function call in const context
+    ┌─ capability_gated_closures_and_rows.fe:106:63
+    │
+106 │ const BAD_CLOSURE_EXTERN: u256 = apply(|x: u256| x + unsafe { host_tick() }, 1)
+    │                                                               ^^^^^^^^^^^ calls in const context must be `const fn`
+
+error[3-0073]: compile-time destructor in `fn <closure>`
+    ┌─ capability_gated_closures_and_rows.fe:94:32
+    │
+ 94 │   const BAD_CLOSURE_DROP: u256 = apply(
+    │ ╭────────────────────────────────^
+ 95 │ │     |x: u256| {
+ 96 │ │         let t = Token { id: x }
+ 97 │ │         t.id
+ 98 │ │     },
+ 99 │ │     1,
+100 │ │ )
+    │ ╰─^ while evaluating this
+
+error[8-0031]: type annotation is needed
+    ┌─ capability_gated_closures_and_rows.fe:109:9
+    │
+109 │     let _: [u8; {
+    │         ^
+    │         │
+    │         type annotation is needed
+    │         consider giving `: [{integer}; 1]` here

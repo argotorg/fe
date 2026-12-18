@@ -1,6 +1,6 @@
 ---
 source: crates/uitest/tests/ty_check.rs
-assertion_line: 27
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/closures.fe
 ---
@@ -29,12 +29,6 @@ error[8-0036]: missing effect `Store` required by `any`
    │
    = require it in this function's signature with `uses Store`, so that its callers provide it
    = or provide it to a block of this function with `with (Store = value) { .. }`
-
-error[8-0108]: closures cannot be used in constant contexts
-   ┌─ closures.fe:69:13
-   │
-69 │     let f = |x: u256| x
-   │             ^^^^^^^^^^^ constant evaluation cannot evaluate a closure
 
 error[8-0109]: closure has the wrong number of parameters
    ┌─ closures.fe:53:16

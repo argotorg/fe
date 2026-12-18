@@ -192,7 +192,9 @@ impl<'db> BodyOwner<'db> {
     /// function's body at the mode `def` was defined at.
     pub fn closure_parent(db: &'db dyn HirAnalysisDb, def: ClosureDef<'db>) -> Option<Self> {
         let body = def.body;
-        if let Some(func) = body.containing_func(db) {
+        if let Some(func) = body.containing_func(db)
+            && func.body(db) == Some(body)
+        {
             return Some(Self::Func(func, def.mode));
         }
         match body.scope().parent_item(db)? {
