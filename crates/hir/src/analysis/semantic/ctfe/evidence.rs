@@ -1030,7 +1030,7 @@ mod charge_tests {
         let (module, _) = db.top_mod(file);
         let k = module
             .all_items(&db)
-            .into_iter()
+            .iter()
             .find_map(|item| match item {
                 ItemKind::Const(c) if c.name(&db).to_opt().is_some_and(|n| n.data(&db) == "K") => {
                     Some(c)

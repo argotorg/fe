@@ -4485,19 +4485,108 @@ pub struct GrowingCycles<'db> {
 /// reach infinitely many distinct types through their fields.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    adt_growing_cycles(db, adt).adts.contains(&adt)
+    if adt.params(db).is_empty() || !adt_reaches_cycle(db, adt) {
+        return false;
+    }
+    let Some(rep) = adt_cyclic_scc_rep(db, adt) else {
+        return false;
+    };
+    scc_growing_adts(db, rep).contains(&adt)
 }
 
-/// The growth analysis of the ADTs that `adt` reaches through its fields. Whether
-/// `adt` grows depends on those ADTs only: a parameter lies in a component of the
-/// flow graph that its own field types, and the fields of the ADTs they name,
-/// build. The rest of the package is not lowered.
-#[salsa::tracked(returns(ref), cycle_initial = adt_growing_cycles_cycle_initial)]
-pub(crate) fn adt_growing_cycles<'db>(
-    db: &'db dyn HirAnalysisDb,
-    adt: AdtDef<'db>,
-) -> GrowingCycles<'db> {
-    growing_cycles_from(db, vec![adt], false)
+#[salsa::tracked(returns(ref))]
+fn adt_direct_field_adts<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<AdtDef<'db>> {
+    let mut visited_tys = FxHashSet::default();
+    let mut target_adts = FxHashSet::default();
+    let mut targets = Vec::new();
+    let mut stack: Vec<TyId<'db>> = adt
+        .fields(db)
+        .iter()
+        .flat_map(|variant| variant.iter_types(db).map(|ty| ty.instantiate_identity()))
+        .collect();
+    while let Some(ty) = stack.pop() {
+        if !visited_tys.insert(ty) {
+            continue;
+        }
+        match ty.data(db) {
+            TyData::TyApp(lhs, rhs) => {
+                stack.push(*lhs);
+                stack.push(*rhs);
+            }
+            TyData::TyBase(TyBase::Adt(target)) if target_adts.insert(*target) => {
+                targets.push(*target);
+            }
+            _ => {}
+        }
+    }
+    targets
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = adt_reaches_cycle_initial)]
+fn adt_reaches_cycle<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
+    adt_direct_field_adts(db, adt)
+        .iter()
+        .any(|&target| adt_reaches_cycle(db, target))
+}
+
+fn adt_reaches_cycle_initial<'db>(_: &'db dyn HirAnalysisDb, _: salsa::Id, _: AdtDef<'db>) -> bool {
+    true
+}
+
+fn adt_cyclic_scc_rep<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>) -> Option<AdtDef<'db>> {
+    use salsa::plumbing::AsId;
+    let mut forward = FxHashSet::default();
+    let mut rev: FxHashMap<AdtDef<'db>, Vec<AdtDef<'db>>> = FxHashMap::default();
+    let mut stack = vec![root];
+    forward.insert(root);
+    let mut returns_to_root = false;
+    while let Some(node) = stack.pop() {
+        for &next in adt_direct_field_adts(db, node) {
+            if !adt_reaches_cycle(db, next) {
+                continue;
+            }
+            if next == root {
+                returns_to_root = true;
+            }
+            rev.entry(next).or_default().push(node);
+            if forward.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    if !returns_to_root {
+        return None;
+    }
+    let mut scc = FxHashSet::default();
+    scc.insert(root);
+    let mut best = root;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.as_id() < best.as_id() {
+            best = node;
+        }
+        if let Some(preds) = rev.get(&node) {
+            for &pred in preds {
+                if scc.insert(pred) {
+                    stack.push(pred);
+                }
+            }
+        }
+    }
+    Some(best)
+}
+
+#[salsa::tracked(returns(ref), cycle_initial = scc_growing_adts_cycle_initial)]
+fn scc_growing_adts<'db>(db: &'db dyn HirAnalysisDb, rep: AdtDef<'db>) -> IndexSet<AdtDef<'db>> {
+    growing_cycles_from(db, vec![rep], false).adts
+}
+
+fn scc_growing_adts_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: AdtDef<'db>,
+) -> IndexSet<AdtDef<'db>> {
+    IndexSet::default()
 }
 
 pub(crate) struct FieldGraphGrowth<'db> {
@@ -4552,21 +4641,6 @@ pub(crate) fn field_graph_growth<'db>(
         cyclic_scc: all_fields.cyclic_scc,
         cyclic_fields: all_fields.cyclic_fields,
         growing_fields: all_fields.growing_fields,
-    }
-}
-
-fn adt_growing_cycles_cycle_initial<'db>(
-    _: &'db dyn HirAnalysisDb,
-    _: salsa::Id,
-    _: AdtDef<'db>,
-) -> GrowingCycles<'db> {
-    GrowingCycles {
-        cycles: IndexMap::default(),
-        adts: IndexSet::default(),
-        checked: IndexSet::default(),
-        cyclic_scc: IndexMap::default(),
-        cyclic_fields: IndexSet::default(),
-        growing_fields: IndexSet::default(),
     }
 }
 

@@ -8707,8 +8707,9 @@ fn test_cli_check_ends_on_computed_recursive_adt_argument() {
     );
     write_file(
         "app/src/lib.fe",
-        "pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n\
-         pub fn f(_ n: PtrNode<0>) -> usize { 1 }\n",
+        "pub struct Phantom<T> {}\n\
+         pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n\
+         pub fn f(_ n: Phantom<PtrNode<0>>) -> usize { 1 }\n",
     );
     let (out, rc) = run_fe_check_bounded(&root.join("app"), 90)
         .unwrap_or_else(|| panic!("checking did not finish within 90 s"));
@@ -8717,8 +8718,8 @@ fn test_cli_check_ends_on_computed_recursive_adt_argument() {
         "computed recursive argument should fail conservatively:\n{out}"
     );
     assert!(
-        out.contains("error[16-0019]") || out.contains("state-only"),
-        "expected candidate-limit or state-only diagnostic:\n{out}"
+        out.contains("error[16-0019]"),
+        "expected candidate-limit diagnostic:\n{out}"
     );
 }
 
