@@ -281,6 +281,21 @@ impl DependencyGraph {
         self.clear_workspace_builtin_members(db, workspace_root);
     }
 
+    /// Removes `workspace_root` as a known workspace and clears all member
+    /// records, reverse member mappings, expected member metadata, and builtin
+    /// authorizations associated with it.
+    pub fn remove_workspace_root(&self, db: &mut dyn InputDb, workspace_root: &Url) {
+        if !self.is_workspace_root(db, workspace_root) {
+            return;
+        }
+        let mut members = self.workspace_members(db).clone();
+        if members.remove(workspace_root).is_some() {
+            self.set_workspace_members(db).to(members);
+        }
+        self.clear_workspace_builtin_members(db, workspace_root);
+        self.reconcile_workspace_member_roots(db, workspace_root, &HashSet::new());
+    }
+
     pub fn register_workspace_member_root(
         &self,
         db: &mut dyn InputDb,
@@ -747,6 +762,58 @@ impl DependencyGraph {
                 graph[edge_id] = (alias, arguments);
             }
         } else {
+            graph.add_edge(source_idx, target_idx, (alias, arguments));
+        }
+
+        self.set_graph(db).to(graph);
+        self.set_node_map(db).to(node_map);
+    }
+
+    /// Replaces all outgoing dependency edges from `source` with `dependencies`,
+    /// preserving unrelated nodes and edges from other sources.
+    pub fn replace_outgoing_dependencies(
+        &self,
+        db: &mut dyn InputDb,
+        source: &Url,
+        dependencies: &[(Url, DependencyAlias, DependencyArguments)],
+    ) {
+        let mut graph = self.graph(db).clone();
+        let mut node_map = self.node_map(db).clone();
+        let had_source = node_map.contains_key(source);
+        let source_idx = Self::allocate_node(&mut graph, &mut node_map, source);
+
+        let mut desired = Vec::new();
+        for (target, alias, arguments) in dependencies {
+            if let Some(existing) = desired
+                .iter_mut()
+                .find(|(t, a, _)| t == target && a == alias)
+            {
+                existing.2 = arguments.clone();
+            } else {
+                desired.push((target.clone(), alias.clone(), arguments.clone()));
+            }
+        }
+
+        let existing_edges: Vec<(Url, DependencyAlias, DependencyArguments)> = graph
+            .edges(source_idx)
+            .map(|edge| {
+                let (alias, args) = edge.weight();
+                (graph[edge.target()].clone(), alias.clone(), args.clone())
+            })
+            .collect();
+        if had_source
+            && existing_edges.len() == desired.len()
+            && desired.iter().all(|edge| existing_edges.contains(edge))
+        {
+            return;
+        }
+
+        // Re-fetch a live EdgeIndex each iteration because petgraph swap-removes edges.
+        while let Some(edge_id) = graph.edges(source_idx).next().map(|edge| edge.id()) {
+            graph.remove_edge(edge_id);
+        }
+        for (target, alias, arguments) in desired {
+            let target_idx = Self::allocate_node(&mut graph, &mut node_map, &target);
             graph.add_edge(source_idx, target_idx, (alias, arguments));
         }
 

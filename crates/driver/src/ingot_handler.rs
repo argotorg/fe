@@ -1292,6 +1292,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
             }
             self.db
                 .dependency_graph()
+                .remove_workspace_root(self.db, &ingot_url);
+            self.db
+                .dependency_graph()
                 .unregister_checked_workspace_builtin_member(
                     self.db,
                     workspace_root.as_ref(),
@@ -1318,6 +1321,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                                 error,
                             });
                         } else {
+                            self.db
+                                .dependency_graph()
+                                .remove_workspace_root(self.db, &ingot_url);
                             self.report_error(IngotInitDiagnostics::ConfigParseError {
                                 ingot_url: ingot_url.clone(),
                                 error,
@@ -1325,6 +1331,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                         }
                     }
                     IngotOrigin::Remote { .. } => {
+                        self.db
+                            .dependency_graph()
+                            .remove_workspace_root(self.db, &ingot_url);
                         self.report_error(IngotInitDiagnostics::RemoteConfigParseError {
                             ingot_url: ingot_url.clone(),
                             error,
@@ -1385,6 +1394,10 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                 forward_nodes: Vec::new(),
             });
         };
+
+        self.db
+            .dependency_graph()
+            .remove_workspace_root(self.db, &ingot_url);
 
         let mut diagnostics = config.diagnostics.clone();
         let raw_version = config.metadata.version.clone();
@@ -1629,6 +1642,11 @@ impl<'a>
             }
         }
 
+        let mut outgoing_by_source: HashMap<Url, Vec<(Url, DependencyAlias, DependencyArguments)>> =
+            registered_nodes
+                .into_iter()
+                .map(|url| (url, Vec::new()))
+                .collect();
         let mut registered_edges = HashSet::new();
         for edge in graph.edge_references() {
             if let (Some(from_url), Some(to_url)) = (
@@ -1678,15 +1696,20 @@ impl<'a>
                             },
                         );
                     }
-                    self.db.dependency_graph().add_dependency(
-                        self.db,
-                        &from_url,
-                        &to_url,
+                    outgoing_by_source.entry(from_url).or_default().push((
+                        to_url,
                         alias.clone(),
                         arguments.clone(),
-                    );
+                    ));
                 }
             }
+        }
+        for (from_url, dependencies) in outgoing_by_source {
+            self.db.dependency_graph().replace_outgoing_dependencies(
+                self.db,
+                &from_url,
+                &dependencies,
+            );
         }
     }
 }

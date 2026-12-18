@@ -1710,3 +1710,182 @@ default-members = ["ingots/app"]
     assert!(!refreshed_trusted.contains(&sib_url));
     assert!(refreshed_trusted.contains(&non_default_url));
 }
+
+#[test]
+fn reinit_ingot_at_former_workspace_root_restores_trust_root() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let dir = root.join("dir");
+    let app = dir.join("ingots/app");
+
+    write_file(
+        &dir.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app"]
+"#,
+    );
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+
+    let dir_url = Url::from_directory_path(dir.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &dir_url));
+    assert!(db.dependency_graph().is_workspace_root(&db, &dir_url));
+    assert!(!db.dependency_graph().is_trust_root(&db, &dir_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &app_url),
+        Some(dir_url.clone())
+    );
+
+    let converted_toml = r#"
+[ingot]
+name = "converted"
+version = "0.1.0"
+"#;
+    write_file(&dir.join("fe.toml"), converted_toml);
+    write_file(&dir.join("src/lib.fe"), "pub fn converted() {}\n");
+    db.workspace().update(
+        &mut db,
+        dir_url.join("fe.toml").unwrap(),
+        converted_toml.to_string(),
+    );
+
+    assert!(!init_ingot(&mut db, &dir_url));
+    assert!(!db.dependency_graph().is_workspace_root(&db, &dir_url));
+    assert!(db.dependency_graph().is_trust_root(&db, &dir_url));
+    assert!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &app_url)
+            .is_none()
+    );
+    assert!(
+        db.dependency_graph()
+            .direct_dependencies(&db, &dir_url)
+            .is_empty()
+    );
+}
+
+#[test]
+fn reinit_workspace_member_removing_std_override_restores_implicit_workspace_std() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let custom_std = root.join("custom_std");
+    let ws = root.join("ws");
+    let std = ws.join("ingots/std");
+    let app = ws.join("ingots/app");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+    write_file(
+        &custom_std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+"#,
+    );
+    write_file(&custom_std.join("src/lib.fe"), "pub fn custom() {}\n");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/std", "ingots/app"]
+"#,
+    );
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+
+    let initial_app_toml = r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "../../../custom_std" }
+ext = { path = "../../../ext" }
+"#;
+    write_file(&app.join("fe.toml"), initial_app_toml);
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let custom_std_url = Url::from_directory_path(custom_std.as_std_path()).unwrap();
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+    assert!(
+        db.dependency_graph()
+            .direct_dependencies(&db, &app_url)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == custom_std_url)
+    );
+    let initial_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(!initial_trusted.contains(&std_url));
+    assert!(!initial_trusted.contains(&ext_url));
+
+    let restored_app_toml = r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#;
+    write_file(&app.join("fe.toml"), restored_app_toml);
+    db.workspace().update(
+        &mut db,
+        app_url.join("fe.toml").unwrap(),
+        restored_app_toml.to_string(),
+    );
+
+    assert!(!init_workspace(&mut db, &ws_url));
+    assert!(
+        !db.dependency_graph()
+            .direct_dependencies(&db, &app_url)
+            .iter()
+            .any(|(_, url)| *url == custom_std_url),
+        "removed explicit std override edge must be pruned on reinitialization"
+    );
+    let restored_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(restored_trusted.contains(&std_url));
+    assert!(restored_trusted.contains(&ext_url));
+    let restored_reachable = db.dependency_graph().reachable_ingots_for(&db, &app_url);
+    assert!(restored_reachable.contains(&std_url));
+    assert!(restored_reachable.contains(&ext_url));
+}
