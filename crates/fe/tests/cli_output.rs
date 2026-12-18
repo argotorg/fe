@@ -9114,11 +9114,16 @@ fn test_cli_check_deeply_nested_finite_wrapper_is_not_pinned_or_truncated() {
             ));
         }
     }
+    for i in 0..70 {
+        let next = (i + 1) % 70;
+        app_src.push_str(&format!("pub struct M{i} {{ pub next: *M{next} }}\n"));
+    }
     app_src.push_str(
         "pub fn f(_ w: W70) -> usize { 1 }\n\
          pub fn g(_ r: R70) -> usize { 1 }\n\
          pub fn h(_ p: P70) -> usize { 1 }\n\
-         pub fn k(_ g: Grid<128, 128>) -> usize { 1 }\n",
+         pub fn k(_ g: Grid<128, 128>) -> usize { 1 }\n\
+         pub fn m(_ x: M0) -> usize { 1 }\n",
     );
     write_file("app/src/lib.fe", &app_src);
 

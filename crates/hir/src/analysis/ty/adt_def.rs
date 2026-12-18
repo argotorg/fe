@@ -130,7 +130,7 @@ fn ty_pin_cycle_fn<'db>(
 
 #[derive(Default)]
 struct CycleBudgetState<'db> {
-    active_budgets: FxHashMap<AdtDef<'db>, usize>,
+    active_budgets: FxHashMap<AdtDef<'db>, FxHashMap<AdtDef<'db>, usize>>,
     active_adts: FxHashMap<AdtDef<'db>, usize>,
     cyclic_depth: usize,
     projection_depth: usize,
@@ -183,13 +183,15 @@ fn walk_pinned_part<'db>(
                 return None;
             }
             let scc = g.cyclic_scc.get(adt).copied();
+            let repeating_adt = cycles.active_adts.contains_key(adt);
             let active = scc
-                .and_then(|s| cycles.active_budgets.get(&s).copied())
+                .and_then(|s| cycles.active_budgets.get(&s)?.get(adt).copied())
                 .unwrap_or(0);
-            let recursive_projection =
-                via_projection && (scc.is_some() || cycles.active_adts.contains_key(adt));
-            let is_recursive = scc.is_some() || recursive_projection || via_cyclic_field;
-            if (via_cyclic_field && cycles.cyclic_depth >= MAX_RECURSIVE_ADT_DEPTH)
+            let recursive_cyclic = via_cyclic_field && repeating_adt;
+            let recursive_projection = via_projection && repeating_adt;
+            let is_recursive =
+                (scc.is_some() && active > 0) || recursive_projection || recursive_cyclic;
+            if (recursive_cyclic && cycles.cyclic_depth >= MAX_RECURSIVE_ADT_DEPTH)
                 || (recursive_projection
                     && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
                 || (scc.is_some() && active >= MAX_CYCLIC_ADT_EXPANSIONS)
@@ -201,7 +203,7 @@ fn walk_pinned_part<'db>(
             if is_recursive {
                 cycles.total_recursive_expansions += 1;
             }
-            if via_cyclic_field {
+            if recursive_cyclic {
                 cycles.cyclic_depth += 1;
             }
             if recursive_projection {
@@ -209,7 +211,11 @@ fn walk_pinned_part<'db>(
             }
             *cycles.active_adts.entry(*adt).or_insert(0) += 1;
             if let Some(scc) = scc {
-                cycles.active_budgets.insert(scc, active + 1);
+                cycles
+                    .active_budgets
+                    .entry(scc)
+                    .or_default()
+                    .insert(*adt, active + 1);
             }
             // Expand non-cyclic fields before cyclic fields so finite nested
             // instances unwind without sharing recursive depth with cyclic edges.
@@ -262,7 +268,7 @@ fn walk_pinned_part<'db>(
                     cycles.active_adts.remove(adt);
                 }
             }
-            if via_cyclic_field {
+            if recursive_cyclic {
                 cycles.cyclic_depth -= 1;
             }
             if recursive_projection {
@@ -270,9 +276,18 @@ fn walk_pinned_part<'db>(
             }
             if let Some(scc) = scc {
                 if active == 0 {
-                    cycles.active_budgets.remove(&scc);
+                    if let Some(inner) = cycles.active_budgets.get_mut(&scc) {
+                        inner.remove(adt);
+                        if inner.is_empty() {
+                            cycles.active_budgets.remove(&scc);
+                        }
+                    }
                 } else {
-                    cycles.active_budgets.insert(scc, active);
+                    cycles
+                        .active_budgets
+                        .entry(scc)
+                        .or_default()
+                        .insert(*adt, active);
                 }
             }
             result
@@ -843,6 +858,25 @@ mod tests {
              pub type ProjChainAlias = ProjChain70\n\
              pub type PinProjChainAlias = PinProjChain70\n",
         );
+        for i in 0..70 {
+            let next = (i + 1) % 70;
+            src.push_str(&format!(
+                "pub struct MutualRing{i} {{ pub next: *MutualRing{next} }}\n"
+            ));
+            if i == 69 {
+                src.push_str(
+                    "pub struct PinMutualRing69 { pub next: *PinMutualRing0, pub pin: PinTy }\n",
+                );
+            } else {
+                src.push_str(&format!(
+                    "pub struct PinMutualRing{i} {{ pub next: *PinMutualRing{next} }}\n"
+                ));
+            }
+        }
+        src.push_str(
+            "pub type MutualRingAlias = MutualRing0\n\
+             pub type PinMutualRingAlias = PinMutualRing0\n",
+        );
         let file = db.new_stand_alone("pinned_siblings.fe".into(), &src);
         let (module, _) = db.top_mod(file);
         db.assert_no_diags(module);
@@ -913,6 +947,14 @@ mod tests {
         assert!(
             alias_ty("PinGrid128").pinned_part(&db).is_some(),
             "Grid with PinTy must remain pinned"
+        );
+        assert!(
+            alias_ty("MutualRingAlias").pinned_part(&db).is_none(),
+            "finite 70-struct mutual pointer ring must remain unpinned"
+        );
+        assert!(
+            alias_ty("PinMutualRingAlias").pinned_part(&db).is_some(),
+            "70-struct mutual pointer ring containing PinTy must remain pinned"
         );
         for bounded in [
             "ZeroPtr",
