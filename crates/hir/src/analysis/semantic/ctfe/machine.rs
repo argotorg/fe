@@ -1256,13 +1256,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 LocalBinding::EffectParam {
                     site: EffectParamSite::Func(func, mode),
                     idx,
+                    is_mut,
                     ..
                 } if matches!(
                     instance.key(self.db).owner(self.db),
                     BodyOwner::Func(owner, owner_mode) if owner == func && owner_mode == mode
                 ) =>
                 {
-                    Some((idx as u32, *local))
+                    Some((idx as u32, (*local, is_mut)))
                 }
                 _ => None,
             })
@@ -1281,10 +1282,15 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             return Err(effect_arity_mismatch());
         }
         for (idx, value) in effects {
-            let Some(local) = effect_locals.remove(&idx) else {
+            let Some((local, is_mut)) = effect_locals.remove(&idx) else {
                 return Err(effect_arity_mismatch());
             };
-            if !matches!(value, CtfeValue::Value(_)) {
+            let valid_kind = if is_mut {
+                matches!(value, CtfeValue::Ref(_))
+            } else {
+                matches!(value, CtfeValue::Value(_))
+            };
+            if !valid_kind {
                 return Err(CtfeError::InvalidBorrow { origin }.into());
             }
             locals[local.index()] = CtfeSlot::Init(value);
@@ -1530,23 +1536,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             } => {
                 let mut effects = Vec::with_capacity(effect_args.len());
                 for arg in &effect_args {
-                    if arg.required_mut
-                        || arg
-                            .provider
-                            .is_some_and(|space| space != AddressSpace::Memory)
-                        || arg.provider_target_ty.is_some()
+                    if arg
+                        .provider
+                        .is_some_and(|space| space != AddressSpace::Memory)
                     {
                         return Err(CtfeError::NotConstEvaluable { origin }.into());
                     }
-                    // An immutable provider reads the same as a copy of the
-                    // value in its place.
                     let place = self.resolve_place(frame_idx, &arg.place, origin)?;
                     let r#ref = CtfeRef {
                         frame: place.frame,
                         root: place.root,
                         path: place.path.into_boxed_slice(),
                     };
-                    let value = CtfeValue::Value(self.load_ref_value(&r#ref, origin)?);
+                    let value = if arg.required_mut {
+                        self.ref_target(&r#ref, origin)?;
+                        CtfeValue::Ref(r#ref)
+                    } else {
+                        CtfeValue::Value(self.load_ref_value(&r#ref, origin)?)
+                    };
                     effects.push((arg.binding_idx, value));
                 }
                 let args = self
@@ -2478,7 +2485,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         operand: SOperand,
         origin: SemOrigin<'db>,
     ) -> Result<CtfeValue<'db>, CtfeError<'db>> {
-        self.read_slot(frame_idx, operand.value, operand.sem_origin(origin))
+        let origin = operand.sem_origin(origin);
+        let value = self.read_slot(frame_idx, operand.value, origin)?;
+        if matches!(
+            self.frames[frame_idx]
+                .body
+                .local(operand.value)
+                .and_then(|local| local.source),
+            Some(LocalBinding::EffectParam { is_mut: true, .. })
+        ) && let CtfeValue::Ref(r#ref) = value
+        {
+            return self.load_ref_value(&r#ref, origin).map(CtfeValue::Value);
+        }
+        Ok(value)
     }
 
     fn load_value(

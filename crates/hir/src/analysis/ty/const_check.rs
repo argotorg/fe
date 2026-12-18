@@ -61,7 +61,10 @@ impl EvalProfile {
     }
 }
 
-/// Const transport admits immutable trait dictionaries, not storage providers.
+/// `PureType` admits frame-local memory providers for trait- and type-keyed
+/// effects (immutable or mutable), while rejecting external effectful
+/// functions, unresolved/row requirements at declaration time, and non-memory
+/// providers at call sites and in CTFE.
 pub(crate) fn const_effects_supported(
     db: &dyn HirAnalysisDb,
     func: Func<'_>,
@@ -76,7 +79,10 @@ pub(crate) fn const_effects_supported(
     let requirements = EffectEnvView::new(EffectParamSite::Func(func, mode)).requirements(db);
     requirements.len() == func.effects(db).data(db).len()
         && requirements.iter().all(|requirement| {
-            !requirement.is_mut && matches!(requirement.key, EffectRequirementKey::Trait(_))
+            matches!(
+                requirement.key,
+                EffectRequirementKey::Trait(_) | EffectRequirementKey::Type(_)
+            )
         })
 }
 
@@ -208,12 +214,12 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         }
         if self.typed_body.call_effect_args(expr).is_some_and(|args| {
             args.iter().any(|arg| {
-                arg.required_mut
-                    || arg.key_kind != super::effects::EffectKeyKind::Trait
-                    || arg.provider.is_some_and(|space| {
-                        space != crate::analysis::ty::provider::AddressSpace::Memory
-                    })
-                    || arg.provider_target_ty.is_some()
+                !matches!(
+                    arg.key_kind,
+                    super::effects::EffectKeyKind::Trait | super::effects::EffectKeyKind::Type
+                ) || arg.provider.is_some_and(|space| {
+                    space != crate::analysis::ty::provider::AddressSpace::Memory
+                })
             })
         }) {
             self.push(

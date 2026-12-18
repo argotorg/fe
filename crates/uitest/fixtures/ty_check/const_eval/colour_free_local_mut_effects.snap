@@ -1,0 +1,29 @@
+---
+source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
+expression: diags
+input_file: fixtures/ty_check/const_eval/colour_free_local_mut_effects.fe
+---
+error[3-0073]: compile-time destructor in `fn drop_inside_mut`
+    ┌─ colour_free_local_mut_effects.fe:161:9
+    │
+161 │         drop_inside_mut()
+    │         ^^^^^^^^^^^^^^^^^ while evaluating this
+
+error[3-0073]: non-const function call in const context
+    ┌─ colour_free_local_mut_effects.fe:177:9
+    │
+170 │     c.value += unsafe { host_tick() }
+    │                         ----------- calls in const context must be `const fn`
+    ·
+177 │         host_inside_mut()
+    │         ^^^^^^^^^^^^^^^^^ while evaluating this
+
+error[8-0036]: missing effect `Counter` required by `bump_counter`
+    ┌─ colour_free_local_mut_effects.fe:140:5
+    │
+140 │     bump_counter(1)
+    │     ^^^^^^^^^^^^^^^ `bump_counter` requires effect `Counter` to be in scope
+    │
+    = require it in this function's signature with `uses (c: mut Counter)`, so that its callers provide it
+    = or provide it to a block of this function with `with (Counter = value) { .. }`
