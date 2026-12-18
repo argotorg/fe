@@ -590,7 +590,10 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                 angle_depth++;
                 last_top_char = '<';
                 advance(lexer);
-                if (lexer->lookahead == '<') goto not_generic;
+                if (lexer->lookahead == '<') {
+                  if (!scan_qualified_path_after_lshift(lexer)) goto not_generic;
+                  last_top_char = ':';
+                }
               } else {
                 advance(lexer);
               }
