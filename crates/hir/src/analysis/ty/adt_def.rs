@@ -208,11 +208,7 @@ fn walk_pinned_part<'db>(
                 cycles.projection_depth += 1;
             }
             *cycles.active_adts.entry(*adt).or_insert(0) += 1;
-            let mut started_budget = false;
             if let Some(scc) = scc {
-                if active == 0 {
-                    started_budget = true;
-                }
                 cycles.active_budgets.insert(scc, active + 1);
             }
             // Expand non-cyclic fields before cyclic fields so finite nested
@@ -272,10 +268,12 @@ fn walk_pinned_part<'db>(
             if recursive_projection {
                 cycles.projection_depth -= 1;
             }
-            if let Some(scc) = scc
-                && started_budget
-            {
-                cycles.active_budgets.remove(&scc);
+            if let Some(scc) = scc {
+                if active == 0 {
+                    cycles.active_budgets.remove(&scc);
+                } else {
+                    cycles.active_budgets.insert(scc, active);
+                }
             }
             result
         }
@@ -831,7 +829,18 @@ mod tests {
             }
         }
         src.push_str(
-            "pub type ProjChainAlias = ProjChain70\n\
+            "pub struct Grid<const M: usize, const N: usize> {\n\
+                 pub left: *Grid<{ M / 2 }, N>,\n\
+                 pub right: *Grid<M, { N / 2 }>,\n\
+             }\n\
+             pub struct PinGrid<const M: usize, const N: usize> {\n\
+                 pub left: *PinGrid<{ M / 2 }, N>,\n\
+                 pub right: *PinGrid<M, { N / 2 }>,\n\
+                 pub p: PinTy,\n\
+             }\n\
+             pub type Grid128 = Grid<128, 128>\n\
+             pub type PinGrid128 = PinGrid<128, 128>\n\
+             pub type ProjChainAlias = ProjChain70\n\
              pub type PinProjChainAlias = PinProjChain70\n",
         );
         let file = db.new_stand_alone("pinned_siblings.fe".into(), &src);
@@ -896,6 +905,14 @@ mod tests {
         assert!(
             alias_ty("PinProjChainAlias").pinned_part(&db).is_some(),
             "70 distinct wrappers over associated-type projections ending in PinTy must remain pinned"
+        );
+        assert!(
+            alias_ty("Grid128").pinned_part(&db).is_none(),
+            "branching finite Grid<128, 128> (81 states, max depth 17) must remain unpinned"
+        );
+        assert!(
+            alias_ty("PinGrid128").pinned_part(&db).is_some(),
+            "Grid with PinTy must remain pinned"
         );
         for bounded in [
             "ZeroPtr",

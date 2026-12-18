@@ -2322,7 +2322,7 @@ pub(super) fn collect_concrete_adts<'db>(
             scc: Option<AdtDef<'db>>,
             via_cyclic_field: bool,
             via_projection: bool,
-            started_budget: bool,
+            prev_active: usize,
             restored_budget: Option<(AdtDef<'db>, usize)>,
         ) {
             if via_cyclic_field {
@@ -2331,10 +2331,12 @@ pub(super) fn collect_concrete_adts<'db>(
             if via_projection {
                 self.projection_depth -= 1;
             }
-            if let Some(scc) = scc
-                && started_budget
-            {
-                self.active_budgets.remove(&scc);
+            if let Some(scc) = scc {
+                if prev_active == 0 {
+                    self.active_budgets.remove(&scc);
+                } else {
+                    self.active_budgets.insert(scc, prev_active);
+                }
             }
             if let Some((s, prev)) = restored_budget {
                 self.active_budgets.insert(s, prev);
@@ -2375,7 +2377,7 @@ pub(super) fn collect_concrete_adts<'db>(
             scc: Option<AdtDef<'db>>,
             via_cyclic_field: bool,
             via_projection: bool,
-            started_budget: bool,
+            prev_active: usize,
             restored_budget: Option<(AdtDef<'db>, usize)>,
         },
     }
@@ -2409,7 +2411,7 @@ pub(super) fn collect_concrete_adts<'db>(
                 scc,
                 via_cyclic_field,
                 via_projection,
-                started_budget,
+                prev_active,
                 restored_budget,
             } = step
             {
@@ -2417,7 +2419,7 @@ pub(super) fn collect_concrete_adts<'db>(
                     scc,
                     via_cyclic_field,
                     via_projection,
-                    started_budget,
+                    prev_active,
                     restored_budget,
                 );
             }
@@ -2444,7 +2446,7 @@ pub(super) fn collect_concrete_adts<'db>(
             || (is_recursive
                 && cycles.total_recursive_expansions >= MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS)
         {
-            cycles.exit_adt(None, false, false, false, restored_budget);
+            cycles.exit_adt(None, false, false, 0, restored_budget);
             truncated = true;
             continue;
         }
@@ -2458,11 +2460,7 @@ pub(super) fn collect_concrete_adts<'db>(
         if recursive_projection {
             cycles.projection_depth += 1;
         }
-        let mut started_budget = false;
         if let Some(scc) = scc {
-            if active == 0 {
-                started_budget = true;
-            }
             cycles.active_budgets.insert(scc, active + 1);
         }
         let args = ty.generic_args(db);
@@ -2527,7 +2525,7 @@ pub(super) fn collect_concrete_adts<'db>(
                 scc,
                 via_cyclic_field,
                 via_projection: recursive_projection,
-                started_budget,
+                prev_active: active,
                 restored_budget,
             });
             for (
@@ -2551,7 +2549,7 @@ pub(super) fn collect_concrete_adts<'db>(
                 scc,
                 via_cyclic_field,
                 recursive_projection,
-                started_budget,
+                active,
                 restored_budget,
             );
         }

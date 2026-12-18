@@ -9091,6 +9091,10 @@ fn test_cli_check_deeply_nested_finite_wrapper_is_not_pinned_or_truncated() {
     let mut app_src = String::from(
         "pub struct Wrap<T> { pub inner: T }\n\
          pub struct Ring<T> { pub next: *Ring<T>, pub item: T }\n\
+         pub struct Grid<const M: usize, const N: usize> {\n\
+             pub left: *Grid<{ M / 2 }, N>,\n\
+             pub right: *Grid<M, { N / 2 }>,\n\
+         }\n\
          pub trait Step { type Out }\n\
          pub struct Step1 {}\n\
          impl Step for Step1 { type Out = u8 }\n\
@@ -9113,7 +9117,8 @@ fn test_cli_check_deeply_nested_finite_wrapper_is_not_pinned_or_truncated() {
     app_src.push_str(
         "pub fn f(_ w: W70) -> usize { 1 }\n\
          pub fn g(_ r: R70) -> usize { 1 }\n\
-         pub fn h(_ p: P70) -> usize { 1 }\n",
+         pub fn h(_ p: P70) -> usize { 1 }\n\
+         pub fn k(_ g: Grid<128, 128>) -> usize { 1 }\n",
     );
     write_file("app/src/lib.fe", &app_src);
 

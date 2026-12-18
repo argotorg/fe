@@ -19,7 +19,7 @@ use crate::{
         semantic::{SemOrigin, SemanticInstance, access::TrustSite},
         ty::ty_check::BodyOwner,
     },
-    hir_def::{BlockKind, Body, Expr, ExprId, HirIngot, ItemKind, Partial, StmtId},
+    hir_def::{BlockKind, Body, Expr, ExprId, HirIngot, Partial, StmtId, TopLevelMod},
     span::lazy_spans::{LazyBodySpan, LazyExprSpan, LazyStmtSpan},
     visitor::{Visitor, VisitorCtxt, walk_body, walk_expr, walk_stmt},
 };
@@ -381,39 +381,63 @@ pub fn graph_unsafe_impl_ingots<'db>(
         let Some(ingot) = workspace.containing_ingot(db, url.clone()) else {
             continue;
         };
-        if ingot
-            .all_impl_traits(db)
-            .iter()
-            .any(|implementation| implementation.is_unsafe(db))
-        {
+        if ingot_has_unsafe_impl(db, ingot) {
             found.insert(ingot);
         }
     }
     found
 }
 
-fn ingot_has_unsafe<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> bool {
-    if ingot
-        .all_impl_traits(db)
-        .iter()
-        .any(|implementation| implementation.is_unsafe(db))
-        || ingot.all_funcs(db).iter().any(|func| func.is_unsafe(db))
+/// Whether `top_mod` contains an `unsafe` function, `unsafe impl`, or `unsafe`
+/// block, without forcing on-demand function bodies into HIR.
+#[salsa::tracked(returns(copy))]
+fn module_has_unsafe<'db>(db: &'db dyn HirAnalysisDb, top_mod: TopLevelMod<'db>) -> bool {
+    if !top_mod.file(db).text(db).contains("unsafe") {
+        return false;
+    }
+    let root = parser::SyntaxNode::new_root(
+        crate::core::lower::parse_file_impl(db, top_mod)
+            .root
+            .clone(),
+    );
+    if root
+        .descendants()
+        .any(|node| node.kind() == parser::SyntaxKind::UnsafeExpr)
     {
         return true;
     }
-    for &top_mod in ingot.all_modules(db) {
-        for &item in top_mod.all_items(db) {
-            if let ItemKind::Body(body) = item
-                && body
-                    .exprs(db)
-                    .values()
-                    .any(|data| matches!(data, Partial::Present(Expr::Block(_, BlockKind::Unsafe))))
-            {
-                return true;
-            }
-        }
+    top_mod
+        .all_impl_traits(db)
+        .iter()
+        .any(|implementation| implementation.is_unsafe(db))
+        || top_mod.all_funcs(db).iter().any(|func| func.is_unsafe(db))
+}
+
+#[salsa::tracked(returns(copy))]
+fn module_has_unsafe_impl<'db>(db: &'db dyn HirAnalysisDb, top_mod: TopLevelMod<'db>) -> bool {
+    if !top_mod.file(db).text(db).contains("unsafe") {
+        return false;
     }
-    false
+    top_mod
+        .all_impl_traits(db)
+        .iter()
+        .any(|implementation| implementation.is_unsafe(db))
+}
+
+#[salsa::tracked(returns(copy))]
+fn ingot_has_unsafe<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> bool {
+    ingot
+        .all_modules(db)
+        .iter()
+        .any(|&top_mod| module_has_unsafe(db, top_mod))
+}
+
+#[salsa::tracked(returns(copy))]
+fn ingot_has_unsafe_impl<'db>(db: &'db dyn HirAnalysisDb, ingot: Ingot<'db>) -> bool {
+    ingot
+        .all_modules(db)
+        .iter()
+        .any(|&top_mod| module_has_unsafe_impl(db, top_mod))
 }
 
 /// The expressions and statements of a body that lie inside one of its
@@ -868,5 +892,53 @@ mod charge_tests {
             mixed = TyId::tuple_with_elems(&db, &[mixed, cur]);
         }
         assert!(!within_embedded_libraries(&db, db.builtin_core(), &mixed));
+    }
+
+    #[test]
+    fn module_has_unsafe_detects_headers_and_blocks_without_lowering_bodies() {
+        let mut db = HirAnalysisTestDb::default();
+        let safe = db.new_stand_alone(
+            "safe_only.fe".into(),
+            "// unsafe comment\n\
+             pub unsafe trait Marker {}\n\
+             pub fn safe() -> usize { 1 }\n",
+        );
+        let (safe_mod, _) = db.top_mod(safe);
+        assert!(!module_has_unsafe(&db, safe_mod));
+        assert!(!module_has_unsafe_impl(&db, safe_mod));
+
+        let unsafe_fn = db.new_stand_alone(
+            "unsafe_fn.fe".into(),
+            "pub unsafe fn raw() -> usize { 1 }\n",
+        );
+        let (unsafe_fn_mod, _) = db.top_mod(unsafe_fn);
+        assert!(module_has_unsafe(&db, unsafe_fn_mod));
+        assert!(!module_has_unsafe_impl(&db, unsafe_fn_mod));
+
+        let unsafe_impl = db.new_stand_alone(
+            "unsafe_impl.fe".into(),
+            "pub unsafe trait Tag {}\n\
+             pub struct S {}\n\
+             unsafe impl Tag for S {}\n",
+        );
+        let (unsafe_impl_mod, _) = db.top_mod(unsafe_impl);
+        assert!(module_has_unsafe(&db, unsafe_impl_mod));
+        assert!(module_has_unsafe_impl(&db, unsafe_impl_mod));
+
+        let unsafe_block = db.new_stand_alone(
+            "unsafe_block.fe".into(),
+            "pub fn f() -> usize { unsafe { 1 } }\n",
+        );
+        let (unsafe_block_mod, _) = db.top_mod(unsafe_block);
+        assert!(module_has_unsafe(&db, unsafe_block_mod));
+        assert!(!module_has_unsafe_impl(&db, unsafe_block_mod));
+
+        let unsafe_const = db.new_stand_alone(
+            "unsafe_const.fe".into(),
+            "pub const C: usize = unsafe { 1 }\n",
+        );
+        let (unsafe_const_mod, _) = db.top_mod(unsafe_const);
+        assert!(module_has_unsafe(&db, unsafe_const_mod));
+        assert!(!module_has_unsafe_impl(&db, unsafe_const_mod));
     }
 }
