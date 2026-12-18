@@ -9,7 +9,7 @@ use common::{
     },
     dependencies::{
         DependencyAlias, DependencyArguments, DependencyLocation, LocalFiles, RemoteFiles,
-        WorkspaceMemberRecord,
+        WorkspaceMemberRecord, graph::OutgoingDependencyEdge,
     },
     urlext::UrlExt,
 };
@@ -999,10 +999,126 @@ impl<'a> IngotHandler<'a> {
         if !self
             .validated_workspace_builtins
             .insert(workspace_root.clone())
-            || !self
-                .db
+        {
+            return;
+        }
+        let has_selected_members = !self
+            .db
+            .dependency_graph()
+            .workspace_member_records(self.db, workspace_root)
+            .is_empty();
+        let has_builtins = ["core", "std"].iter().any(|name| {
+            self.db
                 .dependency_graph()
-                .is_checked_workspace(self.db, workspace_root)
+                .workspace_builtin_member(self.db, workspace_root, name)
+                .is_some()
+        });
+        if !has_selected_members && !has_builtins {
+            return;
+        }
+
+        if has_selected_members {
+            match self.config_at_url(workspace_root) {
+                Ok(Config::Workspace(workspace_config)) => {
+                    let workspace = workspace_config.workspace;
+                    match crate::expand_workspace_members(
+                        &workspace,
+                        workspace_root,
+                        WorkspaceMemberSelection::All,
+                    ) {
+                        Ok(all_members) => {
+                            let all_member_urls: HashSet<Url> = all_members
+                                .into_iter()
+                                .filter(|member| member.url != *workspace_root)
+                                .map(|member| member.url)
+                                .collect();
+                            self.db.dependency_graph().reconcile_workspace_member_roots(
+                                self.db,
+                                workspace_root,
+                                &all_member_urls,
+                            );
+                        }
+                        Err(_) => {
+                            self.db
+                                .dependency_graph()
+                                .clear_workspace_members(self.db, workspace_root);
+                            self.db.dependency_graph().reconcile_workspace_member_roots(
+                                self.db,
+                                workspace_root,
+                                &HashSet::new(),
+                            );
+                            return;
+                        }
+                    }
+
+                    let selection = if workspace.default_members.is_some() {
+                        WorkspaceMemberSelection::DefaultOnly
+                    } else {
+                        WorkspaceMemberSelection::All
+                    };
+                    match crate::expand_workspace_members(&workspace, workspace_root, selection) {
+                        Ok(selected_members) => {
+                            let is_checked = self
+                                .db
+                                .dependency_graph()
+                                .is_checked_workspace(self.db, workspace_root);
+                            let mut retained_selected = HashSet::new();
+                            for member in selected_members {
+                                if member.url == *workspace_root {
+                                    continue;
+                                }
+                                let Some(name) = self.workspace_member_effective_name(&member)
+                                else {
+                                    continue;
+                                };
+                                if matches!(name.as_str(), "core" | "std") && is_checked {
+                                    let valid_builtin = match self.config_at_url(&member.url) {
+                                        Ok(Config::Ingot(cfg)) => self
+                                            .is_unique_workspace_builtin_member(
+                                                workspace_root,
+                                                &member.url,
+                                                &name,
+                                                cfg.metadata.version.as_ref(),
+                                            ),
+                                        _ => false,
+                                    };
+                                    if !valid_builtin {
+                                        continue;
+                                    }
+                                }
+                                retained_selected.insert((member.url, name));
+                            }
+                            self.db.dependency_graph().retain_workspace_members(
+                                self.db,
+                                workspace_root,
+                                &retained_selected,
+                            );
+                        }
+                        Err(_) => {
+                            self.db
+                                .dependency_graph()
+                                .clear_workspace_members(self.db, workspace_root);
+                        }
+                    }
+                }
+                _ => {
+                    self.db
+                        .dependency_graph()
+                        .clear_workspace_members(self.db, workspace_root);
+                    self.db.dependency_graph().reconcile_workspace_member_roots(
+                        self.db,
+                        workspace_root,
+                        &HashSet::new(),
+                    );
+                    return;
+                }
+            }
+        }
+
+        if !self
+            .db
+            .dependency_graph()
+            .is_checked_workspace(self.db, workspace_root)
         {
             return;
         }
@@ -1635,18 +1751,15 @@ impl<'a>
     ) -> Self::Item {
         let mut registered_nodes = HashSet::new();
         for node_idx in graph.node_indices() {
-            if let Some(url) = self.ingot_urls.get(&graph[node_idx])
-                && registered_nodes.insert(url.clone())
-            {
-                self.db.dependency_graph().ensure_node(self.db, url);
+            if let Some(url) = self.ingot_urls.get(&graph[node_idx]) {
+                registered_nodes.insert(url.clone());
             }
         }
 
-        let mut outgoing_by_source: HashMap<Url, Vec<(Url, DependencyAlias, DependencyArguments)>> =
-            registered_nodes
-                .into_iter()
-                .map(|url| (url, Vec::new()))
-                .collect();
+        let mut outgoing_by_source: HashMap<Url, Vec<OutgoingDependencyEdge>> = registered_nodes
+            .into_iter()
+            .map(|url| (url, Vec::new()))
+            .collect();
         let mut registered_edges = HashSet::new();
         for edge in graph.edge_references() {
             if let (Some(from_url), Some(to_url)) = (
@@ -1704,13 +1817,11 @@ impl<'a>
                 }
             }
         }
-        for (from_url, dependencies) in outgoing_by_source {
-            self.db.dependency_graph().replace_outgoing_dependencies(
-                self.db,
-                &from_url,
-                &dependencies,
-            );
-        }
+        let updates: Vec<(Url, Vec<OutgoingDependencyEdge>)> =
+            outgoing_by_source.into_iter().collect();
+        self.db
+            .dependency_graph()
+            .reconcile_outgoing_dependencies(self.db, &updates);
     }
 }
 

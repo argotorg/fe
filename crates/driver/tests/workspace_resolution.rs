@@ -1889,3 +1889,97 @@ ext = { path = "../../../ext" }
     assert!(restored_reachable.contains(&std_url));
     assert!(restored_reachable.contains(&ext_url));
 }
+
+#[test]
+fn direct_member_reinit_refreshes_workspace_default_members_and_revokes_implicit_std() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let ws = root.join("ws");
+    let std = ws.join("ingots/std");
+    let app = ws.join("ingots/app");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    let initial_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/*"]
+"#;
+    write_file(&ws.join("fe.toml"), initial_ws_toml);
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+    assert!(
+        db.dependency_graph()
+            .workspace_member_records(&db, &ws_url)
+            .iter()
+            .any(|record| record.url == std_url)
+    );
+    let initial_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(initial_trusted.contains(&std_url));
+    assert!(initial_trusted.contains(&ext_url));
+
+    let filtered_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/*"]
+default-members = ["ingots/app"]
+"#;
+    write_file(&ws.join("fe.toml"), filtered_ws_toml);
+    db.workspace().update(
+        &mut db,
+        ws_url.join("fe.toml").unwrap(),
+        filtered_ws_toml.to_string(),
+    );
+
+    assert!(!init_ingot(&mut db, &app_url));
+    let members = db.dependency_graph().workspace_member_records(&db, &ws_url);
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].url, app_url);
+
+    let refreshed_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(!refreshed_trusted.contains(&std_url));
+    assert!(!refreshed_trusted.contains(&ext_url));
+    let refreshed_reachable = db.dependency_graph().reachable_ingots_for(&db, &app_url);
+    assert!(!refreshed_reachable.contains(&std_url));
+}

@@ -13,6 +13,7 @@ use super::{DependencyAlias, DependencyArguments, RemoteFiles, WorkspaceMemberRe
 use crate::{InputDb, config::ArithmeticMode, ingot::Version, stdlib::is_embedded_builtin};
 
 type EdgeWeight = (DependencyAlias, DependencyArguments);
+pub type OutgoingDependencyEdge = (Url, DependencyAlias, DependencyArguments);
 
 #[salsa::input]
 #[derive(Debug)]
@@ -294,6 +295,31 @@ impl DependencyGraph {
         }
         self.clear_workspace_builtin_members(db, workspace_root);
         self.reconcile_workspace_member_roots(db, workspace_root, &HashSet::new());
+    }
+
+    /// Retains only selected member records under `workspace_root` whose
+    /// `(url, name)` pair is in `retained`, without adding records when the
+    /// workspace has none.
+    pub fn retain_workspace_members(
+        &self,
+        db: &mut dyn InputDb,
+        workspace_root: &Url,
+        retained: &HashSet<(Url, SmolStr)>,
+    ) {
+        let Some(existing) = self.workspace_members(db).get(workspace_root) else {
+            return;
+        };
+        if existing
+            .iter()
+            .all(|record| retained.contains(&(record.url.clone(), record.name.clone())))
+        {
+            return;
+        }
+        let mut members = self.workspace_members(db).clone();
+        if let Some(entry) = members.get_mut(workspace_root) {
+            entry.retain(|record| retained.contains(&(record.url.clone(), record.name.clone())));
+        }
+        self.set_workspace_members(db).to(members);
     }
 
     pub fn register_workspace_member_root(
@@ -769,52 +795,63 @@ impl DependencyGraph {
         self.set_node_map(db).to(node_map);
     }
 
-    /// Replaces all outgoing dependency edges from `source` with `dependencies`,
-    /// preserving unrelated nodes and edges from other sources.
-    pub fn replace_outgoing_dependencies(
+    /// Reconciles outgoing dependency edges for every `(source, dependencies)`
+    /// pair in `updates` in at most one graph/node-map mutation, avoiding any
+    /// clone when every source already exists with identical outgoing edges.
+    pub fn reconcile_outgoing_dependencies(
         &self,
         db: &mut dyn InputDb,
-        source: &Url,
-        dependencies: &[(Url, DependencyAlias, DependencyArguments)],
+        updates: &[(Url, Vec<OutgoingDependencyEdge>)],
     ) {
-        let mut graph = self.graph(db).clone();
-        let mut node_map = self.node_map(db).clone();
-        let had_source = node_map.contains_key(source);
-        let source_idx = Self::allocate_node(&mut graph, &mut node_map, source);
-
-        let mut desired = Vec::new();
-        for (target, alias, arguments) in dependencies {
-            if let Some(existing) = desired
-                .iter_mut()
-                .find(|(t, a, _)| t == target && a == alias)
-            {
-                existing.2 = arguments.clone();
-            } else {
-                desired.push((target.clone(), alias.clone(), arguments.clone()));
+        let mut dirty = Vec::new();
+        {
+            let graph = self.graph(db);
+            let node_map = self.node_map(db);
+            for (source, dependencies) in updates {
+                let mut desired = Vec::new();
+                for (target, alias, arguments) in dependencies {
+                    if let Some(existing) = desired
+                        .iter_mut()
+                        .find(|(t, a, _)| t == target && a == alias)
+                    {
+                        existing.2 = arguments.clone();
+                    } else {
+                        desired.push((target.clone(), alias.clone(), arguments.clone()));
+                    }
+                }
+                let unchanged = node_map.get(source).is_some_and(|&source_idx| {
+                    let mut count = 0usize;
+                    let all_match = graph.edges(source_idx).all(|edge| {
+                        count += 1;
+                        let target = &graph[edge.target()];
+                        let (alias, args) = edge.weight();
+                        desired
+                            .iter()
+                            .any(|(t, a, d_args)| t == target && a == alias && d_args == args)
+                    });
+                    all_match && count == desired.len()
+                });
+                if !unchanged {
+                    dirty.push((source.clone(), desired));
+                }
             }
         }
-
-        let existing_edges: Vec<(Url, DependencyAlias, DependencyArguments)> = graph
-            .edges(source_idx)
-            .map(|edge| {
-                let (alias, args) = edge.weight();
-                (graph[edge.target()].clone(), alias.clone(), args.clone())
-            })
-            .collect();
-        if had_source
-            && existing_edges.len() == desired.len()
-            && desired.iter().all(|edge| existing_edges.contains(edge))
-        {
+        if dirty.is_empty() {
             return;
         }
 
-        // Re-fetch a live EdgeIndex each iteration because petgraph swap-removes edges.
-        while let Some(edge_id) = graph.edges(source_idx).next().map(|edge| edge.id()) {
-            graph.remove_edge(edge_id);
-        }
-        for (target, alias, arguments) in desired {
-            let target_idx = Self::allocate_node(&mut graph, &mut node_map, &target);
-            graph.add_edge(source_idx, target_idx, (alias, arguments));
+        let mut graph = self.graph(db).clone();
+        let mut node_map = self.node_map(db).clone();
+        for (source, desired) in dirty {
+            let source_idx = Self::allocate_node(&mut graph, &mut node_map, &source);
+            // Re-fetch a live EdgeIndex each iteration because petgraph swap-removes edges.
+            while let Some(edge_id) = graph.edges(source_idx).next().map(|edge| edge.id()) {
+                graph.remove_edge(edge_id);
+            }
+            for (target, alias, arguments) in desired {
+                let target_idx = Self::allocate_node(&mut graph, &mut node_map, &target);
+                graph.add_edge(source_idx, target_idx, (alias, arguments));
+            }
         }
 
         self.set_graph(db).to(graph);
