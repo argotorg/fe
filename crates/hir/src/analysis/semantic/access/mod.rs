@@ -42,8 +42,8 @@ use crate::{
             VariantIndex, const_eval_failure_diagnostic, contract_init_decode_key,
             core_method_callee_key,
             diagnostics::{
-                BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
-                SemanticNormalizationFailure,
+                BlockedSemanticBody, SemanticDiagnostic, SemanticDiagnosticId,
+                SemanticDiagnosticKind, SemanticDiagnosticSpan, SemanticNormalizationFailure,
             },
             eval_const_ref, generated_callee_key, identity_semantic_instance_key,
             normalized::{
@@ -2141,4 +2141,43 @@ fn helper() uses (x: mut u32) {
                 .any(|block| matches!(block, ExecutableBlock::Diverges(_)))
         );
     }
+}
+
+/// Returns the first compile-time destructor diagnostic for an instance whose
+/// `DropElaboration` still contains non-trivial destruction parts.
+pub(crate) fn first_non_trivial_drop_diag<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    drops: &DropElaboration,
+) -> Option<SemanticDiagnosticId<'db>> {
+    let (stmt_id, _) = drops.drops.iter().find(|(_, parts)| !parts.is_empty())?;
+    let body = &normalize_semantic_body(db, instance).ok()?.body;
+    let statement = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .find(|statement| statement.id == *stmt_id)?;
+    let NStatementKind::Drop { target } = &statement.kind else {
+        return None;
+    };
+    let ty = match target {
+        NDropTarget::Place(place) => place.ty,
+        NDropTarget::Value(value) => body.values[value.index()].ty,
+    };
+    let owner = instance.key(db).owner(db);
+    Some(SemanticDiagnosticId::new(
+        db,
+        SemanticDiagnostic::new(
+            instance,
+            SemanticDiagnosticKind::ConstDestructor,
+            format!(
+                "destroying `{}` may run a `Drop` implementation, which compile-time code cannot",
+                ty.pretty_print(db)
+            ),
+            SemanticDiagnosticSpan::Origin {
+                owner,
+                origin: statement.origin,
+            },
+        ),
+    ))
 }

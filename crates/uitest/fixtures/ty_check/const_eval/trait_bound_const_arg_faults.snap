@@ -1,20 +1,9 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/trait_bound_const_arg_faults.fe
 ---
-error[3-0024]: non-const function call in const context
-   ┌─ trait_bound_const_arg_faults.fe:14:37
-   │
-14 │ fn where_clause<T>() where T: Has<{ runtime() }> {}
-   │                                     ^^^^^^^^^ calls in const context must be `const fn`
-
-error[3-0024]: non-const function call in const context
-   ┌─ trait_bound_const_arg_faults.fe:18:12
-   │
-18 │ impl Has<{ runtime() }> for u8 {}
-   │            ^^^^^^^^^ calls in const context must be `const fn`
-
 error[3-0025]: division by zero in const context
    ┌─ trait_bound_const_arg_faults.fe:12:26
    │

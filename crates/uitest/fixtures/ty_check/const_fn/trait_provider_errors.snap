@@ -1,6 +1,6 @@
 ---
 source: crates/uitest/tests/ty_check.rs
-assertion_line: 27
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_fn/trait_provider_errors.fe
 ---
@@ -30,15 +30,6 @@ error[8-0055]: unsupported effects in a `const fn`
    │
 64 │ const fn storage() uses (number: Number) {}
    │                    ^^^^^^^^^^^^^^^^^^^^^ a `const fn` may only use immutable trait providers
-
-error[8-0062]: non-const call in `const fn`
-   ┌─ trait_provider_errors.fe:54:38
-   │
-47 │ fn runtime() -> Number {
-   │    ------- callee defined here
-   ·
-54 │         with (Compute<Item = u256> = runtime()) {
-   │                                      ^^^^^^^^^ `runtime` is not a `const fn`
 
 error[8-0075]: keyed effect binding `Compute<Item = u256>` requires `Flag` to implement `Compute<Item = u256>`
    ┌─ trait_provider_errors.fe:32:34

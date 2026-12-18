@@ -19,6 +19,7 @@ use crate::analysis::{
         struct_const, tuple_const,
     },
     ty::{
+        const_check::{CalleeAdmission, EvalProfile},
         const_expr::{ConstExpr, ConstExprId, ConstInvocation},
         const_ty::{
             ConstTyData, ConstTyId, const_ty_from_assoc_const_use,
@@ -360,10 +361,19 @@ fn extract_pure_body_term<'db>(
     frames: &[TermCallFrame<'db>],
     extraction: &mut TermExtraction,
 ) -> Option<TermProvenance<'db>> {
-    // Execution rejects a non-const function, so a term must not erase it.
+    // Execution only accepts functions whose declared effects are supported at compile time
+    // and rejects extern calls.
     if stack.len() >= extraction.depth_limit
         || stack.contains(&key.owner(db))
-        || matches!(key.owner(db), BodyOwner::Func(func, _) if !func.is_const(db))
+        || matches!(
+            key.owner(db),
+            BodyOwner::Func(func, mode)
+                if func.is_extern(db)
+                    || !matches!(
+                        EvalProfile::PureType.admit_func(db, func, mode),
+                        CalleeAdmission::Executable
+                    )
+        )
     {
         return None;
     }
