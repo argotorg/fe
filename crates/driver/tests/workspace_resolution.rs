@@ -1045,12 +1045,25 @@ version = "0.1.0"
     let mut db = DriverDataBase::default();
     assert!(!init_ingot(&mut db, &mismatched_core_url));
     assert!(
-        !db.dependency_graph()
+        db.dependency_graph()
             .workspace_member_records(&db, &mismatched_ws_url)
-            .iter()
-            .any(|record| record.url == mismatched_core_url),
-        "mismatched explicit workspace member version must not register a builtin member"
+            .is_empty(),
+        "direct builtin check must not register selected workspace members"
     );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &mismatched_ws_url, "core"),
+        None,
+        "mismatched explicit workspace member version must not authorize a builtin member"
+    );
+    let mismatched_ingot = mismatched_core_url
+        .ingot(&db)
+        .expect("mismatched core ingot should be indexed");
+    assert!(!is_authorized_builtin_library(
+        &db,
+        mismatched_ingot,
+        BuiltinLibrary::Core
+    ));
 
     let matching_ws = root.join("matching");
     let matching_core = matching_ws.join("ingots/core");
@@ -1079,13 +1092,26 @@ version = "0.1.0"
     let matching_core_url = Url::from_directory_path(matching_core.as_std_path()).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!init_ingot(&mut db, &matching_core_url));
-    let records = db
-        .dependency_graph()
-        .workspace_member_records(&db, &matching_ws_url);
     assert!(
-        records.iter().any(|record| record.url == matching_core_url),
-        "matching explicit workspace member version must register the builtin member"
+        db.dependency_graph()
+            .workspace_member_records(&db, &matching_ws_url)
+            .is_empty(),
+        "direct builtin check must not register selected workspace members"
     );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &matching_ws_url, "core"),
+        Some(matching_core_url.clone()),
+        "matching explicit workspace member version must authorize the builtin member"
+    );
+    let matching_ingot = matching_core_url
+        .ingot(&db)
+        .expect("matching core ingot should be indexed");
+    assert!(is_authorized_builtin_library(
+        &db,
+        matching_ingot,
+        BuiltinLibrary::Core
+    ));
 }
 
 #[test]
@@ -1161,8 +1187,14 @@ version = "0.1.0"
 
     let warm_ws_url = Url::from_directory_path(warm_ws.as_std_path()).unwrap();
     let warm_core_url = Url::from_directory_path(warm_core.as_std_path()).unwrap();
+    let warm_core2_url = Url::from_directory_path(warm_core2.as_std_path()).unwrap();
     let mut db = DriverDataBase::default();
     assert!(!init_ingot(&mut db, &warm_core_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &warm_ws_url, "core"),
+        Some(warm_core_url.clone())
+    );
     let core_ingot = warm_core_url
         .ingot(&db)
         .expect("core ingot should be indexed");
@@ -1172,7 +1204,8 @@ version = "0.1.0"
         BuiltinLibrary::Core
     ));
 
-    // Adding a duplicate reserved `core` member must revoke stale authority on the warm DB.
+    // Adding a duplicate reserved `core` member and checking only `core2` must
+    // still revoke stale builtin authority for `core` on the warm DB.
     write_file(
         &warm_core2.join("fe.toml"),
         r#"
@@ -1197,20 +1230,27 @@ members = [
         warm_ws_url.join("fe.toml").unwrap(),
         duplicate_ws_toml.to_string(),
     );
-    assert!(!init_ingot(&mut db, &warm_core_url));
-    assert!(
-        !db.dependency_graph()
-            .workspace_member_records(&db, &warm_ws_url)
-            .iter()
-            .any(|record| record.url == warm_core_url),
-        "duplicate reserved name must remove stale workspace member record"
+    assert!(!init_ingot(&mut db, &warm_core2_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &warm_ws_url, "core"),
+        None,
+        "duplicate reserved name must clear stale builtin authorization"
     );
     let core_ingot = warm_core_url
         .ingot(&db)
         .expect("core ingot should still be indexed");
+    let core2_ingot = warm_core2_url
+        .ingot(&db)
+        .expect("core2 ingot should be indexed");
     assert!(!is_authorized_builtin_library(
         &db,
         core_ingot,
+        BuiltinLibrary::Core
+    ));
+    assert!(!is_authorized_builtin_library(
+        &db,
+        core2_ingot,
         BuiltinLibrary::Core
     ));
 
@@ -1252,12 +1292,11 @@ version = "0.2.0"
         mismatched_core_toml.to_string(),
     );
     assert!(!init_ingot(&mut db, &warm_core_url));
-    assert!(
-        !db.dependency_graph()
-            .workspace_member_records(&db, &warm_ws_url)
-            .iter()
-            .any(|record| record.url == warm_core_url),
-        "version mismatch must remove stale workspace member record"
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &warm_ws_url, "core"),
+        None,
+        "version mismatch must remove stale builtin authorization"
     );
     let core_ingot = warm_core_url
         .ingot(&db)
@@ -1267,4 +1306,78 @@ version = "0.2.0"
         core_ingot,
         BuiltinLibrary::Core
     ));
+}
+
+#[test]
+fn default_members_workspace_authorizes_non_default_builtin_without_selecting_it() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ws = root.join("ws");
+    let app = ws.join("ingots/app");
+    let std = ws.join("ingots/std");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/*"]
+default-members = ["ingots/app"]
+"#,
+    );
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "../std" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+
+    let members = db.dependency_graph().workspace_member_records(&db, &ws_url);
+    assert_eq!(
+        members.len(),
+        1,
+        "only default_members should appear in selected workspace members"
+    );
+    assert_eq!(members[0].url, app_url);
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws_url, "std"),
+        Some(std_url.clone())
+    );
+    let std_ingot = std_url
+        .ingot(&db)
+        .expect("std dependency ingot should be indexed");
+    assert!(is_authorized_builtin_library(
+        &db,
+        std_ingot,
+        BuiltinLibrary::Std
+    ));
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app_url)
+            .contains(&std_url)
+    );
 }

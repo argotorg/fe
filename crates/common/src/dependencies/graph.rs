@@ -23,6 +23,10 @@ pub struct DependencyGraph {
     reverse_git_map: HashMap<RemoteFiles, Url>,
     ingots_by_metadata: HashMap<(SmolStr, Version), Url>,
     workspace_members: HashMap<Url, Vec<WorkspaceMemberRecord>>,
+    /// Unique authorized `core` or `std` member URLs per workspace.
+    /// Kept separate from `workspace_members` so authorizing a non-default
+    /// builtin dependency does not add it to a workspace's selected targets.
+    workspace_builtin_members: HashMap<(Url, SmolStr), Url>,
     workspace_root_by_member: HashMap<Url, Url>,
     expected_member_metadata: HashMap<Url, (SmolStr, Version)>,
     forced_dependency_arithmetic: HashMap<Url, ArithmeticMode>,
@@ -37,6 +41,7 @@ impl DependencyGraph {
         DependencyGraph::new(
             db,
             DiGraph::new(),
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
@@ -105,58 +110,159 @@ impl DependencyGraph {
     ) {
         let mut members = self.workspace_members(db).clone();
         let entry = members.entry(workspace_root.clone()).or_default();
+        let prev_name = entry
+            .iter()
+            .find(|record| record.url == member.url)
+            .map(|record| record.name.clone());
         if let Some(existing) = entry.iter_mut().find(|record| record.url == member.url) {
             *existing = member.clone();
         } else {
             entry.push(member.clone());
         }
+        let mut updated_names = Vec::new();
+        if let Some(prev) = prev_name.as_deref()
+            && matches!(prev, "core" | "std")
+        {
+            updated_names.push(SmolStr::new(prev));
+        }
+        if matches!(member.name.as_str(), "core" | "std") && !updated_names.contains(&member.name) {
+            updated_names.push(member.name.clone());
+        }
+        let mut builtin_updates = Vec::new();
+        for name in updated_names {
+            let mut matches = entry
+                .iter()
+                .filter(|record| record.name == name)
+                .map(|record| record.url.clone());
+            let first = matches.next();
+            let unique = if matches.next().is_some() {
+                None
+            } else {
+                first
+            };
+            builtin_updates.push((name, unique));
+        }
         self.set_workspace_members(db).to(members);
+
+        if !builtin_updates.is_empty() {
+            let mut builtins = self.workspace_builtin_members(db).clone();
+            let mut builtins_changed = false;
+            for (name, unique) in builtin_updates {
+                let key = (workspace_root.clone(), name);
+                match unique {
+                    Some(url) => {
+                        if builtins.get(&key) != Some(&url) {
+                            builtins.insert(key, url);
+                            builtins_changed = true;
+                        }
+                    }
+                    None => {
+                        builtins_changed |= builtins.remove(&key).is_some();
+                    }
+                }
+            }
+            if builtins_changed {
+                self.set_workspace_builtin_members(db).to(builtins);
+            }
+        }
 
         self.register_workspace_member_root(db, workspace_root, &member.url);
     }
 
-    /// Removes any registered `core` or `std` member record for `member_url`
-    /// in every checked workspace so stale builtin authority never outlives
+    pub fn workspace_builtin_member(
+        &self,
+        db: &dyn InputDb,
+        workspace_root: &Url,
+        name: &str,
+    ) -> Option<Url> {
+        self.workspace_builtin_members(db)
+            .get(&(workspace_root.clone(), SmolStr::new(name)))
+            .cloned()
+    }
+
+    /// Authorizes `member_url` as the workspace's `core` or `std` member without
+    /// adding it to `workspace_members`, so non-default builtin dependencies are
+    /// not promoted to selected top-level build targets.
+    pub fn register_workspace_builtin_member(
+        &self,
+        db: &mut dyn InputDb,
+        workspace_root: &Url,
+        name: SmolStr,
+        member_url: &Url,
+    ) {
+        if !matches!(name.as_str(), "core" | "std") {
+            return;
+        }
+        let mut builtins = self.workspace_builtin_members(db).clone();
+        let key = (workspace_root.clone(), name);
+        if builtins.get(&key) != Some(member_url) {
+            builtins.insert(key, member_url.clone());
+            self.set_workspace_builtin_members(db).to(builtins);
+        }
+        self.register_workspace_member_root(db, workspace_root, member_url);
+    }
+
+    pub fn unregister_workspace_builtin_name(
+        &self,
+        db: &mut dyn InputDb,
+        workspace_root: &Url,
+        name: &str,
+    ) {
+        let mut builtins = self.workspace_builtin_members(db).clone();
+        if builtins
+            .remove(&(workspace_root.clone(), SmolStr::new(name)))
+            .is_some()
+        {
+            self.set_workspace_builtin_members(db).to(builtins);
+        }
+    }
+
+    /// Removes any registered `core` or `std` builtin authorization matching
+    /// `member_url`, the workspace root itself, or `(workspace_root, name)` in
+    /// checked workspaces so stale builtin authority never outlives
     /// revalidation on a warm database.
     pub fn unregister_checked_workspace_builtin_member(
         &self,
         db: &mut dyn InputDb,
+        workspace_root: Option<&Url>,
+        name: Option<&str>,
         member_url: &Url,
     ) {
-        let checked_roots: Vec<Url> = self
-            .workspace_members(db)
-            .keys()
-            .filter(|workspace_root| self.is_checked_workspace(db, workspace_root))
-            .cloned()
+        let mut builtins = self.workspace_builtin_members(db).clone();
+        let checked_keys: Vec<_> = builtins
+            .iter()
+            .filter_map(|((ws, reserved_name), url)| {
+                if !self.is_checked_workspace(db, ws) {
+                    return None;
+                }
+                let matches = url == member_url
+                    || ws == member_url
+                    || (workspace_root == Some(ws)
+                        && name.is_some_and(|n| reserved_name.as_str() == n));
+                matches.then(|| (ws.clone(), reserved_name.clone()))
+            })
             .collect();
-        let mut members = self.workspace_members(db).clone();
-        let mut changed = false;
-        for workspace_root in checked_roots {
-            if let Some(entry) = members.get_mut(&workspace_root) {
-                let before = entry.len();
-                entry.retain(|record| {
-                    !(record.url == *member_url && matches!(record.name.as_str(), "core" | "std"))
-                });
-                changed |= entry.len() != before;
-            }
+        if checked_keys.is_empty() {
+            return;
         }
-        if changed {
-            self.set_workspace_members(db).to(members);
+        for key in checked_keys {
+            builtins.remove(&key);
         }
+        self.set_workspace_builtin_members(db).to(builtins);
     }
 
-    /// Removes every `core` or `std` member record under `workspace_root`
+    /// Removes every `core` or `std` builtin authorization under `workspace_root`
     /// before re-evaluating the workspace's members.
     pub fn clear_workspace_builtin_members(&self, db: &mut dyn InputDb, workspace_root: &Url) {
-        let mut members = self.workspace_members(db).clone();
-        let mut changed = false;
-        if let Some(entry) = members.get_mut(workspace_root) {
-            let before = entry.len();
-            entry.retain(|record| !matches!(record.name.as_str(), "core" | "std"));
-            changed = entry.len() != before;
-        }
-        if changed {
-            self.set_workspace_members(db).to(members);
+        let mut builtins = self.workspace_builtin_members(db).clone();
+        let removed_core = builtins
+            .remove(&(workspace_root.clone(), SmolStr::new_inline("core")))
+            .is_some();
+        let removed_std = builtins
+            .remove(&(workspace_root.clone(), SmolStr::new_inline("std")))
+            .is_some();
+        if removed_core || removed_std {
+            self.set_workspace_builtin_members(db).to(builtins);
         }
     }
 
@@ -357,26 +463,19 @@ impl DependencyGraph {
         }
 
         if let Some(workspace_root) = root_workspace {
-            let unique = |name: &str| {
-                let registered =
-                    self.workspace_members_by_name(db, workspace_root, &SmolStr::new(name));
-                match registered.as_slice() {
-                    [member] => Some(member.clone()),
-                    _ => None,
-                }
-            };
+            let unique = |name: &str| self.workspace_builtin_member(db, workspace_root, name);
             // `core` is not given `std`, as the embedded one is not: a grant
             // that `std` makes is no grant to `core`.
-            let root_is_core = unique("core").is_some_and(|core| core.url == *root);
+            let root_is_core = unique("core").as_ref() == Some(root);
             for name in ["core", "std"] {
                 if name == "std" && root_is_core {
                     continue;
                 }
-                if let Some(member) = unique(name) {
-                    if let Some(&idx) = node_map.get(&member.url) {
+                if let Some(member_url) = unique(name) {
+                    if let Some(&idx) = node_map.get(&member_url) {
                         pending.push(idx);
                     } else {
-                        collected.insert(member.url.clone());
+                        collected.insert(member_url);
                     }
                 }
             }

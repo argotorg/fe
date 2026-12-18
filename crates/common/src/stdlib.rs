@@ -68,8 +68,10 @@ pub fn is_authorized_builtin_library(
     if !graph.is_checked_workspace(db, &workspace_root) {
         return false;
     }
-    let members = graph.workspace_members_by_name(db, &workspace_root, &library.name().into());
-    matches!(members.as_slice(), [member] if member.url == *base)
+    graph
+        .workspace_builtin_member(db, &workspace_root, library.name())
+        .as_ref()
+        == Some(base)
 }
 
 fn is_library_file(path: &Utf8Path) -> bool {
