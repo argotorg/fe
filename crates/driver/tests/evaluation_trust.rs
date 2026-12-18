@@ -432,3 +432,92 @@ fn inferred_roots_exclude_workspace_container_after_init_workspace() {
         .collect();
     assert_eq!(denied_names, vec!["denied"]);
 }
+
+#[test]
+fn inferred_roots_follow_implicit_workspace_builtin_edges() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write(
+        &root.join("l/fe.toml"),
+        "[ingot]\nname = \"l\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root.join("l/src/lib.fe"),
+        "pub unsafe const fn raw() -> usize { 7 }\n\
+         pub const fn through() -> usize { unsafe { raw() } }\n\
+         pub const NAMED: usize = through()\n",
+    );
+    write(
+        &root.join("custom_std/fe.toml"),
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+    );
+    write(&root.join("custom_std/src/lib.fe"), "pub fn custom() {}\n");
+
+    let ws = root.join("ws");
+    write(
+        &ws.join("fe.toml"),
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/std\", \"ingots/app_implicit\", \"ingots/app_override\"]\n",
+    );
+    write(
+        &ws.join("ingots/std/fe.toml"),
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n\n[dependencies]\nl = { path = \"../../../l\" }\n",
+    );
+    write(&ws.join("ingots/std/src/lib.fe"), "pub fn s() {}\n");
+    write(
+        &ws.join("ingots/app_implicit/fe.toml"),
+        "[ingot]\nname = \"app_implicit\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &ws.join("ingots/app_implicit/src/lib.fe"),
+        "pub fn implicit() {}\n",
+    );
+    write(
+        &ws.join("ingots/app_override/fe.toml"),
+        "[ingot]\nname = \"app_override\"\nversion = \"0.1.0\"\n\n[dependencies]\nstd = { path = \"../../../custom_std\" }\n",
+    );
+    write(
+        &ws.join("ingots/app_override/src/lib.fe"),
+        "pub fn overridden() {}\n",
+    );
+
+    let ws_url = Url::from_directory_path(&ws).unwrap();
+    let leaf_url = Url::from_directory_path(root.join("l")).unwrap();
+    let mut db = DriverDataBase::default();
+    db.initialize_builtin_core();
+    db.initialize_builtin_std();
+    assert!(!init_workspace(&mut db, &ws_url));
+
+    let leaf = db
+        .workspace()
+        .containing_ingot(&db, leaf_url)
+        .expect("leaf ingot");
+    let named = leaf
+        .all_modules(&db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_items(&db).iter().copied())
+        .find_map(|item| match item {
+            ItemKind::Const(const_) => Some(const_),
+            _ => None,
+        })
+        .expect("the leaf declares a constant");
+    let evaluated = eval_body_owner_const(&db, BodyOwner::Const(named), GenericSubst::none(&db));
+    assert!(!evaluated.evidence.is_empty());
+
+    let trust = EvaluationTrust::new(&db, leaf.all_modules(&db)[0]);
+    let mut seen = FxHashSet::default();
+    let mut incomplete = FxHashSet::default();
+    let judgment = trust.judge_evidence(
+        &db,
+        evaluated.evidence,
+        SemanticDiagnosticSpan::Item(ItemKind::Const(named)),
+        &mut seen,
+        &mut incomplete,
+    );
+    assert!(judgment.incomplete.is_empty());
+    let denied_names: Vec<_> = judgment
+        .denied
+        .iter()
+        .map(|used| ingot_name(&db, used.root))
+        .collect();
+    assert_eq!(denied_names, vec!["app_implicit", "std"]);
+}

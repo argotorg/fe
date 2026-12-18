@@ -618,16 +618,7 @@ impl<'a> IngotHandler<'a> {
         };
         self.db
             .dependency_graph()
-            .ensure_workspace_root(self.db, &resource.ingot_url);
-        if self
-            .db
-            .dependency_graph()
-            .is_checked_workspace(self.db, &resource.ingot_url)
-        {
-            self.db
-                .dependency_graph()
-                .clear_workspace_builtin_members(self.db, &resource.ingot_url);
-        }
+            .clear_workspace_members(self.db, &resource.ingot_url);
         self.validated_workspace_builtins
             .insert(resource.ingot_url.clone());
 
@@ -649,15 +640,9 @@ impl<'a> IngotHandler<'a> {
             let (name, version) = match self.workspace_member_metadata(member) {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    if self
-                        .db
+                    self.db
                         .dependency_graph()
-                        .is_checked_workspace(self.db, &resource.ingot_url)
-                    {
-                        self.db
-                            .dependency_graph()
-                            .clear_workspace_builtin_members(self.db, &resource.ingot_url);
-                    }
+                        .clear_workspace_members(self.db, &resource.ingot_url);
                     self.report_error(IngotInitDiagnostics::WorkspaceMembersError {
                         workspace_url: resource.ingot_url.clone(),
                         error,
@@ -685,15 +670,9 @@ impl<'a> IngotHandler<'a> {
 
             if let Some(name) = &member.name {
                 if workspace_dependency_aliases.contains(name) {
-                    if self
-                        .db
+                    self.db
                         .dependency_graph()
-                        .is_checked_workspace(self.db, &resource.ingot_url)
-                    {
-                        self.db
-                            .dependency_graph()
-                            .clear_workspace_builtin_members(self.db, &resource.ingot_url);
-                    }
+                        .clear_workspace_members(self.db, &resource.ingot_url);
                     self.report_error(IngotInitDiagnostics::WorkspaceDependencyAliasConflict {
                         workspace_url: resource.ingot_url.clone(),
                         alias: name.clone(),
@@ -714,15 +693,9 @@ impl<'a> IngotHandler<'a> {
                             name,
                         ))
                 {
-                    if self
-                        .db
+                    self.db
                         .dependency_graph()
-                        .is_checked_workspace(self.db, &resource.ingot_url)
-                    {
-                        self.db
-                            .dependency_graph()
-                            .clear_workspace_builtin_members(self.db, &resource.ingot_url);
-                    }
+                        .clear_workspace_members(self.db, &resource.ingot_url);
                     self.report_error(IngotInitDiagnostics::WorkspaceMemberDuplicate {
                         workspace_url: resource.ingot_url.clone(),
                         name: name.clone(),

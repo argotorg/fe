@@ -1145,7 +1145,12 @@ impl<'db> EvaluationTrust<'db> {
         let mut visited = FxHashSet::default();
         visited.insert(base.clone());
         while let Some(url) = pending.pop_front() {
-            for (dependent, _) in graph.dependents(db, &url) {
+            let dependents = graph
+                .dependents(db, &url)
+                .into_iter()
+                .map(|(dependent, _)| dependent)
+                .chain(graph.implicit_builtin_dependents(db, &url));
+            for dependent in dependents {
                 if !visited.insert(dependent.clone()) {
                     continue;
                 }
