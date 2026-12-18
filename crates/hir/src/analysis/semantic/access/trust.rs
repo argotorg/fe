@@ -1125,8 +1125,8 @@ fn push_unsafe_impls<'db>(
 /// and a use that supplies the parameters is judged by the conditions of its own
 /// proof. The keys are implementations, so the closure is finite, and an
 /// implementation that obliges itself is a cycle on one key.
-#[salsa::tracked(returns(ref), cycle_initial = impl_obligation_closure_cycle_initial)]
-fn impl_obligation_closure<'db>(
+#[salsa::tracked(returns(ref))]
+fn direct_impl_obligations<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: ImplTrait<'db>,
 ) -> Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> {
@@ -1137,20 +1137,35 @@ fn impl_obligation_closure<'db>(
         .filter(|(goal, _)| !collect_flags(db, *goal).contains(TyFlags::HAS_INVALID))
         .filter_map(|(goal, _)| prove(db, solve_cx, goal))
         .collect();
-    let mut found: Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut direct = Vec::new();
     walk_proofs(db, pending, &mut |selected, _, args| {
-        if !found
-            .iter()
-            .any(|(known, known_args)| *known == selected && known_args == args)
-        {
-            found.push((selected, args.to_vec()));
+        let entry = (selected, args.to_vec());
+        if seen.insert(entry.clone()) {
+            direct.push(entry);
         }
     });
-    let direct: Vec<ImplTrait<'db>> = found.iter().map(|&(selected, _)| selected).collect();
-    for selected in direct {
-        for entry in impl_obligation_closure(db, selected) {
-            if !found.contains(entry) {
-                found.push(entry.clone());
+    direct
+}
+
+#[salsa::tracked(returns(ref))]
+fn impl_obligation_closure<'db>(
+    db: &'db dyn HirAnalysisDb,
+    implementation: ImplTrait<'db>,
+) -> Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> {
+    let mut expanded = FxHashSet::default();
+    expanded.insert(implementation);
+    let mut pending = vec![implementation];
+    let mut seen = FxHashSet::default();
+    let mut found = Vec::new();
+    while let Some(current) = pending.pop() {
+        for (selected, args) in direct_impl_obligations(db, current) {
+            let entry = (*selected, args.clone());
+            if seen.insert(entry.clone()) {
+                found.push(entry);
+            }
+            if expanded.insert(*selected) {
+                pending.push(*selected);
             }
         }
     }
@@ -1161,33 +1176,34 @@ fn impl_obligation_closure<'db>(
     found
 }
 
+#[salsa::tracked(returns(ref))]
+fn ingot_impl_trait_positions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+) -> FxHashMap<ImplTrait<'db>, (usize, usize)> {
+    let mut positions = FxHashMap::default();
+    for (module_idx, &top_mod) in ingot.all_modules(db).iter().enumerate() {
+        for (item_idx, &item) in top_mod.all_items(db).iter().enumerate() {
+            if let ItemKind::ImplTrait(implementation) = item {
+                positions.insert(implementation, (module_idx, item_idx));
+            }
+        }
+    }
+    positions
+}
+
 /// Where `implementation` is written: its package, its module in the package
 /// and its place among the module's items.
 fn implementation_position<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: ImplTrait<'db>,
 ) -> (String, usize, usize) {
-    let top_mod = implementation.top_mod(db);
-    let ingot = top_mod.ingot(db);
-    let module = ingot
-        .all_modules(db)
-        .iter()
-        .position(|candidate| *candidate == top_mod)
-        .unwrap_or(usize::MAX);
-    let item = top_mod
-        .all_items(db)
-        .iter()
-        .position(|candidate| *candidate == ItemKind::ImplTrait(implementation))
-        .unwrap_or(usize::MAX);
+    let ingot = implementation.top_mod(db).ingot(db);
+    let (module, item) = ingot_impl_trait_positions(db, ingot)
+        .get(&implementation)
+        .copied()
+        .unwrap_or((usize::MAX, usize::MAX));
     (ingot.base(db).to_string(), module, item)
-}
-
-fn impl_obligation_closure_cycle_initial<'db>(
-    _db: &'db dyn HirAnalysisDb,
-    _: salsa::Id,
-    _implementation: ImplTrait<'db>,
-) -> Vec<(ImplTrait<'db>, Vec<TyId<'db>>)> {
-    Vec::new()
 }
 
 /// The `unsafe impl`s that selecting the constant `selected` relies on: those
@@ -3075,5 +3091,33 @@ mod tests {
         ty.visit_with(&mut collector);
         assert_eq!(collector.work.len(), 30);
         assert_eq!(visited_tys.len(), 62);
+    }
+
+    #[test]
+    fn impl_obligation_closure_traverses_obligation_chain_in_order() {
+        let mut db = HirAnalysisTestDb::default();
+        let mut src = String::new();
+        for i in 0..39 {
+            let next = i + 1;
+            src.push_str(&format!("pub trait T{i} {{ type Next: T{next} }}\n"));
+        }
+        src.push_str("pub trait T39 {}\n");
+        for i in 0..40 {
+            src.push_str(&format!("pub struct S{i} {{}}\n"));
+        }
+        for i in 0..39 {
+            let next = i + 1;
+            src.push_str(&format!("impl T{i} for S{i} {{ type Next = S{next} }}\n"));
+        }
+        src.push_str("impl T39 for S39 {}\n");
+
+        let file = db.new_stand_alone("obligation_chain.fe".into(), &src);
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let impls = module.all_impl_traits(&db);
+        assert_eq!(impls.len(), 40);
+        let closure = impl_obligation_closure(&db, impls[0]);
+        let closed_impls: Vec<_> = closure.iter().map(|&(selected, _)| selected).collect();
+        assert_eq!(closed_impls, impls[1..]);
     }
 }

@@ -863,12 +863,13 @@ impl<'a> IngotHandler<'a> {
 
     /// Returns the workspace member record for `ingot_url` when `workspace_root`
     /// has a valid workspace manifest whose full member list uniquely registers
-    /// the reserved `core` or `std` name to `ingot_url`.
+    /// the reserved `core` or `std` name to `ingot_url` with matching metadata.
     fn unique_workspace_builtin_member(
         &mut self,
         workspace_root: &Url,
         ingot_url: &Url,
         name: &SmolStr,
+        version: Option<&common::ingot::Version>,
     ) -> Option<WorkspaceMemberRecord> {
         if !matches!(name.as_str(), "core" | "std") {
             return None;
@@ -908,7 +909,19 @@ impl<'a> IngotHandler<'a> {
                 url: member.url,
             });
         }
-        matched.filter(|record| record.url == *ingot_url)
+        matched.and_then(|mut record| {
+            if record.url != *ingot_url {
+                return None;
+            }
+            if let Some(expected_version) = record.version.as_ref() {
+                if version != Some(expected_version) {
+                    return None;
+                }
+            } else {
+                record.version = version.cloned();
+            }
+            Some(record)
+        })
     }
 }
 
@@ -1282,12 +1295,13 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                 .db
                 .dependency_graph()
                 .is_checked_workspace(self.db, workspace_root)
-            && let Some(mut record) =
-                self.unique_workspace_builtin_member(workspace_root, &ingot_url, name)
+            && let Some(record) = self.unique_workspace_builtin_member(
+                workspace_root,
+                &ingot_url,
+                name,
+                config.metadata.version.as_ref(),
+            )
         {
-            if record.version.is_none() {
-                record.version = config.metadata.version.clone();
-            }
             self.db
                 .dependency_graph()
                 .register_workspace_member(self.db, workspace_root, record);

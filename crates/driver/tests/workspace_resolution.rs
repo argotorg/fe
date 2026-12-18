@@ -1010,3 +1010,78 @@ fn init_ingot_reports_a_root_that_does_not_exist() {
         "loading a root that does not exist was not reported"
     );
 }
+
+#[test]
+fn direct_builtin_member_validates_explicit_workspace_version() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let mismatched_ws = root.join("mismatched");
+    let mismatched_core = mismatched_ws.join("ingots/core");
+    write_file(
+        &mismatched_ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = [
+  { path = "ingots/core", name = "core", version = "0.2.0" },
+]
+"#,
+    );
+    write_file(
+        &mismatched_core.join("fe.toml"),
+        r#"
+[ingot]
+name = "core"
+version = "0.1.0"
+"#,
+    );
+    write_file(&mismatched_core.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    let mismatched_ws_url = Url::from_directory_path(mismatched_ws.as_std_path()).unwrap();
+    let mismatched_core_url = Url::from_directory_path(mismatched_core.as_std_path()).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &mismatched_core_url));
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &mismatched_ws_url)
+            .iter()
+            .any(|record| record.url == mismatched_core_url),
+        "mismatched explicit workspace member version must not register a builtin member"
+    );
+
+    let matching_ws = root.join("matching");
+    let matching_core = matching_ws.join("ingots/core");
+    write_file(
+        &matching_ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = [
+  { path = "ingots/core", name = "core", version = "0.1.0" },
+]
+"#,
+    );
+    write_file(
+        &matching_core.join("fe.toml"),
+        r#"
+[ingot]
+name = "core"
+version = "0.1.0"
+"#,
+    );
+    write_file(&matching_core.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    let matching_ws_url = Url::from_directory_path(matching_ws.as_std_path()).unwrap();
+    let matching_core_url = Url::from_directory_path(matching_core.as_std_path()).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &matching_core_url));
+    let records = db
+        .dependency_graph()
+        .workspace_member_records(&db, &matching_ws_url);
+    assert!(
+        records.iter().any(|record| record.url == matching_core_url),
+        "matching explicit workspace member version must register the builtin member"
+    );
+}

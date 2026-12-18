@@ -1,4 +1,4 @@
-use crate::core::hir_def::{HirIngot, IdentId, Impl, scope_graph::ScopeId};
+use crate::core::hir_def::{HirIngot, IdentId, scope_graph::ScopeId};
 use common::ingot::Ingot;
 use rustc_hash::FxHashMap;
 use salsa::SalsaValue;
@@ -8,10 +8,11 @@ use super::{
     canonical::{Canonical, Canonicalized, Solution},
     fold::{TyFoldable, TyFolder},
     normalize::normalize_ty,
-    trait_lower::ImplSelfKey,
     trait_resolution::{
         PredicateListId,
-        candidates::{InherentCandidate, MemberName, admit_inherent, key_admits, self_key_of_base},
+        candidates::{
+            InherentCandidate, InherentImplIndex, MemberName, admit_inherent, self_key_of_base,
+        },
     },
     ty_def::{TyBase, TyId},
     unify::UnificationTable,
@@ -102,22 +103,21 @@ impl<'db> TyFoldable<'db> for BoundInherentMethod<'db> {
     }
 }
 
-/// Index the written names before lowering any target. An explicit
-/// receiver leaves the head open, but never the method name.
+/// Index the written names and syntax-only heads before lowering any target. An
+/// explicit receiver leaves the head open, but never the method name.
 #[salsa::tracked(returns(ref))]
 fn inherent_method_index<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
-) -> FxHashMap<IdentId<'db>, Vec<(Impl<'db>, Option<ImplSelfKey<'db>>)>> {
-    let mut index = FxHashMap::default();
+) -> InherentImplIndex<'db> {
+    let mut index = InherentImplIndex::default();
+    let mut order = 0usize;
     for &impl_ in ingot.all_impls(db) {
         let key = impl_.raw_self_key(db);
         for func in impl_.funcs(db) {
             if let Some(name) = func.name(db).to_opt() {
-                let entries: &mut Vec<_> = index.entry(name).or_default();
-                if entries.last() != Some(&(impl_, key)) {
-                    entries.push((impl_, key));
-                }
+                index.insert_unique(name, key, order, impl_);
+                order += 1;
             }
         }
     }
@@ -140,14 +140,8 @@ pub(crate) fn inherent_method_candidates<'db>(
         .iter()
         .map(|(_, external)| *external)
         .chain([ingot])
-        .flat_map(|package| {
-            inherent_method_index(db, package)
-                .get(&name)
-                .into_iter()
-                .flatten()
-        })
-        .filter(|(_, key)| key_admits(*key, lookup))
-        .filter_map(|&(impl_, _)| admit_inherent(db, impl_, receiver, MemberName::Method(name)))
+        .flat_map(|package| inherent_method_index(db, package).candidates(name, lookup))
+        .filter_map(|impl_| admit_inherent(db, impl_, receiver, MemberName::Method(name)))
         .collect()
 }
 
@@ -523,5 +517,41 @@ fn context<T: Output<Item = U>, U>(value: Pair<u256, T>) {}
         }
         assert_eq!(item.fold_with(&db, &mut table), TyId::u256(&db));
         assert!(fresh.fold_with(&db, &mut table).is_ty_var(&db));
+    }
+
+    #[test]
+    fn inherent_method_index_buckets_by_receiver_head() {
+        let mut db = HirAnalysisTestDb::default();
+        let mut src = String::new();
+        for i in 0..64 {
+            src.push_str(&format!(
+                "pub struct S{i} {{}}\nimpl S{i} {{ pub fn new() -> S{i} {{ S{i} {{}} }} }}\n"
+            ));
+        }
+        let file = db.new_stand_alone(Utf8PathBuf::from("bucketed_methods.fe"), &src);
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let ingot = top_mod.ingot(&db);
+        let index = inherent_method_index(&db, ingot);
+        let method_name = IdentId::new(&db, "new");
+        let s0 = top_mod.all_structs(&db)[0];
+        let s0_adt = crate::core::adt_lower::lower_adt(
+            &db,
+            crate::analysis::ty::adt_def::AdtRef::Struct(s0),
+        );
+        let s0_ty = TyId::adt(&db, s0_adt);
+        let lookup = self_key_of_base(&db, &TyBase::Adt(s0_adt));
+        assert_eq!(index.candidates(method_name, lookup).len(), 1);
+        let candidates = probe_method(
+            &db,
+            ingot,
+            MethodProbe {
+                receiver: s0_ty,
+                assumptions: PredicateListId::empty_list(&db),
+            },
+            top_mod.scope(),
+            method_name,
+        );
+        assert_eq!(candidates.len(), 1);
     }
 }

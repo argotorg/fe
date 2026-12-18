@@ -132,16 +132,91 @@ pub(crate) fn self_key_of_base<'db>(
     }
 }
 
-/// Whether an implementation written under `entry` can be one for the head
-/// looked up as `lookup`: an unkeyed implementation always can, and nothing is
-/// narrowed when the lookup has no key.
-pub(crate) fn key_admits<'db>(
-    entry: Option<ImplSelfKey<'db>>,
-    lookup: Option<ImplSelfKey<'db>>,
-) -> bool {
-    match (entry, lookup) {
-        (_, None) | (None, Some(_)) => true,
-        (Some(entry), Some(lookup)) => entry == lookup,
+/// An index of inherent `impl` blocks grouped by declared member name and
+/// syntax-only receiver head key (`ImplSelfKey`), preserving ingot item order
+/// across keyed and unkeyed buckets.
+#[derive(Debug, Default, PartialEq, Eq, salsa::SalsaValue)]
+pub(crate) struct InherentImplIndex<'db> {
+    by_name: FxHashMap<IdentId<'db>, Vec<Impl<'db>>>,
+    by_head: FxHashMap<(IdentId<'db>, ImplSelfKey<'db>), Vec<(usize, Impl<'db>)>>,
+    unkeyed: FxHashMap<IdentId<'db>, Vec<(usize, Impl<'db>)>>,
+}
+
+impl<'db> InherentImplIndex<'db> {
+    /// Records `(order, impl_)` under `name`, skipping consecutive duplicates
+    /// emitted when one `impl` defines overloaded or repeated items.
+    pub(crate) fn insert_unique(
+        &mut self,
+        name: IdentId<'db>,
+        key: Option<ImplSelfKey<'db>>,
+        order: usize,
+        impl_: Impl<'db>,
+    ) {
+        let all = self.by_name.entry(name).or_default();
+        if all.last() == Some(&impl_) {
+            return;
+        }
+        all.push(impl_);
+        let bucket = match key {
+            Some(head) => self.by_head.entry((name, head)).or_default(),
+            None => self.unkeyed.entry(name).or_default(),
+        };
+        bucket.push((order, impl_));
+    }
+
+    /// Records every declaration of `name` at `(order, impl_)` in declaration order.
+    pub(crate) fn insert(
+        &mut self,
+        name: IdentId<'db>,
+        key: Option<ImplSelfKey<'db>>,
+        order: usize,
+        impl_: Impl<'db>,
+    ) {
+        self.by_name.entry(name).or_default().push(impl_);
+        let bucket = match key {
+            Some(head) => self.by_head.entry((name, head)).or_default(),
+            None => self.unkeyed.entry(name).or_default(),
+        };
+        bucket.push((order, impl_));
+    }
+
+    /// Returns candidate `impl`s declaring `name` that match `lookup`, preserving
+    /// their ingot declaration order.
+    pub(crate) fn candidates(
+        &self,
+        name: IdentId<'db>,
+        lookup: Option<ImplSelfKey<'db>>,
+    ) -> Vec<Impl<'db>> {
+        let Some(head) = lookup else {
+            return self.by_name.get(&name).cloned().unwrap_or_default();
+        };
+        let keyed = self
+            .by_head
+            .get(&(name, head))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let unkeyed = self.unkeyed.get(&name).map(Vec::as_slice).unwrap_or(&[]);
+        match (keyed.is_empty(), unkeyed.is_empty()) {
+            (true, true) => Vec::new(),
+            (false, true) => keyed.iter().map(|&(_, impl_)| impl_).collect(),
+            (true, false) => unkeyed.iter().map(|&(_, impl_)| impl_).collect(),
+            (false, false) => {
+                let mut merged = Vec::with_capacity(keyed.len() + unkeyed.len());
+                let (mut i, mut j) = (0, 0);
+                while i < keyed.len() && j < unkeyed.len() {
+                    if keyed[i].0 <= unkeyed[j].0 {
+                        merged.push(keyed[i].1);
+                        i += 1;
+                    } else {
+                        merged.push(unkeyed[j].1);
+                        j += 1;
+                    }
+                }
+                merged.extend(keyed[i..].iter().map(|&(_, impl_)| impl_));
+                merged.extend(unkeyed[j..].iter().map(|&(_, impl_)| impl_));
+                merged
+            }
+        }
     }
 }
 

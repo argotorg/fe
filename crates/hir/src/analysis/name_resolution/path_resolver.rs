@@ -11,7 +11,6 @@ use crate::{
 };
 use common::indexmap::{IndexMap, IndexSet};
 use either::Either;
-use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use std::iter::successors;
 use thin_vec::ThinVec;
@@ -45,16 +44,16 @@ use crate::analysis::{
             impls_for_ty_with_satisfied_constraints,
         },
         trait_lower::{
-            ImplSelfKey, TraitRefLowerError, complete_candidate_impl_assoc_ty,
-            complete_impl_assoc_ty, lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty,
+            TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
+            lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty,
             lower_trait_ref_impl_with_minter, lower_trait_ref_with_defaults,
             lower_trait_ref_with_minter,
         },
         trait_resolution::{
             GoalSatisfiability, PredicateListId, TraitSolveCx,
             candidates::{
-                InherentCandidate, MemberName, admit_inherent, inherent_overlap_target, key_admits,
-                raw_self_key, self_key_of_base, shape_admits,
+                InherentCandidate, InherentImplIndex, MemberName, admit_inherent,
+                inherent_overlap_target, raw_self_key, self_key_of_base, shape_admits,
             },
             constraint::collect_constraints,
             is_goal_satisfiable,
@@ -1866,9 +1865,9 @@ enum FindAssociatedTypeError {
 fn ingot_impl_const_index<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: common::ingot::Ingot<'db>,
-) -> FxHashMap<IdentId<'db>, Vec<(Option<ImplSelfKey<'db>>, Impl<'db>)>> {
-    let mut index: FxHashMap<IdentId<'db>, Vec<(Option<ImplSelfKey<'db>>, Impl<'db>)>> =
-        FxHashMap::default();
+) -> InherentImplIndex<'db> {
+    let mut index = InherentImplIndex::default();
+    let mut order = 0usize;
     for &impl_ in ingot.all_impls(db) {
         if impl_.hir_consts(db).is_empty() {
             continue;
@@ -1879,7 +1878,8 @@ fn ingot_impl_const_index<'db>(
             .and_then(|target| raw_self_key(db, target, impl_.scope()));
         for c in impl_.hir_consts(db) {
             if let Some(name) = c.name.to_opt() {
-                index.entry(name).or_default().push((key, impl_));
+                index.insert(name, key, order, impl_);
+                order += 1;
             }
         }
     }
@@ -1897,10 +1897,8 @@ fn indexed_impls_with_const<'db>(
 ) -> impl Iterator<Item = Impl<'db>> + 'db {
     let lookup = self_key_of_base(db, &base);
     ingot_impl_const_index(db, ingot)
-        .get(&name)
+        .candidates(name, lookup)
         .into_iter()
-        .flatten()
-        .filter_map(move |&(entry, impl_)| key_admits(entry, lookup).then_some(impl_))
 }
 
 fn reject_generic_args<'db>(
