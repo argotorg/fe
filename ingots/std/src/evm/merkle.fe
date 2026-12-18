@@ -17,8 +17,10 @@
 /// `hash_pair_sorted` uses the compiler's pure word-hashing intrinsic.
 ///
 /// Proofs are read in place from any `ProofNodes` source: `MemSlice<u256>`,
-/// or an ABI `bytes32[]` / `uint256[]` (`DynArray<Bytes32>` /
-/// `DynArray<u256>`, e.g. a decoded message field). Nothing is copied.
+/// an ABI `bytes32[]` / `uint256[]` (`DynArray<Bytes32>` / `DynArray<u256>`),
+/// a lazy calldata `ArrayView<I, Bytes32>` / `ArrayView<I, u256>`, or a
+/// validated 32-byte-aligned `PackedNodes<I>` over `BytesView<I>`. Nothing is
+/// copied.
 ///
 /// ```ignore
 /// use std::evm::merkle
@@ -28,9 +30,11 @@
 ///     merkle::verify(proof, root: store.root, leaf)
 /// }
 /// ```
-use ingot::abi::DynArray
+use core::Copy
+use core::Option
+use core::abi::{ByteInput, BytesView}
 use core::ptr::{self, FixedMemBuffer, MemSlice}
-use ingot::abi::Bytes32
+use ingot::abi::{ArrayView, Bytes32, DynArray}
 use super::ops
 
 /// A sequence of 32-byte Merkle proof nodes, ordered from the leaf's
@@ -83,6 +87,87 @@ impl ProofNodes for DynArray<Bytes32> {
     unsafe fn node_unchecked(self, _ index: usize) -> u256 {
         let words = ptr::offset_bytes(self.encoded_span().ptr(), 32)
         ops::mload(ptr::offset_bytes(words, index * 32))
+    }
+}
+
+/// Stream 32-byte nodes directly from a lazy `ArrayView<I, u256>` (such as
+/// calldata) without copying the proof into memory.
+impl<I: ByteInput + Copy> ProofNodes for ArrayView<I, u256> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        ArrayView::len(self)
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn node_unchecked(self, _ index: usize) -> u256 {
+        self.input().word_at(self.heads_pos() + (index as u256) * 32)
+    }
+}
+
+/// Stream 32-byte nodes directly from a lazy `ArrayView<I, Bytes32>` (such as
+/// calldata) without copying the proof into memory.
+impl<I: ByteInput + Copy> ProofNodes for ArrayView<I, Bytes32> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        ArrayView::len(self)
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn node_unchecked(self, _ index: usize) -> u256 {
+        self.input().word_at(self.heads_pos() + (index as u256) * 32)
+    }
+}
+
+/// A validated sequence of tightly packed 32-byte Merkle proof nodes backed by
+/// a `BytesView<I>` (for example from a borrowed `CalldataBytesView`).
+///
+/// Construct with `PackedNodes::try_from`, which rejects views whose byte
+/// length is not a multiple of 32 instead of silently truncating.
+pub struct PackedNodes<I> {
+    view: BytesView<I>,
+    len: usize,
+}
+
+impl<I> Copy for PackedNodes<I>
+    where I: Copy
+{}
+
+impl<I> PackedNodes<I>
+    where I: ByteInput + Copy
+{
+    /// Returns `Some` when `view.len()` is a multiple of 32 bytes, or `None`
+    /// otherwise.
+    #[inline(always)]
+    pub fn try_from(_ view: BytesView<I>) -> Option<Self> {
+        if view.len() % 32 != 0 {
+            return Option::None
+        }
+        Option::Some(Self { view, len: view.len() / 32 })
+    }
+
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<I: ByteInput + Copy> ProofNodes for PackedNodes<I> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        self.len
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    unsafe fn node_unchecked(self, _ index: usize) -> u256 {
+        self.view.input().word_at(self.view.start() + (index as u256) * 32)
     }
 }
 
