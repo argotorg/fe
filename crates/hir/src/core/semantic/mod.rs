@@ -4292,32 +4292,34 @@ fn growing_cycles_from<'db>(
         cycles.insert(adt, cycle);
     }
     let checked: IndexSet<AdtDef<'db>> = fields.keys().copied().collect();
-    let (cyclic_scc, cyclic_fields) = cyclic_adts(db, &fields);
-    let mut growing_fields = IndexSet::default();
-    for &(member, field_ty) in fields.values().flatten() {
-        let mut seen_terms = FxHashSet::default();
-        let mut stack = vec![field_ty];
-        while let Some(ty) = stack.pop() {
-            if !seen_terms.insert(ty) {
-                continue;
-            }
-            if let TyData::TyApp(lhs, rhs) = ty.data(db) {
-                let (head, arity) = terms[&ty];
-                if let TyData::TyBase(TyBase::Adt(applied)) = head.data(db)
-                    && matches!(rhs.data(db), TyData::TyApp(..))
-                    && !computed[terms.get_index_of(rhs).unwrap()]
-                {
-                    let to = params.get_index_of(&applied.params(db)[arity - 1]).unwrap();
-                    let from = term_node(*rhs);
-                    if component[from] == component[to] && growing[component[to]].is_some() {
-                        growing_fields.insert(member);
-                    }
-                }
-                stack.push(*lhs);
-                stack.push(*rhs);
-            }
-        }
+    let (cyclic_scc, cyclic_fields) = cyclic_adts(db, &fields, &terms);
+    let mut term_has_growing = vec![false; terms.len()];
+    for (idx, (&ty, &(head, arity))) in terms.iter().enumerate() {
+        let TyData::TyApp(lhs, rhs) = ty.data(db) else {
+            continue;
+        };
+        let lhs_idx = terms.get_index_of(lhs).unwrap();
+        let rhs_idx = terms.get_index_of(rhs).unwrap();
+        let local_grows = if let TyData::TyBase(TyBase::Adt(applied)) = head.data(db)
+            && matches!(rhs.data(db), TyData::TyApp(..))
+            && !computed[rhs_idx]
+        {
+            let to = params.get_index_of(&applied.params(db)[arity - 1]).unwrap();
+            let from = params.len() + rhs_idx;
+            component[from] == component[to] && growing[component[to]].is_some()
+        } else {
+            false
+        };
+        term_has_growing[idx] =
+            local_grows || term_has_growing[lhs_idx] || term_has_growing[rhs_idx];
     }
+    let growing_fields: IndexSet<_> = fields
+        .values()
+        .flatten()
+        .filter_map(|&(member, field_ty)| {
+            term_has_growing[terms.get_index_of(&field_ty).unwrap()].then_some(member)
+        })
+        .collect();
     GrowingCycles {
         cycles,
         adts: growing_adts,
@@ -4328,9 +4330,62 @@ fn growing_cycles_from<'db>(
     }
 }
 
+fn kosaraju_sccs(node_count: usize, edges: &[(usize, usize)]) -> (Vec<usize>, usize) {
+    let mut outgoing = vec![Vec::new(); node_count];
+    let mut incoming = vec![Vec::new(); node_count];
+    for &(from, to) in edges {
+        outgoing[from].push(to);
+        incoming[to].push(from);
+    }
+
+    let mut finished = Vec::with_capacity(node_count);
+    let mut visited = vec![false; node_count];
+    for root in 0..node_count {
+        if visited[root] {
+            continue;
+        }
+        visited[root] = true;
+        let mut stack = vec![(root, 0)];
+        while let Some(&(node, next)) = stack.last() {
+            if let Some(&to) = outgoing[node].get(next) {
+                stack.last_mut().expect("non-empty").1 += 1;
+                if !visited[to] {
+                    visited[to] = true;
+                    stack.push((to, 0));
+                }
+            } else {
+                finished.push(node);
+                stack.pop();
+            }
+        }
+    }
+
+    let mut scc = vec![usize::MAX; node_count];
+    let mut scc_count = 0;
+    for &root in finished.iter().rev() {
+        if scc[root] != usize::MAX {
+            continue;
+        }
+        scc[root] = scc_count;
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            for &from in &incoming[node] {
+                if scc[from] == usize::MAX {
+                    scc[from] = scc_count;
+                    stack.push(from);
+                }
+            }
+        }
+        scc_count += 1;
+    }
+
+    (scc, scc_count)
+}
+
 fn cyclic_adts<'db>(
     db: &'db dyn HirAnalysisDb,
     fields: &IndexMap<AdtDef<'db>, Vec<(AdtCycleMember<'db>, TyId<'db>)>>,
+    terms: &IndexMap<TyId<'db>, (TyId<'db>, usize)>,
 ) -> (
     IndexMap<AdtDef<'db>, AdtDef<'db>>,
     IndexSet<AdtCycleMember<'db>>,
@@ -4342,80 +4397,34 @@ fn cyclic_adts<'db>(
     }
 
     let n = fields.len();
-    let mut adt_edges: Vec<(usize, usize, AdtCycleMember<'db>)> = Vec::new();
-    let mut outgoing = vec![Vec::new(); n];
-    let mut incoming = vec![Vec::new(); n];
+    let mut graph_edges = Vec::new();
     for (adt_idx, (_, adt_fields)) in fields.iter().enumerate() {
-        for &(member, field_ty) in adt_fields {
-            let mut visited = FxHashSet::default();
-            let mut stack = vec![field_ty];
-            while let Some(ty) = stack.pop() {
-                if !visited.insert(ty) {
-                    continue;
-                }
-                match ty.data(db) {
-                    TyData::TyApp(lhs, rhs) => {
-                        stack.push(*lhs);
-                        stack.push(*rhs);
-                    }
-                    TyData::TyBase(TyBase::Adt(target)) => {
-                        if let Some(target_idx) = fields.get_index_of(target) {
-                            let edge_idx = adt_edges.len();
-                            adt_edges.push((adt_idx, target_idx, member));
-                            outgoing[adt_idx].push(edge_idx);
-                            incoming[target_idx].push(edge_idx);
-                        }
-                    }
-                    _ => {}
+        let mut seen_field_terms = FxHashSet::default();
+        for &(_, field_ty) in adt_fields {
+            if seen_field_terms.insert(field_ty) {
+                graph_edges.push((adt_idx, n + terms.get_index_of(&field_ty).unwrap()));
+            }
+        }
+    }
+    for (term_idx, (&ty, _)) in terms.iter().enumerate() {
+        let node = n + term_idx;
+        match ty.data(db) {
+            TyData::TyApp(lhs, rhs) => {
+                graph_edges.push((node, n + terms.get_index_of(lhs).unwrap()));
+                graph_edges.push((node, n + terms.get_index_of(rhs).unwrap()));
+            }
+            TyData::TyBase(TyBase::Adt(target)) => {
+                if let Some(target_idx) = fields.get_index_of(target) {
+                    graph_edges.push((node, target_idx));
                 }
             }
+            _ => {}
         }
     }
 
-    let mut finished = Vec::with_capacity(n);
-    let mut visited = vec![false; n];
-    for root in 0..n {
-        if visited[root] {
-            continue;
-        }
-        visited[root] = true;
-        let mut stack = vec![(root, 0)];
-        while let Some(&(node, next)) = stack.last() {
-            if let Some(&edge_idx) = outgoing[node].get(next) {
-                stack.last_mut().expect("non-empty").1 += 1;
-                let to = adt_edges[edge_idx].1;
-                if !visited[to] {
-                    visited[to] = true;
-                    stack.push((to, 0));
-                }
-            } else {
-                finished.push(node);
-                stack.pop();
-            }
-        }
-    }
-    let mut scc = vec![usize::MAX; n];
-    let mut scc_count = 0;
-    for &root in finished.iter().rev() {
-        if scc[root] != usize::MAX {
-            continue;
-        }
-        scc[root] = scc_count;
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            for &edge_idx in &incoming[node] {
-                let from = adt_edges[edge_idx].0;
-                if scc[from] == usize::MAX {
-                    scc[from] = scc_count;
-                    stack.push(from);
-                }
-            }
-        }
-        scc_count += 1;
-    }
-
+    let (scc, scc_count) = kosaraju_sccs(n + terms.len(), &graph_edges);
     let mut cyclic_sccs = vec![false; scc_count];
-    for &(from, to, _) in &adt_edges {
+    for &(from, to) in &graph_edges {
         if scc[from] == scc[to] {
             cyclic_sccs[scc[from]] = true;
         }
@@ -4438,12 +4447,18 @@ fn cyclic_adts<'db>(
         .enumerate()
         .filter_map(|(idx, &adt)| scc_rep[scc[idx]].map(|rep| (adt, rep)))
         .collect();
-    let cyclic_fields = adt_edges
-        .into_iter()
-        .filter_map(|(from, to, member)| {
-            (scc[from] == scc[to] && cyclic_sccs[scc[from]]).then_some(member)
-        })
-        .collect();
+    let mut cyclic_fields = IndexSet::default();
+    for (adt_idx, (_, adt_fields)) in fields.iter().enumerate() {
+        let adt_comp = scc[adt_idx];
+        if !cyclic_sccs[adt_comp] {
+            continue;
+        }
+        for &(member, field_ty) in adt_fields {
+            if scc[n + terms.get_index_of(&field_ty).unwrap()] == adt_comp {
+                cyclic_fields.insert(member);
+            }
+        }
+    }
     (cyclic_scc, cyclic_fields)
 }
 
@@ -4485,139 +4500,381 @@ pub struct GrowingCycles<'db> {
 /// reach infinitely many distinct types through their fields.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    if adt.params(db).is_empty() {
+    if adt.params(db).is_empty() || !adt_reaches_growing_flow(db, adt) {
         return false;
     }
-    let Some(rep) = adt_cyclic_scc_rep(db, adt) else {
+    let CycleProbe::Settled(Some(scc)) = adt_cycle_probe(db, adt) else {
         return false;
     };
-    scc_growing_adts(db, rep).contains(&adt)
+    scc_growing_adts(db, scc).contains(&adt)
 }
 
-#[salsa::tracked(returns(ref))]
-fn adt_direct_field_adts<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<AdtDef<'db>> {
-    let mut visited_tys = FxHashSet::default();
-    let mut target_adts = FxHashSet::default();
-    let mut targets = Vec::new();
-    let mut stack: Vec<TyId<'db>> = adt
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+struct ParamFlowEdge<'db> {
+    from_param: usize,
+    to_adt: AdtDef<'db>,
+    to_param: usize,
+    grows: bool,
+}
+
+fn collect_adt_field_terms<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtDef<'db>,
+) -> (Vec<TyId<'db>>, IndexMap<TyId<'db>, (TyId<'db>, usize)>) {
+    let field_tys: Vec<TyId<'db>> = adt
         .fields(db)
         .iter()
-        .flat_map(|variant| variant.iter_types(db).map(|ty| ty.instantiate_identity()))
+        .flat_map(|field| field.iter_types(db).map(|ty| ty.instantiate_identity()))
         .collect();
-    while let Some(ty) = stack.pop() {
-        if !visited_tys.insert(ty) {
+    let mut terms: IndexMap<TyId<'db>, (TyId<'db>, usize)> = IndexMap::default();
+    let mut stack: Vec<_> = field_tys
+        .iter()
+        .chain(adt.params(db).iter())
+        .map(|&ty| (ty, false))
+        .collect();
+    while let Some((ty, ready)) = stack.pop() {
+        if terms.contains_key(&ty) {
             continue;
         }
-        match ty.data(db) {
-            TyData::TyApp(lhs, rhs) => {
-                stack.push(*lhs);
-                stack.push(*rhs);
+        if let TyData::TyApp(lhs, rhs) = ty.data(db) {
+            if ready {
+                let (head, arity) = terms[lhs];
+                terms.insert(ty, (head, arity + 1));
+            } else {
+                stack.extend([(ty, true), (*rhs, false), (*lhs, false)]);
             }
-            TyData::TyBase(TyBase::Adt(target)) if target_adts.insert(*target) => {
-                targets.push(*target);
-            }
-            _ => {}
+        } else {
+            terms.insert(ty, (ty, 0));
         }
     }
-    targets
+    (field_tys, terms)
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = adt_reaches_cycle_initial)]
-fn adt_reaches_cycle<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    adt_direct_field_adts(db, adt)
+fn propagated_field_term_reach<'db>(
+    db: &'db dyn HirAnalysisDb,
+    field_tys: &[TyId<'db>],
+    terms: &IndexMap<TyId<'db>, (TyId<'db>, usize)>,
+) -> Vec<bool> {
+    let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+    let mut reached = vec![false; terms.len()];
+    let mut facts: Vec<usize> = field_tys
         .iter()
-        .any(|&target| adt_reaches_cycle(db, target))
+        .map(|ty| terms.get_index_of(ty).unwrap())
+        .collect();
+    while let Some(idx) = facts.pop() {
+        if reached[idx] {
+            continue;
+        }
+        reached[idx] = true;
+        let (&ty, &(head, arity)) = terms.get_index(idx).unwrap();
+        let TyData::TyApp(lhs, rhs) = ty.data(db) else {
+            continue;
+        };
+        let lhs_idx = terms.get_index_of(lhs).unwrap();
+        let rhs_idx = terms.get_index_of(rhs).unwrap();
+        let rhs_exposed = match head.data(db) {
+            TyData::TyBase(TyBase::Adt(applied)) => {
+                arity > 0
+                    && adt_param_exposed(db, *applied)
+                        .get(arity - 1)
+                        .copied()
+                        .unwrap_or(false)
+            }
+            TyData::TyBase(TyBase::Prim(_)) => true,
+            _ => continue,
+        };
+        let array = head.is_array(db) && arity == 2;
+        if matches!(lhs.data(db), TyData::TyApp(..))
+            && (!array
+                || matches!(ArrayLength::from_ty(db, *rhs, &mut sink), Some(ArrayLength::Known(n)) if n > 0))
+        {
+            facts.push(lhs_idx);
+        }
+        if rhs_exposed {
+            facts.push(rhs_idx);
+        }
+    }
+    reached
 }
 
-fn adt_reaches_cycle_initial<'db>(_: &'db dyn HirAnalysisDb, _: salsa::Id, _: AdtDef<'db>) -> bool {
-    true
+#[salsa::tracked(returns(ref), cycle_initial = adt_param_exposed_cycle_initial)]
+fn adt_param_exposed<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<bool> {
+    let params = adt.params(db);
+    if params.is_empty() {
+        return Vec::new();
+    }
+    let (field_tys, terms) = collect_adt_field_terms(db, adt);
+    let reached = propagated_field_term_reach(db, &field_tys, &terms);
+    params
+        .iter()
+        .map(|param| reached[terms.get_index_of(param).unwrap()])
+        .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
-struct AdtCyclicScc<'db> {
-    rep: AdtDef<'db>,
-    members: IndexSet<AdtDef<'db>>,
+fn adt_param_exposed_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    adt: AdtDef<'db>,
+) -> Vec<bool> {
+    vec![false; adt.params(db).len()]
 }
 
 #[salsa::tracked(returns(ref))]
-fn adt_scc_of_cyclic_node<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>) -> AdtCyclicScc<'db> {
-    use salsa::plumbing::AsId;
-    let mut forward = FxHashSet::default();
-    let mut rev: FxHashMap<AdtDef<'db>, Vec<AdtDef<'db>>> = FxHashMap::default();
-    let mut stack = vec![root];
-    forward.insert(root);
-    let mut returns_to_root = false;
-    while let Some(node) = stack.pop() {
-        for &next in adt_direct_field_adts(db, node) {
-            if !adt_reaches_cycle(db, next) {
-                continue;
-            }
-            if next == root {
-                returns_to_root = true;
-            }
-            rev.entry(next).or_default().push(node);
-            if forward.insert(next) {
-                stack.push(next);
-            }
-        }
+fn adt_param_flows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<ParamFlowEdge<'db>> {
+    let params = adt.params(db);
+    if params.is_empty() {
+        return Vec::new();
     }
-    if !returns_to_root {
-        return AdtCyclicScc {
-            rep: root,
-            members: IndexSet::default(),
-        };
-    }
-    let mut members = IndexSet::default();
-    members.insert(root);
-    let mut best = root;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.as_id() < best.as_id() {
-            best = node;
-        }
-        if let Some(preds) = rev.get(&node) {
-            for &pred in preds {
-                if members.insert(pred) {
-                    stack.push(pred);
+    let (field_tys, terms) = collect_adt_field_terms(db, adt);
+    let reached = propagated_field_term_reach(db, &field_tys, &terms);
+
+    let mut computed = vec![false; terms.len()];
+    let mut term_params: Vec<Vec<(usize, bool)>> = vec![Vec::new(); terms.len()];
+    let param_idx: FxHashMap<TyId<'db>, usize> = params
+        .iter()
+        .enumerate()
+        .map(|(idx, &param)| (param, idx))
+        .collect();
+
+    for (idx, (&ty, _)) in terms.iter().enumerate() {
+        match ty.data(db) {
+            TyData::AssocTy(_) | TyData::QualifiedTy(_) => computed[idx] = true,
+            TyData::ConstTy(value) => {
+                computed[idx] =
+                    !matches!(value.data(db), ConstTyData::TyParam(..)) && ty.has_param(db);
+            }
+            TyData::TyApp(lhs, rhs) => {
+                let lhs_idx = terms.get_index_of(lhs).unwrap();
+                let rhs_idx = terms.get_index_of(rhs).unwrap();
+                computed[idx] = computed[lhs_idx] || computed[rhs_idx];
+                if !term_params[lhs_idx].is_empty() || !term_params[rhs_idx].is_empty() {
+                    let mut combined =
+                        Vec::with_capacity(term_params[lhs_idx].len() + term_params[rhs_idx].len());
+                    for &(from_param, _) in term_params[lhs_idx]
+                        .iter()
+                        .chain(term_params[rhs_idx].iter())
+                    {
+                        if combined.iter().all(|&(p, _)| p != from_param) {
+                            combined.push((from_param, true));
+                        }
+                    }
+                    term_params[idx] = combined;
+                }
+            }
+            _ => {
+                if let Some(&from_param) = param_idx.get(&ty) {
+                    term_params[idx].push((from_param, false));
                 }
             }
         }
     }
-    AdtCyclicScc { rep: best, members }
-}
 
-#[salsa::tracked(returns(copy), cycle_initial = adt_cyclic_scc_rep_cycle_initial)]
-fn adt_cyclic_scc_rep<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Option<AdtDef<'db>> {
-    for &next in adt_direct_field_adts(db, adt) {
-        if let Some(hit) = adt_cyclic_scc_rep(db, next) {
-            let scc = adt_scc_of_cyclic_node(db, hit);
-            if scc.members.contains(&adt) {
-                return Some(scc.rep);
+    let mut seen_edges = FxHashSet::default();
+    let mut edges = Vec::new();
+    for (idx, (&ty, &(head, arity))) in terms.iter().enumerate() {
+        if !reached[idx] {
+            continue;
+        }
+        let TyData::TyApp(_, arg) = ty.data(db) else {
+            continue;
+        };
+        let TyData::TyBase(TyBase::Adt(applied)) = head.data(db) else {
+            continue;
+        };
+        let arg_idx = terms.get_index_of(arg).unwrap();
+        if computed[arg_idx] || arity == 0 || arity > applied.params(db).len() {
+            continue;
+        }
+        let to_param = arity - 1;
+        for &(from_param, grows) in &term_params[arg_idx] {
+            let edge = ParamFlowEdge {
+                from_param,
+                to_adt: *applied,
+                to_param,
+                grows,
+            };
+            if seen_edges.insert(edge) {
+                edges.push(edge);
             }
         }
     }
-    None
+    edges
 }
 
-fn adt_cyclic_scc_rep_cycle_initial<'db>(
-    _: &'db dyn HirAnalysisDb,
-    _: salsa::Id,
-    adt: AdtDef<'db>,
-) -> Option<AdtDef<'db>> {
-    Some(adt)
+#[salsa::tracked(returns(copy), cycle_initial = adt_reaches_growing_flow_cycle_initial)]
+fn adt_reaches_growing_flow<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
+    adt_param_flows(db, adt)
+        .iter()
+        .any(|edge| edge.grows || adt_reaches_growing_flow(db, edge.to_adt))
 }
 
-#[salsa::tracked(returns(ref), cycle_initial = scc_growing_adts_cycle_initial)]
-fn scc_growing_adts<'db>(db: &'db dyn HirAnalysisDb, rep: AdtDef<'db>) -> IndexSet<AdtDef<'db>> {
-    growing_cycles_from(db, vec![rep], false).adts
-}
-
-fn scc_growing_adts_cycle_initial<'db>(
+fn adt_reaches_growing_flow_cycle_initial<'db>(
     _: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     _: AdtDef<'db>,
-) -> IndexSet<AdtDef<'db>> {
-    IndexSet::default()
+) -> bool {
+    false
+}
+
+#[salsa::interned]
+#[derive(Debug)]
+struct AdtSccId<'db> {
+    members: Vec<AdtDef<'db>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+enum CycleProbe<'db> {
+    Settled(Option<AdtSccId<'db>>),
+    Open {
+        targets: Vec<AdtDef<'db>>,
+        members: Vec<AdtDef<'db>>,
+    },
+}
+
+fn sort_dedup_adts<'db>(adts: &mut Vec<AdtDef<'db>>) {
+    use salsa::plumbing::AsId;
+
+    adts.sort_by_key(|adt| adt.as_id());
+    adts.dedup();
+}
+
+fn scc_contains<'db>(db: &'db dyn HirAnalysisDb, scc: AdtSccId<'db>, adt: AdtDef<'db>) -> bool {
+    use salsa::plumbing::AsId;
+
+    scc.members(db)
+        .binary_search_by_key(&adt.as_id(), |member| member.as_id())
+        .is_ok()
+}
+
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial = adt_cycle_probe_cycle_initial,
+    cycle_fn = adt_cycle_probe_cycle_fn
+)]
+fn adt_cycle_probe<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> CycleProbe<'db> {
+    let mut seen_next = FxHashSet::default();
+    let mut targets = Vec::new();
+    let mut members = Vec::new();
+    for edge in adt_param_flows(db, adt) {
+        let next = edge.to_adt;
+        if !seen_next.insert(next) || !adt_reaches_growing_flow(db, next) {
+            continue;
+        }
+        match adt_cycle_probe(db, next) {
+            CycleProbe::Settled(None) => {}
+            CycleProbe::Settled(Some(scc)) => {
+                if scc_contains(db, scc, adt) {
+                    return CycleProbe::Settled(Some(scc));
+                }
+            }
+            CycleProbe::Open {
+                targets: sub_targets,
+                members: sub_members,
+            } => {
+                targets.extend(sub_targets);
+                members.push(adt);
+                members.extend(sub_members);
+            }
+        }
+    }
+    targets.retain(|&target| target != adt);
+    sort_dedup_adts(&mut targets);
+    sort_dedup_adts(&mut members);
+    if targets.is_empty() {
+        if members.contains(&adt) {
+            CycleProbe::Settled(Some(AdtSccId::new(db, members)))
+        } else {
+            CycleProbe::Settled(None)
+        }
+    } else {
+        CycleProbe::Open { targets, members }
+    }
+}
+
+fn adt_cycle_probe_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    adt: AdtDef<'db>,
+) -> CycleProbe<'db> {
+    CycleProbe::Open {
+        targets: vec![adt],
+        members: vec![adt],
+    }
+}
+
+fn adt_cycle_probe_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &CycleProbe<'db>,
+    value: CycleProbe<'db>,
+    adt: AdtDef<'db>,
+) -> CycleProbe<'db> {
+    use salsa::plumbing::AsId;
+
+    if cycle.iteration() >= 1
+        && value == *last
+        && let CycleProbe::Open { targets, members } = &value
+        && targets.iter().all(|target| adt.as_id() < target.as_id())
+    {
+        return CycleProbe::Settled(Some(AdtSccId::new(db, members.clone())));
+    }
+    value
+}
+
+#[salsa::tracked(returns(ref))]
+fn scc_growing_adts<'db>(db: &'db dyn HirAnalysisDb, scc: AdtSccId<'db>) -> IndexSet<AdtDef<'db>> {
+    let members = scc.members(db);
+    let member_idx: FxHashMap<AdtDef<'db>, usize> = members
+        .iter()
+        .enumerate()
+        .map(|(idx, &adt)| (adt, idx))
+        .collect();
+    let mut param_offsets = Vec::with_capacity(members.len());
+    let mut total_params = 0;
+    for &adt in members {
+        param_offsets.push(total_params);
+        total_params += adt.params(db).len();
+    }
+    if total_params == 0 {
+        return IndexSet::default();
+    }
+
+    let mut flow_edges = Vec::new();
+    let mut growing_edges = Vec::new();
+    for (from_idx, &adt) in members.iter().enumerate() {
+        let from_base = param_offsets[from_idx];
+        for edge in adt_param_flows(db, adt) {
+            let Some(&to_idx) = member_idx.get(&edge.to_adt) else {
+                continue;
+            };
+            let from = from_base + edge.from_param;
+            let to = param_offsets[to_idx] + edge.to_param;
+            flow_edges.push((from, to));
+            if edge.grows {
+                growing_edges.push((from, to));
+            }
+        }
+    }
+
+    let (component, components) = kosaraju_sccs(total_params, &flow_edges);
+    let mut growing = vec![false; components];
+    for &(from, to) in &growing_edges {
+        if component[from] == component[to] {
+            growing[component[from]] = true;
+        }
+    }
+
+    members
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &adt)| {
+            let base = param_offsets[idx];
+            let end = base + adt.params(db).len();
+            (base..end)
+                .any(|node| growing[component[node]])
+                .then_some(adt)
+        })
+        .collect()
 }
 
 pub(crate) struct FieldGraphGrowth<'db> {

@@ -726,6 +726,22 @@ mod tests {
                 "pub struct ChainToCycle{i}<T> {{ pub next: ChainToCycle{next}<T> }}\n"
             ));
         }
+        src.push_str("pub struct SelfRec99<T> { pub self_ptr: *SelfRec99<T>, pub item: T }\n");
+        for i in (0..99).rev() {
+            let next = i + 1;
+            src.push_str(&format!(
+                "pub struct SelfRec{i}<T> {{ pub self_ptr: *SelfRec{i}<T>, pub next: SelfRec{next}<T> }}\n"
+            ));
+        }
+        src.push_str(
+            "pub struct SelfRecWrap99<T> { pub self_ptr: *SelfRecWrap99<T>, pub item: T }\n",
+        );
+        for i in (0..99).rev() {
+            let next = i + 1;
+            src.push_str(&format!(
+                "pub struct SelfRecWrap{i}<T> {{ pub self_ptr: *SelfRecWrap{i}<T>, pub next: *SelfRecWrap{next}<Wrap<T>> }}\n"
+            ));
+        }
         src.push_str(
             "pub struct Ring65<T, const N: usize> {\n\
                  pub next: *Ring65<T, { (N + 1) % 65 }>,\n\
@@ -741,6 +757,10 @@ mod tests {
              pub type AcyclicChainPinned = Chain0<PinTy>\n\
              pub type ChainToCycleUnpinned = ChainToCycle0<u8>\n\
              pub type ChainToCyclePinned = ChainToCycle0<PinTy>\n\
+             pub type SelfRecChainUnpinned = SelfRec0<u8>\n\
+             pub type SelfRecChainPinned = SelfRec0<PinTy>\n\
+             pub type SelfRecWrapChainUnpinned = SelfRecWrap0<u8>\n\
+             pub type SelfRecWrapChainPinned = SelfRecWrap0<PinTy>\n\
              pub type Ring65Alias = Ring65<u8, 0>\n\
              pub type PinRing65Alias = Ring65<PinTy, 0>\n\
              pub type HasRing65AndPinAlias = HasRing65AndPin\n",
@@ -774,6 +794,17 @@ mod tests {
             assert!(
                 !adt_grows(&db, node_adt),
                 "generic chain ChainToCycle{i} ending in Ring must not be reported as growing"
+            );
+            let self_rec_adt = lower_adt(&db, AdtRef::Struct(find_struct(&format!("SelfRec{i}"))));
+            assert!(
+                !adt_grows(&db, self_rec_adt),
+                "self-recursive chain SelfRec{i} must not be reported as growing"
+            );
+            let self_rec_wrap_adt =
+                lower_adt(&db, AdtRef::Struct(find_struct(&format!("SelfRecWrap{i}"))));
+            assert!(
+                !adt_grows(&db, self_rec_wrap_adt),
+                "self-recursive chain SelfRecWrap{i} with downstream Wrap args must not be reported as growing"
             );
         }
         let alias_ty = |name: &str| {
@@ -862,6 +893,26 @@ mod tests {
             "generic chain ending in Ring<PinTy, 0> must remain pinned"
         );
         assert!(
+            alias_ty("SelfRecChainUnpinned").pinned_part(&db).is_none(),
+            "self-recursive chain holding u8 must remain unpinned"
+        );
+        assert!(
+            alias_ty("SelfRecChainPinned").pinned_part(&db).is_some(),
+            "self-recursive chain holding PinTy must remain pinned"
+        );
+        assert!(
+            alias_ty("SelfRecWrapChainUnpinned")
+                .pinned_part(&db)
+                .is_none(),
+            "self-recursive chain wrapping u8 must remain unpinned"
+        );
+        assert!(
+            alias_ty("SelfRecWrapChainPinned")
+                .pinned_part(&db)
+                .is_some(),
+            "self-recursive chain wrapping PinTy must remain pinned"
+        );
+        assert!(
             alias_ty("Ring65Alias").pinned_part(&db).is_none(),
             "finite 65-element unpinned Ring65 cycle must not be classified as pinned"
         );
@@ -873,5 +924,162 @@ mod tests {
             alias_ty("HasRing65AndPinAlias").pinned_part(&db).is_some(),
             "sibling Ring65 cycle must not mask a later pinned field"
         );
+    }
+
+    #[test]
+    fn adt_grows_and_ingot_cycles_detect_growing_cycles() {
+        let mut db = HirAnalysisTestDb::default();
+        let src = "\
+#[pinned]
+pub struct PinTy {}
+pub struct Wrap<T> { pub inner: T }
+pub struct Grow<T> { pub next: *Grow<Wrap<T>>, pub item: T }
+pub struct MutGrowA<T> { pub b: *MutGrowB<T> }
+pub struct MutGrowB<T> { pub a: *MutGrowA<Wrap<T>> }
+pub struct InterlockZ<T> { pub a: *InterlockA<T>, pub w: *InterlockW<T>, pub item: T }
+pub struct InterlockA<T> { pub b: *InterlockB<T> }
+pub struct InterlockB<T> { pub a: *InterlockA<T>, pub z: *InterlockZ<T> }
+pub struct InterlockW<T> { pub b: *InterlockB<T> }
+pub struct GrowInterlockZ<T> { pub a: *GrowInterlockA<T>, pub w: *GrowInterlockW<T>, pub item: T }
+pub struct GrowInterlockA<T> { pub b: *GrowInterlockB<T> }
+pub struct GrowInterlockB<T> { pub a: *GrowInterlockA<T>, pub z: *GrowInterlockZ<Wrap<T>> }
+pub struct GrowInterlockW<T> { pub b: *GrowInterlockB<T> }
+pub type GrowPinAlias = Grow<PinTy>
+pub type MutGrowAPinAlias = MutGrowA<PinTy>
+";
+        let file = db.new_stand_alone("growing_cycles.fe".into(), src);
+        let (module, _) = db.top_mod(file);
+        let structs = module.all_structs(&db);
+        let adt = |name: &str| {
+            let s = structs
+                .iter()
+                .copied()
+                .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == name))
+                .unwrap_or_else(|| panic!("{name} struct"));
+            lower_adt(&db, AdtRef::Struct(s))
+        };
+        let alias_ty = |name: &str| {
+            let alias = module
+                .all_type_aliases(&db)
+                .iter()
+                .copied()
+                .find(|a| a.name(&db).to_opt().is_some_and(|n| n.data(&db) == name))
+                .unwrap_or_else(|| panic!("type alias {name}"));
+            lower_type_alias(&db, alias).alias_to.instantiate_identity()
+        };
+
+        assert!(adt_grows(&db, adt("Grow")));
+        assert!(adt_grows(&db, adt("MutGrowA")));
+        assert!(adt_grows(&db, adt("MutGrowB")));
+        assert!(alias_ty("GrowPinAlias").pinned_part(&db).is_none());
+        assert!(alias_ty("MutGrowAPinAlias").pinned_part(&db).is_none());
+
+        for name in ["InterlockZ", "InterlockA", "InterlockB", "InterlockW"] {
+            assert!(
+                !adt_grows(&db, adt(name)),
+                "non-growing interlocking cycle {name} must not grow"
+            );
+        }
+        for name in [
+            "GrowInterlockZ",
+            "GrowInterlockA",
+            "GrowInterlockB",
+            "GrowInterlockW",
+        ] {
+            assert!(
+                adt_grows(&db, adt(name)),
+                "growing interlocking cycle {name} must grow"
+            );
+        }
+
+        let cycles = crate::semantic::ingot_growing_cycles(&db, module.ingot(&db));
+        assert!(cycles.adts.contains(&adt("Grow")));
+        assert!(cycles.adts.contains(&adt("MutGrowA")));
+        assert!(cycles.adts.contains(&adt("MutGrowB")));
+        assert!(cycles.adts.contains(&adt("GrowInterlockZ")));
+        assert!(!cycles.adts.contains(&adt("InterlockZ")));
+        assert!(
+            cycles
+                .growing_fields
+                .iter()
+                .any(|member| member.adt == adt("Grow") && member.field_idx == 0)
+        );
+    }
+
+    #[test]
+    fn ingot_growing_cycles_preserves_shared_type_dags() {
+        let mut db = HirAnalysisTestDb::default();
+        let mut src = String::from(
+            "pub struct Wrap<T> { pub inner: T }\n\
+             pub type Shared0 = u8\n",
+        );
+        for i in 1..=14 {
+            let prev = i - 1;
+            src.push_str(&format!(
+                "pub type Shared{i} = (Shared{prev}, Shared{prev})\n"
+            ));
+        }
+        src.push_str("pub struct SharedFields<T> {\n    pub item: T,\n");
+        for i in 0..64 {
+            src.push_str(&format!("    pub f{i}: Shared14,\n"));
+        }
+        src.push_str(
+            "}\npub struct SharedRing<T> {\n    pub next: *SharedRing<T>,\n    pub item: T,\n",
+        );
+        for i in 0..64 {
+            src.push_str(&format!("    pub f{i}: Shared14,\n"));
+        }
+        src.push_str("}\npub struct SharedGrow<T> {\n    pub next: *SharedGrow<Wrap<T>>,\n");
+        for i in 0..32 {
+            src.push_str(&format!("    pub f{i}: Shared14,\n"));
+        }
+        for i in 0..32 {
+            src.push_str(&format!(
+                "    pub g{i}: (Shared14, *SharedGrow<Wrap<T>>),\n"
+            ));
+        }
+        src.push_str("}\n");
+
+        let file = db.new_stand_alone("shared_type_dags.fe".into(), &src);
+        let (module, _) = db.top_mod(file);
+        let structs = module.all_structs(&db);
+        let adt = |name: &str| {
+            let s = structs
+                .iter()
+                .copied()
+                .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == name))
+                .unwrap_or_else(|| panic!("{name} struct"));
+            lower_adt(&db, AdtRef::Struct(s))
+        };
+
+        let shared_fields = adt("SharedFields");
+        let shared_ring = adt("SharedRing");
+        let shared_grow = adt("SharedGrow");
+        assert!(!adt_grows(&db, shared_fields));
+        assert!(!adt_grows(&db, shared_ring));
+        assert!(adt_grows(&db, shared_grow));
+
+        let cycles = crate::semantic::ingot_growing_cycles(&db, module.ingot(&db));
+        assert!(!cycles.adts.contains(&shared_fields));
+        assert!(!cycles.adts.contains(&shared_ring));
+        assert!(cycles.adts.contains(&shared_grow));
+        assert!(cycles.cyclic_scc.contains_key(&shared_ring));
+        let ring_cyclic_fields: Vec<_> = cycles
+            .cyclic_fields
+            .iter()
+            .filter(|member| member.adt == shared_ring)
+            .map(|member| member.ty_idx)
+            .collect();
+        assert_eq!(ring_cyclic_fields, vec![0]);
+
+        let mut grow_fields: Vec<_> = cycles
+            .growing_fields
+            .iter()
+            .filter(|member| member.adt == shared_grow)
+            .map(|member| member.ty_idx)
+            .collect();
+        grow_fields.sort_unstable();
+        let expected_grow_fields: Vec<_> = std::iter::once(0).chain(33..=64).collect();
+        assert_eq!(grow_fields, expected_grow_fields);
     }
 }
