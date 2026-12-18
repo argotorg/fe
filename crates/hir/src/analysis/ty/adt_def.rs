@@ -1082,4 +1082,51 @@ pub type MutGrowAPinAlias = MutGrowA<PinTy>
         let expected_grow_fields: Vec<_> = std::iter::once(0).chain(33..=64).collect();
         assert_eq!(grow_fields, expected_grow_fields);
     }
+
+    #[test]
+    fn adt_grows_handles_wide_generic_parameter_lists() {
+        let mut db = HirAnalysisTestDb::default();
+        let params = (0..64)
+            .map(|i| format!("T{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut nested_pairs = (0..64).map(|i| format!("T{i}")).collect::<Vec<_>>();
+        while nested_pairs.len() > 1 {
+            nested_pairs = nested_pairs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[a, b]| format!("({a}, {b})"))
+                .collect();
+        }
+        let nested_tuple = &nested_pairs[0];
+        let grow_args = std::iter::once("Wrap<T0>".to_string())
+            .chain((1..64).map(|i| format!("T{i}")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let src = format!(
+            "pub struct Wrap<T> {{ pub inner: T }}\n\
+             pub struct WideTarget<{params}> {{ pub head: T0 }}\n\
+             pub struct WideDirect<{params}> {{ pub next: *WideTarget<{params}> }}\n\
+             pub struct WideWrapped<{params}> {{ pub wrapped: Wrap<{nested_tuple}> }}\n\
+             pub struct WideGrow<{params}> {{ pub next: *WideGrow<{grow_args}> }}\n"
+        );
+
+        let file = db.new_stand_alone("wide_generic_params.fe".into(), &src);
+        let (module, _) = db.top_mod(file);
+        let structs = module.all_structs(&db);
+        let adt = |name: &str| {
+            let s = structs
+                .iter()
+                .copied()
+                .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == name))
+                .unwrap_or_else(|| panic!("{name} struct"));
+            lower_adt(&db, AdtRef::Struct(s))
+        };
+
+        assert!(!adt_grows(&db, adt("WideTarget")));
+        assert!(!adt_grows(&db, adt("WideDirect")));
+        assert!(!adt_grows(&db, adt("WideWrapped")));
+        assert!(adt_grows(&db, adt("WideGrow")));
+    }
 }

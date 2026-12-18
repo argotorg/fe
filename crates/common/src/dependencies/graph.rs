@@ -242,15 +242,27 @@ impl DependencyGraph {
             .collect()
     }
 
-    /// The ingots that depend on `url`, each with the alias it uses for `url`.
-    pub fn dependent_aliases(&self, db: &dyn InputDb, url: &Url) -> Vec<(Url, DependencyAlias)> {
+    /// The ingots that depend on `url`, each with the alias it uses for `url`
+    /// and whether that dependency allows unsafe code.
+    pub fn dependent_aliases(
+        &self,
+        db: &dyn InputDb,
+        url: &Url,
+    ) -> Vec<(Url, DependencyAlias, bool)> {
         let Some(&idx) = self.node_map(db).get(url) else {
             return Vec::new();
         };
         let graph = self.graph(db);
         graph
             .edges_directed(idx, Incoming)
-            .map(|edge| (graph[edge.source()].clone(), edge.weight().0.clone()))
+            .map(|edge| {
+                let (alias, desc) = edge.weight();
+                (
+                    graph[edge.source()].clone(),
+                    alias.clone(),
+                    desc.allow_unsafe,
+                )
+            })
             .collect()
     }
 

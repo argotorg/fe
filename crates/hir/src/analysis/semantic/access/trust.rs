@@ -2457,6 +2457,7 @@ pub(super) fn collect_concrete_adts<'db>(
             via_projection: bool,
         },
         Leave {
+            adt: AdtDef<'db>,
             scc_adt: Option<(AdtDef<'db>, AdtDef<'db>)>,
             via_cyclic_field: bool,
             via_projection: bool,
@@ -2466,7 +2467,7 @@ pub(super) fn collect_concrete_adts<'db>(
     }
 
     let mut truncated = false;
-    let mut ancestors: Vec<AdtDef<'db>> = Vec::new();
+    let mut active_adts: FxHashMap<AdtDef<'db>, usize> = FxHashMap::default();
     let mut cycles = CycleBudgetState::default();
     let mut stack: Vec<Step<'db>> = initial
         .into_iter()
@@ -2489,8 +2490,8 @@ pub(super) fn collect_concrete_adts<'db>(
             via_projection,
         } = step
         else {
-            ancestors.pop();
             if let Step::Leave {
+                adt,
                 scc_adt,
                 via_cyclic_field,
                 via_projection,
@@ -2498,6 +2499,12 @@ pub(super) fn collect_concrete_adts<'db>(
                 restored_budget,
             } = step
             {
+                if let Some(count) = active_adts.get_mut(&adt) {
+                    *count -= 1;
+                    if *count == 0 {
+                        active_adts.remove(&adt);
+                    }
+                }
                 cycles.exit_adt(
                     scc_adt,
                     via_cyclic_field,
@@ -2518,7 +2525,7 @@ pub(super) fn collect_concrete_adts<'db>(
         let restored_budget =
             suspend_scc.and_then(|s| cycles.active_budgets.remove(&s).map(|prev| (s, prev)));
         let scc = growth.cyclic_scc.get(&adt).copied();
-        let repeating_adt = ancestors.contains(&adt);
+        let repeating_adt = active_adts.contains_key(&adt);
         let active = scc
             .and_then(|s| cycles.active_budgets.get(&s)?.get(&adt).copied())
             .unwrap_or(0);
@@ -2593,7 +2600,7 @@ pub(super) fn collect_concrete_adts<'db>(
                     for (field_adt, field_ty) in collector.work {
                         if is_growing_field
                             && growth.field_growing.contains(&field_adt)
-                            && (field_adt == adt || ancestors.contains(&field_adt))
+                            && (field_adt == adt || active_adts.contains_key(&field_adt))
                         {
                             found.push((field_adt, field_ty));
                             continue;
@@ -2610,8 +2617,9 @@ pub(super) fn collect_concrete_adts<'db>(
             }
         }
         if !next_children.is_empty() {
-            ancestors.push(adt);
+            *active_adts.entry(adt).or_insert(0) += 1;
             stack.push(Step::Leave {
+                adt,
                 scc_adt: scc.map(|s| (s, adt)),
                 via_cyclic_field: recursive_cyclic,
                 via_projection: recursive_projection,
@@ -2945,8 +2953,8 @@ impl UntrustedUnsafeUse<'_> {
         let mut aliases: Vec<String> = graph
             .dependent_aliases(db, target)
             .into_iter()
-            .filter(|(dependent, _)| reachable.contains(dependent))
-            .map(|(_, alias)| alias.to_string())
+            .filter(|(dependent, _, _)| reachable.contains(dependent))
+            .map(|(_, alias, _)| alias.to_string())
             .collect();
         aliases.sort();
         aliases.dedup();
@@ -2960,31 +2968,40 @@ impl UntrustedUnsafeUse<'_> {
     /// a dependent that already allows it.
     fn fix(&self, db: &dyn SpannedHirAnalysisDb, ingot: Ingot<'_>, name: &str) -> String {
         let graph = db.dependency_graph();
-        let dependents = graph.dependents(db, ingot.base(db));
+        let dependents = graph.dependent_aliases(db, ingot.base(db));
         let root = self.root.base(db);
-        if dependents.iter().any(|(dependent, _)| dependent == root) {
+        if dependents.iter().any(|(dependent, _, _)| dependent == root) {
             return format!(
                 "to trust `{name}`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml"
             );
         }
         let reachable: HashSet<Url> = graph.dependency_urls(db, root).into_iter().collect();
         let trusted = graph.trusted_ingots_for(db, root);
-        let mut vouchers: Vec<_> = dependents
-            .iter()
-            .filter(|(dependent, allows)| {
-                *allows && reachable.contains(dependent) && !trusted.contains(dependent)
-            })
-            .map(|(dependent, _)| {
-                // The name that this dependent gives the package: two reachable
-                // packages can depend on it under different aliases.
-                let alias = graph
-                    .dependent_aliases(db, ingot.base(db))
-                    .into_iter()
-                    .filter(|(candidate, _)| candidate == dependent)
-                    .map(|(_, alias)| alias.to_string())
-                    .min()
-                    .unwrap_or_else(|| name.to_string());
-                format!("`{}` allows `{alias}`", self.dependency_name(db, dependent))
+        let mut allowing_aliases: FxHashMap<Url, String> = FxHashMap::default();
+        for (dependent, alias, allows) in dependents {
+            if !allows || !reachable.contains(&dependent) || trusted.contains(&dependent) {
+                continue;
+            }
+            let alias = alias.to_string();
+            allowing_aliases
+                .entry(dependent)
+                .and_modify(|best| {
+                    if alias < *best {
+                        *best = alias.clone();
+                    }
+                })
+                .or_insert(alias);
+        }
+        let mut vouchers: Vec<_> = allowing_aliases
+            .into_iter()
+            .map(|(dependent, alias)| {
+                // The name that this dependent gives the package under the edge
+                // that allows unsafe use: two reachable packages, or two edges
+                // from the same dependent, can use different aliases.
+                format!(
+                    "`{}` allows `{alias}`",
+                    self.dependency_name(db, &dependent)
+                )
             })
             .collect();
         vouchers.sort();

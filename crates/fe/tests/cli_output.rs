@@ -10265,6 +10265,55 @@ fn test_cli_check_names_the_alias_the_voucher_uses_for_a_transitive_package() {
     );
 }
 
+#[test]
+fn test_cli_check_names_the_granting_alias_when_voucher_has_multiple_aliases() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    let manifest = |name: &str, deps: &str| {
+        format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{deps}")
+    };
+    write_file("t/fe.toml", &manifest("t", ""));
+    write_file(
+        "t/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn noop() -> usize { 1 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "mid/fe.toml",
+        &manifest(
+            "mid",
+            "a = { path = \"../t\" }\nb_trusted = { path = \"../t\", allow_unsafe = true }\n",
+        ),
+    );
+    write_file(
+        "mid/src/lib.fe",
+        "pub fn pm() -> usize { a::noop() + b_trusted::peek() }\n",
+    );
+    write_file(
+        "app/fe.toml",
+        &manifest("app", "mid = { path = \"../mid\" }\n"),
+    );
+    write_file("app/src/lib.fe", "pub fn f() -> usize { mid::pm() }\n");
+    let (out, rc) = run_fe_check_bounded(&root.join("app"), 90).expect("finishes");
+    assert_ne!(rc, 0, "expected a trust error:\n{out}");
+    assert!(
+        out.contains("`mid` allows `b_trusted` to use unsafe code"),
+        "the diagnostic must cite the alias whose edge sets allow_unsafe:\n{out}"
+    );
+    assert!(
+        !out.contains("`mid` allows `a`"),
+        "the diagnostic must not cite an ungranted alias from the same dependent:\n{out}"
+    );
+}
+
 /// An empty `unsafe` block that evaluation runs counts as running the block, as
 /// An `unsafe` block that evaluation runs counts as running the block, as at run
 /// time, when it has no statement of its own that does something: an empty one,

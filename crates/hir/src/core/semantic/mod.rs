@@ -4629,7 +4629,6 @@ fn adt_param_flows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<Par
     let reached = propagated_field_term_reach(db, &field_tys, &terms);
 
     let mut computed = vec![false; terms.len()];
-    let mut term_params: Vec<Vec<(usize, bool)>> = vec![Vec::new(); terms.len()];
     let param_idx: FxHashMap<TyId<'db>, usize> = params
         .iter()
         .enumerate()
@@ -4647,30 +4646,14 @@ fn adt_param_flows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<Par
                 let lhs_idx = terms.get_index_of(lhs).unwrap();
                 let rhs_idx = terms.get_index_of(rhs).unwrap();
                 computed[idx] = computed[lhs_idx] || computed[rhs_idx];
-                if !term_params[lhs_idx].is_empty() || !term_params[rhs_idx].is_empty() {
-                    let mut combined =
-                        Vec::with_capacity(term_params[lhs_idx].len() + term_params[rhs_idx].len());
-                    for &(from_param, _) in term_params[lhs_idx]
-                        .iter()
-                        .chain(term_params[rhs_idx].iter())
-                    {
-                        if combined.iter().all(|&(p, _)| p != from_param) {
-                            combined.push((from_param, true));
-                        }
-                    }
-                    term_params[idx] = combined;
-                }
             }
-            _ => {
-                if let Some(&from_param) = param_idx.get(&ty) {
-                    term_params[idx].push((from_param, false));
-                }
-            }
+            _ => {}
         }
     }
 
     let mut seen_edges = FxHashSet::default();
     let mut edges = Vec::new();
+    let mut growing_apps = Vec::new();
     for (idx, (&ty, &(head, arity))) in terms.iter().enumerate() {
         if !reached[idx] {
             continue;
@@ -4686,15 +4669,74 @@ fn adt_param_flows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<Par
             continue;
         }
         let to_param = arity - 1;
-        for &(from_param, grows) in &term_params[arg_idx] {
+        if matches!(arg.data(db), TyData::TyApp(..)) {
+            growing_apps.push((*applied, to_param, arg_idx));
+        } else if let Some(&from_param) = param_idx.get(arg) {
             let edge = ParamFlowEdge {
                 from_param,
                 to_adt: *applied,
                 to_param,
-                grows,
+                grows: false,
             };
             if seen_edges.insert(edge) {
                 edges.push(edge);
+            }
+        }
+    }
+
+    if growing_apps.is_empty() {
+        return edges;
+    }
+
+    let mut need_bits = vec![false; terms.len()];
+    for &(_, _, arg_idx) in &growing_apps {
+        need_bits[arg_idx] = true;
+    }
+    for idx in (0..terms.len()).rev() {
+        if !need_bits[idx] {
+            continue;
+        }
+        let (&ty, _) = terms.get_index(idx).unwrap();
+        if let TyData::TyApp(lhs, rhs) = ty.data(db) {
+            need_bits[terms.get_index_of(lhs).unwrap()] = true;
+            need_bits[terms.get_index_of(rhs).unwrap()] = true;
+        }
+    }
+
+    let words = params.len().div_ceil(64);
+    let mut bits = vec![0u64; terms.len() * words];
+    for (idx, (&ty, _)) in terms.iter().enumerate() {
+        if !need_bits[idx] {
+            continue;
+        }
+        let dst_base = idx * words;
+        if let TyData::TyApp(lhs, rhs) = ty.data(db) {
+            let lhs_base = terms.get_index_of(lhs).unwrap() * words;
+            let rhs_base = terms.get_index_of(rhs).unwrap() * words;
+            for w in 0..words {
+                bits[dst_base + w] = bits[lhs_base + w] | bits[rhs_base + w];
+            }
+        } else if let Some(&from_param) = param_idx.get(&ty) {
+            bits[dst_base + (from_param / 64)] |= 1u64 << (from_param % 64);
+        }
+    }
+
+    for (applied, to_param, arg_idx) in growing_apps {
+        let base = arg_idx * words;
+        for (w, &word_val) in bits[base..base + words].iter().enumerate() {
+            let mut word = word_val;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let edge = ParamFlowEdge {
+                    from_param: w * 64 + bit,
+                    to_adt: applied,
+                    to_param,
+                    grows: true,
+                };
+                if seen_edges.insert(edge) {
+                    edges.push(edge);
+                }
             }
         }
     }
