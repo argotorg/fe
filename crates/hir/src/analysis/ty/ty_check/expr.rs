@@ -800,10 +800,9 @@ impl<'db> TyChecker<'db> {
         };
         let params = params.data(self.db);
         let span: DynLazySpan<'db> = expr.span(self.body()).into();
-        if matches!(
-            self.env.owner(),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. }
-        ) {
+        if matches!(self.env.owner(), BodyOwner::AnonConstBody { .. })
+            && !crate::analysis::ty::const_check::body_supports_const_closures(self.db, self.body())
+        {
             self.push_diag(BodyDiag::ClosureInConstContext {
                 primary: span.clone(),
             });

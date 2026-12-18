@@ -2633,7 +2633,10 @@ pub fn row_expansion_for_key<'db>(
         .map(|requirement| instantiate_effect_requirement(db, key, requirement))
         .collect::<Result<Vec<_>, _>>()
     else {
-        return RowExpansion::default();
+        return RowExpansion {
+            instantiation_failed: true,
+            ..RowExpansion::default()
+        };
     };
     expand_rows(
         db,

@@ -1371,7 +1371,12 @@ fn const_body_ctfe_diags_with_context<'db>(
     };
     // A dependent body waits on its parameters before reaching a call it may
     // not make, so the const language is checked before any evaluation.
-    let language_failure = const_body_language_failure(db, body, &infer_body(db, owner).1);
+    let language_failure = const_body_language_failure(
+        db,
+        body,
+        &infer_body(db, owner).1,
+        crate::analysis::ty::const_check::body_supports_const_closures(db, body),
+    );
     let outcome = if let Some(cause) = language_failure {
         Err(cause)
     } else if require_value {
@@ -1401,7 +1406,10 @@ fn const_body_ctfe_diags_with_context<'db>(
         Err(cause) => cause,
         Ok(EvalOutcome::Failed(failure)) => {
             if let EvalFailure::Ctfe(error @ CtfeError::CalleeError { origin, .. }) = &failure
-                && matches!(root_ctfe_error(db, owner, error).0, BodyOwner::Func(..))
+                && matches!(
+                    root_ctfe_error(db, owner, error).0,
+                    BodyOwner::Func(..) | BodyOwner::Closure { .. }
+                )
             {
                 revealed_at = Some(origin_expr_for_const_eval_diag(db, body, *origin));
             }
