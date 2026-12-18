@@ -26,7 +26,7 @@ use super::{
 };
 use crate::analysis::HirAnalysisDb;
 use crate::semantic::{GrowingCycles, adt_growing_cycles};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 /// Represents a ADT type definition.
 #[salsa::tracked]
@@ -133,8 +133,7 @@ fn ty_pin_cycle_fn<'db>(
 #[salsa::tracked(returns(copy), cycle_initial = ty_pinned_part_cycle_initial)]
 pub(crate) fn ty_pinned_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
     let mut seen = FxHashSet::default();
-    let mut computed_expansions = FxHashMap::default();
-    walk_pinned_part(db, ty, None, &mut seen, &mut computed_expansions)
+    walk_pinned_part(db, ty, None, &mut seen, None)
 }
 
 fn walk_pinned_part<'db>(
@@ -142,7 +141,7 @@ fn walk_pinned_part<'db>(
     ty: TyId<'db>,
     growing: Option<&GrowingCycles<'db>>,
     seen: &mut FxHashSet<TyId<'db>>,
-    computed_expansions: &mut FxHashMap<AdtDef<'db>, usize>,
+    mut active_computed_budget: Option<&mut usize>,
 ) -> Option<TyId<'db>> {
     const MAX_COMPUTED_RECURSIVE_EXPANSIONS: usize = 64;
 
@@ -168,13 +167,22 @@ fn walk_pinned_part<'db>(
             if g.adts.contains(adt) {
                 return None;
             }
-            if g.computed_cyclic.contains(adt) {
-                let count = computed_expansions.entry(*adt).or_insert(0);
-                if *count >= MAX_COMPUTED_RECURSIVE_EXPANSIONS {
-                    return None;
+            let mut local_budget;
+            let next_budget = if g.computed_cyclic.contains(adt) {
+                if let Some(count) = active_computed_budget.as_deref_mut() {
+                    if *count >= MAX_COMPUTED_RECURSIVE_EXPANSIONS {
+                        return Some(ty);
+                    }
+                    *count += 1;
+                    Some(count)
+                } else {
+                    local_budget = 1usize;
+                    Some(&mut local_budget)
                 }
-                *count += 1;
-            }
+            } else {
+                active_computed_budget
+            };
+            let mut next_budget = next_budget;
             // A field of an associated type holds the type it names.
             adt.fields(db)
                 .iter()
@@ -186,18 +194,25 @@ fn walk_pinned_part<'db>(
                         adt.scope(db),
                         PredicateListId::empty_list(db),
                     );
-                    walk_pinned_part(db, field_ty, Some(g), seen, computed_expansions)
+                    walk_pinned_part(db, field_ty, Some(g), seen, next_budget.as_deref_mut())
                 })
         }
-        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array)) => ty
-            .generic_args(db)
-            .iter()
-            .find_map(|elem| walk_pinned_part(db, *elem, growing, seen, computed_expansions)),
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array)) => {
+            ty.generic_args(db).iter().find_map(|elem| {
+                walk_pinned_part(
+                    db,
+                    *elem,
+                    growing,
+                    seen,
+                    active_computed_budget.as_deref_mut(),
+                )
+            })
+        }
         // A memory pointer's target lies in memory, where a pinned type never
         // does; a state pointer is a handle to a place in state.
         TyData::TyBase(TyBase::Prim(PrimTy::Ptr(
             AddressSpace::Memory | AddressSpace::Calldata | AddressSpace::Code,
-        ))) => walk_pinned_part(db, ty.as_ptr(db)?.0, growing, seen, computed_expansions),
+        ))) => walk_pinned_part(db, ty.as_ptr(db)?.0, growing, seen, active_computed_budget),
         _ => None,
     }
 }
@@ -614,4 +629,64 @@ fn instantiate_adt_field_shape_in_mode<'db>(
                     .expect("ADT field uses its declaration domain")
             },
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        analysis::ty::{ty_def::TyId, ty_lower::lower_type_alias},
+        core::adt_lower::lower_adt,
+        test_db::HirAnalysisTestDb,
+    };
+
+    #[test]
+    fn ty_pinned_part_preserves_independent_siblings_and_conservatively_pins_unbounded_recursion() {
+        let mut db = HirAnalysisTestDb::default();
+        let mut src = String::from(
+            "use core::marker::{Pinned, Storage}\n\
+             pub struct PinTy {}\n\
+             impl Pinned for PinTy { type Space = Storage }\n",
+        );
+        for i in 0..70 {
+            src.push_str(&format!("pub struct T{i} {{}}\n"));
+        }
+        src.push_str(
+            "pub struct Ring<T, const N: usize> {\n\
+                 pub next: *Ring<T, { (N + 1) % 2 }>,\n\
+                 pub item: T,\n\
+             }\n\
+             pub struct Many {\n",
+        );
+        for i in 0..70 {
+            src.push_str(&format!("    pub f{i}: Ring<T{i}, 0>,\n"));
+        }
+        src.push_str(
+            "    pub last: Ring<PinTy, 0>,\n\
+             }\n\
+             pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n\
+             pub type ZeroPtr = PtrNode<0>\n",
+        );
+        let file = db.new_stand_alone("pinned_siblings.fe".into(), &src);
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let structs = module.all_structs(&db);
+        let many = structs
+            .iter()
+            .copied()
+            .find(|s| s.name(&db).to_opt().is_some_and(|n| n.data(&db) == "Many"))
+            .expect("Many struct");
+        let many_ty = TyId::adt(&db, lower_adt(&db, AdtRef::Struct(many)));
+        assert!(
+            many_ty.pinned_part(&db).is_some(),
+            "Many should still find PinTy after 70 unpinned Ring siblings"
+        );
+        let ptr0 = lower_type_alias(&db, module.all_type_aliases(&db)[0])
+            .alias_to
+            .instantiate_identity();
+        assert!(
+            ptr0.pinned_part(&db).is_some(),
+            "exhausted computed recursion should be conservatively treated as pinned"
+        );
+    }
 }

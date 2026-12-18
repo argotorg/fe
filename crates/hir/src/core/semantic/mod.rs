@@ -4293,11 +4293,37 @@ fn growing_cycles_from<'db>(
     }
     let checked: IndexSet<AdtDef<'db>> = fields.keys().copied().collect();
     let computed_cyclic = computed_cyclic_adts(db, &fields, &terms);
+    let mut growing_fields = IndexSet::default();
+    for &(member, field_ty) in fields.values().flatten() {
+        let mut seen_terms = FxHashSet::default();
+        let mut stack = vec![field_ty];
+        while let Some(ty) = stack.pop() {
+            if !seen_terms.insert(ty) {
+                continue;
+            }
+            if let TyData::TyApp(lhs, rhs) = ty.data(db) {
+                let (head, arity) = terms[&ty];
+                if let TyData::TyBase(TyBase::Adt(applied)) = head.data(db)
+                    && matches!(rhs.data(db), TyData::TyApp(..))
+                    && !computed[terms.get_index_of(rhs).unwrap()]
+                {
+                    let to = params.get_index_of(&applied.params(db)[arity - 1]).unwrap();
+                    let from = term_node(*rhs);
+                    if component[from] == component[to] && growing[component[to]].is_some() {
+                        growing_fields.insert(member);
+                    }
+                }
+                stack.push(*lhs);
+                stack.push(*rhs);
+            }
+        }
+    }
     GrowingCycles {
         cycles,
         adts: growing_adts,
         checked,
         computed_cyclic,
+        growing_fields,
     }
 }
 
@@ -4433,6 +4459,7 @@ fn ingot_growing_cycles_cycle_initial<'db>(
         adts: IndexSet::default(),
         checked: IndexSet::default(),
         computed_cyclic: IndexSet::default(),
+        growing_fields: IndexSet::default(),
     }
 }
 
@@ -4447,6 +4474,8 @@ pub struct GrowingCycles<'db> {
     pub checked: IndexSet<AdtDef<'db>>,
     /// ADTs in a field cycle carrying computed type/const arguments.
     pub computed_cyclic: IndexSet<AdtDef<'db>>,
+    /// Field members whose written type feeds a growing type-argument cycle.
+    pub growing_fields: IndexSet<AdtCycleMember<'db>>,
 }
 
 /// Whether `adt` is part of a growing recursive cycle, so its applications
@@ -4472,6 +4501,7 @@ pub(crate) struct FieldGraphGrowth<'db> {
     pub value_growing: IndexSet<AdtDef<'db>>,
     pub field_growing: IndexSet<AdtDef<'db>>,
     pub computed_cyclic: IndexSet<AdtDef<'db>>,
+    pub growing_fields: IndexSet<AdtCycleMember<'db>>,
 }
 
 /// Computes growth classification once across the entire ADT subgraph
@@ -4486,6 +4516,7 @@ pub(crate) fn field_graph_growth<'db>(
             value_growing: IndexSet::default(),
             field_growing: IndexSet::default(),
             computed_cyclic: IndexSet::default(),
+            growing_fields: IndexSet::default(),
         };
     }
     let value_growing = growing_cycles_from(db, roots.clone(), false).adts;
@@ -4494,6 +4525,7 @@ pub(crate) fn field_graph_growth<'db>(
         value_growing,
         field_growing: all_fields.adts,
         computed_cyclic: all_fields.computed_cyclic,
+        growing_fields: all_fields.growing_fields,
     }
 }
 
@@ -4507,6 +4539,7 @@ fn adt_growing_cycles_cycle_initial<'db>(
         adts: IndexSet::default(),
         checked: IndexSet::default(),
         computed_cyclic: IndexSet::default(),
+        growing_fields: IndexSet::default(),
     }
 }
 

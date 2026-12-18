@@ -47,7 +47,7 @@ use crate::{
             instantiated_effect_env,
         },
         ty::{
-            adt_def::{AdtDef, AdtRef, instantiate_adt_field_shape},
+            adt_def::{AdtCycleMember, AdtDef, AdtRef, instantiate_adt_field_shape},
             assoc_const::ConstLookupKind,
             const_ty::{
                 ConstTyData, ConstTyId, ProjectionName, RecordedTerm, closed_parts_evidence,
@@ -398,10 +398,13 @@ fn lowering_entries<'db>(
         }
     }
     let reads = projected_assoc_ty_reads(db, key, typed_body);
-    for written in written_consts_of(db, key, typed_body)
-        .into_iter()
-        .chain(reads.consts)
-    {
+    let (written_consts, truncated) = written_consts_of(db, key, typed_body);
+    if truncated {
+        let mut incomplete = EvidenceBuilder::default();
+        incomplete.mark_incomplete_charge();
+        found.push((origin, incomplete.finish(db), None));
+    }
+    for written in written_consts.into_iter().chain(reads.consts) {
         let evidence = written_const_evidence(db, &written);
         if !evidence.is_empty() {
             // The package that wrote it judges a closed constant of its own
@@ -1421,7 +1424,9 @@ fn candidate_charge_entries<'db>(
     }
     let mut seen_adts = FxHashSet::default();
     let mut adts = Vec::new();
-    collect_concrete_adts(db, typed_body, true, &mut seen_adts, &mut adts);
+    if collect_concrete_adts(db, typed_body, true, &mut seen_adts, &mut adts) {
+        body.mark_incomplete_charge();
+    }
     for (adt, ty) in &adts {
         let args = ty.generic_args(db);
         if !args.is_empty() {
@@ -1712,7 +1717,7 @@ fn concrete_adt_bound_proofs<'db>(
 ) -> Vec<EvidenceId<'db>> {
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
-    collect_concrete_adts(db, typed_body, false, &mut seen, &mut adts);
+    let _ = collect_concrete_adts(db, typed_body, false, &mut seen, &mut adts);
     let mut proofs = Vec::new();
     for (adt, ty) in adts {
         let args = ty.generic_args(db);
@@ -1836,7 +1841,7 @@ fn written_consts_of<'db>(
     db: &'db dyn HirAnalysisDb,
     key: SemanticInstanceKey<'db>,
     typed_body: &TypedBody<'db>,
-) -> Vec<WrittenConst<'db>> {
+) -> (Vec<WrittenConst<'db>>, bool) {
     let mut found = typed_body.path_consts().to_vec();
     let args = key.subst(db).generic_args(db);
     let (param_owner, items) = written_sources(db, key.owner(db));
@@ -1846,7 +1851,7 @@ fn written_consts_of<'db>(
     }
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
-    collect_concrete_adts(db, typed_body, true, &mut seen, &mut adts);
+    let truncated = collect_concrete_adts(db, typed_body, true, &mut seen, &mut adts);
     for (adt, ty) in adts {
         let item = match adt.adt_ref(db) {
             AdtRef::Struct(s) => ItemKind::Struct(s),
@@ -1859,7 +1864,7 @@ fn written_consts_of<'db>(
             ty.generic_args(db),
         ));
     }
-    found
+    (found, truncated)
 }
 
 /// Which of the written types of `item`, the impl or trait that declares
@@ -2262,7 +2267,7 @@ pub(super) fn collect_concrete_adts<'db>(
     include_abstract: bool,
     seen: &mut FxHashSet<TyId<'db>>,
     found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
-) {
+) -> bool {
     const MAX_COMPUTED_RECURSIVE_EXPANSIONS: usize = 64;
 
     let mut visited_tys = FxHashSet::default();
@@ -2276,7 +2281,7 @@ pub(super) fn collect_concrete_adts<'db>(
     typed_body.visit_body_types(&mut collector);
     let initial = collector.work;
     if initial.is_empty() {
-        return;
+        return false;
     }
 
     let mut root_seen = FxHashSet::default();
@@ -2288,11 +2293,12 @@ pub(super) fn collect_concrete_adts<'db>(
 
     enum Step<'db> {
         Enter(AdtDef<'db>, TyId<'db>),
-        Leave,
+        Leave { pop_computed_budget: bool },
     }
 
+    let mut truncated = false;
     let mut ancestors: Vec<AdtDef<'db>> = Vec::new();
-    let mut computed_expansions: FxHashMap<AdtDef<'db>, usize> = FxHashMap::default();
+    let mut computed_budgets: Vec<usize> = Vec::new();
     let mut stack: Vec<Step<'db>> = initial
         .into_iter()
         .rev()
@@ -2302,47 +2308,85 @@ pub(super) fn collect_concrete_adts<'db>(
     while let Some(step) = stack.pop() {
         let Step::Enter(adt, ty) = step else {
             ancestors.pop();
+            if let Step::Leave {
+                pop_computed_budget: true,
+            } = step
+            {
+                computed_budgets.pop();
+            }
             continue;
         };
         found.push((adt, ty));
         // A growing type, rejected where it is defined, reaches a new type
-        // through each field, so its fields are never searched. A cycle that
-        // grows only through zero-length/symbolic arrays or unexposed ADT
-        // arguments is expanded once and stopped before re-entering the same ADT.
-        if growth.value_growing.contains(&adt)
-            || (ancestors.contains(&adt) && growth.field_growing.contains(&adt))
-        {
+        // through each field, so its fields are never searched.
+        if growth.value_growing.contains(&adt) {
             continue;
         }
+        let mut pushed_budget = false;
         if growth.computed_cyclic.contains(&adt) {
-            let count = computed_expansions.entry(adt).or_insert(0);
-            if *count >= MAX_COMPUTED_RECURSIVE_EXPANSIONS {
-                continue;
+            if let Some(budget) = computed_budgets.last_mut() {
+                if *budget >= MAX_COMPUTED_RECURSIVE_EXPANSIONS {
+                    truncated = true;
+                    continue;
+                }
+                *budget += 1;
+            } else {
+                computed_budgets.push(1);
+                pushed_budget = true;
             }
-            *count += 1;
         }
-        let mut collector = AdtCollector {
-            db,
-            include_abstract,
-            visited_tys: &mut visited_tys,
-            seen,
-            work: Vec::new(),
-        };
         let args = ty.generic_args(db);
-        for (variant_idx, variant) in adt.fields(db).iter().enumerate() {
-            for field_idx in 0..variant.num_types() {
-                let field_ty = instantiate_adt_field_shape(db, adt, variant_idx, field_idx, args);
-                field_ty.visit_with(&mut collector);
+        let mut next_children = Vec::new();
+        // Expand non-growing fields before growing fields so finite
+        // parameter-permutation paths are never cut off by a growing sibling.
+        for growing_pass in [false, true] {
+            for (variant_idx, variant) in adt.fields(db).iter().enumerate() {
+                for field_idx in 0..variant.num_types() {
+                    let member = AdtCycleMember {
+                        adt,
+                        field_idx: variant_idx,
+                        ty_idx: field_idx,
+                    };
+                    let is_growing_field = growth.growing_fields.contains(&member);
+                    if is_growing_field != growing_pass {
+                        continue;
+                    }
+                    let mut collector = AdtCollector {
+                        db,
+                        include_abstract,
+                        visited_tys: &mut visited_tys,
+                        seen,
+                        work: Vec::new(),
+                    };
+                    let field_ty =
+                        instantiate_adt_field_shape(db, adt, variant_idx, field_idx, args);
+                    field_ty.visit_with(&mut collector);
+                    for (field_adt, field_ty) in collector.work {
+                        if is_growing_field
+                            && growth.field_growing.contains(&field_adt)
+                            && (field_adt == adt || ancestors.contains(&field_adt))
+                        {
+                            found.push((field_adt, field_ty));
+                            continue;
+                        }
+                        next_children.push((field_adt, field_ty));
+                    }
+                }
             }
         }
-        if !collector.work.is_empty() {
+        if !next_children.is_empty() {
             ancestors.push(adt);
-            stack.push(Step::Leave);
-            for (field_adt, field_ty) in collector.work.into_iter().rev() {
+            stack.push(Step::Leave {
+                pop_computed_budget: pushed_budget,
+            });
+            for (field_adt, field_ty) in next_children.into_iter().rev() {
                 stack.push(Step::Enter(field_adt, field_ty));
             }
+        } else if pushed_budget {
+            computed_budgets.pop();
         }
     }
+    truncated
 }
 
 /// Where `owner`'s body runs unsafe code: all of it, for an `unsafe fn` or

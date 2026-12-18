@@ -8691,8 +8691,143 @@ fn test_cli_check_ends_on_computed_recursive_adt_argument() {
         "pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n\
          pub fn f(_ n: PtrNode<0>) -> usize { 1 }\n",
     );
-    let _ = run_fe_check_bounded(&root.join("app"), 90)
+    let (out, rc) = run_fe_check_bounded(&root.join("app"), 90)
         .unwrap_or_else(|| panic!("checking did not finish within 90 s"));
+    assert_ne!(
+        rc, 0,
+        "computed recursive argument should fail conservatively:\n{out}"
+    );
+    assert!(
+        out.contains("error[16-0019]") || out.contains("state-only"),
+        "expected candidate-limit or state-only diagnostic:\n{out}"
+    );
+}
+
+#[test]
+fn test_cli_check_preserves_trust_evidence_across_many_independent_computed_recursive_instances() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("d/fe.toml", "[ingot]\nname = \"d\"\nversion = \"0.1.0\"\n");
+    let mut dep_src = String::from(
+        "unsafe const fn raw() -> usize { 1 }\n\
+         pub trait HasLen { const LEN: usize }\n",
+    );
+    for i in 0..70 {
+        dep_src.push_str(&format!(
+            "pub struct T{i} {{}}\nimpl HasLen for T{i} {{ const LEN: usize = 1 }}\n"
+        ));
+    }
+    dep_src.push_str(
+        "pub struct M1 {}\n\
+         impl HasLen for M1 { const LEN: usize = unsafe { raw() } }\n\
+         pub struct Payload<T: HasLen> { pub buf: [u8; T::LEN] }\n\
+         pub struct Ring<T: HasLen, const N: usize> {\n\
+             pub next: *Ring<T, { (N + 1) % 2 }>,\n\
+             pub payload: Payload<T>,\n\
+         }\n\
+         pub struct Many {\n",
+    );
+    for i in 0..70 {
+        dep_src.push_str(&format!("    pub f{i}: Ring<T{i}, 0>,\n"));
+    }
+    dep_src.push_str("    pub last: Ring<M1, 0>,\n}\n");
+    write_file("d/src/lib.fe", &dep_src);
+    for granted in [false, true] {
+        let dir = if granted { "app_allowed" } else { "app_denied" };
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\nd = {{ path = \"../d\"{allow} }}\n"
+            ),
+        );
+        write_file(
+            &format!("{dir}/src/lib.fe"),
+            "use d::Many\npub fn f(_ m: Many) -> usize { 1 }\n",
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(dir), 90)
+            .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+        if granted {
+            assert_eq!(
+                rc, 0,
+                "{dir}: expected acceptance with allow_unsafe:\n{out}"
+            );
+        } else {
+            assert_ne!(rc, 0, "{dir}: expected trust denial:\n{out}");
+            assert!(
+                out.contains("error[16-0015]"),
+                "{dir}: expected error[16-0015] from final Ring<M1, 0>:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_cli_check_keeps_finite_rotation_when_sibling_field_grows() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("d/fe.toml", "[ingot]\nname = \"d\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "d/src/lib.fe",
+        "unsafe const fn raw() -> usize { 1 }\n\
+         pub trait HasLen { const LEN: usize }\n\
+         pub struct M0 {}\n\
+         pub struct M1 {}\n\
+         impl HasLen for M0 { const LEN: usize = 1 }\n\
+         impl HasLen for M1 { const LEN: usize = unsafe { raw() } }\n\
+         pub struct Payload<T: HasLen> { pub buf: [u8; T::LEN] }\n\
+         pub struct Phantom<X> {}\n\
+         pub struct Node<A: HasLen, B: HasLen, X> {\n\
+             pub phantom: Phantom<Node<A, B, (X, X)>>,\n\
+             pub next: *Node<B, A, X>,\n\
+             pub payload: Payload<A>,\n\
+         }\n",
+    );
+    for granted in [false, true] {
+        let dir = if granted { "app_allowed" } else { "app_denied" };
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\nd = {{ path = \"../d\"{allow} }}\n"
+            ),
+        );
+        write_file(
+            &format!("{dir}/src/lib.fe"),
+            "use d::{Node, M0, M1}\n\
+             pub fn f(_ n: Node<M0, M1, u8>) -> usize { 1 }\n",
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(dir), 90)
+            .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+        if granted {
+            assert_eq!(
+                rc, 0,
+                "{dir}: expected acceptance with allow_unsafe:\n{out}"
+            );
+        } else {
+            assert_ne!(rc, 0, "{dir}: expected trust denial:\n{out}");
+            assert!(
+                out.contains("error[16-0015]"),
+                "{dir}: expected error[16-0015] from Payload<M1>:\n{out}"
+            );
+        }
+    }
 }
 
 /// Reading the checked package's own closed associated constant relies on the
