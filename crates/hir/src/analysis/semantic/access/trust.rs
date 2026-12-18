@@ -2277,32 +2277,33 @@ pub(super) fn collect_concrete_adts<'db>(
     seen: &mut FxHashSet<TyId<'db>>,
     found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
 ) -> bool {
-    const MAX_COMPUTED_RECURSIVE_EXPANSIONS: usize = 64;
-    const MAX_COMPUTED_RECURSIVE_DEPTH: usize = 64;
-    const MAX_TOTAL_COMPUTED_RECURSIVE_EXPANSIONS: usize = 4096;
+    const MAX_CYCLIC_ADT_EXPANSIONS: usize = 64;
+    const MAX_RECURSIVE_ADT_DEPTH: usize = 64;
+    const MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS: usize = 4096;
 
     #[derive(Default)]
-    struct ComputedCycleState<'db> {
+    struct CycleBudgetState<'db> {
         active_budgets: FxHashMap<AdtDef<'db>, usize>,
         ancestor_depths: FxHashMap<AdtDef<'db>, usize>,
-        total_expansions: usize,
+        total_recursive_expansions: usize,
     }
 
-    impl<'db> ComputedCycleState<'db> {
+    impl<'db> CycleBudgetState<'db> {
         fn exit_adt(
             &mut self,
+            depth_key: Option<AdtDef<'db>>,
             scc: Option<AdtDef<'db>>,
             started_budget: bool,
             restored_budget: Option<(AdtDef<'db>, usize)>,
         ) {
-            if let Some(scc) = scc {
-                if started_budget {
-                    self.active_budgets.remove(&scc);
-                }
-                match self.ancestor_depths.get_mut(&scc) {
+            if started_budget && let Some(scc) = scc {
+                self.active_budgets.remove(&scc);
+            }
+            if let Some(key) = depth_key {
+                match self.ancestor_depths.get_mut(&key) {
                     Some(depth) if *depth > 1 => *depth -= 1,
                     _ => {
-                        self.ancestor_depths.remove(&scc);
+                        self.ancestor_depths.remove(&key);
                     }
                 }
             }
@@ -2331,7 +2332,7 @@ pub(super) fn collect_concrete_adts<'db>(
         .iter()
         .filter_map(|&(adt, _)| root_seen.insert(adt).then_some(adt))
         .collect();
-    let growth = field_graph_growth(db, root_adts);
+    let mut growth = field_graph_growth(db, root_adts);
 
     enum Step<'db> {
         Enter {
@@ -2340,6 +2341,7 @@ pub(super) fn collect_concrete_adts<'db>(
             suspend_scc: Option<AdtDef<'db>>,
         },
         Leave {
+            depth_key: AdtDef<'db>,
             scc: Option<AdtDef<'db>>,
             started_budget: bool,
             restored_budget: Option<(AdtDef<'db>, usize)>,
@@ -2348,7 +2350,7 @@ pub(super) fn collect_concrete_adts<'db>(
 
     let mut truncated = false;
     let mut ancestors: Vec<AdtDef<'db>> = Vec::new();
-    let mut cycles = ComputedCycleState::default();
+    let mut cycles = CycleBudgetState::default();
     let mut stack: Vec<Step<'db>> = initial
         .into_iter()
         .rev()
@@ -2368,42 +2370,52 @@ pub(super) fn collect_concrete_adts<'db>(
         else {
             ancestors.pop();
             if let Step::Leave {
+                depth_key,
                 scc,
                 started_budget,
                 restored_budget,
             } = step
             {
-                cycles.exit_adt(scc, started_budget, restored_budget);
+                cycles.exit_adt(Some(depth_key), scc, started_budget, restored_budget);
             }
             continue;
         };
-        found.push((adt, ty));
+        growth.ensure_classified(db, adt);
         // A growing type, rejected where it is defined, reaches a new type
         // through each field, so its fields are never searched.
         if growth.value_growing.contains(&adt) {
+            found.push((adt, ty));
             continue;
         }
         let restored_budget =
             suspend_scc.and_then(|s| cycles.active_budgets.remove(&s).map(|prev| (s, prev)));
-        let scc = growth.computed_cyclic_scc.get(&adt).copied();
+        let scc = growth.cyclic_scc.get(&adt).copied();
+        let depth_key = scc.unwrap_or(adt);
+        let depth = cycles.ancestor_depths.get(&depth_key).copied().unwrap_or(0);
+        let active = scc
+            .and_then(|s| cycles.active_budgets.get(&s).copied())
+            .unwrap_or(0);
+        let is_recursive = scc.is_some() || depth > 0;
+        if depth >= MAX_RECURSIVE_ADT_DEPTH
+            || (scc.is_some() && active >= MAX_CYCLIC_ADT_EXPANSIONS)
+            || (is_recursive
+                && cycles.total_recursive_expansions >= MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS)
+        {
+            cycles.exit_adt(None, None, false, restored_budget);
+            truncated = true;
+            continue;
+        }
+        found.push((adt, ty));
+        if is_recursive {
+            cycles.total_recursive_expansions += 1;
+        }
+        cycles.ancestor_depths.insert(depth_key, depth + 1);
         let mut started_budget = false;
         if let Some(scc) = scc {
-            let active = cycles.active_budgets.get(&scc).copied().unwrap_or(0);
-            let depth = cycles.ancestor_depths.get(&scc).copied().unwrap_or(0);
-            if cycles.total_expansions >= MAX_TOTAL_COMPUTED_RECURSIVE_EXPANSIONS
-                || depth >= MAX_COMPUTED_RECURSIVE_DEPTH
-                || active >= MAX_COMPUTED_RECURSIVE_EXPANSIONS
-            {
-                cycles.exit_adt(None, false, restored_budget);
-                truncated = true;
-                continue;
-            }
-            cycles.total_expansions += 1;
             if active == 0 {
                 started_budget = true;
             }
             cycles.active_budgets.insert(scc, active + 1);
-            cycles.ancestor_depths.insert(scc, depth + 1);
         }
         let args = ty.generic_args(db);
         let mut next_children = Vec::new();
@@ -2421,8 +2433,7 @@ pub(super) fn collect_concrete_adts<'db>(
                     if is_growing_field != growing_pass {
                         continue;
                     }
-                    let child_suspend =
-                        scc.filter(|_| !growth.computed_cyclic_fields.contains(&member));
+                    let child_suspend = scc.filter(|_| !growth.cyclic_fields.contains(&member));
                     let mut collector = AdtCollector {
                         db,
                         include_abstract,
@@ -2453,6 +2464,7 @@ pub(super) fn collect_concrete_adts<'db>(
         if !next_children.is_empty() {
             ancestors.push(adt);
             stack.push(Step::Leave {
+                depth_key,
                 scc,
                 started_budget,
                 restored_budget,
@@ -2465,7 +2477,7 @@ pub(super) fn collect_concrete_adts<'db>(
                 });
             }
         } else {
-            cycles.exit_adt(scc, started_budget, restored_budget);
+            cycles.exit_adt(Some(depth_key), scc, started_budget, restored_budget);
         }
     }
     truncated

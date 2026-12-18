@@ -129,10 +129,10 @@ fn ty_pin_cycle_fn<'db>(
 }
 
 #[derive(Default)]
-struct ComputedCycleState<'db> {
+struct CycleBudgetState<'db> {
     active_budgets: FxHashMap<AdtDef<'db>, usize>,
     ancestor_depths: FxHashMap<AdtDef<'db>, usize>,
-    total_expansions: usize,
+    total_recursive_expansions: usize,
 }
 
 /// The type that is or may be pinned that `ty` is or holds in a field, or
@@ -140,7 +140,7 @@ struct ComputedCycleState<'db> {
 #[salsa::tracked(returns(copy), cycle_initial = ty_pinned_part_cycle_initial)]
 pub(crate) fn ty_pinned_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
     let mut seen = FxHashSet::default();
-    let mut cycles = ComputedCycleState::default();
+    let mut cycles = CycleBudgetState::default();
     walk_pinned_part(db, ty, None, &mut seen, &mut cycles)
 }
 
@@ -149,11 +149,11 @@ fn walk_pinned_part<'db>(
     ty: TyId<'db>,
     growing: Option<&GrowingCycles<'db>>,
     seen: &mut FxHashSet<TyId<'db>>,
-    cycles: &mut ComputedCycleState<'db>,
+    cycles: &mut CycleBudgetState<'db>,
 ) -> Option<TyId<'db>> {
-    const MAX_COMPUTED_RECURSIVE_EXPANSIONS: usize = 64;
-    const MAX_COMPUTED_RECURSIVE_DEPTH: usize = 64;
-    const MAX_TOTAL_COMPUTED_RECURSIVE_EXPANSIONS: usize = 4096;
+    const MAX_CYCLIC_ADT_EXPANSIONS: usize = 64;
+    const MAX_RECURSIVE_ADT_DEPTH: usize = 64;
+    const MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS: usize = 4096;
 
     if !seen.insert(ty) {
         return None;
@@ -177,23 +177,30 @@ fn walk_pinned_part<'db>(
             if g.adts.contains(adt) {
                 return None;
             }
-            let scc = g.computed_cyclic_scc.get(adt).copied();
+            let scc = g.cyclic_scc.get(adt).copied();
+            let depth_key = scc.unwrap_or(*adt);
+            let depth = cycles.ancestor_depths.get(&depth_key).copied().unwrap_or(0);
+            let active = scc
+                .and_then(|s| cycles.active_budgets.get(&s).copied())
+                .unwrap_or(0);
+            let is_recursive = scc.is_some() || depth > 0;
+            if depth >= MAX_RECURSIVE_ADT_DEPTH
+                || (scc.is_some() && active >= MAX_CYCLIC_ADT_EXPANSIONS)
+                || (is_recursive
+                    && cycles.total_recursive_expansions >= MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS)
+            {
+                return Some(ty);
+            }
+            if is_recursive {
+                cycles.total_recursive_expansions += 1;
+            }
+            cycles.ancestor_depths.insert(depth_key, depth + 1);
             let mut started_budget = false;
             if let Some(scc) = scc {
-                let active = cycles.active_budgets.get(&scc).copied().unwrap_or(0);
-                let depth = cycles.ancestor_depths.get(&scc).copied().unwrap_or(0);
-                if cycles.total_expansions >= MAX_TOTAL_COMPUTED_RECURSIVE_EXPANSIONS
-                    || depth >= MAX_COMPUTED_RECURSIVE_DEPTH
-                    || active >= MAX_COMPUTED_RECURSIVE_EXPANSIONS
-                {
-                    return Some(ty);
-                }
-                cycles.total_expansions += 1;
                 if active == 0 {
                     started_budget = true;
                 }
                 cycles.active_budgets.insert(scc, active + 1);
-                cycles.ancestor_depths.insert(scc, depth + 1);
             }
             // A field of an associated type holds the type it names.
             let result = adt
@@ -207,8 +214,7 @@ fn walk_pinned_part<'db>(
                             field_idx: variant_idx,
                             ty_idx: field_idx,
                         };
-                        let suspend_scc =
-                            scc.filter(|_| !g.computed_cyclic_fields.contains(&member));
+                        let suspend_scc = scc.filter(|_| !g.cyclic_fields.contains(&member));
                         let suspended = suspend_scc.and_then(|s| cycles.active_budgets.remove(&s));
                         let field_ty = normalize_ty(
                             db,
@@ -223,15 +229,13 @@ fn walk_pinned_part<'db>(
                         found
                     })
                 });
-            if let Some(scc) = scc {
-                if started_budget {
-                    cycles.active_budgets.remove(&scc);
-                }
-                match cycles.ancestor_depths.get_mut(&scc) {
-                    Some(depth) if *depth > 1 => *depth -= 1,
-                    _ => {
-                        cycles.ancestor_depths.remove(&scc);
-                    }
+            if started_budget && let Some(scc) = scc {
+                cycles.active_budgets.remove(&scc);
+            }
+            match cycles.ancestor_depths.get_mut(&depth_key) {
+                Some(depth) if *depth > 1 => *depth -= 1,
+                _ => {
+                    cycles.ancestor_depths.remove(&depth_key);
                 }
             }
             result
@@ -707,11 +711,23 @@ mod tests {
              pub struct BadWrap<const N: usize> { pub next: Wrap<*BadWrap<{ N + 1 }>> }\n\
              pub struct Sneaky<T, const N: usize> { pub next: *Sneaky<*Sneaky<u8, { N + 1 }>, 0>, pub item: T }\n\
              pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n\
+             pub struct Perm<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> {\n\
+                 pub rot: *Perm<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T0>,\n\
+                 pub swap: *Perm<T1, T0, T2, T3, T4, T5, T6, T7, T8, T9, T10>,\n\
+             }\n\
+             pub trait Next { type Item }\n\
+             pub struct Counter<const N: usize> {}\n\
+             pub struct ProjWrap<T: Next> { pub next: *T::Item }\n\
+             impl<const N: usize> Next for Counter<N> {\n\
+                 type Item = ProjWrap<Counter<{ N + 1 }>>\n\
+             }\n\
              pub type ZeroPtr = PtrNode<0>\n\
              pub type NestedUnpinned = Ring<ManyUnpinned, 0>\n\
              pub type NestedPinned = Ring<Many, 0>\n\
              pub type ZeroBadWrap = BadWrap<0>\n\
-             pub type ZeroSneaky = Sneaky<u8, 0>\n",
+             pub type ZeroSneaky = Sneaky<u8, 0>\n\
+             pub type ZeroPerm = Perm<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10>\n\
+             pub type ZeroProjWrap = ProjWrap<Counter<0>>\n",
         );
         let file = db.new_stand_alone("pinned_siblings.fe".into(), &src);
         let (module, _) = db.top_mod(file);
@@ -744,7 +760,13 @@ mod tests {
             alias_ty("NestedPinned").pinned_part(&db).is_some(),
             "Ring<Many, 0> should still report PinTy inside nested rings"
         );
-        for bounded in ["ZeroPtr", "ZeroBadWrap", "ZeroSneaky"] {
+        for bounded in [
+            "ZeroPtr",
+            "ZeroBadWrap",
+            "ZeroSneaky",
+            "ZeroPerm",
+            "ZeroProjWrap",
+        ] {
             assert!(
                 alias_ty(bounded).pinned_part(&db).is_some(),
                 "{bounded}: exhausted computed recursion should be conservatively treated as pinned"

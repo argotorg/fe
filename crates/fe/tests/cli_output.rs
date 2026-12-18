@@ -8905,6 +8905,78 @@ fn test_cli_check_isolates_nested_computed_recursive_adt_budgets() {
 }
 
 #[test]
+fn test_cli_check_bounds_projected_recursive_adt_and_parameter_permutations() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+
+    let cases = [
+        (
+            "app_projected",
+            "pub struct Phantom<X> {}\n\
+             pub trait Wrap { type Item }\n\
+             pub struct Marker {}\n\
+             pub struct Node<const N: usize> { pub next: *Node<{ N + 1 }> }\n\
+             impl Wrap for Marker { type Item = Node<0> }\n\
+             pub struct Boxed<T: Wrap> { pub p: Phantom<T::Item> }\n\
+             pub fn f(_ b: Boxed<Marker>) -> usize { 1 }\n",
+        ),
+        (
+            "app_perm",
+            "pub struct Phantom<X> {}\n\
+             pub struct P0 {}\npub struct P1 {}\npub struct P2 {}\npub struct P3 {}\n\
+             pub struct P4 {}\npub struct P5 {}\npub struct P6 {}\npub struct P7 {}\n\
+             pub struct P8 {}\npub struct P9 {}\npub struct P10 {}\n\
+             pub struct Perm<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> {\n\
+                 pub rot: *Perm<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T0>,\n\
+                 pub swap: *Perm<T1, T0, T2, T3, T4, T5, T6, T7, T8, T9, T10>,\n\
+             }\n\
+             pub fn f(_ p: Phantom<Perm<P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10>>) -> usize { 1 }\n",
+        ),
+        (
+            "app_proj_cycle",
+            "pub struct Phantom<X> {}\n\
+             pub trait Next { type Item }\n\
+             pub struct Counter<const N: usize> {}\n\
+             pub struct ProjWrap<T: Next> { pub next: *T::Item }\n\
+             impl<const N: usize> Next for Counter<N> {\n\
+                 type Item = ProjWrap<Counter<{ N + 1 }>>\n\
+             }\n\
+             pub fn f(_ p: Phantom<ProjWrap<Counter<0>>>) -> usize { 1 }\n",
+        ),
+    ];
+
+    for (dir, src) in cases {
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n[dependencies]\nu = {{ path = \"../u\" }}\n"
+            ),
+        );
+        write_file(&format!("{dir}/src/lib.fe"), src);
+        let (out, rc) = run_fe_check_bounded(&root.join(dir), 30)
+            .unwrap_or_else(|| panic!("{dir}: checking did not finish within 30 s"));
+        assert_ne!(rc, 0, "{dir}: expected work-limit failure:\n{out}");
+        assert!(
+            out.contains("error[16-0019]"),
+            "{dir}: expected error[16-0019]:\n{out}"
+        );
+    }
+}
+
+#[test]
 fn test_cli_check_keeps_finite_rotation_when_sibling_field_grows() {
     let temp = tempdir().expect("tempdir");
     let root = temp.path();
