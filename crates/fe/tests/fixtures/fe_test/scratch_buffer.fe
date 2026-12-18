@@ -1,0 +1,57 @@
+use core::bytes::{AsBytes, WordPrefix, keccak}
+use core::hint::black_box
+use core::ptr::{self, ScratchBuffer}
+use std::evm::crypto::keccak256
+
+#[test]
+fn scratch_word_and_prefix_writes() {
+    var buf = ScratchBuffer<64>::zeroed()
+    assert!(buf.capacity() == 64)
+
+    let p = WordPrefix<18>::from_word(
+        black_box(0x11223344556677889900aabbccddeeff1234ffffffffffffffffffffffffffff),
+    )
+    buf.write_prefix(offset: 0, value: p)
+    buf.write_byte(offset: 18, value: 0xaa)
+    buf.write_word(offset: 19, value: 0x5566000000000000000000000000000000000000000000000000000000000000)
+
+    let expected = keccak((p, 0xaa as u8, 0x5566 as u16))
+    assert!(keccak256(buf.head(21)) == expected)
+    assert!(buf.read_word(0) == 0x11223344556677889900aabbccddeeff1234aa55660000000000000000000000)
+}
+
+#[test]
+fn scratch_uninit_ptr_and_mut_head() {
+    var buf = unsafe { ScratchBuffer<40>::uninit() }
+    unsafe {
+        buf.write_word_unchecked(offset: 0, value: 0xdeadbeef00000000000000000000000000000000000000000000000000000000)
+        buf.write_byte_unchecked(offset: 4, value: 0x42)
+        *ptr::offset_bytes(buf.ptr(), 5) = 0x99
+    }
+    let span = mut buf.head(6)
+    span[0] = 0x12
+    assert!(buf.head(6).byte_at(0) == 0x12)
+    assert!(buf.head(6).byte_at(4) == 0x42)
+    assert!(buf.head(6).byte_at(5) == 0x99)
+    // Writing a full word at offset == CAP stays inside the trailing 32-byte slack.
+    buf.write_word(offset: 40, value: 0)
+    assert!(buf.read_word(40) == 0)
+}
+
+#[test(should_revert, panic = 0x32)]
+fn scratch_head_oob_reverts() {
+    let buf = ScratchBuffer<16>::zeroed()
+    let _ = buf.head(black_box(17))
+}
+
+#[test(should_revert, panic = 0x32)]
+fn scratch_write_word_oob_reverts() {
+    var buf = ScratchBuffer<16>::zeroed()
+    buf.write_word(offset: black_box(17), value: 0)
+}
+
+#[test(should_revert, panic = 0x32)]
+fn scratch_write_byte_oob_reverts() {
+    var buf = ScratchBuffer<16>::zeroed()
+    buf.write_byte(offset: black_box(16), value: 1)
+}

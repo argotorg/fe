@@ -1,3 +1,4 @@
+use super::bytes::WordPrefix
 use super::intrinsic::size_of
 use super::marker::{Clearable, Copy}
 use super::mem::{drop, forget, needs_drop}
@@ -2026,5 +2027,124 @@ impl<const N: usize> StackBuffer<N> {
     pub fn write_word(mut self, offset: usize, value: u256) {
         let span = mut self.span()
         span.write_word(offset, value)
+    }
+}
+
+/// A fixed-capacity reusable byte scratchpad with one trailing 32-byte word of
+/// slack so any full-word big-endian read or write starting within `0..=CAP`
+/// stays inside the allocation.
+///
+/// Backed by `StackBuffer<{ CAP + 32 }>`: on EVM it lowers to a non-escaping
+/// fixed allocation in the static transient arena; natively and on WebAssembly
+/// it stays on the stack without heap allocation.
+pub struct ScratchBuffer<const CAP: usize> {
+    buf: StackBuffer<{ CAP + 32 }>,
+}
+
+impl<const CAP: usize> ScratchBuffer<CAP> {
+    /// A scratch buffer of `CAP` usable bytes (plus 32 bytes of trailing
+    /// slack), all initialized to zero.
+    #[inline(always)]
+    pub fn zeroed() -> Self {
+        Self { buf: StackBuffer<{ CAP + 32 }>::zeroed() }
+    }
+
+    /// A scratch buffer of `CAP` usable bytes (plus 32 bytes of trailing
+    /// slack) with uninitialized contents on EVM (zero-filled natively and on
+    /// WebAssembly).
+    ///
+    /// Callers must write every byte before reading it back.
+    #[inline(always)]
+    pub unsafe fn uninit() -> Self {
+        Self { buf: StackBuffer<{ CAP + 32 }>::uninit() }
+    }
+
+    /// Usable capacity in bytes, excluding the 32-byte trailing slack.
+    #[inline(always)]
+    pub fn capacity(self) -> usize {
+        CAP
+    }
+
+    /// Raw pointer to the first byte of the buffer for writing.
+    ///
+    /// Valid while this buffer stays live and unmoved. Writes through it must
+    /// remain within `CAP + 32` bytes.
+    #[inline(always)]
+    pub fn ptr(mut self) -> *u8 {
+        let span = mut self.buf.span()
+        span.ptr()
+    }
+
+    /// The first `len` usable bytes as a span. Reverts unless `len <= CAP`.
+    #[inline(always)]
+    pub fn head(mut? self, _ len: usize) -> mut? MemSpan {
+        if len > CAP {
+            index_out_of_bounds()
+        }
+        let span = mut? self.buf.span()
+        unsafe { MemSpan::from_raw_parts(ptr: span.ptr(), len) }
+    }
+
+    /// Writes a big-endian 32-byte word starting at `offset`, which may extend
+    /// into the trailing slack. Reverts unless `offset <= CAP`.
+    #[inline(always)]
+    pub fn write_word(mut self, offset: usize, value: u256) {
+        if offset > CAP {
+            index_out_of_bounds()
+        }
+        unsafe { self.write_word_unchecked(offset, value) }
+    }
+
+    /// As `write_word`, without the bounds check: caller ensures `offset <= CAP`.
+    #[inline(always)]
+    pub unsafe fn write_word_unchecked(mut self, offset: usize, value: u256) {
+        let span = mut self.buf.span()
+        span.write_be_unchecked<u256>(offset, value)
+    }
+
+    /// Reads a big-endian 32-byte word starting at `offset`, which may include
+    /// trailing slack bytes. Reverts unless `offset <= CAP`.
+    #[inline(always)]
+    pub fn read_word(self, _ offset: usize) -> u256 {
+        if offset > CAP {
+            index_out_of_bounds()
+        }
+        unsafe { self.read_word_unchecked(offset) }
+    }
+
+    /// As `read_word`, without the bounds check: caller ensures `offset <= CAP`.
+    #[inline(always)]
+    pub unsafe fn read_word_unchecked(self, _ offset: usize) -> u256 {
+        self.buf.span().read_be_unchecked<u256>(offset)
+    }
+
+    /// Writes one byte at `offset`. Reverts unless `offset < CAP`.
+    #[inline(always)]
+    pub fn write_byte(mut self, offset: usize, value: u8) {
+        if offset >= CAP {
+            index_out_of_bounds()
+        }
+        unsafe { self.write_byte_unchecked(offset, value) }
+    }
+
+    /// As `write_byte`, without the bounds check: caller ensures `offset < CAP`.
+    #[inline(always)]
+    pub unsafe fn write_byte_unchecked(mut self, offset: usize, value: u8) {
+        let span = mut self.buf.span()
+        span.write_be_unchecked<u8>(offset, value)
+    }
+
+    /// Writes `value` starting at `offset` with a single full-word store
+    /// (which may write slack bytes past `offset + N`). Reverts unless
+    /// `offset <= CAP`.
+    #[inline(always)]
+    pub fn write_prefix<const N: usize>(mut self, offset: usize, value: WordPrefix<N>) {
+        self.write_word(offset, value: value.word_unmasked())
+    }
+
+    /// As `write_prefix`, without the bounds check: caller ensures `offset <= CAP`.
+    #[inline(always)]
+    pub unsafe fn write_prefix_unchecked<const N: usize>(mut self, offset: usize, value: WordPrefix<N>) {
+        self.write_word_unchecked(offset, value: value.word_unmasked())
     }
 }
