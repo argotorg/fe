@@ -908,6 +908,30 @@ pub(super) fn declaration_judged<'db>(
             candidate_charge(db, Pattern::Overlap(implementor), origin_ingot).evidence,
         ));
     }
+    if let ItemKind::ImplTrait(implementation) = item
+        && !graph_unsafe_ingots(db, db.dependency_graph()).is_empty()
+    {
+        for (trait_hir, inherited_default, mut evidence) in
+            implementation.assoc_const_evaluability_entries(db)
+        {
+            if let Some(default_body) = inherited_default
+                && trait_hir.top_mod(db).ingot(db) == origin_ingot
+                && let Some(evaluation) =
+                    declaration_const_evaluations(db, ItemKind::Trait(trait_hir))
+                        .into_iter()
+                        .find(|evaluation| evaluation.body == default_body)
+            {
+                let judged = declaration_evaluation_evidence(db, evaluation);
+                evidence = evidence.without_authors(db, judged);
+            }
+            if !item_const_arg_evidence.is_empty() {
+                evidence = evidence.without_authors(db, item_const_arg_evidence);
+            }
+            if !evidence.is_empty() {
+                found.push((SemanticDiagnosticSpan::Item(item), evidence));
+            }
+        }
+    }
     // Each written type is judged where it is written.
     for (span, evidence) in declared_requirement_evidence(db, item, Members::All) {
         found.push((SemanticDiagnosticSpan::Written(span), evidence));

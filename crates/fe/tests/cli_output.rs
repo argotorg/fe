@@ -10284,6 +10284,95 @@ fn test_cli_check_reports_static_array_bounds_for_unsafe_block_index() {
     }
 }
 
+#[test]
+fn test_cli_check_judges_inherited_dependency_trait_assoc_const_default() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file(
+        "dep/fe.toml",
+        "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        "dep/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n\
+         pub trait T {\n\
+             const N: usize = peek()\n\
+         }\n",
+    );
+
+    let cases: &[(&str, &str, bool, bool)] = &[
+        (
+            "inherited_denied",
+            "pub struct S {}\nimpl dep::T for S {}\n",
+            false,
+            false,
+        ),
+        (
+            "inherited_allowed",
+            "pub struct S {}\nimpl dep::T for S {}\n",
+            true,
+            true,
+        ),
+        (
+            "overridden_safe",
+            "pub struct S {}\nimpl dep::T for S { const N: usize = 1 }\n",
+            false,
+            true,
+        ),
+        (
+            "local_concrete_default",
+            "pub trait LocalT {\n\
+                 const K: usize\n\
+                 const N: usize = if Self::K > 0 { dep::peek() } else { 1 }\n\
+             }\n\
+             pub struct S {}\n\
+             impl LocalT for S { const K: usize = 1 }\n",
+            false,
+            false,
+        ),
+    ];
+
+    for &(dir, src, granted, should_pass) in cases {
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\ndep = {{ path = \"../dep\"{allow} }}\n"
+            ),
+        );
+        write_file(&format!("{dir}/src/lib.fe"), src);
+        let (out, rc) =
+            run_fe_check_bounded_with_env(&root.join(dir), 60, &[("FE_TRUST_ORACLE", "1")])
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 60 s"));
+        assert!(
+            trust_oracle_packages(&out).is_empty(),
+            "{dir}: oracle should be silent:\n{out}"
+        );
+        if should_pass {
+            assert_eq!(rc, 0, "{dir}: expected success:\n{out}");
+            assert!(
+                !out.contains("error[16-0015]"),
+                "{dir}: unexpected trust error:\n{out}"
+            );
+        } else {
+            assert_ne!(rc, 0, "{dir}: expected trust denial:\n{out}");
+            assert!(
+                out.contains("error[16-0015]") && out.contains("`dep`"),
+                "{dir}: expected error[16-0015] naming `dep`:\n{out}"
+            );
+        }
+    }
+}
+
 /// The package `u` of the programs that follow: a constant function whose body
 /// has an `unsafe` block, and no grant.
 fn write_unsafe_peek_package(root: &Path) {

@@ -5,7 +5,7 @@
 //! logic from `core::semantic` is being migrated here to keep the main
 //! traversal surface free of diagnostic concerns.
 
-use crate::analysis::semantic::{Escape, EvidenceSink};
+use crate::analysis::semantic::{Escape, EvidenceSink, PackageEvidence};
 use common::{compilation::Target, ingot::IngotKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec1::SmallVec;
@@ -36,7 +36,7 @@ use crate::analysis::ty::ty_error::{
 };
 use crate::analysis::ty::ty_lower::generic_param_owner_assumptions;
 use crate::hir_def::{
-    Contract, Enum, EnumVariant, FieldParent, Func, FuncParamMode, GenericArg, GenericParam,
+    Body, Contract, Enum, EnumVariant, FieldParent, Func, FuncParamMode, GenericArg, GenericParam,
     GenericParamOwner, GenericParamView, IdentId, Impl, ImplTrait, ItemKind, ModeMarker, Partial,
     PathId, Struct, Trait, TypeAlias, TypeBound, VariantKind, WhereClauseOwner,
 };
@@ -1802,10 +1802,58 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Vec<TyDiagCollection<'db>> {
-        // The constants an impl takes by default are written where the trait
-        // declares them; what the check evaluates of them is not judged here.
-        let mut sink = EvidenceSink::escape(Escape::Unthreaded);
+        // `declaration_judged` evaluates and judges these same associated
+        // constants through `assoc_const_evaluability_entries`.
+        let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
         self.assoc_const_evaluability(db, &mut sink)
+    }
+
+    /// Evidence gathered by evaluating each associated constant of `self` with
+    /// the impl's concrete bindings (matching `diags_assoc_const_evaluability`),
+    /// paired with the trait and, when inherited, the trait's default body.
+    pub(crate) fn assoc_const_evaluability_entries(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<(Trait<'db>, Option<Body<'db>>, PackageEvidence<'db>)> {
+        use ty::assoc_const::AssocConstUse;
+        use ty::const_ty::const_ty_from_assoc_const_use;
+
+        if !matches!(self.origin(db), crate::span::HirOrigin::Raw(_)) {
+            return Vec::new();
+        }
+        let Some(implementor) = lower_impl_trait(db, self) else {
+            return Vec::new();
+        };
+        let trait_hir = implementor.trait_def(db);
+        let inst = implementor.trait_inst(db);
+        let scope = self.scope();
+        let assumptions = constraints_for(db, self.into());
+
+        let mut found = Vec::new();
+        for trait_const in trait_hir.assoc_consts(db) {
+            let Some(name) = trait_const.name(db) else {
+                continue;
+            };
+            let assoc = AssocConstUse::new(scope, assumptions, inst, name);
+            let Some(const_ty) = const_ty_from_assoc_const_use(db, assoc) else {
+                continue;
+            };
+            let declared_ty = trait_const
+                .ty_binder(db)
+                .map(|binder| binder.instantiate(db, inst.args(db)));
+            let mut sink = EvidenceSink::for_query();
+            let _ = const_ty.evaluate_into(db, &mut sink, declared_ty);
+            let evidence = sink.finish(db);
+            if !evidence.is_empty() {
+                let inherited_default = self
+                    .const_(db, name)
+                    .is_none()
+                    .then(|| trait_const.default_body(db))
+                    .flatten();
+                found.push((trait_hir, inherited_default, evidence));
+            }
+        }
+        found
     }
 
     fn assoc_const_evaluability(
