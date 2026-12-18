@@ -622,17 +622,86 @@ impl<'a> IngotHandler<'a> {
         self.validated_workspace_builtins
             .insert(resource.ingot_url.clone());
 
-        let mut members =
-            match crate::expand_workspace_members(&workspace, &resource.ingot_url, selection) {
-                Ok(members) => members,
-                Err(error) => {
-                    self.report_error(IngotInitDiagnostics::WorkspaceMembersError {
-                        workspace_url: resource.ingot_url.clone(),
-                        error,
-                    });
-                    return Vec::new();
+        let (mut members, all_member_urls) = match selection {
+            WorkspaceMemberSelection::All => {
+                match crate::expand_workspace_members(
+                    &workspace,
+                    &resource.ingot_url,
+                    WorkspaceMemberSelection::All,
+                ) {
+                    Ok(members) => {
+                        let urls: HashSet<Url> = members
+                            .iter()
+                            .filter(|member| member.url != resource.ingot_url)
+                            .map(|member| member.url.clone())
+                            .collect();
+                        (members, urls)
+                    }
+                    Err(error) => {
+                        self.db.dependency_graph().reconcile_workspace_member_roots(
+                            self.db,
+                            &resource.ingot_url,
+                            &HashSet::new(),
+                        );
+                        self.report_error(IngotInitDiagnostics::WorkspaceMembersError {
+                            workspace_url: resource.ingot_url.clone(),
+                            error,
+                        });
+                        return Vec::new();
+                    }
                 }
-            };
+            }
+            _ => {
+                let urls = match crate::expand_workspace_members(
+                    &workspace,
+                    &resource.ingot_url,
+                    WorkspaceMemberSelection::All,
+                ) {
+                    Ok(all_members) => all_members
+                        .into_iter()
+                        .filter(|member| member.url != resource.ingot_url)
+                        .map(|member| member.url)
+                        .collect(),
+                    Err(error) => {
+                        self.db.dependency_graph().reconcile_workspace_member_roots(
+                            self.db,
+                            &resource.ingot_url,
+                            &HashSet::new(),
+                        );
+                        self.report_error(IngotInitDiagnostics::WorkspaceMembersError {
+                            workspace_url: resource.ingot_url.clone(),
+                            error,
+                        });
+                        return Vec::new();
+                    }
+                };
+                let members = match crate::expand_workspace_members(
+                    &workspace,
+                    &resource.ingot_url,
+                    selection,
+                ) {
+                    Ok(members) => members,
+                    Err(error) => {
+                        self.db.dependency_graph().reconcile_workspace_member_roots(
+                            self.db,
+                            &resource.ingot_url,
+                            &urls,
+                        );
+                        self.report_error(IngotInitDiagnostics::WorkspaceMembersError {
+                            workspace_url: resource.ingot_url.clone(),
+                            error,
+                        });
+                        return Vec::new();
+                    }
+                };
+                (members, urls)
+            }
+        };
+        self.db.dependency_graph().reconcile_workspace_member_roots(
+            self.db,
+            &resource.ingot_url,
+            &all_member_urls,
+        );
 
         for member in &mut members {
             let explicit_name = member.name.clone();
@@ -1143,12 +1212,41 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
         } = resource;
 
         if let Some(workspace_root) = &workspace_root {
-            self.db.dependency_graph().register_workspace_member_root(
-                self.db,
-                workspace_root,
-                &ingot_url,
-            );
+            if workspace_root != &ingot_url {
+                self.db.dependency_graph().register_workspace_member_root(
+                    self.db,
+                    workspace_root,
+                    &ingot_url,
+                );
+            }
             self.revalidate_checked_workspace_builtins(workspace_root);
+        } else if let Some(previous_ws) = self
+            .db
+            .dependency_graph()
+            .workspace_root_for_member(self.db, &ingot_url)
+        {
+            let still_member = match self.config_at_url(&previous_ws) {
+                Ok(Config::Workspace(workspace_config)) => crate::expand_workspace_members(
+                    &workspace_config.workspace,
+                    &previous_ws,
+                    WorkspaceMemberSelection::All,
+                )
+                .is_ok_and(|all_members| all_members.iter().any(|m| m.url == ingot_url)),
+                _ => false,
+            };
+            if !still_member {
+                self.db
+                    .dependency_graph()
+                    .unregister_workspace_member_root(self.db, &ingot_url);
+                self.db
+                    .dependency_graph()
+                    .unregister_checked_workspace_builtin_member(
+                        self.db,
+                        Some(&previous_ws),
+                        None,
+                        &ingot_url,
+                    );
+            }
         }
 
         self.register_remote_mapping(&ingot_url, &origin);

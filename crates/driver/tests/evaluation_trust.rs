@@ -521,3 +521,96 @@ fn inferred_roots_follow_implicit_workspace_builtin_edges() {
         .collect();
     assert_eq!(denied_names, vec!["app_implicit", "std"]);
 }
+
+#[test]
+fn diagnostic_names_alias_and_voucher_through_implicit_workspace_std() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write(
+        &root.join("u/fe.toml"),
+        "[ingot]\nname = \"manifest_u\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root.join("u/src/lib.fe"),
+        "pub unsafe const fn raw() -> usize { 7 }\n\
+         pub const fn through() -> usize { unsafe { raw() } }\n\
+         pub const NAMED: usize = through()\n",
+    );
+    write(
+        &root.join("mid/fe.toml"),
+        "[ingot]\nname = \"manifest_mid\"\nversion = \"0.1.0\"\n\n[dependencies]\naliased_u = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write(&root.join("mid/src/lib.fe"), "pub fn m() {}\n");
+
+    let ws = root.join("ws");
+    write(
+        &ws.join("fe.toml"),
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/std\", \"ingots/app\"]\n",
+    );
+    write(
+        &ws.join("ingots/std/fe.toml"),
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n\n[dependencies]\naliased_mid = { path = \"../../../mid\" }\n",
+    );
+    write(&ws.join("ingots/std/src/lib.fe"), "pub fn s() {}\n");
+    write(
+        &ws.join("ingots/app/fe.toml"),
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n",
+    );
+    write(&ws.join("ingots/app/src/lib.fe"), "pub fn entry() {}\n");
+
+    let ws_url = Url::from_directory_path(&ws).unwrap();
+    let app_url = Url::from_directory_path(ws.join("ingots/app")).unwrap();
+    let leaf_url = Url::from_directory_path(root.join("u")).unwrap();
+    let mut db = DriverDataBase::default();
+    db.initialize_builtin_core();
+    db.initialize_builtin_std();
+    assert!(!init_workspace(&mut db, &ws_url));
+
+    let app_ingot = db
+        .workspace()
+        .containing_ingot(&db, app_url)
+        .expect("app ingot");
+    let leaf = db
+        .workspace()
+        .containing_ingot(&db, leaf_url)
+        .expect("leaf ingot");
+    let named = leaf
+        .all_modules(&db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_items(&db).iter().copied())
+        .find_map(|item| match item {
+            ItemKind::Const(const_) => Some(const_),
+            _ => None,
+        })
+        .expect("the leaf declares a constant");
+    let evaluated = eval_body_owner_const(&db, BodyOwner::Const(named), GenericSubst::none(&db));
+    assert!(!evaluated.evidence.is_empty());
+
+    let trust = EvaluationTrust::for_roots(&db, leaf.all_modules(&db)[0], &[app_ingot]);
+    let mut seen = FxHashSet::default();
+    let mut incomplete = FxHashSet::default();
+    let judgment = trust.judge_evidence(
+        &db,
+        evaluated.evidence,
+        SemanticDiagnosticSpan::Item(ItemKind::Const(named)),
+        &mut seen,
+        &mut incomplete,
+    );
+    assert!(judgment.incomplete.is_empty());
+    let diagnostics = judgment.into_diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    let complete = diagnostics[0].to_complete(&db);
+    assert!(
+        complete.message.contains("aliased_u") && !complete.message.contains("manifest_u"),
+        "expected dependency alias in diagnostic message, got: {}",
+        complete.message
+    );
+    assert!(
+        complete
+            .notes
+            .iter()
+            .any(|note| note.contains("`aliased_mid` allows `aliased_u`")),
+        "expected granting voucher alias in diagnostic notes, got: {:?}",
+        complete.notes
+    );
+}

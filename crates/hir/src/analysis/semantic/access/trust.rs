@@ -2965,7 +2965,7 @@ impl UntrustedUnsafeUse<'_> {
         {
             return alias.to_string();
         }
-        let reachable: HashSet<Url> = graph.dependency_urls(db, root).into_iter().collect();
+        let reachable = graph.reachable_ingots_for(db, root);
         let mut granting_aliases = Vec::new();
         let mut all_aliases = Vec::new();
         for (dependent, alias, allows) in graph.dependent_aliases(db, target) {
@@ -3002,7 +3002,7 @@ impl UntrustedUnsafeUse<'_> {
                 "to trust `{name}`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml"
             );
         }
-        let reachable: HashSet<Url> = graph.dependency_urls(db, root).into_iter().collect();
+        let reachable = graph.reachable_ingots_for(db, root);
         let trusted = graph.trusted_ingots_for(db, root);
         let mut allowing_aliases: FxHashMap<Url, String> = FxHashMap::default();
         for (dependent, alias, allows) in dependents {

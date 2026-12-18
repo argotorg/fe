@@ -292,6 +292,54 @@ impl DependencyGraph {
         self.set_workspace_root_by_member(db).to(roots);
     }
 
+    /// Removes `member_url` from `workspace_root_by_member` and clears any
+    /// expected workspace member metadata for it.
+    pub fn unregister_workspace_member_root(&self, db: &mut dyn InputDb, member_url: &Url) {
+        let mut roots = self.workspace_root_by_member(db).clone();
+        if roots.remove(member_url).is_some() {
+            self.set_workspace_root_by_member(db).to(roots);
+        }
+        let mut expected = self.expected_member_metadata(db).clone();
+        if expected.remove(member_url).is_some() {
+            self.set_expected_member_metadata(db).to(expected);
+        }
+    }
+
+    /// Removes stale reverse workspace-member mappings under `workspace_root`
+    /// for URLs not present in `retained_member_urls`, preserving legitimate
+    /// non-default and out-of-tree workspace members while revoking removed ones.
+    pub fn reconcile_workspace_member_roots(
+        &self,
+        db: &mut dyn InputDb,
+        workspace_root: &Url,
+        retained_member_urls: &HashSet<Url>,
+    ) {
+        let mut roots = self.workspace_root_by_member(db).clone();
+        let removed: Vec<Url> = roots
+            .iter()
+            .filter(|&(member_url, ws)| {
+                ws == workspace_root && !retained_member_urls.contains(member_url)
+            })
+            .map(|(member_url, _)| member_url.clone())
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        for member_url in &removed {
+            roots.remove(member_url);
+        }
+        self.set_workspace_root_by_member(db).to(roots);
+
+        let mut expected = self.expected_member_metadata(db).clone();
+        let mut expected_changed = false;
+        for member_url in &removed {
+            expected_changed |= expected.remove(member_url).is_some();
+        }
+        if expected_changed {
+            self.set_expected_member_metadata(db).to(expected);
+        }
+    }
+
     pub fn workspace_member_records(
         &self,
         db: &dyn InputDb,
@@ -548,7 +596,8 @@ impl DependencyGraph {
         let mut dependents: Vec<Url> = members
             .iter()
             .filter_map(|(candidate, candidate_ws)| {
-                if candidate_ws != &ws || candidate == url {
+                if candidate_ws != &ws || candidate == url || self.is_workspace_root(db, candidate)
+                {
                     return None;
                 }
                 let idx = node_map.get(candidate).copied();

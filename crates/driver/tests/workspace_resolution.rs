@@ -1608,3 +1608,105 @@ default-members = ["ingots/app_a", "ingots/app_b"]
     assert!(!app_b_trusted.contains(&std_url));
     assert!(!app_b_trusted.contains(&ext_url));
 }
+
+#[test]
+fn reinit_workspace_revokes_removed_member_membership_and_same_workspace_trust() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ws = root.join("ws");
+    let app = ws.join("ingots/app");
+    let sib = ws.join("ingots/sib");
+    let non_default = ws.join("ingots/non_default");
+
+    let initial_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/sib", "ingots/non_default"]
+default-members = ["ingots/app", "ingots/sib"]
+"#;
+    write_file(&ws.join("fe.toml"), initial_ws_toml);
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+sib = { path = "../sib" }
+non_default = { path = "../non_default" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+    write_file(
+        &sib.join("fe.toml"),
+        r#"
+[ingot]
+name = "sib"
+version = "0.1.0"
+"#,
+    );
+    write_file(&sib.join("src/lib.fe"), "pub fn sib() {}\n");
+    write_file(
+        &non_default.join("fe.toml"),
+        r#"
+[ingot]
+name = "non_default"
+version = "0.1.0"
+"#,
+    );
+    write_file(&non_default.join("src/lib.fe"), "pub fn nd() {}\n");
+
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+    let sib_url = Url::from_directory_path(sib.as_std_path()).unwrap();
+    let non_default_url = Url::from_directory_path(non_default.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &sib_url),
+        Some(ws_url.clone())
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &non_default_url),
+        Some(ws_url.clone())
+    );
+    let initial_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(initial_trusted.contains(&sib_url));
+    assert!(initial_trusted.contains(&non_default_url));
+
+    let removed_sib_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/non_default"]
+default-members = ["ingots/app"]
+"#;
+    write_file(&ws.join("fe.toml"), removed_sib_ws_toml);
+    db.workspace().update(
+        &mut db,
+        ws_url.join("fe.toml").unwrap(),
+        removed_sib_ws_toml.to_string(),
+    );
+
+    assert!(!init_workspace(&mut db, &ws_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &sib_url),
+        None,
+        "removed workspace member must not retain stale workspace membership"
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &non_default_url),
+        Some(ws_url.clone()),
+        "legitimate non-default member must keep its workspace membership"
+    );
+    let refreshed_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(!refreshed_trusted.contains(&sib_url));
+    assert!(refreshed_trusted.contains(&non_default_url));
+}
