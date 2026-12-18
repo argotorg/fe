@@ -4194,6 +4194,20 @@ fn native_stack_buffer_uses_zero_heap_allocations() {
 }
 
 #[test]
+fn native_pq_core_helpers_use_zero_heap_allocations() {
+    let temp = tempdir().unwrap();
+    for level in ["0", "1", "2"] {
+        let out = temp.path().join(format!("out-{level}"));
+        let result = run_balanced("pq_core_helpers.fe", &out, level, &[]);
+        assert_eq!(
+            String::from_utf8_lossy(&result.stderr),
+            "allocations=0 releases=0 resizes=0\n",
+            "O{level}"
+        );
+    }
+}
+
+#[test]
 fn native_multi_frame_backtraces_and_source_locations() {
     let temp = tempdir().unwrap();
     let source = temp.path().join("backtrace.fe");
