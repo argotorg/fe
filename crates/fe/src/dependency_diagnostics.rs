@@ -196,6 +196,9 @@ impl<'db> CompilationDiagnostics<'db> {
         top_mod: TopLevelMod<'db>,
         ingot_url: &Url,
     ) -> Self {
+        if hir::analysis::trust_oracle_enabled() {
+            hir::analysis::set_trust_oracle_recording(true);
+        }
         Self::finish(
             db,
             top_mod.ingot(db),
@@ -207,6 +210,9 @@ impl<'db> CompilationDiagnostics<'db> {
     }
 
     pub(crate) fn for_ingot(db: &'db DriverDataBase, ingot: Ingot<'db>) -> Self {
+        if hir::analysis::trust_oracle_enabled() {
+            hir::analysis::set_trust_oracle_recording(true);
+        }
         let ingot_url = ingot.base(db);
         Self::finish(
             db,
@@ -223,6 +229,9 @@ impl<'db> CompilationDiagnostics<'db> {
         ingot: Ingot<'db>,
         seen: &mut HashSet<Url>,
     ) -> Self {
+        if hir::analysis::trust_oracle_enabled() {
+            hir::analysis::set_trust_oracle_recording(true);
+        }
         let ingot_url = ingot.base(db);
         Self::finish(
             db,
@@ -267,10 +276,11 @@ impl<'db> CompilationDiagnostics<'db> {
         } else {
             None
         };
-        if oracle {
-            hir::analysis::set_trust_oracle_recording(false);
-        }
-        let dependencies = dependencies();
+        let dependencies = if oracle {
+            hir::analysis::without_trust_oracle_recording(dependencies)
+        } else {
+            dependencies()
+        };
         if !dependencies.is_empty() {
             return Self {
                 hir,

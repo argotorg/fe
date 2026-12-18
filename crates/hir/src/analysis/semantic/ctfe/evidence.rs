@@ -588,6 +588,22 @@ pub(crate) mod oracle {
         RECORDING.with(std::cell::Cell::get)
     }
 
+    pub(crate) fn without_recording<T>(f: impl FnOnce() -> T) -> T {
+        struct ResetRecording(bool);
+        impl Drop for ResetRecording {
+            fn drop(&mut self) {
+                RECORDING.with(|recording| recording.set(self.0));
+            }
+        }
+        let prev = RECORDING.with(|recording| {
+            let prev = recording.get();
+            recording.set(false);
+            prev
+        });
+        let _reset = ResetRecording(prev);
+        f()
+    }
+
     thread_local! {
         static PRODUCED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());
         static DENIED: RefCell<FxHashSet<String>> = RefCell::new(FxHashSet::default());

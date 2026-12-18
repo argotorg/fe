@@ -2716,6 +2716,11 @@ pub(crate) fn unsafe_entry_site<'db>(
 /// typing and written types evaluated, and the constants written in the
 /// declarations of the implementations it selects. The one list, so a route
 /// cannot record less than another.
+///
+/// Body-level implementation reliance and selected implementation declarations
+/// are charged at entry even when they only appear on untaken branches; this is
+/// the documented fail-closed over-refusal in `docs/language/accesses.md` so no
+/// desugared expression-level proof is skipped.
 pub(crate) fn entry_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,

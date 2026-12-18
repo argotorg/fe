@@ -7715,6 +7715,23 @@ fn run_fe_check_bounded_with_env(
     seconds: u64,
     env: &[(&str, &str)],
 ) -> Option<(String, i32)> {
+    run_fe_command_bounded_with_env(
+        &[
+            "--color",
+            "never",
+            "check",
+            dir.to_str().expect("utf-8 path"),
+        ],
+        seconds,
+        env,
+    )
+}
+
+fn run_fe_command_bounded_with_env(
+    args: &[&str],
+    seconds: u64,
+    env: &[(&str, &str)],
+) -> Option<(String, i32)> {
     use std::io::{Read, Seek, SeekFrom};
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -7725,18 +7742,13 @@ fn run_fe_check_bounded_with_env(
     let stderr_stdio = Stdio::from(stderr_file.try_clone().expect("clone stderr tempfile"));
 
     let mut child = Command::new(fe_binary())
-        .args([
-            "check",
-            "--color",
-            "never",
-            dir.to_str().expect("utf-8 path"),
-        ])
+        .args(args)
         .env("NO_COLOR", "1")
         .envs(env.iter().copied())
         .stdout(stdout_stdio)
         .stderr(stderr_stdio)
         .spawn()
-        .expect("spawn fe check");
+        .expect("spawn fe command");
     let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
         if let Some(status) = child.try_wait().expect("poll fe") {
@@ -10097,6 +10109,109 @@ fn test_cli_trust_oracle_replays_cached_evidence_across_workspace_members() {
         trust_oracle_packages(&out),
         std::collections::BTreeSet::from(["u".to_string()]),
         "oracle must report u for member_b even when member_a evaluated dep first:\n{out}"
+    );
+}
+
+#[test]
+fn test_cli_build_trust_oracle_scopes_workspace_members() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("t/fe.toml", "[ingot]\nname = \"t\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "t/src/lib.fe",
+        "pub trait HasX { const X: usize }\n\
+         pub trait Get { const V: usize }\n",
+    );
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "dep/fe.toml",
+        "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nt = { path = \"../t\" }\n\
+         u = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "dep/src/lib.fe",
+        "pub struct D {}\n\
+         impl t::HasX for D { const X: usize = u::peek() }\n",
+    );
+    write_file(
+        "ws/fe.toml",
+        "[workspace]\nmembers = [\"member_a\", \"member_b\"]\n",
+    );
+    write_file(
+        "ws/member_a/fe.toml",
+        "[ingot]\nname = \"member_a\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nt = { path = \"../../t\" }\n\
+         u = { path = \"../../u\", allow_unsafe = true }\n\
+         dep = { path = \"../../dep\" }\n",
+    );
+    write_file(
+        "ws/member_a/src/lib.fe",
+        "pub struct A<T> { pub t: T }\n\
+         impl<T: t::HasX> t::Get for A<T> { const V: usize = T::X }\n\
+         pub fn a() -> usize { <A<dep::D> as t::Get>::V }\n",
+    );
+    write_file(
+        "ws/member_b/fe.toml",
+        "[ingot]\nname = \"member_b\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nt = { path = \"../../t\" }\n\
+         u = { path = \"../../u\" }\n\
+         dep = { path = \"../../dep\" }\n",
+    );
+    write_file(
+        "ws/member_b/src/lib.fe",
+        "pub struct B<T> { pub t: T }\n\
+         impl<T: t::HasX> t::Get for B<T> { const V: usize = T::X }\n\
+         pub fn b() -> usize { <B<dep::D> as t::Get>::V }\n",
+    );
+
+    let ws = root.join("ws");
+    let out_dir = root.join("out");
+    let build_args = [
+        "--color",
+        "never",
+        "build",
+        "--out-dir",
+        out_dir.to_str().expect("utf-8 out path"),
+        ws.to_str().expect("utf-8 ws path"),
+    ];
+    let (out, rc) = run_fe_command_bounded_with_env(&build_args, 90, &[("FE_TRUST_ORACLE", "1")])
+        .expect("finishes");
+    assert_ne!(rc, 0, "member_b build must refuse untrusted u:\n{out}");
+    assert!(
+        trust_oracle_packages(&out).is_empty(),
+        "nothing is unjudged when member_b judges u during build:\n{out}"
+    );
+
+    let (out, rc) = run_fe_command_bounded_with_env(
+        &build_args,
+        90,
+        &[
+            ("FE_TRUST_ORACLE", "1"),
+            ("FE_TRUST_ORACLE_SELFTEST", "hide-use-denials"),
+        ],
+    )
+    .expect("finishes");
+    assert_ne!(
+        rc, 0,
+        "build verdict does not change under selftest:\n{out}"
+    );
+    assert_eq!(
+        trust_oracle_packages(&out),
+        std::collections::BTreeSet::from(["u".to_string()]),
+        "oracle must report u for member_b during multi-member workspace build:\n{out}"
     );
 }
 

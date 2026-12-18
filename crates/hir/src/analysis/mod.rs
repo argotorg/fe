@@ -77,6 +77,12 @@ pub fn set_trust_oracle_recording(on: bool) {
     semantic::ctfe::oracle::set_recording(on);
 }
 
+/// Runs `f` with trust-oracle recording paused, restoring the previous
+/// recording state afterwards without clearing the current root's records.
+pub fn without_trust_oracle_recording<T>(f: impl FnOnce() -> T) -> T {
+    semantic::ctfe::oracle::without_recording(f)
+}
+
 /// Compares recorded oracle evidence against denials collected across all
 /// checked modules of `top_mod`'s package.
 pub fn report_trust_oracle_unjudged<'db>(
