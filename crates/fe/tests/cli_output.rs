@@ -8998,24 +8998,40 @@ fn test_cli_check_scopes_trust_coverage_to_reachable_workspace_member_dependenci
          pub const fn peek() -> usize { unsafe { raw() } }\n",
     );
     write_file(
-        "ws/fe.toml",
-        "[workspace]\nmembers = [\"member_self_contained\", \"member_sibling\"]\n",
+        "safe_dep/fe.toml",
+        "[ingot]\nname = \"safe_dep\"\nversion = \"0.1.0\"\n",
     );
+    write_file("safe_dep/src/lib.fe", "pub fn helper() -> usize { 1 }\n");
+    write_file(
+        "ws/fe.toml",
+        "[workspace]\nmembers = [\"member_self_contained\", \"member_safe_dep\", \"member_sibling\"]\n",
+    );
+    let perm_body = |extra_dep_call: &str| {
+        format!(
+            "pub struct Phantom<X> {{}}\n\
+             pub struct P0 {{}}\npub struct P1 {{}}\npub struct P2 {{}}\npub struct P3 {{}}\n\
+             pub struct P4 {{}}\npub struct P5 {{}}\npub struct P6 {{}}\npub struct P7 {{}}\n\
+             pub struct P8 {{}}\npub struct P9 {{}}\npub struct P10 {{}}\n\
+             pub struct Perm<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> {{\n\
+                 pub rot: *Perm<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T0>,\n\
+                 pub swap: *Perm<T1, T0, T2, T3, T4, T5, T6, T7, T8, T9, T10>,\n\
+             }}\n\
+             pub fn f(_ p: Phantom<Perm<P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10>>) -> usize {{ {extra_dep_call} }}\n"
+        )
+    };
     write_file(
         "ws/member_self_contained/fe.toml",
         "[ingot]\nname = \"member_self_contained\"\nversion = \"0.1.0\"\n",
     );
+    write_file("ws/member_self_contained/src/lib.fe", &perm_body("1"));
     write_file(
-        "ws/member_self_contained/src/lib.fe",
-        "pub struct Phantom<X> {}\n\
-         pub struct P0 {}\npub struct P1 {}\npub struct P2 {}\npub struct P3 {}\n\
-         pub struct P4 {}\npub struct P5 {}\npub struct P6 {}\npub struct P7 {}\n\
-         pub struct P8 {}\npub struct P9 {}\npub struct P10 {}\n\
-         pub struct Perm<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> {\n\
-             pub rot: *Perm<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T0>,\n\
-             pub swap: *Perm<T1, T0, T2, T3, T4, T5, T6, T7, T8, T9, T10>,\n\
-         }\n\
-         pub fn f(_ p: Phantom<Perm<P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10>>) -> usize { 1 }\n",
+        "ws/member_safe_dep/fe.toml",
+        "[ingot]\nname = \"member_safe_dep\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nsafe_dep = { path = \"../../safe_dep\" }\n",
+    );
+    write_file(
+        "ws/member_safe_dep/src/lib.fe",
+        &perm_body("safe_dep::helper()"),
     );
     write_file(
         "ws/member_sibling/fe.toml",
@@ -9033,6 +9049,12 @@ fn test_cli_check_scopes_trust_coverage_to_reachable_workspace_member_dependenci
     assert_eq!(
         standalone_rc, 0,
         "standalone check should succeed:\n{standalone_out}"
+    );
+    let (safe_dep_out, safe_dep_rc) = run_fe_check_bounded(&root.join("ws/member_safe_dep"), 30)
+        .expect("safe_dep member check did not finish within 30 s");
+    assert_eq!(
+        safe_dep_rc, 0,
+        "member with ordinary safe dependency should succeed:\n{safe_dep_out}"
     );
 
     let (ws_out, ws_rc) =
@@ -9068,20 +9090,29 @@ fn test_cli_check_deeply_nested_finite_wrapper_is_not_pinned_or_truncated() {
     );
     let mut app_src = String::from(
         "pub struct Wrap<T> { pub inner: T }\n\
-         pub type W0 = u8\n",
+         pub struct Ring<T> { pub next: *Ring<T>, pub item: T }\n\
+         pub type W0 = u8\n\
+         pub type R0 = u8\n",
     );
     for i in 1..=70 {
         app_src.push_str(&format!("pub type W{i} = Wrap<W{}>\n", i - 1));
+        app_src.push_str(&format!("pub type R{i} = Ring<R{}>\n", i - 1));
     }
-    app_src.push_str("pub fn f(_ w: W70) -> usize { 1 }\n");
+    app_src.push_str(
+        "pub fn f(_ w: W70) -> usize { 1 }\n\
+         pub fn g(_ r: R70) -> usize { 1 }\n",
+    );
     write_file("app/src/lib.fe", &app_src);
 
     let (out, rc) =
         run_fe_check_bounded(&root.join("app"), 30).expect("app check did not finish in 30 s");
-    assert_eq!(rc, 0, "70 nested Wrap<T> layers should pass:\n{out}");
+    assert_eq!(
+        rc, 0,
+        "70 nested Wrap<T> and Ring<T> layers should pass:\n{out}"
+    );
     assert!(
         !out.contains("error[16-0019]") && !out.contains("state-only"),
-        "70 nested Wrap<T> layers must not be rejected or truncated:\n{out}"
+        "70 nested Wrap<T> and Ring<T> layers must not be rejected or truncated:\n{out}"
     );
 }
 
@@ -9800,9 +9831,34 @@ fn test_cli_trust_oracle_prints_exactly_the_listed_packages() {
     );
     let mut mismatches = Vec::new();
     for name in &names {
-        let (out, _) =
+        let (out, rc) =
             run_fe_check_bounded_with_env(&fixtures.join(name), 120, &[("FE_TRUST_ORACLE", "1")])
                 .unwrap_or_else(|| panic!("{name}: checking did not finish within 120 s"));
+        let expected_non_trust_error = match name.as_str() {
+            "unsafe_trust_evidence_recursion" => Some("error[3-0037]"),
+            "unsafe_trust_named_std_extern"
+            | "unsafe_trust_named_std_extern_root"
+            | "unsafe_trust_named_std_extern_trusted" => Some("error[8-0097]"),
+            _ => None,
+        };
+        let has_abnormal_output =
+            out.contains("panicked at") || out.contains("internal compiler error");
+        let valid_status = match rc {
+            0 => expected_non_trust_error.is_none() && !has_abnormal_output,
+            1 => {
+                let expected_code = expected_non_trust_error.unwrap_or("error[16-0015]");
+                !has_abnormal_output
+                    && out.contains(expected_code)
+                    && !out
+                        .lines()
+                        .any(|line| line.contains("error[") && !line.contains(expected_code))
+            }
+            _ => false,
+        };
+        if !valid_status {
+            mismatches.push(format!("{name}: unexpected exit {rc}:\n{out}"));
+            continue;
+        }
         let printed = trust_oracle_packages(&out);
         let listed = expected.get(name).cloned().unwrap_or_default();
         if printed != listed {

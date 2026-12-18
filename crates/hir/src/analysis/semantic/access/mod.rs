@@ -496,7 +496,7 @@ fn collect_semantic_access_with_blocked<'db>(
     let trust = UnsafeTrust::for_root(db, top_mod).filter(|trust| {
         // Keep the oracle's evidence production and recording path intact.
         // Only this diagnostic walk can omit evidence for an all-trusted root.
-        crate::analysis::semantic::ctfe::oracle::enabled() || !trust.covers_dependency_graph(db)
+        crate::analysis::semantic::ctfe::oracle::enabled() || !trust.covers_reachable_unsafe(db)
     });
     let mut seen = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
@@ -1187,7 +1187,7 @@ impl<'db> EvaluationTrust<'db> {
             let mut local = seen.clone();
             denied.extend(trust.judge_evidence(db, evidence, requesting.clone(), &mut local));
             reported.extend(local.into_iter().filter(|key| !seen.contains(key)));
-            if check_incomplete && !trust.covers_dependency_graph(db) {
+            if check_incomplete && !trust.covers_reachable_unsafe(db) {
                 incomplete_checks.push(IncompleteTrustCheck {
                     root: trust.root(),
                     call: requesting.clone(),

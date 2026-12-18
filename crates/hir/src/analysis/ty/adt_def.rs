@@ -131,7 +131,7 @@ fn ty_pin_cycle_fn<'db>(
 #[derive(Default)]
 struct CycleBudgetState<'db> {
     active_budgets: FxHashMap<AdtDef<'db>, usize>,
-    ancestor_depths: FxHashMap<AdtDef<'db>, usize>,
+    cyclic_depth: usize,
     projection_depth: usize,
     total_recursive_expansions: usize,
 }
@@ -142,7 +142,7 @@ struct CycleBudgetState<'db> {
 pub(crate) fn ty_pinned_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
     let mut seen = FxHashSet::default();
     let mut cycles = CycleBudgetState::default();
-    walk_pinned_part(db, ty, None, &mut seen, &mut cycles, false)
+    walk_pinned_part(db, ty, None, &mut seen, &mut cycles, false, false)
 }
 
 fn walk_pinned_part<'db>(
@@ -151,6 +151,7 @@ fn walk_pinned_part<'db>(
     growing: Option<&GrowingCycles<'db>>,
     seen: &mut FxHashSet<TyId<'db>>,
     cycles: &mut CycleBudgetState<'db>,
+    via_cyclic_field: bool,
     via_projection: bool,
 ) -> Option<TyId<'db>> {
     const MAX_CYCLIC_ADT_EXPANSIONS: usize = 64;
@@ -181,17 +182,13 @@ fn walk_pinned_part<'db>(
                 return None;
             }
             let scc = g.cyclic_scc.get(adt).copied();
-            let scc_depth = scc
-                .and_then(|s| cycles.ancestor_depths.get(&s).copied())
-                .unwrap_or(0);
             let active = scc
                 .and_then(|s| cycles.active_budgets.get(&s).copied())
                 .unwrap_or(0);
-            let is_recursive = scc.is_some() || via_projection;
-            if (via_projection && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
-                || (scc.is_some()
-                    && (scc_depth >= MAX_RECURSIVE_ADT_DEPTH
-                        || active >= MAX_CYCLIC_ADT_EXPANSIONS))
+            let is_recursive = scc.is_some() || via_projection || via_cyclic_field;
+            if (via_cyclic_field && cycles.cyclic_depth >= MAX_RECURSIVE_ADT_DEPTH)
+                || (via_projection && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
+                || (scc.is_some() && active >= MAX_CYCLIC_ADT_EXPANSIONS)
                 || (is_recursive
                     && cycles.total_recursive_expansions >= MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS)
             {
@@ -199,6 +196,9 @@ fn walk_pinned_part<'db>(
             }
             if is_recursive {
                 cycles.total_recursive_expansions += 1;
+            }
+            if via_cyclic_field {
+                cycles.cyclic_depth += 1;
             }
             if via_projection {
                 cycles.projection_depth += 1;
@@ -209,69 +209,91 @@ fn walk_pinned_part<'db>(
                     started_budget = true;
                 }
                 cycles.active_budgets.insert(scc, active + 1);
-                cycles.ancestor_depths.insert(scc, scc_depth + 1);
             }
+            // Expand non-cyclic fields before cyclic fields so finite nested
+            // instances unwind without sharing recursive depth with cyclic edges.
             // A field of an associated type holds the type it names.
-            let result = adt
-                .fields(db)
-                .iter()
-                .enumerate()
-                .find_map(|(variant_idx, variant)| {
-                    (0..variant.num_types()).find_map(|field_idx| {
-                        let member = AdtCycleMember {
-                            adt: *adt,
-                            field_idx: variant_idx,
-                            ty_idx: field_idx,
-                        };
-                        let suspend_scc = scc.filter(|_| !g.cyclic_fields.contains(&member));
-                        let suspended = suspend_scc.and_then(|s| cycles.active_budgets.remove(&s));
-                        let raw_field_ty = variant.ty(db, field_idx).instantiate(db, args);
-                        let field_ty = normalize_ty(
-                            db,
-                            raw_field_ty,
-                            adt.scope(db),
-                            PredicateListId::empty_list(db),
-                        );
-                        let field_via_projection = field_ty != raw_field_ty;
-                        let found = walk_pinned_part(
-                            db,
-                            field_ty,
-                            Some(g),
-                            seen,
-                            cycles,
-                            field_via_projection,
-                        );
-                        if let (Some(s), Some(prev)) = (suspend_scc, suspended) {
-                            cycles.active_budgets.insert(s, prev);
-                        }
-                        found
+            let result = [false, true].into_iter().find_map(|cyclic_pass| {
+                adt.fields(db)
+                    .iter()
+                    .enumerate()
+                    .find_map(|(variant_idx, variant)| {
+                        (0..variant.num_types()).find_map(|field_idx| {
+                            let member = AdtCycleMember {
+                                adt: *adt,
+                                field_idx: variant_idx,
+                                ty_idx: field_idx,
+                            };
+                            let is_cyclic_field = g.cyclic_fields.contains(&member);
+                            if is_cyclic_field != cyclic_pass {
+                                return None;
+                            }
+                            let suspend_scc = scc.filter(|_| !is_cyclic_field);
+                            let suspended =
+                                suspend_scc.and_then(|s| cycles.active_budgets.remove(&s));
+                            let raw_field_ty = variant.ty(db, field_idx).instantiate(db, args);
+                            let field_ty = normalize_ty(
+                                db,
+                                raw_field_ty,
+                                adt.scope(db),
+                                PredicateListId::empty_list(db),
+                            );
+                            let field_via_projection = field_ty != raw_field_ty;
+                            let found = walk_pinned_part(
+                                db,
+                                field_ty,
+                                Some(g),
+                                seen,
+                                cycles,
+                                is_cyclic_field,
+                                field_via_projection,
+                            );
+                            if let (Some(s), Some(prev)) = (suspend_scc, suspended) {
+                                cycles.active_budgets.insert(s, prev);
+                            }
+                            found
+                        })
                     })
-                });
+            });
+            if via_cyclic_field {
+                cycles.cyclic_depth -= 1;
+            }
             if via_projection {
                 cycles.projection_depth -= 1;
             }
-            if let Some(scc) = scc {
-                if started_budget {
-                    cycles.active_budgets.remove(&scc);
-                }
-                match cycles.ancestor_depths.get_mut(&scc) {
-                    Some(depth) if *depth > 1 => *depth -= 1,
-                    _ => {
-                        cycles.ancestor_depths.remove(&scc);
-                    }
-                }
+            if let Some(scc) = scc
+                && started_budget
+            {
+                cycles.active_budgets.remove(&scc);
             }
             result
         }
-        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array)) => ty
-            .generic_args(db)
-            .iter()
-            .find_map(|elem| walk_pinned_part(db, *elem, growing, seen, cycles, via_projection)),
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array)) => {
+            ty.generic_args(db).iter().find_map(|elem| {
+                walk_pinned_part(
+                    db,
+                    *elem,
+                    growing,
+                    seen,
+                    cycles,
+                    via_cyclic_field,
+                    via_projection,
+                )
+            })
+        }
         // A memory pointer's target lies in memory, where a pinned type never
         // does; a state pointer is a handle to a place in state.
         TyData::TyBase(TyBase::Prim(PrimTy::Ptr(
             AddressSpace::Memory | AddressSpace::Calldata | AddressSpace::Code,
-        ))) => walk_pinned_part(db, ty.as_ptr(db)?.0, growing, seen, cycles, via_projection),
+        ))) => walk_pinned_part(
+            db,
+            ty.as_ptr(db)?.0,
+            growing,
+            seen,
+            cycles,
+            via_cyclic_field,
+            via_projection,
+        ),
         _ => None,
     }
 }
@@ -731,6 +753,7 @@ mod tests {
         src.push_str(
             "}\n\
              pub struct Wrap<T> { pub inner: T }\n\
+             pub struct SimpleRing<T> { pub next: *SimpleRing<T>, pub item: T }\n\
              pub struct BadWrap<const N: usize> { pub next: Wrap<*BadWrap<{ N + 1 }>> }\n\
              pub struct Sneaky<T, const N: usize> { pub next: *Sneaky<*Sneaky<u8, { N + 1 }>, 0>, pub item: T }\n\
              pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n\
@@ -752,11 +775,31 @@ mod tests {
              pub type ZeroPerm = Perm<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10>\n\
              pub type ZeroProjWrap = ProjWrap<Counter<0>>\n\
              pub type Wrap0 = u8\n\
-             pub type PinWrap0 = PinTy\n",
+             pub type PinWrap0 = PinTy\n\
+             pub type SimpleRing0 = u8\n\
+             pub type PinSimpleRing0 = PinTy\n\
+             pub type ModRing0 = u8\n\
+             pub type PinModRing0 = PinTy\n",
         );
         for i in 1..=70 {
             src.push_str(&format!("pub type Wrap{i} = Wrap<Wrap{}>\n", i - 1));
             src.push_str(&format!("pub type PinWrap{i} = Wrap<PinWrap{}>\n", i - 1));
+            src.push_str(&format!(
+                "pub type SimpleRing{i} = SimpleRing<SimpleRing{}>\n",
+                i - 1
+            ));
+            src.push_str(&format!(
+                "pub type PinSimpleRing{i} = SimpleRing<PinSimpleRing{}>\n",
+                i - 1
+            ));
+            src.push_str(&format!(
+                "pub type ModRing{i} = Ring<ModRing{}, 0>\n",
+                i - 1
+            ));
+            src.push_str(&format!(
+                "pub type PinModRing{i} = Ring<PinModRing{}, 0>\n",
+                i - 1
+            ));
         }
         let file = db.new_stand_alone("pinned_siblings.fe".into(), &src);
         let (module, _) = db.top_mod(file);
@@ -796,6 +839,22 @@ mod tests {
         assert!(
             alias_ty("PinWrap70").pinned_part(&db).is_some(),
             "70 nested finite Wrap layers around PinTy must remain pinned"
+        );
+        assert!(
+            alias_ty("SimpleRing70").pinned_part(&db).is_none(),
+            "70 nested finite SimpleRing layers must remain unpinned"
+        );
+        assert!(
+            alias_ty("PinSimpleRing70").pinned_part(&db).is_some(),
+            "70 nested finite SimpleRing layers around PinTy must remain pinned"
+        );
+        assert!(
+            alias_ty("ModRing70").pinned_part(&db).is_none(),
+            "70 nested finite Ring layers must remain unpinned"
+        );
+        assert!(
+            alias_ty("PinModRing70").pinned_part(&db).is_some(),
+            "70 nested finite Ring layers around PinTy must remain pinned"
         );
         for bounded in [
             "ZeroPtr",

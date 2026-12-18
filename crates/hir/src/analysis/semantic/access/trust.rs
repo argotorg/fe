@@ -125,13 +125,22 @@ impl<'db> UnsafeTrust<'db> {
         self.root
     }
 
-    /// When every package reachable from this root is allowed, no author the
-    /// root can reach can produce a denial.
-    pub(super) fn covers_dependency_graph(&self, db: &'db dyn HirAnalysisDb) -> bool {
-        db.dependency_graph()
+    /// When every package reachable from this root that contains unsafe code is
+    /// allowed, no author the root can reach can produce a denial.
+    pub(super) fn covers_reachable_unsafe(&self, db: &'db dyn HirAnalysisDb) -> bool {
+        let graph = db.dependency_graph();
+        let unsafe_ingots = graph_unsafe_ingots(db, graph);
+        let workspace = db.workspace();
+        graph
             .reachable_ingots_for(db, self.root.base(db))
             .iter()
-            .all(|url| is_embedded_builtin(url) || self.trusted.contains(url))
+            .all(|url| {
+                is_embedded_builtin(url)
+                    || self.trusted.contains(url)
+                    || workspace
+                        .containing_ingot(db, url.clone())
+                        .is_some_and(|ingot| !unsafe_ingots.contains(&ingot))
+            })
     }
 
     /// The unsafe code that `evidence` names, which this trust does not
@@ -177,7 +186,7 @@ impl<'db> UnsafeTrust<'db> {
             .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>)
             .collect();
         if evidence.incomplete_charge(db)
-            && !self.covers_dependency_graph(db)
+            && !self.covers_reachable_unsafe(db)
             && incomplete.insert(requesting.clone())
         {
             diagnostics.push(Box::new(IncompleteTrustCheck {
@@ -2302,7 +2311,7 @@ pub(super) fn collect_concrete_adts<'db>(
     #[derive(Default)]
     struct CycleBudgetState<'db> {
         active_budgets: FxHashMap<AdtDef<'db>, usize>,
-        ancestor_depths: FxHashMap<AdtDef<'db>, usize>,
+        cyclic_depth: usize,
         projection_depth: usize,
         total_recursive_expansions: usize,
     }
@@ -2311,23 +2320,21 @@ pub(super) fn collect_concrete_adts<'db>(
         fn exit_adt(
             &mut self,
             scc: Option<AdtDef<'db>>,
+            via_cyclic_field: bool,
             via_projection: bool,
             started_budget: bool,
             restored_budget: Option<(AdtDef<'db>, usize)>,
         ) {
+            if via_cyclic_field {
+                self.cyclic_depth -= 1;
+            }
             if via_projection {
                 self.projection_depth -= 1;
             }
-            if let Some(scc) = scc {
-                if started_budget {
-                    self.active_budgets.remove(&scc);
-                }
-                match self.ancestor_depths.get_mut(&scc) {
-                    Some(depth) if *depth > 1 => *depth -= 1,
-                    _ => {
-                        self.ancestor_depths.remove(&scc);
-                    }
-                }
+            if let Some(scc) = scc
+                && started_budget
+            {
+                self.active_budgets.remove(&scc);
             }
             if let Some((s, prev)) = restored_budget {
                 self.active_budgets.insert(s, prev);
@@ -2361,10 +2368,12 @@ pub(super) fn collect_concrete_adts<'db>(
             adt: AdtDef<'db>,
             ty: TyId<'db>,
             suspend_scc: Option<AdtDef<'db>>,
+            via_cyclic_field: bool,
             via_projection: bool,
         },
         Leave {
             scc: Option<AdtDef<'db>>,
+            via_cyclic_field: bool,
             via_projection: bool,
             started_budget: bool,
             restored_budget: Option<(AdtDef<'db>, usize)>,
@@ -2381,6 +2390,7 @@ pub(super) fn collect_concrete_adts<'db>(
             adt,
             ty,
             suspend_scc: None,
+            via_cyclic_field: false,
             via_projection: false,
         })
         .collect();
@@ -2390,18 +2400,26 @@ pub(super) fn collect_concrete_adts<'db>(
             adt,
             ty,
             suspend_scc,
+            via_cyclic_field,
             via_projection,
         } = step
         else {
             ancestors.pop();
             if let Step::Leave {
                 scc,
+                via_cyclic_field,
                 via_projection,
                 started_budget,
                 restored_budget,
             } = step
             {
-                cycles.exit_adt(scc, via_projection, started_budget, restored_budget);
+                cycles.exit_adt(
+                    scc,
+                    via_cyclic_field,
+                    via_projection,
+                    started_budget,
+                    restored_budget,
+                );
             }
             continue;
         };
@@ -2415,26 +2433,26 @@ pub(super) fn collect_concrete_adts<'db>(
         let restored_budget =
             suspend_scc.and_then(|s| cycles.active_budgets.remove(&s).map(|prev| (s, prev)));
         let scc = growth.cyclic_scc.get(&adt).copied();
-        let scc_depth = scc
-            .and_then(|s| cycles.ancestor_depths.get(&s).copied())
-            .unwrap_or(0);
         let active = scc
             .and_then(|s| cycles.active_budgets.get(&s).copied())
             .unwrap_or(0);
-        let is_recursive = scc.is_some() || via_projection;
-        if (via_projection && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
-            || (scc.is_some()
-                && (scc_depth >= MAX_RECURSIVE_ADT_DEPTH || active >= MAX_CYCLIC_ADT_EXPANSIONS))
+        let is_recursive = scc.is_some() || via_projection || via_cyclic_field;
+        if (via_cyclic_field && cycles.cyclic_depth >= MAX_RECURSIVE_ADT_DEPTH)
+            || (via_projection && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
+            || (scc.is_some() && active >= MAX_CYCLIC_ADT_EXPANSIONS)
             || (is_recursive
                 && cycles.total_recursive_expansions >= MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS)
         {
-            cycles.exit_adt(None, false, false, restored_budget);
+            cycles.exit_adt(None, false, false, false, restored_budget);
             truncated = true;
             continue;
         }
         found.push((adt, ty));
         if is_recursive {
             cycles.total_recursive_expansions += 1;
+        }
+        if via_cyclic_field {
+            cycles.cyclic_depth += 1;
         }
         if via_projection {
             cycles.projection_depth += 1;
@@ -2445,13 +2463,13 @@ pub(super) fn collect_concrete_adts<'db>(
                 started_budget = true;
             }
             cycles.active_budgets.insert(scc, active + 1);
-            cycles.ancestor_depths.insert(scc, scc_depth + 1);
         }
         let args = ty.generic_args(db);
         let mut next_children = Vec::new();
-        // Expand non-growing fields before growing fields so finite
-        // parameter-permutation paths are never cut off by a growing sibling.
-        for growing_pass in [false, true] {
+        // Expand non-cyclic fields before cyclic non-growing fields, and
+        // growing fields last, so finite nested instances and parameter
+        // permutations are never cut off by a cyclic or growing sibling.
+        for (cyclic_pass, growing_pass) in [(false, false), (true, false), (true, true)] {
             for (variant_idx, variant) in adt.fields(db).iter().enumerate() {
                 for field_idx in 0..variant.num_types() {
                     let member = AdtCycleMember {
@@ -2460,10 +2478,12 @@ pub(super) fn collect_concrete_adts<'db>(
                         ty_idx: field_idx,
                     };
                     let is_growing_field = growth.growing_fields.contains(&member);
-                    if is_growing_field != growing_pass {
+                    let is_cyclic_field =
+                        growth.cyclic_fields.contains(&member) || is_growing_field;
+                    if is_cyclic_field != cyclic_pass || is_growing_field != growing_pass {
                         continue;
                     }
-                    let child_suspend = scc.filter(|_| !growth.cyclic_fields.contains(&member));
+                    let child_suspend = scc.filter(|_| !is_cyclic_field);
                     let mut collector = AdtCollector {
                         db,
                         include_abstract,
@@ -2493,6 +2513,7 @@ pub(super) fn collect_concrete_adts<'db>(
                             field_adt,
                             field_ty,
                             child_suspend,
+                            is_cyclic_field,
                             child_via_projection,
                         ));
                     }
@@ -2503,22 +2524,35 @@ pub(super) fn collect_concrete_adts<'db>(
             ancestors.push(adt);
             stack.push(Step::Leave {
                 scc,
+                via_cyclic_field,
                 via_projection,
                 started_budget,
                 restored_budget,
             });
-            for (field_adt, field_ty, child_suspend, child_via_projection) in
-                next_children.into_iter().rev()
+            for (
+                field_adt,
+                field_ty,
+                child_suspend,
+                child_via_cyclic_field,
+                child_via_projection,
+            ) in next_children.into_iter().rev()
             {
                 stack.push(Step::Enter {
                     adt: field_adt,
                     ty: field_ty,
                     suspend_scc: child_suspend,
+                    via_cyclic_field: child_via_cyclic_field,
                     via_projection: child_via_projection,
                 });
             }
         } else {
-            cycles.exit_adt(scc, via_projection, started_budget, restored_budget);
+            cycles.exit_adt(
+                scc,
+                via_cyclic_field,
+                via_projection,
+                started_budget,
+                restored_budget,
+            );
         }
     }
     truncated
