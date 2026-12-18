@@ -629,6 +629,15 @@ impl<'a> IngotHandler<'a> {
         self.db
             .dependency_graph()
             .ensure_workspace_root(self.db, &resource.ingot_url);
+        if self
+            .db
+            .dependency_graph()
+            .is_checked_workspace(self.db, &resource.ingot_url)
+        {
+            self.db
+                .dependency_graph()
+                .clear_workspace_builtin_members(self.db, &resource.ingot_url);
+        }
 
         for member in &mut members {
             let explicit_name = member.name.clone();
@@ -869,7 +878,8 @@ impl<'a> IngotHandler<'a> {
         workspace_root: &Url,
         ingot_url: &Url,
         name: &SmolStr,
-        version: Option<&common::ingot::Version>,
+        declared_version: Option<&common::ingot::Version>,
+        effective_version: Option<&common::ingot::Version>,
     ) -> Option<WorkspaceMemberRecord> {
         if !matches!(name.as_str(), "core" | "std") {
             return None;
@@ -914,11 +924,11 @@ impl<'a> IngotHandler<'a> {
                 return None;
             }
             if let Some(expected_version) = record.version.as_ref() {
-                if version != Some(expected_version) {
+                if declared_version != Some(expected_version) {
                     return None;
                 }
             } else {
-                record.version = version.cloned();
+                record.version = effective_version.cloned();
             }
             Some(record)
         })
@@ -1125,6 +1135,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                     });
                 }
             }
+            self.db
+                .dependency_graph()
+                .unregister_checked_workspace_builtin_member(self.db, &ingot_url);
             self.ingot_urls
                 .insert(descriptor.clone(), ingot_url.clone());
             return Ok(GraphNodeOutcome {
@@ -1141,6 +1154,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                     error: "Remote ingot is missing fe.toml".into(),
                 });
             }
+            self.db
+                .dependency_graph()
+                .unregister_checked_workspace_builtin_member(self.db, &ingot_url);
             self.ingot_urls
                 .insert(descriptor.clone(), ingot_url.clone());
             return Ok(GraphNodeOutcome {
@@ -1174,6 +1190,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                         });
                     }
                 }
+                self.db
+                    .dependency_graph()
+                    .unregister_checked_workspace_builtin_member(self.db, &ingot_url);
                 self.ingot_urls
                     .insert(descriptor.clone(), ingot_url.clone());
                 return Ok(GraphNodeOutcome {
@@ -1222,6 +1241,7 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
         };
 
         let mut diagnostics = config.diagnostics.clone();
+        let raw_version = config.metadata.version.clone();
 
         if config.metadata.version.is_none()
             && let Some(version) = workspace_version_for_member(self.db, &ingot_url)
@@ -1266,6 +1286,9 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                 found_name: config.metadata.name.clone(),
                 found_version: config.metadata.version.clone(),
             });
+            self.db
+                .dependency_graph()
+                .unregister_checked_workspace_builtin_member(self.db, &ingot_url);
             self.ingot_urls
                 .insert(descriptor.clone(), ingot_url.clone());
             return Ok(GraphNodeOutcome {
@@ -1299,12 +1322,17 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                 workspace_root,
                 &ingot_url,
                 name,
+                raw_version.as_ref(),
                 config.metadata.version.as_ref(),
             )
         {
             self.db
                 .dependency_graph()
                 .register_workspace_member(self.db, workspace_root, record);
+        } else {
+            self.db
+                .dependency_graph()
+                .unregister_checked_workspace_builtin_member(self.db, &ingot_url);
         }
 
         let workspace_member_alias = workspace_root.as_ref().and_then(|workspace_root| {

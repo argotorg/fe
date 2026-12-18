@@ -115,6 +115,51 @@ impl DependencyGraph {
         self.register_workspace_member_root(db, workspace_root, &member.url);
     }
 
+    /// Removes any registered `core` or `std` member record for `member_url`
+    /// in every checked workspace so stale builtin authority never outlives
+    /// revalidation on a warm database.
+    pub fn unregister_checked_workspace_builtin_member(
+        &self,
+        db: &mut dyn InputDb,
+        member_url: &Url,
+    ) {
+        let checked_roots: Vec<Url> = self
+            .workspace_members(db)
+            .keys()
+            .filter(|workspace_root| self.is_checked_workspace(db, workspace_root))
+            .cloned()
+            .collect();
+        let mut members = self.workspace_members(db).clone();
+        let mut changed = false;
+        for workspace_root in checked_roots {
+            if let Some(entry) = members.get_mut(&workspace_root) {
+                let before = entry.len();
+                entry.retain(|record| {
+                    !(record.url == *member_url && matches!(record.name.as_str(), "core" | "std"))
+                });
+                changed |= entry.len() != before;
+            }
+        }
+        if changed {
+            self.set_workspace_members(db).to(members);
+        }
+    }
+
+    /// Removes every `core` or `std` member record under `workspace_root`
+    /// before re-evaluating the workspace's members.
+    pub fn clear_workspace_builtin_members(&self, db: &mut dyn InputDb, workspace_root: &Url) {
+        let mut members = self.workspace_members(db).clone();
+        let mut changed = false;
+        if let Some(entry) = members.get_mut(workspace_root) {
+            let before = entry.len();
+            entry.retain(|record| !matches!(record.name.as_str(), "core" | "std"));
+            changed = entry.len() != before;
+        }
+        if changed {
+            self.set_workspace_members(db).to(members);
+        }
+    }
+
     pub fn register_workspace_member_root(
         &self,
         db: &mut dyn InputDb,

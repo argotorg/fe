@@ -4,6 +4,8 @@ use camino::Utf8PathBuf;
 use common::InputDb;
 use common::cache::remote_git_cache_dir;
 use common::file::IngotFileKind;
+use common::ingot::IngotBaseUrl;
+use common::stdlib::{BuiltinLibrary, is_authorized_builtin_library};
 use fe_driver::{DriverDataBase, init_ingot, init_workspace};
 use resolver::git::{GitDescription, GitResolver};
 use tempfile::TempDir;
@@ -1084,4 +1086,185 @@ version = "0.1.0"
         records.iter().any(|record| record.url == matching_core_url),
         "matching explicit workspace member version must register the builtin member"
     );
+}
+
+#[test]
+fn direct_builtin_member_rejects_versionless_manifest_and_revokes_stale_authority() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+
+    let inherited_ws = root.join("versionless_member");
+    let inherited_core = inherited_ws.join("ingots/core");
+    write_file(
+        &inherited_ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = [
+  { path = "ingots/core", name = "core", version = "0.1.0" },
+]
+"#,
+    );
+    write_file(
+        &inherited_core.join("fe.toml"),
+        r#"
+[ingot]
+name = "core"
+"#,
+    );
+    write_file(&inherited_core.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    let inherited_ws_url = Url::from_directory_path(inherited_ws.as_std_path()).unwrap();
+    let inherited_core_url = Url::from_directory_path(inherited_core.as_std_path()).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &inherited_core_url));
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &inherited_ws_url)
+            .iter()
+            .any(|record| record.url == inherited_core_url),
+        "versionless member manifest must not satisfy an explicit workspace member version"
+    );
+    let inherited_ingot = inherited_core_url
+        .ingot(&db)
+        .expect("versionless core ingot should be indexed");
+    assert!(!is_authorized_builtin_library(
+        &db,
+        inherited_ingot,
+        BuiltinLibrary::Core
+    ));
+
+    let warm_ws = root.join("warm_revocation");
+    let warm_core = warm_ws.join("ingots/core");
+    let warm_core2 = warm_ws.join("ingots/core2");
+    write_file(
+        &warm_ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = [
+  { path = "ingots/core", name = "core", version = "0.1.0" },
+]
+"#,
+    );
+    write_file(
+        &warm_core.join("fe.toml"),
+        r#"
+[ingot]
+name = "core"
+version = "0.1.0"
+"#,
+    );
+    write_file(&warm_core.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    let warm_ws_url = Url::from_directory_path(warm_ws.as_std_path()).unwrap();
+    let warm_core_url = Url::from_directory_path(warm_core.as_std_path()).unwrap();
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &warm_core_url));
+    let core_ingot = warm_core_url
+        .ingot(&db)
+        .expect("core ingot should be indexed");
+    assert!(is_authorized_builtin_library(
+        &db,
+        core_ingot,
+        BuiltinLibrary::Core
+    ));
+
+    // Adding a duplicate reserved `core` member must revoke stale authority on the warm DB.
+    write_file(
+        &warm_core2.join("fe.toml"),
+        r#"
+[ingot]
+name = "core"
+version = "0.1.0"
+"#,
+    );
+    write_file(&warm_core2.join("src/lib.fe"), "pub fn other() {}\n");
+    let duplicate_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = [
+  { path = "ingots/core", name = "core", version = "0.1.0" },
+  { path = "ingots/core2", name = "core", version = "0.1.0" },
+]
+"#;
+    write_file(&warm_ws.join("fe.toml"), duplicate_ws_toml);
+    db.workspace().update(
+        &mut db,
+        warm_ws_url.join("fe.toml").unwrap(),
+        duplicate_ws_toml.to_string(),
+    );
+    assert!(!init_ingot(&mut db, &warm_core_url));
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &warm_ws_url)
+            .iter()
+            .any(|record| record.url == warm_core_url),
+        "duplicate reserved name must remove stale workspace member record"
+    );
+    let core_ingot = warm_core_url
+        .ingot(&db)
+        .expect("core ingot should still be indexed");
+    assert!(!is_authorized_builtin_library(
+        &db,
+        core_ingot,
+        BuiltinLibrary::Core
+    ));
+
+    // Restoring uniqueness restores builtin authority.
+    let single_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = [
+  { path = "ingots/core", name = "core", version = "0.1.0" },
+]
+"#;
+    write_file(&warm_ws.join("fe.toml"), single_ws_toml);
+    db.workspace().update(
+        &mut db,
+        warm_ws_url.join("fe.toml").unwrap(),
+        single_ws_toml.to_string(),
+    );
+    assert!(!init_ingot(&mut db, &warm_core_url));
+    let core_ingot = warm_core_url
+        .ingot(&db)
+        .expect("core ingot should still be indexed");
+    assert!(is_authorized_builtin_library(
+        &db,
+        core_ingot,
+        BuiltinLibrary::Core
+    ));
+
+    // Changing the member's declared version so it no longer matches must also revoke authority.
+    let mismatched_core_toml = r#"
+[ingot]
+name = "core"
+version = "0.2.0"
+"#;
+    write_file(&warm_core.join("fe.toml"), mismatched_core_toml);
+    db.workspace().update(
+        &mut db,
+        warm_core_url.join("fe.toml").unwrap(),
+        mismatched_core_toml.to_string(),
+    );
+    assert!(!init_ingot(&mut db, &warm_core_url));
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &warm_ws_url)
+            .iter()
+            .any(|record| record.url == warm_core_url),
+        "version mismatch must remove stale workspace member record"
+    );
+    let core_ingot = warm_core_url
+        .ingot(&db)
+        .expect("core ingot should still be indexed");
+    assert!(!is_authorized_builtin_library(
+        &db,
+        core_ingot,
+        BuiltinLibrary::Core
+    ));
 }
