@@ -4,12 +4,6 @@ assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/colour_free_option_unwrap_or.fe
 ---
-error[3-0023]: the expression cannot be evaluated at compile time
-   ┌─ colour_free_option_unwrap_or.fe:50:9
-   │
-50 │         bump_now()
-   │         ^^^^^^^^^^ unsupported in const evaluation
-
 error[3-0024]: non-const function call in const context
    ┌─ colour_free_option_unwrap_or.fe:29:35
    │
