@@ -42,13 +42,13 @@ use crate::analysis::{
     name_resolution::{PathRes, resolve_path},
     semantic::{
         BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, Escape,
-        EvalFailure, EvalOutcome, EvidenceSink, GenericSubst, ImplEnv, PackageEvidence,
-        PrimitiveFault, SConst, SemConstId, SemConstScalar, SemConstValue, SemOrigin,
-        SemanticInstanceKey, UnaryOp, VariantIndex, VerifiedConstValueId,
-        const_computation_for_instance, describe_const_computation, enum_const,
-        eval_body_owner_const, execute_source_int_binary, execute_source_int_unary,
-        force_const_description, force_const_term_value, int_const, int_ty_shape,
-        normalize_int_to_shape, sem_const_from_ty,
+        EvalFailure, EvalOutcome, EvidenceBuilder, EvidenceSink, GenericSubst, ImplEnv,
+        PackageEvidence, PrimitiveFault, Reliance, SConst, SemConstId, SemConstScalar,
+        SemConstValue, SemOrigin, SemanticInstanceKey, TrustSite, UnaryOp, VariantIndex,
+        VerifiedConstValueId, const_computation_for_instance, describe_const_computation,
+        enum_const, eval_body_owner_const, execute_source_int_binary, execute_source_int_unary,
+        force_const_description, force_const_term_value, graph_unsafe_ingots, int_const,
+        int_ty_shape, normalize_int_to_shape, sem_const_from_ty,
     },
     ty::trait_resolution::PredicateListId,
     ty::ty_def::{Kind, TyBase, TyData, TyVarSort},
@@ -2010,6 +2010,7 @@ fn eval_int_expr<'db>(
     expr: ExprId,
     expected: Option<TyId<'db>>,
     has_captures: &dyn Fn() -> bool,
+    unsafe_block_owner: Option<BodyOwner<'db>>,
     evidence: &mut EvidenceSink<'db>,
 ) -> Result<BigInt, ConstIntError<'db>> {
     let Partial::Present(data) = expr.data(db, body) else {
@@ -2017,7 +2018,7 @@ fn eval_int_expr<'db>(
     };
     match data {
         Expr::Block(stmts, kind) => {
-            if *kind == BlockKind::Unsafe {
+            if *kind == BlockKind::Unsafe && unsafe_block_owner.is_none() {
                 return Err(ConstIntError::NotIntExpr);
             }
             let [stmt] = stmts.as_slice() else {
@@ -2026,7 +2027,33 @@ fn eval_int_expr<'db>(
             let Partial::Present(Stmt::Expr(inner)) = stmt.data(db, body) else {
                 return Err(ConstIntError::NotIntExpr);
             };
-            eval_int_expr(db, body, *inner, expected, has_captures, evidence)
+            let value = eval_int_expr(
+                db,
+                body,
+                *inner,
+                expected,
+                has_captures,
+                unsafe_block_owner,
+                evidence,
+            )?;
+            if *kind == BlockKind::Unsafe
+                && let Some(owner) = unsafe_block_owner
+            {
+                let author = owner.scope().ingot(db);
+                if !common::stdlib::is_embedded_builtin(author.base(db))
+                    && graph_unsafe_ingots(db, db.dependency_graph()).contains(&author)
+                {
+                    let mut used = EvidenceBuilder::default();
+                    used.push(Reliance {
+                        author,
+                        user: owner,
+                        site: TrustSite::Origin(SemOrigin::Expr(expr)),
+                        via: None,
+                    });
+                    evidence.union(db, used.finish(db));
+                }
+            }
+            Ok(value)
         }
         Expr::Lit(LitKind::Int(value)) => int_literal_value(db, expr, *value, expected, false),
         Expr::Un(inner, op) => {
@@ -2038,7 +2065,15 @@ fn eval_int_expr<'db>(
                 (UnOp::Minus, Expr::Lit(LitKind::Int(value))) => {
                     int_literal_value(db, expr, *value, expected, true)?
                 }
-                _ => eval_int_expr(db, body, *inner, expected, has_captures, evidence)?,
+                _ => eval_int_expr(
+                    db,
+                    body,
+                    *inner,
+                    expected,
+                    has_captures,
+                    unsafe_block_owner,
+                    evidence,
+                )?,
             };
             match op {
                 UnOp::Plus => Ok(value),
@@ -2061,8 +2096,24 @@ fn eval_int_expr<'db>(
                 return Err(ConstIntError::Overflow(expr));
             };
             let expected = expected.unwrap_or_else(|| TyId::u256(db));
-            let lhs = eval_int_expr(db, body, *lhs, Some(expected), has_captures, evidence)?;
-            let rhs = eval_int_expr(db, body, *rhs, Some(expected), has_captures, evidence)?;
+            let lhs = eval_int_expr(
+                db,
+                body,
+                *lhs,
+                Some(expected),
+                has_captures,
+                unsafe_block_owner,
+                evidence,
+            )?;
+            let rhs = eval_int_expr(
+                db,
+                body,
+                *rhs,
+                Some(expected),
+                has_captures,
+                unsafe_block_owner,
+                evidence,
+            )?;
             let op = BinaryOp::new(*op, body.scope().arithmetic_mode(db).into())
                 .ok_or(ConstIntError::NotIntExpr)?;
             let value = execute_source_int_binary(db, expected, op, lhs, rhs)
@@ -2154,6 +2205,7 @@ fn wrap_int<'db>(
 /// what the evaluation ran is added to `evidence` whatever it ends in.
 pub(super) fn try_eval_const_int_expr<'db>(
     db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
     body: Body<'db>,
     expr: ExprId,
     expected_ty: TyId<'db>,
@@ -2165,6 +2217,7 @@ pub(super) fn try_eval_const_int_expr<'db>(
         expr,
         int_ty_shape(db, expected_ty).map(|_| expected_ty),
         &|| false,
+        Some(owner),
         evidence,
     )
     .ok()
@@ -2510,6 +2563,7 @@ fn evaluate_const_ty_into<'db>(
             body.expr(db),
             expected_int_ty,
             &has_captures,
+            None,
             evidence,
         ) {
             Ok(value) => {

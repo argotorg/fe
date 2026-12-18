@@ -2436,9 +2436,10 @@ pub(super) fn collect_concrete_adts<'db>(
         let active = scc
             .and_then(|s| cycles.active_budgets.get(&s).copied())
             .unwrap_or(0);
-        let is_recursive = scc.is_some() || via_projection || via_cyclic_field;
+        let recursive_projection = via_projection && (scc.is_some() || ancestors.contains(&adt));
+        let is_recursive = scc.is_some() || recursive_projection || via_cyclic_field;
         if (via_cyclic_field && cycles.cyclic_depth >= MAX_RECURSIVE_ADT_DEPTH)
-            || (via_projection && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
+            || (recursive_projection && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
             || (scc.is_some() && active >= MAX_CYCLIC_ADT_EXPANSIONS)
             || (is_recursive
                 && cycles.total_recursive_expansions >= MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS)
@@ -2454,7 +2455,7 @@ pub(super) fn collect_concrete_adts<'db>(
         if via_cyclic_field {
             cycles.cyclic_depth += 1;
         }
-        if via_projection {
+        if recursive_projection {
             cycles.projection_depth += 1;
         }
         let mut started_budget = false;
@@ -2525,7 +2526,7 @@ pub(super) fn collect_concrete_adts<'db>(
             stack.push(Step::Leave {
                 scc,
                 via_cyclic_field,
-                via_projection,
+                via_projection: recursive_projection,
                 started_budget,
                 restored_budget,
             });
@@ -2549,7 +2550,7 @@ pub(super) fn collect_concrete_adts<'db>(
             cycles.exit_adt(
                 scc,
                 via_cyclic_field,
-                via_projection,
+                recursive_projection,
                 started_budget,
                 restored_budget,
             );

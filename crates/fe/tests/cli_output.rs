@@ -9091,16 +9091,29 @@ fn test_cli_check_deeply_nested_finite_wrapper_is_not_pinned_or_truncated() {
     let mut app_src = String::from(
         "pub struct Wrap<T> { pub inner: T }\n\
          pub struct Ring<T> { pub next: *Ring<T>, pub item: T }\n\
+         pub trait Step { type Out }\n\
+         pub struct Step1 {}\n\
+         impl Step for Step1 { type Out = u8 }\n\
+         pub struct P1 { pub inner: <Step1 as Step>::Out }\n\
          pub type W0 = u8\n\
          pub type R0 = u8\n",
     );
     for i in 1..=70 {
         app_src.push_str(&format!("pub type W{i} = Wrap<W{}>\n", i - 1));
         app_src.push_str(&format!("pub type R{i} = Ring<R{}>\n", i - 1));
+        if i > 1 {
+            let prev = i - 1;
+            app_src.push_str(&format!(
+                "pub struct Step{i} {{}}\n\
+                 impl Step for Step{i} {{ type Out = P{prev} }}\n\
+                 pub struct P{i} {{ pub inner: <Step{i} as Step>::Out }}\n"
+            ));
+        }
     }
     app_src.push_str(
         "pub fn f(_ w: W70) -> usize { 1 }\n\
-         pub fn g(_ r: R70) -> usize { 1 }\n",
+         pub fn g(_ r: R70) -> usize { 1 }\n\
+         pub fn h(_ p: P70) -> usize { 1 }\n",
     );
     write_file("app/src/lib.fe", &app_src);
 
@@ -9108,11 +9121,11 @@ fn test_cli_check_deeply_nested_finite_wrapper_is_not_pinned_or_truncated() {
         run_fe_check_bounded(&root.join("app"), 30).expect("app check did not finish in 30 s");
     assert_eq!(
         rc, 0,
-        "70 nested Wrap<T> and Ring<T> layers should pass:\n{out}"
+        "70 nested Wrap<T>, Ring<T>, and projected wrapper layers should pass:\n{out}"
     );
     assert!(
         !out.contains("error[16-0019]") && !out.contains("state-only"),
-        "70 nested Wrap<T> and Ring<T> layers must not be rejected or truncated:\n{out}"
+        "70 nested finite wrapper layers must not be rejected or truncated:\n{out}"
     );
 }
 
@@ -10197,6 +10210,72 @@ fn test_cli_check_does_not_charge_inlined_helper_in_untaken_const_branch() {
             out.contains("error[16-0015]") && out.contains("`u`"),
             "{name}: taken branch must deny naming `u`:\n{out}"
         );
+    }
+}
+
+#[test]
+fn test_cli_check_reports_static_array_bounds_for_unsafe_block_index() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file(
+        "oob/fe.toml",
+        "[ingot]\nname = \"oob\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        "oob/src/lib.fe",
+        "pub fn f() -> u8 {\n\
+             let a: [u8; 2] = [1, 2]\n\
+             a[unsafe { 2 }]\n\
+         }\n",
+    );
+    let (oob_out, oob_rc) =
+        run_fe_check_bounded(&root.join("oob"), 60).expect("oob check did not finish within 60 s");
+    assert_ne!(oob_rc, 0, "expected out-of-bounds diagnostic:\n{oob_out}");
+    assert!(
+        oob_out.contains("error[8-0084]") && oob_out.contains("index out of bounds"),
+        "expected error[8-0084] for `a[unsafe {{ 2 }}]`:\n{oob_out}"
+    );
+
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "pub fn idx() -> u8 {\n\
+             let a: [u8; 2] = [1, 2]\n\
+             a[unsafe { 0 }]\n\
+         }\n",
+    );
+    for granted in [false, true] {
+        let dir = if granted { "app_allowed" } else { "app_denied" };
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\nu = {{ path = \"../u\"{allow} }}\n"
+            ),
+        );
+        write_file(
+            &format!("{dir}/src/lib.fe"),
+            "pub fn g() -> u8 { u::idx() }\n",
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(dir), 60)
+            .unwrap_or_else(|| panic!("{dir}: checking did not finish within 60 s"));
+        if granted {
+            assert_eq!(rc, 0, "{dir}: expected success with allow_unsafe:\n{out}");
+        } else {
+            assert_ne!(rc, 0, "{dir}: expected trust denial:\n{out}");
+            assert!(
+                out.contains("error[16-0015]") && out.contains("`u`"),
+                "{dir}: expected error[16-0015] naming `u`:\n{out}"
+            );
+        }
     }
 }
 

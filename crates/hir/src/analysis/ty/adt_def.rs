@@ -131,6 +131,7 @@ fn ty_pin_cycle_fn<'db>(
 #[derive(Default)]
 struct CycleBudgetState<'db> {
     active_budgets: FxHashMap<AdtDef<'db>, usize>,
+    active_adts: FxHashMap<AdtDef<'db>, usize>,
     cyclic_depth: usize,
     projection_depth: usize,
     total_recursive_expansions: usize,
@@ -185,9 +186,12 @@ fn walk_pinned_part<'db>(
             let active = scc
                 .and_then(|s| cycles.active_budgets.get(&s).copied())
                 .unwrap_or(0);
-            let is_recursive = scc.is_some() || via_projection || via_cyclic_field;
+            let recursive_projection =
+                via_projection && (scc.is_some() || cycles.active_adts.contains_key(adt));
+            let is_recursive = scc.is_some() || recursive_projection || via_cyclic_field;
             if (via_cyclic_field && cycles.cyclic_depth >= MAX_RECURSIVE_ADT_DEPTH)
-                || (via_projection && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
+                || (recursive_projection
+                    && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
                 || (scc.is_some() && active >= MAX_CYCLIC_ADT_EXPANSIONS)
                 || (is_recursive
                     && cycles.total_recursive_expansions >= MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS)
@@ -200,9 +204,10 @@ fn walk_pinned_part<'db>(
             if via_cyclic_field {
                 cycles.cyclic_depth += 1;
             }
-            if via_projection {
+            if recursive_projection {
                 cycles.projection_depth += 1;
             }
+            *cycles.active_adts.entry(*adt).or_insert(0) += 1;
             let mut started_budget = false;
             if let Some(scc) = scc {
                 if active == 0 {
@@ -255,10 +260,16 @@ fn walk_pinned_part<'db>(
                         })
                     })
             });
+            match cycles.active_adts.get_mut(adt) {
+                Some(count) if *count > 1 => *count -= 1,
+                _ => {
+                    cycles.active_adts.remove(adt);
+                }
+            }
             if via_cyclic_field {
                 cycles.cyclic_depth -= 1;
             }
-            if via_projection {
+            if recursive_projection {
                 cycles.projection_depth -= 1;
             }
             if let Some(scc) = scc
@@ -779,7 +790,14 @@ mod tests {
              pub type SimpleRing0 = u8\n\
              pub type PinSimpleRing0 = PinTy\n\
              pub type ModRing0 = u8\n\
-             pub type PinModRing0 = PinTy\n",
+             pub type PinModRing0 = PinTy\n\
+             pub trait ProjStep { type Out }\n\
+             pub struct ProjStep1 {}\n\
+             impl ProjStep for ProjStep1 { type Out = u8 }\n\
+             pub struct PinProjStep1 {}\n\
+             impl ProjStep for PinProjStep1 { type Out = PinTy }\n\
+             pub struct ProjChain1 { pub inner: <ProjStep1 as ProjStep>::Out }\n\
+             pub struct PinProjChain1 { pub inner: <PinProjStep1 as ProjStep>::Out }\n",
         );
         for i in 1..=70 {
             src.push_str(&format!("pub type Wrap{i} = Wrap<Wrap{}>\n", i - 1));
@@ -800,7 +818,22 @@ mod tests {
                 "pub type PinModRing{i} = Ring<PinModRing{}, 0>\n",
                 i - 1
             ));
+            if i > 1 {
+                let prev = i - 1;
+                src.push_str(&format!(
+                    "pub struct ProjStep{i} {{}}\n\
+                     impl ProjStep for ProjStep{i} {{ type Out = ProjChain{prev} }}\n\
+                     pub struct ProjChain{i} {{ pub inner: <ProjStep{i} as ProjStep>::Out }}\n\
+                     pub struct PinProjStep{i} {{}}\n\
+                     impl ProjStep for PinProjStep{i} {{ type Out = PinProjChain{prev} }}\n\
+                     pub struct PinProjChain{i} {{ pub inner: <PinProjStep{i} as ProjStep>::Out }}\n"
+                ));
+            }
         }
+        src.push_str(
+            "pub type ProjChainAlias = ProjChain70\n\
+             pub type PinProjChainAlias = PinProjChain70\n",
+        );
         let file = db.new_stand_alone("pinned_siblings.fe".into(), &src);
         let (module, _) = db.top_mod(file);
         db.assert_no_diags(module);
@@ -855,6 +888,14 @@ mod tests {
         assert!(
             alias_ty("PinModRing70").pinned_part(&db).is_some(),
             "70 nested finite Ring layers around PinTy must remain pinned"
+        );
+        assert!(
+            alias_ty("ProjChainAlias").pinned_part(&db).is_none(),
+            "70 distinct non-recursive wrappers over associated-type projections must remain unpinned"
+        );
+        assert!(
+            alias_ty("PinProjChainAlias").pinned_part(&db).is_some(),
+            "70 distinct wrappers over associated-type projections ending in PinTy must remain pinned"
         );
         for bounded in [
             "ZeroPtr",

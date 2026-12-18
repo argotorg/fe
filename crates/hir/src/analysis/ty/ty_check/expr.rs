@@ -2040,7 +2040,14 @@ impl<'db> TyChecker<'db> {
             }
         }
         let mut evidence = EvidenceSink::for_query();
-        let value = try_eval_const_int_expr(self.db, self.body(), expr, expected, &mut evidence);
+        let value = try_eval_const_int_expr(
+            self.db,
+            self.env.owner(),
+            self.body(),
+            expr,
+            expected,
+            &mut evidence,
+        );
         self.env
             .record_ctfe_evidence(SemOrigin::Expr(expr), evidence.finish(self.db));
         let value = value?;
