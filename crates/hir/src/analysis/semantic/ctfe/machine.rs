@@ -33,7 +33,7 @@ use crate::{
             wrapping_pow,
         },
         ty::{
-            const_check::{CalleeAdmission, EvalProfile},
+            const_check::{CalleeAdmission, EvalProfile, InstanceEffects},
             const_ty::{ConstTyData, ConstTyId},
             corelib::{
                 AbortIntrinsic, CtfeExternIntrinsic, NumericExternIntrinsic, OverflowArithmetic,
@@ -1216,11 +1216,32 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     | LocalBinding::ParamPart { .. } => None,
                 })
                 .collect::<Vec<_>>(),
+            // A closure's inputs are its environment, then its parameters.
+            BodyOwner::Closure { def, .. } => body
+                .entry_locals
+                .iter()
+                .filter_map(|local| match body.local(*local)?.source? {
+                    binding @ (LocalBinding::Param {
+                        site: ParamSite::Closure(candidate) | ParamSite::ClosureEnv(candidate),
+                        ..
+                    }
+                    | LocalBinding::ParamPart {
+                        site: ParamSite::Closure(candidate) | ParamSite::ClosureEnv(candidate),
+                        ..
+                    }) if candidate == def => Some((
+                        instance
+                            .key(self.db)
+                            .typed_body(self.db)
+                            .input_index(binding)?,
+                        *local,
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
             BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }
             | BodyOwner::ContractInit { .. }
-            | BodyOwner::ContractRecvArm { .. }
-            | BodyOwner::Closure { .. } => Vec::new(),
+            | BodyOwner::ContractRecvArm { .. } => Vec::new(),
         };
         arg_locals.sort_unstable_by_key(|(idx, _)| *idx);
         if args.len() != arg_locals.len()
@@ -1263,6 +1284,24 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     BodyOwner::Func(owner, owner_mode) if owner == func && owner_mode == mode
                 ) =>
                 {
+                    Some((idx as u32, (*local, is_mut)))
+                }
+                LocalBinding::EffectParam {
+                    site: EffectParamSite::Closure(def),
+                    idx,
+                    ..
+                } if matches!(
+                    instance.key(self.db).owner(self.db),
+                    BodyOwner::Closure { def: owner, .. } if owner == def
+                ) =>
+                {
+                    // `LocalBinding::effect` marks closure effect bindings mutable
+                    // while their body is still being checked; read the finalized
+                    // mutability from the closure's inferred effect row.
+                    let is_mut =
+                        crate::analysis::ty::closure::closure_effect_requirements(self.db, def)
+                            .get(idx)
+                            .is_some_and(|requirement| requirement.is_mut);
                     Some((idx as u32, (*local, is_mut)))
                 }
                 _ => None,
@@ -1355,11 +1394,27 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(())
     }
 
+    fn admit_instance_effects(
+        &self,
+        key: SemanticInstanceKey<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, ()> {
+        match EvalProfile::PureType.admit_instance_effects(self.db, key) {
+            InstanceEffects::Pure | InstanceEffects::MemoryProviders => Ok(()),
+            InstanceEffects::Unsupported => Err(CtfeError::NotConstEvaluable { origin }.into()),
+            InstanceEffects::Blocked(ty) => Err(EvalStop::Blocked(BlockedInfo::new(
+                ConstDemandKind::CallableSelection,
+                ConstDependency::Type(ty),
+                origin,
+            ))),
+        }
+    }
+
     fn const_evaluable_body(
         &self,
         instance: SemanticInstance<'db>,
         origin: SemOrigin<'db>,
-    ) -> Result<&'body SemanticBody<'db>, CtfeError<'db>> {
+    ) -> EvalResult<'db, &'body SemanticBody<'db>> {
         match instance.key(self.db).owner(self.db) {
             BodyOwner::Func(func, mode)
                 if !matches!(
@@ -1367,16 +1422,23 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     CalleeAdmission::Executable
                 ) =>
             {
-                Err(CtfeError::NotConstEvaluable { origin })
+                Err(CtfeError::NotConstEvaluable { origin }.into())
             }
-            BodyOwner::ContractInit { .. }
-            | BodyOwner::ContractRecvArm { .. }
-            | BodyOwner::Closure { .. } => Err(CtfeError::NotConstEvaluable { origin }),
+            BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => {
+                Err(CtfeError::NotConstEvaluable { origin }.into())
+            }
+            BodyOwner::Closure { def, .. } if BodyOwner::closure_parent(self.db, def).is_none() => {
+                Err(CtfeError::NotConstEvaluable { origin }.into())
+            }
             owner @ (BodyOwner::Func(_, _)
+            | BodyOwner::Closure { .. }
             | BodyOwner::Const(_)
             | BodyOwner::AnonConstBody { .. }) => {
+                if matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. }) {
+                    self.admit_instance_effects(instance.key(self.db), origin)?;
+                }
                 if inference_met_lowering_cycle(self.db, infer_body(self.db, owner)) {
-                    return Err(CtfeError::InvalidBody { origin });
+                    return Err(CtfeError::InvalidBody { origin }.into());
                 }
                 // An instance that reaches the instance limits recurses
                 // without end, as evaluation past its own limit does.
@@ -1399,16 +1461,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             return Err(CtfeError::BodyCheckFailed {
                                 origin: SemOrigin::Body(owner),
                                 diagnostic,
-                            });
+                            }
+                            .into());
                         }
                         Ok(body)
                     }
                     // A blocked body's errors are reported upstream.
-                    SemanticAccessCheckResult::Blocked(_) => Err(CtfeError::InvalidBody { origin }),
+                    SemanticAccessCheckResult::Blocked(_) => {
+                        Err(CtfeError::InvalidBody { origin }.into())
+                    }
                     SemanticAccessCheckResult::Err(diagnostic) => Err(CtfeError::BodyCheckFailed {
                         origin: SemOrigin::Body(owner),
                         diagnostic: *diagnostic,
-                    }),
+                    }
+                    .into()),
                 }
             }
         }
@@ -1584,21 +1650,11 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     .into_iter()
                     .collect::<Vec<_>>();
                 let instance = self.instance_for_key(callee.key);
-                if !effect_args.is_empty() {
-                    let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db) else {
-                        return Err(CtfeError::NotConstEvaluable { origin }.into());
-                    };
-                    if matches!(
-                        EvalProfile::PureType.admit_func(self.db, func, mode),
-                        CalleeAdmission::UnsupportedEffects
-                    ) {
-                        return Err(CtfeError::NotConstEvaluable { origin }.into());
-                    }
-                }
                 if let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db)
                     && func.is_extern(self.db)
                 {
                     self.admit_extern_call(func, mode, origin)?;
+                    self.admit_instance_effects(instance.key(self.db), origin)?;
                     let value_args = self.value_args(args, origin)?;
                     return self
                         .eval_extern_const_fn(instance, func, result_ty, &value_args, origin)
