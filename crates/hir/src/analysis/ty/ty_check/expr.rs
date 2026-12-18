@@ -78,7 +78,7 @@ use crate::analysis::ty::{
     trait_lower::{complete_impl_trait, lower_impl_trait},
     trait_resolution::{
         GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx,
-        explicit_trait_path_arg_count, is_goal_satisfiable,
+        explicit_trait_path_arg_count, goal_holds, is_goal_satisfiable,
     },
     ty_check::callable::{
         Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
@@ -4048,9 +4048,53 @@ impl<'db> TyChecker<'db> {
                     pattern.clone(),
                 );
                 let trait_goal = instantiate_trait_self(self.db, instantiated, provider.ty);
-                let GoalSatisfiability::Satisfied(solution) =
-                    self.trait_effect_goal_satisfiability_in_scope(scope, assumptions, trait_goal)
-                else {
+                // A fully specified key without associated types needs only a
+                // proof. An impl and a caller bound can prove the same key.
+                // The impl header itself can still contain declaration parameters.
+                let fixed_key = matches!(mode, WitnessBuildMode::ExplicitKeyedWith)
+                    && slot_bindings.is_empty()
+                    && pattern.assoc_bindings.is_empty()
+                    && pattern.def.assoc_types(self.db).next().is_none()
+                    && pattern.def.super_trait_bounds(self.db).next().is_none()
+                    && trait_goal.args(self.db).iter().all(|ty| {
+                        !ty.has_var(self.db)
+                            && !ty.has_invalid(self.db)
+                            && !ty.has_projection(self.db)
+                    });
+                let specialized = if fixed_key
+                    && goal_holds(
+                        self.db,
+                        TraitSolveCx::new(self.db, scope).with_assumptions(assumptions),
+                        trait_goal,
+                    ) {
+                    trait_goal
+                } else if !fixed_key
+                    && let GoalSatisfiability::Satisfied(solution) = self
+                        .trait_effect_goal_satisfiability_in_scope(scope, assumptions, trait_goal)
+                {
+                    let canonical_goal = Canonicalized::new(self.db, trait_goal);
+                    let solved = canonical_goal.extract_solution(&mut table, solution);
+                    let solved_inst = complete_impl_trait(self.db, solved.implementor)
+                        .trait_inst(self.db)
+                        .fold_with(self.db, &mut table);
+                    let instantiated = reify_unresolved_pattern_slots(
+                        self.db,
+                        instantiated.fold_with(self.db, &mut table),
+                        &slot_bindings,
+                    );
+                    if matches!(mode, WitnessBuildMode::SeededRequirement)
+                        && (stored_value_contains_implicit_layout_params(self.db, solved_inst)
+                            || stored_value_contains_out_of_scope_params(
+                                self.db,
+                                scope,
+                                solved_inst,
+                            ))
+                    {
+                        instantiated
+                    } else {
+                        solved_inst
+                    }
+                } else {
                     if emit_diag {
                         self.push_diag(BodyDiag::WithEffectTraitUnsatisfied {
                             primary: span.clone(),
@@ -4060,24 +4104,6 @@ impl<'db> TyChecker<'db> {
                         });
                     }
                     return Err(Box::new(EffectPatternKey::Trait(pattern)));
-                };
-                let canonical_goal = Canonicalized::new(self.db, trait_goal);
-                let solved = canonical_goal.extract_solution(&mut table, solution);
-                let solved_inst = complete_impl_trait(self.db, solved.implementor)
-                    .trait_inst(self.db)
-                    .fold_with(self.db, &mut table);
-                let instantiated = reify_unresolved_pattern_slots(
-                    self.db,
-                    instantiated.fold_with(self.db, &mut table),
-                    &slot_bindings,
-                );
-                let specialized = if matches!(mode, WitnessBuildMode::SeededRequirement)
-                    && (stored_value_contains_implicit_layout_params(self.db, solved_inst)
-                        || stored_value_contains_out_of_scope_params(self.db, scope, solved_inst))
-                {
-                    instantiated
-                } else {
-                    solved_inst
                 };
                 let Some(key) = finalize_stored_effect_key(
                     self.db,

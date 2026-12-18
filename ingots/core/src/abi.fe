@@ -794,6 +794,12 @@ pub struct BytesRef<I> {
 }
 
 impl<I: ByteInput + Copy> BytesRef<I> {
+    /// Byte offset of the first payload byte in the underlying input.
+    /// A slice reports its own start, including the offset into its parent.
+    pub fn start(self) -> u256 {
+        self.data.start()
+    }
+
     pub fn len(self) -> usize {
         self.data.len()
     }
@@ -831,10 +837,18 @@ impl<I: ByteInput + Copy> BytesRef<I> {
 impl<A: Abi, I: ByteInput + Copy> DecodeView<A, I> for Bytes {
     type View = BytesRef<I>
 
+    // The caller has checked the length word, so pos + 32 fits.
+    #[arithmetic(unchecked)]
     #[inline(always)]
     fn decode_view_from_prechecked_head(_ input: I, _ pos: u256, _ input_len: u256) -> ref Self::View {
-        let (len, _) = checked_dynamic_payload_after_head<A, I>(input, pos, input_len)
-        let data = BytesView { input, start: pos + 32, len: word_to_usize(len) }
+        let len = input.word_at(pos)
+        let start = pos + 32
+        // Enforce the same bounds as owned Bytes in one branch. A view
+        // needs the byte length only, without the padded allocation size.
+        if (len > input_len - start) | (len > MAX_PAYLOAD_LEN - 32) {
+            A::decode_error()
+        }
+        let data = BytesView { input, start, len: word_to_usize(len) }
         let result = BytesRef { data }
         ref result
     }

@@ -410,8 +410,15 @@ pub contract Reader {
 Write `ref signature` to keep the field's name. A plain binding decodes
 the owned value. The borrowed binding reads the field's **input view**.
 For `Bytes` on the EVM this is `std::abi::CalldataBytesView`, an alias
-for `core::abi::BytesRef<CallData>`. It reads calldata directly. Use
-`len()`, `is_empty()`, `byte_at(i)`, `word_at(i)` or
+for `core::abi::BytesRef<CallData>`. It reads calldata directly.
+`start()` gives the byte offset of the payload in the underlying input.
+For receiver fields the input starts at the beginning of calldata,
+including the selector. A slice reports its own offset in
+the same input. For example, `sig.slice(offset: 1, len: 2).start()`
+is `sig.start() + 1`. The offset says nothing about the layout of
+other fields.
+
+Use `len()`, `is_empty()`, `byte_at(i)`, `word_at(i)` or
 `slice(offset: i, len: n)`. A word starting inside the view is zero-padded
 at its end. Call `to_owned()` to copy the bytes for a return or another
 message.

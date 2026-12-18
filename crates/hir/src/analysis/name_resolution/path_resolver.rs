@@ -2018,6 +2018,42 @@ fn resolve_type_member<'db>(
             reports.application(path, Some(index), cause);
         }
     };
+    // Qualification and lexical Self choose the projection. Both still apply
+    // the arguments written on the associated item.
+    let apply_assoc = |assoc_ty| {
+        if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path, report_application) {
+            return Ok(PathRes::Ty(res?));
+        }
+        let seg_args =
+            lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
+        let mut faults = Vec::new();
+        let assoc_ty = TyId::foldl_reporting_operands(
+            db,
+            assoc_ty,
+            &seg_args,
+            |index, cause| {
+                if reports.is_some() {
+                    faults.push((index, cause.clone()));
+                }
+            },
+            |arg, expected| lowering_cx.record_const_operand(db, arg, expected),
+        );
+        if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
+            assoc_ty.data(db)
+        {
+            return Err(PathResError::new(
+                PathResErrorKind::ArgNumMismatch {
+                    expected: *expected,
+                    given: *given,
+                },
+                path,
+            ));
+        }
+        for (index, cause) in &faults {
+            report_application(*index, cause);
+        }
+        Ok(PathRes::Ty(assoc_ty))
+    };
 
     // Fast paths for qualified types `<A as Trait>::...`.
     //
@@ -2028,11 +2064,7 @@ fn resolve_type_member<'db>(
     if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
         // Associated type projection
         if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
-            let ty = match assoc_at_mode_arg(db, assoc_ty, path, report_application) {
-                Some(res) => res?,
-                None => assoc_ty,
-            };
-            return Ok(PathRes::Ty(ty));
+            return apply_assoc(assoc_ty);
         }
 
         // Associated function on a specific trait instance
@@ -2167,38 +2199,7 @@ fn resolve_type_member<'db>(
     };
 
     if let Some(assoc_ty) = impl_self_assoc {
-        if let Some(res) = assoc_at_mode_arg(db, assoc_ty, path, report_application) {
-            return Ok(PathRes::Ty(res?));
-        }
-        let seg_args =
-            lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
-        let mut faults = Vec::new();
-        let assoc_ty = TyId::foldl_reporting_operands(
-            db,
-            assoc_ty,
-            &seg_args,
-            |index, cause| {
-                if reports.is_some() {
-                    faults.push((index, cause.clone()));
-                }
-            },
-            |arg, expected| lowering_cx.record_const_operand(db, arg, expected),
-        );
-        if let TyData::Invalid(InvalidCause::TooManyGenericArgs { expected, given }) =
-            assoc_ty.data(db)
-        {
-            return Err(PathResError::new(
-                PathResErrorKind::ArgNumMismatch {
-                    expected: *expected,
-                    given: *given,
-                },
-                path,
-            ));
-        }
-        for (index, cause) in &faults {
-            report_application(*index, cause);
-        }
-        return Ok(PathRes::Ty(assoc_ty));
+        return apply_assoc(assoc_ty);
     }
 
     // Find raw associated types, then dedup by normalized result here.

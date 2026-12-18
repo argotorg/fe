@@ -109,3 +109,24 @@ fn inflated_input_lengths_fail() uses (evm: mut Evm) {
     assert(!evm.try_call(addr: target, gas: 300000, value: Wei::zero(), message: Probe::BoundedDynArray {}).success())
     assert(evm.call(addr: target, gas: 300000, value: Wei::zero(), message: Probe::Honest {}) == 3)
 }
+
+// Direct callers can supply inconsistent frame bounds even when the
+// offset word itself is readable.
+#[test(should_revert)]
+fn tail_head_cannot_wrap_to_the_start_of_the_input() {
+    var input = MemBuffer::new(64)
+    input.write_word(offset: 0, value: 32)
+    // Without the overflow check the offset word doubles as a valid
+    // length word for a 32-byte payload starting at byte 32.
+    let _ = decode_field_from_prechecked_head<Sol, Bytes, MemSpan>(
+        input.span(), base: !(0 as u256) - 31, head_pos: 0, input_len: 64,
+    )
+}
+
+#[test(should_revert)]
+fn tail_head_must_fit_before_subtracting_its_size() {
+    let input = MemBuffer::new(32)
+    let _ = decode_field_from_prechecked_head<Sol, Bytes, MemSpan>(
+        input.span(), base: 0, head_pos: 0, input_len: 31,
+    )
+}
