@@ -23,14 +23,17 @@ use crate::{
             FailReason, FieldIndex, Overflow, PrimitiveFault, RuntimeSizeError, SConst, SExpr,
             SLocalId, SOperand, SPlace, SStmt, SStmtId, SStmtKind, STerminatorKind, SemConstId,
             SemConstScalar, SemConstValue, SemOrigin, SemanticAccessCheckResult, SemanticBody,
-            SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex, access::body_check,
-            array_const, bool_const, bytes_const, consts::instantiate_const_template, enum_const,
-            execute_scalar_cast, execute_source_int_binary, execute_source_int_unary, int_const,
-            int_in_range, int_ty_shape, normalize_int_to_shape, runtime_size_bytes, sem_const_eq,
-            sem_const_from_ty, sem_const_ty, struct_const, tuple_const, unit_const, wrapping_pow,
+            SemanticConstRef, SemanticDiagnosticId, UnaryOp, VariantIndex,
+            access::{body_check, first_non_trivial_drop_diag},
+            array_const, bool_const, bytes_const,
+            consts::instantiate_const_template,
+            enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
+            int_const, int_in_range, int_ty_shape, normalize_int_to_shape, runtime_size_bytes,
+            sem_const_eq, sem_const_from_ty, sem_const_ty, struct_const, tuple_const, unit_const,
+            wrapping_pow,
         },
         ty::{
-            const_check::const_effects_supported,
+            const_check::{CalleeAdmission, EvalProfile},
             const_ty::{ConstTyData, ConstTyId},
             corelib::{
                 AbortIntrinsic, CtfeExternIntrinsic, NumericExternIntrinsic, OverflowArithmetic,
@@ -1018,12 +1021,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
             }
         }
-        let value = if let BodyOwner::Func(func, _) = instance.key(self.db).owner(self.db)
+        let value = if let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db)
             && func.is_extern(self.db)
         {
-            if !func.is_const(self.db) {
-                return Err(CtfeError::NonConstCall { origin }.into());
-            }
+            self.admit_extern_call(func, mode, origin)?;
             let body = instance
                 .admitted_body(self.db)
                 .map_err(|_| CtfeError::InvalidBody { origin })?;
@@ -1354,10 +1355,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         origin: SemOrigin<'db>,
     ) -> Result<&'body SemanticBody<'db>, CtfeError<'db>> {
         match instance.key(self.db).owner(self.db) {
-            BodyOwner::Func(func, _) if !func.is_const(self.db) => {
-                Err(CtfeError::NonConstCall { origin })
-            }
-            BodyOwner::Func(func, mode) if !const_effects_supported(self.db, func, mode) => {
+            BodyOwner::Func(func, mode)
+                if !matches!(
+                    EvalProfile::PureType.admit_func(self.db, func, mode),
+                    CalleeAdmission::Executable
+                ) =>
+            {
                 Err(CtfeError::NotConstEvaluable { origin })
             }
             BodyOwner::ContractInit { .. }
@@ -1380,9 +1383,20 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         _ => CtfeError::InvalidBody { origin },
                     })?;
                 // Evaluation runs a body as its runtime code would, so the
-                // body must pass the analysis code generation requires.
+                // body must pass the analysis code generation requires, plus
+                // compile-time trivial-destruction discharge for this instance.
                 match body_check(self.db, instance) {
-                    SemanticAccessCheckResult::Ok { .. } => Ok(body),
+                    SemanticAccessCheckResult::Ok { drops, .. } => {
+                        if let Some(diagnostic) =
+                            first_non_trivial_drop_diag(self.db, instance, &drops)
+                        {
+                            return Err(CtfeError::BodyCheckFailed {
+                                origin: SemOrigin::Body(owner),
+                                diagnostic,
+                            });
+                        }
+                        Ok(body)
+                    }
                     // A blocked body's errors are reported upstream.
                     SemanticAccessCheckResult::Blocked(_) => Err(CtfeError::InvalidBody { origin }),
                     SemanticAccessCheckResult::Err(diagnostic) => Err(CtfeError::BodyCheckFailed {
@@ -1544,25 +1558,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db) else {
                         return Err(CtfeError::NotConstEvaluable { origin }.into());
                     };
-                    if !const_effects_supported(self.db, func, mode) {
+                    if matches!(
+                        EvalProfile::PureType.admit_func(self.db, func, mode),
+                        CalleeAdmission::UnsupportedEffects
+                    ) {
                         return Err(CtfeError::NotConstEvaluable { origin }.into());
                     }
                 }
-                if let BodyOwner::Func(func, _) = instance.key(self.db).owner(self.db)
+                if let BodyOwner::Func(func, mode) = instance.key(self.db).owner(self.db)
                     && func.is_extern(self.db)
                 {
-                    if !func.is_const(self.db) {
-                        return Err(CtfeError::NonConstCall { origin }.into());
-                    }
+                    self.admit_extern_call(func, mode, origin)?;
                     let value_args = self.value_args(args, origin)?;
                     return self
                         .eval_extern_const_fn(instance, func, result_ty, &value_args, origin)
                         .map(CtfeValue::Value);
-                }
-                if let BodyOwner::Func(func, _) = instance.key(self.db).owner(self.db)
-                    && !func.is_const(self.db)
-                {
-                    return Err(CtfeError::NonConstCall { origin }.into());
                 }
                 match self.eval_instance(instance, args, effects, origin) {
                     Ok(value) => Ok(value),
@@ -1796,6 +1806,19 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             SExpr::CodeRegionOffset { .. } | SExpr::CodeRegionLen { .. } => {
                 Err(CtfeError::NotConstEvaluable { origin }.into())
             }
+        }
+    }
+
+    fn admit_extern_call(
+        &self,
+        func: crate::hir_def::Func<'db>,
+        mode: Option<crate::analysis::ty::ty_def::BorrowKind>,
+        origin: SemOrigin<'db>,
+    ) -> Result<(), CtfeError<'db>> {
+        match EvalProfile::PureType.admit_func(self.db, func, mode) {
+            CalleeAdmission::Executable | CalleeAdmission::SymbolicExtern => Ok(()),
+            CalleeAdmission::DisallowedExtern => Err(CtfeError::NonConstCall { origin }),
+            CalleeAdmission::UnsupportedEffects => Err(CtfeError::NotConstEvaluable { origin }),
         }
     }
 

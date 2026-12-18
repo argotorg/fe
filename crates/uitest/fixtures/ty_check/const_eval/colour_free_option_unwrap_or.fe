@@ -1,0 +1,54 @@
+use core::ops::Drop
+
+struct Plain { v: u256 }
+
+fn double(_ x: u256) -> u256 {
+    x + x
+}
+
+const A: u256 = Option::Some(42).unwrap_or(default: 0)
+const B: u256 = Option<u256>::None.unwrap_or(default: 7)
+const C: u256 = Option::Some(Plain { v: 42 }).unwrap_or(default: Plain { v: 0 }).v
+const D: u256 = double(21)
+
+fn check_eval() {
+    let _: [u8; 4] = [0; Option<usize>::Some(4).unwrap_or(default: 1)]
+}
+
+struct Token { id: u256 }
+impl Drop for Token {
+    fn drop(own self) {}
+}
+
+const BAD_DROP: u256 = Option::Some(Token { id: 1 }).unwrap_or(default: Token { id: 2 }).id
+
+extern {
+    fn host_op() -> u256
+}
+
+const BAD_EXTERN: u256 = unsafe { host_op() }
+
+trait Counter {
+    fn bump(mut self) -> u256
+}
+
+struct BoxCounter { n: u256 }
+impl Counter for BoxCounter {
+    fn bump(mut self) -> u256 {
+        self.n += 1
+        self.n
+    }
+}
+
+fn bump_now() -> u256 uses (c: mut Counter) {
+    c.bump()
+}
+
+const BAD_EFF: u256 = {
+    var box = BoxCounter { n: 0 }
+    with (Counter = box) {
+        bump_now()
+    }
+}
+
+static_assert(A == 42 && B == 7 && C == 42 && D == 42)
