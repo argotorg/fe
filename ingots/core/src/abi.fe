@@ -1,10 +1,11 @@
 use ingot::Copy
 use ingot::Option
-use ingot::bytes::PackedBytes
+use ingot::bytes::{PackedBytes, WordPrefix}
 use ingot::clone::Clone
 use ingot::hash::{Hash, Hasher, hash_bytes}
+use ingot::intrinsic::size_of
 use ingot::mem::forget
-use ingot::num::{IntDowncast, WordValue, div_ceil, from_be, max, next_multiple_of, to_be, word_to_usize}
+use ingot::num::{IntDowncast, IntWord, WordValue, div_ceil, from_be, max, next_multiple_of, to_be, word_to_usize}
 use ingot::{ptr, string::StringBytes}
 use ingot::ops::{Drop, Eq, Ord}
 
@@ -113,6 +114,10 @@ pub struct Cursor<I> {
     pub pos: u256,
 }
 
+impl<I> Copy for Cursor<I>
+    where I: Copy
+{}
+
 impl<I> Cursor<I>
     where I: ByteInput + Copy
 {
@@ -125,11 +130,34 @@ impl<I> Cursor<I>
     }
 
     #[inline(always)]
+    pub fn at(input: own I, pos: u256) -> Self {
+        Cursor {
+            input,
+            pos,
+        }
+    }
+
+    #[inline(always)]
     pub fn fork(self, _ pos: u256) -> Self {
         Cursor {
             input: self.input,
             pos,
         }
+    }
+
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    pub fn skip(mut self, _ len: usize) {
+        self.pos = self.pos + len as u256
+    }
+
+    /// Reads 32 bytes starting at the current position without advancing.
+    ///
+    /// Reads follow `ByteSource::word_at` and are not clamped to any parent
+    /// view length; callers validate extents before reading.
+    #[inline(always)]
+    pub fn peek(self) -> u256 {
+        self.input.word_at(self.pos)
     }
 
     #[arithmetic(unchecked)]
@@ -144,6 +172,51 @@ impl<I> Cursor<I>
         let w = self.input.word_at(self.pos)
         self.pos = self.pos + 32
         w
+    }
+
+    /// Reads the next `size_of<T>()` bytes as a big-endian integer and advances
+    /// the cursor by that width.
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    pub fn read_be<T: IntWord>(mut self) -> T {
+        let width = size_of<T>()
+        let word = self.input.word_at(self.pos) >> (((32 - width) * 8) as u256)
+        self.pos = self.pos + width as u256
+        T::from_word(word)
+    }
+
+    /// Reads the next `N` bytes (`1 <= N <= 32`) as a left-aligned
+    /// `WordPrefix<N>` and advances the cursor by `N`.
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    pub fn take<const N: usize>(mut self) -> WordPrefix<N> {
+        let value = WordPrefix<N>::from_word(self.input.word_at(self.pos))
+        self.pos = self.pos + N as u256
+        value
+    }
+
+    /// Copies `len` bytes from the current position into `dest` using
+    /// `ByteSource::copy_to_memory`, and advances the cursor by `len`.
+    ///
+    /// The caller must ensure `dest` has room for `len` bytes in a live
+    /// allocation.
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    pub unsafe fn copy_next(mut self, dest: *u8, len: usize) {
+        self.input.copy_to_memory(dest, src_offset: self.pos, len: len as u256)
+        self.pos = self.pos + len as u256
+    }
+
+    /// Copies `len` bytes from the current position into `dest` using
+    /// `ByteSource::copy_to_memory_unchecked`, and advances the cursor by `len`.
+    ///
+    /// The caller must ensure `dest` has room for `len` bytes in a live
+    /// allocation and that the source range was validated.
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    pub unsafe fn copy_next_unchecked(mut self, dest: *u8, len: usize) {
+        self.input.copy_to_memory_unchecked(dest, src_offset: self.pos, len: len as u256)
+        self.pos = self.pos + len as u256
     }
 
     pub fn peek_word(self, _ at: u256) -> u256 {
@@ -801,10 +874,42 @@ pub struct BytesRef<I> {
 }
 
 impl<I: ByteInput + Copy> BytesRef<I> {
+    /// Underlying copyable `BytesView<I>`.
+    #[inline(always)]
+    pub fn view(self) -> BytesView<I> {
+        self.data
+    }
+
+    /// Sequential cursor starting at this view's first payload byte in the
+    /// underlying input. Reads through the cursor are not clamped to `len()`.
+    #[inline(always)]
+    pub fn cursor(self) -> Cursor<I> {
+        self.data.cursor()
+    }
+
     /// Byte offset of the first payload byte in the underlying input.
     /// A slice reports its own start, including the offset into its parent.
     pub fn start(self) -> u256 {
         self.data.start()
+    }
+
+    /// Byte offset immediately past the last payload byte (`start() + len()`).
+    #[inline(always)]
+    pub fn end(self) -> u256 {
+        self.data.end()
+    }
+
+    /// Byte offset immediately past this payload's 32-byte word-aligned ABI tail.
+    #[inline(always)]
+    pub fn padded_end(self) -> u256 {
+        self.data.padded_end()
+    }
+
+    /// Whether the trailing ABI zero-padding bytes in `end()..padded_end()` are
+    /// all zero.
+    #[inline(always)]
+    pub fn padding_is_zero(self) -> bool {
+        self.data.padding_is_zero()
     }
 
     pub fn len(self) -> usize {
@@ -895,6 +1000,45 @@ impl<I> BytesView<I>
 
     pub fn start(self) -> u256 {
         self.start
+    }
+
+    /// Sequential cursor starting at `start()` in the underlying input.
+    ///
+    /// Reads through the cursor are not clamped to `len()`; callers validate
+    /// lengths before reading.
+    #[inline(always)]
+    pub fn cursor(self) -> Cursor<I> {
+        Cursor::at(input: self.input, pos: self.start)
+    }
+
+    /// Byte offset immediately past the last payload byte (`start() + len()`).
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    pub fn end(self) -> u256 {
+        self.start + self.len as u256
+    }
+
+    /// Byte offset immediately past this payload's 32-byte word-aligned ABI tail.
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    pub fn padded_end(self) -> u256 {
+        self.start + next_multiple_of(self.len as u256, 32)
+    }
+
+    /// Whether the trailing ABI zero-padding bytes in `end()..padded_end()` are
+    /// all zero.
+    ///
+    /// Inputs such as calldata read as zero past their end; callers that also
+    /// require the padding bytes to be present should compare `padded_end()` to
+    /// `input().len()`.
+    #[arithmetic(unchecked)]
+    #[inline(always)]
+    pub fn padding_is_zero(self) -> bool {
+        let used = self.len % 32
+        if used == 0 {
+            return true
+        }
+        (self.input.word_at(self.end()) >> ((used * 8) as u256)) == 0
     }
 
     pub fn len(self) -> usize {
