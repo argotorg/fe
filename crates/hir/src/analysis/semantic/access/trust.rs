@@ -189,11 +189,9 @@ impl<'db> UnsafeTrust<'db> {
         diagnostics
     }
 
-    /// The completeness check (`FE_TRUST_ORACLE`): prints, to the error
-    /// stream, each package whose unsafe code evidence named while this root was
-    /// checked, that is neither trusted nor in `denied`. It over-reports
-    /// (dependencies are checked eagerly), so each line is triaged by hand.
-    pub(super) fn report_unjudged(
+    /// Records the package authors already denied by `denied` for the
+    /// completeness check (`FE_TRUST_ORACLE`).
+    pub(super) fn record_oracle_denials(
         &self,
         db: &'db dyn HirAnalysisDb,
         denied: &FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
@@ -202,6 +200,15 @@ impl<'db> UnsafeTrust<'db> {
         for (author, _) in denied {
             oracle::record_denied(author.base(db).to_string());
         }
+    }
+
+    /// The completeness check (`FE_TRUST_ORACLE`): prints, to the error
+    /// stream, each package whose unsafe code evidence named while this root was
+    /// checked, that is neither trusted nor in the recorded denials. It
+    /// over-reports (dependencies are checked eagerly), so each line is triaged
+    /// by hand.
+    pub(super) fn report_unjudged(&self, db: &'db dyn HirAnalysisDb) {
+        use crate::analysis::semantic::ctfe::oracle;
         for url in oracle::produced() {
             let Ok(parsed) = Url::parse(&url) else {
                 continue;
@@ -2289,31 +2296,36 @@ pub(super) fn collect_concrete_adts<'db>(
 ) -> bool {
     const MAX_CYCLIC_ADT_EXPANSIONS: usize = 64;
     const MAX_RECURSIVE_ADT_DEPTH: usize = 64;
+    const MAX_PROJECTION_EXPANSION_DEPTH: usize = 64;
     const MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS: usize = 4096;
 
     #[derive(Default)]
     struct CycleBudgetState<'db> {
         active_budgets: FxHashMap<AdtDef<'db>, usize>,
         ancestor_depths: FxHashMap<AdtDef<'db>, usize>,
+        projection_depth: usize,
         total_recursive_expansions: usize,
     }
 
     impl<'db> CycleBudgetState<'db> {
         fn exit_adt(
             &mut self,
-            depth_key: Option<AdtDef<'db>>,
             scc: Option<AdtDef<'db>>,
+            via_projection: bool,
             started_budget: bool,
             restored_budget: Option<(AdtDef<'db>, usize)>,
         ) {
-            if started_budget && let Some(scc) = scc {
-                self.active_budgets.remove(&scc);
+            if via_projection {
+                self.projection_depth -= 1;
             }
-            if let Some(key) = depth_key {
-                match self.ancestor_depths.get_mut(&key) {
+            if let Some(scc) = scc {
+                if started_budget {
+                    self.active_budgets.remove(&scc);
+                }
+                match self.ancestor_depths.get_mut(&scc) {
                     Some(depth) if *depth > 1 => *depth -= 1,
                     _ => {
-                        self.ancestor_depths.remove(&key);
+                        self.ancestor_depths.remove(&scc);
                     }
                 }
             }
@@ -2349,10 +2361,11 @@ pub(super) fn collect_concrete_adts<'db>(
             adt: AdtDef<'db>,
             ty: TyId<'db>,
             suspend_scc: Option<AdtDef<'db>>,
+            via_projection: bool,
         },
         Leave {
-            depth_key: AdtDef<'db>,
             scc: Option<AdtDef<'db>>,
+            via_projection: bool,
             started_budget: bool,
             restored_budget: Option<(AdtDef<'db>, usize)>,
         },
@@ -2368,6 +2381,7 @@ pub(super) fn collect_concrete_adts<'db>(
             adt,
             ty,
             suspend_scc: None,
+            via_projection: false,
         })
         .collect();
 
@@ -2376,17 +2390,18 @@ pub(super) fn collect_concrete_adts<'db>(
             adt,
             ty,
             suspend_scc,
+            via_projection,
         } = step
         else {
             ancestors.pop();
             if let Step::Leave {
-                depth_key,
                 scc,
+                via_projection,
                 started_budget,
                 restored_budget,
             } = step
             {
-                cycles.exit_adt(Some(depth_key), scc, started_budget, restored_budget);
+                cycles.exit_adt(scc, via_projection, started_budget, restored_budget);
             }
             continue;
         };
@@ -2400,18 +2415,20 @@ pub(super) fn collect_concrete_adts<'db>(
         let restored_budget =
             suspend_scc.and_then(|s| cycles.active_budgets.remove(&s).map(|prev| (s, prev)));
         let scc = growth.cyclic_scc.get(&adt).copied();
-        let depth_key = scc.unwrap_or(adt);
-        let depth = cycles.ancestor_depths.get(&depth_key).copied().unwrap_or(0);
+        let scc_depth = scc
+            .and_then(|s| cycles.ancestor_depths.get(&s).copied())
+            .unwrap_or(0);
         let active = scc
             .and_then(|s| cycles.active_budgets.get(&s).copied())
             .unwrap_or(0);
-        let is_recursive = scc.is_some() || depth > 0;
-        if depth >= MAX_RECURSIVE_ADT_DEPTH
-            || (scc.is_some() && active >= MAX_CYCLIC_ADT_EXPANSIONS)
+        let is_recursive = scc.is_some() || via_projection;
+        if (via_projection && cycles.projection_depth >= MAX_PROJECTION_EXPANSION_DEPTH)
+            || (scc.is_some()
+                && (scc_depth >= MAX_RECURSIVE_ADT_DEPTH || active >= MAX_CYCLIC_ADT_EXPANSIONS))
             || (is_recursive
                 && cycles.total_recursive_expansions >= MAX_TOTAL_RECURSIVE_ADT_EXPANSIONS)
         {
-            cycles.exit_adt(None, None, false, restored_budget);
+            cycles.exit_adt(None, false, false, restored_budget);
             truncated = true;
             continue;
         }
@@ -2419,13 +2436,16 @@ pub(super) fn collect_concrete_adts<'db>(
         if is_recursive {
             cycles.total_recursive_expansions += 1;
         }
-        cycles.ancestor_depths.insert(depth_key, depth + 1);
+        if via_projection {
+            cycles.projection_depth += 1;
+        }
         let mut started_budget = false;
         if let Some(scc) = scc {
             if active == 0 {
                 started_budget = true;
             }
             cycles.active_budgets.insert(scc, active + 1);
+            cycles.ancestor_depths.insert(scc, scc_depth + 1);
         }
         let args = ty.generic_args(db);
         let mut next_children = Vec::new();
@@ -2451,12 +2471,15 @@ pub(super) fn collect_concrete_adts<'db>(
                         seen,
                         work: Vec::new(),
                     };
+                    let raw_field_ty =
+                        instantiate_adt_field_shape(db, adt, variant_idx, field_idx, args);
                     let field_ty = normalize_ty_preserving_validity(
                         db,
-                        instantiate_adt_field_shape(db, adt, variant_idx, field_idx, args),
+                        raw_field_ty,
                         adt.scope(db),
                         PredicateListId::empty_list(db),
                     );
+                    let child_via_projection = field_ty != raw_field_ty;
                     field_ty.visit_with(&mut collector);
                     for (field_adt, field_ty) in collector.work {
                         if is_growing_field
@@ -2466,7 +2489,12 @@ pub(super) fn collect_concrete_adts<'db>(
                             found.push((field_adt, field_ty));
                             continue;
                         }
-                        next_children.push((field_adt, field_ty, child_suspend));
+                        next_children.push((
+                            field_adt,
+                            field_ty,
+                            child_suspend,
+                            child_via_projection,
+                        ));
                     }
                 }
             }
@@ -2474,20 +2502,23 @@ pub(super) fn collect_concrete_adts<'db>(
         if !next_children.is_empty() {
             ancestors.push(adt);
             stack.push(Step::Leave {
-                depth_key,
                 scc,
+                via_projection,
                 started_budget,
                 restored_budget,
             });
-            for (field_adt, field_ty, child_suspend) in next_children.into_iter().rev() {
+            for (field_adt, field_ty, child_suspend, child_via_projection) in
+                next_children.into_iter().rev()
+            {
                 stack.push(Step::Enter {
                     adt: field_adt,
                     ty: field_ty,
                     suspend_scc: child_suspend,
+                    via_projection: child_via_projection,
                 });
             }
         } else {
-            cycles.exit_adt(Some(depth_key), scc, started_budget, restored_budget);
+            cycles.exit_adt(scc, via_projection, started_budget, restored_budget);
         }
     }
     truncated

@@ -9045,6 +9045,93 @@ fn test_cli_check_scopes_trust_coverage_to_reachable_workspace_member_dependenci
 }
 
 #[test]
+fn test_cli_check_deeply_nested_finite_wrapper_is_not_pinned_or_truncated() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nu = { path = \"../u\" }\n",
+    );
+    let mut app_src = String::from(
+        "pub struct Wrap<T> { pub inner: T }\n\
+         pub type W0 = u8\n",
+    );
+    for i in 1..=70 {
+        app_src.push_str(&format!("pub type W{i} = Wrap<W{}>\n", i - 1));
+    }
+    app_src.push_str("pub fn f(_ w: W70) -> usize { 1 }\n");
+    write_file("app/src/lib.fe", &app_src);
+
+    let (out, rc) =
+        run_fe_check_bounded(&root.join("app"), 30).expect("app check did not finish in 30 s");
+    assert_eq!(rc, 0, "70 nested Wrap<T> layers should pass:\n{out}");
+    assert!(
+        !out.contains("error[16-0019]") && !out.contains("state-only"),
+        "70 nested Wrap<T> layers must not be rejected or truncated:\n{out}"
+    );
+}
+
+#[test]
+fn test_cli_trust_oracle_waits_for_all_modules_in_package() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "unsafe const fn raw() -> usize { 4 }\n\
+         pub const fn peek() -> usize { unsafe { raw() } }\n",
+    );
+    write_file(
+        "app/fe.toml",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file("app/src/lib.fe", "pub fn f() -> usize { 1 }\n");
+    write_file(
+        "app/src/second.fe",
+        "pub const K: usize = u::peek()\npub fn g() -> usize { K }\n",
+    );
+
+    let (out, rc) =
+        run_fe_check_bounded_with_env(&root.join("app"), 30, &[("FE_TRUST_ORACLE", "1")])
+            .expect("app check did not finish within 30 s");
+    assert_ne!(rc, 0, "second module constant should be denied:\n{out}");
+    assert!(
+        out.contains("error[16-0015]"),
+        "expected trust denial in second module:\n{out}"
+    );
+    assert!(
+        trust_oracle_packages(&out).is_empty(),
+        "first module must not prematurely report second module constant as unjudged:\n{out}"
+    );
+    assert!(
+        !out.contains("trust-oracle:"),
+        "unexpected trust-oracle output:\n{out}"
+    );
+}
+
+#[test]
 fn test_cli_check_keeps_finite_rotation_when_sibling_field_grows() {
     let temp = tempdir().expect("tempdir");
     let root = temp.path();

@@ -76,3 +76,12 @@ pub fn trust_oracle_enabled() -> bool {
 pub fn set_trust_oracle_recording(on: bool) {
     semantic::ctfe::oracle::set_recording(on);
 }
+
+/// Compares recorded oracle evidence against denials collected across all
+/// checked modules of `top_mod`'s package.
+pub fn report_trust_oracle_unjudged<'db>(
+    db: &'db dyn HirAnalysisDb,
+    top_mod: crate::hir_def::TopLevelMod<'db>,
+) {
+    semantic::access::report_trust_oracle_unjudged(db, top_mod);
+}

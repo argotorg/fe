@@ -684,12 +684,13 @@ where
 {
     use crate::analysis::ty::{
         const_ty::{ConstTyData, ConstTyId},
-        ty_def::{AssocTy, ClosureTy},
-        visitor::{TyVisitor, walk_assoc_ty, walk_const_ty},
+        ty_def::{AssocTy, ClosureTy, TyId},
+        visitor::{TyVisitor, walk_assoc_ty, walk_const_ty, walk_ty},
     };
 
     struct Embedded<'db> {
         db: &'db dyn HirAnalysisDb,
+        visited: FxHashSet<TyId<'db>>,
         only: bool,
     }
     impl<'db> Embedded<'db> {
@@ -700,6 +701,21 @@ where
     impl<'db> TyVisitor<'db> for Embedded<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
             self.db
+        }
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !self.only || !self.visited.insert(ty) {
+                return;
+            }
+            walk_ty(self, ty);
+        }
+        fn visit_app(&mut self, abs: TyId<'db>, arg: TyId<'db>) {
+            if !self.only {
+                return;
+            }
+            self.visit_ty(abs);
+            if self.only {
+                self.visit_ty(arg);
+            }
         }
         fn visit_adt(&mut self, adt: crate::analysis::ty::adt_def::AdtDef<'db>) {
             self.ingot(adt.ingot(self.db));
@@ -714,12 +730,21 @@ where
             self.only = false;
         }
         fn visit_assoc_ty(&mut self, assoc_ty: &AssocTy<'db>) {
+            if !self.only {
+                return;
+            }
             self.ingot(assoc_ty.trait_.def(self.db).top_mod(self.db).ingot(self.db));
-            walk_assoc_ty(self, assoc_ty);
+            if self.only {
+                walk_assoc_ty(self, assoc_ty);
+            }
         }
         fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+            if !self.only {
+                return;
+            }
             if matches!(const_ty.data(self.db), ConstTyData::UnEvaluated { .. }) {
                 self.only = false;
+                return;
             }
             walk_const_ty(self, const_ty);
         }
@@ -728,7 +753,11 @@ where
     if !common::stdlib::is_embedded_builtin(origin.base(db)) {
         return false;
     }
-    let mut embedded = Embedded { db, only: true };
+    let mut embedded = Embedded {
+        db,
+        visited: FxHashSet::default(),
+        only: true,
+    };
     what.visit_with(&mut embedded);
     embedded.only
 }
@@ -812,5 +841,32 @@ mod charge_tests {
             rec_ev.incomplete_charge_reason(&db),
             IncompleteCharge::RECURSIVE_TYPE_LIMIT
         );
+    }
+
+    #[test]
+    fn within_embedded_libraries_deduplicates_shared_type_dag() {
+        use common::stdlib::HasBuiltinCore;
+
+        use crate::{
+            analysis::ty::adt_def::AdtRef, analysis::ty::ty_def::TyId, core::adt_lower::lower_adt,
+        };
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("user_dag.fe".into(), "pub struct User {}\n");
+        let (module, _) = db.top_mod(file);
+        let user = module.all_structs(&db)[0];
+        let user_ty = TyId::adt(&db, lower_adt(&db, AdtRef::Struct(user)));
+
+        let mut cur = TyId::u8(&db);
+        for _ in 0..30 {
+            cur = TyId::tuple_with_elems(&db, &[cur, cur]);
+        }
+        assert!(within_embedded_libraries(&db, db.builtin_core(), &cur));
+
+        let mut mixed = TyId::tuple_with_elems(&db, &[cur, user_ty]);
+        for _ in 0..10 {
+            mixed = TyId::tuple_with_elems(&db, &[mixed, cur]);
+        }
+        assert!(!within_embedded_libraries(&db, db.builtin_core(), &mixed));
     }
 }

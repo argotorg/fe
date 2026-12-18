@@ -755,9 +755,19 @@ fn collect_semantic_access_with_blocked<'db>(
     if crate::analysis::semantic::ctfe::oracle::enabled()
         && let Some(trust) = &trust
     {
-        trust.report_unjudged(db, &seen_untrusted);
+        trust.record_oracle_denials(db, &seen_untrusted);
     }
     diags
+}
+
+/// Compares package-wide recorded oracle evidence against denials collected
+/// across all modules of `top_mod`'s ingot, reporting any unjudged packages.
+pub fn report_trust_oracle_unjudged<'db>(db: &'db dyn HirAnalysisDb, top_mod: TopLevelMod<'db>) {
+    if crate::analysis::semantic::ctfe::oracle::enabled()
+        && let Some(trust) = UnsafeTrust::for_root(db, top_mod)
+    {
+        trust.report_unjudged(db);
+    }
 }
 
 /// What a drop of `target` is attributed to: the statement, or for a drop at
