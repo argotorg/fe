@@ -1,0 +1,97 @@
+use core::abi::{Bytes, read_packed}
+use core::bytes::{AsBytes, PackedBytes, keccak}
+use core::hint::black_box
+use std::abi::{Bytes4, Bytes32, FixedBytes}
+use std::evm::packed::{encode_packed, keccak_packed}
+
+const FRAME_160: PackedBytes<20> = (0 as u8, 18 as u8, "leanSPHINCS:160-v1").as_bytes()
+const CONTEXT_160: String<18> = "leanSPHINCS:160-v1"
+const EXPECTED_160: u256 = (((18 as u256) << 144) | (CONTEXT_160 as u256)) << 96
+
+const FRAME_V2: PackedBytes<42> = (
+    0 as u8,
+    40 as u8,
+    "leanSPHINCS:n18:h5.5.18:k16a10",
+    "w16v36T340",
+).as_bytes()
+const CONTEXT_HEAD: String<30> = "leanSPHINCS:n18:h5.5.18:k16a10"
+const CONTEXT_TAIL: String<10> = "w16v36T340"
+const EXPECTED_V2_FIRST: u256 = ((40 as u256) << 240) | (CONTEXT_HEAD as u256)
+const EXPECTED_V2_LAST: u256 = (CONTEXT_TAIL as u256) << 176
+
+const SCALAR_PACK: PackedBytes<16> = (
+    true,
+    0xab as u8,
+    0x1234 as u16,
+    0xdeadbeef as u32,
+    -1 as i8,
+    -2 as i16,
+    -3 as i32,
+    false,
+).as_bytes()
+
+const FIXED_PACK: PackedBytes<6> = (
+    Bytes4 { val: 0x01ffc9a7 },
+    0xbeef as u16,
+).as_bytes()
+
+const FROM_WORDS_36: PackedBytes<36> = PackedBytes<36>::from_words([
+    0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20,
+    0xaabbccddffffffffffffffffffffffffffffffffffffffffffffffffffffffff,
+])
+
+#[test]
+fn const_domain_frames_and_scalars() {
+    assert!(FRAME_160.word(0) == EXPECTED_160)
+    assert!(FRAME_V2.word(0) == EXPECTED_V2_FIRST)
+    assert!(FRAME_V2.word(1) == EXPECTED_V2_LAST)
+    assert!(SCALAR_PACK.word(0) == 0x01ab1234deadbeeffffffefffffffd0000000000000000000000000000000000)
+    assert!(FIXED_PACK.word(0) == 0x01ffc9a7beef0000000000000000000000000000000000000000000000000000)
+    assert!(FROM_WORDS_36.word(1) == 0xaabbccdd00000000000000000000000000000000000000000000000000000000)
+}
+
+#[test]
+fn set_word_masks_tail() {
+    var p = PackedBytes<36>::zeroed()
+    p.set_word(0, black_box(0x11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff))
+    p.set_word(1, black_box(0xdeadbeef1234567890abcdef1234567890abcdef1234567890abcdef12345678))
+    assert!(p.word(0) == 0x11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff)
+    assert!(p.word(1) == 0xdeadbeef00000000000000000000000000000000000000000000000000000000)
+}
+
+#[test]
+fn bits_single_and_cross_word() {
+    let w0: u256 = 0xf00000000000000000000000000000000000000000000000000000000000000a
+    let w1: u256 = 0x5c00000000000000000000000000000000000000000000000000000000000000
+    let p = PackedBytes<64>::from_words([black_box(w0), black_box(w1)])
+    assert!(p.bits(offset: 0, width: 0) == 0)
+    assert!(p.bits(offset: 0, width: 4) == 0xf)
+    assert!(p.bits(offset: 252, width: 4) == 0xa)
+    assert!(p.bits(offset: 252, width: 12) == 0xa5c)
+    assert!(p.bits(offset: 256, width: 8) == 0x5c)
+    assert!(p.bits(offset: 0, width: 256) == w0)
+    assert!(p.bits(offset: 256, width: 256) == w1)
+    assert!(p.bits(offset: 252, width: 256) == ((w0 << 252) | (w1 >> 4)))
+}
+
+#[test(should_revert)]
+fn bits_out_of_bounds_reverts() {
+    let p = PackedBytes<36>::zeroed()
+    let _ = p.bits(offset: black_box(280), width: black_box(16))
+}
+
+#[test]
+fn read_packed_and_encode_packed_roundtrip() {
+    let src = encode_packed((FRAME_V2, 0x99 as u8))
+    let back = read_packed<42>(src.span(), 0)
+    assert!(back == FRAME_V2)
+    assert!(keccak_packed(back) == keccak(FRAME_V2))
+    let exact32 = Bytes32 { val: 0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20 }
+    assert!(keccak_packed(exact32.as_bytes()) == keccak(exact32))
+}
+
+#[test(should_revert)]
+fn non_canonical_fixed_bytes_as_bytes_reverts() {
+    let dirty = FixedBytes<4> { val: black_box(0x100000000) }
+    let _ = dirty.as_bytes()
+}

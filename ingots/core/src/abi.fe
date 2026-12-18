@@ -1,9 +1,10 @@
 use ingot::Copy
 use ingot::Option
+use ingot::bytes::PackedBytes
 use ingot::clone::Clone
 use ingot::hash::{Hash, Hasher, hash_bytes}
 use ingot::mem::forget
-use ingot::num::{IntDowncast, WordValue, from_be, max, next_multiple_of, to_be, word_to_usize}
+use ingot::num::{IntDowncast, WordValue, div_ceil, from_be, max, next_multiple_of, to_be, word_to_usize}
 use ingot::{ptr, string::StringBytes}
 use ingot::ops::{Drop, Eq, Ord}
 
@@ -65,6 +66,23 @@ impl<I: ByteSource> ByteInput for I {
     fn len(self) -> u256 {
         self.size() as u256
     }
+}
+
+/// Reads `N` big-endian bytes starting at `pos` into a `PackedBytes<N>`.
+///
+/// The caller validates input bounds; reads past the end of `input` follow
+/// `ByteSource::word_at` (zero-extended) and unused tail bytes are zeroed.
+#[arithmetic(unchecked)]
+#[inline(always)]
+pub fn read_packed<const N: usize, I: ByteInput>(_ input: I, _ pos: u256) -> PackedBytes<N> {
+    var out = PackedBytes<N>::zeroed()
+    let words = div_ceil(N, 32)
+    var i: usize = 0
+    while i < words {
+        out.set_word(i, input.word_at(pos + (i * 32) as u256))
+        i += 1
+    }
+    out
 }
 
 /// First-word prefix used for fast dispatch.

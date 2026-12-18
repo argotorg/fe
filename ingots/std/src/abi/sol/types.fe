@@ -400,6 +400,16 @@ impl<A: Abi, const N: usize> Encode<A> for FixedBytes<N> {
     }
 }
 
+impl<const N: usize> AsBytes for FixedBytes<N> {
+    const N: usize = N
+    #[inline(always)]
+    const fn append_to<const M: usize>(self, _ out: mut ByteWriter<M>) {
+        assert!(N > 0 && N <= 32)
+        assert!(N == 32 || self.val >> ((N * 8) as u256) == 0)
+        out.push_word(self.val, width: N)
+    }
+}
+
 /// Solidity ABI `bytes1`.
 pub type Bytes1 = FixedBytes<1>
 /// Solidity ABI `bytes2`.
