@@ -856,16 +856,18 @@ pub fn instance_in_embedded_libraries<'db>(
     instance: SemanticInstance<'db>,
 ) -> bool {
     let key = instance.key(db);
-    key.evidence(db)
-        .entries(db)
-        .iter()
-        .flatten()
-        .all(|&evidence| evidence_in_embedded_libraries(db, evidence))
-        && within_embedded_libraries(db, key.owner(db).scope().ingot(db), &key)
+    within_embedded_libraries(db, key.owner(db).scope().ingot(db), &key)
+        && key
+            .evidence(db)
+            .entries(db)
+            .iter()
+            .flatten()
+            .all(|&evidence| evidence_in_embedded_libraries(db, evidence))
 }
 
 /// Whether the proof `evidence` selects only implementations written in the
 /// embedded libraries (the types it names are visited with the instance).
+#[salsa::tracked(returns(copy))]
 fn evidence_in_embedded_libraries<'db>(
     db: &'db dyn HirAnalysisDb,
     evidence: crate::analysis::ty::evidence::EvidenceId<'db>,
@@ -952,6 +954,92 @@ mod charge_tests {
             mixed = TyId::tuple_with_elems(&db, &[mixed, cur]);
         }
         assert!(!within_embedded_libraries(&db, db.builtin_core(), &mixed));
+    }
+
+    #[test]
+    fn evidence_in_embedded_libraries_memoizes_shared_proof_dag() {
+        use crate::analysis::ty::{
+            adt_def::AdtRef,
+            evidence::{Evidence, EvidenceId},
+            trait_def::{ImplementorId, ImplementorOrigin, TraitInstId},
+            ty_def::TyId,
+        };
+        use crate::core::adt_lower::lower_adt;
+        use common::indexmap::IndexMap;
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "proof_dag.fe".into(),
+            "pub struct User {}\npub trait Tr {}\nimpl Tr for User {}\n",
+        );
+        let (module, _) = db.top_mod(file);
+        let user = module.all_structs(&db)[0];
+        let user_ty = TyId::adt(&db, lower_adt(&db, AdtRef::Struct(user)));
+        let tr = module.all_traits(&db)[0];
+        let user_impl = module.all_impl_traits(&db)[0];
+        let inst = TraitInstId::new_simple(&db, tr, vec![user_ty]);
+
+        let structural = ImplementorId::new(
+            &db,
+            inst,
+            Vec::new(),
+            IndexMap::new(),
+            ImplementorOrigin::Structural,
+        );
+        let mut embedded_dag = EvidenceId::new(
+            &db,
+            Evidence::Impl {
+                selected: structural,
+                instantiated: structural,
+                conds: Vec::new(),
+            },
+        );
+        for _ in 0..30 {
+            embedded_dag = EvidenceId::new(
+                &db,
+                Evidence::Impl {
+                    selected: structural,
+                    instantiated: structural,
+                    conds: vec![embedded_dag, embedded_dag],
+                },
+            );
+        }
+        assert!(evidence_in_embedded_libraries(&db, embedded_dag));
+
+        let user_origin = ImplementorId::new(
+            &db,
+            inst,
+            Vec::new(),
+            IndexMap::new(),
+            ImplementorOrigin::Hir(user_impl),
+        );
+        let user_leaf = EvidenceId::new(
+            &db,
+            Evidence::Impl {
+                selected: user_origin,
+                instantiated: user_origin,
+                conds: Vec::new(),
+            },
+        );
+        let mut mixed_dag = EvidenceId::new(
+            &db,
+            Evidence::Impl {
+                selected: structural,
+                instantiated: structural,
+                conds: vec![embedded_dag, user_leaf],
+            },
+        );
+        for _ in 0..10 {
+            mixed_dag = EvidenceId::new(
+                &db,
+                Evidence::Impl {
+                    selected: structural,
+                    instantiated: structural,
+                    conds: vec![mixed_dag, embedded_dag],
+                },
+            );
+        }
+        assert!(!evidence_in_embedded_libraries(&db, mixed_dag));
     }
 
     #[test]

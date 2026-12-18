@@ -10305,6 +10305,14 @@ fn test_cli_check_names_the_granting_alias_when_voucher_has_multiple_aliases() {
     let (out, rc) = run_fe_check_bounded(&root.join("app"), 90).expect("finishes");
     assert_ne!(rc, 0, "expected a trust error:\n{out}");
     assert!(
+        out.contains("reaches unsafe code in `b_trusted`"),
+        "the diagnostic title and primary label must match the granting alias:\n{out}"
+    );
+    assert!(
+        !out.contains("reaches unsafe code in `a`"),
+        "the diagnostic title and primary label must not cite the ungranted alias:\n{out}"
+    );
+    assert!(
         out.contains("`mid` allows `b_trusted` to use unsafe code"),
         "the diagnostic must cite the alias whose edge sets allow_unsafe:\n{out}"
     );

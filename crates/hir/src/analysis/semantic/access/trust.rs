@@ -2950,12 +2950,23 @@ impl UntrustedUnsafeUse<'_> {
             return alias.to_string();
         }
         let reachable: HashSet<Url> = graph.dependency_urls(db, root).into_iter().collect();
-        let mut aliases: Vec<String> = graph
-            .dependent_aliases(db, target)
-            .into_iter()
-            .filter(|(dependent, _, _)| reachable.contains(dependent))
-            .map(|(_, alias, _)| alias.to_string())
-            .collect();
+        let mut granting_aliases = Vec::new();
+        let mut all_aliases = Vec::new();
+        for (dependent, alias, allows) in graph.dependent_aliases(db, target) {
+            if !reachable.contains(&dependent) {
+                continue;
+            }
+            let alias = alias.to_string();
+            if allows {
+                granting_aliases.push(alias.clone());
+            }
+            all_aliases.push(alias);
+        }
+        let mut aliases = if granting_aliases.is_empty() {
+            all_aliases
+        } else {
+            granting_aliases
+        };
         aliases.sort();
         aliases.dedup();
         if let Some(alias) = aliases.into_iter().next() {
