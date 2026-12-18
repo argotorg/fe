@@ -1,4 +1,5 @@
 use crate::analysis::HirAnalysisDb;
+use crate::analysis::ty::corelib::ctfe_extern_intrinsic_kind;
 use crate::analysis::ty::diagnostics::{BodyDiag, FuncBodyDiag};
 use crate::analysis::ty::trait_resolution::TraitSolveCx;
 use crate::analysis::ty::ty_check::{Callable, EffectParamSite, TypedBody};
@@ -8,6 +9,57 @@ use crate::hir_def::{
 };
 use crate::semantic::{EffectEnvView, EffectRequirementKey};
 use crate::span::DynLazySpan;
+
+/// Execution capability profile for compile-time evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum EvalProfile {
+    /// Pure compile-time evaluation for types, constants, array lengths,
+    /// `where` predicates, and opportunistic folding.
+    PureType,
+    /// Metaprogramming evaluation (`Generate`, `Derive`) with sealed
+    /// reflection and typed item-emission sinks.
+    #[allow(dead_code)]
+    MetaGen,
+}
+
+/// Admission outcome for calling a function under an `EvalProfile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalleeAdmission {
+    /// Function body or whitelisted compile-time intrinsic can execute.
+    Executable,
+    /// Declared `extern const fn` without an intrinsic implementation:
+    /// allowed in symbolic type-level terms, returns `NotConstEvaluable`
+    /// if forced to a concrete value.
+    SymbolicExtern,
+    /// External function outside the profile's capability set.
+    DisallowedExtern,
+    /// Function declares effects not provided by this profile.
+    UnsupportedEffects,
+}
+
+impl EvalProfile {
+    /// Classifies whether `callee` may be called or evaluated under `self`.
+    pub(crate) fn admit_func(
+        self,
+        db: &dyn HirAnalysisDb,
+        func: Func<'_>,
+        mode: Option<BorrowKind>,
+    ) -> CalleeAdmission {
+        if func.is_extern(db) {
+            if ctfe_extern_intrinsic_kind(db, func).is_some() {
+                CalleeAdmission::Executable
+            } else if func.is_const(db) {
+                CalleeAdmission::SymbolicExtern
+            } else {
+                CalleeAdmission::DisallowedExtern
+            }
+        } else if const_effects_supported(db, func, mode) {
+            CalleeAdmission::Executable
+        } else {
+            CalleeAdmission::UnsupportedEffects
+        }
+    }
+}
 
 /// Const transport admits immutable trait dictionaries, not storage providers.
 pub(crate) fn const_effects_supported(
@@ -108,25 +160,24 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         };
 
         let (body, expr) = (self.body, site);
-        let (diag, failure) = if !callee.is_const(self.db) {
-            (
-                BodyDiag::ConstFnNonConstCall {
-                    primary,
-                    callee: callable.callable_def(),
-                },
-                InvalidCause::ConstEvalNonConstCall { body, expr },
-            )
-        } else if !const_effects_supported(self.db, callee, callable.mode()) {
-            (
-                BodyDiag::ConstFnEffectfulCall {
-                    primary,
-                    callee: callable.callable_def(),
-                },
-                InvalidCause::ConstEvalUnsupported { body, expr },
-            )
-        } else {
-            return false;
-        };
+        let (diag, failure) =
+            match EvalProfile::PureType.admit_func(self.db, callee, callable.mode()) {
+                CalleeAdmission::Executable | CalleeAdmission::SymbolicExtern => return false,
+                CalleeAdmission::DisallowedExtern => (
+                    BodyDiag::ConstFnNonConstCall {
+                        primary,
+                        callee: callable.callable_def(),
+                    },
+                    InvalidCause::ConstEvalNonConstCall { body, expr },
+                ),
+                CalleeAdmission::UnsupportedEffects => (
+                    BodyDiag::ConstFnEffectfulCall {
+                        primary,
+                        callee: callable.callable_def(),
+                    },
+                    InvalidCause::ConstEvalUnsupported { body, expr },
+                ),
+            };
         self.push(diag, failure);
         true
     }

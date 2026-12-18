@@ -1,5 +1,6 @@
 ---
 source: crates/uitest/tests/ty_check.rs
+assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/generic_const_default_declarations.fe
 ---
@@ -86,12 +87,6 @@ error[3-0022]: cannot reference generic parameter before it is declared
    │
 54 │ type ForwardTypeAlias<const N: usize = length<T>(), T = u256> = [T; N]
    │                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ cannot reference `T` before it's declared
-
-error[3-0024]: non-const function call in const context
-   ┌─ generic_const_default_declarations.fe:11:31
-   │
-11 │ fn non_const<const N: usize = ordinary()>() {}
-   │                               ^^^^^^^^^^ calls in const context must be `const fn`
 
 error[8-0000]: type mismatch
   ┌─ generic_const_default_declarations.fe:9:32
