@@ -26,7 +26,7 @@ use super::{
 };
 use crate::analysis::HirAnalysisDb;
 use crate::semantic::{GrowingCycles, adt_growing_cycles};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Represents a ADT type definition.
 #[salsa::tracked]
@@ -128,12 +128,20 @@ fn ty_pin_cycle_fn<'db>(
     }
 }
 
+#[derive(Default)]
+struct ComputedCycleState<'db> {
+    active_budgets: FxHashMap<AdtDef<'db>, usize>,
+    ancestor_depths: FxHashMap<AdtDef<'db>, usize>,
+    total_expansions: usize,
+}
+
 /// The type that is or may be pinned that `ty` is or holds in a field, or
 /// in a tuple or array element; see `TyId::pinned_part`.
 #[salsa::tracked(returns(copy), cycle_initial = ty_pinned_part_cycle_initial)]
 pub(crate) fn ty_pinned_part<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Option<TyId<'db>> {
     let mut seen = FxHashSet::default();
-    walk_pinned_part(db, ty, None, &mut seen, None)
+    let mut cycles = ComputedCycleState::default();
+    walk_pinned_part(db, ty, None, &mut seen, &mut cycles)
 }
 
 fn walk_pinned_part<'db>(
@@ -141,9 +149,11 @@ fn walk_pinned_part<'db>(
     ty: TyId<'db>,
     growing: Option<&GrowingCycles<'db>>,
     seen: &mut FxHashSet<TyId<'db>>,
-    mut active_computed_budget: Option<&mut usize>,
+    cycles: &mut ComputedCycleState<'db>,
 ) -> Option<TyId<'db>> {
     const MAX_COMPUTED_RECURSIVE_EXPANSIONS: usize = 64;
+    const MAX_COMPUTED_RECURSIVE_DEPTH: usize = 64;
+    const MAX_TOTAL_COMPUTED_RECURSIVE_EXPANSIONS: usize = 4096;
 
     if !seen.insert(ty) {
         return None;
@@ -167,52 +177,74 @@ fn walk_pinned_part<'db>(
             if g.adts.contains(adt) {
                 return None;
             }
-            let mut local_budget;
-            let next_budget = if g.computed_cyclic.contains(adt) {
-                if let Some(count) = active_computed_budget.as_deref_mut() {
-                    if *count >= MAX_COMPUTED_RECURSIVE_EXPANSIONS {
-                        return Some(ty);
-                    }
-                    *count += 1;
-                    Some(count)
-                } else {
-                    local_budget = 1usize;
-                    Some(&mut local_budget)
+            let scc = g.computed_cyclic_scc.get(adt).copied();
+            let mut started_budget = false;
+            if let Some(scc) = scc {
+                let active = cycles.active_budgets.get(&scc).copied().unwrap_or(0);
+                let depth = cycles.ancestor_depths.get(&scc).copied().unwrap_or(0);
+                if cycles.total_expansions >= MAX_TOTAL_COMPUTED_RECURSIVE_EXPANSIONS
+                    || depth >= MAX_COMPUTED_RECURSIVE_DEPTH
+                    || active >= MAX_COMPUTED_RECURSIVE_EXPANSIONS
+                {
+                    return Some(ty);
                 }
-            } else {
-                active_computed_budget
-            };
-            let mut next_budget = next_budget;
+                cycles.total_expansions += 1;
+                if active == 0 {
+                    started_budget = true;
+                }
+                cycles.active_budgets.insert(scc, active + 1);
+                cycles.ancestor_depths.insert(scc, depth + 1);
+            }
             // A field of an associated type holds the type it names.
-            adt.fields(db)
+            let result = adt
+                .fields(db)
                 .iter()
-                .flat_map(|variant| variant.iter_types(db))
-                .find_map(|field| {
-                    let field_ty = normalize_ty(
-                        db,
-                        field.instantiate(db, args),
-                        adt.scope(db),
-                        PredicateListId::empty_list(db),
-                    );
-                    walk_pinned_part(db, field_ty, Some(g), seen, next_budget.as_deref_mut())
-                })
+                .enumerate()
+                .find_map(|(variant_idx, variant)| {
+                    (0..variant.num_types()).find_map(|field_idx| {
+                        let member = AdtCycleMember {
+                            adt: *adt,
+                            field_idx: variant_idx,
+                            ty_idx: field_idx,
+                        };
+                        let suspend_scc =
+                            scc.filter(|_| !g.computed_cyclic_fields.contains(&member));
+                        let suspended = suspend_scc.and_then(|s| cycles.active_budgets.remove(&s));
+                        let field_ty = normalize_ty(
+                            db,
+                            variant.ty(db, field_idx).instantiate(db, args),
+                            adt.scope(db),
+                            PredicateListId::empty_list(db),
+                        );
+                        let found = walk_pinned_part(db, field_ty, Some(g), seen, cycles);
+                        if let (Some(s), Some(prev)) = (suspend_scc, suspended) {
+                            cycles.active_budgets.insert(s, prev);
+                        }
+                        found
+                    })
+                });
+            if let Some(scc) = scc {
+                if started_budget {
+                    cycles.active_budgets.remove(&scc);
+                }
+                match cycles.ancestor_depths.get_mut(&scc) {
+                    Some(depth) if *depth > 1 => *depth -= 1,
+                    _ => {
+                        cycles.ancestor_depths.remove(&scc);
+                    }
+                }
+            }
+            result
         }
-        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array)) => {
-            ty.generic_args(db).iter().find_map(|elem| {
-                walk_pinned_part(
-                    db,
-                    *elem,
-                    growing,
-                    seen,
-                    active_computed_budget.as_deref_mut(),
-                )
-            })
-        }
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array)) => ty
+            .generic_args(db)
+            .iter()
+            .find_map(|elem| walk_pinned_part(db, *elem, growing, seen, cycles)),
         // A memory pointer's target lies in memory, where a pinned type never
         // does; a state pointer is a handle to a place in state.
         TyData::TyBase(TyBase::Prim(PrimTy::Ptr(
             AddressSpace::Memory | AddressSpace::Calldata | AddressSpace::Code,
-        ))) => walk_pinned_part(db, ty.as_ptr(db)?.0, growing, seen, active_computed_budget),
+        ))) => walk_pinned_part(db, ty.as_ptr(db)?.0, growing, seen, cycles),
         _ => None,
     }
 }
@@ -664,8 +696,22 @@ mod tests {
         src.push_str(
             "    pub last: Ring<PinTy, 0>,\n\
              }\n\
+             pub struct ManyUnpinned {\n",
+        );
+        for i in 0..70 {
+            src.push_str(&format!("    pub f{i}: Ring<T{i}, 0>,\n"));
+        }
+        src.push_str(
+            "}\n\
+             pub struct Wrap<T> { pub inner: T }\n\
+             pub struct BadWrap<const N: usize> { pub next: Wrap<*BadWrap<{ N + 1 }>> }\n\
+             pub struct Sneaky<T, const N: usize> { pub next: *Sneaky<*Sneaky<u8, { N + 1 }>, 0>, pub item: T }\n\
              pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n\
-             pub type ZeroPtr = PtrNode<0>\n",
+             pub type ZeroPtr = PtrNode<0>\n\
+             pub type NestedUnpinned = Ring<ManyUnpinned, 0>\n\
+             pub type NestedPinned = Ring<Many, 0>\n\
+             pub type ZeroBadWrap = BadWrap<0>\n\
+             pub type ZeroSneaky = Sneaky<u8, 0>\n",
         );
         let file = db.new_stand_alone("pinned_siblings.fe".into(), &src);
         let (module, _) = db.top_mod(file);
@@ -681,12 +727,28 @@ mod tests {
             many_ty.pinned_part(&db).is_some(),
             "Many should still find PinTy after 70 unpinned Ring siblings"
         );
-        let ptr0 = lower_type_alias(&db, module.all_type_aliases(&db)[0])
-            .alias_to
-            .instantiate_identity();
+        let alias_ty = |name: &str| {
+            let alias = module
+                .all_type_aliases(&db)
+                .iter()
+                .copied()
+                .find(|a| a.name(&db).to_opt().is_some_and(|n| n.data(&db) == name))
+                .unwrap_or_else(|| panic!("type alias {name}"));
+            lower_type_alias(&db, alias).alias_to.instantiate_identity()
+        };
         assert!(
-            ptr0.pinned_part(&db).is_some(),
-            "exhausted computed recursion should be conservatively treated as pinned"
+            alias_ty("NestedUnpinned").pinned_part(&db).is_none(),
+            "independent nested Ring cycles inside Ring<ManyUnpinned, 0> must not exhaust the outer budget"
         );
+        assert!(
+            alias_ty("NestedPinned").pinned_part(&db).is_some(),
+            "Ring<Many, 0> should still report PinTy inside nested rings"
+        );
+        for bounded in ["ZeroPtr", "ZeroBadWrap", "ZeroSneaky"] {
+            assert!(
+                alias_ty(bounded).pinned_part(&db).is_some(),
+                "{bounded}: exhausted computed recursion should be conservatively treated as pinned"
+            );
+        }
     }
 }

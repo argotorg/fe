@@ -64,7 +64,7 @@ use crate::{
 };
 
 use self::trust::declaration_judged;
-pub use self::trust::{TrustSite, UntrustedUnsafeUse};
+pub use self::trust::{IncompleteTrustCheck, TrustSite, UntrustedUnsafeUse};
 pub(crate) use self::trust::{
     candidate_binding_evidence, candidate_projection_evidence, const_selection_reliance,
     entry_evidence, unsafe_entry_site,
@@ -1058,6 +1058,36 @@ fn generated_callees<'db>(
     }
 }
 
+/// The result of judging compile-time evidence against a set of trust roots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustJudgment<'db> {
+    /// Unsafe code used by the evidence that a root does not allow, in root order.
+    pub denied: Vec<UntrustedUnsafeUse<'db>>,
+    /// Work-limit failures for roots that do not cover the dependency graph
+    /// when the evidence's candidate search was incomplete, in root order.
+    pub incomplete: Vec<IncompleteTrustCheck<'db>>,
+}
+
+impl<'db> TrustJudgment<'db> {
+    pub fn is_empty(&self) -> bool {
+        self.denied.is_empty() && self.incomplete.is_empty()
+    }
+
+    pub fn into_diagnostics(self) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+        let mut diagnostics: Vec<Box<dyn DiagnosticVoucher + 'db>> = self
+            .denied
+            .into_iter()
+            .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>)
+            .collect();
+        diagnostics.extend(
+            self.incomplete
+                .into_iter()
+                .map(|limit| Box::new(limit) as Box<dyn DiagnosticVoucher + 'db>),
+        );
+        diagnostics
+    }
+}
+
 /// The unsafe trust of a build for the compile-time evaluations that
 /// prepare a package: one trust for each root that reaches it. The policy
 /// is the walk's (`UnsafeTrust::judge_evidence`); this type only names the
@@ -1123,27 +1153,43 @@ impl<'db> EvaluationTrust<'db> {
     }
 
     /// The unsafe code that `evidence` names which some root does not allow,
-    /// reported for the code at `requesting`: one entry for each root and
-    /// package, in the order of the roots. A package already in `seen` when
-    /// the call starts is not reported again, and the packages reported by
-    /// this call are added to `seen` when it ends, so that one root's denial
-    /// does not hide another root's.
+    /// and any incomplete permission checks for roots that do not cover the
+    /// dependency graph, reported for the code at `requesting` in the order of
+    /// the roots. A package already in `seen` (or request already in
+    /// `incomplete`) when the call starts is not reported again, and entries
+    /// reported by this call are added when it ends, so that one root's
+    /// denial or incomplete check does not hide another root's.
     pub fn judge_evidence(
         &self,
         db: &'db dyn HirAnalysisDb,
         evidence: PackageEvidence<'db>,
         requesting: SemanticDiagnosticSpan<'db>,
         seen: &mut FxHashSet<(common::ingot::Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
-    ) -> Vec<UntrustedUnsafeUse<'db>> {
+        incomplete: &mut FxHashSet<SemanticDiagnosticSpan<'db>>,
+    ) -> TrustJudgment<'db> {
         let mut denied = Vec::new();
         let mut reported = FxHashSet::default();
+        let mut incomplete_checks = Vec::new();
+        let check_incomplete = evidence.incomplete_charge(db) && !incomplete.contains(&requesting);
         for trust in &self.0 {
             // Each root judges against what was reported before this call.
             let mut local = seen.clone();
             denied.extend(trust.judge_evidence(db, evidence, requesting.clone(), &mut local));
             reported.extend(local.into_iter().filter(|key| !seen.contains(key)));
+            if check_incomplete && !trust.covers_dependency_graph(db) {
+                incomplete_checks.push(IncompleteTrustCheck {
+                    root: trust.root(),
+                    call: requesting.clone(),
+                });
+            }
         }
         seen.extend(reported);
-        denied
+        if !incomplete_checks.is_empty() {
+            incomplete.insert(requesting);
+        }
+        TrustJudgment {
+            denied,
+            incomplete: incomplete_checks,
+        }
     }
 }

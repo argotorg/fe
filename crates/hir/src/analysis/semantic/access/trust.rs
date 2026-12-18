@@ -55,6 +55,7 @@ use crate::{
             },
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             msg_variant_item_abi_evidence,
+            normalize::normalize_ty_preserving_validity,
             subst::substitute_complete,
             trait_def::{ImplementorOrigin, TraitInstId, resolve_trait_impl_instance},
             trait_lower::{impl_declaration_obligations, lower_impl_trait_header},
@@ -119,6 +120,11 @@ impl<'db> UnsafeTrust<'db> {
         }
     }
 
+    /// The trust root whose policy this object checks.
+    pub(super) fn root(&self) -> Ingot<'db> {
+        self.root
+    }
+
     /// When every graph package is allowed, no author can produce a denial.
     /// Authors outside the graph are already allowed by `allows`.
     pub(super) fn covers_dependency_graph(&self, db: &'db dyn HirAnalysisDb) -> bool {
@@ -174,7 +180,10 @@ impl<'db> UnsafeTrust<'db> {
             && !self.covers_dependency_graph(db)
             && incomplete.insert(requesting.clone())
         {
-            diagnostics.push(Box::new(CandidateLimit(requesting)));
+            diagnostics.push(Box::new(IncompleteTrustCheck {
+                root: self.root,
+                call: requesting,
+            }));
         }
         diagnostics
     }
@@ -2269,6 +2278,39 @@ pub(super) fn collect_concrete_adts<'db>(
     found: &mut Vec<(AdtDef<'db>, TyId<'db>)>,
 ) -> bool {
     const MAX_COMPUTED_RECURSIVE_EXPANSIONS: usize = 64;
+    const MAX_COMPUTED_RECURSIVE_DEPTH: usize = 64;
+    const MAX_TOTAL_COMPUTED_RECURSIVE_EXPANSIONS: usize = 4096;
+
+    #[derive(Default)]
+    struct ComputedCycleState<'db> {
+        active_budgets: FxHashMap<AdtDef<'db>, usize>,
+        ancestor_depths: FxHashMap<AdtDef<'db>, usize>,
+        total_expansions: usize,
+    }
+
+    impl<'db> ComputedCycleState<'db> {
+        fn exit_adt(
+            &mut self,
+            scc: Option<AdtDef<'db>>,
+            started_budget: bool,
+            restored_budget: Option<(AdtDef<'db>, usize)>,
+        ) {
+            if let Some(scc) = scc {
+                if started_budget {
+                    self.active_budgets.remove(&scc);
+                }
+                match self.ancestor_depths.get_mut(&scc) {
+                    Some(depth) if *depth > 1 => *depth -= 1,
+                    _ => {
+                        self.ancestor_depths.remove(&scc);
+                    }
+                }
+            }
+            if let Some((s, prev)) = restored_budget {
+                self.active_budgets.insert(s, prev);
+            }
+        }
+    }
 
     let mut visited_tys = FxHashSet::default();
     let mut collector = AdtCollector {
@@ -2292,27 +2334,46 @@ pub(super) fn collect_concrete_adts<'db>(
     let growth = field_graph_growth(db, root_adts);
 
     enum Step<'db> {
-        Enter(AdtDef<'db>, TyId<'db>),
-        Leave { pop_computed_budget: bool },
+        Enter {
+            adt: AdtDef<'db>,
+            ty: TyId<'db>,
+            suspend_scc: Option<AdtDef<'db>>,
+        },
+        Leave {
+            scc: Option<AdtDef<'db>>,
+            started_budget: bool,
+            restored_budget: Option<(AdtDef<'db>, usize)>,
+        },
     }
 
     let mut truncated = false;
     let mut ancestors: Vec<AdtDef<'db>> = Vec::new();
-    let mut computed_budgets: Vec<usize> = Vec::new();
+    let mut cycles = ComputedCycleState::default();
     let mut stack: Vec<Step<'db>> = initial
         .into_iter()
         .rev()
-        .map(|(adt, ty)| Step::Enter(adt, ty))
+        .map(|(adt, ty)| Step::Enter {
+            adt,
+            ty,
+            suspend_scc: None,
+        })
         .collect();
 
     while let Some(step) = stack.pop() {
-        let Step::Enter(adt, ty) = step else {
+        let Step::Enter {
+            adt,
+            ty,
+            suspend_scc,
+        } = step
+        else {
             ancestors.pop();
             if let Step::Leave {
-                pop_computed_budget: true,
+                scc,
+                started_budget,
+                restored_budget,
             } = step
             {
-                computed_budgets.pop();
+                cycles.exit_adt(scc, started_budget, restored_budget);
             }
             continue;
         };
@@ -2322,18 +2383,27 @@ pub(super) fn collect_concrete_adts<'db>(
         if growth.value_growing.contains(&adt) {
             continue;
         }
-        let mut pushed_budget = false;
-        if growth.computed_cyclic.contains(&adt) {
-            if let Some(budget) = computed_budgets.last_mut() {
-                if *budget >= MAX_COMPUTED_RECURSIVE_EXPANSIONS {
-                    truncated = true;
-                    continue;
-                }
-                *budget += 1;
-            } else {
-                computed_budgets.push(1);
-                pushed_budget = true;
+        let restored_budget =
+            suspend_scc.and_then(|s| cycles.active_budgets.remove(&s).map(|prev| (s, prev)));
+        let scc = growth.computed_cyclic_scc.get(&adt).copied();
+        let mut started_budget = false;
+        if let Some(scc) = scc {
+            let active = cycles.active_budgets.get(&scc).copied().unwrap_or(0);
+            let depth = cycles.ancestor_depths.get(&scc).copied().unwrap_or(0);
+            if cycles.total_expansions >= MAX_TOTAL_COMPUTED_RECURSIVE_EXPANSIONS
+                || depth >= MAX_COMPUTED_RECURSIVE_DEPTH
+                || active >= MAX_COMPUTED_RECURSIVE_EXPANSIONS
+            {
+                cycles.exit_adt(None, false, restored_budget);
+                truncated = true;
+                continue;
             }
+            cycles.total_expansions += 1;
+            if active == 0 {
+                started_budget = true;
+            }
+            cycles.active_budgets.insert(scc, active + 1);
+            cycles.ancestor_depths.insert(scc, depth + 1);
         }
         let args = ty.generic_args(db);
         let mut next_children = Vec::new();
@@ -2351,6 +2421,8 @@ pub(super) fn collect_concrete_adts<'db>(
                     if is_growing_field != growing_pass {
                         continue;
                     }
+                    let child_suspend =
+                        scc.filter(|_| !growth.computed_cyclic_fields.contains(&member));
                     let mut collector = AdtCollector {
                         db,
                         include_abstract,
@@ -2358,8 +2430,12 @@ pub(super) fn collect_concrete_adts<'db>(
                         seen,
                         work: Vec::new(),
                     };
-                    let field_ty =
-                        instantiate_adt_field_shape(db, adt, variant_idx, field_idx, args);
+                    let field_ty = normalize_ty_preserving_validity(
+                        db,
+                        instantiate_adt_field_shape(db, adt, variant_idx, field_idx, args),
+                        adt.scope(db),
+                        PredicateListId::empty_list(db),
+                    );
                     field_ty.visit_with(&mut collector);
                     for (field_adt, field_ty) in collector.work {
                         if is_growing_field
@@ -2369,7 +2445,7 @@ pub(super) fn collect_concrete_adts<'db>(
                             found.push((field_adt, field_ty));
                             continue;
                         }
-                        next_children.push((field_adt, field_ty));
+                        next_children.push((field_adt, field_ty, child_suspend));
                     }
                 }
             }
@@ -2377,13 +2453,19 @@ pub(super) fn collect_concrete_adts<'db>(
         if !next_children.is_empty() {
             ancestors.push(adt);
             stack.push(Step::Leave {
-                pop_computed_budget: pushed_budget,
+                scc,
+                started_budget,
+                restored_budget,
             });
-            for (field_adt, field_ty) in next_children.into_iter().rev() {
-                stack.push(Step::Enter(field_adt, field_ty));
+            for (field_adt, field_ty, child_suspend) in next_children.into_iter().rev() {
+                stack.push(Step::Enter {
+                    adt: field_adt,
+                    ty: field_ty,
+                    suspend_scc: child_suspend,
+                });
             }
-        } else if pushed_budget {
-            computed_budgets.pop();
+        } else {
+            cycles.exit_adt(scc, started_budget, restored_budget);
         }
     }
     truncated
@@ -2518,9 +2600,17 @@ pub struct UntrustedUnsafeUse<'db> {
     pub through: Option<CandidateOrigin<'db>>,
 }
 
-struct CandidateLimit<'db>(SemanticDiagnosticSpan<'db>);
+/// A permission check exhausted its candidate work limit for a root that
+/// does not allow every package in the dependency graph.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IncompleteTrustCheck<'db> {
+    /// The trust root whose permission check was incomplete.
+    pub root: Ingot<'db>,
+    /// The requesting site whose check exhausted its work limit.
+    pub call: SemanticDiagnosticSpan<'db>,
+}
 
-impl DiagnosticVoucher for CandidateLimit<'_> {
+impl DiagnosticVoucher for IncompleteTrustCheck<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         CompleteDiagnostic::new(
             Severity::Error,
@@ -2528,7 +2618,7 @@ impl DiagnosticVoucher for CandidateLimit<'_> {
             vec![SubDiagnostic::new(
                 LabelStyle::Primary,
                 "checking this requirement reached too many candidate comparisons".into(),
-                self.0.resolve(db),
+                self.call.resolve(db),
             )],
             vec!["simplify the bounds or make recursive implementation requirements decrease in size".into()],
             GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 19),

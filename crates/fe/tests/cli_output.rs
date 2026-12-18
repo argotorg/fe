@@ -7715,8 +7715,14 @@ fn run_fe_check_bounded_with_env(
     seconds: u64,
     env: &[(&str, &str)],
 ) -> Option<(String, i32)> {
+    use std::io::{Read, Seek, SeekFrom};
     use std::process::Stdio;
     use std::time::{Duration, Instant};
+
+    let mut stdout_file = tempfile::tempfile().expect("create stdout tempfile");
+    let mut stderr_file = tempfile::tempfile().expect("create stderr tempfile");
+    let stdout_stdio = Stdio::from(stdout_file.try_clone().expect("clone stdout tempfile"));
+    let stderr_stdio = Stdio::from(stderr_file.try_clone().expect("clone stderr tempfile"));
 
     let mut child = Command::new(fe_binary())
         .args([
@@ -7727,20 +7733,33 @@ fn run_fe_check_bounded_with_env(
         ])
         .env("NO_COLOR", "1")
         .envs(env.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio)
         .spawn()
         .expect("spawn fe check");
     let deadline = Instant::now() + Duration::from_secs(seconds);
     loop {
-        if child.try_wait().expect("poll fe").is_some() {
-            let output = child.wait_with_output().expect("wait for fe");
+        if let Some(status) = child.try_wait().expect("poll fe") {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            stdout_file
+                .seek(SeekFrom::Start(0))
+                .expect("rewind stdout tempfile");
+            stdout_file
+                .read_to_end(&mut stdout)
+                .expect("read stdout tempfile");
+            stderr_file
+                .seek(SeekFrom::Start(0))
+                .expect("rewind stderr tempfile");
+            stderr_file
+                .read_to_end(&mut stderr)
+                .expect("read stderr tempfile");
             let text = format!(
                 "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
             );
-            return Some((text, output.status.code().unwrap_or(-1)));
+            return Some((text, status.code().unwrap_or(-1)));
         }
         if Instant::now() > deadline {
             let _ = child.kill();
@@ -8765,6 +8784,121 @@ fn test_cli_check_preserves_trust_evidence_across_many_independent_computed_recu
             assert!(
                 out.contains("error[16-0015]"),
                 "{dir}: expected error[16-0015] from final Ring<M1, 0>:\n{out}"
+            );
+            assert!(
+                !out.contains("error[16-0019]"),
+                "{dir}: unexpected work limit diagnostic:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_cli_check_isolates_nested_computed_recursive_adt_budgets() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("d/fe.toml", "[ingot]\nname = \"d\"\nversion = \"0.1.0\"\n");
+    let mut dep_src = String::from(
+        "unsafe const fn raw() -> usize { 1 }\n\
+         pub trait HasLen { const LEN: usize }\n",
+    );
+    for i in 0..70 {
+        dep_src.push_str(&format!(
+            "pub struct T{i} {{}}\nimpl HasLen for T{i} {{ const LEN: usize = 1 }}\n"
+        ));
+    }
+    dep_src.push_str(
+        "pub struct M1 {}\n\
+         impl HasLen for M1 { const LEN: usize = unsafe { raw() } }\n\
+         pub struct Payload<T: HasLen> { pub buf: [u8; T::LEN] }\n\
+         pub struct Ring<T: HasLen, const N: usize> {\n\
+             pub next: *Ring<T, { (N + 1) % 2 }>,\n\
+             pub payload: Payload<T>,\n\
+             pub item: T,\n\
+         }\n\
+         pub struct ManySafe {\n",
+    );
+    for i in 0..70 {
+        dep_src.push_str(&format!("    pub f{i}: Ring<T{i}, 0>,\n"));
+    }
+    dep_src.push_str(
+        "}\n\
+         impl HasLen for ManySafe { const LEN: usize = 1 }\n\
+         pub struct ManyUnsafe {\n",
+    );
+    for i in 0..70 {
+        dep_src.push_str(&format!("    pub f{i}: Ring<T{i}, 0>,\n"));
+    }
+    dep_src.push_str(
+        "    pub last: Ring<M1, 0>,\n\
+         }\n\
+         impl HasLen for ManyUnsafe { const LEN: usize = 1 }\n",
+    );
+    write_file("d/src/lib.fe", &dep_src);
+
+    // Nested safe `Ring<ManySafe, 0>` must succeed without spurious 16-0019.
+    write_file(
+        "app_safe/fe.toml",
+        "[ingot]\nname = \"app_safe\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nd = { path = \"../d\" }\n",
+    );
+    write_file(
+        "app_safe/src/lib.fe",
+        "use d::{ManySafe, Ring}\npub fn f(_ r: Ring<ManySafe, 0>) -> usize { 1 }\n",
+    );
+    let (out, rc) = run_fe_check_bounded(&root.join("app_safe"), 90)
+        .expect("app_safe: checking did not finish within 90 s");
+    assert_eq!(
+        rc, 0,
+        "app_safe: nested safe independent rings must succeed:\n{out}"
+    );
+    assert!(
+        !out.contains("error[16-0019]"),
+        "app_safe: unexpected work limit diagnostic:\n{out}"
+    );
+
+    // Nested `Ring<ManyUnsafe, 0>` must still find `Ring<M1, 0>` at the tail.
+    for granted in [false, true] {
+        let dir = if granted {
+            "app_unsafe_allowed"
+        } else {
+            "app_unsafe_denied"
+        };
+        let allow = if granted { ", allow_unsafe = true" } else { "" };
+        write_file(
+            &format!("{dir}/fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{dir}\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\nd = {{ path = \"../d\"{allow} }}\n"
+            ),
+        );
+        write_file(
+            &format!("{dir}/src/lib.fe"),
+            "use d::{ManyUnsafe, Ring}\npub fn f(_ r: Ring<ManyUnsafe, 0>) -> usize { 1 }\n",
+        );
+        let (out, rc) = run_fe_check_bounded(&root.join(dir), 90)
+            .unwrap_or_else(|| panic!("{dir}: checking did not finish within 90 s"));
+        if granted {
+            assert_eq!(
+                rc, 0,
+                "{dir}: expected acceptance with allow_unsafe:\n{out}"
+            );
+        } else {
+            assert_ne!(rc, 0, "{dir}: expected trust denial:\n{out}");
+            assert!(
+                out.contains("error[16-0015]"),
+                "{dir}: expected error[16-0015] from nested Ring<M1, 0>:\n{out}"
+            );
+            assert!(
+                !out.contains("error[16-0019]"),
+                "{dir}: unexpected work limit diagnostic:\n{out}"
             );
         }
     }
