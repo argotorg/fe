@@ -254,13 +254,8 @@ fn describe_const_computation_in_context<'db>(
     config: CtfeConfig,
     cx: &mut ForceContext<'db>,
 ) -> EvalOutcome<'db, ConstDesc<'db>> {
-    let extracted = extract_whole_const_term(db, computation, &config).map(|(term, entered)| {
-        // The bodies the term inlines run in no machine: what entering them
-        // records is carried here.
-        cx.evidence.union(db, entered);
-        term
-    });
-    if let Some(provenance) = extracted.as_ref()
+    let extracted = extract_whole_const_term(db, computation, &config);
+    if let Some((provenance, _)) = extracted.as_ref()
         && let ConstTyData::Abstract(expr, _) = provenance.term.data(db)
         && let ConstExpr::Invocation(invocation) = expr.data(db)
         && let BodyOwner::Func(func, _) = invocation.key.owner(db)
@@ -268,10 +263,14 @@ fn describe_const_computation_in_context<'db>(
         && func.body(db).is_none()
         && ctfe_extern_intrinsic_kind(db, func).is_none()
     {
+        let (provenance, entered) = extracted.expect("extracted term is Some");
+        // The bodies the term inlines run in no machine: what entering them
+        // records is carried here.
+        cx.evidence.union(db, entered);
         for (index, arg) in invocation.args.iter().copied().enumerate() {
             let child = match term_child_provenance(
                 db,
-                Some(provenance),
+                Some(&provenance),
                 arg,
                 index,
                 computation.origin(db),
@@ -288,26 +287,33 @@ fn describe_const_computation_in_context<'db>(
         return EvalOutcome::Ready(ConstDesc::term_with_provenance(
             db,
             computation.parameter_owner(db),
-            provenance.clone(),
+            provenance,
         ));
     }
-    if let Some(provenance) = extracted
-        && matches!(
+    if let Some((provenance, entered)) = extracted {
+        let mut probe_cx = ForceContext::new(config);
+        probe_cx.steps = cx.steps;
+        if matches!(
             force_const_term_operand(
                 db,
                 TyId::const_ty(db, provenance.term),
-                cx,
+                &mut probe_cx,
                 computation.origin(db),
                 Some(&provenance),
             ),
             Err(EvalStop::Blocked(_))
-        )
-    {
-        return EvalOutcome::Ready(ConstDesc::term_with_provenance(
-            db,
-            computation.parameter_owner(db),
-            provenance,
-        ));
+        ) {
+            // The bodies the term inlines run in no machine: what entering
+            // them records is carried here only when the extracted term is kept.
+            cx.steps = probe_cx.steps;
+            cx.evidence.union(db, entered);
+            cx.evidence.union(db, probe_cx.evidence.finish(db));
+            return EvalOutcome::Ready(ConstDesc::term_with_provenance(
+                db,
+                computation.parameter_owner(db),
+                provenance,
+            ));
+        }
     }
     let forced = force_const_computation(db, computation, config);
     cx.evidence.union(db, forced.evidence);
@@ -341,7 +347,7 @@ fn extract_whole_const_term<'db>(
         depth_limit: config.recursion_limit.min(64),
         evidence: EvidenceBuilder::default(),
     };
-    let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction)?;
+    let term = extract_pure_body_term(db, key, &[], &[], &[], false, &mut extraction)?;
     let mut observed = 0;
     (term.term.ty(db) == computation.result_ty(db)
         && term.preserves_source_order(&mut observed)
@@ -385,11 +391,12 @@ fn extract_pure_body_term<'db>(
     inputs: &[TermProvenance<'db>],
     stack: &[BodyOwner<'db>],
     frames: &[TermCallFrame<'db>],
+    in_branch: bool,
     extraction: &mut TermExtraction<'db>,
 ) -> Option<TermProvenance<'db>> {
     // An attempt that is abandoned inlines nothing, so it records nothing.
     let saved = extraction.evidence.clone();
-    let term = extract_inlined_body_term(db, key, inputs, stack, frames, extraction);
+    let term = extract_inlined_body_term(db, key, inputs, stack, frames, in_branch, extraction);
     if term.is_none() {
         extraction.evidence = saved;
     }
@@ -402,6 +409,7 @@ fn extract_inlined_body_term<'db>(
     inputs: &[TermProvenance<'db>],
     stack: &[BodyOwner<'db>],
     frames: &[TermCallFrame<'db>],
+    in_branch: bool,
     extraction: &mut TermExtraction<'db>,
 ) -> Option<TermProvenance<'db>> {
     // Execution rejects a non-const function, so a term must not erase it. A
@@ -419,8 +427,15 @@ fn extract_inlined_body_term<'db>(
     stack.push(key.owner(db));
     let instance = SemanticInstance::new(db, key);
     let body = instance.admitted_body(db).ok()?;
+    let entered = entry_evidence(db, instance);
+    // Do not inline a body that carries entry evidence into a conditional arm:
+    // the extracted `Select` only forces the taken arm, whereas the extraction
+    // accumulator spans both arms.
+    if in_branch && !entered.is_empty() {
+        return None;
+    }
     // Inlining records what entering the body would (`entry_evidence`).
-    extraction.evidence.union(db, entry_evidence(db, instance));
+    extraction.evidence.union(db, entered);
     if body.entry_locals.len() != inputs.len() || body.blocks.is_empty() {
         return None;
     }
@@ -472,6 +487,7 @@ fn extract_inlined_body_term<'db>(
         body,
         stack,
         frames,
+        in_branch,
         extraction,
         reachable,
         post_dominators: None,
@@ -545,6 +561,7 @@ struct BodyTermWalk<'a, 'db> {
     body: &'db SemanticBody<'db>,
     stack: Vec<BodyOwner<'db>>,
     frames: &'a [TermCallFrame<'db>],
+    in_branch: bool,
     extraction: &'a mut TermExtraction<'db>,
     reachable: Vec<bool>,
     post_dominators: Option<Vec<FxHashSet<usize>>>,
@@ -581,15 +598,20 @@ impl<'db> BodyTermWalk<'_, 'db> {
                 } => {
                     let merge = self.join_of(current)?;
                     let cond_term = state.terms.get_mut(cond.value.index())?.take()?;
+                    let prev_in_branch = self.in_branch;
+                    self.in_branch = true;
                     let mut arms = Vec::with_capacity(2);
                     for entry in [then_bb, else_bb] {
                         let mut arm = state.clone();
-                        let BodyTermExit::Join = self.walk(entry.index(), Some(merge), &mut arm)?
+                        let Some(BodyTermExit::Join) =
+                            self.walk(entry.index(), Some(merge), &mut arm)
                         else {
+                            self.in_branch = prev_in_branch;
                             return None;
                         };
                         arms.push(arm);
                     }
+                    self.in_branch = prev_in_branch;
                     let [then_arm, else_arm] = <[_; 2]>::try_from(arms).ok()?;
                     self.select(
                         cond.value,
@@ -807,6 +829,7 @@ impl<'db> BodyTermWalk<'_, 'db> {
                         &[],
                         &self.stack,
                         &nested_frames,
+                        self.in_branch,
                         self.extraction,
                     )?,
                     Vec::new(),
@@ -971,6 +994,7 @@ impl<'db> BodyTermWalk<'_, 'db> {
                         &operands,
                         &self.stack,
                         &nested_frames,
+                        self.in_branch,
                         self.extraction,
                     )
                 } else {
@@ -1007,6 +1031,7 @@ impl<'db> BodyTermWalk<'_, 'db> {
                         &operands,
                         &self.stack,
                         &nested_frames,
+                        self.in_branch,
                         self.extraction,
                     )?
                 };

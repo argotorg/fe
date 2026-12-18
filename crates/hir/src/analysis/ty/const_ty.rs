@@ -4,8 +4,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 
 use crate::core::hir_def::{
-    BinOp, Body, Const, Expr, ExprId, GenericParamOwner, HirIngot, IdentId, ImplTrait, IntegerId,
-    LitKind, Partial, PathId, Stmt, UnOp,
+    BinOp, BlockKind, Body, Const, Expr, ExprId, GenericParamOwner, HirIngot, IdentId, ImplTrait,
+    IntegerId, LitKind, Partial, PathId, Stmt, UnOp,
 };
 use salsa::SalsaValue;
 
@@ -2016,7 +2016,10 @@ fn eval_int_expr<'db>(
         return Err(ConstIntError::NotIntExpr);
     };
     match data {
-        Expr::Block(stmts, _) => {
+        Expr::Block(stmts, kind) => {
+            if *kind == BlockKind::Unsafe {
+                return Err(ConstIntError::NotIntExpr);
+            }
             let [stmt] = stmts.as_slice() else {
                 return Err(ConstIntError::NotIntExpr);
             };

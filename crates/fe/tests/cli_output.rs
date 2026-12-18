@@ -10058,6 +10058,148 @@ fn test_cli_check_judges_an_empty_unsafe_block_that_evaluation_runs() {
     }
 }
 
+#[test]
+fn test_cli_check_judges_unsafe_block_folded_as_integer_const() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "pub struct Def<const N: usize = { unsafe { 4 } }> {}\n\
+         pub const NUM: usize = unsafe { 4 }\n\
+         pub type Arr = [u8; 1 + unsafe { 4 }]\n",
+    );
+    let cases = [
+        ("default_arg", "pub fn f(_ d: u::Def) -> usize { 1 }\n"),
+        (
+            "named_const",
+            "pub const X: usize = u::NUM\npub fn f() -> usize { X }\n",
+        ),
+        ("array_len", "pub fn f(_ a: u::Arr) -> usize { 1 }\n"),
+    ];
+    for (case, src) in cases {
+        for granted in [false, true] {
+            let dir = format!("{case}_{}", if granted { "allowed" } else { "denied" });
+            let allow = if granted { ", allow_unsafe = true" } else { "" };
+            write_file(
+                &format!("{dir}/fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                     [dependencies]\nu = {{ path = \"../u\"{allow} }}\n"
+                ),
+            );
+            write_file(&format!("{dir}/src/lib.fe"), src);
+            let (out, rc) = run_fe_check_bounded(&root.join(&dir), 60)
+                .unwrap_or_else(|| panic!("{dir}: checking did not finish within 60 s"));
+            if granted {
+                assert_eq!(rc, 0, "{dir}: expected success with allow_unsafe:\n{out}");
+            } else {
+                assert_ne!(rc, 0, "{dir}: expected a trust error:\n{out}");
+                assert!(
+                    out.contains("error[16-0015]") && out.contains("`u`"),
+                    "{dir}: expected a denial naming `u`:\n{out}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_cli_check_does_not_charge_inlined_helper_in_untaken_const_branch() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "pub unsafe trait Tag {}\n\
+         unsafe impl Tag for u8 {}\n",
+    );
+    write_file(
+        "d/fe.toml",
+        "[ingot]\nname = \"d\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "d/src/lib.fe",
+        "pub const fn rely_on_u<T: u::Tag>() -> usize { 4 }\n\
+         pub const fn choose_closed(_ flag: bool) -> usize {\n\
+             if flag { rely_on_u<u8>() } else { 1 }\n\
+         }\n\
+         pub const fn choose_open(_ n: usize) -> usize {\n\
+             if n > 0 { rely_on_u<u8>() } else { 1 }\n\
+         }\n\
+         pub type ClosedUntaken = [u8; choose_closed(false)]\n\
+         pub type ClosedTaken = [u8; choose_closed(true)]\n\
+         pub type Open<const N: usize> = [u8; choose_open(N)]\n",
+    );
+    let untaken = [
+        (
+            "closed_untaken",
+            "pub fn f(_ a: d::ClosedUntaken) -> usize { 1 }\n",
+        ),
+        ("open_untaken", "pub fn f(_ a: d::Open<0>) -> usize { 1 }\n"),
+        (
+            "local_untaken",
+            "pub fn f(_ a: [u8; if false { d::rely_on_u<u8>() } else { 1 }]) -> usize { 1 }\n",
+        ),
+    ];
+    for (name, src) in untaken {
+        write_file(
+            &format!("{name}/fe.toml"),
+            "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             [dependencies]\nd = { path = \"../d\" }\n",
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 60)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 60 s"));
+        assert_eq!(rc, 0, "{name}: untaken branch must not be charged:\n{out}");
+        assert!(
+            !out.contains("error[16-0015]"),
+            "{name}: untaken branch must not trigger 16-0015:\n{out}"
+        );
+    }
+    let taken = [
+        (
+            "closed_taken",
+            "pub fn f(_ a: d::ClosedTaken) -> usize { 1 }\n",
+        ),
+        ("open_taken", "pub fn f(_ a: d::Open<1>) -> usize { 1 }\n"),
+        (
+            "local_taken",
+            "pub fn f(_ a: [u8; if true { d::rely_on_u<u8>() } else { 1 }]) -> usize { 1 }\n",
+        ),
+    ];
+    for (name, src) in taken {
+        write_file(
+            &format!("{name}/fe.toml"),
+            "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             [dependencies]\nd = { path = \"../d\" }\n",
+        );
+        write_file(&format!("{name}/src/lib.fe"), src);
+        let (out, rc) = run_fe_check_bounded(&root.join(name), 60)
+            .unwrap_or_else(|| panic!("{name}: checking did not finish within 60 s"));
+        assert_ne!(rc, 0, "{name}: taken branch must fail trust check:\n{out}");
+        assert!(
+            out.contains("error[16-0015]") && out.contains("`u`"),
+            "{name}: taken branch must deny naming `u`:\n{out}"
+        );
+    }
+}
+
 /// The package `u` of the programs that follow: a constant function whose body
 /// has an `unsafe` block, and no grant.
 fn write_unsafe_peek_package(root: &Path) {
