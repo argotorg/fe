@@ -1,0 +1,37 @@
+trait Shape where Self: * -> * {
+    const SIZE: usize
+}
+trait Transform: Shape where Self: * -> * {
+    type Out: * -> * + Shape
+}
+fn expect<S: * -> * + Shape, const N: usize>() where S::SIZE == N {}
+fn consume<S: * -> * + Transform, const N: usize>()
+    where S::SIZE == N, S::Out::SIZE == S::SIZE {
+    expect<S::Out, N>()
+}
+
+fn same<const A: usize, const B: usize>() where A == B {}
+fn chain<const A: usize, const B: usize, const C: usize, const D: usize>()
+    where D == C, B == C, B == A {
+    same<A, D>()
+    same<C, B>()
+}
+
+fn identity<const M: usize>() {
+    same<M, M>()
+}
+
+fn relay<A: * -> * + Transform, B: * -> * + Transform, const M: usize>()
+    where A::SIZE == B::SIZE, B::SIZE == M, A::Out::SIZE == A::SIZE {
+    consume<A, M>()
+}
+
+fn swapped<S: * -> * + Shape, T: * -> * + Shape, const X: usize, const Y: usize>()
+    where S::SIZE == X, T::SIZE == Y, X == Y {
+    expect<T, X>()
+}
+
+const fn valid_same<const A: usize, const B: usize>() -> bool where A == B {
+    true
+}
+fn identity_in_where<const M: usize>() where valid_same<M, M>() {}

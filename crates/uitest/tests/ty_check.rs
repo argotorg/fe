@@ -380,3 +380,24 @@ fn closure_access_capture_diagnostics() {
         ["error[16-0002]: move conflict in `fn real_move_conflict`"]
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn size_equalities_compose_only_through_shared_paths() {
+    let source = include_str!("../fixtures/size_equalities.fe");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/size_equalities.fe");
+    let result = diagnostics(&mut DriverDataBase::default(), path, source);
+    assert!(result.is_empty(), "{result}");
+    let errors = error_headlines(
+        &mut DriverDataBase::default(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/fixtures/size_equalities_errors.fe"
+        ),
+        include_str!("../fixtures/size_equalities_errors.fe"),
+    );
+    assert_eq!(
+        errors,
+        ["error[8-0093]: const requirement is not satisfied"; 5]
+    );
+}
