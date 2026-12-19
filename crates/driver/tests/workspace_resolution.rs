@@ -1043,7 +1043,7 @@ version = "0.1.0"
     let mismatched_ws_url = Url::from_directory_path(mismatched_ws.as_std_path()).unwrap();
     let mismatched_core_url = Url::from_directory_path(mismatched_core.as_std_path()).unwrap();
     let mut db = DriverDataBase::default();
-    assert!(!init_ingot(&mut db, &mismatched_core_url));
+    assert!(init_ingot(&mut db, &mismatched_core_url));
     assert!(
         db.dependency_graph()
             .workspace_member_records(&db, &mismatched_ws_url)
@@ -1095,8 +1095,9 @@ version = "0.1.0"
     assert!(
         db.dependency_graph()
             .workspace_member_records(&db, &matching_ws_url)
-            .is_empty(),
-        "direct builtin check must not register selected workspace members"
+            .iter()
+            .any(|record| record.url == matching_core_url),
+        "direct member check must register valid selected workspace core member"
     );
     assert_eq!(
         db.dependency_graph()
@@ -1291,7 +1292,7 @@ version = "0.2.0"
         warm_core_url.join("fe.toml").unwrap(),
         mismatched_core_toml.to_string(),
     );
-    assert!(!init_ingot(&mut db, &warm_core_url));
+    assert!(init_ingot(&mut db, &warm_core_url));
     assert_eq!(
         db.dependency_graph()
             .workspace_builtin_member(&db, &warm_ws_url, "core"),
@@ -3228,4 +3229,290 @@ members = ["ingots/app", "ingots/lib", "ingots/std"]
     let lib_trusted = db.dependency_graph().trusted_ingots_for(&db, &lib_url);
     assert!(lib_trusted.contains(&std_url));
     assert!(lib_trusted.contains(&ext_url));
+}
+
+#[test]
+fn cold_direct_member_init_discovers_selected_workspace_std_and_grants() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let ws = root.join("ws");
+    let std = ws.join("ingots/std");
+    let app = ws.join("ingots/app");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/std"]
+"#,
+    );
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &app_url));
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == std_url),
+        "cold direct member check must discover selected workspace std"
+    );
+    assert!(
+        std_url
+            .ingot(&db)
+            .expect("std ingot")
+            .root_file(&db)
+            .is_ok()
+    );
+    let trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(trusted.contains(&std_url));
+    assert!(trusted.contains(&ext_url));
+}
+
+#[test]
+fn reselecting_modified_std_while_rechecking_overriding_app_does_not_republish_stale_grants() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let custom_std = root.join("custom_std");
+    let ws = root.join("ws");
+    let app = ws.join("ingots/app");
+    let lib = ws.join("ingots/lib");
+    let std = ws.join("ingots/std");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    write_file(
+        &custom_std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+"#,
+    );
+    write_file(
+        &custom_std.join("src/lib.fe"),
+        "pub fn custom_std_fn() {}\n",
+    );
+
+    let all_members_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/lib", "ingots/std"]
+"#;
+    write_file(&ws.join("fe.toml"), all_members_ws_toml);
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "../../../custom_std" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn app_fn() {}\n");
+    write_file(
+        &lib.join("fe.toml"),
+        r#"
+[ingot]
+name = "lib"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&lib.join("src/lib.fe"), "pub fn lib_fn() {}\n");
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+    let lib_url = Url::from_directory_path(lib.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+    let initial_trusted = db.dependency_graph().trusted_ingots_for(&db, &lib_url);
+    assert!(initial_trusted.contains(&std_url));
+    assert!(initial_trusted.contains(&ext_url));
+
+    let deselected_ws_toml = r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/lib", "ingots/std"]
+default-members = ["ingots/app", "ingots/lib"]
+"#;
+    write_file(&ws.join("fe.toml"), deselected_ws_toml);
+    db.workspace().update(
+        &mut db,
+        ws_url.join("fe.toml").unwrap(),
+        deselected_ws_toml.to_string(),
+    );
+    assert!(!init_ingot(&mut db, &app_url));
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &ws_url)
+            .iter()
+            .any(|record| record.url == std_url)
+    );
+
+    let revoked_std_toml = r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#;
+    write_file(&std.join("fe.toml"), revoked_std_toml);
+    db.workspace().update(
+        &mut db,
+        std_url.join("fe.toml").unwrap(),
+        revoked_std_toml.to_string(),
+    );
+    write_file(&ws.join("fe.toml"), all_members_ws_toml);
+    db.workspace().update(
+        &mut db,
+        ws_url.join("fe.toml").unwrap(),
+        all_members_ws_toml.to_string(),
+    );
+
+    assert!(!init_ingot(&mut db, &app_url));
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &ws_url)
+            .iter()
+            .any(|record| record.url == std_url),
+        "std whose dependencies were not re-resolved must not be republished to siblings"
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &lib_url)
+            .contains(&ext_url)
+    );
+
+    assert!(!init_ingot(&mut db, &lib_url));
+    let final_trusted = db.dependency_graph().trusted_ingots_for(&db, &lib_url);
+    assert!(final_trusted.contains(&std_url));
+    assert!(!final_trusted.contains(&ext_url));
+}
+
+#[test]
+fn direct_init_of_non_default_core_skips_selected_workspace_std() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ws = root.join("ws");
+    let core = ws.join("ingots/core");
+    let std = ws.join("ingots/std");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/core", "ingots/std"]
+default-members = ["ingots/std"]
+"#,
+    );
+    write_file(
+        &core.join("fe.toml"),
+        r#"
+[ingot]
+name = "core"
+version = "0.1.0"
+"#,
+    );
+    write_file(&core.join("src/lib.fe"), "pub fn core_fn() {}\n");
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+missing = { path = "../does_not_exist" }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let core_url = Url::from_directory_path(core.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &core_url));
+    assert!(!db.dependency_graph().contains_url(&db, &std_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws_url, "core"),
+        Some(core_url)
+    );
 }

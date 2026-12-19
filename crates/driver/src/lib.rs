@@ -279,7 +279,7 @@ fn init_ingot_graph(db: &mut DriverDataBase, ingot_url: &Url) -> bool {
         resolved_urls.insert(builtin_url);
         resolved_urls.extend(handler.resolved_ingot_urls());
     }
-    handler.publish_pending_workspace_members(&failed_builtins);
+    handler.publish_pending_workspace_members(&resolved_urls, &failed_builtins);
 
     let mut had_diagnostics = handler.had_diagnostics();
 

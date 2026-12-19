@@ -169,8 +169,27 @@ impl<'a> IngotHandler<'a> {
             if pending_core.is_none() && pending_std.is_none() {
                 continue;
             }
-            let is_core = core_url.as_ref() == Some(member_url);
-            let is_std = std_url.as_ref() == Some(member_url);
+            let ingot_kind = self
+                .db
+                .workspace()
+                .containing_ingot(self.db, member_url.clone())
+                .map(|ingot| ingot.kind(self.db));
+            let is_core = core_url.as_ref() == Some(member_url)
+                || self
+                    .db
+                    .dependency_graph()
+                    .workspace_builtin_member(self.db, &workspace_root, "core")
+                    .as_ref()
+                    == Some(member_url)
+                || ingot_kind == Some(common::ingot::IngotKind::Core);
+            let is_std = std_url.as_ref() == Some(member_url)
+                || self
+                    .db
+                    .dependency_graph()
+                    .workspace_builtin_member(self.db, &workspace_root, "std")
+                    .as_ref()
+                    == Some(member_url)
+                || ingot_kind == Some(common::ingot::IngotKind::Std);
             let explicit_deps = self
                 .db
                 .dependency_graph()
@@ -197,7 +216,11 @@ impl<'a> IngotHandler<'a> {
         None
     }
 
-    pub fn publish_pending_workspace_members(&mut self, failed_builtins: &HashSet<Url>) {
+    pub fn publish_pending_workspace_members(
+        &mut self,
+        resolved_urls: &HashSet<Url>,
+        failed_builtins: &HashSet<Url>,
+    ) {
         let updates = std::mem::take(&mut self.pending_workspace_member_updates);
         for (workspace_root, mut records) in updates {
             records.retain(|record| {
@@ -212,16 +235,22 @@ impl<'a> IngotHandler<'a> {
                 if !matches!(record.name.as_str(), "core" | "std") {
                     return true;
                 }
-                !failed_builtins.contains(&record.url)
-                    && self
-                        .db
-                        .dependency_graph()
-                        .contains_url(self.db, &record.url)
+                resolved_urls.contains(&record.url)
+                    && !failed_builtins.contains(&record.url)
                     && matches!(self.config_at_url(&record.url), Ok(Config::Ingot(_)))
             });
-            self.db
-                .dependency_graph()
-                .replace_workspace_members(self.db, &workspace_root, records);
+            if !records.is_empty()
+                || self
+                    .db
+                    .dependency_graph()
+                    .has_workspace_members_entry(self.db, &workspace_root)
+            {
+                self.db.dependency_graph().replace_workspace_members(
+                    self.db,
+                    &workspace_root,
+                    records,
+                );
+            }
             self.revalidate_checked_workspace_builtin_entries(&workspace_root);
         }
     }
@@ -1223,12 +1252,16 @@ impl<'a> IngotHandler<'a> {
                 .workspace_builtin_member(self.db, workspace_root, name)
                 .is_some()
         });
-        if !has_tracked_workspace && !has_builtins {
+        let is_checked_workspace = self
+            .db
+            .dependency_graph()
+            .is_checked_workspace(self.db, workspace_root);
+        if !has_tracked_workspace && !has_builtins && !is_checked_workspace {
             return;
         }
 
-        if has_tracked_workspace {
-            match self.config_at_url(workspace_root) {
+        if has_tracked_workspace || is_checked_workspace {
+            match self.config_from_db_or_disk(workspace_root) {
                 Ok(Config::Workspace(workspace_config)) => {
                     let workspace = workspace_config.workspace;
                     match crate::expand_workspace_members(
@@ -1352,20 +1385,24 @@ impl<'a> IngotHandler<'a> {
                     }
                 }
                 Ok(Config::Ingot(_)) => {
-                    self.db
-                        .dependency_graph()
-                        .remove_workspace_root(self.db, workspace_root);
+                    if has_tracked_workspace {
+                        self.db
+                            .dependency_graph()
+                            .remove_workspace_root(self.db, workspace_root);
+                    }
                     return;
                 }
                 Err(_) => {
-                    self.db
-                        .dependency_graph()
-                        .clear_workspace_members(self.db, workspace_root);
-                    self.db.dependency_graph().reconcile_workspace_member_roots(
-                        self.db,
-                        workspace_root,
-                        &HashSet::new(),
-                    );
+                    if has_tracked_workspace {
+                        self.db
+                            .dependency_graph()
+                            .clear_workspace_members(self.db, workspace_root);
+                        self.db.dependency_graph().reconcile_workspace_member_roots(
+                            self.db,
+                            workspace_root,
+                            &HashSet::new(),
+                        );
+                    }
                     return;
                 }
             }
