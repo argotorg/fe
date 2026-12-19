@@ -1,12 +1,14 @@
 ---
 source: crates/uitest/tests/ty_check.rs
-assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/capability_gated_local_mut_effects.fe
 ---
 error[3-0073]: compile-time destructor in `fn drop_inside_mut`
     ┌─ capability_gated_local_mut_effects.fe:161:9
     │
+153 │     let t = Token { id: 1 }
+    │         - destroying `Token` may run a `Drop` implementation, which compile-time code cannot
+    ·
 161 │         drop_inside_mut()
     │         ^^^^^^^^^^^^^^^^^ while evaluating this
 

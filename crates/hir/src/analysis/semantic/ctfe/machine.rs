@@ -63,14 +63,17 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub struct CtfeConfig {
     pub step_limit: usize,
+    pub const_ref_step_limit: usize,
     pub recursion_limit: usize,
     pub profile: EvalProfile,
 }
 
 impl Default for CtfeConfig {
     fn default() -> Self {
+        let step_limit = 1_000_000;
         Self {
-            step_limit: 1_000_000,
+            step_limit,
+            const_ref_step_limit: step_limit,
             recursion_limit: 64,
             profile: EvalProfile::PureType,
         }
@@ -318,6 +321,20 @@ fn eval_body_owner_const_with_args_cycle_initial<'db>(
     }))
 }
 
+pub(super) struct OptionalFoldBudget<'db> {
+    pub(super) remaining_steps: usize,
+    const_results: FxHashMap<SemanticInstanceKey<'db>, EvalResult<'db, SemConstId<'db>>>,
+}
+
+impl<'db> OptionalFoldBudget<'db> {
+    pub(super) fn new(step_limit: usize) -> Self {
+        Self {
+            remaining_steps: step_limit,
+            const_results: FxHashMap::default(),
+        }
+    }
+}
+
 pub(super) fn attempt_optional_const_fold<'db>(
     db: &'db dyn HirAnalysisDb,
     body: &SemanticBody<'db>,
@@ -325,7 +342,7 @@ pub(super) fn attempt_optional_const_fold<'db>(
     expr: &SExpr<'db>,
     locals: &[Option<SemConstId<'db>>],
     origin: SemOrigin<'db>,
-    remaining_steps: &mut usize,
+    budget: &mut OptionalFoldBudget<'db>,
 ) -> FoldAttempt<'db> {
     // Opportunistic expression folding evaluates a single expression in an
     // isolated throwaway frame and discards any mutations to caller places.
@@ -345,16 +362,19 @@ pub(super) fn attempt_optional_const_fold<'db>(
             CtfeError::NotConstEvaluable { origin },
         ));
     }
-    if *remaining_steps == 0 {
+    if budget.remaining_steps == 0 {
         return FoldAttempt::NotFoldable(FoldMissReason::ReachedFailure(
             CtfeError::StepLimitExceeded { origin },
         ));
     }
     let config = CtfeConfig {
-        step_limit: *remaining_steps,
+        step_limit: budget.remaining_steps,
+        const_ref_step_limit: budget.remaining_steps,
         ..CtfeConfig::default()
     };
     let mut machine = CtfeMachine::new(db, config);
+    machine.isolate_const_ref_budget = false;
+    machine.const_results = std::mem::take(&mut budget.const_results);
     let attempt = match machine.eval_expr_with_locals(body, result_ty, expr.clone(), locals, origin)
     {
         Ok(value) if sem_const_dependency(db, value).is_none() => {
@@ -379,7 +399,8 @@ pub(super) fn attempt_optional_const_fold<'db>(
         }
         Err(EvalStop::Failed(failure)) => FoldAttempt::InvariantFailure(failure),
     };
-    *remaining_steps = remaining_steps.saturating_sub(machine.steps);
+    budget.const_results = std::mem::take(&mut machine.const_results);
+    budget.remaining_steps = budget.remaining_steps.saturating_sub(machine.steps);
     attempt
 }
 
@@ -387,6 +408,7 @@ struct CtfeMachine<'db, 'body> {
     db: &'db dyn HirAnalysisDb,
     config: CtfeConfig,
     steps: usize,
+    isolate_const_ref_budget: bool,
     instance_cache: FxHashMap<SemanticInstanceKey<'db>, SemanticInstance<'db>>,
     frames: Vec<CtfeFrame<'db, 'body>>,
     /// Memoized results of const-item references evaluated by this machine.
@@ -1010,6 +1032,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             db,
             config,
             steps: 0,
+            isolate_const_ref_budget: true,
             instance_cache: FxHashMap::default(),
             frames: Vec::new(),
             opened_session: None,
@@ -1181,8 +1204,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
 
         self.const_stack.push(key);
-        let saved_steps = self.steps;
-        self.steps = 0;
+        let saved_budget = self.isolate_const_ref_budget.then(|| {
+            let saved = (self.steps, self.config.step_limit);
+            self.steps = 0;
+            self.config.step_limit = self.config.const_ref_step_limit;
+            saved
+        });
         let result = self
             .eval_instance(
                 SemanticInstance::new(self.db, key),
@@ -1204,7 +1231,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 CtfeValue::Ref(_) => Err(CtfeError::InvalidBorrow { origin }.into()),
             });
-        self.steps = saved_steps;
+        if let Some((saved_steps, saved_limit)) = saved_budget {
+            self.steps = saved_steps;
+            self.config.step_limit = saved_limit;
+        }
         self.const_stack.pop();
         self.const_results.insert(key, result.clone());
         result
@@ -1325,19 +1355,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 LocalBinding::EffectParam {
                     site: EffectParamSite::Closure(def),
                     idx,
+                    is_mut: binding_is_mut,
                     ..
                 } if matches!(
                     instance.key(self.db).owner(self.db),
                     BodyOwner::Closure { def: owner, .. } if owner == def
                 ) =>
                 {
-                    // `LocalBinding::effect` marks closure effect bindings mutable
-                    // while their body is still being checked; read the finalized
-                    // mutability from the closure's inferred effect row.
+                    // `LocalBinding::effect` marks declared closure effect bindings
+                    // mutable while their body is checked, so read those from the
+                    // finalized effect row; expanded row components already carry
+                    // their exact `binding_is_mut`.
                     let is_mut =
                         crate::analysis::ty::closure::closure_effect_requirements(self.db, def)
                             .get(idx)
-                            .is_some_and(|requirement| requirement.is_mut);
+                            .map_or(binding_is_mut, |requirement| requirement.is_mut);
                     Some((idx as u32, (*local, is_mut)))
                 }
                 _ => None,

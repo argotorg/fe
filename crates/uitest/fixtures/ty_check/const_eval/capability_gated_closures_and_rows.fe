@@ -1,3 +1,4 @@
+use core::marker::Copy
 use core::ops::Drop
 
 struct Config {
@@ -10,6 +11,11 @@ struct Counter {
 
 fn apply<F: Fn(u256) -> u256>(_ f: F, _ x: u256) -> u256 uses F::E {
     f(x)
+}
+
+fn wrap<F: Fn(u256) -> u256 + Copy>(_ f: F, _ x: u256) -> u256 uses F::E {
+    let g = |y: u256| apply(f, y)
+    g(x)
 }
 
 const DIRECT_CLOSURE: u256 = {
@@ -43,6 +49,13 @@ const MUT_EFFECT_CLOSURE: u256 = {
     var c = Counter { value: 20 }
     with (c) {
         apply(|x: u256| bump(x), 22)
+    }
+}
+
+const WRAPPED_MUT_EFFECT_CLOSURE: u256 = {
+    var c = Counter { value: 20 }
+    with (c) {
+        wrap(|z: u256| bump(z), 22)
     }
 }
 
@@ -80,6 +93,7 @@ static_assert(
         && PURE_HOF == 42
         && IMMUT_EFFECT_CLOSURE == 42
         && MUT_EFFECT_CLOSURE == 42
+        && WRAPPED_MUT_EFFECT_CLOSURE == 42
         && THEN_NON_COPY == 42
 )
 

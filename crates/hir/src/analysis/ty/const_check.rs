@@ -65,7 +65,9 @@ impl EvalProfile {
         match self {
             Self::PureType => {
                 if func.is_extern(db) {
-                    if ctfe_extern_intrinsic_kind(db, func).is_some() {
+                    if func.has_effects(db) {
+                        CalleeAdmission::UnsupportedEffects
+                    } else if ctfe_extern_intrinsic_kind(db, func).is_some() {
                         CalleeAdmission::Executable
                     } else if func.is_const(db) {
                         CalleeAdmission::SymbolicExtern
