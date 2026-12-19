@@ -248,7 +248,7 @@ pub fn describe_const_computation<'db>(
         && let BodyOwner::Func(func, mode) = invocation.key.owner(db)
         && func.body(db).is_none()
         && matches!(
-            EvalProfile::PureType.admit_func(db, func, mode),
+            config.profile.admit_func(db, func, mode),
             CalleeAdmission::SymbolicExtern
         )
     {
@@ -321,6 +321,7 @@ fn extract_whole_const_term<'db>(
         next_order: 0,
         remaining: config.step_limit.min(256),
         depth_limit: config.recursion_limit.min(64),
+        profile: config.profile,
     };
     let term = extract_pure_body_term(db, key, &[], &[], &[], &mut extraction)?;
     let mut observed = 0;
@@ -336,6 +337,7 @@ struct TermExtraction {
     next_order: usize,
     remaining: usize,
     depth_limit: usize,
+    profile: EvalProfile,
 }
 
 fn operation_provenance<'db>(
@@ -375,13 +377,13 @@ fn extract_pure_body_term<'db>(
             BodyOwner::Func(func, mode)
                 if func.is_extern(db)
                     || !matches!(
-                        EvalProfile::PureType.admit_func(db, func, mode),
+                        extraction.profile.admit_func(db, func, mode),
                         CalleeAdmission::Executable
                     )
         )
         || (matches!(owner, BodyOwner::Func(..) | BodyOwner::Closure { .. })
             && !matches!(
-                EvalProfile::PureType.admit_instance_effects(db, key),
+                extraction.profile.admit_instance_effects(db, key),
                 InstanceEffects::Pure
             ))
     {
@@ -1012,20 +1014,22 @@ impl<'db> BodyTermWalk<'_, 'db> {
                 } else {
                     None
                 };
-                let admitted_for_invocation = match EvalProfile::PureType.admit_func(db, func, mode)
-                {
-                    CalleeAdmission::SymbolicExtern => true,
-                    CalleeAdmission::Executable => {
-                        func.is_extern(db)
-                            || matches!(
-                                EvalProfile::PureType.admit_instance_effects(db, callee.key),
-                                InstanceEffects::Pure
-                            )
-                    }
-                    CalleeAdmission::DisallowedExtern | CalleeAdmission::UnsupportedEffects => {
-                        false
-                    }
-                };
+                let admitted_for_invocation =
+                    match self.extraction.profile.admit_func(db, func, mode) {
+                        CalleeAdmission::SymbolicExtern => true,
+                        CalleeAdmission::Executable => {
+                            func.is_extern(db)
+                                || matches!(
+                                    self.extraction
+                                        .profile
+                                        .admit_instance_effects(db, callee.key),
+                                    InstanceEffects::Pure
+                                )
+                        }
+                        CalleeAdmission::DisallowedExtern | CalleeAdmission::UnsupportedEffects => {
+                            false
+                        }
+                    };
                 let term = if let Some(term) = inlined {
                     term
                 } else if admitted_for_invocation
@@ -1108,6 +1112,7 @@ impl ForceContext {
         let config = CtfeConfig {
             step_limit: self.config.step_limit.saturating_sub(self.steps),
             recursion_limit: self.config.recursion_limit.saturating_sub(self.depth),
+            ..self.config
         };
         let (outcome, steps) = force_const_computation_with_cost(db, computation, config);
         self.steps = self.steps.saturating_add(steps);

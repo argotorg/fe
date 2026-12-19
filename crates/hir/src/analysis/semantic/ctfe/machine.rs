@@ -64,6 +64,7 @@ use super::{
 pub struct CtfeConfig {
     pub step_limit: usize,
     pub recursion_limit: usize,
+    pub profile: EvalProfile,
 }
 
 impl Default for CtfeConfig {
@@ -71,6 +72,7 @@ impl Default for CtfeConfig {
         Self {
             step_limit: 1_000_000,
             recursion_limit: 64,
+            profile: EvalProfile::PureType,
         }
     }
 }
@@ -323,13 +325,14 @@ pub(super) fn attempt_optional_const_fold<'db>(
     expr: &SExpr<'db>,
     locals: &[Option<SemConstId<'db>>],
     origin: SemOrigin<'db>,
+    remaining_steps: &mut usize,
 ) -> FoldAttempt<'db> {
     // Opportunistic expression folding evaluates a single expression in an
     // isolated throwaway frame and discards any mutations to caller places.
     // Never fold calls with mutable effects, and keep opportunistic call
     // folding restricted to explicit `const fn` callees so ordinary runtime
     // functions and closures stay executable (compile-time contexts enter
-    // `CtfeMachine::eval_root` directly under `EvalProfile::PureType`).
+    // `CtfeMachine::eval_root` directly under the request's `EvalProfile`).
     if let SExpr::Call {
         callee,
         effect_args,
@@ -342,8 +345,18 @@ pub(super) fn attempt_optional_const_fold<'db>(
             CtfeError::NotConstEvaluable { origin },
         ));
     }
-    let mut machine = CtfeMachine::new(db, CtfeConfig::default());
-    match machine.eval_expr_with_locals(body, result_ty, expr.clone(), locals, origin) {
+    if *remaining_steps == 0 {
+        return FoldAttempt::NotFoldable(FoldMissReason::ReachedFailure(
+            CtfeError::StepLimitExceeded { origin },
+        ));
+    }
+    let config = CtfeConfig {
+        step_limit: *remaining_steps,
+        ..CtfeConfig::default()
+    };
+    let mut machine = CtfeMachine::new(db, config);
+    let attempt = match machine.eval_expr_with_locals(body, result_ty, expr.clone(), locals, origin)
+    {
         Ok(value) if sem_const_dependency(db, value).is_none() => {
             match VerifiedConstValueId::from_complete_execution(db, value) {
                 Ok(value) => FoldAttempt::Folded(value),
@@ -365,7 +378,9 @@ pub(super) fn attempt_optional_const_fold<'db>(
             FoldAttempt::NotFoldable(FoldMissReason::ReachedFailure(err))
         }
         Err(EvalStop::Failed(failure)) => FoldAttempt::InvariantFailure(failure),
-    }
+    };
+    *remaining_steps = remaining_steps.saturating_sub(machine.steps);
+    attempt
 }
 
 struct CtfeMachine<'db, 'body> {
@@ -1146,26 +1161,28 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         result
     }
 
-    /// Evaluates a const-item reference in this machine, pushing a frame for
-    /// the referenced instance instead of re-entering the salsa eval
-    /// queries. The const stack makes recursive definitions a detected
-    /// error (with the reference site as the origin) rather than a salsa
-    /// dependency cycle, and results are memoized per machine so shared
-    /// sub-consts are evaluated once.
+    /// Evaluates a const-item reference under its own step budget, charging the
+    /// caller one step to read the referenced constant value. The const stack
+    /// makes recursive definitions a detected error (with the reference site as
+    /// the origin) rather than a salsa dependency cycle, and results are
+    /// memoized per machine so shared sub-consts are evaluated once.
     fn eval_const_ref_value(
         &mut self,
         cref: SemanticConstRef<'db>,
     ) -> EvalResult<'db, SemConstId<'db>> {
+        let origin = cref.origin(self.db);
+        self.bump(origin)?;
         let key = cref.instance(self.db);
         if let Some(result) = self.const_results.get(&key) {
             return result.clone();
         }
-        let origin = cref.origin(self.db);
         if self.const_stack.contains(&key) {
             return Err(CtfeError::RecursiveConst { origin }.into());
         }
 
         self.const_stack.push(key);
+        let saved_steps = self.steps;
+        self.steps = 0;
         let result = self
             .eval_instance(
                 SemanticInstance::new(self.db, key),
@@ -1187,6 +1204,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 }
                 CtfeValue::Ref(_) => Err(CtfeError::InvalidBorrow { origin }.into()),
             });
+        self.steps = saved_steps;
         self.const_stack.pop();
         self.const_results.insert(key, result.clone());
         result
@@ -1417,7 +1435,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         key: SemanticInstanceKey<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, ()> {
-        match EvalProfile::PureType.admit_instance_effects(self.db, key) {
+        match self.config.profile.admit_instance_effects(self.db, key) {
             InstanceEffects::Pure | InstanceEffects::MemoryProviders => Ok(()),
             InstanceEffects::Unsupported => Err(CtfeError::NotConstEvaluable { origin }.into()),
             InstanceEffects::Blocked(ty) => Err(EvalStop::Blocked(BlockedInfo::new(
@@ -1436,7 +1454,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         match instance.key(self.db).owner(self.db) {
             BodyOwner::Func(func, mode)
                 if !matches!(
-                    EvalProfile::PureType.admit_func(self.db, func, mode),
+                    self.config.profile.admit_func(self.db, func, mode),
                     CalleeAdmission::Executable
                 ) =>
             {
@@ -1919,7 +1937,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         mode: Option<crate::analysis::ty::ty_def::BorrowKind>,
         origin: SemOrigin<'db>,
     ) -> Result<(), CtfeError<'db>> {
-        match EvalProfile::PureType.admit_func(self.db, func, mode) {
+        match self.config.profile.admit_func(self.db, func, mode) {
             CalleeAdmission::Executable | CalleeAdmission::SymbolicExtern => Ok(()),
             CalleeAdmission::DisallowedExtern => Err(CtfeError::NonConstCall { origin }),
             CalleeAdmission::UnsupportedEffects => Err(CtfeError::NotConstEvaluable { origin }),

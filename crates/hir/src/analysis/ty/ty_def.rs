@@ -2045,7 +2045,7 @@ impl<'db> InvalidCause<'db> {
             InvalidCause::ConstEvalNonConstCall { body, expr } => Some((
                 *body,
                 *expr,
-                "non-const function call in const context".to_string(),
+                "unsupported call in const context".to_string(),
             )),
             InvalidCause::ConstEvalDivisionByZero { body, expr } => Some((
                 *body,

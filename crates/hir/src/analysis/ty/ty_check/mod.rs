@@ -1584,7 +1584,9 @@ fn const_body_ctfe_diags_with_context<'db>(
                 "exceeded the CTFE recursion limit".into()
             }
             InvalidCause::ConstEvalRecursiveConst { .. } => "depends recursively on itself".into(),
-            InvalidCause::ConstEvalNonConstCall { .. } => "called a non-const function".into(),
+            InvalidCause::ConstEvalNonConstCall { .. } => {
+                "called a function not supported in const context".into()
+            }
             InvalidCause::ConstEvalInvariant { message, .. } => {
                 format!("hit a compiler invariant: {message}")
             }

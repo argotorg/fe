@@ -14,11 +14,11 @@ error[3-0023]: the expression cannot be evaluated at compile time
 112 │ │     }] = [0; 1]
     │ ╰─────^ unsupported in const evaluation
 
-error[3-0024]: non-const function call in const context
+error[3-0024]: unsupported call in const context
     ┌─ capability_gated_closures_and_rows.fe:106:63
     │
 106 │ const BAD_CLOSURE_EXTERN: u256 = apply(|x: u256| x + unsafe { host_tick() }, 1)
-    │                                                               ^^^^^^^^^^^ calls in const context must be `const fn`
+    │                                                               ^^^^^^^^^^^ cannot be called in const context
 
 error[3-0073]: compile-time destructor in `fn <closure>`
     ┌─ capability_gated_closures_and_rows.fe:94:32

@@ -2549,6 +2549,7 @@ fn retained_terms_obey_step_and_depth_limits() {
         CtfeConfig {
             step_limit: 0,
             recursion_limit: 64,
+            ..CtfeConfig::default()
         },
         SemOrigin::Body(owner),
     );
@@ -2570,6 +2571,7 @@ fn retained_terms_obey_step_and_depth_limits() {
         CtfeConfig {
             step_limit: 1000,
             recursion_limit: 4,
+            ..CtfeConfig::default()
         },
         SemOrigin::Body(owner),
     );
@@ -2614,6 +2616,7 @@ fn retained_terms_obey_step_and_depth_limits() {
         CtfeConfig {
             step_limit: 1000,
             recursion_limit: 4,
+            ..CtfeConfig::default()
         },
         SemOrigin::Body(owner),
     );

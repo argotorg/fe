@@ -1937,3 +1937,65 @@ fn runtime_caller() -> u256 {
         "mutating const fn call must not be opportunistically folded away:\n{folded_body:#?}"
     );
 }
+
+#[test]
+fn const_ref_uses_own_step_budget_and_charges_caller_one_step() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "const_ref_step_budget.fe".into(),
+        r#"
+fn spin(_ n: u256) -> u256 {
+    var i: u256 = 0
+    while i < n {
+        i += 1
+    }
+    i
+}
+
+const HEAVY: u256 = spin(30000)
+const TWICE: u256 = HEAVY + spin(30000)
+const THRICE: u256 = HEAVY + HEAVY + HEAVY
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    for (name, expected) in [
+        ("HEAVY", 30_000usize),
+        ("TWICE", 60_000),
+        ("THRICE", 90_000),
+    ] {
+        let const_def = top_mod
+            .all_items(&db)
+            .iter()
+            .copied()
+            .filter_map(|item| match item {
+                ItemKind::Const(const_) => Some(const_),
+                _ => None,
+            })
+            .find(|item| {
+                matches!(
+                    item.name(&db),
+                    Partial::Present(ident) if ident.data(&db) == name
+                )
+            })
+            .expect("const item should exist");
+        let owner = BodyOwner::Const(const_def);
+        let value = match eval_body_owner_const(
+            &db,
+            owner,
+            GenericSubst::for_body_owner(&db, owner, vec![]),
+        ) {
+            EvalOutcome::Ready(value) => value,
+            outcome => panic!("{name} failed: {outcome:?}"),
+        };
+        let SemConstValue::Scalar {
+            value: SemConstScalar::Int { value },
+            ..
+        } = value.value(&db)
+        else {
+            panic!("expected scalar for {name}");
+        };
+        assert_eq!(value.to_usize(), Some(expected), "{name} value mismatch");
+    }
+}

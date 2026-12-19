@@ -4,17 +4,17 @@ assertion_line: 26
 expression: diags
 input_file: fixtures/ty_check/const_eval/capability_gated_symbolic_admission.fe
 ---
-error[3-0024]: non-const function call in const context
+error[3-0024]: unsupported call in const context
   ┌─ capability_gated_symbolic_admission.fe:8:14
   │
 8 │     unsafe { non_const_host(n) }
-  │              ^^^^^^^^^^^^^^^^^ calls in const context must be `const fn`
+  │              ^^^^^^^^^^^^^^^^^ cannot be called in const context
 
-error[3-0024]: non-const function call in const context
+error[3-0024]: unsupported call in const context
    ┌─ capability_gated_symbolic_admission.fe:12:14
    │
 12 │     unsafe { non_const_zero() }
-   │              ^^^^^^^^^^^^^^^^ calls in const context must be `const fn`
+   │              ^^^^^^^^^^^^^^^^ cannot be called in const context
 
 error[8-0000]: type mismatch
    ┌─ capability_gated_symbolic_admission.fe:27:5
