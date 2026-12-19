@@ -205,6 +205,12 @@ pub enum TyLowerDiag<'db> {
         collection: TyId<'db>,
         position: &'static str,
     },
+    /// A compile-time-only type (such as `Type`) used in a runtime position.
+    CompileTimeOnlyType {
+        span: DynLazySpan<'db>,
+        ty: TyId<'db>,
+        position: &'static str,
+    },
     InvalidTypeArgKind {
         span: DynLazySpan<'db>,
         expected: Option<Kind<'db>>,
@@ -473,6 +479,7 @@ impl TyLowerDiag<'_> {
             Self::FamilyNonPlainConstParam { .. } => 98,
             Self::ViewTypeMode { .. } => 59,
             Self::StateOnlyValue { .. } => 61,
+            Self::CompileTimeOnlyType { .. } => 99,
             Self::InvalidTypeArgKind { .. } => 1,
             Self::RecursiveType { .. } => 2,
             Self::GrowingRecursiveType(_) => 57,

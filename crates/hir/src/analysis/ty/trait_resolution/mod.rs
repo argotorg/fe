@@ -992,6 +992,7 @@ fn check_sem_const_wf<'db>(
             }
             WellFormedness::WellFormed
         }
+        SemConstValue::Type(ty) => check_ty_wf_structural(db, solve_cx, *ty),
         SemConstValue::Unit | SemConstValue::Scalar { .. } => WellFormedness::WellFormed,
     }
 }

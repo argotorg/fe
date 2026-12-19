@@ -271,6 +271,7 @@ impl<'db> TyChecker<'db> {
                     ..
                 } => LitKind::Bool(*flag),
                 SemConstValue::Unit
+                | SemConstValue::Type(_)
                 | SemConstValue::Description(..)
                 | SemConstValue::Tuple { .. }
                 | SemConstValue::Struct { .. }

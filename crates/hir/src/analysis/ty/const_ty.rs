@@ -535,6 +535,7 @@ fn trait_inst_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId
 fn sem_const_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> bool {
     match value.value(db) {
         SemConstValue::Unit => true,
+        SemConstValue::Type(ty) => ty_is_fully_ground(db, *ty),
         SemConstValue::Scalar { ty, .. } => ty_is_fully_ground(db, *ty),
         SemConstValue::Description(term) => const_ty_is_fully_ground(db, *term),
         SemConstValue::Tuple { ty, elems } | SemConstValue::Array { ty, elems } => {
@@ -1286,6 +1287,7 @@ fn canonicalize_sem_const_for_mode<'db>(
     };
     let value = match value.value(db) {
         SemConstValue::Unit => SemConstValue::Unit,
+        SemConstValue::Type(ty) => SemConstValue::Type(canonicalize(*ty)),
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
             ty: canonicalize(*ty),
             value: value.clone(),

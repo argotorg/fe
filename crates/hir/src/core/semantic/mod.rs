@@ -6314,6 +6314,17 @@ impl<'db> FieldView<'db> {
             );
             return out;
         }
+        if ty.contains_compile_time_only(db) {
+            out.push(
+                TyLowerDiag::CompileTimeOnlyType {
+                    span: span.clone(),
+                    ty,
+                    position: "a field",
+                }
+                .into(),
+            );
+            return out;
+        }
         // An immutable contract field lives in code, where no storage
         // collection can.
         if let FieldParent::Contract(_) = self.parent

@@ -29,8 +29,8 @@ use crate::{
             consts::instantiate_const_template,
             enum_const, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,
             int_const, int_in_range, int_ty_shape, normalize_int_to_shape, runtime_size_bytes,
-            sem_const_eq, sem_const_from_ty, sem_const_ty, struct_const, tuple_const, unit_const,
-            wrapping_pow,
+            sem_const_eq, sem_const_from_ty, sem_const_ty, struct_const, tuple_const, type_const,
+            unit_const, wrapping_pow,
         },
         ty::{
             const_check::{CalleeAdmission, EvalProfile, InstanceEffects},
@@ -470,6 +470,7 @@ struct CtfeConstValue<'db> {
 enum CtfeConstKind<'db> {
     Interned(VerifiedConstValueId<'db>),
     Unit,
+    Type(TyId<'db>),
     Bool(bool),
     Int {
         ty: TyId<'db>,
@@ -576,6 +577,7 @@ impl<'db> CtfeConstValue<'db> {
     fn concrete(db: &'db dyn HirAnalysisDb, value: VerifiedConstValueId<'db>) -> Self {
         let kind = match value.value().value(db) {
             SemConstValue::Unit => CtfeConstKind::Unit,
+            SemConstValue::Type(ty) => CtfeConstKind::Type(*ty),
             SemConstValue::Scalar {
                 value: SemConstScalar::Bool(value),
                 ..
@@ -609,6 +611,7 @@ impl<'db> CtfeConstValue<'db> {
     ) -> Self {
         let kind = match value.value().value(db) {
             SemConstValue::Unit => CtfeConstKind::Unit,
+            SemConstValue::Type(ty) => CtfeConstKind::Type(*ty),
             SemConstValue::Scalar {
                 value: SemConstScalar::Bool(value),
                 ..
@@ -673,6 +676,7 @@ impl<'db> CtfeConstValue<'db> {
         match &self.kind {
             CtfeConstKind::Interned(value) => value.value(),
             CtfeConstKind::Unit => unit_const(db),
+            CtfeConstKind::Type(ty) => type_const(db, *ty),
             CtfeConstKind::Bool(value) => bool_const(db, *value),
             CtfeConstKind::Int { ty, value } => int_const(db, *ty, value.to_bigint()),
             CtfeConstKind::Bytes { ty, bytes } => bytes_const(db, *ty, bytes.to_vec()),
@@ -724,6 +728,7 @@ impl<'db> CtfeConstValue<'db> {
         match &self.kind {
             CtfeConstKind::Interned(value) => sem_const_ty(db, value.value()),
             CtfeConstKind::Unit => TyId::unit(db),
+            CtfeConstKind::Type(_) => TyId::type_ty(db),
             CtfeConstKind::Bool(_) => TyId::bool(db),
             CtfeConstKind::Int { ty, .. }
             | CtfeConstKind::Bytes { ty, .. }
@@ -898,7 +903,7 @@ pub(super) fn sem_const_dependency<'db>(
             .iter()
             .copied()
             .find_map(|field| sem_const_dependency(db, field)),
-        SemConstValue::Unit | SemConstValue::Scalar { .. } => None,
+        SemConstValue::Unit | SemConstValue::Type(_) | SemConstValue::Scalar { .. } => None,
     }
 }
 

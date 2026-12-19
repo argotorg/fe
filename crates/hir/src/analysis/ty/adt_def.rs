@@ -250,6 +250,57 @@ fn adt_field_params_cycle_initial<'db>(
     vec![true; adt.params(db).len()]
 }
 
+/// Whether `ty` is or structurally holds a compile-time-only type (such as
+/// `Type`), which cannot appear in runtime data structures, ABI/storage
+/// layout, or runtime codegen.
+#[salsa::tracked(returns(copy), cycle_initial = ty_contains_compile_time_only_cycle_initial)]
+pub(crate) fn ty_contains_compile_time_only<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> bool {
+    if ty.is_type_val(db).is_some() {
+        return true;
+    }
+    if let Some((_, target)) = ty.as_capability(db) {
+        return ty_contains_compile_time_only(db, target);
+    }
+    let (base, args) = ty.decompose_ty_app(db);
+    match base.data(db) {
+        TyData::TyBase(TyBase::Prim(PrimTy::Type)) => true,
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => args
+            .iter()
+            .any(|&arg| !arg.is_const_ty(db) && ty_contains_compile_time_only(db, arg)),
+        TyData::TyBase(TyBase::Closure(closure)) => closure
+            .captures(db)
+            .iter()
+            .any(|&cap| ty_contains_compile_time_only(db, cap)),
+        TyData::TyBase(TyBase::Adt(adt)) => {
+            let held = adt_field_params(db, *adt);
+            if args.iter().enumerate().any(|(idx, &arg)| {
+                held.get(idx).copied().unwrap_or(true)
+                    && !arg.is_const_ty(db)
+                    && ty_contains_compile_time_only(db, arg)
+            }) {
+                return true;
+            }
+            adt.fields(db).iter().any(|variant| {
+                variant
+                    .iter_types(db)
+                    .any(|field| ty_contains_compile_time_only(db, field.instantiate(db, args)))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn ty_contains_compile_time_only_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: TyId<'db>,
+) -> bool {
+    false
+}
+
 impl<'db> AdtDef<'db> {
     pub(crate) fn name(self, db: &'db dyn HirAnalysisDb) -> Option<IdentId<'db>> {
         self.adt_ref(db).name(db)

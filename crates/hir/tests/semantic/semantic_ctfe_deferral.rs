@@ -58,6 +58,7 @@ fn assert_same_value_tree(db: &HirAnalysisTestDb, lhs: SemConstId<'_>, rhs: SemC
     assert_eq!(sem_const_ty(db, lhs), sem_const_ty(db, rhs));
     match (lhs.value(db), rhs.value(db)) {
         (SemConstValue::Unit, SemConstValue::Unit) => {}
+        (SemConstValue::Type(left), SemConstValue::Type(right)) => assert_eq!(left, right),
         (SemConstValue::Scalar { value: left, .. }, SemConstValue::Scalar { value: right, .. }) => {
             assert_eq!(left, right)
         }

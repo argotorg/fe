@@ -1995,6 +1995,14 @@ impl<'db> TyChecker<'db> {
                         assumptions,
                     );
                     let span: DynLazySpan<'db> = ty_span.into();
+                    if ty.contains_compile_time_only(self.db) {
+                        self.push_diag(TyDiagCollection::from(TyLowerDiag::CompileTimeOnlyType {
+                            span,
+                            ty,
+                            position: "a contract `init` parameter",
+                        }));
+                        continue;
+                    }
                     let source = normalize_ty(
                         self.db,
                         lower_hir_ty_deferred(self.db, hir_ty, scope, assumptions),

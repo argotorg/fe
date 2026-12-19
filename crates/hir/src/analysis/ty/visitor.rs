@@ -228,6 +228,7 @@ where
                 walk_sem_const(visitor, child);
             }
         }
+        SemConstValue::Type(ty) => visitor.visit_ty(*ty),
         SemConstValue::Unit | SemConstValue::Scalar { .. } => {}
     }
 }
