@@ -943,3 +943,85 @@ fn tree_sitter_agrees_on_record_initializers_in_conditions() {
     }
     assert_eq!(failures, 0, "\n{}", rows.join("\n"));
 }
+
+#[test]
+fn tree_sitter_parse_nested_qualified_paths_in_generic_args() {
+    let mut parser = new_parser();
+
+    const PRELUDE: &str = "\
+trait Tr {
+    type Out
+    const VAL: u256
+}
+trait TrG<X> {
+    type Out
+}
+trait Tr2 {
+    type Item
+}
+trait A {
+    type B
+}
+trait C {
+    type Out
+}
+struct Wrap<T> {
+    value: T,
+}
+struct T {}
+fn consume<U>() {}
+fn consume2<U, V>() {}
+";
+
+    let accepted = [
+        (
+            "wrapped_qualified_type",
+            "fn f() {\n    consume<Wrap<<T as Tr>::Out>>()\n}\n",
+        ),
+        (
+            "nested_qualified_second_arg",
+            "fn f() {\n    consume2<u256, <<T as Tr>::Out as Tr2>::Item>()\n}\n",
+        ),
+        (
+            "triple_nested_qualified_type",
+            "fn f() {\n    consume<Wrap<<<T as A>::B as C>::Out>>()\n}\n",
+        ),
+        (
+            "generic_trait_in_qualified_arg",
+            "fn f() {\n    consume<Wrap<<T as TrG<u256>>::Out>>()\n}\n",
+        ),
+        (
+            "qualified_arg_before_comma",
+            "fn f() {\n    consume2<Wrap<<T as Tr>::Out>, u256>()\n}\n",
+        ),
+        (
+            "record_literal_nested_qualified",
+            "fn f(p: Wrap<Wrap<<T as Tr>::Out>>) -> Wrap<Wrap<<T as Tr>::Out>> {\n    Wrap<Wrap<<T as Tr>::Out>> { value: p.value }\n}\n",
+        ),
+    ];
+
+    for (name, body) in accepted {
+        let source = format!("{PRELUDE}{body}");
+        let errors = parse_errors(&mut parser, &source);
+        assert!(
+            errors.is_empty(),
+            "unexpected parse errors for {name}:\n{}",
+            errors.join("\n"),
+        );
+    }
+
+    assert_eq!(
+        body_expression_kinds(
+            &mut parser,
+            "fn shift_cmp(a: u256, b: u256, c: u256, d: u256) -> bool {\n    a < b << c > d\n}\n",
+        ),
+        ["binary_expression"],
+    );
+    assert_eq!(
+        body_expression_kinds(
+            &mut parser,
+            "fn shift_qualified_cmp(a: u256, b: u256, d: u256) -> bool {\n    a < b << <T as Tr>::VAL > d\n}\n",
+        ),
+        ["binary_expression"],
+    );
+}
