@@ -79,3 +79,49 @@ fn call_bad() -> u256 {
     let b: [u8; 3] = [0; 3]
     needs_eq(a, b)
 }
+
+// [P1] #2: generic_args in eval_type_eval must reject neutral/invalid Type args.
+fn ignore_gen<T>() -> Type {
+    u256
+}
+
+fn use_ignore_gen<const N: usize>(_ x: own ignore_gen<Pos<N>>()) -> u256 {
+    7
+}
+
+fn call_ignore_gen_zero() -> u256 {
+    use_ignore_gen<0>(7)
+}
+
+// [P1] #3: ADT with TypeKind::Expr field must conservatively hold its type params.
+fn id_ty(_ t: Type) -> Type {
+    t
+}
+
+struct Boxed<T> {
+    x: id_ty(T),
+}
+
+struct OuterBad {
+    b: Boxed<Type>,
+}
+
+// [P1] #4: stratification enforced in CTFE type construction and verification.
+fn lift<T>() -> Type {
+    T
+}
+
+fn lift_pair<T>() -> Type {
+    (T, u256)
+}
+
+type Leaked = lift<Type>()
+type LeakedPair = lift_pair<Type>()
+
+// [P1] #6: preserve real CTFE assertion failure in generic type arg position.
+fn fail_ty() -> Type {
+    assert!(false)
+    u256
+}
+
+type BadLeaf = Leaf<fail_ty()>

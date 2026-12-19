@@ -934,8 +934,12 @@ impl<'db> Callable<'db> {
 
             // A concrete caller knows a shape the callee names opaquely:
             // `take<Pair>(p.at())` passes `Pair`'s step.
+            let had_type_eval = param.shape.erased_ty(db).contains_type_eval(db);
             let shape = param.shape.map_tys(db, &mut |ty| tc.normalize_ty(ty));
             let expected = tc.normalize_ty(shape.erased_ty(db));
+            if expected.has_invalid(db) && had_type_eval {
+                tc.report_instantiated_param_const_fault(expected, given.expr_span.clone());
+            }
             let mut actual = given.expr_prop.ty;
 
             let is_receiver = has_receiver && i == 0;

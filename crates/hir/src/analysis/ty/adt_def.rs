@@ -229,7 +229,10 @@ fn holds<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, param: TyId<'db>) -> bo
         return true;
     }
     match ty.base_ty(db).data(db) {
-        TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => true,
+        TyData::AssocTy(_)
+        | TyData::QualifiedTy(_)
+        | TyData::TypeEval(_)
+        | TyData::Invalid(super::ty_def::InvalidCause::DeferredTypeExpr) => true,
         TyData::TyBase(TyBase::Adt(adt)) => {
             let held = adt_field_params(db, *adt);
             ty.generic_args(db)

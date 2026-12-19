@@ -1306,14 +1306,20 @@ impl<'db> TyId<'db> {
                 }
             }
             (None, TyData::ConstTy(const_ty)) => {
-                if let ConstTyData::UnEvaluated { body, .. } = const_ty.data(db) {
-                    let evaluated = super::ty_lower::lower_type_expr_body(
+                if let ConstTyData::UnEvaluated { body, capture, .. } = const_ty.data(db) {
+                    let evaluated = super::ty_lower::lower_type_expr_body_with_capture(
                         db,
                         crate::hir_def::Partial::Present(*body),
+                        capture.clone(),
                         super::const_ty::ConstBodyLowering::Eager,
                     );
                     if !evaluated.has_invalid(db) {
                         return Ok(evaluated);
+                    }
+                    if let Some(cause) = evaluated.invalid_cause(db)
+                        && !matches!(cause, InvalidCause::ConstTyMismatch { .. })
+                    {
+                        return Err(ArgumentFailure::Local(cause));
                     }
                 }
                 Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
@@ -1456,14 +1462,20 @@ impl<'db> TyId<'db> {
             }
 
             (None, TyData::ConstTy(const_ty)) => {
-                if let ConstTyData::UnEvaluated { body, .. } = const_ty.data(db) {
-                    let evaluated = super::ty_lower::lower_type_expr_body(
+                if let ConstTyData::UnEvaluated { body, capture, .. } = const_ty.data(db) {
+                    let evaluated = super::ty_lower::lower_type_expr_body_with_capture(
                         db,
                         crate::hir_def::Partial::Present(*body),
+                        capture.clone(),
                         super::const_ty::ConstBodyLowering::Eager,
                     );
                     if !evaluated.has_invalid(db) {
                         return Ok(evaluated);
+                    }
+                    if let Some(cause) = evaluated.invalid_cause(db)
+                        && !matches!(cause, InvalidCause::ConstTyMismatch { .. })
+                    {
+                        return Err(ArgumentFailure::Local(cause));
                     }
                 }
                 Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
@@ -2026,6 +2038,10 @@ pub enum InvalidCause<'db> {
         given: TyId<'db>,
     },
 
+    /// Deferred placeholder for a `TypeKind::Expr` during structural scans
+    /// (e.g. `adt_field_params`), where `holds()` must stay conservative.
+    DeferredTypeExpr,
+
     /// Type alias parameter is not bound.
     /// NOTE: In our type system, type alias is a macro, so we can't perform
     /// partial application to type alias.
@@ -2381,6 +2397,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalRecursiveConst { .. } => "ConstEvalRecursiveConst".into(),
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
+            InvalidCause::DeferredTypeExpr => "DeferredTypeExpr".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
             InvalidCause::Family(fault) => fault.describe(db),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
@@ -2950,8 +2967,7 @@ pub enum TyBase<'db> {
     /// `TyApp` to the arguments written after the subject, to the values of
     /// the written associated bindings and then to the subject.
     TraitFamily(FamilyCon<'db>),
-    /// A higher-kinded compile-time `Type<K>` value type for `K != *`.
-    /// Bare `Type` (`Type<*>`) uses `Prim(PrimTy::Type)`.
+    /// Compile-time `Type<K>` value type (bare `Type` is `Type<*>`).
     TypeVal(TypeValKindId<'db>),
 }
 

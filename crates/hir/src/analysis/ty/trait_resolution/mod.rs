@@ -315,7 +315,7 @@ impl<'db> TraitSolveCx<'db> {
             // For projection `Self` types that still don't yield an ingot (e.g. all-trait-param
             // args), fall back to other trait arguments as a best-effort proxy.
             match self_ty.data(db) {
-                TyData::AssocTy(_) | TyData::QualifiedTy(_) => {
+                TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => {
                     inst.args(db).iter().skip(1).find_map(|ty| ty.ingot(db))
                 }
                 _ => None,
@@ -832,7 +832,7 @@ fn check_ty_wf_structural<'db>(
         | TyData::Invalid(_) => {}
     }
 
-    if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_)) {
+    if ty.is_star_kind(db) && matches!(base.data(db), TyData::AssocTy(_) | TyData::TypeEval(_)) {
         let normalized = normalize_ty(
             db,
             ty,

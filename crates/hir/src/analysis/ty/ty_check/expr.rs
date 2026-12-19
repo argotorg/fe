@@ -2946,6 +2946,22 @@ impl<'db> TyChecker<'db> {
         }
     }
 
+    pub(super) fn report_instantiated_param_const_fault(
+        &mut self,
+        param_ty: TyId<'db>,
+        arg_span: DynLazySpan<'db>,
+    ) {
+        if let Some(cause) = first_invalid_ty_cause(self.db, param_ty)
+            && cause.const_eval_fault().is_some()
+            && let Some(fault) = diag_from_invalid_cause(arg_span.clone(), &cause)
+        {
+            self.push_diag(BodyDiag::CallReturnTypeConstFault {
+                call: arg_span,
+                fault: Box::new(fault),
+            });
+        }
+    }
+
     /// A field's type with the initializer's generic arguments filled in can
     /// hold a const that fails to evaluate only now, such as `[u256; N - 1]`
     /// at `N = 0`. The failure leaves an invalid type, which matches any

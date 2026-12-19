@@ -587,7 +587,18 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                 if self.resolve_impls
                     && let Some(reduced) = eval_type_eval(db, folded_eval)
                 {
-                    return self.fold_ty(db, reduced);
+                    if let Some(state) = &mut self.state {
+                        state.work += 1;
+                        if state.work > PROJECTION_WORK_LIMIT || state.budget == 0 {
+                            return TyId::invalid(db, InvalidCause::TypeNormalizationLimit);
+                        }
+                        state.budget -= 1;
+                    }
+                    let result = self.fold_ty(db, reduced);
+                    if let Some(state) = &mut self.state {
+                        state.budget += 1;
+                    }
+                    return result;
                 }
                 TyId::new(db, TyData::TypeEval(folded_eval))
             }
@@ -920,11 +931,15 @@ pub(crate) fn eval_type_eval<'db>(
             generic_args,
             args,
         } => {
-            if generic_args
-                .iter()
-                .any(|arg| matches!(arg.data(db), TyData::ConstTy(_)) && arg.has_var(db))
-            {
-                return None;
+            for &arg in generic_args {
+                if arg.has_invalid(db) {
+                    return Some(arg);
+                }
+                if arg.contains_type_eval(db)
+                    || (matches!(arg.data(db), TyData::ConstTy(_)) && arg.has_var(db))
+                {
+                    return None;
+                }
             }
             let CallableDef::Func(func) = *callee else {
                 return None;

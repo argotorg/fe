@@ -644,9 +644,17 @@ impl super::Parse for GenericArgScope {
             parse_type(parser, None)?;
         } else {
             let is_const_call = parser.probe(ProbeKind::ConstCall, |parser| {
-                parser
-                    .parse(PathScope::default())
-                    .is_ok_and(|()| parser.current_kind() == Some(SyntaxKind::LParen))
+                parser.parse(PathScope::default()).is_ok_and(|()| {
+                    if parser.current_kind() != Some(SyntaxKind::LParen) {
+                        return false;
+                    }
+                    // A call followed by `<...>` (e.g. `rpow(Pair, 2)<u256>`)
+                    // is a higher-kinded type-function application, not a const
+                    // expression.
+                    parser
+                        .parse(CallArgListScope::default())
+                        .is_ok_and(|()| parser.current_kind() != Some(SyntaxKind::Lt))
+                })
             });
 
             if is_const_call {

@@ -532,7 +532,8 @@ pub(crate) fn family_faults<'db>(
                 faults.push(FamilyFault::ModeArg { arg });
             }
             GenericArg::Type(_) | GenericArg::Const(_) => written += 1,
-            GenericArg::AssocType(_) | GenericArg::Kind(_) => {}
+            GenericArg::AssocType(_) => {}
+            GenericArg::Kind(_) => written += 1,
         }
     }
 

@@ -396,11 +396,39 @@ pub(crate) fn lower_type_expr_body<'db>(
     };
     if mode == ConstBodyLowering::Deferred {
         // Deferred lowering (used for structural/cycle scans) avoids running
-        // CTFE before the surrounding definitions are indexed.
-        return TyId::invalid(db, InvalidCause::Other);
+        // CTFE before the surrounding definitions are indexed, while signalling
+        // to `adt_field_params` that this field may hold any parameter.
+        return TyId::invalid(db, InvalidCause::DeferredTypeExpr);
+    }
+    lower_type_expr_body_with_capture(
+        db,
+        Partial::Present(body),
+        ConstCaptureEnv::identity_for_body(db, body),
+        mode,
+    )
+}
+
+pub(crate) fn lower_type_expr_body_with_capture<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Partial<Body<'db>>,
+    capture: ConstCaptureEnv<'db>,
+    mode: ConstBodyLowering,
+) -> TyId<'db> {
+    let Some(body) = body.to_opt() else {
+        return TyId::invalid(db, InvalidCause::ParseError);
+    };
+    if mode == ConstBodyLowering::Deferred {
+        return TyId::invalid(db, InvalidCause::DeferredTypeExpr);
     }
     let expected = infer_type_expr_expected_ty(db, body);
-    let const_ty = ConstTyId::from_body(db, body, Some(expected), None);
+    let const_ty = ConstTyId::unevaluated(
+        db,
+        Partial::Present(body),
+        Some(expected),
+        Some(expected),
+        capture,
+        super::const_ty::UnevaluatedConstPolicy::Evaluate,
+    );
     let evaluated = const_ty.evaluate(db, Some(expected));
     match evaluated.data(db) {
         ConstTyData::Value(value) => match value.value().value(db) {
