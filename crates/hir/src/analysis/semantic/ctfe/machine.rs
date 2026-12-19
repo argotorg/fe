@@ -324,6 +324,24 @@ pub(super) fn attempt_optional_const_fold<'db>(
     locals: &[Option<SemConstId<'db>>],
     origin: SemOrigin<'db>,
 ) -> FoldAttempt<'db> {
+    // Opportunistic expression folding evaluates a single expression in an
+    // isolated throwaway frame and discards any mutations to caller places.
+    // Never fold calls with mutable effects, and keep opportunistic call
+    // folding restricted to explicit `const fn` callees so ordinary runtime
+    // functions and closures stay executable (compile-time contexts enter
+    // `CtfeMachine::eval_root` directly under `EvalProfile::PureType`).
+    if let SExpr::Call {
+        callee,
+        effect_args,
+        ..
+    } = expr
+        && (effect_args.iter().any(|arg| arg.required_mut)
+            || !matches!(callee.key.owner(db), BodyOwner::Func(func, _) if func.is_const(db)))
+    {
+        return FoldAttempt::NotFoldable(FoldMissReason::ReachedFailure(
+            CtfeError::NotConstEvaluable { origin },
+        ));
+    }
     let mut machine = CtfeMachine::new(db, CtfeConfig::default());
     match machine.eval_expr_with_locals(body, result_ty, expr.clone(), locals, origin) {
         Ok(value) if sem_const_dependency(db, value).is_none() => {

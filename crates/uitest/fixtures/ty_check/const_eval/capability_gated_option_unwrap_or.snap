@@ -2,16 +2,16 @@
 source: crates/uitest/tests/ty_check.rs
 assertion_line: 26
 expression: diags
-input_file: fixtures/ty_check/const_eval/colour_free_option_unwrap_or.fe
+input_file: fixtures/ty_check/const_eval/capability_gated_option_unwrap_or.fe
 ---
 error[3-0024]: non-const function call in const context
-   ┌─ colour_free_option_unwrap_or.fe:29:35
+   ┌─ capability_gated_option_unwrap_or.fe:29:35
    │
 29 │ const BAD_EXTERN: u256 = unsafe { host_op() }
    │                                   ^^^^^^^^^ calls in const context must be `const fn`
 
 error[16-0017]: compile-time destructor in `<anon const>`
-   ┌─ colour_free_option_unwrap_or.fe:23:24
+   ┌─ capability_gated_option_unwrap_or.fe:23:24
    │
 23 │ const BAD_DROP: u256 = Option::Some(Token { id: 1 }).unwrap_or(default: Token { id: 2 }).id
    │                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ destroying `Token` may run a `Drop` implementation, which compile-time code cannot

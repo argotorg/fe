@@ -16,7 +16,7 @@ use crate::span::DynLazySpan;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum EvalProfile {
     /// Pure compile-time evaluation for types, constants, array lengths,
-    /// `where` predicates, and opportunistic folding.
+    /// `where` predicates, and opportunistic folding of pure `const fn` calls.
     ///
     /// Future metaprogramming or proof-checking profiles must be added here
     /// alongside their own distinct capability and sealing boundaries.
