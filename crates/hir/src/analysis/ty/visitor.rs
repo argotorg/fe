@@ -100,6 +100,26 @@ where
         TyData::TyApp(abs, arg) => visitor.visit_app(*abs, *arg),
         TyData::TyBase(ty_con) => visitor.visit_ty_base(ty_con),
         TyData::ConstTy(const_ty) => visitor.visit_const_ty(const_ty),
+        TyData::TypeEval(eval) => match eval.data(visitor.db()) {
+            crate::analysis::ty::ty_def::TypeEvalData::Call {
+                generic_args, args, ..
+            } => {
+                for &ty in generic_args {
+                    visitor.visit_ty(ty);
+                }
+                for arg in args {
+                    match arg {
+                        crate::analysis::ty::ty_def::TypeEvalArg::Type(ty) => visitor.visit_ty(*ty),
+                        crate::analysis::ty::ty_def::TypeEvalArg::Const(c) => {
+                            visitor.visit_const_ty(c)
+                        }
+                    }
+                }
+            }
+            crate::analysis::ty::ty_def::TypeEvalData::Expr { capture, .. } => {
+                capture.visit_with(visitor);
+            }
+        },
         TyData::Never => {}
         TyData::Invalid(cause) => visitor.visit_invalid(cause),
     }

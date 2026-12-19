@@ -297,6 +297,76 @@ where
                 // Associated types should be resolved before unification
                 Err(UnificationError::TypeMismatch)
             }
+            (TyData::TypeEval(e1), TyData::TypeEval(e2)) => {
+                use super::ty_def::{TypeEvalArg, TypeEvalData};
+                if e1 == e2 {
+                    return Ok(());
+                }
+                match (e1.data(self.db), e2.data(self.db)) {
+                    (
+                        TypeEvalData::Call {
+                            callee: c1,
+                            generic_args: g1,
+                            args: a1,
+                        },
+                        TypeEvalData::Call {
+                            callee: c2,
+                            generic_args: g2,
+                            args: a2,
+                        },
+                    ) if c1 == c2 && g1.len() == g2.len() && a1.len() == a2.len() => {
+                        for (&t1, &t2) in g1.iter().zip(g2.iter()) {
+                            self.unify_ty(t1, t2)?;
+                        }
+                        for (arg1, arg2) in a1.iter().zip(a2.iter()) {
+                            match (arg1, arg2) {
+                                (TypeEvalArg::Type(t1), TypeEvalArg::Type(t2)) => {
+                                    self.unify_ty(*t1, *t2)?;
+                                }
+                                (TypeEvalArg::Const(k1), TypeEvalArg::Const(k2)) => {
+                                    self.unify_ty(
+                                        TyId::const_ty(self.db, *k1),
+                                        TyId::const_ty(self.db, *k2),
+                                    )?;
+                                }
+                                _ => return Err(UnificationError::TypeMismatch),
+                            }
+                        }
+                        Ok(())
+                    }
+                    (
+                        TypeEvalData::Expr {
+                            body: b1,
+                            capture: cap1,
+                        },
+                        TypeEvalData::Expr {
+                            body: b2,
+                            capture: cap2,
+                        },
+                    ) if b1 == b2 => {
+                        if cap1 == cap2 {
+                            return Ok(());
+                        }
+                        let Some((s1, s2)) = cap1.complete(self.db).zip(cap2.complete(self.db))
+                        else {
+                            return Err(UnificationError::TypeMismatch);
+                        };
+                        let v1 = s1.values();
+                        let v2 = s2.values();
+                        if v1.len() != v2.len() {
+                            return Err(UnificationError::TypeMismatch);
+                        }
+                        for (&t1, &t2) in v1.iter().zip(v2.iter()) {
+                            self.unify_ty(t1, t2)?;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(UnificationError::TypeMismatch),
+                }
+            }
+            (TyData::TypeEval(_), _) | (_, TyData::TypeEval(_)) => {
+                Err(UnificationError::TypeMismatch)
+            }
 
             _ => Err(UnificationError::TypeMismatch),
         }

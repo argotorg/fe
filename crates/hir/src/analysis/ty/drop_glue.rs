@@ -146,7 +146,7 @@ pub fn ty_destructor_status<'db>(
             DestructorStatus::Unresolved
         }
         TyData::TyBase(TyBase::Shape(_)) => DestructorStatus::Trivial,
-        TyData::AssocTy(_) | TyData::QualifiedTy(_) => {
+        TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => {
             let normalized = normalize_ty_preserving_validity(db, ty, scope, assumptions);
             if normalized != ty {
                 ty_destructor_status(db, scope, assumptions, normalized)
@@ -232,7 +232,11 @@ pub fn ty_has_drop_glue<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool 
         // parameter may; the other shape constructors are not value types.
         TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier)) => true,
         TyData::TyBase(TyBase::Shape(_)) => false,
-        TyData::TyVar(_) | TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
+        TyData::TyVar(_)
+        | TyData::TyParam(_)
+        | TyData::AssocTy(_)
+        | TyData::QualifiedTy(_)
+        | TyData::TypeEval(_) => true,
         TyData::TyApp(..) | TyData::ConstTy(_) | TyData::Never | TyData::Invalid(_) => false,
     }
 }

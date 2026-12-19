@@ -544,6 +544,51 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                     )
                 })
             }
+            TyData::TypeEval(eval) => {
+                use super::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
+                let kind = eval.kind(db).clone();
+                let data = match eval.data(db) {
+                    TypeEvalData::Call {
+                        callee,
+                        generic_args,
+                        args,
+                    } => TypeEvalData::Call {
+                        callee: *callee,
+                        generic_args: generic_args
+                            .iter()
+                            .map(|&ty| self.fold_ty(db, ty))
+                            .collect(),
+                        args: args
+                            .iter()
+                            .map(|arg| match arg {
+                                TypeEvalArg::Type(ty) => TypeEvalArg::Type(self.fold_ty(db, *ty)),
+                                TypeEvalArg::Const(c) => {
+                                    let folded = self.fold_ty(db, TyId::const_ty(db, *c));
+                                    let c = match folded.data(db) {
+                                        TyData::ConstTy(c) => *c,
+                                        _ => ConstTyId::new(db, ConstTyData::Invalid(folded)),
+                                    };
+                                    let c = super::ty_check::canonical_size_equality_const(
+                                        db, self.scope, c,
+                                    );
+                                    TypeEvalArg::Const(c)
+                                }
+                            })
+                            .collect(),
+                    },
+                    TypeEvalData::Expr { body, capture } => TypeEvalData::Expr {
+                        body: *body,
+                        capture: self.fold_const_capture(db, capture),
+                    },
+                };
+                let folded_eval = TypeEvalId::new(db, data, kind);
+                if self.resolve_impls
+                    && let Some(reduced) = eval_type_eval(db, folded_eval)
+                {
+                    return self.fold_ty(db, reduced);
+                }
+                TyId::new(db, TyData::TypeEval(folded_eval))
+            }
             _ => ty.super_fold_with(db, self),
         }
     }
@@ -846,6 +891,137 @@ impl<'db> TypeNormalizer<'db> {
             NormalizedProjection::Ty(normalized)
         }
     }
+}
+
+/// Evaluates a stuck `TyData::TypeEval` node under `EvalProfile::PureType`
+/// once its control-flow inputs are concrete. Returns `None` if evaluation is
+/// still blocked on generic parameters or inference variables.
+#[salsa::tracked(returns(copy), cycle_initial = eval_type_eval_cycle_initial)]
+pub(crate) fn eval_type_eval<'db>(
+    db: &'db dyn HirAnalysisDb,
+    eval: super::ty_def::TypeEvalId<'db>,
+) -> Option<TyId<'db>> {
+    use super::const_ty::{UnevaluatedConstPolicy, invalid_cause_from_eval_failure};
+    use super::ty_check::BodyOwner;
+    use super::ty_def::{TyFlags, TypeEvalArg, TypeEvalData};
+    use crate::analysis::semantic::{
+        ConstComputationId, ConstDesc, ConstEntry, ConstRepr, CtfeConfig, EffectProviderSubst,
+        EvalOutcome, GenericSubst, ImplEnv, SemConstValue, SemOrigin, SemanticInstanceKey,
+        VerifiedConstValueId, describe_const_computation, type_const,
+    };
+    use crate::analysis::ty::evidence::EvidenceList;
+    use crate::hir_def::{CallableDef, Partial};
+
+    match eval.data(db) {
+        TypeEvalData::Call {
+            callee,
+            generic_args,
+            args,
+        } => {
+            if generic_args
+                .iter()
+                .any(|arg| matches!(arg.data(db), TyData::ConstTy(_)) && arg.has_var(db))
+            {
+                return None;
+            }
+            let CallableDef::Func(func) = *callee else {
+                return None;
+            };
+            let mut inputs = Vec::with_capacity(args.len());
+            for arg in args {
+                match arg {
+                    TypeEvalArg::Type(arg_ty) => {
+                        if arg_ty.has_invalid(db) {
+                            return Some(*arg_ty);
+                        }
+                        let sem_val = type_const(db, *arg_ty);
+                        let verified =
+                            VerifiedConstValueId::from_complete_execution(db, sem_val).ok()?;
+                        inputs.push(ConstDesc::value(db, verified, func.scope()));
+                    }
+                    TypeEvalArg::Const(const_ty) => {
+                        if TyId::const_ty(db, *const_ty).has_var(db) {
+                            return None;
+                        }
+                        let evaluated = const_ty.evaluate(db, None);
+                        match evaluated.data(db) {
+                            ConstTyData::Value(verified) => {
+                                inputs.push(ConstDesc::value(db, *verified, func.scope()));
+                            }
+                            ConstTyData::Invalid(invalid_ty) => return Some(*invalid_ty),
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            let owner = BodyOwner::Func(func, None);
+            let subst = GenericSubst::for_body_owner(db, owner, generic_args.clone());
+            let key = SemanticInstanceKey::of(
+                db,
+                owner,
+                subst,
+                EffectProviderSubst::empty(db),
+                ImplEnv::empty(db, func.scope()),
+                EvidenceList::none(db),
+            );
+            let request = ConstComputationId::new(
+                db,
+                ConstEntry::Resolved(key),
+                inputs,
+                TyId::type_ty(db),
+                func.scope(),
+                SemOrigin::Body(owner),
+            );
+            match describe_const_computation(db, request, CtfeConfig::default()) {
+                EvalOutcome::Ready(desc) => match desc.repr() {
+                    ConstRepr::Value(verified) => match verified.value().value(db) {
+                        SemConstValue::Type(result_ty) => Some(*result_ty),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                EvalOutcome::Blocked(_) => None,
+                EvalOutcome::Failed(failure) => Some(TyId::invalid(
+                    db,
+                    invalid_cause_from_eval_failure(db, owner, failure),
+                )),
+            }
+        }
+        TypeEvalData::Expr { body, capture } => {
+            if TyId::new(db, TyData::TypeEval(eval))
+                .flags(db)
+                .contains(TyFlags::HAS_VAR)
+            {
+                return None;
+            }
+            let expected = TyId::type_ty(db);
+            let const_ty = ConstTyId::unevaluated(
+                db,
+                Partial::Present(*body),
+                Some(expected),
+                Some(expected),
+                capture.clone(),
+                UnevaluatedConstPolicy::Evaluate,
+            );
+            let evaluated = const_ty.evaluate(db, Some(expected));
+            match evaluated.data(db) {
+                ConstTyData::Value(verified) => match verified.value().value(db) {
+                    SemConstValue::Type(result_ty) => Some(*result_ty),
+                    _ => None,
+                },
+                ConstTyData::Invalid(invalid_ty) => Some(*invalid_ty),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn eval_type_eval_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: super::ty_def::TypeEvalId<'db>,
+) -> Option<TyId<'db>> {
+    Some(TyId::invalid(db, InvalidCause::TypeLoweringCycle))
 }
 
 #[cfg(test)]

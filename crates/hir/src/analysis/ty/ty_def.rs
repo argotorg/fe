@@ -225,6 +225,10 @@ impl<'db> TyId<'db> {
         Self::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Type)))
     }
 
+    pub fn type_eval(db: &'db dyn HirAnalysisDb, data: TypeEvalData<'db>, kind: Kind<'db>) -> Self {
+        Self::new(db, TyData::TypeEval(TypeEvalId::new(db, data, kind)))
+    }
+
     /// If `self` is a compile-time `Type` value type (e.g., `Type` for `*`),
     /// returns the kind of the types it carries.
     pub fn is_type_val(self, db: &'db dyn HirAnalysisDb) -> Option<Kind<'db>> {
@@ -315,7 +319,8 @@ impl<'db> TyId<'db> {
             TyData::TyApp(..)
             | TyData::AssocTy(_)
             | TyData::QualifiedTy(_)
-            | TyData::ConstTy(_) => ty_flags(db, self),
+            | TyData::ConstTy(_)
+            | TyData::TypeEval(_) => ty_flags(db, self),
         }
     }
 
@@ -368,6 +373,7 @@ impl<'db> TyId<'db> {
             TyData::TyApp(_, _) => pretty_print_ty_app(db, self, mode),
             TyData::TyBase(base) => base.pretty_print(db),
             TyData::ConstTy(const_ty) => const_ty.pretty_print_with_mode(db, mode),
+            TyData::TypeEval(eval) => eval.pretty_print_with_mode(db, mode),
             TyData::Never => "!".to_string(),
             TyData::Invalid(cause) => format!("invalid({})", cause.pretty_print(db)),
         }
@@ -1033,7 +1039,7 @@ impl<'db> TyId<'db> {
                 ConstTyData::UnEvaluated { body, .. } => Some(body.scope()),
             },
 
-            TyData::Never | TyData::Invalid(_) | TyData::TyVar(_) => None,
+            TyData::Never | TyData::Invalid(_) | TyData::TyVar(_) | TyData::TypeEval(_) => None,
             TyData::TyApp(..) => unreachable!(),
         }
     }
@@ -1041,7 +1047,7 @@ impl<'db> TyId<'db> {
     /// Returns the span of the name of the type, at its definition site
     pub fn name_span(self, db: &'db dyn HirAnalysisDb) -> Option<DynLazySpan<'db>> {
         match self.base_ty(db).data(db) {
-            TyData::TyVar(_) => None,
+            TyData::TyVar(_) | TyData::TypeEval(_) => None,
             TyData::TyParam(param) => param.scope(db).name_span(db),
             TyData::AssocTy(assoc_ty) => assoc_ty.scope(db)?.name_span(db),
             TyData::QualifiedTy(trait_inst) => trait_inst.def(db).scope().name_span(db),
@@ -1724,6 +1730,10 @@ pub enum TyData<'db> {
 
     ConstTy(ConstTyId<'db>),
 
+    /// A stuck (neutral) compile-time type evaluation, e.g., `tree(T, N)` when
+    /// `N` is an abstract generic parameter or inference variable.
+    TypeEval(TypeEvalId<'db>),
+
     /// A never(bottom) type.
     Never,
 
@@ -1731,6 +1741,71 @@ pub enum TyData<'db> {
     // This type can be unified with any other types.
     // NOTE: For type soundness check in this level, we don't consider trait satisfiability.
     Invalid(InvalidCause<'db>),
+}
+
+/// A stuck compile-time `Type -> Type` evaluation paired with its static kind.
+#[salsa::interned]
+#[derive(Debug)]
+pub struct TypeEvalId<'db> {
+    pub data: TypeEvalData<'db>,
+    pub kind: Kind<'db>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum TypeEvalData<'db> {
+    /// Canonical neutral call: `tree(T, N)` or `rpow<H>(N)`.
+    Call {
+        callee: CallableDef<'db>,
+        generic_args: Vec<TyId<'db>>,
+        args: Vec<TypeEvalArg<'db>>,
+    },
+    /// General neutral type expression: `if BIG { u256 } else { u64 }`.
+    Expr {
+        body: Body<'db>,
+        capture: ConstCaptureEnv<'db>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum TypeEvalArg<'db> {
+    Type(TyId<'db>),
+    Const(ConstTyId<'db>),
+}
+
+impl<'db> TypeEvalId<'db> {
+    pub fn pretty_print_with_mode(self, db: &'db dyn HirAnalysisDb, mode: TypePrintMode) -> String {
+        match self.data(db) {
+            TypeEvalData::Call {
+                callee,
+                generic_args,
+                args,
+            } => {
+                let name = callee
+                    .name(db)
+                    .map_or_else(|| "<fn>".to_string(), |n| n.data(db).to_string());
+                let generics = if generic_args.is_empty() {
+                    String::new()
+                } else {
+                    let g = generic_args
+                        .iter()
+                        .map(|ty| ty.pretty_print_with_mode(db, mode))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("<{g}>")
+                };
+                let arg_str = args
+                    .iter()
+                    .map(|arg| match arg {
+                        TypeEvalArg::Type(ty) => ty.pretty_print_with_mode(db, mode),
+                        TypeEvalArg::Const(c) => c.pretty_print_with_mode(db, mode),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{name}{generics}({arg_str})")
+            }
+            TypeEvalData::Expr { .. } => "<type expr>".to_string(),
+        }
+    }
 }
 
 /// A closure expression within the body that contains it, at the mode that
@@ -3335,6 +3410,8 @@ impl<'db> HasKind<'db> for TyData<'db> {
                 _ => Kind::Const,
             },
 
+            TyData::TypeEval(eval) => eval.kind(db).clone(),
+
             TyData::Never => Kind::Star,
 
             TyData::Invalid(_) => Kind::Any,
@@ -3700,7 +3777,10 @@ pub(crate) fn ty_flags<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyFlag
 
     let mut collector = Collector {
         db,
-        flags: if matches!(ty.data(db), TyData::AssocTy(_) | TyData::QualifiedTy(_)) {
+        flags: if matches!(
+            ty.data(db),
+            TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_)
+        ) {
             TyFlags::HAS_PROJECTION
         } else {
             TyFlags::empty()

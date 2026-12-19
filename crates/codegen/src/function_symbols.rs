@@ -366,6 +366,7 @@ fn readable_type_component<'db>(db: &'db DriverDataBase, ty: TyId<'db>) -> Optio
         }
         TyData::TyBase(TyBase::Shape(_) | TyBase::TraitFamily(_))
         | TyData::AssocTy(_)
+        | TyData::TypeEval(_)
         | TyData::ConstTy(_)
         | TyData::Never
         | TyData::TyVar(_)

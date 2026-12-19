@@ -243,7 +243,7 @@ fn concrete_copy_candidate_base<'db>(
     }
     let base = ty.base_ty(db);
     match base.data(db) {
-        TyData::AssocTy(_) | TyData::QualifiedTy(_) => None,
+        TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => None,
         _ => Some(base),
     }
 }
@@ -258,7 +258,7 @@ fn copy_impl_self_may_match<'db>(
         || impl_base.has_var(db)
         || matches!(
             impl_base.data(db),
-            TyData::AssocTy(_) | TyData::QualifiedTy(_)
+            TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_)
         )
     {
         return true;

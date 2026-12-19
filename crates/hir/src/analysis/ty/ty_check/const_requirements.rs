@@ -121,6 +121,78 @@ fn sizes_connected<'db>(
     false
 }
 
+/// Canonicalizes a `usize` const-parameter path to the lowest-index parameter
+/// in its `#2180` `where` size-equality equivalence class for `scope`.
+#[salsa::tracked(returns(copy), cycle_initial = canonical_size_equality_const_cycle_initial)]
+pub(crate) fn canonical_size_equality_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    const_ty: ConstTyId<'db>,
+) -> ConstTyId<'db> {
+    let ConstTyData::TyParam(param, _) = const_ty.data(db) else {
+        return const_ty;
+    };
+    let caller = match premise_owner_in_scope(db, scope) {
+        Some(caller) => caller,
+        None if !scope.is_transitive_child_of(db, param.scope(db)) => {
+            let Some(caller) = premise_owner_in_scope(db, param.scope(db)) else {
+                return const_ty;
+            };
+            caller
+        }
+        None => return const_ty,
+    };
+    let Ok(premises) = caller_premises(db, caller) else {
+        return const_ty;
+    };
+    let mut edges = FxHashMap::<SizePath<'db>, Vec<SizePath<'db>>>::default();
+    for (premise, premise_subst) in premises {
+        let Some(premise_typed) = check_predicate_formation(db, premise).well_formed() else {
+            continue;
+        };
+        let Ok(Some(premise_key)) = predicate_key(db, premise, premise_typed, &premise_subst)
+        else {
+            continue;
+        };
+        if let Some((a, b)) = premise_key.size_equality(db) {
+            edges.entry(a).or_default().push(b);
+            edges.entry(b).or_default().push(a);
+        }
+    }
+    let start = SizePath::Param(TyId::const_ty(db, const_ty));
+    if !edges.contains_key(&start) {
+        return const_ty;
+    }
+    let mut pending = vec![start];
+    let mut seen = FxHashSet::default();
+    let mut best = (param.idx, const_ty);
+    while let Some(path) = pending.pop() {
+        if !seen.insert(path) {
+            continue;
+        }
+        if let SizePath::Param(ty) = path
+            && let TyData::ConstTy(cid) = ty.data(db)
+            && let ConstTyData::TyParam(p, _) = cid.data(db)
+            && p.idx < best.0
+        {
+            best = (p.idx, *cid);
+        }
+        if let Some(neighbors) = edges.get(&path) {
+            pending.extend(neighbors.iter().copied());
+        }
+    }
+    best.1
+}
+
+fn canonical_size_equality_const_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: ScopeId<'db>,
+    const_ty: ConstTyId<'db>,
+) -> ConstTyId<'db> {
+    const_ty
+}
+
 // A declaration's full parameter schema also resolves the parameters that
 // lexical lookup keeps owned by an enclosing impl, so one simultaneous
 // substitution instantiates a method's requirement with its callable arguments.
