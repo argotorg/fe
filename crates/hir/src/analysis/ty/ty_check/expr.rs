@@ -3041,7 +3041,8 @@ impl<'db> TyChecker<'db> {
 
     fn resolve_call_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
         let call_span: DynLazySpan<'db> = expr.span(self.body()).into();
-        let args = self.resolve_callable_effects(call_span, callable, Some(expr));
+        let args =
+            self.resolve_callable_effects(call_span, callable, PendingEffectsTarget::Call(expr));
         for arg in args {
             self.env.push_call_effect_arg(expr, arg);
         }
@@ -3117,8 +3118,11 @@ impl<'db> TyChecker<'db> {
                 if let Some(plan) = self.env.for_loop_plan(stmt) {
                     let span: DynLazySpan<'db> = plan.base.span(self.body()).into();
                     for (step, mut callable) in callables.into_iter().enumerate() {
-                        let effect_args =
-                            self.resolve_callable_effects(span.clone(), &mut callable, None);
+                        let effect_args = self.resolve_callable_effects(
+                            span.clone(),
+                            &mut callable,
+                            PendingEffectsTarget::Loop(stmt),
+                        );
                         self.env.set_for_loop_call(
                             stmt,
                             step,
@@ -3142,7 +3146,7 @@ impl<'db> TyChecker<'db> {
         &mut self,
         call_span: DynLazySpan<'db>,
         callable: &mut Callable<'db>,
-        call: Option<ExprId>,
+        target: PendingEffectsTarget,
     ) -> Vec<super::ResolvedEffectArg<'db>> {
         let CallableDef::Func(func) = callable.callable_def else {
             return Vec::new();
@@ -3152,6 +3156,10 @@ impl<'db> TyChecker<'db> {
             return Vec::new();
         }
 
+        let call = match target {
+            PendingEffectsTarget::Call(expr) => Some(expr),
+            PendingEffectsTarget::Loop(_) => None,
+        };
         let mut resolved_args: Vec<super::ResolvedEffectArg<'db>> = Vec::new();
         let mut specialized_providers: FxHashMap<u32, EffectProviderSpecialization<'db>> =
             FxHashMap::default();
@@ -3177,6 +3185,7 @@ impl<'db> TyChecker<'db> {
                 }))
                 .collect();
         let in_drop = self.env.in_drop();
+        let mut requested = 0;
         for &(path, ref req) in &reqs {
             let key_ty = req.key_ty;
             let mode = if req.required_mut {
@@ -3199,6 +3208,7 @@ impl<'db> TyChecker<'db> {
             let Some(query) = build_effect_query_for_call(self, callable, req) else {
                 continue;
             };
+            requested += 1;
             let provider_arg_idx_for_param = path
                 .is_none()
                 .then(|| callee_provider_arg_idx_by_effect.get(req.binding_idx as usize))
@@ -3376,6 +3386,7 @@ impl<'db> TyChecker<'db> {
                 Some((&component.requirement, component.path.clone(), row))
             }));
         for (requirement, path, row) in forwarded {
+            requested += 1;
             match self.own_row_binding(requirement, row) {
                 Some((binding, own)) => resolved_args.push(super::ResolvedEffectArg {
                     target: EffectArgTarget::Forwarded { callee: path, own },
@@ -3415,6 +3426,12 @@ impl<'db> TyChecker<'db> {
                     },
                 }),
             }
+        }
+        // Each requested effect contributes one argument or an error.
+        // A rejected binding may already have reported the error. Keep
+        // checking the call, but never lower a partial provider list.
+        if resolved_args.len() < requested {
+            self.env.reject_effect_call(target);
         }
         let mut providers = specialized_providers.into_values().collect::<Vec<_>>();
         providers.sort_by_key(|provider| provider.provider.provider_idx);

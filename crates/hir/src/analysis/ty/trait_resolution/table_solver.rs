@@ -28,7 +28,10 @@ use crate::analysis::{
     ty::{
         canonical::{Canonical, Solution},
         clearable::clearable_implementor,
-        closure::{CallableTrait, CallableValue, callable_implementor, callable_out_ty, out_ident},
+        closure::{
+            CallableTrait, CallableValue, callable_copy_implementor, callable_implementor,
+            callable_out_ty, out_ident,
+        },
         const_expr::ConstExpr,
         const_ty::{
             ConstTyData, ConstTyId, abstract_const_ty_from_assoc_const_use,
@@ -961,6 +964,9 @@ enum Clause<'db> {
     /// The compiler's `Clearable` implementation for the goal's self type
     /// (`ty::clearable`), proved through its component types.
     Clearable,
+    /// The compiler's structural `Copy` implementation for a callable value
+    /// (`ty::closure`), proved through each capture's type.
+    CallableCopy,
     /// The compiler's `LaneCodec<T>` implementation for std's Solidity codec
     /// and a `T` without a `SolPacked` encoding (`ty::sol_codec`).
     SolCodec,
@@ -2701,6 +2707,9 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                 if clearable_implementor(self.db, structural_goal).is_some() {
                     clauses.push(Clause::Clearable);
                 }
+                if callable_copy_implementor(self.db, structural_goal).is_some() {
+                    clauses.push(Clause::CallableCopy);
+                }
                 if sol_codec_implementor(self.db, structural_goal, scope, query.assumptions)
                     .is_some()
                 {
@@ -2968,10 +2977,13 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                             vec![(assumption, structural_goal)],
                         ))
                     }
-                    Clause::Clearable => {
-                        let Some((selected_impl, remaining_goals)) =
+                    Clause::Clearable | Clause::CallableCopy => {
+                        let implementor = if matches!(clause, Clause::Clearable) {
                             clearable_implementor(self.db, structural_goal)
-                        else {
+                        } else {
+                            callable_copy_implementor(self.db, structural_goal)
+                        };
+                        let Some((selected_impl, remaining_goals)) = implementor else {
                             return Ok(Transition::Reject);
                         };
                         let branch = Branch::TraitSubgoals {
@@ -3170,6 +3182,7 @@ impl<'db> ResolutionContext for TraitResolutionContext<'db> {
                     | Clause::Assumption(_)
                     | Clause::Callable
                     | Clause::Clearable
+                    | Clause::CallableCopy
                     | Clause::SolCodec
                     | Clause::NormalizeEitherSide(_) => unreachable!(),
                 };

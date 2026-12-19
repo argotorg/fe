@@ -224,6 +224,36 @@ pub(crate) fn callable_implementor<'db>(
     ))
 }
 
+/// The structural `Copy` implementor of `goal` when its self type is a callable
+/// value, with one `Copy` subgoal per captured type for a closure and none for
+/// a function item.
+pub(crate) fn callable_copy_implementor<'db>(
+    db: &'db dyn HirAnalysisDb,
+    goal: TraitInstId<'db>,
+) -> Option<(ImplementorId<'db>, Vec<TraitInstId<'db>>)> {
+    let copy_trait = resolve_core_trait(db, goal.def(db).scope(), &["marker", "Copy"])?;
+    if goal.def(db) != copy_trait {
+        return None;
+    }
+    let components = match CallableValue::of(db, goal.self_ty(db))? {
+        CallableValue::Func(..) => Vec::new(),
+        CallableValue::Closure(closure) => closure
+            .captures(db)
+            .iter()
+            .copied()
+            .map(|capture_ty| TraitInstId::new_simple(db, copy_trait, vec![capture_ty]))
+            .collect(),
+    };
+    let implementor = ImplementorId::new(
+        db,
+        goal,
+        Vec::new(),
+        IndexMap::new(),
+        ImplementorOrigin::Structural,
+    );
+    Some((implementor, components))
+}
+
 /// `Out` of the callable trait `trait_` at the shape `shape` for the
 /// callable value `self_ty`, unless the shape lists parameters of other
 /// modes than the value's.

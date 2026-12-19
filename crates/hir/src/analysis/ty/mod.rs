@@ -206,6 +206,9 @@ fn copy_goal_has_possible_impl<'db>(
     solve_cx: TraitSolveCx<'db>,
     inst: trait_def::TraitInstId<'db>,
 ) -> bool {
+    if closure::callable_copy_implementor(db, inst).is_some() {
+        return true;
+    }
     let Some(self_base) = concrete_copy_candidate_base(db, inst.self_ty(db)) else {
         return true;
     };

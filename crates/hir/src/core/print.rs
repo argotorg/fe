@@ -358,9 +358,14 @@ impl KindBound {
             KindBound::Constraint => "Constraint".to_string(),
             KindBound::Shape => "shape".to_string(),
             KindBound::Abs(lhs, rhs) => {
-                let lhs = unwrap_partial_ref(lhs, "KindBound::Abs lhs").pretty_print();
+                let lhs = unwrap_partial_ref(lhs, "KindBound::Abs lhs");
                 let rhs = unwrap_partial_ref(rhs, "KindBound::Abs rhs").pretty_print();
-                format!("{lhs} -> {rhs}")
+                let lhs_str = lhs.pretty_print();
+                if matches!(lhs.as_ref(), KindBound::Abs(..)) {
+                    format!("({lhs_str}) -> {rhs}")
+                } else {
+                    format!("{lhs_str} -> {rhs}")
+                }
             }
         }
     }
