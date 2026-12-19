@@ -3734,3 +3734,210 @@ members = ["std"]
     assert!(!trusted.contains(&std_url));
     assert!(!trusted.contains(&ext_url));
 }
+
+#[test]
+fn deleting_workspace_manifest_revokes_membership_same_workspace_trust_and_implicit_std() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let ws = root.join("ws");
+    let app = ws.join("ingots/app");
+    let sib = ws.join("ingots/sib");
+    let std = ws.join("ingots/std");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/sib", "ingots/std"]
+"#,
+    );
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+sib = { path = "../sib" }
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+    write_file(
+        &sib.join("fe.toml"),
+        r#"
+[ingot]
+name = "sib"
+version = "0.1.0"
+"#,
+    );
+    write_file(&sib.join("src/lib.fe"), "pub fn sib_fn() {}\n");
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+    let sib_url = Url::from_directory_path(sib.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let builtin_std_url = Url::parse(common::stdlib::BUILTIN_STD_BASE_URL).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == std_url)
+    );
+    let initial_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(initial_trusted.contains(&sib_url));
+    assert!(initial_trusted.contains(&std_url));
+    assert!(initial_trusted.contains(&ext_url));
+
+    fs::remove_file(ws.join("fe.toml").as_std_path()).unwrap();
+    assert!(!init_ingot(&mut db, &app_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &app_url),
+        None
+    );
+    assert!(!db.dependency_graph().is_workspace_root(&db, &ws_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws_url, "std"),
+        None
+    );
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == builtin_std_url),
+        "deleting workspace manifest must restore embedded std"
+    );
+    let refreshed_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(refreshed_trusted.contains(&app_url));
+    assert!(!refreshed_trusted.contains(&sib_url));
+    assert!(!refreshed_trusted.contains(&std_url));
+    assert!(!refreshed_trusted.contains(&ext_url));
+}
+
+#[test]
+fn deleting_selected_std_manifest_does_not_republish_stale_builtin() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let ws = root.join("ws");
+    let app = ws.join("ingots/app");
+    let std = ws.join("ingots/std");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    write_file(
+        &ws.join("fe.toml"),
+        r#"
+[workspace]
+name = "ws"
+version = "0.1.0"
+members = ["ingots/app", "ingots/std"]
+"#,
+    );
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let ws_url = Url::from_directory_path(ws.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let builtin_std_url = Url::parse(common::stdlib::BUILTIN_STD_BASE_URL).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws_url));
+    let initial_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(initial_trusted.contains(&std_url));
+    assert!(initial_trusted.contains(&ext_url));
+
+    fs::remove_file(std.join("fe.toml").as_std_path()).unwrap();
+    assert!(!init_ingot(&mut db, &app_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws_url, "std"),
+        None
+    );
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &ws_url)
+            .iter()
+            .any(|record| record.url == std_url)
+    );
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == builtin_std_url),
+        "deleting std manifest must restore embedded std"
+    );
+    let refreshed_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(!refreshed_trusted.contains(&std_url));
+    assert!(!refreshed_trusted.contains(&ext_url));
+}

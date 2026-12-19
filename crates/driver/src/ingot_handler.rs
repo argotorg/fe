@@ -39,6 +39,7 @@ pub struct IngotHandler<'a> {
     forced_dependency_arithmetic_sources: HashMap<Url, DependencyArithmeticRequest>,
     emitted_diagnostics: HashSet<String>,
     validated_workspace_builtins: HashSet<Url>,
+    loaded_ingots: HashSet<Url>,
     pending_workspace_member_updates: Vec<(Url, Vec<WorkspaceMemberRecord>)>,
 }
 
@@ -98,6 +99,7 @@ impl<'a> IngotHandler<'a> {
             forced_dependency_arithmetic_sources: HashMap::new(),
             emitted_diagnostics: HashSet::new(),
             validated_workspace_builtins: HashSet::new(),
+            loaded_ingots: HashSet::new(),
             pending_workspace_member_updates: Vec::new(),
         }
     }
@@ -216,11 +218,7 @@ impl<'a> IngotHandler<'a> {
         None
     }
 
-    pub fn publish_pending_workspace_members(
-        &mut self,
-        resolved_urls: &HashSet<Url>,
-        failed_builtins: &HashSet<Url>,
-    ) {
+    pub fn publish_pending_workspace_members(&mut self, failed_builtins: &HashSet<Url>) {
         let updates = std::mem::take(&mut self.pending_workspace_member_updates);
         for (workspace_root, mut records) in updates {
             records.retain(|record| {
@@ -235,9 +233,12 @@ impl<'a> IngotHandler<'a> {
                 if !matches!(record.name.as_str(), "core" | "std") {
                     return true;
                 }
-                resolved_urls.contains(&record.url)
+                self.loaded_ingots.contains(&record.url)
                     && !failed_builtins.contains(&record.url)
-                    && matches!(self.config_at_url(&record.url), Ok(Config::Ingot(_)))
+                    && matches!(
+                        self.config_from_db_or_disk(&record.url),
+                        Ok(Config::Ingot(_))
+                    )
             });
             if !records.is_empty()
                 || self
@@ -769,6 +770,11 @@ impl<'a> IngotHandler<'a> {
     }
 
     fn config_from_db_or_disk(&mut self, url: &Url) -> Result<Config, String> {
+        if let Ok(path) = url.to_file_path()
+            && !path.join("fe.toml").is_file()
+        {
+            return Err(format!("Missing config at {}fe.toml", url));
+        }
         match self.config_at_url(url) {
             Ok(config) => Ok(config),
             Err(db_err) => {
@@ -777,15 +783,6 @@ impl<'a> IngotHandler<'a> {
                 Config::parse(&text).map_err(|err| format!("Failed to parse {}fe.toml: {err}", url))
             }
         }
-    }
-
-    fn current_workspace_config(&mut self, url: &Url) -> Result<Config, String> {
-        if let Ok(path) = url.to_file_path()
-            && !path.join("fe.toml").is_file()
-        {
-            return Err(format!("Missing config at {}fe.toml", url));
-        }
-        self.config_from_db_or_disk(url)
     }
 
     fn is_owned_by_other_workspace(&mut self, workspace_root: &Url, member_url: &Url) -> bool {
@@ -799,7 +796,7 @@ impl<'a> IngotHandler<'a> {
         if owner == *workspace_root {
             return false;
         }
-        let still_owned = match self.current_workspace_config(&owner) {
+        let still_owned = match self.config_from_db_or_disk(&owner) {
             Ok(Config::Workspace(workspace_config)) => crate::expand_workspace_members(
                 &workspace_config.workspace,
                 &owner,
@@ -1195,12 +1192,7 @@ impl<'a> IngotHandler<'a> {
         if let Some(name) = &member.name {
             return Some(name.clone());
         }
-        if let Ok(Config::Ingot(cfg)) = self.config_at_url(&member.url) {
-            return cfg.metadata.name;
-        }
-        let path = member.url.to_file_path().ok()?;
-        let text = std::fs::read_to_string(path.join("fe.toml")).ok()?;
-        let Config::Ingot(cfg) = Config::parse(&text).ok()? else {
+        let Ok(Config::Ingot(cfg)) = self.config_from_db_or_disk(&member.url) else {
             return None;
         };
         cfg.metadata.name
@@ -1244,7 +1236,8 @@ impl<'a> IngotHandler<'a> {
         if !matches!(name.as_str(), "core" | "std") {
             return false;
         }
-        let Ok(Config::Workspace(workspace_config)) = self.config_at_url(workspace_root) else {
+        let Ok(Config::Workspace(workspace_config)) = self.config_from_db_or_disk(workspace_root)
+        else {
             return false;
         };
         if !workspace_config.diagnostics.is_empty() {
@@ -1448,14 +1441,24 @@ impl<'a> IngotHandler<'a> {
                 }
                 Err(_) => {
                     if has_tracked_workspace {
-                        self.db
-                            .dependency_graph()
-                            .clear_workspace_members(self.db, workspace_root);
-                        self.db.dependency_graph().reconcile_workspace_member_roots(
-                            self.db,
-                            workspace_root,
-                            &HashSet::new(),
-                        );
+                        let missing_manifest = workspace_root
+                            .to_file_path()
+                            .ok()
+                            .is_some_and(|path| !path.join("fe.toml").is_file());
+                        if missing_manifest {
+                            self.db
+                                .dependency_graph()
+                                .remove_workspace_root(self.db, workspace_root);
+                        } else {
+                            self.db
+                                .dependency_graph()
+                                .clear_workspace_members(self.db, workspace_root);
+                            self.db.dependency_graph().reconcile_workspace_member_roots(
+                                self.db,
+                                workspace_root,
+                                &HashSet::new(),
+                            );
+                        }
                     }
                     return;
                 }
@@ -1722,7 +1725,7 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
             }
             self.revalidate_checked_workspace_builtins(workspace_root);
         } else if let Some(previous_ws) = previous_workspace_root {
-            let still_member = match self.config_at_url(&previous_ws) {
+            let still_member = match self.config_from_db_or_disk(&previous_ws) {
                 Ok(Config::Workspace(workspace_config)) => crate::expand_workspace_members(
                     &workspace_config.workspace,
                     &previous_ws,
@@ -1974,6 +1977,8 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                 forward_nodes: Vec::new(),
             });
         }
+
+        self.loaded_ingots.insert(ingot_url.clone());
 
         let mut aliases = Vec::new();
         if let (Some(name), Some(version)) = (
