@@ -429,6 +429,29 @@ impl DependencyGraph {
             .unwrap_or_default()
     }
 
+    pub fn selected_workspace_builtins(
+        &self,
+        db: &dyn InputDb,
+        workspace_root: &Url,
+    ) -> (Option<Url>, Option<Url>) {
+        let Some(members) = self.workspace_members(db).get(workspace_root) else {
+            return (None, None);
+        };
+        let mut core_url = None;
+        let mut std_url = None;
+        for member in members {
+            if core_url.is_none() && member.name.as_str() == "core" {
+                core_url = Some(member.url.clone());
+            } else if std_url.is_none() && member.name.as_str() == "std" {
+                std_url = Some(member.url.clone());
+            }
+            if core_url.is_some() && std_url.is_some() {
+                break;
+            }
+        }
+        (core_url, std_url)
+    }
+
     pub fn workspace_roots(&self, db: &dyn InputDb) -> Vec<Url> {
         self.workspace_members(db).keys().cloned().collect()
     }

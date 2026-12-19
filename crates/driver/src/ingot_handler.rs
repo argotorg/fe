@@ -117,6 +117,7 @@ impl<'a> IngotHandler<'a> {
     ) -> Option<Url> {
         let mut ordered_urls: Vec<&Url> = resolved_urls.iter().collect();
         ordered_urls.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        let mut builtins_by_workspace: HashMap<Url, (Option<Url>, Option<Url>)> = HashMap::new();
         for member_url in ordered_urls {
             if self
                 .db
@@ -132,26 +133,44 @@ impl<'a> IngotHandler<'a> {
             else {
                 continue;
             };
-            let records = self
-                .pending_workspace_member_updates
-                .iter()
-                .find(|(ws, _)| ws == &workspace_root)
-                .map(|(_, pending)| pending.clone())
-                .unwrap_or_else(|| {
-                    self.db
-                        .dependency_graph()
-                        .workspace_member_records(self.db, &workspace_root)
+            let (core_url, std_url) = builtins_by_workspace
+                .entry(workspace_root.clone())
+                .or_insert_with(|| {
+                    if let Some((_, pending)) = self
+                        .pending_workspace_member_updates
+                        .iter()
+                        .find(|(ws, _)| ws == &workspace_root)
+                    {
+                        let mut core_url = None;
+                        let mut std_url = None;
+                        for record in pending {
+                            if core_url.is_none() && record.name.as_str() == "core" {
+                                core_url = Some(record.url.clone());
+                            } else if std_url.is_none() && record.name.as_str() == "std" {
+                                std_url = Some(record.url.clone());
+                            }
+                            if core_url.is_some() && std_url.is_some() {
+                                break;
+                            }
+                        }
+                        (core_url, std_url)
+                    } else {
+                        self.db
+                            .dependency_graph()
+                            .selected_workspace_builtins(self.db, &workspace_root)
+                    }
                 });
-            let core_url = records
-                .iter()
-                .find(|record| record.name.as_str() == "core")
-                .map(|record| &record.url);
-            let std_url = records
-                .iter()
-                .find(|record| record.name.as_str() == "std")
-                .map(|record| &record.url);
-            let is_core = core_url == Some(member_url);
-            let is_std = std_url == Some(member_url);
+            let pending_core = core_url
+                .as_ref()
+                .filter(|url| !resolved_urls.contains(*url) && !failed_builtins.contains(*url));
+            let pending_std = std_url
+                .as_ref()
+                .filter(|url| !resolved_urls.contains(*url) && !failed_builtins.contains(*url));
+            if pending_core.is_none() && pending_std.is_none() {
+                continue;
+            }
+            let is_core = core_url.as_ref() == Some(member_url);
+            let is_std = std_url.as_ref() == Some(member_url);
             let explicit_deps = self
                 .db
                 .dependency_graph()
@@ -163,18 +182,14 @@ impl<'a> IngotHandler<'a> {
             };
             if !is_core
                 && !has_explicit("core")
-                && let Some(core_url) = core_url
-                && !resolved_urls.contains(core_url)
-                && !failed_builtins.contains(core_url)
+                && let Some(core_url) = pending_core
             {
                 return Some(core_url.clone());
             }
             if !is_core
                 && !is_std
                 && !has_explicit("std")
-                && let Some(std_url) = std_url
-                && !resolved_urls.contains(std_url)
-                && !failed_builtins.contains(std_url)
+                && let Some(std_url) = pending_std
             {
                 return Some(std_url.clone());
             }
@@ -1263,6 +1278,7 @@ impl<'a> IngotHandler<'a> {
                     match crate::expand_workspace_members(&workspace, workspace_root, selection) {
                         Ok(selected_members) => {
                             let mut seen_names: HashMap<SmolStr, Url> = HashMap::new();
+                            let mut conflicting_names: HashSet<SmolStr> = HashSet::new();
                             let mut selected_records = Vec::new();
                             for member in selected_members {
                                 if member.url == *workspace_root
@@ -1277,30 +1293,27 @@ impl<'a> IngotHandler<'a> {
                                 let Ok((name, version)) =
                                     self.workspace_member_metadata_from_db_or_disk(&member)
                                 else {
-                                    self.db
-                                        .dependency_graph()
-                                        .clear_workspace_members(self.db, workspace_root);
-                                    return;
+                                    if let Some(failed_name) =
+                                        self.workspace_member_effective_name(&member)
+                                    {
+                                        conflicting_names.insert(failed_name);
+                                    }
+                                    continue;
                                 };
                                 if let Some(name) = name {
                                     if workspace_dependency_aliases.contains(&name)
                                         || seen_names
                                             .get(&name)
                                             .is_some_and(|existing| existing != &member.url)
-                                        || (matches!(
-                                            selection,
-                                            WorkspaceMemberSelection::DefaultOnly
-                                        ) && matches!(name.as_str(), "core" | "std")
+                                        || (matches!(name.as_str(), "core" | "std")
                                             && self.has_duplicate_workspace_member_name(
                                                 &workspace,
                                                 workspace_root,
                                                 &name,
                                             ))
                                     {
-                                        self.db
-                                            .dependency_graph()
-                                            .clear_workspace_members(self.db, workspace_root);
-                                        return;
+                                        conflicting_names.insert(name);
+                                        continue;
                                     }
                                     seen_names.insert(name.clone(), member.url.clone());
                                     selected_records.push(WorkspaceMemberRecord {
@@ -1310,6 +1323,10 @@ impl<'a> IngotHandler<'a> {
                                         url: member.url,
                                     });
                                 }
+                            }
+                            if !conflicting_names.is_empty() {
+                                selected_records
+                                    .retain(|record| !conflicting_names.contains(&record.name));
                             }
                             if let Some((_, pending)) = self
                                 .pending_workspace_member_updates
