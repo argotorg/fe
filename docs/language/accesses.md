@@ -476,8 +476,17 @@ implementations keep without checking it, and each implementation is an
 `core::ops::StateIndex` is one: the access checker trusts its `locate` to keep
 entries inside the collection's region. The methods of an `unsafe impl` are
 ordinary safe code, and calling them is safe. A dependency's `unsafe impl`
-counts as unsafe code where it is used, as its `unsafe` blocks do, so it needs
-`allow_unsafe = true`. Only the embedded `core` and `std` are trusted without `allow_unsafe = true`,
+counts as unsafe code where it is relied on: where code that runs is checked
+under a bound that the implementation proves, uses a concrete struct, enum,
+type alias, or written associated-type projection whose bound or projection
+the implementation proves, calls a method or reads a constant of it, or calls
+a default method of its trait for its type. Supertraits of every selected
+trait, bounds on the provider of an effect (including the effects that a row
+stands for), and bounds that a trait puts on an associated type of a selected
+implementation count in the same way. So it needs `allow_unsafe = true` where
+it is relied on, as its `unsafe` blocks do where they run. An `unsafe impl`
+that nothing relies on needs no trust. Only the embedded `core` and `std` are
+trusted without `allow_unsafe = true`,
 and a checked workspace member trusts same-workspace dependencies and
 dependencies reachable through `allow_unsafe = true` from itself, not an
 unrelated sibling's `allow_unsafe = true`. Only the embedded `core` and `std`

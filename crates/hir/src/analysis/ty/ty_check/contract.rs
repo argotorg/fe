@@ -494,6 +494,9 @@ fn resolve_recv_path<'db>(
     requirements
         .formed_types
         .extend(lowering_cx.take_formed_types());
+    requirements
+        .projections
+        .extend(lowering_cx.take_projections());
     let invisible = invisible.and_then(|(segment, defined_at)| {
         let ident = segment.ident(db).to_opt()?;
         let span = path_span

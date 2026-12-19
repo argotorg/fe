@@ -1199,6 +1199,13 @@ pub(crate) struct PathRequirements<'db> {
     /// with `type Tagged<T: Preset> = Small`. The alias's expansion does not
     /// hold them, even when it uses the parameter.
     pub(crate) bounds: Vec<TraitInstId<'db>>,
+    /// Trait instances selected to project associated types while resolving
+    /// segments along the path (such as `<T as Tr>::Out` or `T::Out`).
+    pub(crate) projections: Vec<TraitInstId<'db>>,
+    /// Type aliases expanded while resolving segments along the path, with their
+    /// arguments, so chained alias bounds and alias-wrapped projections stay
+    /// visible to unsafe-impl reliance checking.
+    pub(crate) alias_uses: Vec<(crate::hir_def::TypeAlias<'db>, Vec<TyId<'db>>)>,
     /// Types formed along the path whose obligations the result can discard.
     pub(crate) formed_types: Vec<TyId<'db>>,
 }
@@ -1237,6 +1244,7 @@ impl<'db> PathRequirements<'db> {
         if let PathRes::TyAlias(alias, _, Some(args)) = res {
             let bounds = collect_constraints(db, alias.alias.into()).instantiate(db, args);
             self.bounds.extend(bounds.list(db));
+            self.alias_uses.push((alias.alias, args.clone()));
         }
     }
 }
@@ -1895,6 +1903,10 @@ pub(super) struct WrittenType<'db> {
     requirements: PathRequirements<'db>,
     /// The index of the first entry nested in this type.
     nested_from: usize,
+    /// Whether this type is written inside a generic type parameter default.
+    in_default: bool,
+    /// The impl or trait member this type belongs to, or `None` for the header.
+    member: Option<crate::visitor::ItemMember>,
 }
 
 impl<'db> WrittenType<'db> {
@@ -1912,10 +1924,117 @@ pub(super) struct WrittenProjection<'db> {
     pub(super) stmt: Option<StmtId>,
 }
 
+/// Trait bounds of type aliases and trait instances selected for written
+/// associated-type projections inside `item` (excluding generic parameter
+/// defaults, which are only relied on when not overridden).
+pub(crate) fn written_type_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    members: Members,
+) -> Vec<TraitInstId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut goals = Vec::new();
+    collect_written_type_trust_goals(db, item, members, &mut visited, &mut goals);
+    goals
+}
+
+/// Which written types of an impl or trait a read covers (the types of any
+/// other item have no member).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum Members {
+    /// Everything the item writes.
+    All,
+    /// What its header writes: its trait reference, self type, parameters,
+    /// supertraits and `where` clause.
+    Header,
+    /// Its header and one member.
+    HeaderAnd(crate::visitor::ItemMember),
+}
+
+impl Members {
+    fn keeps(self, member: Option<crate::visitor::ItemMember>) -> bool {
+        match self {
+            Members::All => true,
+            Members::Header => member.is_none(),
+            Members::HeaderAnd(wanted) => member.is_none() || member == Some(wanted),
+        }
+    }
+}
+
+/// Expands the trait bounds and written associated-type projections carried
+/// inside `alias` when instantiated with `args`.
+pub(super) fn alias_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+) -> Vec<TraitInstId<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut goals = Vec::new();
+    collect_alias_trust_goals(db, alias, args, &mut visited, &mut goals);
+    goals
+}
+
+fn collect_alias_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TraitInstId<'db>>,
+) {
+    if !visited.insert(alias) {
+        return;
+    }
+    let mut raw = Vec::new();
+    collect_written_type_trust_goals(
+        db,
+        ItemKind::TypeAlias(alias),
+        Members::All,
+        visited,
+        &mut raw,
+    );
+    visited.remove(&alias);
+    if raw.is_empty() {
+        return;
+    }
+    if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
+        for goal in raw {
+            if let Ok(instantiated) = substitute_complete(db, goal, &subst) {
+                out.push(instantiated);
+            }
+        }
+    } else if args.is_empty() {
+        out.extend(raw);
+    }
+}
+
+fn collect_written_type_trust_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    members: Members,
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<TraitInstId<'db>>,
+) {
+    for entry in written_types_query(db, WrittenTypeRegion::new(db, item, members)) {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        if written.in_default || !members.keeps(written.member) {
+            continue;
+        }
+        out.extend(written.requirements.bounds.iter().copied());
+        out.extend(written.requirements.projections.iter().copied());
+        for (alias, args) in &written.requirements.alias_uses {
+            collect_alias_trust_goals(db, *alias, args, visited, out);
+        }
+    }
+}
+
 #[salsa::interned]
 struct WrittenTypeRegion<'db> {
     #[returns(copy)]
     item: ItemKind<'db>,
+    #[returns(copy)]
+    members: Members,
 }
 
 /// The types written in `item` itself, and the anonymous constants written
@@ -1928,15 +2047,23 @@ pub(super) fn written_types<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_types_query(db, WrittenTypeRegion::new(db, item))
+    written_types_query(db, WrittenTypeRegion::new(db, item, Members::All))
 }
 
-#[salsa::tracked]
+fn written_types_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: WrittenTypeRegion<'db>,
+) -> Vec<WrittenEntry<'db>> {
+    Vec::new()
+}
+
+#[salsa::tracked(cycle_initial = written_types_cycle_initial)]
 fn written_types_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEntry<'db>> {
-    collect_written(db, region.item(db), true)
+    collect_written(db, region.item(db), true, region.members(db))
 }
 
 /// Where `body` writes a type or names a projection, with nothing lowered
@@ -1949,7 +2076,10 @@ pub(super) fn written_type_sites<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
 ) -> &'db [WrittenEntry<'db>] {
-    written_type_sites_query(db, WrittenTypeRegion::new(db, ItemKind::Body(body)))
+    written_type_sites_query(
+        db,
+        WrittenTypeRegion::new(db, ItemKind::Body(body), Members::All),
+    )
 }
 
 #[salsa::tracked]
@@ -1957,13 +2087,14 @@ fn written_type_sites_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
 ) -> Vec<WrittenEntry<'db>> {
-    collect_written(db, region.item(db), false)
+    collect_written(db, region.item(db), false, region.members(db))
 }
 
 fn collect_written<'db>(
     db: &'db dyn HirAnalysisDb,
     root: ItemKind<'db>,
     lower: bool,
+    members: Members,
 ) -> Vec<WrittenEntry<'db>> {
     use crate::hir_def::{TraitRefId, TypeKind};
     use crate::span::types::LazyTySpan;
@@ -1992,8 +2123,18 @@ fn collect_written<'db>(
         in_untyped_const: bool,
         /// How deep the walk is inside a written type.
         type_depth: usize,
+        members: Members,
+        member: Option<crate::visitor::ItemMember>,
     }
     impl<'db> Visitor<'db> for Collector<'db> {
+        fn enter_member(&mut self, member: crate::visitor::ItemMember) {
+            self.member = Some(member);
+        }
+
+        fn exit_member(&mut self) {
+            self.member = None;
+        }
+
         // Nested items and bodies are their own regions.
         fn visit_item(
             &mut self,
@@ -2226,7 +2367,7 @@ fn collect_written<'db>(
             let db = self.db;
             let in_default = self.defaults.contains(&hir_ty);
             self.default_depth += usize::from(in_default);
-            let (lowered, requirements) = if self.lower {
+            let (lowered, requirements) = if self.lower && self.members.keeps(self.member) {
                 let assumptions = assumptions_at(db, scope);
                 if self.default_depth == 0 {
                     let bodies = written_const_args(db, hir_ty, scope, assumptions);
@@ -2256,6 +2397,8 @@ fn collect_written<'db>(
                     position,
                     requirements,
                     nested_from,
+                    in_default: self.default_depth > 0,
+                    member: self.member,
                 }));
             }
             self.default_depth -= usize::from(in_default);
@@ -2271,6 +2414,8 @@ fn collect_written<'db>(
         stmt: None,
         in_untyped_const: false,
         type_depth: 0,
+        members,
+        member: None,
     };
     collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
     collector.entries
@@ -2294,7 +2439,7 @@ fn lower_hir_ty_with_requirements<'db>(
     position: TypePosition,
 ) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
-    let (ty, resolutions, formed_types, path) = match hir_ty.data(db) {
+    let (ty, resolutions, projections, formed_types, path) = match hir_ty.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
             let lowered = lower_hir_ty_with_resolutions(
                 db,
@@ -2313,7 +2458,13 @@ fn lower_hir_ty_with_requirements<'db>(
                     .rfind(|(resolved, _)| resolved == path);
                 own.into_iter().collect()
             };
-            (lowered.ty, resolutions, lowered.formed_types, Some(path))
+            (
+                lowered.ty,
+                resolutions,
+                lowered.projections,
+                lowered.formed_types,
+                Some(path),
+            )
         }
         _ => (
             match position {
@@ -2332,10 +2483,12 @@ fn lower_hir_ty_with_requirements<'db>(
             },
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             None,
         ),
     };
     let mut requirements = PathRequirements {
+        projections,
         formed_types,
         ..Default::default()
     };
@@ -2368,7 +2521,7 @@ fn written_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db Vec<FuncBodyDiag<'db>> {
-    written_type_check_query(db, WrittenTypeRegion::new(db, item))
+    written_type_check_query(db, WrittenTypeRegion::new(db, item, Members::All))
 }
 
 #[salsa::tracked]
@@ -2462,7 +2615,7 @@ pub(crate) fn written_type_bounds<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db WrittenTypeBounds<'db> {
-    written_type_bounds_query(db, WrittenTypeRegion::new(db, item))
+    written_type_bounds_query(db, WrittenTypeRegion::new(db, item, Members::All))
 }
 
 #[salsa::tracked(returns(ref), cycle_initial = written_type_bounds_cycle_initial)]

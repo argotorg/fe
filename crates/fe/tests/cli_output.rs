@@ -6234,3 +6234,198 @@ fn test_cli_build_payable_return_abi() {
         serde_json::json!([{"name": "", "type": "uint256"}])
     );
 }
+
+#[test]
+fn test_cli_test_unsafe_trust_relied_unsafe_impls_and_unused_impls() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+
+    write_file("t/fe.toml", "[ingot]\nname = \"t\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "t/src/lib.fe",
+        "\
+pub unsafe trait PodM { fn tag(self) -> u256 }
+pub unsafe trait PodE {}
+pub fn peek_m<T: PodM>(_ t: T) -> u256 { 1 }
+pub fn peek_e<T: PodE>(_ t: T) -> u256 { 1 }
+",
+    );
+
+    write_file(
+        "u/fe.toml",
+        "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n\n[dependencies]\nt = { path = \"../t\" }\n",
+    );
+    write_file(
+        "u/src/lib.fe",
+        "\
+pub struct EvilM {}
+unsafe impl t::PodM for EvilM { fn tag(self) -> u256 { 0 } }
+pub struct EvilE {}
+unsafe impl t::PodE for EvilE {}
+pub fn safe_val() -> u256 { 7 }
+",
+    );
+
+    // Unused `unsafe impl`s require no trust.
+    write_file(
+        "app_unused/fe.toml",
+        "[ingot]\nname = \"app_unused\"\nversion = \"0.1.0\"\n\n[dependencies]\nt = { path = \"../t\" }\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "app_unused/src/lib.fe",
+        "#[test]\nfn builds_values() {\n    let _x = u::EvilM {}\n    assert(u::safe_val() == 7)\n}\n",
+    );
+    let (out, rc) = run_fe_main(&["test", root.join("app_unused").to_str().unwrap()]);
+    assert_eq!(rc, 0, "unused unsafe impls should pass:\n{out}");
+
+    // Relied `unsafe impl`s without trust fail with exact reliance diagnostic.
+    write_file(
+        "app_denied/fe.toml",
+        "[ingot]\nname = \"app_denied\"\nversion = \"0.1.0\"\n\n[dependencies]\nt = { path = \"../t\" }\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "app_denied/src/lib.fe",
+        "#[test]\nfn calls_marker() { assert(t::peek_e(u::EvilE {}) == 1) }\n",
+    );
+    let (out, rc) = run_fe_main(&["test", root.join("app_denied").to_str().unwrap()]);
+    assert_ne!(rc, 0, "expected reliance trust error:\n{out}");
+    assert!(
+        out.contains(
+            "call relies on an `unsafe impl` that `u` wrote, which is not allowed to use unsafe code"
+        ) && out.contains("t::peek_e(u::EvilE {})")
+            && out.contains("unsafe impl t::PodE for EvilE {}")
+            && out.contains(
+                "to trust `u`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml"
+            ),
+        "unexpected reliance diagnostic:\n{out}"
+    );
+
+    // Granting `allow_unsafe = true` allows relying on `u`'s `unsafe impl`s.
+    write_file(
+        "app_allowed/fe.toml",
+        "[ingot]\nname = \"app_allowed\"\nversion = \"0.1.0\"\n\n[dependencies]\nt = { path = \"../t\" }\nu = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "app_allowed/src/lib.fe",
+        "#[test]\nfn calls_trusted_impls() { assert(t::peek_e(u::EvilE {}) + t::peek_m(u::EvilM {}) == 2) }\n",
+    );
+    let (out, rc) = run_fe_main(&["test", root.join("app_allowed").to_str().unwrap()]);
+    assert_eq!(rc, 0, "allowed unsafe impls should pass:\n{out}");
+}
+
+#[test]
+fn test_cli_test_unsafe_trust_drop_elaboration() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let write_file = |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, contents).expect("write file");
+    };
+
+    write_file("u/fe.toml", "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n");
+    write_file(
+        "u/src/lib.fe",
+        "\
+use core::ops::Drop
+pub struct WD {}
+impl Drop for WD {
+    fn drop(own self) {
+        unsafe {}
+    }
+}
+pub fn mk_wd() -> WD { WD {} }
+
+pub struct WE {}
+impl Drop for WE {
+    fn drop(own self) {
+        unsafe {}
+    }
+}
+pub fn mk_we() -> WE { WE {} }
+
+pub struct WF {}
+impl Drop for WF {
+    fn drop(own self) {
+        unsafe {}
+    }
+}
+pub fn mk_wf() -> WF { WF {} }
+",
+    );
+
+    write_file(
+        "app_drop/fe.toml",
+        "[ingot]\nname = \"app_drop\"\nversion = \"0.1.0\"\n\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "app_drop/src/lib.fe",
+        "\
+use u::{WD, WE, WF, mk_wd, mk_we, mk_wf}
+pub struct Holder { pub w: WE }
+#[test]
+fn drops_direct() {
+    let d = mk_wd()
+    assert(true)
+}
+#[test]
+fn drops_holder() {
+    let h = Holder { w: mk_we() }
+    assert(true)
+}
+#[test]
+fn drops_array() {
+    let pair = [mk_wf(), mk_wf()]
+    assert(true)
+}
+",
+    );
+    let (out, rc) = run_fe_main(&["test", root.join("app_drop").to_str().unwrap()]);
+    assert_ne!(rc, 0, "expected drop trust errors:\n{out}");
+    assert_eq!(
+        out.matches("call reaches unsafe code in `u`, which is not allowed to use it")
+            .count(),
+        3,
+        "expected one trust error per dropped scope:\n{out}"
+    );
+    for scope in [
+        "let d = mk_wd()",
+        "let h = Holder { w: mk_we() }",
+        "let pair = [mk_wf(), mk_wf()]",
+    ] {
+        assert!(out.contains(scope), "expected `{scope}` in:\n{out}");
+    }
+
+    write_file(
+        "app_drop_empty/fe.toml",
+        "[ingot]\nname = \"app_drop_empty\"\nversion = \"0.1.0\"\n\n[dependencies]\nu = { path = \"../u\" }\n",
+    );
+    write_file(
+        "app_drop_empty/src/lib.fe",
+        "use u::WD\n#[test]\nfn drops_empty_array() {\n    let _empty: [WD; 0] = []\n    assert(true)\n}\n",
+    );
+    let (out, rc) = run_fe_main(&["test", root.join("app_drop_empty").to_str().unwrap()]);
+    assert_eq!(rc, 0, "empty array drop should pass:\n{out}");
+
+    write_file(
+        "app_drop_allowed/fe.toml",
+        "[ingot]\nname = \"app_drop_allowed\"\nversion = \"0.1.0\"\n\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write_file(
+        "app_drop_allowed/src/lib.fe",
+        "use u::mk_wd\n#[test]\nfn drops_allowed() {\n    let _d = mk_wd()\n    assert(true)\n}\n",
+    );
+    let (out, rc) = run_fe_main(&["test", root.join("app_drop_allowed").to_str().unwrap()]);
+    assert_eq!(rc, 0, "allowed drop should pass:\n{out}");
+}

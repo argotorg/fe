@@ -43,7 +43,7 @@ use crate::{
             },
             identity_semantic_instance_key,
             normalized::{
-                NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NStatementId,
+                NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NPlaceBase, NStatementId,
                 NStatementKind, NormalizedBody, SemanticBodyAdmission, normalize_semantic_body,
                 runtime_semantic_body_admission, semantic_body_admission,
             },
@@ -60,10 +60,11 @@ use crate::{
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
 };
 
+pub use self::trust::{TrustSite, UntrustedUnsafeUse};
 use self::{
     check::{access_components, drop_components},
     place::Step,
-    trust::{UnsafeTrust, UntrustedUnsafeUse},
+    trust::UnsafeTrust,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, SalsaValue)]
@@ -471,7 +472,8 @@ fn collect_semantic_access_with_blocked<'db>(
         .collect();
     // Warnings are reported once, for the module's own bodies.
     let own: FxHashSet<_> = pending.iter().map(|(instance, _)| *instance).collect();
-    let trust = UnsafeTrust::for_root(db, top_mod);
+    let trust =
+        UnsafeTrust::for_root(db, top_mod).filter(|trust| !trust.covers_reachable_unsafe(db));
     let mut seen = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
@@ -481,16 +483,24 @@ fn collect_semantic_access_with_blocked<'db>(
             continue;
         }
         let owner = instance.key(db).owner(db);
-        if let (Some(trust), Some(call)) = (&trust, &call)
-            && let Some(site) = trust.untrusted_site(db, owner)
-            && seen_untrusted.insert((owner.scope().ingot(db), call.clone()))
-        {
-            diags.push(Box::new(UntrustedUnsafeUse {
-                root: top_mod.ingot(db),
-                call: call.clone(),
-                user: owner,
-                site,
-            }));
+        // A body of the module itself is judged where it runs: its own unsafe
+        // code is trusted, but what its entry relies on is not.
+        if let Some(trust) = &trust {
+            let sites = trust.untrusted_sites(db, instance);
+            if !sites.is_empty() {
+                let call = call.clone().unwrap_or_else(|| body_span(owner));
+                for (site, author) in sites {
+                    if seen_untrusted.insert((author, call.clone())) {
+                        diags.push(Box::new(UntrustedUnsafeUse {
+                            root: top_mod.ingot(db),
+                            call: call.clone(),
+                            user: owner,
+                            site,
+                            author,
+                        }));
+                    }
+                }
+            }
         }
         match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { warnings, .. } => {
@@ -514,7 +524,13 @@ fn collect_semantic_access_with_blocked<'db>(
                         .map(|key| (key, call.clone()))
                         .collect(),
                     None => {
-                        let at = |origin| SemanticDiagnosticSpan::Origin { owner, origin };
+                        // The compiler's own statements, such as the drops that
+                        // drop elaboration inserts, have no place in the text:
+                        // they stand for the body that runs them.
+                        let at = |origin| match origin {
+                            SemOrigin::Synthetic => body_span(owner),
+                            origin => SemanticDiagnosticSpan::Origin { owner, origin },
+                        };
                         let calls = instance.call_sites(db).iter().filter_map(|(&expr, site)| {
                             Some((site.callee?.key, at(SemOrigin::Expr(expr))))
                         });
@@ -553,6 +569,36 @@ fn collect_semantic_access_with_blocked<'db>(
         }
     }
     diags
+}
+
+/// What a drop of `target` is attributed to: the statement, or for a drop at
+/// the end of a scope, which has no syntax of its own, where the dropped value
+/// was defined, or else the body.
+fn drop_origin<'db>(
+    owner: BodyOwner<'db>,
+    body: &NormalizedBody<'db>,
+    statement: SemOrigin<'db>,
+    target: &NDropTarget<'db>,
+) -> SemOrigin<'db> {
+    let defined = match target {
+        NDropTarget::Value(value) => body.values[value.index()].origin,
+        NDropTarget::Place(place) => match place.base {
+            NPlaceBase::Root(root) => body.roots[root.index()].origin,
+            NPlaceBase::CapabilityTarget { .. } | NPlaceBase::Deref { .. } => place.origin,
+        },
+    };
+    [statement, defined]
+        .into_iter()
+        .find(|origin| !matches!(origin, SemOrigin::Synthetic))
+        .unwrap_or(SemOrigin::Body(owner))
+}
+
+/// The body of `owner` as the place of something it runs.
+fn body_span(owner: BodyOwner<'_>) -> SemanticDiagnosticSpan<'_> {
+    SemanticDiagnosticSpan::Origin {
+        owner,
+        origin: SemOrigin::Body(owner),
+    }
 }
 
 /// A contract's bodies: its `init` and each recv arm.
@@ -743,6 +789,8 @@ fn generated_callees<'db>(
             }
             NStatementKind::Store { destination, .. } => visit(destination),
             NStatementKind::Drop { target } => {
+                let origin =
+                    drop_origin(instance.key(db).owner(db), body, statement.origin, target);
                 let ty = match target {
                     NDropTarget::Place(place) => {
                         visit(place);
@@ -775,7 +823,7 @@ fn generated_callees<'db>(
                                 vec![ty],
                             )
                             .ok()
-                            .map(|key| (key, statement.origin)),
+                            .map(|key| (key, origin)),
                         );
                     }
                     // An array's elements share their type.

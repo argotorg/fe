@@ -6,7 +6,7 @@ use super::{
     const_ty::{ConstCaptureEnv, ConstTyData, ConstTyId},
     fold::TyFoldable,
     normalize::{normalize_from_assumptions, normalize_ty},
-    trait_def::{ImplementorId, TraitInstId, TraitRefId},
+    trait_def::{TraitInstId, TraitRefId},
     trait_lower::TraitArgError,
     ty_def::{
         AssocTy, BorrowKind, FamilyCon, Kind, ShapeMode, TyBase, TyData, TyFlags, TyId, family_goal,
@@ -33,11 +33,13 @@ use crate::{
         TraitRefId as HirTraitRefId, TypeId, TypeKind, scope_graph::ScopeId,
     },
 };
+use candidates::SelectedImpl;
 use common::indexmap::IndexSet;
 use constraint::collect_constraints;
 use rustc_hash::FxHashSet;
 use salsa::SalsaValue;
 
+pub(crate) mod candidates;
 pub(crate) mod constraint;
 mod table_solver;
 
@@ -254,7 +256,7 @@ impl<'db> TraitSolveCx<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
         inst: TraitInstId<'db>,
-    ) -> Selection<ImplementorId<'db>> {
+    ) -> Selection<SelectedImpl<'db>> {
         let scope = self.normalization_scope_for_trait_inst(db, inst);
         let inst = normalize_trait_inst_preserving_validity(db, inst, scope, self.assumptions);
         // An assumption proves a bound; it is not a second implementation.
@@ -1612,7 +1614,7 @@ fn mentions<'db>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SalsaValue)]
 pub struct TraitGoalSolution<'db> {
     pub(crate) inst: TraitInstId<'db>,
-    pub(crate) implementor: ImplementorId<'db>,
+    pub(crate) implementor: SelectedImpl<'db>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]

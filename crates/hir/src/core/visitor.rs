@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub mod prelude {
+    pub use super::ItemMember;
     pub use super::{
         Visitor, VisitorCtxt, walk_arm, walk_attribute, walk_attribute_list, walk_body,
         walk_call_arg, walk_call_arg_list, walk_const, walk_contract, walk_contract_init,
@@ -41,11 +42,33 @@ pub mod prelude {
     pub use crate::core::span::lazy_spans::*;
 }
 
+/// The member of an impl or trait that the types a walk is visiting belong to:
+/// what an associated type or constant writes, as against what the item's
+/// header writes. The index is the member's position in its item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub enum ItemMember {
+    /// The definition of an associated type of an impl (`type A = ...`).
+    AssocTypeDef(u16),
+    /// The bounds of an associated type of a trait (`type A: Bound`).
+    AssocTypeBounds(u16),
+    /// The default of an associated type of a trait (`type A = ...`).
+    AssocTypeDefault(u16),
+    /// The type and the value of an associated constant.
+    AssocConst(u16),
+}
+
 /// A visitor for traversing the HIR.
 pub trait Visitor<'db> {
     fn visit_item(&mut self, ctxt: &mut VisitorCtxt<'db, LazyItemSpan<'db>>, item: ItemKind<'db>) {
         walk_item(self, ctxt, item)
     }
+
+    /// Called before the walk visits what `member` of an impl or trait
+    /// writes, and `exit_member` after. What is visited outside a member is
+    /// the item's header.
+    fn enter_member(&mut self, _member: ItemMember) {}
+
+    fn exit_member(&mut self) {}
 
     fn visit_top_mod(
         &mut self,
@@ -927,6 +950,7 @@ fn walk_assoc_consts<'db, V, S, C>(
     C: AssocConstItem<'db>,
 {
     for (idx, assoc_const) in consts.iter().enumerate() {
+        visitor.enter_member(ItemMember::AssocConst(idx as u16));
         ctxt.with_new_ctxt(
             |span| const_span(span, idx),
             |ctxt| {
@@ -941,6 +965,7 @@ fn walk_assoc_consts<'db, V, S, C>(
         if let Some(body) = assoc_const.body() {
             visitor.visit_body(&mut VisitorCtxt::with_body(ctxt.db, body), body);
         }
+        visitor.exit_member();
     }
 }
 
@@ -982,12 +1007,16 @@ pub fn walk_trait<'db, V>(
             ScopeId::TraitType(trait_, idx as u16),
             |span| span.item_list().assoc_type(idx),
             |ctxt| {
+                visitor.enter_member(ItemMember::AssocTypeBounds(idx as u16));
                 ctxt.with_new_ctxt(
                     |span| span.bounds(),
                     |ctxt| visitor.visit_type_bound_list(ctxt, &assoc.bounds),
                 );
+                visitor.exit_member();
                 if let Some(ty) = assoc.default {
+                    visitor.enter_member(ItemMember::AssocTypeDefault(idx as u16));
                     ctxt.with_new_ctxt(|span| span.ty(), |ctxt| visitor.visit_ty(ctxt, ty));
+                    visitor.exit_member();
                 }
             },
         );
@@ -1040,10 +1069,12 @@ pub fn walk_impl_trait<'db, V>(
 
     for (idx, assoc) in impl_trait.types(ctxt.db).iter().enumerate() {
         if let Some(ty) = assoc.type_ref.to_opt() {
+            visitor.enter_member(ItemMember::AssocTypeDef(idx as u16));
             ctxt.with_new_ctxt(
                 |span| span.associated_type(idx).ty(),
                 |ctxt| visitor.visit_ty(ctxt, ty),
             );
+            visitor.exit_member();
         }
     }
 

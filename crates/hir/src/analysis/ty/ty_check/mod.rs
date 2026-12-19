@@ -2,7 +2,9 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
-pub(crate) use const_requirements::{check_declared_type_requirements, written_type_bounds};
+pub(crate) use const_requirements::{
+    Members, check_declared_type_requirements, written_type_bounds, written_type_trust_goals,
+};
 mod contract;
 mod effect_env;
 pub(crate) mod env;
@@ -1645,6 +1647,7 @@ fn typed_body_for_bodyless_func<'db>(
         expr_place: SecondaryMap::new(),
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
+        path_trust_goals: Vec::new(),
         const_dependencies: Vec::new(),
     }
     .into()
@@ -4695,6 +4698,9 @@ impl<'db> TyChecker<'db> {
         requirements
             .formed_types
             .extend(lowering_cx.take_formed_types());
+        requirements
+            .projections
+            .extend(lowering_cx.take_projections());
         self.env
             .register_path_requirements(site_node, site, requirements);
         Ok(match res {
@@ -5167,6 +5173,7 @@ mod typed_body_tables {
         /// expression or pattern whose path it is. Const requirements check
         /// them there (`check_body_requirements`).
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+        pub(super) path_trust_goals: Vec<TraitInstId<'db>>,
         pub(super) const_dependencies: Vec<TyId<'db>>,
     }
 }
@@ -5514,7 +5521,7 @@ impl<'db> TypedBody<'db> {
     /// Visits the types the body's expressions, patterns, bindings and
     /// resolutions carry, but not the ambient assumptions the body was
     /// checked under, which are not dependencies of the body itself.
-    pub(super) fn visit_body_types<V>(&self, visitor: &mut V)
+    pub(crate) fn visit_body_types<V>(&self, visitor: &mut V)
     where
         V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
     {
@@ -5644,6 +5651,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         this.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(db, folder));
+        this.path_trust_goals
+            .iter_mut()
+            .for_each(|goal| *goal = goal.fold_with(db, folder));
         this.into()
     }
 }
@@ -5707,6 +5717,10 @@ impl<'db> TypedBody<'db> {
     /// path it is.
     pub(super) fn path_applications(&self) -> &[(DynLazySpan<'db>, TyId<'db>)] {
         &self.tables.path_applications
+    }
+
+    pub(crate) fn path_trust_goals(&self) -> &[TraitInstId<'db>] {
+        &self.tables.path_trust_goals
     }
 
     pub(super) fn const_dependency_operands(&self) -> &[TyId<'db>] {
@@ -7701,6 +7715,7 @@ impl<'db> TypedBody<'db> {
             expr_place: SecondaryMap::new(),
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
+            path_trust_goals: Vec::new(),
             const_dependencies: Vec::new(),
         }
         .into()
