@@ -1753,3 +1753,118 @@ const fn answer() -> u32 {
     };
     assert_eq!(value.to_usize(), Some(5));
 }
+
+#[test]
+fn optional_fold_preserves_unmarked_runtime_call_while_const_context_evaluates_it() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "optional_fold_unmarked.fe".into(),
+        r#"
+fn bump(_ x: u256) -> u256 {
+    x + 1
+}
+
+const CTFE_VAL: u256 = bump(1)
+
+fn runtime_caller() -> u256 {
+    bump(1)
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    let caller = find_func(&db, top_mod, "runtime_caller");
+    let runtime_instance = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(&db, BodyOwner::Func(caller, None)),
+    );
+    let folded_body = canonicalize_semantic_consts(&db, runtime_instance).unwrap();
+    assert!(
+        folded_body
+            .blocks
+            .iter()
+            .flat_map(|block| block.stmts.iter())
+            .any(|stmt| matches!(
+                &stmt.kind,
+                SStmtKind::Assign {
+                    expr: SExpr::Call { .. },
+                    ..
+                }
+            )),
+        "unmarked runtime call must not be opportunistically folded away:\n{folded_body:#?}"
+    );
+
+    let ctfe_const = top_mod
+        .all_items(&db)
+        .iter()
+        .copied()
+        .filter_map(|item| match item {
+            ItemKind::Const(const_) => Some(const_),
+            _ => None,
+        })
+        .find(|c| matches!(c.name(&db), Partial::Present(name) if name.data(&db) == "CTFE_VAL"))
+        .expect("expected CTFE_VAL const");
+    let owner = BodyOwner::Const(ctfe_const);
+    let value =
+        match eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![])) {
+            EvalOutcome::Ready(value) => value,
+            outcome => panic!("{outcome:?}"),
+        };
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = value.value(&db)
+    else {
+        panic!("expected scalar");
+    };
+    assert_eq!(value.to_usize(), Some(2));
+}
+
+#[test]
+fn optional_fold_preserves_const_fn_call_with_mut_effect() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "optional_fold_mut_effect.fe".into(),
+        r#"
+struct Counter {
+    value: u256,
+}
+
+const fn inc() uses (c: mut Counter) {
+    c.value += 1
+}
+
+fn runtime_caller() -> u256 {
+    var c = Counter { value: 1 }
+    with (Counter = mut c) {
+        inc()
+    }
+    c.value
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    let caller = find_func(&db, top_mod, "runtime_caller");
+    let runtime_instance = SemanticInstance::new(
+        &db,
+        identity_semantic_instance_key(&db, BodyOwner::Func(caller, None)),
+    );
+    let folded_body = canonicalize_semantic_consts(&db, runtime_instance).unwrap();
+    assert!(
+        folded_body
+            .blocks
+            .iter()
+            .flat_map(|block| block.stmts.iter())
+            .any(|stmt| matches!(
+                &stmt.kind,
+                SStmtKind::Assign {
+                    expr: SExpr::Call { .. },
+                    ..
+                }
+            )),
+        "mutating const fn call must not be opportunistically folded away:\n{folded_body:#?}"
+    );
+}
