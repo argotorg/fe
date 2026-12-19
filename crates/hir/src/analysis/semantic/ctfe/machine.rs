@@ -2,6 +2,7 @@
 // put them just past clippy's 128-byte `Err` threshold.
 #![allow(clippy::result_large_err)]
 
+use common::ingot::Ingot;
 use cranelift_entity::EntityRef;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, ToPrimitive, Zero};
@@ -33,11 +34,13 @@ use crate::{
             unit_const, wrapping_pow,
         },
         ty::{
-            const_check::{CalleeAdmission, EvalProfile, InstanceEffects},
-            const_ty::{ConstTyData, ConstTyId},
+            const_check::{
+                CalleeAdmission, EvalProfile, InstanceEffects, requested_eval_profile_for_owner,
+            },
+            const_ty::{ConstTyData, ConstTyId, ty_is_fully_ground},
             corelib::{
                 AbortIntrinsic, CtfeExternIntrinsic, NumericExternIntrinsic, OverflowArithmetic,
-                concrete_usize, ctfe_extern_intrinsic_kind,
+                ReflectIntrinsic, concrete_usize, ctfe_extern_intrinsic_kind,
             },
             evidence::EvidenceList,
             normalize::normalize_ty,
@@ -47,7 +50,8 @@ use crate::{
                 BodyOwner, EffectParamSite, LocalBinding, ParamSite, infer_body,
                 inference_met_lowering_cycle,
             },
-            ty_def::{ConstAbort, InvalidCause, TyData, TyId},
+            ty_def::{ConstAbort, InvalidCause, TyBase, TyData, TyId},
+            ty_error::first_invalid_ty_cause,
         },
     },
     core::semantic::storage_slot_span,
@@ -56,7 +60,9 @@ use crate::{
 };
 
 use super::{
-    outcome::{BlockedFrame, EvalResult, EvalStop, FoldAttempt, FoldMissReason},
+    outcome::{
+        BlockedFrame, EvalEvidence, EvalReport, EvalResult, EvalStop, FoldAttempt, FoldMissReason,
+    },
     request::VerifiedConstValueId,
     service::force_const_term_value_with_steps,
 };
@@ -107,6 +113,10 @@ pub enum CtfeError<'db> {
     },
     NonConstCall {
         origin: SemOrigin<'db>,
+    },
+    CapabilityDenied {
+        origin: SemOrigin<'db>,
+        required: EvalProfile,
     },
     InvalidBody {
         origin: SemOrigin<'db>,
@@ -196,29 +206,60 @@ enum EvmModularArithmetic {
 // initial value; the machine's ref site keeps that error shape stable across
 // iterations (see `SExpr::Const(SConst::Ref(..))` in `eval_expr`), so the
 // cycle converges to a recursion error instead of panicking.
-#[salsa::tracked(returns(clone), cycle_initial=eval_const_instance_cycle_initial)]
-pub fn eval_const_instance<'db>(
+#[salsa::tracked(returns(clone), cycle_initial=eval_const_instance_with_evidence_cycle_initial)]
+pub fn eval_const_instance_with_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-) -> EvalOutcome<'db, SemConstId<'db>> {
-    let mut machine = CtfeMachine::new(db, CtfeConfig::default());
-    machine
+    profile: EvalProfile,
+) -> EvalReport<'db, SemConstId<'db>> {
+    let config = CtfeConfig {
+        profile,
+        ..CtfeConfig::default()
+    };
+    let mut machine = CtfeMachine::new(db, config);
+    let outcome = machine
         .eval_root(
             instance,
             Vec::new(),
             SemOrigin::Body(instance.key(db).owner(db)),
         )
-        .into()
+        .into();
+    EvalReport {
+        outcome,
+        evidence: EvalEvidence {
+            reflected_ingots: machine.reflected_ingots,
+        },
+    }
 }
 
-fn eval_const_instance_cycle_initial<'db>(
+fn eval_const_instance_with_evidence_cycle_initial<'db>(
     db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
     instance: SemanticInstance<'db>,
+    _profile: EvalProfile,
+) -> EvalReport<'db, SemConstId<'db>> {
+    EvalReport {
+        outcome: EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
+            origin: SemOrigin::Body(instance.key(db).owner(db)),
+        })),
+        evidence: EvalEvidence::default(),
+    }
+}
+
+pub fn eval_const_instance_with_profile<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    profile: EvalProfile,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
-    EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
-        origin: SemOrigin::Body(instance.key(db).owner(db)),
-    }))
+    eval_const_instance_with_evidence(db, instance, profile).outcome
+}
+
+pub fn eval_const_instance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> EvalOutcome<'db, SemConstId<'db>> {
+    let profile = requested_eval_profile_for_owner(db, instance.key(db).owner(db));
+    eval_const_instance_with_profile(db, instance, profile)
 }
 
 #[salsa::tracked(returns(clone), cycle_initial=eval_const_ref_cycle_initial)]
@@ -226,7 +267,12 @@ pub fn eval_const_ref<'db>(
     db: &'db dyn HirAnalysisDb,
     cref: SemanticConstRef<'db>,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
-    let mut machine = CtfeMachine::new(db, CtfeConfig::default());
+    let profile = requested_eval_profile_for_owner(db, cref.instance(db).owner(db));
+    let config = CtfeConfig {
+        profile,
+        ..CtfeConfig::default()
+    };
+    let mut machine = CtfeMachine::new(db, config);
     machine
         .eval_root(
             SemanticInstance::new(db, cref.instance(db)),
@@ -246,12 +292,12 @@ fn eval_const_ref_cycle_initial<'db>(
     }))
 }
 
-#[salsa::tracked(returns(clone), cycle_initial=eval_body_owner_const_cycle_initial)]
-pub fn eval_body_owner_const<'db>(
+pub fn eval_body_owner_const_with_evidence<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
-) -> EvalOutcome<'db, SemConstId<'db>> {
+    profile: EvalProfile,
+) -> EvalReport<'db, SemConstId<'db>> {
     let key = SemanticInstanceKey::of(
         db,
         owner,
@@ -260,18 +306,25 @@ pub fn eval_body_owner_const<'db>(
         ImplEnv::empty(db, owner.scope()),
         EvidenceList::none(db),
     );
-    eval_const_instance(db, SemanticInstance::new(db, key))
+    eval_const_instance_with_evidence(db, SemanticInstance::new(db, key), profile)
 }
 
-fn eval_body_owner_const_cycle_initial<'db>(
-    _db: &'db dyn HirAnalysisDb,
-    _: salsa::Id,
+pub fn eval_body_owner_const_with_profile<'db>(
+    db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
-    _subst: GenericSubst<'db>,
+    subst: GenericSubst<'db>,
+    profile: EvalProfile,
 ) -> EvalOutcome<'db, SemConstId<'db>> {
-    EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::RecursiveConst {
-        origin: SemOrigin::Body(owner),
-    }))
+    eval_body_owner_const_with_evidence(db, owner, subst, profile).outcome
+}
+
+pub fn eval_body_owner_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+    subst: GenericSubst<'db>,
+) -> EvalOutcome<'db, SemConstId<'db>> {
+    let profile = requested_eval_profile_for_owner(db, owner);
+    eval_body_owner_const_with_profile(db, owner, subst, profile)
 }
 
 #[salsa::tracked(returns(clone), cycle_initial=eval_body_owner_const_with_args_cycle_initial)]
@@ -437,6 +490,9 @@ struct CtfeMachine<'db, 'body> {
     /// The projection frame the last call suspended, for its caller to
     /// register as a session.
     opened_session: Option<usize>,
+    /// Defining ingots of types inspected by reflection queries during this
+    /// evaluation, deduplicated in encounter order.
+    reflected_ingots: Vec<Ingot<'db>>,
 }
 
 struct CtfeFrame<'db, 'body> {
@@ -1062,6 +1118,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             opened_session: None,
             const_results: FxHashMap::default(),
             const_stack: Vec::new(),
+            reflected_ingots: Vec::new(),
         }
     }
 
@@ -1295,6 +1352,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             self.config.step_limit = self.config.const_ref_step_limit;
             saved
         });
+        let saved_profile = self.config.profile;
+        self.config.profile = requested_eval_profile_for_owner(self.db, key.owner(self.db));
         let result = self
             .eval_instance(
                 SemanticInstance::new(self.db, key),
@@ -1320,6 +1379,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             self.steps = saved_steps;
             self.config.step_limit = saved_limit;
         }
+        self.config.profile = saved_profile;
         self.const_stack.pop();
         self.const_results.insert(key, result.clone());
         result
@@ -1416,6 +1476,60 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .into());
             };
             *slot = CtfeSlot::Init(arg);
+        }
+        // Supply the root `Reflect` capability for `const ... uses (Reflect)`
+        // items evaluated under `EvalProfile::Reflect`.
+        let owner_const = match instance.key(self.db).owner(self.db) {
+            BodyOwner::Const(const_) => Some(const_),
+            BodyOwner::AnonConstBody { body, .. } => match body.scope().parent_item(self.db) {
+                Some(crate::hir_def::ItemKind::Const(const_))
+                    if const_.body(self.db).to_opt() == Some(body) =>
+                {
+                    Some(const_)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(const_) = owner_const {
+            for &local in &body.entry_locals {
+                let Some(local_info) = body.local(local) else {
+                    continue;
+                };
+                if let Some(LocalBinding::EffectParam {
+                    site: EffectParamSite::Const(site_const),
+                    is_mut,
+                    ..
+                }) = local_info.source
+                    && site_const == const_
+                {
+                    let ty = local_info.ty;
+                    if !self.config.profile.allows_reflection() {
+                        return Err(CtfeError::CapabilityDenied {
+                            origin,
+                            required: EvalProfile::Reflect,
+                        }
+                        .into());
+                    }
+                    if !is_mut && ty.is_core_compile_time_root(self.db) {
+                        let fields = ty
+                            .field_types(self.db)
+                            .into_iter()
+                            .map(|field_ty| {
+                                if field_ty.is_struct(self.db) {
+                                    CtfeConstValue::struct_(field_ty, Vec::new())
+                                } else {
+                                    CtfeConstValue::unit()
+                                }
+                            })
+                            .collect();
+                        locals[local.index()] =
+                            CtfeSlot::Init(CtfeValue::Value(CtfeConstValue::struct_(ty, fields)));
+                    } else {
+                        return Err(CtfeError::NotConstEvaluable { origin }.into());
+                    }
+                }
+            }
         }
         // Effect positions use their declaration binding index, independently
         // of ordinary argument positions. Never silently drop or invent a slot.
@@ -2117,6 +2231,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         match self.config.profile.admit_func(self.db, func, mode) {
             CalleeAdmission::Executable | CalleeAdmission::SymbolicExtern => Ok(()),
             CalleeAdmission::DisallowedExtern => Err(CtfeError::NonConstCall { origin }),
+            CalleeAdmission::CapabilityDenied { required } => {
+                Err(CtfeError::CapabilityDenied { origin, required })
+            }
             CalleeAdmission::UnsupportedEffects => Err(CtfeError::NotConstEvaluable { origin }),
         }
     }
@@ -2135,7 +2252,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn eval_extern_const_fn(
-        &self,
+        &mut self,
         instance: SemanticInstance<'db>,
         func: crate::hir_def::Func<'db>,
         result_ty: TyId<'db>,
@@ -2187,6 +2304,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             Some(CtfeExternIntrinsic::Numeric(kind)) => {
                 self.eval_numeric_extern_intrinsic(kind, result_ty, args, origin)
+            }
+            Some(CtfeExternIntrinsic::Reflect(kind)) => {
+                return self.eval_reflect_intrinsic(kind, instance, result_ty, args, origin);
             }
             None => Err(CtfeError::NotConstEvaluable { origin }),
         };
@@ -2580,6 +2700,202 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 ))
             })?;
         Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(size)))
+    }
+
+    fn expect_type_const(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<TyId<'db>, CtfeError<'db>> {
+        match &value.kind {
+            CtfeConstKind::Type(ty) => Ok(*ty),
+            CtfeConstKind::Interned(verified) => match verified.value().value(self.db) {
+                SemConstValue::Type(ty) => Ok(*ty),
+                _ => Err(CtfeError::NotConstEvaluable { origin }),
+            },
+            _ => Err(CtfeError::NotConstEvaluable { origin }),
+        }
+    }
+
+    fn record_reflected_ty(&mut self, ty: TyId<'db>) {
+        use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_ty};
+        struct IngotCollector<'db, 'a> {
+            db: &'db dyn HirAnalysisDb,
+            ingots: &'a mut Vec<Ingot<'db>>,
+        }
+        impl<'db> TyVisitor<'db> for IngotCollector<'db, '_> {
+            fn db(&self) -> &'db dyn HirAnalysisDb {
+                self.db
+            }
+
+            fn visit_ty(&mut self, ty: TyId<'db>) {
+                if let Some(ingot) = ty.ingot(self.db)
+                    && !self.ingots.contains(&ingot)
+                {
+                    self.ingots.push(ingot);
+                }
+                walk_ty(self, ty);
+            }
+        }
+        let mut collector = IngotCollector {
+            db: self.db,
+            ingots: &mut self.reflected_ingots,
+        };
+        ty.visit_with(&mut collector);
+    }
+
+    fn require_finished_type(
+        &mut self,
+        instance: SemanticInstance<'db>,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, TyId<'db>> {
+        let ty = normalize_ty(
+            self.db,
+            ty,
+            instance.key(self.db).owner(self.db).scope(),
+            instance
+                .key(self.db)
+                .instantiate_typed_body(self.db)
+                .assumptions(),
+        );
+        if ty.has_invalid(self.db) {
+            let message = first_invalid_ty_cause(self.db, ty)
+                .map_or_else(|| "invalid type in reflection query".to_string(), |c| {
+                    c.pretty_print(self.db)
+                });
+            return Err(CtfeError::InvalidOperation { origin, message }.into());
+        }
+        // Strictness law (Fire Triangle soundness): block on any open or
+        // neutral type so reflection never returns an eager approximation.
+        if ty.has_var(self.db)
+            || ty.has_param(self.db)
+            || ty.contains_type_eval(self.db)
+            || ty.has_projection(self.db)
+            || !ty_is_fully_ground(self.db, ty)
+        {
+            return Err(EvalStop::Blocked(BlockedInfo::new(
+                ConstDemandKind::Reflection,
+                ConstDependency::Type(ty),
+                origin,
+            )));
+        }
+        self.record_reflected_ty(ty);
+        Ok(ty)
+    }
+
+    fn eval_reflect_intrinsic(
+        &mut self,
+        kind: ReflectIntrinsic,
+        instance: SemanticInstance<'db>,
+        result_ty: TyId<'db>,
+        args: &[CtfeConstValue<'db>],
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        if !self.config.profile.allows_reflection() {
+            return Err(CtfeError::CapabilityDenied {
+                origin,
+                required: EvalProfile::Reflect,
+            }
+            .into());
+        }
+        match kind {
+            ReflectIntrinsic::TypeEq => {
+                let [lhs, rhs] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let lhs_ty = self.expect_type_const(lhs, origin)?;
+                let rhs_ty = self.expect_type_const(rhs, origin)?;
+                let lhs_ty = self.require_finished_type(instance, lhs_ty, origin)?;
+                let rhs_ty = self.require_finished_type(instance, rhs_ty, origin)?;
+                Ok(CtfeConstValue::bool(lhs_ty == rhs_ty))
+            }
+            ReflectIntrinsic::SizeOf => {
+                let [arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.expect_type_const(arg, origin)?;
+                let ty = self.require_finished_type(instance, ty, origin)?;
+                let size = runtime_size_bytes(self.db, ty)
+                    .map_err(|error| match error {
+                        RuntimeSizeError::Overflow => CtfeError::ArithmeticOverflow { origin },
+                        RuntimeSizeError::UnavailableConcrete => CtfeError::InvalidOperation {
+                            origin,
+                            message: "concrete type size could not be determined".to_string(),
+                        },
+                        RuntimeSizeError::InvalidType(
+                            InvalidCause::ConstEvalDivisionByZero { .. },
+                        ) => CtfeError::DivisionByZero { origin },
+                        RuntimeSizeError::InvalidType(
+                            InvalidCause::ConstEvalArithmeticOverflow { .. },
+                        ) => CtfeError::ArithmeticOverflow { origin },
+                        RuntimeSizeError::InvalidType(
+                            InvalidCause::ConstEvalNegativeExponent { .. },
+                        ) => CtfeError::NegativeExponent { origin },
+                        RuntimeSizeError::InvalidType(cause) => CtfeError::InvalidOperation {
+                            origin,
+                            message: cause.pretty_print(self.db),
+                        },
+                    })?
+                    .ok_or_else(|| {
+                        EvalStop::Blocked(BlockedInfo::new(
+                            ConstDemandKind::Reflection,
+                            ConstDependency::Type(ty),
+                            origin,
+                        ))
+                    })?;
+                Ok(CtfeConstValue::int(
+                    self.db,
+                    result_ty,
+                    BigInt::from(size),
+                ))
+            }
+            ReflectIntrinsic::KindOf => {
+                let [arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.expect_type_const(arg, origin)?;
+                let ty = self.require_finished_type(instance, ty, origin)?;
+                let tag = self.classify_type_kind(ty);
+                Ok(CtfeConstValue::enum_(
+                    result_ty,
+                    VariantIndex(tag),
+                    Vec::new(),
+                ))
+            }
+        }
+    }
+
+    fn classify_type_kind(&self, ty: TyId<'db>) -> u16 {
+        let ty = ty.as_view(self.db).unwrap_or(ty);
+        if ty == TyId::unit(self.db) {
+            0 // TypeKind::Unit
+        } else if ty.is_bool(self.db) {
+            1 // TypeKind::Bool
+        } else if int_ty_shape(self.db, ty).is_some() {
+            2 // TypeKind::Int
+        } else if ty.is_string(self.db) {
+            3 // TypeKind::String
+        } else if ty.is_tuple(self.db) {
+            4 // TypeKind::Tuple
+        } else if ty.is_array(self.db) {
+            5 // TypeKind::Array
+        } else if ty.is_struct(self.db) {
+            6 // TypeKind::Struct
+        } else if ty.as_enum(self.db).is_some() {
+            7 // TypeKind::Enum
+        } else if matches!(ty.base_ty(self.db).data(self.db), TyData::TyBase(TyBase::Contract(_))) {
+            8 // TypeKind::Contract
+        } else if matches!(
+            ty.base_ty(self.db).data(self.db),
+            TyData::TyBase(TyBase::Func(_) | TyBase::Closure(_))
+        ) {
+            9 // TypeKind::Func
+        } else if matches!(ty.data(self.db), TyData::Never) {
+            10 // TypeKind::Never
+        } else {
+            11 // TypeKind::Other
+        }
     }
 
     fn eval_intrinsic_storage_slots(
@@ -4022,5 +4338,162 @@ mod tests {
             panic!("expected numeric intrinsic result");
         };
         assert_eq!(*value, BigInt::ZERO);
+    }
+
+    #[test]
+    fn reflect_records_defining_ingot_evidence() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "reflect_evidence.fe".into(),
+            "use core::reflect::{Reflect, size_of}\n\
+             struct Widget { pub x: u256 }\n\
+             const W_SIZE: usize uses (Reflect) = size_of(Widget)\n",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let const_ = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected W_SIZE const item");
+        let report = eval_body_owner_const_with_evidence(
+            &db,
+            BodyOwner::Const(const_),
+            GenericSubst::none(&db),
+            EvalProfile::Reflect,
+        );
+        let EvalOutcome::Ready(val) = report.outcome else {
+            panic!("expected Ready outcome, got {:?}", report.outcome);
+        };
+        let SemConstValue::Scalar {
+            value: SemConstScalar::Int { value },
+            ..
+        } = val.value(&db)
+        else {
+            panic!("expected integer size result");
+        };
+        assert_eq!(*value, BigInt::from(32));
+        assert!(
+            report.evidence.reflected_ingots.contains(&module.ingot(&db)),
+            "expected defining ingot to be recorded in reflection evidence"
+        );
+    }
+
+    #[test]
+    fn reflect_blocks_on_open_type_param_and_pure_type_denies() {
+        use crate::analysis::ty::ty_def::{Kind, TyVarSort};
+        use crate::analysis::ty::unify::UnificationTable;
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "reflect_strictness.fe".into(),
+            "fn anchor<T>() -> bool { true }\n",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let func = module.all_funcs(&db)[0];
+        let owner = BodyOwner::Func(func, None);
+        let instance = SemanticInstance::new(&db, identity_semantic_instance_key(&db, owner));
+        let origin = SemOrigin::Body(owner);
+        let u256_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::U256)));
+        let param_ty = crate::hir_def::CallableDef::Func(func).params(&db)[0];
+        let mut table = UnificationTable::new(&db);
+        let var_ty = table.new_var(TyVarSort::General, &Kind::Star);
+
+        let mut reflect_machine = CtfeMachine::new(
+            &db,
+            CtfeConfig {
+                profile: EvalProfile::Reflect,
+                ..CtfeConfig::default()
+            },
+        );
+        let param_args = [
+            CtfeConstValue {
+                kind: CtfeConstKind::Type(param_ty),
+            },
+            CtfeConstValue {
+                kind: CtfeConstKind::Type(u256_ty),
+            },
+        ];
+        assert!(matches!(
+            reflect_machine.eval_reflect_intrinsic(
+                ReflectIntrinsic::TypeEq,
+                instance,
+                TyId::bool(&db),
+                &param_args,
+                origin,
+            ),
+            Err(EvalStop::Blocked(info)) if info.demand == ConstDemandKind::Reflection
+        ));
+        let var_args = [
+            CtfeConstValue {
+                kind: CtfeConstKind::Type(var_ty),
+            },
+            CtfeConstValue {
+                kind: CtfeConstKind::Type(u256_ty),
+            },
+        ];
+        assert!(matches!(
+            reflect_machine.eval_reflect_intrinsic(
+                ReflectIntrinsic::TypeEq,
+                instance,
+                TyId::bool(&db),
+                &var_args,
+                origin,
+            ),
+            Err(EvalStop::Blocked(info)) if info.demand == ConstDemandKind::Reflection
+        ));
+
+        let mut pure_machine = CtfeMachine::new(&db, CtfeConfig::default());
+        let concrete_args = [
+            CtfeConstValue {
+                kind: CtfeConstKind::Type(u256_ty),
+            },
+            CtfeConstValue {
+                kind: CtfeConstKind::Type(u256_ty),
+            },
+        ];
+        assert!(matches!(
+            pure_machine.eval_reflect_intrinsic(
+                ReflectIntrinsic::TypeEq,
+                instance,
+                TyId::bool(&db),
+                &concrete_args,
+                origin,
+            ),
+            Err(EvalStop::Failed(EvalFailure::Ctfe(
+                CtfeError::CapabilityDenied {
+                    required: EvalProfile::Reflect,
+                    ..
+                }
+            )))
+        ));
+    }
+
+    #[test]
+    fn eval_type_eval_reflect_defers_on_plain_ty_var() {
+        use crate::analysis::ty::normalize::eval_type_eval;
+        use crate::analysis::ty::ty_def::{Kind, TyVarSort, TypeEvalArg, TypeEvalData, TypeEvalId};
+        use crate::analysis::ty::unify::UnificationTable;
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "reflect_tyvar_gate.fe".into(),
+            "fn id_ty(_ t: Type) -> Type { t }\n",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let func = module.all_funcs(&db)[0];
+        let mut table = UnificationTable::new(&db);
+        let var_ty = table.new_var(TyVarSort::General, &Kind::Star);
+        let data = TypeEvalData::Call {
+            callee: crate::hir_def::CallableDef::Func(func),
+            generic_args: Vec::new(),
+            args: vec![TypeEvalArg::Type(var_ty)],
+        };
+        let pure_eval = TypeEvalId::new(&db, data.clone(), Kind::Star, EvalProfile::PureType);
+        assert_eq!(eval_type_eval(&db, pure_eval), Some(var_ty));
+        let reflect_eval = TypeEvalId::new(&db, data, Kind::Star, EvalProfile::Reflect);
+        assert_eq!(eval_type_eval(&db, reflect_eval), None);
     }
 }

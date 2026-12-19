@@ -1467,7 +1467,11 @@ fn const_body_ctfe_diags_with_context<'db>(
             EvidenceList::none(db),
         );
         let request = const_computation_for_instance(db, key, Vec::new());
-        match describe_const_computation(db, request, CtfeConfig::default()) {
+        let config = CtfeConfig {
+            profile: crate::analysis::ty::const_check::requested_eval_profile_for_body(db, body),
+            ..CtfeConfig::default()
+        };
+        match describe_const_computation(db, request, config) {
             EvalOutcome::Failed(failure) => Ok(EvalOutcome::Failed(failure)),
             EvalOutcome::Ready(_) | EvalOutcome::Blocked(_) => return diags,
         }
@@ -1589,6 +1593,12 @@ fn const_body_ctfe_diags_with_context<'db>(
             InvalidCause::ConstEvalRecursiveConst { .. } => "depends recursively on itself".into(),
             InvalidCause::ConstEvalNonConstCall { .. } => {
                 "called a function not supported in const context".into()
+            }
+            InvalidCause::ConstEvalCapabilityDenied { required, .. } => {
+                format!(
+                    "required `{}` compile-time capability profile",
+                    required.name()
+                )
             }
             InvalidCause::ConstEvalInvariant { message, .. } => {
                 format!("hit a compiler invariant: {message}")
@@ -2051,12 +2061,100 @@ impl<'db> TyChecker<'db> {
             BodyOwner::Func(func, _) => {
                 self.check_free_func_effect_list(func, func.effects(self.db))
             }
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(const_) => {
+                self.check_const_effect_list(const_, const_.effects(self.db))
+            }
+            BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
             owner @ BodyOwner::ContractInit { contract } => {
                 self.check_contract_scoped_effect_list(owner, contract, owner.effects(self.db));
             }
             owner @ BodyOwner::ContractRecvArm { contract, .. } => {
                 self.check_contract_scoped_effect_list(owner, contract, owner.effects(self.db));
+            }
+        }
+    }
+
+    fn check_const_effect_list(
+        &mut self,
+        const_: Const<'db>,
+        effects: crate::hir_def::EffectParamListId<'db>,
+    ) {
+        let root_ty = registered_root_providers(self.db, EffectParamSite::Const(const_))
+            .first()
+            .map(|registration| registration.provider_ty);
+        for (idx, effect) in effects.data(self.db).iter().enumerate() {
+            if effect.mode == ModeMarker::MaybeMut {
+                self.push_diag(BodyDiag::MaybeMutWithoutMode {
+                    primary: EffectParamOwner::Const(const_)
+                        .effect_param_ty_span(self.db, idx)
+                        .into(),
+                });
+            }
+            let Some(key_ty) = effect.key_ty.to_opt() else {
+                continue;
+            };
+            let key = resolve_effect_key(self.db, key_ty, const_.scope(), self.env.assumptions());
+            if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+                for diag in invalid_effect_key_diags(
+                    self.db,
+                    EffectParamOwner::Const(const_),
+                    idx,
+                    key_ty,
+                    const_.scope(),
+                    self.env.assumptions(),
+                ) {
+                    self.push_diag(diag);
+                }
+            } else if EffectParamOwner::Const(const_).key_is_ill_formed(self.db, key_ty) {
+                // Reported with the const's written types.
+            } else if let Some(diag) = effect_key_wf_diag(
+                self.db,
+                EffectParamOwner::Const(const_),
+                idx,
+                key_ty,
+                &key,
+                (
+                    const_.scope(),
+                    TraitSolveCx::new(self.db, const_.scope())
+                        .with_assumptions(self.env.assumptions()),
+                ),
+                |diag| self.diags.push(diag),
+            ) {
+                self.push_diag(diag);
+            } else if let Some(root_ty) = root_ty {
+                let provided = match key {
+                    ResolvedEffectKey::Trait(schema) => !matches!(
+                        is_goal_satisfiable(
+                            self.db,
+                            TraitSolveCx::new(self.db, const_.scope()),
+                            instantiate_trait_self(
+                                self.db,
+                                schema.into_trait_inst(self.db),
+                                root_ty,
+                            ),
+                        ),
+                        GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
+                    ),
+                    ResolvedEffectKey::Type(schema) => {
+                        normalize_ty(
+                            self.db,
+                            schema.carrier,
+                            const_.scope(),
+                            self.env.assumptions(),
+                        ) == root_ty
+                    }
+                    ResolvedEffectKey::Row(_)
+                    | ResolvedEffectKey::Invalid
+                    | ResolvedEffectKey::Other => true,
+                };
+                if !provided {
+                    self.push_diag(BodyDiag::EntryEffectNotProvided {
+                        owner: EffectParamOwner::Const(const_),
+                        key: key_ty,
+                        idx,
+                        root_ty,
+                    });
+                }
             }
         }
     }

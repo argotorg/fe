@@ -317,6 +317,10 @@ pub enum TyLowerDiag<'db> {
         abort: ConstAbort<'db>,
     },
     ConstEvalNonConstCall(DynLazySpan<'db>),
+    ConstEvalCapabilityDenied {
+        span: DynLazySpan<'db>,
+        required: super::const_check::EvalProfile,
+    },
     ConstEvalDivisionByZero(DynLazySpan<'db>),
     ConstEvalOutOfBounds(DynLazySpan<'db>),
     ConstEvalInvalidOperation {
@@ -504,6 +508,7 @@ impl TyLowerDiag<'_> {
             Self::ConstEvalAssertionFailed { .. } => 36,
             Self::ConstEvalAborted { .. } => 72,
             Self::ConstEvalNonConstCall(_) => 24,
+            Self::ConstEvalCapabilityDenied { .. } => 100,
             Self::ConstEvalDivisionByZero(_) => 25,
             Self::ConstEvalOutOfBounds(_) => 50,
             Self::ConstEvalInvalidOperation { .. } => 52,
@@ -1480,6 +1485,11 @@ pub enum BodyDiag<'db> {
         primary: DynLazySpan<'db>,
         callee: CallableDef<'db>,
     },
+    ConstFnCapabilityDenied {
+        primary: DynLazySpan<'db>,
+        callee: CallableDef<'db>,
+        required: super::const_check::EvalProfile,
+    },
     ConstFnEffectfulCall {
         primary: DynLazySpan<'db>,
         callee: CallableDef<'db>,
@@ -1790,6 +1800,7 @@ impl<'db> BodyDiag<'db> {
             Self::RecvFallbackReturnTypeNotAllowed { .. } => 80,
             Self::ConstFnEffectsNotAllowed(_) => 55,
             Self::ConstFnNonConstCall { .. } => 62,
+            Self::ConstFnCapabilityDenied { .. } => 165,
             Self::ConstFnEffectfulCall { .. } => 63,
             Self::UnsafeDerefRequiresUnsafe { .. } => 96,
             Self::UnsafeCallRequiresUnsafe { .. } => 97,

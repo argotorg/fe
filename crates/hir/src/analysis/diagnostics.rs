@@ -2991,6 +2991,20 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::ConstEvalCapabilityDenied { span, required } => primary_diag(
+                Severity::Error,
+                format!(
+                    "compile-time capability `{}` required",
+                    required.name()
+                ),
+                format!(
+                    "requires `{}` capability profile (opt in with `uses (Reflect)`)",
+                    required.name()
+                ),
+                span.resolve(db),
+                error_code,
+            ),
+
             Self::ConstEvalDivisionByZero(span) => primary_diag(
                 Severity::Error,
                 "division by zero in const context",
@@ -3514,7 +3528,9 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 let effect = owner.effects(db).data(db).get(idx);
                 let is_labeled = effect.and_then(|e| e.name).is_some();
                 let is_contract_scoped_uses = match owner {
-                    EffectParamOwner::Contract(_) | EffectParamOwner::ImplTraitRow { .. } => false,
+                    EffectParamOwner::Const(_)
+                    | EffectParamOwner::Contract(_)
+                    | EffectParamOwner::ImplTraitRow { .. } => false,
                     EffectParamOwner::ContractInit { .. } => true,
                     EffectParamOwner::ContractRecvArm { .. } => true,
                     EffectParamOwner::Func(func) => matches!(
@@ -6303,6 +6319,40 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         SubDiagnostic::new(
                             LabelStyle::Primary,
                             format!("`{name}` cannot be called in const context"),
+                            primary.resolve(db),
+                        ),
+                        SubDiagnostic::new(
+                            LabelStyle::Secondary,
+                            "callee defined here".to_string(),
+                            callee.name_span().resolve(db),
+                        ),
+                    ],
+                    vec![],
+                    error_code,
+                )
+            }
+
+            BodyDiag::ConstFnCapabilityDenied {
+                primary,
+                callee,
+                required,
+            } => {
+                let name = callee
+                    .name(db)
+                    .map_or("<unknown>", |n| n.data(db).as_str());
+                CompleteDiagnostic::new(
+                    severity,
+                    format!(
+                        "compile-time capability `{}` required",
+                        required.name()
+                    ),
+                    vec![
+                        SubDiagnostic::new(
+                            LabelStyle::Primary,
+                            format!(
+                                "`{name}` requires `{}` capability profile (opt in with `uses (Reflect)`)",
+                                required.name()
+                            ),
                             primary.resolve(db),
                         ),
                         SubDiagnostic::new(

@@ -2,14 +2,15 @@ use salsa::SalsaValue;
 
 use crate::analysis::HirAnalysisDb;
 use crate::analysis::semantic::{SemanticInstanceKey, instance::row_expansion_for_key};
-use crate::analysis::ty::corelib::ctfe_extern_intrinsic_kind;
+use crate::analysis::ty::corelib::{CtfeExternIntrinsic, ctfe_extern_intrinsic_kind};
 use crate::analysis::ty::diagnostics::{BodyDiag, FuncBodyDiag};
 use crate::analysis::ty::effects::{EffectKeyKind, rows::RowExpansion};
 use crate::analysis::ty::trait_resolution::TraitSolveCx;
 use crate::analysis::ty::ty_check::{BodyOwner, Callable, EffectParamSite, TypedBody};
 use crate::analysis::ty::ty_def::{BorrowKind, InvalidCause, TyId};
 use crate::hir_def::{
-    Body, CallableDef, Cond, CondId, Expr, ExprId, Func, Partial, Pat, Stmt, StmtId,
+    Body, CallableDef, Cond, CondId, Expr, ExprId, Func, ItemKind, Partial, Pat, Stmt, StmtId,
+    scope_graph::ScopeId,
 };
 use crate::semantic::{EffectEnvView, EffectRequirement, EffectRequirementKey};
 use crate::span::DynLazySpan;
@@ -18,16 +19,117 @@ use crate::span::DynLazySpan;
 ///
 /// A profile governs what a callee or instance may do when entered at compile
 /// time. `const fn` declarations are checked eagerly once for every possible
-/// instantiation under [`EvalProfile::PureType`], whereas ordinary `fn` items are
-/// admitted per instantiation when actually called at compile time.
+/// instantiation under their declared profile (defaulting to
+/// [`EvalProfile::PureType`]), whereas ordinary `fn` items are admitted per
+/// instantiation when actually called at compile time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub enum EvalProfile {
     /// Pure compile-time evaluation for types, constants, array lengths,
     /// `where` predicates, and opportunistic folding of pure `const fn` calls.
-    ///
-    /// Future metaprogramming or reflection profiles belong here alongside
-    /// their own capability and sealing boundaries.
     PureType,
+    /// Compile-time reflection profile extending [`EvalProfile::PureType`] with
+    /// strict queries over finished `Type` values (`core::reflect::*`).
+    Reflect,
+}
+
+impl EvalProfile {
+    /// Returns `true` when this profile grants compile-time reflection queries.
+    pub const fn allows_reflection(self) -> bool {
+        matches!(self, Self::Reflect)
+    }
+
+    /// Returns `true` when this profile allows inspecting `Type` values, which
+    /// breaks `PureType` parametricity and requires gating on closed types.
+    pub const fn is_inspecting(self) -> bool {
+        self.allows_reflection()
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PureType => "PureType",
+            Self::Reflect => "Reflect",
+        }
+    }
+}
+
+/// Returns `true` when `const_` has a `uses (...)` clause backed by the
+/// compile-time root capability provider (`core::reflect::CompileTime`).
+fn const_has_root_capabilities(db: &dyn HirAnalysisDb, const_: crate::hir_def::Const<'_>) -> bool {
+    const_.has_effects(db)
+        && !crate::analysis::ty::provider::registered_root_providers(
+            db,
+            EffectParamSite::Const(const_),
+        )
+        .is_empty()
+}
+
+/// Resolves the evaluation profile for the enclosing `const` item of `scope`
+/// based on its root capabilities (`const ... uses (...)`), defaulting to
+/// [`EvalProfile::PureType`].
+///
+/// Plain `const` items, type positions, array lengths, and `where` predicates
+/// remain strictly [`EvalProfile::PureType`].
+pub(crate) fn requested_eval_profile_for_scope(
+    db: &dyn HirAnalysisDb,
+    scope: ScopeId<'_>,
+) -> EvalProfile {
+    let current = match scope {
+        ScopeId::Item(item) => Some(item),
+        _ => scope.parent_item(db),
+    };
+    if let Some(item) = current {
+        match item {
+            ItemKind::Body(body) => {
+                if let Some(ItemKind::Const(const_)) = body.scope().parent_item(db)
+                    && const_.body(db).to_opt() == Some(body)
+                {
+                    return if const_has_root_capabilities(db, const_) {
+                        EvalProfile::Reflect
+                    } else {
+                        EvalProfile::PureType
+                    };
+                }
+                return EvalProfile::PureType;
+            }
+            ItemKind::Const(const_) => {
+                return if const_has_root_capabilities(db, const_) {
+                    EvalProfile::Reflect
+                } else {
+                    EvalProfile::PureType
+                };
+            }
+            _ => return EvalProfile::PureType,
+        }
+    }
+    EvalProfile::PureType
+}
+
+/// Resolves the evaluation profile for the `const` item owning `body`,
+/// defaulting to [`EvalProfile::PureType`].
+pub(crate) fn requested_eval_profile_for_body(
+    db: &dyn HirAnalysisDb,
+    body: Body<'_>,
+) -> EvalProfile {
+    requested_eval_profile_for_scope(db, body.scope())
+}
+
+/// Resolves the evaluation profile for `owner`, defaulting to
+/// [`EvalProfile::PureType`].
+pub(crate) fn requested_eval_profile_for_owner(
+    db: &dyn HirAnalysisDb,
+    owner: BodyOwner<'_>,
+) -> EvalProfile {
+    match owner {
+        BodyOwner::Const(const_) => {
+            if const_has_root_capabilities(db, const_) {
+                EvalProfile::Reflect
+            } else {
+                EvalProfile::PureType
+            }
+        }
+        BodyOwner::AnonConstBody { body, .. } => requested_eval_profile_for_body(db, body),
+        _ => EvalProfile::PureType,
+    }
 }
 
 /// Admission outcome for calling a function under an `EvalProfile`.
@@ -41,6 +143,8 @@ pub(crate) enum CalleeAdmission {
     SymbolicExtern,
     /// External function outside the profile's capability set.
     DisallowedExtern,
+    /// Intrinsic requires a higher capability profile than the active one.
+    CapabilityDenied { required: EvalProfile },
     /// Function declares effects not provided by this profile.
     UnsupportedEffects,
 }
@@ -62,24 +166,29 @@ impl EvalProfile {
         func: Func<'_>,
         mode: Option<BorrowKind>,
     ) -> CalleeAdmission {
-        match self {
-            Self::PureType => {
-                if func.is_extern(db) {
-                    if func.has_effects(db) {
-                        CalleeAdmission::UnsupportedEffects
-                    } else if ctfe_extern_intrinsic_kind(db, func).is_some() {
-                        CalleeAdmission::Executable
-                    } else if func.is_const(db) {
-                        CalleeAdmission::SymbolicExtern
-                    } else {
-                        CalleeAdmission::DisallowedExtern
+        if func.is_extern(db) {
+            if func.has_effects(db) {
+                CalleeAdmission::UnsupportedEffects
+            } else {
+                match ctfe_extern_intrinsic_kind(db, func) {
+                    Some(CtfeExternIntrinsic::Reflect(_)) => {
+                        if self.allows_reflection() {
+                            CalleeAdmission::Executable
+                        } else {
+                            CalleeAdmission::CapabilityDenied {
+                                required: EvalProfile::Reflect,
+                            }
+                        }
                     }
-                } else if const_effects_supported(db, func, mode) {
-                    CalleeAdmission::Executable
-                } else {
-                    CalleeAdmission::UnsupportedEffects
+                    Some(_) => CalleeAdmission::Executable,
+                    None if func.is_const(db) => CalleeAdmission::SymbolicExtern,
+                    None => CalleeAdmission::DisallowedExtern,
                 }
             }
+        } else if const_effects_supported(db, func, mode) {
+            CalleeAdmission::Executable
+        } else {
+            CalleeAdmission::UnsupportedEffects
         }
     }
 
@@ -92,7 +201,7 @@ impl EvalProfile {
         key: SemanticInstanceKey<'db>,
     ) -> InstanceEffects<'db> {
         match self {
-            Self::PureType => {
+            Self::PureType | Self::Reflect => {
                 let requirements = match key.owner(db) {
                     BodyOwner::Func(func, mode) => const_fn_requirements(db, func, mode),
                     BodyOwner::Closure { def, .. } => {
@@ -260,7 +369,8 @@ pub(crate) fn check_const_body_expressions<'db>(
     body: Body<'db>,
     typed_body: &TypedBody<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    ConstFnChecker::run(db, body, typed_body, EvalProfile::PureType, false).diags
+    let profile = requested_eval_profile_for_body(db, body);
+    ConstFnChecker::run(db, body, typed_body, profile, false).diags
 }
 
 /// The first call that a constant may not make, as the failure evaluation
@@ -273,7 +383,8 @@ pub(crate) fn const_body_language_failure<'db>(
     typed_body: &TypedBody<'db>,
     allow_closures: bool,
 ) -> Option<InvalidCause<'db>> {
-    ConstFnChecker::run(db, body, typed_body, EvalProfile::PureType, allow_closures).failure
+    let profile = requested_eval_profile_for_body(db, body);
+    ConstFnChecker::run(db, body, typed_body, profile, allow_closures).failure
 }
 
 struct ConstFnChecker<'db, 'a> {
@@ -333,6 +444,18 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
                     callee: callable.callable_def(),
                 },
                 InvalidCause::ConstEvalNonConstCall { body, expr },
+            ),
+            CalleeAdmission::CapabilityDenied { required } => (
+                BodyDiag::ConstFnCapabilityDenied {
+                    primary,
+                    callee: callable.callable_def(),
+                    required,
+                },
+                InvalidCause::ConstEvalCapabilityDenied {
+                    body,
+                    expr,
+                    required,
+                },
             ),
             CalleeAdmission::UnsupportedEffects => (
                 BodyDiag::ConstFnEffectfulCall {

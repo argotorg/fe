@@ -36,7 +36,8 @@ pub(crate) use instance::{
 };
 pub use ir::*;
 pub use lower::{
-    effect_param_site, lower_to_smir, owner_effect_bindings, same_owner_effect_binding,
+    effect_param_site, effect_param_site_with_db, lower_to_smir, owner_effect_bindings,
+    same_owner_effect_binding,
 };
 pub use normalized::*;
 pub use verify::{SemanticVerifyError, verify_semantic_body};

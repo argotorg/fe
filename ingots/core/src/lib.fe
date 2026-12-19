@@ -11,6 +11,7 @@ pub use ptr::{self, *}
 pub use bytes::{AsBytes, ByteWriter, PackedBytes, WordPrefix, keccak}
 pub use string::{self, concat}
 pub use intrinsic::{contract_field_slot, size_of}
+pub use reflect
 pub use hash
 pub use map::HashMap
 pub use functional::{Fn, FnMut, Functor, Applicative, Monad}

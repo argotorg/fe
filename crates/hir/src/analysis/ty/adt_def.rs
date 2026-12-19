@@ -401,7 +401,7 @@ impl<'db> CompileTimeScan<'db> {
         assumptions: PredicateListId<'db>,
     ) -> ScanOutcome {
         use ScanOutcome::*;
-        if ty.is_type_val(db).is_some() {
+        if ty.is_type_val(db).is_some() || ty.is_core_compile_time_root(db) {
             return Found;
         }
         if let Some((_, target)) = ty.as_capability(db) {

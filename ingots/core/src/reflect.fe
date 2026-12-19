@@ -1,0 +1,102 @@
+use super::marker::Copy
+use super::ops::Eq
+
+struct Private {}
+
+/// Internal seal preventing external types from implementing compile-time
+/// capability traits.
+pub(ingot) trait CtfeCapabilitySeal {}
+
+/// Sealed compile-time root capability provider supplied to `const ... uses (...)`
+/// items. Compile-time-only (rejected in runtime fields, ABI, and codegen).
+pub struct CompileTime {
+    unsafe seal: Private,
+}
+
+impl Copy for CompileTime {}
+impl CtfeCapabilitySeal for CompileTime {}
+
+/// Structural category of a finished compile-time `Type`.
+pub enum TypeKind {
+    Unit,
+    Bool,
+    Int,
+    String,
+    Tuple,
+    Array,
+    Struct,
+    Enum,
+    Contract,
+    Func,
+    Never,
+    Other,
+}
+
+impl Copy for TypeKind {}
+
+impl TypeKind {
+    pub const fn tag(self) -> usize {
+        match self {
+            TypeKind::Unit => 0,
+            TypeKind::Bool => 1,
+            TypeKind::Int => 2,
+            TypeKind::String => 3,
+            TypeKind::Tuple => 4,
+            TypeKind::Array => 5,
+            TypeKind::Struct => 6,
+            TypeKind::Enum => 7,
+            TypeKind::Contract => 8,
+            TypeKind::Func => 9,
+            TypeKind::Never => 10,
+            TypeKind::Other => 11,
+        }
+    }
+}
+
+impl Eq for TypeKind {
+    fn eq(self, _ other: Self) -> bool {
+        self.tag() == other.tag()
+    }
+}
+
+/// Sealed compile-time reflection capability trait.
+pub trait Reflect: CtfeCapabilitySeal {
+    fn type_eq(self, _ a: Type, _ b: Type) -> bool
+    fn size_of(self, _ t: Type) -> usize
+    fn kind_of(self, _ t: Type) -> TypeKind
+}
+
+extern {
+    const fn __reflect_type_eq(_ a: Type, _ b: Type) -> bool
+    const fn __reflect_size_of(_ t: Type) -> usize
+    const fn __reflect_kind_of(_ t: Type) -> TypeKind
+}
+
+impl Reflect for CompileTime {
+    fn type_eq(self, _ a: Type, _ b: Type) -> bool {
+        __reflect_type_eq(a, b)
+    }
+
+    fn size_of(self, _ t: Type) -> usize {
+        __reflect_size_of(t)
+    }
+
+    fn kind_of(self, _ t: Type) -> TypeKind {
+        __reflect_kind_of(t)
+    }
+}
+
+/// Returns `true` when two finished types are structurally equal.
+pub fn type_eq(_ a: Type, _ b: Type) -> bool uses (r: Reflect) {
+    r.type_eq(a, b)
+}
+
+/// Returns the memory size in bytes of a finished type.
+pub fn size_of(_ t: Type) -> usize uses (r: Reflect) {
+    r.size_of(t)
+}
+
+/// Returns the structural category of a finished type.
+pub fn kind_of(_ t: Type) -> TypeKind uses (r: Reflect) {
+    r.kind_of(t)
+}
