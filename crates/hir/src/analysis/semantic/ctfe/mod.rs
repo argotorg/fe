@@ -12,11 +12,12 @@ pub(crate) use canonicalize::{
 };
 pub use machine::{
     CtfeConfig, CtfeError, eval_body_owner_const, eval_body_owner_const_with_args,
-    eval_const_instance, eval_const_ref,
+    eval_body_owner_const_with_evidence, eval_body_owner_const_with_profile, eval_const_instance,
+    eval_const_instance_with_evidence, eval_const_instance_with_profile, eval_const_ref,
 };
 pub use outcome::{
-    BlockedInfo, ConstDemandKind, ConstDependency, EvalFailure, EvalOutcome, FoldAttempt,
-    FoldMissReason,
+    BlockedInfo, ConstDemandKind, ConstDependency, EvalEvidence, EvalFailure, EvalOutcome,
+    EvalReport, FoldAttempt, FoldMissReason,
 };
 pub(crate) use primitive::{
     PrimitiveFault, execute_scalar_cast, execute_source_int_binary, execute_source_int_unary,

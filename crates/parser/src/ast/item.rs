@@ -579,6 +579,11 @@ impl Const {
         support::child(self.syntax())
     }
 
+    /// Optional uses clause (e.g., `uses (Reflect)`).
+    pub fn uses_clause(&self) -> Option<super::UsesClause> {
+        support::child(self.syntax())
+    }
+
     /// Returns the value of the const.
     /// `42` in `const FOO: u32 = 42;`
     pub fn value(&self) -> Option<super::Expr> {

@@ -1,8 +1,8 @@
 use crate::{
     analysis::place::{Place, is_grant_place_expr, is_pointer_place_expr},
     hir_def::{
-        Body, Contract, Expr, ExprId, Func, IdentId, ModeMarker, Partial, Pat, PatId, Stmt, StmtId,
-        TypeId as HirTypeId, scope_graph::ScopeId,
+        Body, Const, Contract, Expr, ExprId, Func, IdentId, ItemKind, ModeMarker, Partial, Pat,
+        PatId, Stmt, StmtId, TypeId as HirTypeId, scope_graph::ScopeId,
     },
     span::DynLazySpan,
 };
@@ -462,13 +462,41 @@ impl<'db> TyCheckEnv<'db> {
     fn register_effect_bindings(&mut self, base_assumptions: PredicateListId<'db>) {
         match self.owner {
             BodyOwner::Func(func, mode) => self.register_func_effect_bindings(func, mode),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(const_) => self.register_const_effect_bindings(const_),
+            BodyOwner::AnonConstBody { body, .. } => {
+                if let Some(ItemKind::Const(const_)) = body.scope().parent_item(self.db)
+                    && const_.body(self.db).to_opt() == Some(body)
+                {
+                    self.register_const_effect_bindings(const_);
+                }
+            }
+            BodyOwner::Closure { .. } => {}
             BodyOwner::ContractInit { .. } => {
                 self.register_contract_effect_bindings(base_assumptions)
             }
             BodyOwner::ContractRecvArm { .. } => {
                 self.register_contract_effect_bindings(base_assumptions)
             }
+        }
+    }
+
+    fn register_const_effect_bindings(&mut self, const_: Const<'db>) {
+        let site = EffectParamSite::Const(const_);
+        for binding in crate::core::semantic::effect_requirements_for_site(self.db, site) {
+            if !matches!(
+                binding.key.kind(),
+                EffectKeyKind::Type | EffectKeyKind::Trait
+            ) {
+                continue;
+            }
+            let idx = binding.binding_idx as usize;
+            let Some(resolved_binding) = self.resolved_effect_binding(site, idx) else {
+                continue;
+            };
+            self.register_var_in_current_scope(
+                resolved_binding.requirement.binding_name,
+                LocalBinding::effect_param(&resolved_binding),
+            );
         }
     }
 
@@ -601,6 +629,7 @@ impl<'db> TyCheckEnv<'db> {
     fn effect_binding_scope(&self, site: EffectParamSite<'db>) -> ScopeId<'db> {
         match site {
             EffectParamSite::Func(func, _) => func.scope(),
+            EffectParamSite::Const(const_) => const_.scope(),
             EffectParamSite::Contract(contract)
             | EffectParamSite::ContractInit { contract }
             | EffectParamSite::ContractRecvArm { contract, .. } => contract.scope(),
@@ -1916,9 +1945,61 @@ impl<'db> TyChecker<'db> {
     pub(super) fn seed_effect_witnesses(&mut self) {
         match self.env.owner {
             BodyOwner::Func(func, mode) => self.seed_func_effect_witnesses(func, mode),
-            BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. } | BodyOwner::Closure { .. } => {}
+            BodyOwner::Const(const_) => self.seed_const_effect_witnesses(const_),
+            BodyOwner::AnonConstBody { body, .. } => {
+                if let Some(ItemKind::Const(const_)) = body.scope().parent_item(self.db)
+                    && const_.body(self.db).to_opt() == Some(body)
+                {
+                    self.seed_const_effect_witnesses(const_);
+                }
+            }
+            BodyOwner::Closure { .. } => {}
             BodyOwner::ContractInit { .. } | BodyOwner::ContractRecvArm { .. } => {
                 self.seed_contract_effect_witnesses();
+            }
+        }
+    }
+
+    fn seed_const_effect_witnesses(&mut self, const_: Const<'db>) {
+        let assumptions = self.env.base_assumptions();
+        let site = EffectParamSite::Const(const_);
+
+        for binding in crate::core::semantic::effect_requirements_for_site(self.db, site) {
+            if !matches!(
+                binding.key.kind(),
+                EffectKeyKind::Type | EffectKeyKind::Trait
+            ) {
+                continue;
+            }
+
+            let idx = binding.binding_idx as usize;
+            let Some(resolved_binding) = self.env.resolved_effect_binding(site, idx) else {
+                continue;
+            };
+            let local_binding = LocalBinding::effect_param(&resolved_binding);
+            let provided = ProvidedEffect {
+                origin: EffectOrigin::Param(local_binding),
+                ty: EffectEnvView::new(site)
+                    .visible_effect_binding_ty(self.db, idx)
+                    .unwrap_or_else(|| self.env.lookup_binding_ty(&local_binding)),
+                is_mut: local_binding.is_mut(),
+            };
+
+            if let Some(req) = EffectRequirementDecl::from_effect_requirement(self.db, &binding)
+                && let Some(forwarder) = seed_forwarder_from_requirement(
+                    self,
+                    &req,
+                    provided,
+                    const_.scope(),
+                    assumptions,
+                )
+            {
+                self.env.effect_env_mut().insert_forwarder(
+                    self.db,
+                    forwarder,
+                    const_.scope(),
+                    assumptions,
+                );
             }
         }
     }
@@ -1949,7 +2030,7 @@ impl<'db> TyChecker<'db> {
                 is_mut: local_binding.is_mut(),
             };
 
-            if let Some(req) = EffectRequirementDecl::from_effect_requirement(self.db, binding)
+            if let Some(req) = EffectRequirementDecl::from_effect_requirement(self.db, &binding)
                 && let Some(forwarder) =
                     seed_forwarder_from_requirement(self, &req, provided, func.scope(), assumptions)
             {
@@ -2097,6 +2178,8 @@ pub enum EffectParamSite<'db> {
     /// A function's effects, at the mode of the body that binds them (`None`
     /// for a function without one).
     Func(Func<'db>, Option<BorrowKind>),
+    /// A `const` item's effects (e.g., `const X: T uses (Reflect) = ...`).
+    Const(Const<'db>),
     Contract(Contract<'db>),
     ContractInit {
         contract: Contract<'db>,
@@ -2314,6 +2397,11 @@ fn effect_param_name<'db>(
 ) -> Option<IdentId<'db>> {
     match site {
         EffectParamSite::Func(func, _) => func.effect_params(db).nth(idx).and_then(|p| p.name(db)),
+        EffectParamSite::Const(const_) => const_
+            .effects(db)
+            .data(db)
+            .get(idx)
+            .and_then(|p| p.name),
         EffectParamSite::Contract(contract) => {
             contract.effects(db).data(db).get(idx).and_then(|p| p.name)
         }
@@ -2350,6 +2438,7 @@ pub(super) fn effect_param_span<'db>(
             .effects()
             .param_idx(func.effect_origin(db, idx))
             .into(),
+        EffectParamSite::Const(const_) => const_.span().effects().param_idx(idx).into(),
         EffectParamSite::Contract(contract) => contract.span().effects().param_idx(idx).into(),
         EffectParamSite::ContractInit { contract } => {
             contract.span().init_block().effects().param_idx(idx).into()

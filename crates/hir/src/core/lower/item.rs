@@ -1196,6 +1196,7 @@ impl<'db> Const<'db> {
 
         let attributes = AttrListId::lower_ast_opt(ctxt, ast.attr_list());
         let ty = TypeId::lower_ast_partial(ctxt, ast.ty());
+        let effects = lower_uses_clause_opt(ctxt, ast.uses_clause());
         let body = ast.value().map(|ast| Body::lower_ast(ctxt, ast)).into();
         let vis = super::lower_visibility(&ast);
         let origin = HirOrigin::raw(&ast);
@@ -1206,6 +1207,7 @@ impl<'db> Const<'db> {
             name,
             attributes,
             ty,
+            effects,
             body,
             vis,
             ctxt.top_mod(),

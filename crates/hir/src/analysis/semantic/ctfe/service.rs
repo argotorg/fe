@@ -944,7 +944,9 @@ impl<'db> BodyTermWalk<'_, 'db> {
                                     InstanceEffects::Pure
                                 )
                         }
-                        CalleeAdmission::DisallowedExtern | CalleeAdmission::UnsupportedEffects => {
+                        CalleeAdmission::DisallowedExtern
+                        | CalleeAdmission::CapabilityDenied { .. }
+                        | CalleeAdmission::UnsupportedEffects => {
                             false
                         }
                     };

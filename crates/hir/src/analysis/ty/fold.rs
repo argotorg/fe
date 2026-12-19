@@ -242,7 +242,10 @@ impl<'db> TyFoldable<'db> for TyId<'db> {
                         capture: folder.fold_const_capture(db, capture),
                     },
                 };
-                TyId::new(db, TyData::TypeEval(TypeEvalId::new(db, data, kind)))
+                TyId::new(
+                    db,
+                    TyData::TypeEval(TypeEvalId::new(db, data, kind, eval.profile(db))),
+                )
             }
             TyVar(_) | TyParam(_) | TyBase(_) | Never | Invalid(_) => self,
         }

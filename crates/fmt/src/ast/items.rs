@@ -1583,6 +1583,10 @@ impl ToDoc for ast::Const {
             .ty()
             .map_or_else(|| alloc.nil(), |ty| alloc.text(": ").append(ty.to_doc(ctx)));
 
+        let uses_doc = self
+            .uses_clause()
+            .map_or_else(|| alloc.nil(), |u| alloc.text(" ").append(u.to_doc(ctx)));
+
         let value_doc = self
             .value()
             .map_or_else(|| alloc.nil(), |v| alloc.text(" = ").append(v.to_doc(ctx)));
@@ -1592,6 +1596,7 @@ impl ToDoc for ast::Const {
             .append(alloc.text("const "))
             .append(name)
             .append(ty_doc)
+            .append(uses_doc)
             .append(value_doc)
     }
 }

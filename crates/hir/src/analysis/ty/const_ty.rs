@@ -1404,7 +1404,10 @@ pub fn canonicalize_ty_for_mode<'db>(
                         },
                     },
                 };
-                TyId::new(db, TyData::TypeEval(TypeEvalId::new(db, data, kind)))
+                TyId::new(
+                    db,
+                    TyData::TypeEval(TypeEvalId::new(db, data, kind, eval.profile(db))),
+                )
             }
             TyData::TyVar(_)
             | TyData::TyParam(_)
@@ -2332,7 +2335,11 @@ fn evaluate_const_ty_impl<'db>(
         EvidenceList::none(db),
     );
     let request = const_computation_for_instance(db, key, Vec::new());
-    let evaluated = match describe_const_computation(db, request, CtfeConfig::default()) {
+    let config = CtfeConfig {
+        profile: super::const_check::requested_eval_profile_for_body(db, body),
+        ..CtfeConfig::default()
+    };
+    let evaluated = match describe_const_computation(db, request, config) {
         EvalOutcome::Ready(description) => match description.repr() {
             ConstRepr::Value(value) => const_ty_from_sem_const(db, value.value()),
             ConstRepr::Term(_) => ConstTyId::new(
@@ -2418,6 +2425,11 @@ pub(crate) fn invalid_cause_from_ctfe_error<'db>(
         }
         CtfeError::RecursiveConst { .. } => InvalidCause::ConstEvalRecursiveConst { body, expr },
         CtfeError::NonConstCall { .. } => InvalidCause::ConstEvalNonConstCall { body, expr },
+        CtfeError::CapabilityDenied { required, .. } => InvalidCause::ConstEvalCapabilityDenied {
+            body,
+            expr,
+            required: *required,
+        },
         CtfeError::InvalidBody { .. } => InvalidCause::Other,
         CtfeError::BodyCheckFailed { diagnostic, .. } => InvalidCause::ConstEvalBodyCheck {
             body,
@@ -2471,6 +2483,7 @@ pub(crate) fn root_ctfe_error<'a, 'db>(
         | CtfeError::InvalidBorrow { origin }
         | CtfeError::InvalidProviderUse { origin }
         | CtfeError::NonConstCall { origin }
+        | CtfeError::CapabilityDenied { origin, .. }
         | CtfeError::InvalidBody { origin }
         | CtfeError::BodyCheckFailed { origin, .. }
         | CtfeError::DivisionByZero { origin }

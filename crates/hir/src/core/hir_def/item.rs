@@ -1555,6 +1555,8 @@ pub struct Const<'db> {
     #[returns(copy)]
     pub(in crate::core) type_ref: Partial<TypeId<'db>>,
     #[returns(copy)]
+    pub effects: EffectParamListId<'db>,
+    #[returns(copy)]
     pub body: Partial<Body<'db>>,
     #[returns(copy)]
     pub vis: Visibility,
@@ -1571,6 +1573,10 @@ impl<'db> Const<'db> {
 
     pub fn scope(self) -> ScopeId<'db> {
         ScopeId::from_item(self.into())
+    }
+
+    pub fn has_effects(self, db: &dyn HirDb) -> bool {
+        !self.effects(db).data(db).is_empty()
     }
 
     // Semantic `ty` lives in `crate::semantic`.

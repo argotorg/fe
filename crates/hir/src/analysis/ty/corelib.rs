@@ -301,6 +301,13 @@ pub(crate) enum NumericExternIntrinsic {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum ReflectIntrinsic {
+    TypeEq,
+    SizeOf,
+    KindOf,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum CtfeExternIntrinsic {
     SizeOf,
     StorageSlots,
@@ -313,6 +320,7 @@ pub(crate) enum CtfeExternIntrinsic {
     LeadingZeros,
     TrailingZeros,
     Abort(AbortIntrinsic),
+    Reflect(ReflectIntrinsic),
 }
 
 /// An aborting function: constant evaluation stops with an error at a call.
@@ -368,6 +376,12 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::KeccakWords)
     } else if lib_func_matches(db, func, "core::num::__bitcast") {
         Some(CtfeExternIntrinsic::Bitcast)
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_type_eq") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::TypeEq))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_size_of") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::SizeOf))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_of") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindOf))
     } else {
         core_numeric_const_intrinsic(db, func).map(CtfeExternIntrinsic::Numeric)
     }

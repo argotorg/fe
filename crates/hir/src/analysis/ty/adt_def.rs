@@ -261,7 +261,7 @@ pub(crate) fn ty_contains_compile_time_only<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
 ) -> bool {
-    if ty.is_type_val(db).is_some() {
+    if ty.is_type_val(db).is_some() || ty.is_core_compile_time_root(db) {
         return true;
     }
     if let Some((_, target)) = ty.as_capability(db) {
