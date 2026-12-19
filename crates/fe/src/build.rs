@@ -604,7 +604,7 @@ pub fn build_from_metadata(
         std::process::exit(1);
     };
     let root_dir = match crate::metadata_input::reconstruct_project(&metadata, temp_root) {
-        Ok(dir) => dir,
+        Ok(project) => project.root_dir,
         Err(err) => {
             eprintln!("Error: {err}");
             std::process::exit(1);
@@ -2097,7 +2097,7 @@ fn write_abi_artifacts(
 
 /// keccak256 of `bytes` as a `0x`-prefixed lowercase hex string (matches Solidity's
 /// `sources[].keccak256`).
-fn keccak256_hex(bytes: &[u8]) -> String {
+pub(crate) fn keccak256_hex(bytes: &[u8]) -> String {
     let mut hasher = Keccak::v256();
     hasher.update(bytes);
     let mut out = [0u8; 32];
@@ -2292,6 +2292,15 @@ fn ingot_dependencies_json(
     map
 }
 
+/// The metadata of the contracts in `names_to_build`, by artifact name, with
+/// the warnings and errors of generating it.
+#[derive(Debug, Default)]
+pub(crate) struct ContractMetadata {
+    pub(crate) values: BTreeMap<String, serde_json::Value>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) errors: Vec<String>,
+}
+
 /// Write one `<out>/<Contract>.metadata.json` per built contract, conforming to the Solidity
 /// Contract Metadata schema (`version: 1`) adapted to Fe. The artifact is a sufficient,
 /// deterministic recompilation input (see `openspec/changes/add-fe-metadata-json`).
@@ -2303,7 +2312,47 @@ fn write_metadata_artifacts(
     out_dir: &Utf8Path,
     report_dir: Option<&Utf8Path>,
 ) -> bool {
-    let mut had_errors = false;
+    let metadata = contract_metadata(db, ingot, names_to_build, opt_level);
+    for warning in &metadata.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    for error in &metadata.errors {
+        eprintln!("Error: {error}");
+    }
+    let mut had_errors = !metadata.errors.is_empty();
+    for (name, value) in &metadata.values {
+        let serialized = match serde_json::to_string_pretty(value) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("Error: Failed to serialize metadata for {name}: {err}");
+                had_errors = true;
+                continue;
+            }
+        };
+        let base = sanitize_filename(name);
+        let path = out_dir.join(format!("{base}.metadata.json"));
+        let report_path = report_dir.map(|dir| dir.join(format!("{base}.metadata.json")));
+        if let Err(err) = fs::write(path.as_std_path(), &serialized) {
+            eprintln!("Error: Failed to write metadata: {err}");
+            had_errors = true;
+            continue;
+        }
+        if let Some(p) = report_path.as_ref() {
+            let _ = fs::write(p.as_std_path(), &serialized);
+        }
+        println!("Wrote {out_dir}/{base}.metadata.json");
+    }
+    had_errors
+}
+
+/// The metadata of each contract in `names_to_build` (see [`write_metadata_artifacts`]).
+pub(crate) fn contract_metadata(
+    db: &DriverDataBase,
+    ingot: hir::Ingot<'_>,
+    names_to_build: &[String],
+    opt_level: OptLevel,
+) -> ContractMetadata {
+    let mut result = ContractMetadata::default();
     let profile = db.compilation_settings().profile(db);
     let profile = profile.as_str();
 
@@ -2411,17 +2460,16 @@ fn write_metadata_artifacts(
             .contract()
             .map(|contract| crate::abi::generate_contract_abi(db, contract))
         {
-            Some(Ok(result)) => {
-                for warning in &result.warnings {
-                    eprintln!("Warning: {warning}");
-                }
-                serde_json::from_str::<serde_json::Value>(&result.json)
+            Some(Ok(abi)) => {
+                result.warnings.extend(abi.warnings);
+                serde_json::from_str::<serde_json::Value>(&abi.json)
                     .unwrap_or_else(|_| serde_json::json!([]))
             }
             None => serde_json::json!([]),
             Some(Err(err)) => {
-                eprintln!("Error: Failed to generate ABI for {name}: {err}");
-                had_errors = true;
+                result
+                    .errors
+                    .push(format!("Failed to generate ABI for {name}: {err}"));
                 serde_json::json!([])
             }
         };
@@ -2449,29 +2497,9 @@ fn write_metadata_artifacts(
             },
             "output": { "abi": abi_value },
         });
-
-        let serialized = match serde_json::to_string_pretty(&value) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("Error: Failed to serialize metadata for {name}: {err}");
-                had_errors = true;
-                continue;
-            }
-        };
-        let base = sanitize_filename(name);
-        let path = out_dir.join(format!("{base}.metadata.json"));
-        let report_path = report_dir.map(|dir| dir.join(format!("{base}.metadata.json")));
-        if let Err(err) = fs::write(path.as_std_path(), &serialized) {
-            eprintln!("Error: Failed to write metadata: {err}");
-            had_errors = true;
-            continue;
-        }
-        if let Some(p) = report_path.as_ref() {
-            let _ = fs::write(p.as_std_path(), &serialized);
-        }
-        println!("Wrote {out_dir}/{base}.metadata.json");
+        result.values.insert(name.clone(), value);
     }
-    had_errors
+    result
 }
 
 fn remove_file_if_exists(path: &Utf8Path) -> std::io::Result<()> {
@@ -2691,7 +2719,11 @@ fn write_native_library_artifacts(
 
 // https://eips.ethereum.org/EIPS/eip-170
 // https://eips.ethereum.org/EIPS/eip-3860
-fn contract_size_warnings(name: &str, runtime_size: usize, init_size: usize) -> Vec<String> {
+pub(crate) fn contract_size_warnings(
+    name: &str,
+    runtime_size: usize,
+    init_size: usize,
+) -> Vec<String> {
     let mut warnings = Vec::new();
     for (kind, size, limit, eip) in [
         ("runtime code", runtime_size, 24_576, "EIP-170"),
