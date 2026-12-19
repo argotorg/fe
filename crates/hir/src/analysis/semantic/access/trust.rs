@@ -1,8 +1,9 @@
 //! Use-based trust for the unsafe code of dependencies.
 //!
 //! An ingot's unsafe code is trusted when the ingot is the user's own code
-//! (a trust root), `core` or `std`, or a dependency that a trusted ingot
-//! declares with `allow_unsafe = true`. Only use counts: the semantic access
+//! (a trust root), the embedded `core` or `std`, or a dependency that a
+//! trusted ingot declares with `allow_unsafe = true`. A package is not `core`
+//! or `std` because its manifest says so. Only use counts: the semantic access
 //! walk starts from the bodies of a trust root's modules, follows calls into
 //! every ingot, including indexing's generated `locate` calls and the bodies
 //! of the contracts a body creates, and reports an untrusted ingot's unsafe
@@ -12,7 +13,7 @@
 //!
 //! This is build policy, not typing: whether a caller builds depends on what
 //! the dependency's bodies contain, but nothing it means does.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use common::{
     diagnostics::{
@@ -49,16 +50,18 @@ impl UnsafeTrust {
         }
         let graph = db.dependency_graph();
         graph.is_trust_root(db, base).then(|| Self {
-            trusted: graph.trusted_ingots(db),
+            trusted: graph.trusted_ingots_for(db, base),
         })
     }
 
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
+        // A package is not `core` or `std` because its manifest says so: the
+        // embedded libraries and the checked root's trusted dependencies are
+        // determined by URL scheme and the dependency graph.
         let url = ingot.base(db);
-        matches!(
-            ingot.kind(db),
-            IngotKind::Core | IngotKind::Std | IngotKind::StandAlone
-        ) || self.trusted.contains(url)
+        ingot.kind(db) == IngotKind::StandAlone
+            || is_embedded_builtin(url)
+            || self.trusted.contains(url)
             || !db.dependency_graph().contains_url(db, url)
     }
 
@@ -111,7 +114,7 @@ pub(super) struct UntrustedUnsafeUse<'db> {
 impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
     fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
         let ingot = self.user.scope().ingot(db);
-        let name = ingot_name(db, ingot.base(db));
+        let name = self.dependency_name(db, ingot.base(db));
         let site = SemanticDiagnosticSpan::Origin {
             owner: self.user,
             origin: self.site,
@@ -138,23 +141,88 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
 }
 
 impl UntrustedUnsafeUse<'_> {
+    /// How the depending package names `target`: the root's `[dependencies]`
+    /// entry when the root depends on it directly, otherwise the alias used by
+    /// a dependent reachable from the root, and only then the name in
+    /// `target`'s own manifest.
+    fn dependency_name(&self, db: &dyn SpannedHirAnalysisDb, target: &Url) -> String {
+        let graph = db.dependency_graph();
+        let root = self.root.base(db);
+        if let Some((alias, _)) = graph
+            .direct_dependencies(db, root)
+            .into_iter()
+            .find(|(_, dependency)| dependency == target)
+        {
+            return alias.to_string();
+        }
+        let reachable = graph.reachable_ingots_for(db, root);
+        let mut granting_aliases = Vec::new();
+        let mut all_aliases = Vec::new();
+        for (dependent, alias, allows) in graph.dependent_aliases(db, target) {
+            if !reachable.contains(&dependent) {
+                continue;
+            }
+            let alias = alias.to_string();
+            if allows {
+                granting_aliases.push(alias.clone());
+            }
+            all_aliases.push(alias);
+        }
+        let mut aliases = if granting_aliases.is_empty() {
+            all_aliases
+        } else {
+            granting_aliases
+        };
+        aliases.sort();
+        aliases.dedup();
+        if let Some(alias) = aliases.into_iter().next() {
+            return alias;
+        }
+        ingot_name(db, target)
+    }
+
     /// How to trust `ingot`: allow it where the root depends on it, or trust
     /// a dependent that already allows it.
     fn fix(&self, db: &dyn SpannedHirAnalysisDb, ingot: Ingot<'_>, name: &str) -> String {
         let graph = db.dependency_graph();
-        let dependents = graph.dependents(db, ingot.base(db));
+        let dependents = graph.dependent_aliases(db, ingot.base(db));
         let root = self.root.base(db);
-        if dependents.iter().any(|(dependent, _)| dependent == root) {
+        if dependents.iter().any(|(dependent, _, _)| dependent == root) {
             return format!(
                 "to trust `{name}`, add `allow_unsafe = true` to its entry under `[dependencies]` in fe.toml"
             );
         }
-        let trusted = graph.trusted_ingots(db);
-        let vouchers: Vec<_> = dependents
-            .iter()
-            .filter(|(dependent, allows)| *allows && !trusted.contains(dependent))
-            .map(|(dependent, _)| format!("`{}`", ingot_name(db, dependent)))
+        let reachable = graph.reachable_ingots_for(db, root);
+        let trusted = graph.trusted_ingots_for(db, root);
+        let mut allowing_aliases: HashMap<Url, String> = HashMap::new();
+        for (dependent, alias, allows) in dependents {
+            if !allows || !reachable.contains(&dependent) || trusted.contains(&dependent) {
+                continue;
+            }
+            let alias = alias.to_string();
+            allowing_aliases
+                .entry(dependent)
+                .and_modify(|best| {
+                    if alias < *best {
+                        *best = alias.clone();
+                    }
+                })
+                .or_insert(alias);
+        }
+        let mut vouchers: Vec<_> = allowing_aliases
+            .into_iter()
+            .map(|(dependent, alias)| {
+                // The name that this dependent gives the package under the edge
+                // that allows unsafe use: two reachable packages, or two edges
+                // from the same dependent, can use different aliases.
+                format!(
+                    "`{}` allows `{alias}`",
+                    self.dependency_name(db, &dependent)
+                )
+            })
             .collect();
+        vouchers.sort();
+        vouchers.dedup();
         if vouchers.is_empty() {
             format!(
                 "`{name}` is trusted once an ingot you trust depends on it with `allow_unsafe = true`, \
@@ -162,7 +230,7 @@ impl UntrustedUnsafeUse<'_> {
             )
         } else {
             format!(
-                "{} allows `{name}` to use unsafe code but is not trusted itself; \
+                "{} to use unsafe code but is not trusted itself; \
                  trust it with `allow_unsafe = true` where you depend on it",
                 vouchers.join(", ")
             )

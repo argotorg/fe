@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use camino::Utf8PathBuf;
 use radix_immutable::{StringPrefixView, StringTrie, Trie};
 use salsa::{Durability, Setter};
@@ -22,6 +24,7 @@ pub struct Workspace {
     builtin_paths: ArcIndexMap<File, Url>,
     files: StringTrie<Url, File>,
     paths: ArcIndexMap<File, Url>,
+    updated_files: HashSet<Url>,
 }
 
 #[salsa::tracked]
@@ -32,6 +35,7 @@ impl Workspace {
             ArcIndexMap::default(),
             Trie::new(),
             ArcIndexMap::default(),
+            HashSet::new(),
         )
         .builtin_files_durability(Durability::HIGH)
         .builtin_paths_durability(Durability::HIGH)
@@ -102,6 +106,7 @@ impl Workspace {
         let mut paths = self.paths_for(db, url).clone();
         paths.remove(&file);
         self.set_for(db, url, files, paths);
+        self.clear_explicit_update(db, url);
         Some(file)
     }
 
@@ -143,8 +148,32 @@ impl Workspace {
     }
 
     pub fn update(&self, db: &mut dyn InputDb, url: Url, content: String) -> File {
-        let file = self.touch(db, url, None);
+        let file = self.touch(db, url.clone(), None);
         file.set_text(db).to(content);
+        if !is_embedded_builtin(&url) && !self.updated_files(db).contains(&url) {
+            let mut updated_files = self.updated_files(db).clone();
+            updated_files.insert(url);
+            self.set_updated_files(db).to(updated_files);
+        }
+        file
+    }
+
+    pub fn is_explicitly_updated(&self, db: &dyn InputDb, url: &Url) -> bool {
+        !is_embedded_builtin(url) && self.updated_files(db).contains(url)
+    }
+
+    pub fn clear_explicit_update(&self, db: &mut dyn InputDb, url: &Url) {
+        if !is_embedded_builtin(url) && self.updated_files(db).contains(url) {
+            let mut updated_files = self.updated_files(db).clone();
+            updated_files.remove(url);
+            self.set_updated_files(db).to(updated_files);
+        }
+    }
+
+    pub fn refresh_from_disk(&self, db: &mut dyn InputDb, url: Url, content: String) -> File {
+        let file = self.touch(db, url.clone(), None);
+        file.set_text(db).to(content);
+        self.clear_explicit_update(db, &url);
         file
     }
 
@@ -235,5 +264,32 @@ mod tests {
         assert!(urls.contains(&builtin_url));
         assert_eq!(index.remove(&mut db, &builtin_url), Some(builtin));
         assert_eq!(index.get(&db, &builtin_url), None);
+    }
+
+    #[test]
+    fn tracks_explicit_updates_and_disk_refreshes() {
+        let mut db = TestDatabase::default();
+        let index = db.workspace();
+        let user_url = Url::parse("file:///fe.toml").unwrap();
+        let builtin_url = Url::parse("builtin-core:/fe.toml").unwrap();
+
+        let file = index.touch(&mut db, user_url.clone(), Some("disk".to_string()));
+        assert!(!index.is_explicitly_updated(&db, &user_url));
+
+        index.update(&mut db, user_url.clone(), "editor".to_string());
+        assert!(index.is_explicitly_updated(&db, &user_url));
+        assert_eq!(file.text(&db).as_str(), "editor");
+
+        index.refresh_from_disk(&mut db, user_url.clone(), "saved".to_string());
+        assert!(!index.is_explicitly_updated(&db, &user_url));
+        assert_eq!(file.text(&db).as_str(), "saved");
+
+        index.update(&mut db, user_url.clone(), "editor2".to_string());
+        assert!(index.is_explicitly_updated(&db, &user_url));
+        assert_eq!(index.remove(&mut db, &user_url), Some(file));
+        assert!(!index.is_explicitly_updated(&db, &user_url));
+
+        index.update(&mut db, builtin_url.clone(), "builtin".to_string());
+        assert!(!index.is_explicitly_updated(&db, &builtin_url));
     }
 }
