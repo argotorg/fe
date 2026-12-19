@@ -1,0 +1,32 @@
+// Declaration-order pair (Tr before Sub): must give the same 3-0098 diagnostics
+// as trait_family_dependent_const_param_order_sub_before.fe.
+trait K {
+    const V: usize
+}
+
+struct Arr<const X: usize> {}
+
+trait HasA {
+    type A
+}
+
+impl<const X: usize> HasA for Arr<X> {
+    type A = u8
+}
+
+trait Tr<T = One, const N: <Arr<T::V> as HasA>::A = 1> where T: K {}
+
+trait Sub: Tr<One, 1> {}
+
+struct One {}
+impl K for One {
+    const V: usize = 1
+}
+
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, S> = Req<P<S>>
+
+fn in_fn(_ x: Fam<trait Tr<One, 1>>) {}
+fn in_app_one(_ x: App<trait Tr<One>, u8>) {}
+fn in_app_zero(_ x: App<trait Tr, u8>) {}

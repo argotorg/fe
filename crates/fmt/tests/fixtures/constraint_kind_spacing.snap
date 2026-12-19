@@ -1,0 +1,14 @@
+---
+source: crates/fmt/tests/format_snapshots.rs
+expression: output
+input_file: tests/fixtures/constraint_kind_spacing.fe
+---
+struct Spacing1<G: (Constraint)> {}
+
+struct Spacing2<P: * -> Constraint> {}
+
+struct Spacing3<F: Constraint -> *> {}
+
+struct Spacing4<G: ((Constraint))> {}
+
+struct Spacing5<P: (* -> Constraint) -> Constraint> {}

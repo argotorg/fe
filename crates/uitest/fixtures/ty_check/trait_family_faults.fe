@@ -1,0 +1,33 @@
+// What a written family gets wrong without a subject is reported wherever the
+// family is written: in a signature, a bound, an alias body and a `let`, at the
+// part that is wrong, and on the trait of the family, not on the type that
+// takes it.
+trait Rel<A> {}
+trait NoDef<A> {}
+trait Driver {
+    shape Step
+}
+trait TakeShape<shape A> {}
+trait Derive<P: * -> Constraint> {}
+trait Marker {}
+struct Fam<P: * -> Constraint> {}
+
+// Too many arguments, and `_` or a mode written as an argument, which count as
+// written.
+type TooMany = Fam<trait Rel<u8, u16>>
+fn too_many_param(_ x: Fam<trait Rel<u8, u16>>) {}
+fn too_many_bound<T: Derive<trait Rel<u8, u16>>>() {}
+type InferArg = Fam<trait NoDef<_>>
+type ModeArg = Fam<trait NoDef<ref>>
+
+// The shape rules, where a family is formed: an alias body, a `let`, and an
+// impl header, as in a parameter.
+type GrantsMut = Fam<trait Driver<Step<ref> = mut u8>>
+type MaybeMutBinding = Fam<trait Driver<Step<ref> = mut? u8>>
+type MaybeMutArgument = Fam<trait TakeShape<(mut? u8,)>>
+type MaybeMutFn = Fam<trait Fn(mut? u8) -> u16>
+fn grants_mut_let() {
+    let _: Fam<trait Driver<Step<ref> = mut u8>> = Fam {}
+}
+fn grants_mut_param(_ x: Fam<trait Driver<Step<ref> = mut u8>>) {}
+impl Marker for Fam<trait Driver<Step<ref> = mut? u8>> {}

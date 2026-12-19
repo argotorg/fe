@@ -1,0 +1,23 @@
+// An associated type that is a family or a goal takes no inherent impl.
+trait Eq {}
+trait GetFam {
+    type Fam: * -> Constraint
+    type G: (Constraint)
+}
+type Goal<P: * -> Constraint, T> = P<T>
+struct S {}
+impl GetFam for S {
+    type Fam = trait Eq
+    type G = Goal<trait Eq, u8>
+}
+
+type AssocFam = <S as GetFam>::Fam
+type AssocG = <S as GetFam>::G
+
+impl AssocFam {
+    pub fn bar() -> u256 { 1 }
+}
+
+impl AssocG {
+    pub fn baz() -> u256 { 2 }
+}

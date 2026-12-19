@@ -1,0 +1,19 @@
+// A path to the trait of a family is resolved as a trait reference is:
+// generic arguments on a segment before the last are refused with 2-0011, as
+// for a bound, and `Self` names no trait.
+mod m {
+    pub trait MyTrait {}
+}
+struct Fam<P: * -> Constraint> {}
+
+fn in_param(_ x: Fam<trait m<u8>::MyTrait>) {}
+fn in_param_unresolved(_ x: Fam<trait m<NoSuch>::MyTrait>) {}
+type InAlias = Fam<trait m<{ 1 / 0 }>::MyTrait>
+type InAliasMany = Fam<trait m<1, 2, NoSuch>::MyTrait>
+fn in_bound<T: m<u8>::MyTrait>() {}
+
+trait TrSelf {
+    fn in_family(_ x: own Fam<trait Self>) {}
+    fn in_family_args(_ x: own Fam<trait Self<u8>>) {}
+    fn in_bound<T: Self>() {}
+}

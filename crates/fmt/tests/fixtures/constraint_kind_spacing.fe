@@ -1,0 +1,9 @@
+struct Spacing1<G: (  Constraint  )> {}
+
+struct Spacing2<P: *   ->   Constraint> {}
+
+struct Spacing3<F: Constraint   ->   *> {}
+
+struct Spacing4<G: ((  Constraint  ))> {}
+
+struct Spacing5<P: ( * -> Constraint ) -> Constraint> {}

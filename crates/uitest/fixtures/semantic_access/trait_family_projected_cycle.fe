@@ -1,0 +1,11 @@
+trait Rel<T> {}
+struct Req<G: (Constraint)> {}
+type App<Q: * -> Constraint, A> = Req<Q<A>>
+trait P {
+    type Fam: * -> Constraint
+}
+struct S {}
+impl P for S {
+    type Fam = trait Rel<App<<S as P>::Fam, u8>>
+}
+type Boom = App<<S as P>::Fam, u8>

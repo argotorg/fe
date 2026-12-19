@@ -1,0 +1,5 @@
+// Each level of nesting is lowered once, so the time to check this type grows
+// with its depth, not with a power of two of it.
+trait Rel<T> {}
+struct Family<P: * -> Constraint> {}
+type Nested = Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<Family<trait Rel<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>

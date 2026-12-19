@@ -1,0 +1,16 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_inherent_impl_wording.fe
+---
+error[6-0011]: invalid inherent implementation
+  ┌─ trait_family_inherent_impl_wording.fe:2:6
+  │
+2 │ impl trait Foo {
+  │      ^^^^^^^^^ inherent impl is not allowed for `trait Foo`, which names a trait requirement
+
+error[6-0011]: invalid inherent implementation
+  ┌─ trait_family_inherent_impl_wording.fe:6:6
+  │
+6 │ impl Goal<trait Foo, u8> {
+  │      ^^^^^^^^^^^^^^^^^^^ inherent impl is not allowed for `u8: Foo`, which names a trait requirement

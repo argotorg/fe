@@ -1,0 +1,91 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_effect_key_arguments.fe
+---
+error[2-0002]: `NoSuchTrait` is not found
+   ┌─ trait_family_effect_key_arguments.fe:12:42
+   │
+12 │ fn unknown_trait() uses (x: Derive<trait NoSuchTrait>) {}
+   │                                          ^^^^^^^^^^^ `NoSuchTrait` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_effect_key_arguments.fe:13:35
+   │
+13 │ fn ordinary_unknown() uses (x: Tr<NoSuch>) {}
+   │                                   ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_effect_key_arguments.fe:24:47
+   │
+24 │ fn family_unknown() uses (x: Derive<trait Rel<NoSuch>>) {}
+   │                                               ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_effect_key_arguments.fe:26:66
+   │
+26 │ fn family_binding_unknown() uses (x: Derive<trait HasItem<Item = NoSuch>>) {}
+   │                                                                  ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_effect_key_arguments.fe:27:54
+   │
+27 │ fn nested_family_unknown() uses (x: Tr<Fam<trait Rel<NoSuch>>>) {}
+   │                                                      ^^^^^^ `NoSuch` is not found
+
+error[2-0002]: `NoSuch` is not found
+   ┌─ trait_family_effect_key_arguments.fe:28:73
+   │
+28 │ fn nested_family_binding_unknown() uses (x: Tr<Fam<trait HasItem<Item = NoSuch>>>) {}
+   │                                                                         ^^^^^^ `NoSuch` is not found
+
+error[2-0011]: incorrect number of generic arguments for `NoDef`; expected 1, given 0
+   ┌─ trait_family_effect_key_arguments.fe:11:45
+   │
+11 │ fn missing_argument() uses (x: Derive<trait NoDef>) {}
+   │                                             ^^^^^ expected 1 arguments, but 0 were given
+
+error[2-0011]: incorrect number of generic arguments for `Two`; expected 2, given 3
+   ┌─ trait_family_effect_key_arguments.fe:15:41
+   │
+15 │ fn nested_wrong_arity() uses (x: Tr<One<Two<u8, u8, u8>>>) {}
+   │                                         ^^^ expected 2 arguments, but 3 were given
+
+error[2-0011]: incorrect number of generic arguments for `Two`; expected 2, given 3
+   ┌─ trait_family_effect_key_arguments.fe:25:51
+   │
+25 │ fn family_wrong_arity() uses (x: Derive<trait Rel<Two<u8, u8, u8>>>) {}
+   │                                                   ^^^ expected 2 arguments, but 3 were given
+
+error[2-0012]: invalid type argument kind for `Tr`
+   ┌─ trait_family_effect_key_arguments.fe:14:36
+   │
+14 │ fn ordinary_wrong_arity() uses (x: Tr<Two<u8>>) {}
+   │                                    ^^ expected `*` kind, but `Two<u8>` has `(* -> *)` kind
+
+error[3-0025]: division by zero in const context
+   ┌─ trait_family_effect_key_arguments.fe:37:44
+   │
+37 │ fn plain_constant() uses (x: Plain<Fixed<{ 1 / 0 }>>) {}
+   │                                            ^^^^^ cannot divide by zero
+
+error[3-0083]: a mode argument names an associated shape's mode
+   ┌─ trait_family_effect_key_arguments.fe:36:32
+   │
+36 │ fn plain_mode() uses (x: Plain<ref>) {}
+   │                                ^^^ only an associated shape takes `ref` or `mut`, as in `D::Step<ref>`
+
+error[3-0094]: `_` is only allowed as a call's generic argument
+   ┌─ trait_family_effect_key_arguments.fe:35:33
+   │
+35 │ fn plain_infer() uses (x: Plain<_>) {}
+   │                                 ^ `_` stands for a whole generic argument of a call, as in `f<_, u8>(x)`
+
+error[8-0051]: unresolved effect
+   ┌─ trait_family_effect_key_arguments.fe:29:29
+   │
+29 │ fn family_as_key() uses (x: trait Eq) {}
+   │                             ^^^^^^^^ cannot resolve `trait Eq` as a type or trait
+   │
+   = consider defining a type or trait named `trait Eq`
+   = or bind the effect value with `uses (name: Type)`

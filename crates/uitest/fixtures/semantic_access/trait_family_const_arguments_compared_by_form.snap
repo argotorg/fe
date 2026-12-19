@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/trait_family_const_arguments_compared_by_form.fe
+---
+error[16-0004]: internal access checking error in `fn from_assoc`
+   ┌─ trait_family_const_arguments_compared_by_form.fe:21:80
+   │
+21 │   fn from_assoc<const K: usize>(_ x: <Fam<trait X<K, K>> as Assoc>::Out) -> bool {
+   │ ╭────────────────────────────────────────────────────────────────────────────────^
+22 │ │     x
+23 │ │ }
+   │ ╰─^ normalized body contains an invalid projection

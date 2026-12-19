@@ -4,37 +4,49 @@ use salsa::SalsaValue;
 
 use super::{
     binder::Binder,
+    const_expr::ConstExpr,
     const_ty::{
-        ConstBodyLowering, ConstCanonEnv, ConstCanonMode, ConstCaptureEnv, ConstTyId,
+        ConstBodyLowering, ConstCanonEnv, ConstCanonMode, ConstCaptureEnv, ConstTyData, ConstTyId,
         LoweringContext, UnevaluatedConstPolicy, canonicalize_ty_for_mode,
     },
     diagnostics::{TyDiagCollection, TyLowerDiag},
     shape::Shape,
-    subst::substitute_complete,
+    subst::ParameterSubst,
+    trait_def::TraitInstId,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
-    ty_check::check_generic_default_body_types,
-    ty_def::{BorrowKind, InvalidCause, Kind, PrimTy, TyBase, TyData, TyId, TyParam},
+    ty_check::{
+        BodyOwner, ConstRef, ValuePathRef, check_generic_default_body_types,
+        diags_allow_evaluation, infer_body,
+    },
+    ty_def::{
+        ArgumentFailure, ArgumentFailureOrigin, BorrowKind, InvalidCause, Kind, PrimTy, TyBase,
+        TyData, TyFlags, TyId, TyParam,
+    },
     ty_error::{check_written_ty, emit_invalid_ty_error, first_invalid_ty_cause},
     ty_lower::{
-        CompleteSubst, GenericParamTypeSet, ParamBasis, SourceParamIndex, collect_generic_params,
-        lower_hir_ty_with_minter, param_schema,
+        CompleteSubst, GenericParamTypeSet, ParamBasis, ParamDomainId, ParamKey, ParamSchemaId,
+        SourceParamIndex, SubstError, collect_generic_params, lower_hir_ty_with_resolutions,
+        param_schema,
     },
-    visitor::{TyVisitable, TyVisitor},
+    visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty},
 };
 
 use crate::{
     analysis::{
         HirAnalysisDb,
-        name_resolution::{EarlyNameQueryId, NameResKind, QueryDirective, resolve_query},
+        name_resolution::{
+            EarlyNameQueryId, NameResKind, QueryDirective, TypePosition, resolve_query,
+        },
     },
     hir_def::{
-        Body, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, PathId,
+        Body, Const, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, PathId,
         scope_graph::ScopeId,
     },
     semantic::trait_self_predicate,
     span::{item::LazyBodySpan, path::LazyPathSpan},
     visitor::{Visitor, VisitorCtxt, walk_body, walk_path},
 };
+use rustc_hash::FxHashSet;
 
 /// Unelaborated declaration predicates. No caller or effect-provider predicates
 /// are allowed to influence name resolution within a default.
@@ -61,7 +73,10 @@ pub(crate) fn default_assumptions<'db>(
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
 pub(crate) enum GenericDefault<'db> {
-    Type(Binder<'db, TyId<'db>>),
+    Type {
+        ty: Binder<'db, TyId<'db>>,
+        formed_types: Binder<'db, Vec<TyId<'db>>>,
+    },
     Const {
         value: Body<'db>,
         expected: Binder<'db, TyId<'db>>,
@@ -135,22 +150,26 @@ pub(crate) fn generic_default<'db>(
             let Some(hir_ty) = param.default_ty else {
                 return Ok(None);
             };
-            let lowering_cx = LoweringContext::deferred();
-            let ty = lower_hir_ty_with_minter(
+            let lowered = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 owner.scope(),
                 default_assumptions(db, owner),
-                &lowering_cx,
+                TypePosition::Type,
+                ConstBodyLowering::Deferred,
             );
+            let ty = lowered.ty;
             let set = collect_generic_params(db, owner);
             let formal = set
                 .param_by_original_idx(db, param_idx)
                 .ok_or_else(|| DefaultLowerError::new(db, InvalidCause::TypeLoweringCycle, None))?;
             reject_forward_dependency(db, set, param_idx, ty)?;
             let ty = check_argument(db, ty, formal.kind(db), None, false)
-                .map_err(|cause| DefaultLowerError::new(db, cause, None))?;
-            Ok(Some(GenericDefault::Type(Binder::bind(owner, ty))))
+                .map_err(|failure| DefaultLowerError::new(db, failure.into_cause(), None))?;
+            Ok(Some(GenericDefault::Type {
+                ty: Binder::bind(owner, ty),
+                formed_types: Binder::bind(owner, lowered.into_template_types(db)),
+            }))
         }
         GenericParam::Const(param) => {
             let Some(value) = param.default else {
@@ -335,6 +354,7 @@ impl<'a, 'db> DefaultApplication<'a, 'db> {
 pub(crate) struct GenericArgError<'db> {
     pub index: usize,
     pub from_default: bool,
+    pub origin: ArgumentFailureOrigin,
     pub cause: InvalidCause<'db>,
     pub diagnostic_owner: Option<DefaultDiagnosticOwner<'db>>,
 }
@@ -352,29 +372,55 @@ impl<'db> GenericArgError<'db> {
     }
 }
 
-fn check_argument<'db>(
+pub(crate) fn check_argument<'db>(
     db: &'db dyn HirAnalysisDb,
     arg: TyId<'db>,
     kind: &Kind<'db>,
     expected: Option<TyId<'db>>,
     evaluate: bool,
-) -> Result<TyId<'db>, InvalidCause<'db>> {
+) -> Result<TyId<'db>, ArgumentFailure<'db>> {
     if let Some(cause) = arg.invalid_cause(db) {
-        return Err(cause);
+        return Err(ArgumentFailure::Forwarded(cause));
     }
-    let arg = if evaluate {
-        arg.evaluate_const_ty(db, expected)?
-    } else {
-        arg.check_const_ty_without_eval(db, expected)?
-    };
-    // A tuple type given for a shape lists views: `Fn<(A, B)>` takes `ref A`
-    // and `ref B`.
+    let arg = arg.check_argument_const(db, expected, evaluate)?;
+    let arg = tuple_as_shape(db, kind, arg);
+    if !kind.does_match(arg.kind(db)) {
+        return Err(ArgumentFailure::Local(InvalidCause::KindMismatch {
+            expected: Some(kind.clone()),
+            given: arg,
+        }));
+    }
+    if let Some(cause) = first_invalid_ty_cause(db, arg) {
+        return Err(ArgumentFailure::Forwarded(cause));
+    }
+    Ok(arg)
+}
+
+pub(crate) fn const_parameter_expectation<'db>(
+    db: &'db dyn HirAnalysisDb,
+    formal: TyId<'db>,
+    subst: ParameterSubst<'_, 'db>,
+) -> Result<Option<TyId<'db>>, SubstError<'db>> {
+    formal
+        .const_ty_ty(db)
+        .map(|expected| subst.apply(db, expected))
+        .transpose()
+}
+
+/// A tuple type given for a shape lists views: `Fn<(A, B)>` takes `ref A` and
+/// `ref B`. Any other argument, and any other kind, is left as it is.
+pub(crate) fn tuple_as_shape<'db>(
+    db: &'db dyn HirAnalysisDb,
+    kind: &Kind<'db>,
+    arg: TyId<'db>,
+) -> TyId<'db> {
     let (base, elems) = arg.decompose_ty_app(db);
-    let arg = if *kind == Kind::Shape
+    if *kind == Kind::Shape
         && matches!(
             base.data(db),
             TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_)))
-        ) {
+        )
+    {
         let params: Vec<_> = elems
             .iter()
             .map(|&elem| Shape::Access(BorrowKind::Ref, elem))
@@ -382,17 +428,7 @@ fn check_argument<'db>(
         TyId::params_shape(db, &params)
     } else {
         arg
-    };
-    if !kind.does_match(arg.kind(db)) {
-        return Err(InvalidCause::KindMismatch {
-            expected: Some(kind.clone()),
-            given: arg,
-        });
     }
-    if let Some(cause) = first_invalid_ty_cause(db, arg) {
-        return Err(cause);
-    }
-    Ok(arg)
 }
 
 impl<'db> GenericParamTypeSet<'db> {
@@ -415,6 +451,7 @@ impl<'db> GenericParamTypeSet<'db> {
             return Err(GenericArgError {
                 index: 0,
                 from_default: false,
+                origin: ArgumentFailureOrigin::Application,
                 cause: InvalidCause::TypeLoweringCycle,
                 diagnostic_owner: None,
             });
@@ -423,6 +460,7 @@ impl<'db> GenericParamTypeSet<'db> {
             return Err(GenericArgError {
                 index: self.explicit_param_count(db),
                 from_default: false,
+                origin: ArgumentFailureOrigin::Application,
                 cause: InvalidCause::TooManyGenericArgs {
                     expected: self.explicit_param_count(db),
                     given: provided.len(),
@@ -431,43 +469,78 @@ impl<'db> GenericParamTypeSet<'db> {
             });
         }
         let mut args = implicit.to_vec();
-        for (source_param_idx, &formal) in params.iter().skip(offset).enumerate() {
-            let index = SourceParamIndex(source_param_idx);
-            let domain = param_schema(db, owner, self.basis(db))
-                .allowed_default_dependencies(db, index)
-                .expect("default prefix must name a source parameter");
-            let subst = CompleteSubst::new(domain, db, args.clone())
-                .unwrap_or_else(|error| panic!("invalid default prefix for {owner:?}: {error:?}"));
-            let expected = match formal.data(db) {
-                TyData::ConstTy(ty) => Some(
-                    substitute_complete(db, ty.ty(db), &subst).unwrap_or_else(|error| {
-                        panic!("invalid const parameter type for {owner:?}: {error:?}")
-                    }),
-                ),
-                _ => None,
-            };
-            let from_default = source_param_idx >= provided.len();
-            let arg = match provided.get(source_param_idx) {
-                Some(&arg) => Some(arg),
-                None => default_arg(db, owner, index, &subst, application)?,
-            };
-            let Some(arg) = arg else { break };
-            // Explicit eager const arguments must have the same identity
-            // here as after TyId::app; later defaults capture this prefix.
-            // Deferred metadata and omitted defaults stay unevaluated.
-            let evaluate =
-                application.evaluates() || (!from_default && !arg.preserves_const_arg_metadata(db));
-            let arg =
-                check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(|cause| {
-                    GenericArgError {
+        let completion: Result<(), GenericArgError<'db>> = (|| {
+            for (source_param_idx, &formal) in params.iter().skip(offset).enumerate() {
+                let index = SourceParamIndex(source_param_idx);
+                let domain = param_schema(db, owner, self.basis(db))
+                    .allowed_default_dependencies(db, index)
+                    .expect("default prefix must name a source parameter");
+                let subst = CompleteSubst::new(domain, db, args.clone()).unwrap_or_else(|error| {
+                    panic!("invalid default prefix for {owner:?}: {error:?}")
+                });
+                let expected =
+                    const_parameter_expectation(db, formal, ParameterSubst::Complete(&subst))
+                        .unwrap_or_else(|error| {
+                            panic!("invalid const parameter type for {owner:?}: {error:?}")
+                        });
+                let from_default = source_param_idx >= provided.len();
+                let arg = match provided.get(source_param_idx) {
+                    Some(&arg) => Some(arg),
+                    None => default_arg(db, owner, index, &subst, application)?,
+                };
+                let Some(arg) = arg else { break };
+                if !from_default && let Some(lowering_cx) = application.lowering_cx() {
+                    lowering_cx.record_const_operand(db, arg, expected);
+                }
+                // Explicit eager const arguments must have the same identity
+                // here as after TyId::app; later defaults capture this prefix.
+                // Deferred metadata and omitted defaults stay unevaluated.
+                let evaluate = application.evaluates()
+                    || (!from_default && !arg.preserves_const_arg_metadata(db));
+                let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
+                    |failure| GenericArgError {
                         index: source_param_idx,
                         from_default,
-                        cause,
+                        origin: failure.origin(),
+                        cause: failure.into_cause(),
                         diagnostic_owner: None,
+                    },
+                )?;
+                args.push(arg);
+            }
+            Ok(())
+        })();
+        // The value of a default uses the ordered prefix. A separate operand
+        // erased by the default can depend on a later argument through a
+        // projection, so substitute those operands after values are collected.
+        let first_default = offset + provided.len();
+        if first_default < args.len()
+            && let Some(lowering_cx) = application.lowering_cx()
+        {
+            lowering_cx.record_formed_types(|terms| {
+                let schema = param_schema(db, owner, self.basis(db));
+                let domain = ParamDomainId::prefix(db, schema, args.len());
+                let subst = CompleteSubst::new(domain, db, args.clone())
+                    .expect("the recorded prefix contains the arguments just completed");
+                for (index, &arg) in args.iter().enumerate().skip(first_default) {
+                    if arg.flags(db).intersects(
+                        TyFlags::HAS_PARAM
+                            | TyFlags::HAS_VAR
+                            | TyFlags::HAS_PROJECTION
+                            | TyFlags::HAS_FAMILY,
+                    ) {
+                        terms.push(arg);
                     }
-                })?;
-            args.push(arg);
+                    terms.extend(instantiate_formed_default_types(
+                        db,
+                        owner,
+                        index - offset,
+                        &subst,
+                    ));
+                }
+            });
         }
+        completion?;
         Ok(args.split_off(offset))
     }
 }
@@ -502,6 +575,7 @@ fn default_arg<'db>(
         GenericArgError {
             index: index.0,
             from_default: true,
+            origin: ArgumentFailureOrigin::Input,
             cause,
             diagnostic_owner: owned.then_some(DefaultDiagnosticOwner {
                 owner,
@@ -510,13 +584,72 @@ fn default_arg<'db>(
         }
     })?;
     Ok(default.map(|default| match default {
-        GenericDefault::Type(template) => {
-            instantiate_type_default(db, owner, *template, subst, application)
+        GenericDefault::Type { ty, .. } => {
+            instantiate_type_default(db, owner, *ty, subst, application)
         }
         GenericDefault::Const { value, expected } => {
             instantiate_const_default(db, owner, index, *value, *expected, subst, application)
         }
     }))
+}
+
+fn instantiate_formed_default_types<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: usize,
+    subst: &CompleteSubst<'db>,
+) -> Vec<TyId<'db>> {
+    let Ok(Some(GenericDefault::Type { formed_types, .. })) = generic_default(db, owner, index)
+    else {
+        return Vec::new();
+    };
+    match formed_types.clone().instantiate_subst(db, subst) {
+        Ok(types) => types,
+        Err(SubstError::InvalidDomain(_)) => Vec::new(),
+        Err(_) => {
+            // When completion stopped on another slot, a retained projection
+            // can still name an unavailable argument. Keep the independent
+            // operands whose substitutions did complete.
+            let available = ParameterSubst::Complete(subst);
+            formed_types
+                .skip_binder()
+                .iter()
+                .filter_map(|&ty| available.apply(db, ty).ok())
+                .collect()
+        }
+    }
+}
+
+/// A trait instance retains the argument that its default produced. Its use
+/// also validates any types the default formed and erased while producing it.
+pub(super) fn completed_default_formed_types<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: usize,
+    args: &[TyId<'db>],
+) -> Vec<TyId<'db>> {
+    let Ok(subst) = CompleteSubst::for_owner(db, owner, args.to_vec()) else {
+        return Vec::new();
+    };
+    instantiate_formed_default_types(db, owner, index, &subst)
+}
+
+/// Visits the finalized default arguments of a trait reference and the types
+/// their templates formed along the way.
+pub(crate) fn visit_trait_default_types<'db>(
+    db: &'db dyn HirAnalysisDb,
+    inst: TraitInstId<'db>,
+    explicit_args: usize,
+    mut visit: impl FnMut(TyId<'db>),
+) {
+    let args = inst.args(db);
+    let owner = inst.def(db).into();
+    for (index, &arg) in args.iter().enumerate().skip(explicit_args + 1) {
+        visit(arg);
+        for ty in completed_default_formed_types(db, owner, index - 1, args) {
+            visit(ty);
+        }
+    }
 }
 
 fn instantiate_type_default<'db>(
@@ -652,7 +785,6 @@ struct DefaultDependencies<'db> {
     owner: GenericParamOwner<'db>,
     indices: Vec<usize>,
 }
-
 impl<'db> Visitor<'db> for DefaultDependencies<'db> {
     fn visit_path(&mut self, ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>, path: PathId<'db>) {
         if let Some(name) = path.root_ident(self.db) {
@@ -668,6 +800,171 @@ impl<'db> Visitor<'db> for DefaultDependencies<'db> {
         // Includes qualified receivers and generic arguments on every segment,
         // as well as const bodies nested inside a type.
         walk_path(self, ctxt, path);
+    }
+}
+
+/// Parameters referenced by the operands that inference selected for this
+/// constant. The template contains the arguments consumed by lowering before
+/// alias expansion and const folding, alongside the resolved body references.
+#[salsa::tracked(returns(ref), cycle_initial=const_body_parameter_dependencies_cycle)]
+pub(crate) fn const_body_parameter_dependencies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expected: TyId<'db>,
+    owner: GenericParamOwner<'db>,
+    named: Option<Const<'db>>,
+) -> Option<Vec<ParamKey<'db>>> {
+    let body_owner = named.map_or(
+        BodyOwner::AnonConstBody { body, expected },
+        BodyOwner::Const,
+    );
+    let (diags, typed) = infer_body(db, body_owner);
+    if typed.body() != Some(body)
+        || typed.result_ty().has_invalid(db)
+        || !diags_allow_evaluation(db, diags)
+    {
+        return None;
+    }
+    let mut collector = ConstBodyDependencies {
+        db,
+        schema: param_schema(db, owner, ParamBasis::Full),
+        keys: Default::default(),
+        seen: Default::default(),
+        unavailable: false,
+    };
+    typed.const_dependency_operands().visit_with(&mut collector);
+    typed.result_ty().visit_with(&mut collector);
+    for (expr, _) in body.exprs(db).iter() {
+        typed.expr_ty(db, expr).visit_with(&mut collector);
+        if let Some(callable) = typed.callable_expr(expr) {
+            callable.generic_args().visit_with(&mut collector);
+            if let Some(inst) = callable.trait_inst() {
+                inst.visit_with(&mut collector);
+            }
+        }
+        match typed.expr_const_ref(expr) {
+            Some(ConstRef::TraitConst { use_, .. }) => use_.inst().visit_with(&mut collector),
+            Some(ConstRef::InherentConst(use_)) => use_.receiver_ty().visit_with(&mut collector),
+            Some(ConstRef::Const(const_)) => collector.visit_named_const(const_),
+            None => {}
+        }
+        if let Some(ValuePathRef::TypeConst(ty)) = typed.value_path_ref(expr) {
+            ty.visit_with(&mut collector);
+        }
+    }
+    for (pat, _) in body.pats(db).iter() {
+        typed.pat_ty(db, pat).visit_with(&mut collector);
+    }
+    (!collector.unavailable).then(|| collector.keys.into_iter().collect())
+}
+
+fn const_body_parameter_dependencies_cycle<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _body: Body<'db>,
+    _expected: TyId<'db>,
+    _owner: GenericParamOwner<'db>,
+    _named: Option<Const<'db>>,
+) -> Option<Vec<ParamKey<'db>>> {
+    None
+}
+
+struct ConstBodyDependencies<'db> {
+    db: &'db dyn HirAnalysisDb,
+    schema: ParamSchemaId<'db>,
+    keys: common::indexmap::IndexSet<ParamKey<'db>>,
+    seen: FxHashSet<TyId<'db>>,
+    unavailable: bool,
+}
+
+impl<'db> ConstBodyDependencies<'db> {
+    fn visit_named_const(&mut self, const_: Const<'db>) {
+        if matches!(const_.scope().parent_item(self.db), Some(ItemKind::Body(_)))
+            && let Some(body) = const_.body(self.db).to_opt()
+        {
+            if let Some(keys) = const_body_parameter_dependencies(
+                self.db,
+                body,
+                const_.ty(self.db),
+                self.schema.owner(self.db),
+                Some(const_),
+            ) {
+                self.keys.extend(keys.iter().copied());
+            } else {
+                self.unavailable = true;
+            }
+        }
+    }
+}
+
+impl<'db> TyVisitor<'db> for ConstBodyDependencies<'db> {
+    fn db(&self) -> &'db dyn HirAnalysisDb {
+        self.db
+    }
+
+    fn visit_ty(&mut self, ty: TyId<'db>) {
+        if self.seen.insert(ty) {
+            if let Some(key) = self.schema.original_key(self.db, ty) {
+                self.keys.insert(key);
+            }
+            walk_ty(self, ty);
+        }
+    }
+
+    fn visit_const_ty(&mut self, value: &ConstTyId<'db>) {
+        match value.data(self.db) {
+            ConstTyData::UnEvaluated {
+                body,
+                ty,
+                template_ty,
+                const_def,
+                capture,
+                ..
+            } => {
+                value.ty(self.db).visit_with(self);
+                if let Some(const_) = const_def {
+                    self.visit_named_const(*const_);
+                    return;
+                }
+                let owner = match capture {
+                    ConstCaptureEnv::Identity(domain) => domain.owner(),
+                    ConstCaptureEnv::Bound(subst) => subst.domain().schema(self.db).owner(self.db),
+                    ConstCaptureEnv::Empty => return,
+                };
+                let Some(keys) = template_ty.or(*ty).and_then(|expected| {
+                    const_body_parameter_dependencies(self.db, *body, expected, owner, None)
+                        .as_ref()
+                }) else {
+                    self.unavailable = true;
+                    return;
+                };
+                if let ConstCaptureEnv::Bound(subst) = capture {
+                    for &key in keys {
+                        if let Some(arg) = subst.get(self.db, key) {
+                            arg.visit_with(self);
+                        }
+                    }
+                } else {
+                    self.keys.extend(keys.iter().copied());
+                }
+            }
+            ConstTyData::Computation { description, .. } => {
+                value.ty(self.db).visit_with(self);
+                description.visit_with(self);
+            }
+            ConstTyData::Abstract(expr, ty) => match expr.data(self.db) {
+                ConstExpr::TraitConst(use_) => {
+                    ty.visit_with(self);
+                    use_.inst().visit_with(self);
+                }
+                ConstExpr::InherentConst(use_) => {
+                    ty.visit_with(self);
+                    use_.receiver_ty().visit_with(self);
+                }
+                _ => walk_const_ty(self, value),
+            },
+            _ => walk_const_ty(self, value),
+        }
     }
 }
 
@@ -688,6 +985,96 @@ mod tests {
     };
 
     #[test]
+    fn recorded_const_operands_preserve_formal_identity() {
+        for (later, binding, expected_indices) in [
+            ("const M: usize = 4", "let _: [u8; {1}] = [0]", &[0][..]),
+            (
+                "const M: usize = 4",
+                "let _: ByteOf<trait FixedN<{M}>> = 0",
+                &[0, 1][..],
+            ),
+            (
+                "const M: usize = 4",
+                "let _: String<{ if true { 1 } else { M } }> = \"x\"",
+                &[0, 1][..],
+            ),
+            ("STEP = u8", "let _: Byte<STEP> = 0", &[0][..]),
+        ] {
+            let mut db = HirAnalysisTestDb::default();
+            let source = format!(
+                r#"
+trait Bar {{}}
+struct Arr<const N: usize> {{}}
+const STEP: usize = 1
+type Byte<const K: usize> = u8
+trait FixedN<const K: usize> {{}}
+type ByteOf<P: * -> Constraint> = u8
+trait T<const N: usize, {later}>
+    where Arr<{{
+        var i: usize = 0
+        while i < N {{
+            {binding}
+            i += 1
+        }}
+        i
+    }}>: Bar
+{{}}
+"#,
+            );
+            let file = db.new_stand_alone(Utf8PathBuf::from("const_body_dependencies.fe"), &source);
+            let (module, _) = db.top_mod(file);
+            let trait_ = module
+                .children_non_nested(&db)
+                .find_map(|item| {
+                    let ItemKind::Trait(trait_) = item else {
+                        return None;
+                    };
+                    (trait_.name(&db).to_opt()?.data(&db).as_str() == "T").then_some(trait_)
+                })
+                .unwrap();
+            let owner = GenericParamOwner::Trait(trait_);
+            let requirements =
+                super::super::trait_resolution::constraint::collect_constraints(&db, owner)
+                    .instantiate_identity();
+            let bound = requirements.list(&db)[0];
+            let arg = bound.self_ty(&db).generic_args(&db)[0];
+            let TyData::ConstTy(value) = arg.data(&db) else {
+                panic!("{arg:?}")
+            };
+            let ConstTyData::UnEvaluated {
+                body,
+                ty,
+                template_ty,
+                ..
+            } = value.data(&db)
+            else {
+                panic!("{value:?}")
+            };
+            let dependencies = const_body_parameter_dependencies(
+                &db,
+                *body,
+                template_ty.or(*ty).unwrap(),
+                owner,
+                None,
+            )
+            .as_ref()
+            .unwrap_or_else(|| panic!("no dependency template for {binding}"));
+            let expected: FxHashSet<_> = expected_indices
+                .iter()
+                .map(|&index| ParamKey::Source {
+                    owner,
+                    index: SourceParamIndex(index),
+                })
+                .collect();
+            assert_eq!(
+                dependencies.iter().copied().collect::<FxHashSet<_>>(),
+                expected,
+                "{binding}"
+            );
+        }
+    }
+
+    #[test]
     fn default_templates_do_not_evaluate_nested_const_bodies() {
         let mut db = HirAnalysisTestDb::default();
         let file = db.new_stand_alone(
@@ -703,7 +1090,7 @@ fn array<const N: usize, T = [u8; { N + 1 }]>() {}
             .unwrap()
             .as_ref()
             .unwrap();
-        let GenericDefault::Type(template) = default else {
+        let GenericDefault::Type { ty: template, .. } = default else {
             panic!("type default")
         };
         let ty = template.instantiate_identity();
@@ -876,7 +1263,7 @@ fn ok_fixed<P: * -> * = Fixed<4>>() {}
             assert!(
                 matches!(
                     validation,
-                    Some(DefaultValidation::Checked(GenericDefault::Type(_)))
+                    Some(DefaultValidation::Checked(GenericDefault::Type { .. }))
                 ),
                 "expected checked symbolic default: {validation:?}"
             );
@@ -895,7 +1282,7 @@ fn ok_fixed<P: * -> * = Fixed<4>>() {}
         db.assert_no_diags(module);
         let f = find_func(&db, module, "f");
         let g = find_func(&db, module, "g");
-        let Some(GenericDefault::Type(template)) =
+        let Some(GenericDefault::Type { ty: template, .. }) =
             generic_default(&db, f.into(), 1).as_ref().unwrap().as_ref()
         else {
             panic!("type default")

@@ -1,0 +1,20 @@
+---
+source: crates/fmt/tests/format_snapshots.rs
+expression: output
+input_file: tests/fixtures/constraint_kind_bounds.fe
+---
+trait Eq {}
+
+struct Requirement<G: (Constraint)> {}
+
+struct Nested<G: ((Constraint))> {}
+
+trait Holder {
+    type G: (Constraint)
+}
+
+fn bounded<G>() where G: (Constraint) {}
+
+struct Arrow<F: Constraint -> *> {}
+
+struct Parenthesized<F: (Constraint) -> *> {}

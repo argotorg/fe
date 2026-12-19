@@ -1,0 +1,16 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/constraint_arrow_on_next_line_names_a_trait.fe
+---
+error[1-0001]: unexpected syntax while parsing struct definition
+  ┌─ constraint_arrow_on_next_line_names_a_trait.fe:4:1
+  │
+4 │ -> * {}
+  │ ^^^^ unexpected
+
+error[2-0002]: `Constraint` is not found
+  ┌─ constraint_arrow_on_next_line_names_a_trait.fe:3:22
+  │
+3 │ struct S<F> where F: Constraint
+  │                      ^^^^^^^^^^ `Constraint` is not found

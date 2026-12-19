@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_shape_binding_kind.fe
+---
+error[3-0000]: expected `*` kind in this context
+  ┌─ trait_family_shape_binding_kind.fe:8:52
+  │
+8 │ fn shape_binding(_ x: Fam<trait Driver<Step<ref> = trait Eq>>) {}
+  │                                                    ^^^^^^^^ expected `*` kind here

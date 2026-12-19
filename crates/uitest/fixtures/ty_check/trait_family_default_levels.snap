@@ -1,0 +1,43 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_default_levels.fe
+---
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_default_levels.fe:18:15
+   │
+ 8 │ trait Inner<const N: usize = { 1 / Self::V }>: K {}
+   │                                ----------- cannot divide by zero
+   ·
+18 │ type Level1 = App<trait Inner, Z>
+   │               ^^^^^^^^^^^^^^^^^^^ in a default this reference applies
+
+error[6-0003]: trait bound is not satisfied
+  ┌─ trait_family_default_levels.fe:9:15
+  │
+9 │ trait Mid<A = App<trait Inner, Self>> {}
+  │               ^^^^^^^^^^^^^^^^^^^^^^ `Self` doesn't implement `K`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_default_levels.fe:28:30
+   │
+28 │ trait OuterUnapplied<A = Fam<trait Bad<NoBar>>> {}
+   │                              ^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_default_levels.fe:29:28
+   │
+29 │ trait OuterApplied<A = App<trait Bad<NoBar>, u8>> {}
+   │                            ^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_default_levels.fe:31:22
+   │
+31 │ type FromUnapplied = App<trait OuterUnapplied, u8>
+   │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_default_levels.fe:32:20
+   │
+32 │ type FromApplied = App<trait OuterApplied, u8>
+   │                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `NoBar` doesn't implement `Bar`

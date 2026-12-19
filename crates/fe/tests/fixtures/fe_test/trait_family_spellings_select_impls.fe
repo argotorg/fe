@@ -1,0 +1,29 @@
+// A family written with an argument and the same family written without it
+// are different types, and each selects the implementation written for it.
+trait Add0<const N: usize, const M: usize = { N + 0 }> {}
+trait Shift<const N: usize, const M: usize = { N + 1 }> {}
+struct Fam<P: * -> Constraint> {}
+
+trait Tag {
+    fn v() -> u256
+}
+impl<const K: usize> Tag for Fam<trait Add0<K>> {
+    fn v() -> u256 { 1 }
+}
+impl Tag for Fam<trait Add0<1, 1>> {
+    fn v() -> u256 { 2 }
+}
+impl<const K: usize> Tag for Fam<trait Shift<K>> {
+    fn v() -> u256 { 3 }
+}
+impl Tag for Fam<trait Shift<4, 5>> {
+    fn v() -> u256 { 4 }
+}
+
+#[test]
+fn each_spelling_selects_its_own_implementation() {
+    assert(Fam<trait Add0<1>>::v() == 1)
+    assert(Fam<trait Add0<1, 1>>::v() == 2)
+    assert(Fam<trait Shift<4>>::v() == 3)
+    assert(Fam<trait Shift<4, 5>>::v() == 4)
+}

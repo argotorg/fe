@@ -20,7 +20,7 @@ use crate::analysis::{
         },
         trait_def::TraitInstId,
         ty_check::{EffectParamOwner, EvaluationStop, RecordLike, RequirementFailure},
-        ty_def::{BorrowKind, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
+        ty_def::{BorrowKind, FamilyCon, Kind, PrimTy, TyBase, TyData, TyId, TyVarSort},
         ty_lower::collect_generic_params,
     },
 };
@@ -109,11 +109,27 @@ fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId
             TyBase::Prim(_) | TyBase::Func(_) | TyBase::Closure(_) | TyBase::Shape(_) => {
                 ty.pretty_print(db).to_string()
             }
+            TyBase::TraitFamily(family) => family.render(db, &family_path(db, *family), &[]),
         },
         TyData::ConstTy(_) => ty.pretty_print(db).to_string(),
         TyData::Never => "!".to_string(),
         TyData::Invalid(cause) => format!("invalid({})", cause.pretty_print(db)),
     }
+}
+
+/// The path of the trait of `family`, or its name where it has no path.
+fn family_path<'db>(db: &'db dyn SpannedHirAnalysisDb, family: FamilyCon<'db>) -> String {
+    family
+        .trait_(db)
+        .scope()
+        .pretty_path(db)
+        .unwrap_or_else(|| {
+            family
+                .trait_(db)
+                .name(db)
+                .to_opt()
+                .map_or("<missing>".to_string(), |name| name.data(db).clone())
+        })
 }
 
 fn pretty_print_ty_app_for_mismatch<'db>(
@@ -122,6 +138,15 @@ fn pretty_print_ty_app_for_mismatch<'db>(
 ) -> String {
     let (base, args) = ty.decompose_ty_app(db);
     match base.data(db) {
+        // A trait family prints as the goal it stands for, with the trait by
+        // its path.
+        TyData::TyBase(TyBase::TraitFamily(family)) => {
+            let filled: Vec<_> = args
+                .iter()
+                .map(|&arg| pretty_print_ty_for_mismatch(db, arg))
+                .collect();
+            family.render(db, &family_path(db, *family), &filled)
+        }
         TyData::TyBase(TyBase::Prim(PrimTy::BorrowMut)) => {
             let Some(inner) = args.first().copied() else {
                 return "mut <missing>".to_string();
@@ -2009,6 +2034,41 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 }
             }
 
+            Self::UnknownAssocBinding {
+                span,
+                name,
+                trait_,
+                declared_by,
+                shape,
+            } => {
+                let kind = if *shape { "shape" } else { "type" };
+                let trait_name = |trait_: Trait<'_>| {
+                    trait_
+                        .name(db)
+                        .to_opt()
+                        .map_or_else(|| "<missing>".to_string(), |name| name.data(db).to_string())
+                };
+                let name = name.data(db);
+                let trait_label = trait_name(*trait_);
+                CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: format!("`{trait_label}` has no associated {kind} `{name}`"),
+                    sub_diagnostics: vec![SubDiagnostic {
+                        style: LabelStyle::Primary,
+                        message: format!("`{name}` is not declared by `{trait_label}`"),
+                        span: span.resolve(db),
+                    }],
+                    notes: declared_by
+                        .iter()
+                        .map(|declared_by| {
+                            let declared_by = trait_name(*declared_by);
+                            format!("`{name}` is declared by `{declared_by}`; bind it on that trait")
+                        })
+                        .collect(),
+                    error_code,
+                }
+            }
+
             Self::MaybeMutInShape(span) => primary_diag(
                 Severity::Error,
                 "`mut?` in a shape argument",
@@ -2092,6 +2152,54 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 }
             }
 
+            Self::FamilyNonPlainConstParam {
+                span,
+                trait_,
+                param_idx,
+                param,
+            } => {
+                let trait_label = trait_
+                    .name(db)
+                    .to_opt()
+                    .map_or_else(|| "<missing>".to_string(), |name| name.data(db).to_string());
+                let param_label = param.map_or_else(
+                    || "a const parameter".to_string(),
+                    |name| format!("const parameter `{}`", name.data(db)),
+                );
+                let mut sub_diagnostics = vec![SubDiagnostic {
+                    style: LabelStyle::Primary,
+                    message: format!(
+                        "`{trait_label}` has {param_label} whose type is not a primitive, non-generic struct or enum, or plain type alias"
+                    ),
+                    span: span.resolve(db),
+                }];
+                let param_view = GenericParamOwner::Trait(*trait_).param_view(db, *param_idx);
+                let param_span = param_view
+                    .span()
+                    .into_const_param()
+                    .ty()
+                    .resolve(db)
+                    .or_else(|| param_view.span().resolve(db));
+                if param_span.is_some() {
+                    sub_diagnostics.push(SubDiagnostic {
+                        style: LabelStyle::Secondary,
+                        message: format!("type of {param_label} is declared here"),
+                        span: param_span,
+                    });
+                }
+                CompleteDiagnostic {
+                    severity: Severity::Error,
+                    message: "a family of a trait whose const parameter type is not a plain type is not supported yet"
+                        .to_string(),
+                    sub_diagnostics,
+                    notes: vec![
+                        "const parameter types that need evaluation are not yet supported in trait families (argotorg/fe#2126)"
+                            .to_string(),
+                    ],
+                    error_code,
+                }
+            }
+
             Self::MaybeMutWithoutResult(span) => CompleteDiagnostic {
                 severity: Severity::Error,
                 message: "a `mut?` function's result needs a `mut?` part".to_string(),
@@ -2127,8 +2235,8 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                     let arg_kind = given.kind(db);
                     debug_assert!(!expected.does_match(arg_kind));
 
-                    let given_display = given.pretty_print(db);
-                    format_kind_mismatch(db, expected, Some(given_display), arg_kind)
+                    let given_display = (!given.has_invalid(db)).then(|| given.pretty_print(db));
+                    format_kind_mismatch(db, expected, given_display.map(String::as_str), arg_kind)
                 } else {
                     "too many generic arguments".to_string()
                 };
@@ -7065,8 +7173,13 @@ impl DiagnosticVoucher for ImplDiag<'_> {
                 primary,
                 ty,
                 is_nominal,
+                is_goal,
             } => {
-                let msg = if *is_nominal {
+                let msg = if *is_goal {
+                    format!(
+                        "inherent impl is not allowed for `{ty}`, which names a trait requirement"
+                    )
+                } else if *is_nominal {
                     format!("inherent impl is not allowed for foreign type `{ty}`")
                 } else {
                     "inherent impl is not allowed for non nominal type".to_string()

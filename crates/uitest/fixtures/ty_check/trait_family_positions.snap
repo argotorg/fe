@@ -1,0 +1,178 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_positions.fe
+---
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:17:37
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+17 │     let _f = |_x: Fam<trait hidden::Secret>| {}
+   │                                     ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:20:31
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+20 │     let _x: Fam<trait hidden::Secret> = Fam {}
+   │                               ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:24:29
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+24 │     with (Fam<trait hidden::Secret> = x) {}
+   │                             ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:26:44
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+26 │ fn where_subject() where Fam<trait hidden::Secret>: Marker {}
+   │                                            ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:27:55
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+27 │ fn where_bound_argument<T>() where T: D<trait hidden::Secret> {}
+   │                                                       ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:29:46
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+29 │ fn where_const() where { probe<trait hidden::Secret>() } {}
+   │                                              ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:30:46
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+30 │ contract Provider uses (e: Fam<trait hidden::Secret>) {
+   │                                              ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:33:51
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+33 │ fn function_uses_key() uses (e: Fam<trait hidden::Secret>) {}
+   │                                                   ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:41:30
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+41 │         a: Fam<trait hidden::Secret>,
+   │                              ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_positions.fe:45:37
+   │
+ 8 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+45 │ fn parameter(_ x: Fam<trait hidden::Secret>) {}
+   │                                     ^^^^^^ `Secret` is not visible
+
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_positions.fe:57:13
+   │
+51 │ trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+57 │     let _x: App<trait DivZ, Z> = Req {}
+   │             ^^^^^^^^^^^^^^^^^^ in a default this reference applies
+
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_positions.fe:60:19
+   │
+51 │ trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+60 │     let _f = |_x: App<trait DivZ, Z>| {}
+   │                   ^^^^^^^^^^^^^^^^^^ in a default this reference applies
+
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_positions.fe:62:22
+   │
+51 │ trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+62 │ const APPLIED_CONST: App<trait DivZ, Z> = Req {}
+   │                      ^^^^^^^^^^^^^^^^^^ in a default this reference applies
+
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_positions.fe:65:12
+   │
+51 │ trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+65 │     accept<App<trait DivZ, Z>>()
+   │            ^^^^^^^^^^^^^^^^^^ in a default this reference applies
+
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_positions.fe:67:27
+   │
+51 │ trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+67 │ struct AppliedDefault<T = App<trait DivZ, Z>> {}
+   │                           ^^^^^^^^^^^^^^^^^^ in a default this reference applies
+
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_positions.fe:68:32
+   │
+51 │ trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+68 │ fn applied_uses_key() uses (x: App<trait DivZ, Z>) {}
+   │                                ^^^^^^^^^^^^^^^^^^ in a default this reference applies
+
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_positions.fe:69:27
+   │
+51 │ trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+69 │ fn applied_parameter(_ x: App<trait DivZ, Z>) {}
+   │                           ^^^^^^^^^^^^^^^^^^ in a default this reference applies
+
+error[6-0005]: trait bound for concrete type is not allowed
+   ┌─ trait_family_positions.fe:26:26
+   │
+26 │ fn where_subject() where Fam<trait hidden::Secret>: Marker {}
+   │                          ^^^^^^^^^^^^^^^^^^^^^^^^^ `Fam<trait Secret>` is a concrete type
+
+error[8-0031]: type annotation is needed
+   ┌─ trait_family_positions.fe:62:43
+   │
+62 │ const APPLIED_CONST: App<trait DivZ, Z> = Req {}
+   │                                           ^^^^^^
+   │                                           │
+   │                                           type annotation is needed
+   │                                           consider giving `: Req<_>` here
+
+error[8-0076]: keyed effect binding `Fam<trait hidden::Secret>` requires a provider compatible with `trait_family_positions::Fam<trait trait_family_positions::hidden::Secret>`, but `trait_family_positions::Fam<trait trait_family_positions::Marker>` is given
+   ┌─ trait_family_positions.fe:24:39
+   │
+24 │     with (Fam<trait hidden::Secret> = x) {}
+   │                                       ^ `trait_family_positions::Fam<trait trait_family_positions::Marker>` is not compatible with keyed effect `Fam<trait hidden::Secret>`

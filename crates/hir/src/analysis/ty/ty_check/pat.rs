@@ -10,7 +10,7 @@ use either::Either;
 use num_bigint::BigUint;
 
 use super::{
-    BodyOwner, ConstRef, RecordLike, TyChecker,
+    BodyOwner, BodyPathSite, ConstRef, RecordLike, TyChecker,
     env::{LocalBinding, PatBindingMode},
     path::RecordInitChecker,
 };
@@ -27,9 +27,7 @@ use crate::analysis::{
     ty::adt_def::instantiate_adt_field_shape,
     ty::{
         assoc_const::{AssocConstUse, InherentConstUse},
-        const_ty::{
-            LoweringContext, instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure,
-        },
+        const_ty::{instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure},
         diagnostics::{BodyDiag, RevealedBy, TraitConstraintDiag, TyDiagCollection, TyLowerDiag},
         fold::TyFoldable,
         pattern_ir::{
@@ -556,12 +554,13 @@ impl<'db> TyChecker<'db> {
             }
         }
 
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         let res = self.resolve_path(
             *path,
             true,
             span.clone().path(),
             span.clone().into(),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         );
 
@@ -891,12 +890,13 @@ impl<'db> TyChecker<'db> {
         path: PathId<'db>,
     ) -> TupleVariantResolution<'db> {
         let span = pat.span(self.body()).into_path_tuple_pat();
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         match self.resolve_path(
             path,
             true,
             span.clone().path(),
             span.clone().into(),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         ) {
             Ok(res) => match res {
@@ -1051,12 +1051,13 @@ impl<'db> TyChecker<'db> {
 
         // The record the pattern names, with its type, or the diagnostic for
         // a path that names no record.
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         let (actual, record_like) = match self.resolve_path(
             *path,
             true,
             span.clone().path(),
             span.clone().into(),
+            BodyPathSite::Pat(self.body(), pat),
             &lowering_cx,
         ) {
             Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _))

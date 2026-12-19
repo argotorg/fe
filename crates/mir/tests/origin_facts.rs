@@ -2,7 +2,8 @@ use common::InputDb;
 use driver::DriverDataBase;
 use fe_mir::{
     RuntimeInstanceOwnerKey, RuntimePackage, build_runtime_package,
-    runtime::stable_key::body_owner_trace_identity, trace::emit_mir_facts,
+    runtime::stable_key::{body_owner_trace_identity, type_identity},
+    trace::emit_mir_facts,
 };
 use hir::{
     analysis::ty::ty_check::BodyOwner,
@@ -467,4 +468,40 @@ impl Slot for Halved {
         bodies[1].strip_prefix(&bodies[0]) == Some("$mut"),
         "the `mut` body is the method at `mut`: {bodies:?}"
     );
+}
+
+#[test]
+fn identities_of_differently_nested_trait_families_differ() {
+    let mut db = DriverDataBase::default();
+    let file_url = Url::parse("file:///nested_family_identity.fe").unwrap();
+    let file = db.workspace().touch(
+        &mut db,
+        file_url,
+        Some(
+            r#"
+trait Inner {
+    type B
+    type C
+}
+trait Outer {
+    type A: * -> Constraint
+    type C
+}
+struct Family<P: * -> Constraint> {}
+type Split = Family<trait Outer<A = trait Inner<B = u8>, C = u16>>
+type Nested = Family<trait Outer<A = trait Inner<B = u8, C = u16>>>
+type SplitAgain = Family<trait Outer<C = u16, A = trait Inner<B = u8>>>
+"#
+            .to_string(),
+        ),
+    );
+    let aliases = db.top_mod(file).all_type_aliases(&db);
+    // Each alias lowers to a valid type, so that the identities below compare
+    // three families and not three invalid types.
+    for alias in aliases {
+        assert!(!alias.ty(&db).has_invalid(&db));
+    }
+    let identity = |index: usize| type_identity(&db, aliases[index].ty(&db));
+    assert_ne!(identity(0), identity(1));
+    assert_eq!(identity(0), identity(2));
 }

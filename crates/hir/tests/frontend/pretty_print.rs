@@ -93,6 +93,53 @@ fn byte_literal_printing_roundtrips_every_byte() {
     assert_eq!(LitKind::Byte(b'\'').pretty_print(&db), r"b'\''");
     assert_eq!(LitKind::Byte(0).pretty_print(&db), r"b'\x00'");
 }
+#[test]
+fn standalone_constraint_kind_roundtrips() {
+    let source = "trait Constraint {}
+struct Goal<G: (Constraint)> {}
+struct TraitBound<G: Constraint> {}
+struct GivesConstraint<G: * -> Constraint> {}
+struct TakesConstraint<G: Constraint -> *> {}
+";
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("constraint_bounds.fe".into(), source);
+    let module = map_file_to_mod(&db, file);
+    db.assert_no_diags(module);
+    let printed = module.pretty_print(&db);
+    for expected in [
+        "Goal<G: (Constraint)>",
+        "TraitBound<G: Constraint>",
+        "GivesConstraint<G: * -> Constraint>",
+        "TakesConstraint<G: Constraint -> *>",
+    ] {
+        assert!(printed.contains(expected), "{printed}");
+    }
+
+    let (green, errors) = parse_source_file(&printed, RecoveryMode::Recover);
+    assert!(errors.is_empty(), "{printed}: {errors:?}");
+    let bounds: Vec<_> = SyntaxNode::new_root(green)
+        .descendants()
+        .filter_map(ast::TypeBound::cast)
+        .collect();
+    assert_eq!(bounds.len(), 4, "{printed}");
+    assert!(
+        bounds[0]
+            .kind_bound()
+            .unwrap()
+            .mono()
+            .unwrap()
+            .is_constraint()
+    );
+    assert!(bounds[1].trait_bound().is_some());
+    let gives = bounds[2].kind_bound().unwrap().abs().unwrap();
+    assert!(!gives.lhs().unwrap().mono().unwrap().is_constraint());
+    assert!(gives.rhs().unwrap().mono().unwrap().is_constraint());
+    let takes = bounds[3].kind_bound().unwrap().abs().unwrap();
+    assert!(takes.lhs().unwrap().mono().unwrap().is_constraint());
+    assert!(!takes.rhs().unwrap().mono().unwrap().is_constraint());
+    let roundtrip = db.new_stand_alone("constraint_bounds_roundtrip.fe".into(), &printed);
+    db.assert_no_diags(map_file_to_mod(&db, roundtrip));
+}
 
 #[test]
 fn kind_bound_arrow_printing_roundtrips_associativity() {

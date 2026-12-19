@@ -1,0 +1,107 @@
+// Traits whose const parameters have plain declared types (primitives,
+// non-generic unit enums, module-qualified or `use`-imported paths, non-generic
+// plain type aliases, and plain types with parameter-dependent defaults) form
+// families, even when shadowed in the value namespace by an associated const.
+struct One {}
+
+enum Mode {
+    A,
+    B,
+}
+
+trait HasLen {
+    const LEN: usize
+}
+
+impl HasLen for One {
+    const LEN: usize = 4
+}
+
+mod M {
+    pub type T = u8
+
+    pub enum SubMode {
+        X,
+        Y,
+    }
+}
+
+use M::SubMode as ImportedMode
+
+type Alias1 = u8
+type Alias2 = Alias1
+type ModeAlias = Mode
+
+trait Plain<const N: usize> {}
+trait PlainBool<const B: bool> {}
+trait PlainEnum<const E: Mode> {}
+trait PlainModEnum<const E: M::SubMode> {}
+trait PlainUseEnum<const E: ImportedMode> {}
+trait PlainQual<T, const N: M::T> {}
+trait PlainAlias<const N: Alias2, const E: ModeAlias> {}
+trait PlainDefaultDep<T: HasLen, const N: usize = { T::LEN }> {}
+
+// Value-namespace associated constants do not shadow plain type paths in TYPE domain.
+trait ShadowMode<const N: Mode> {
+    const Mode: usize
+}
+trait ShadowMod<const N: M::T> {
+    const M: usize
+}
+trait ShadowPrim<const N: u8> {
+    const u8: usize
+}
+
+// Plain paths using `super::`, `ingot::`, `self::`, and a plain alias shadowing `u8`.
+mod paths {
+    pub enum LocalMode {
+        L,
+    }
+    pub trait ViaSuper<const N: super::Mode> {}
+    pub trait ViaIngot<const N: ingot::Alias1> {}
+    pub trait ViaSelf<const N: self::LocalMode> {}
+
+    type u8 = bool
+    pub trait ViaShadowAlias<const N: u8> {}
+}
+
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, S> = Req<P<S>>
+
+type PlainFam = Fam<trait Plain<4>>
+type PlainEval = Fam<trait Plain<{ 2 + 2 }>>
+type PlainApp = App<trait Plain<4>, u8>
+type BoolFam = Fam<trait PlainBool<true>>
+type EnumFam = Fam<trait PlainEnum<Mode::A>>
+type ModEnumFam = Fam<trait PlainModEnum<M::SubMode::X>>
+type UseEnumFam = Fam<trait PlainUseEnum<ImportedMode::Y>>
+type QualFam = Fam<trait PlainQual<One, 1>>
+type AliasFam = Fam<trait PlainAlias<1, Mode::B>>
+type DefaultDepFam = Fam<trait PlainDefaultDep<One>>
+type DefaultDepApp = App<trait PlainDefaultDep<One>, u8>
+type ShadowModeFam = Fam<trait ShadowMode<Mode::A>>
+type ShadowModFam = Fam<trait ShadowMod<1>>
+type ShadowPrimFam = Fam<trait ShadowPrim<1>>
+type SuperFam = Fam<trait paths::ViaSuper<Mode::A>>
+type IngotFam = Fam<trait paths::ViaIngot<1>>
+type SelfFam = Fam<trait paths::ViaSelf<paths::LocalMode::L>>
+type ShadowAliasFam = Fam<trait paths::ViaShadowAlias<true>>
+
+fn use_all(
+    _ a: PlainFam,
+    _ b: BoolFam,
+    _ c: EnumFam,
+    _ d: ModEnumFam,
+    _ e: UseEnumFam,
+    _ f: QualFam,
+    _ g: AliasFam,
+    _ h: DefaultDepApp,
+    _ i: ShadowModeFam,
+    _ j: ShadowModFam,
+    _ k: ShadowPrimFam,
+    _ m: SuperFam,
+    _ n: IngotFam,
+    _ o: SelfFam,
+    _ p: ShadowAliasFam,
+) {}

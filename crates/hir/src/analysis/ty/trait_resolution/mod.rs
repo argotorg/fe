@@ -1,13 +1,17 @@
+use super::generic_defaults::completed_default_formed_types;
 use super::{
     binder::Binder,
     canonical::{Canonical, Canonicalized, Solution},
     const_expr::ConstExpr,
-    const_ty::ConstTyData,
+    const_ty::{ConstCaptureEnv, ConstTyData, ConstTyId},
     fold::TyFoldable,
     normalize::{normalize_from_assumptions, normalize_ty},
     trait_def::{ImplementorId, TraitInstId, TraitRefId},
-    ty_def::{AssocTy, BorrowKind, Kind, ShapeMode, TyData, TyFlags, TyId},
-    visitor::{TyVisitable, TyVisitor, collect_flags, walk_ty},
+    trait_lower::TraitArgError,
+    ty_def::{
+        AssocTy, BorrowKind, FamilyCon, Kind, ShapeMode, TyBase, TyData, TyFlags, TyId, family_goal,
+    },
+    visitor::{TyVisitable, TyVisitor, collect_flags, walk_const_ty, walk_ty},
 };
 use crate::analysis::{
     HirAnalysisDb,
@@ -25,8 +29,8 @@ use crate::analysis::{
 use crate::{
     Ingot,
     hir_def::{
-        GenericArg, HirIngot, IdentId, ImplTrait, ModeMarker, PathId, TraitRefId as HirTraitRefId,
-        TypeId, TypeKind, scope_graph::ScopeId,
+        GenericArg, GenericParamOwner, HirIngot, IdentId, ImplTrait, ModeMarker, PathId,
+        TraitRefId as HirTraitRefId, TypeId, TypeKind, scope_graph::ScopeId,
     },
 };
 use common::indexmap::IndexSet;
@@ -628,6 +632,16 @@ pub fn goal_holds<'db>(
 
 /// Checks if the given type is well-formed, i.e., the arguments of the given
 /// type applications satisfies the constraints under the given assumptions.
+/// The goal of each applied trait family in it is checked as the trait
+/// reference it stands for, one level deep: the trait reference a family writes
+/// is held to what a written bound is held to, and what its completed
+/// arguments name is held to the structural tier only.
+///
+/// Callers outside this module pass a written type or the type of an
+/// expression. Anything in this module that checks a part of a type recurses
+/// through [`check_ty_wf_structural`], never through this function: the
+/// completed default of a trait may write its own family at a larger subject,
+/// and checking it as written would not end.
 #[salsa::tracked(
     returns(copy),
     cycle_initial = check_ty_wf_cycle_initial,
@@ -638,11 +652,148 @@ pub(crate) fn check_ty_wf<'db>(
     solve_cx: TraitSolveCx<'db>,
     ty: TyId<'db>,
 ) -> WellFormedness<'db> {
+    let wf = check_ty_wf_structural(db, solve_cx, ty);
+    if !wf.is_wf() || !ty.flags(db).contains(TyFlags::HAS_FAMILY) {
+        return wf;
+    }
+    written_goal_wf(db, solve_cx, std::iter::once(ty))
+}
+
+/// Checks the types that a use formed, including the part the result erased.
+/// Raw terms still carry their original obligations. A projection can also
+/// produce a family, so validate its normalized term in the same use context.
+pub(crate) fn check_written_type_wf<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: Option<TyId<'db>>,
+    formed_types: &[TyId<'db>],
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+) -> WellFormedness<'db> {
+    let types = ty.into_iter().chain(formed_types.iter().copied());
+    match check_type_structures(db, solve_cx, scope, assumptions, types) {
+        Ok(terms) => written_goal_wf(db, solve_cx, terms.into_iter()),
+        Err(wf) => wf,
+    }
+}
+
+fn check_type_structures<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    types: impl Iterator<Item = TyId<'db>>,
+) -> Result<IndexSet<TyId<'db>>, WellFormedness<'db>> {
+    let mut terms = IndexSet::new();
+    for ty in types {
+        if !terms.insert(ty) {
+            continue;
+        }
+        let wf = check_ty_wf_structural(db, solve_cx, ty);
+        if !wf.is_wf() {
+            return Err(wf);
+        }
+        if ty.has_projection(db) {
+            let normalized = normalize_ty(db, ty, scope, assumptions);
+            if terms.insert(normalized) {
+                let wf = check_ty_wf_structural(db, solve_cx, normalized);
+                if !wf.is_wf() {
+                    return Err(wf);
+                }
+            }
+        }
+    }
+    Ok(terms)
+}
+
+/// Checks the trait reference of each applied trait family in `ty`, as
+/// written, with the structural tier for its arguments: the arguments the
+/// defaults of the trait fill in must be well formed and the requirements of
+/// the trait must hold. What those arguments name is not completed in turn,
+/// so a default that writes its own family at a larger subject is not followed.
+fn written_goal_wf<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    roots: impl Iterator<Item = TyId<'db>>,
+) -> WellFormedness<'db> {
+    struct Applications<'db> {
+        db: &'db dyn HirAnalysisDb,
+        seen: FxHashSet<TyId<'db>>,
+        found: Vec<(TyId<'db>, usize)>,
+    }
+    impl<'db> TyVisitor<'db> for Applications<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if !ty.flags(self.db).contains(TyFlags::HAS_FAMILY) || !self.seen.insert(ty) {
+                return;
+            }
+            let (head, args) = ty.decompose_ty_app(self.db);
+            if let TyData::TyBase(TyBase::TraitFamily(family)) = head.data(self.db)
+                && args.len() == family.subject_slot(self.db) + 1
+            {
+                self.found.push((ty, usize::from(family.written(self.db))));
+            }
+            walk_ty(self, ty);
+        }
+    }
+
+    let mut applications = Applications {
+        db,
+        seen: FxHashSet::default(),
+        found: Vec::new(),
+    };
+    for ty in roots {
+        applications.visit_ty(ty);
+    }
+    for (applied, explicit_args) in applications.found {
+        match family_goal(db, applied) {
+            Some(Ok(goal)) => {
+                let wf = trait_inst_wf(
+                    db,
+                    solve_cx,
+                    *goal,
+                    TraitInstWfMode::AllStructural { explicit_args },
+                );
+                if !wf.is_wf() {
+                    return wf;
+                }
+            }
+            // An argument that failed to lower reports its own error.
+            Some(Err(TraitArgError::Ignored)) | None => {}
+            Some(Err(error)) => {
+                return WellFormedness::UnformableGoal(FamilyGoalError::new(
+                    db,
+                    applied,
+                    error.clone(),
+                ));
+            }
+        }
+    }
+    WellFormedness::WellFormed
+}
+
+/// The structural tier of [`check_ty_wf`]: the children of each application
+/// and its head, and nowhere else. It never forms the goal of an applied trait
+/// family to check what that goal completes to, so it is what the check of a
+/// goal's own arguments recurses through.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = check_ty_wf_cycle_initial,
+    cycle_fn = check_ty_wf_cycle_fn
+)]
+fn check_ty_wf_structural<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    ty: TyId<'db>,
+) -> WellFormedness<'db> {
     // Check the arguments and the structural content of the application base
     // (projections and const expressions).
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        let wf = check_ty_wf(db, solve_cx, arg);
+        let wf = check_ty_wf_structural(db, solve_cx, arg);
         if !wf.is_wf() {
             return wf;
         }
@@ -656,6 +807,12 @@ pub(crate) fn check_ty_wf<'db>(
         }
         TyData::QualifiedTy(inst) => {
             let wf = check_projected_trait_use_wf(db, solve_cx, *inst);
+            if !wf.is_wf() {
+                return wf;
+            }
+        }
+        TyData::TyBase(TyBase::TraitFamily(family)) => {
+            let wf = family_wf(db, solve_cx, *family, args);
             if !wf.is_wf() {
                 return wf;
             }
@@ -759,12 +916,16 @@ pub(crate) fn check_goals_wf<'db>(
         .unwrap_or(WellFormedness::WellFormed)
 }
 
+/// Not inlined: `check_ty_wf_structural` recurses once for every level of a
+/// nested type, and the locals of constant-expression checking would otherwise
+/// add to its stack frame.
+#[inline(never)]
 fn check_const_ty_wf<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     const_ty: super::const_ty::ConstTyId<'db>,
 ) -> WellFormedness<'db> {
-    let wf = check_ty_wf(db, solve_cx, const_ty.ty(db));
+    let wf = check_ty_wf_structural(db, solve_cx, const_ty.ty(db));
     if !wf.is_wf() {
         return wf;
     }
@@ -773,10 +934,10 @@ fn check_const_ty_wf<'db>(
         ConstTyData::Computation { description, .. } => {
             let evaluated = const_ty.evaluate(db, Some(description.ty()));
             if evaluated != const_ty {
-                return check_ty_wf(db, solve_cx, TyId::const_ty(db, evaluated));
+                return check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, evaluated));
             }
             if let ConstRepr::Term(term) = description.repr() {
-                return check_ty_wf(db, solve_cx, TyId::const_ty(db, *term));
+                return check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, *term));
             }
         }
         ConstTyData::Value(value) => return check_sem_const_wf(db, solve_cx, value.value()),
@@ -802,10 +963,12 @@ fn check_sem_const_wf<'db>(
     value: SemConstId<'db>,
 ) -> WellFormedness<'db> {
     match value.value(db) {
-        SemConstValue::Description(term) => check_ty_wf(db, solve_cx, TyId::const_ty(db, *term)),
+        SemConstValue::Description(term) => {
+            check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, *term))
+        }
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => {
             for child in elems.iter().copied() {
-                let wf = check_ty_wf(db, solve_cx, sem_const_ty(db, child));
+                let wf = check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child));
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -818,7 +981,7 @@ fn check_sem_const_wf<'db>(
         }
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => {
             for child in fields.iter().copied() {
-                let wf = check_ty_wf(db, solve_cx, sem_const_ty(db, child));
+                let wf = check_ty_wf_structural(db, solve_cx, sem_const_ty(db, child));
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -862,7 +1025,7 @@ fn check_const_expr_wf<'db>(
             invocation.key.visit_with(&mut collector);
             invocation.args.visit_with(&mut collector);
             for ty in collector.tys {
-                let wf = check_ty_wf(db, solve_cx, ty);
+                let wf = check_ty_wf_structural(db, solve_cx, ty);
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -879,7 +1042,7 @@ fn check_const_expr_wf<'db>(
             index: rhs,
         } => {
             for ty in [*lhs, *rhs] {
-                let wf = check_ty_wf(db, solve_cx, ty);
+                let wf = check_ty_wf_structural(db, solve_cx, ty);
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -891,21 +1054,21 @@ fn check_const_expr_wf<'db>(
             otherwise,
         } => {
             for ty in [*cond, *then, *otherwise] {
-                let wf = check_ty_wf(db, solve_cx, ty);
+                let wf = check_ty_wf_structural(db, solve_cx, ty);
                 if !wf.is_wf() {
                     return wf;
                 }
             }
         }
         ConstExpr::UnOp { expr, .. } | ConstExpr::Field { value: expr, .. } => {
-            let wf = check_ty_wf(db, solve_cx, *expr);
+            let wf = check_ty_wf_structural(db, solve_cx, *expr);
             if !wf.is_wf() {
                 return wf;
             }
         }
         ConstExpr::Cast { expr, to } => {
             for ty in [*expr, *to] {
-                let wf = check_ty_wf(db, solve_cx, ty);
+                let wf = check_ty_wf_structural(db, solve_cx, ty);
                 if !wf.is_wf() {
                     return wf;
                 }
@@ -918,7 +1081,7 @@ fn check_const_expr_wf<'db>(
             }
         }
         ConstExpr::InherentConst(use_) => {
-            let wf = check_ty_wf(db, solve_cx, use_.receiver_ty());
+            let wf = check_ty_wf_structural(db, solve_cx, use_.receiver_ty());
             if !wf.is_wf() {
                 return wf;
             }
@@ -934,13 +1097,13 @@ fn check_projected_trait_use_wf<'db>(
     inst: TraitInstId<'db>,
 ) -> WellFormedness<'db> {
     for &arg in inst.args(db) {
-        let wf = check_ty_wf(db, solve_cx, arg);
+        let wf = check_ty_wf_structural(db, solve_cx, arg);
         if !wf.is_wf() {
             return wf;
         }
     }
     for &ty in inst.assoc_type_bindings(db).values() {
-        let wf = check_ty_wf(db, solve_cx, ty);
+        let wf = check_ty_wf_structural(db, solve_cx, ty);
         if !wf.is_wf() {
             return wf;
         }
@@ -965,6 +1128,15 @@ fn unsatisfied_goal<'db>(
     }
 }
 
+/// The failure that prevented an applied trait family from forming its goal.
+#[salsa::interned]
+#[derive(Debug)]
+pub(crate) struct FamilyGoalError<'db> {
+    #[returns(copy)]
+    pub(crate) applied: TyId<'db>,
+    pub(crate) error: TraitArgError<'db>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
 pub(crate) enum WellFormedness<'db> {
     WellFormed,
@@ -972,6 +1144,10 @@ pub(crate) enum WellFormedness<'db> {
         goal: TraitInstId<'db>,
         subgoal: Option<TraitInstId<'db>>,
     },
+    /// The goal that an applied trait family stands for cannot be formed, as a
+    /// default fails for its subject. Carrying the interned error keeps the
+    /// diagnostic self-contained if a cycle fixpoint settles on this outcome.
+    UnformableGoal(FamilyGoalError<'db>),
 }
 
 impl<'db> WellFormedness<'db> {
@@ -980,9 +1156,12 @@ impl<'db> WellFormedness<'db> {
     }
 
     /// The diagnostic that reports an ill-formed use at `span`: an unsatisfied
-    /// bound, with the unsatisfied subgoal if `with_subgoal`.
+    /// bound, with the unsatisfied subgoal if `with_subgoal`, or the error of a
+    /// goal that cannot be formed, as a bound on the same trait reference
+    /// reports it.
     pub(crate) fn diag(
         self,
+        db: &'db dyn HirAnalysisDb,
         span: crate::span::DynLazySpan<'db>,
         with_subgoal: bool,
     ) -> Option<super::diagnostics::TyDiagCollection<'db>> {
@@ -997,6 +1176,10 @@ impl<'db> WellFormedness<'db> {
                 }
                 .into(),
             ),
+            WellFormedness::UnformableGoal(goal_error) => {
+                let trait_ = goal_error.applied(db).family_head(db)?.trait_(db);
+                super::ty_error::trait_arg_error_diag(db, trait_, goal_error.error(db), span)
+            }
         }
     }
 }
@@ -1004,17 +1187,25 @@ impl<'db> WellFormedness<'db> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 enum TraitInstWfMode {
     All,
+    AllStructural { explicit_args: usize },
     Requirements { explicit_args: usize },
     RequirementsWithoutSelf { explicit_args: usize },
 }
 
 impl TraitInstWfMode {
     fn with_self(self) -> bool {
-        matches!(self, Self::All | Self::Requirements { .. })
+        matches!(
+            self,
+            Self::All | Self::AllStructural { .. } | Self::Requirements { .. }
+        )
     }
 
     fn with_args(self) -> bool {
-        matches!(self, Self::All)
+        matches!(self, Self::All | Self::AllStructural { .. })
+    }
+
+    fn structural(self) -> bool {
+        matches!(self, Self::AllStructural { .. })
     }
 }
 
@@ -1142,7 +1333,7 @@ fn trait_inst_wf<'db>(
 ) -> WellFormedness<'db> {
     let self_ty = trait_inst.self_ty(db);
     let check_arg = |idx: usize, ty: TyId<'db>| match mode {
-        TraitInstWfMode::All => true,
+        TraitInstWfMode::All | TraitInstWfMode::AllStructural { .. } => true,
         TraitInstWfMode::Requirements { explicit_args } => {
             idx > explicit_args || ty.is_const_ty(db)
         }
@@ -1150,9 +1341,55 @@ fn trait_inst_wf<'db>(
             idx > 0 && (idx > explicit_args || ty.is_const_ty(db))
         }
     };
+    let explicit_args = match mode {
+        TraitInstWfMode::AllStructural { explicit_args }
+        | TraitInstWfMode::Requirements { explicit_args }
+        | TraitInstWfMode::RequirementsWithoutSelf { explicit_args } => Some(explicit_args),
+        _ => None,
+    };
+    let scope = solve_cx.normalization_scope_for_trait_inst(db, trait_inst);
+    let check_ty = |ty: TyId<'db>| {
+        if mode.structural() {
+            return check_ty_wf_structural(db, solve_cx, ty);
+        }
+        if !ty.has_projection(db) {
+            return check_ty_wf(db, solve_cx, ty);
+        }
+        check_written_type_wf(db, solve_cx, Some(ty), &[], scope, solve_cx.assumptions())
+    };
     for (idx, &ty) in trait_inst.args(db).iter().enumerate() {
         if check_arg(idx, ty) {
-            let wf = check_ty_wf(db, solve_cx, ty);
+            let defaulted = explicit_args.is_some_and(|explicit| idx > explicit);
+            let formed_types = if defaulted {
+                completed_default_formed_types(
+                    db,
+                    trait_inst.def(db).into(),
+                    idx - 1,
+                    trait_inst.args(db),
+                )
+            } else {
+                Vec::new()
+            };
+            let wf = if mode.structural()
+                && defaulted
+                && (ty.has_projection(db) || !formed_types.is_empty())
+            {
+                let types = std::iter::once(ty).chain(formed_types);
+                check_type_structures(db, solve_cx, scope, solve_cx.assumptions(), types)
+                    .err()
+                    .unwrap_or(WellFormedness::WellFormed)
+            } else if formed_types.is_empty() {
+                check_ty(ty)
+            } else {
+                check_written_type_wf(
+                    db,
+                    solve_cx,
+                    Some(ty),
+                    &formed_types,
+                    scope,
+                    solve_cx.assumptions(),
+                )
+            };
             if !wf.is_wf() {
                 return wf;
             }
@@ -1163,7 +1400,7 @@ fn trait_inst_wf<'db>(
         .values()
         .filter(|ty| mode.with_args() || ty.is_const_ty(db))
     {
-        let wf = check_ty_wf(db, solve_cx, ty);
+        let wf = check_ty(ty);
         if !wf.is_wf() {
             return wf;
         }
@@ -1171,19 +1408,32 @@ fn trait_inst_wf<'db>(
 
     let constraints =
         collect_constraints(db, trait_inst.def(db).into()).instantiate(db, trait_inst.args(db));
-    let assumptions = solve_cx.assumptions();
+    let goals: Vec<_> = constraints
+        .list(db)
+        .iter()
+        .copied()
+        .filter(|&goal| mode.with_self() || !mentions_ty(db, goal, self_ty))
+        .collect();
+    first_unsatisfied_requirement(db, solve_cx, scope, goals)
+}
 
-    // Normalize constraints after instantiation to resolve associated types
-    let normalized_constraints = {
-        let scope = solve_cx.normalization_scope_for_trait_inst(db, trait_inst);
-        let normalized_list: Vec<_> = constraints
-            .list(db)
-            .iter()
-            .filter(|&&goal| mode.with_self() || !mentions_ty(db, goal, self_ty))
-            .map(|&goal| goal.normalize(db, scope, assumptions))
-            .collect();
-        PredicateListId::new(db, normalized_list)
-    };
+/// Whether the instantiated requirements `goals` of a trait hold under the
+/// assumptions of `solve_cx`, their associated types normalized in `scope`:
+/// the first that does not makes the use ill-formed.
+fn first_unsatisfied_requirement<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    scope: ScopeId<'db>,
+    goals: Vec<TraitInstId<'db>>,
+) -> WellFormedness<'db> {
+    let assumptions = solve_cx.assumptions();
+    let normalized_constraints = PredicateListId::new(
+        db,
+        goals
+            .into_iter()
+            .map(|goal| goal.normalize(db, scope, assumptions))
+            .collect::<Vec<_>>(),
+    );
 
     for &goal in normalized_constraints.list(db) {
         let mut table = UnificationTable::new(db);
@@ -1198,15 +1448,115 @@ fn trait_inst_wf<'db>(
     WellFormedness::WellFormed
 }
 
+/// The well-formedness of a trait family head applied to `args`, the arguments
+/// of the application that `ty` is. The arguments are children and have been
+/// checked; this looks at the goal the family stands for.
+///
+/// The requirements of the trait that mention neither the subject nor a
+/// parameter not yet given hold or fail for every subject, so they are checked
+/// for the arguments given, whether or not the family has its subject yet. The
+/// goal of an applied family is not formed here: it is formed and checked where
+/// the family is written (`written_goal_wf`), once, and never from inside the
+/// check of a completed argument.
+///
+/// Not inlined: `check_ty_wf_structural` recurses once for every level of a
+/// nested type, and the locals of this path would otherwise add to its stack
+/// frame.
+#[inline(never)]
+fn family_wf<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    family: FamilyCon<'db>,
+    args: &[TyId<'db>],
+) -> WellFormedness<'db> {
+    let without_subject = &args[..args.len().min(family.subject_slot(db))];
+    unapplied_family_wf(db, solve_cx, family, without_subject)
+}
+
+/// The requirements of the trait of `family` that hold whatever is still to be
+/// given: `args` are the arguments given so far, the written ones and then the
+/// bindings, and what is not given yet, the rest of the written arguments, the
+/// ones left to defaults and the subject, is open.
+fn unapplied_family_wf<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    family: FamilyCon<'db>,
+    args: &[TyId<'db>],
+) -> WellFormedness<'db> {
+    let def = family.trait_(db);
+    let formals = def.params(db);
+    let written = usize::from(family.written(db));
+    let given = args.len().min(written);
+    let Some(rest) = formals.get(1 + given..) else {
+        return WellFormedness::WellFormed;
+    };
+    let open: Vec<_> = std::iter::once(formals[0])
+        .chain(rest.iter().copied())
+        .collect();
+    let actuals: Vec<_> = std::iter::once(formals[0])
+        .chain(args[..given].iter().copied())
+        .chain(rest.iter().copied())
+        .collect();
+    let owner = GenericParamOwner::Trait(def);
+    let goals: Vec<_> = collect_constraints(db, owner)
+        .instantiate_identity()
+        .list(db)
+        .iter()
+        .copied()
+        .filter(|&goal| {
+            !open
+                .iter()
+                .any(|&formal| requirement_mentions(db, goal, formal))
+        })
+        .map(|goal| {
+            Binder::bind(owner, PredicateListId::new(db, vec![goal]))
+                .instantiate(db, &actuals)
+                .list(db)[0]
+        })
+        .collect();
+    let bindings: common::indexmap::IndexMap<_, _> = family
+        .bindings(db)
+        .iter()
+        .copied()
+        .zip(args.get(written..).unwrap_or_default().iter().copied())
+        .collect();
+    let family_inst =
+        TraitInstId::new(db, def, actuals, bindings, crate::hir_def::ModeMarker::None);
+    let scope = solve_cx.normalization_scope_for_trait_inst(db, family_inst);
+    first_unsatisfied_requirement(db, solve_cx, scope, goals)
+}
+
 /// Whether `value` mentions `ty`, in a projection or constant as well.
 pub(crate) fn mentions_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     value: impl TyVisitable<'db>,
     ty: TyId<'db>,
 ) -> bool {
+    mentions(db, value, ty, true)
+}
+
+/// Whether the requirement `goal` of a trait mentions `ty`, the parameter of
+/// the trait. A braced constant in it is read through its own expression: it
+/// carries the substitution of the trait it is written in, which holds every
+/// parameter whether the expression names it or not.
+fn requirement_mentions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    goal: TraitInstId<'db>,
+    ty: TyId<'db>,
+) -> bool {
+    mentions(db, goal, ty, false)
+}
+
+fn mentions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    value: impl TyVisitable<'db>,
+    ty: TyId<'db>,
+    through_const_source: bool,
+) -> bool {
     struct Finder<'db> {
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
+        through_const_source: bool,
         found: bool,
     }
     impl<'db> TyVisitor<'db> for Finder<'db> {
@@ -1221,10 +1571,38 @@ pub(crate) fn mentions_ty<'db>(
                 walk_ty(self, ty);
             }
         }
+
+        fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+            match const_ty.data(self.db) {
+                ConstTyData::Computation { description, .. } if !self.through_const_source => {
+                    self.visit_ty(const_ty.ty(self.db));
+                    description.visit_with(self);
+                }
+                ConstTyData::UnEvaluated {
+                    body,
+                    ty,
+                    template_ty,
+                    capture: ConstCaptureEnv::Identity(domain),
+                    ..
+                } if !self.through_const_source => {
+                    self.visit_ty(const_ty.ty(self.db));
+                    if !self.found {
+                        self.found = domain.body_mentions_formal(
+                            self.db,
+                            *body,
+                            template_ty.or(*ty),
+                            self.ty,
+                        );
+                    }
+                }
+                _ => walk_const_ty(self, const_ty),
+            }
+        }
     }
     let mut finder = Finder {
         db,
         ty,
+        through_const_source,
         found: false,
     };
     value.visit_with(&mut finder);
@@ -2148,6 +2526,115 @@ fn probe<T: Picks>() {}
         assert!(matches!(
             solve.select_impl(&db, goal),
             Selection::Ambiguous(_)
+        ));
+    }
+
+    #[test]
+    fn family_goal_and_two_tier_wf_check_applied_and_unapplied_families() {
+        use super::{
+            FamilyCon, TraitArgError, TyBase, TyData, WellFormedness, check_ty_wf, family_goal,
+        };
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "family_wf_unit.fe".into(),
+            r#"
+trait Bar {}
+struct HasBar {}
+impl Bar for HasBar {}
+struct NoBar {}
+trait Foo<T: Bar = Self> {}
+trait NeedBar<T: Bar> {}
+trait K { const V: usize }
+trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+struct One {}
+impl K for One { const V: usize = 1 }
+struct Zero {}
+impl K for Zero { const V: usize = 0 }
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let solve = TraitSolveCx::new(&db, top_mod.scope());
+
+        let has_bar = named_struct_ty(&db, top_mod, "HasBar");
+        let no_bar = named_struct_ty(&db, top_mod, "NoBar");
+        let one = named_struct_ty(&db, top_mod, "One");
+        let zero = named_struct_ty(&db, top_mod, "Zero");
+
+        // `trait Foo` applied to `HasBar` completes `T = Self = HasBar` and is well formed;
+        // applied to `NoBar` fails `NoBar: Bar`.
+        let foo_head = TyId::new(
+            &db,
+            TyData::TyBase(TyBase::TraitFamily(FamilyCon::form(
+                &db,
+                named_trait(&db, top_mod, "Foo"),
+                0,
+                vec![],
+            ))),
+        );
+        assert!(family_goal(&db, foo_head).is_none());
+        let foo_ok = TyId::app(&db, foo_head, has_bar);
+        let goal_ok = family_goal(&db, foo_ok)
+            .as_ref()
+            .expect("applied family forms a goal")
+            .as_ref()
+            .expect("default completes cleanly");
+        assert_eq!(goal_ok.args(&db).as_slice(), &[has_bar, has_bar]);
+        assert!(check_ty_wf(&db, solve, foo_ok).is_wf());
+
+        let foo_bad = TyId::app(&db, foo_head, no_bar);
+        assert!(matches!(
+            check_ty_wf(&db, solve, foo_bad),
+            WellFormedness::IllFormed { .. }
+        ));
+
+        // Unapplied `trait NeedBar<NoBar>` fails structural WF even before any subject is given.
+        let need_head = TyId::new(
+            &db,
+            TyData::TyBase(TyBase::TraitFamily(FamilyCon::form(
+                &db,
+                named_trait(&db, top_mod, "NeedBar"),
+                1,
+                vec![],
+            ))),
+        );
+        assert!(check_ty_wf(&db, solve, TyId::app(&db, need_head, has_bar)).is_wf());
+        assert!(matches!(
+            check_ty_wf(&db, solve, TyId::app(&db, need_head, no_bar)),
+            WellFormedness::IllFormed { .. }
+        ));
+
+        // `trait DivZ` unapplied does not evaluate its default; applied to `One` is WF;
+        // applied to `Zero` yields `UnformableGoal` with `applied_default: true`.
+        let divz_head = TyId::new(
+            &db,
+            TyData::TyBase(TyBase::TraitFamily(FamilyCon::form(
+                &db,
+                named_trait(&db, top_mod, "DivZ"),
+                0,
+                vec![],
+            ))),
+        );
+        assert!(check_ty_wf(&db, solve, divz_head).is_wf());
+        assert!(check_ty_wf(&db, solve, TyId::app(&db, divz_head, one)).is_wf());
+        let divz_zero = check_ty_wf(&db, solve, TyId::app(&db, divz_head, zero));
+        assert!(matches!(
+            divz_zero,
+            WellFormedness::UnformableGoal(goal_error)
+                if matches!(
+                    goal_error.error(&db),
+                    TraitArgError::InvalidArg {
+                        applied_default: true,
+                        ..
+                    }
+                ) && matches!(
+                    family_goal(&db, goal_error.applied(&db)),
+                    Some(Err(TraitArgError::InvalidArg {
+                        applied_default: true,
+                        ..
+                    }))
+                )
         ));
     }
 }

@@ -1,0 +1,30 @@
+// One family type has two spellings, `{ K + 0 }` and `K`, because constants are
+// compared by their form, as the arguments of any type are. Master reports the
+// same internal error for the same shape written with a struct, `S<K, { K + 0 }>`
+// and `S<K, K>`.
+trait X<const N: usize, const M: usize> {}
+struct Fam<P: * -> Constraint> {}
+
+trait Assoc {
+    type Out
+}
+impl<const K: usize> Assoc for Fam<trait X<K, { K + 0 }>> {
+    type Out = u256
+}
+impl<const K: usize> Assoc for Fam<trait X<K, K>> {
+    type Out = bool
+}
+
+fn to_assoc<const K: usize>(_ x: u256) -> <Fam<trait X<K, { K + 0 }>> as Assoc>::Out {
+    x
+}
+fn from_assoc<const K: usize>(_ x: <Fam<trait X<K, K>> as Assoc>::Out) -> bool {
+    x
+}
+
+#[test]
+fn reinterpret_through_other_spelling() {
+    let a = to_assoc<1>(42)
+    let b: bool = from_assoc<1>(a)
+    assert(b)
+}

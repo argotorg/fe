@@ -1,0 +1,25 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_nonfeature_unchanged.fe
+---
+error[2-0003]: `Priv` is not visible
+   ┌─ trait_family_nonfeature_unchanged.fe:30:35
+   │
+22 │     struct Priv {}
+   │            ---- `Priv` is defined here
+   ·
+30 │ fn use_qual(_ x: <S as Tr<hidden::Priv>>::Out) {}
+   │                                   ^^^^ `Priv` is not visible
+
+error[3-0059]: `MyView` is a `#[view]` type
+   ┌─ trait_family_nonfeature_unchanged.fe:37:14
+   │
+37 │     const V: MyView
+   │              ^^^^^^ a `#[view]` type cannot be the type of a `const`
+
+error[3-0084]: an associated shape needs a mode here
+  ┌─ trait_family_nonfeature_unchanged.fe:7:20
+  │
+7 │     fn f<T: Driver<Step = u256>>()
+  │                    ^^^^ write `<ref>` or `<mut>` after it, as in `D::Step<ref>`; only a `mut?` item's own signature names one without

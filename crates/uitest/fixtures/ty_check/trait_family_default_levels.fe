@@ -1,0 +1,32 @@
+// The goal of an applied family is checked once, where the family is written.
+// The family that a completed default writes is not completed in turn, so a
+// default that fails only there is not reported: `Inner`'s default divides by
+// zero for `Z`, and `Mid` and `Outer` only write it in a default.
+trait K {
+    const V: usize
+}
+trait Inner<const N: usize = { 1 / Self::V }>: K {}
+trait Mid<A = App<trait Inner, Self>> {}
+trait Outer<A = App<trait Mid, Self>> {}
+struct Z {}
+impl K for Z {
+    const V: usize = 0
+}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+
+type Level1 = App<trait Inner, Z>
+type Level2 = App<trait Mid, Z>
+type Level3 = App<trait Outer, Z>
+
+// What a completed default writes is checked where it is formed, whether or not
+// the family it names has its subject yet: the requirement `NoBar: Bar` does not
+// depend on the subject.
+trait Bar {}
+struct NoBar {}
+trait Bad<T: Bar> {}
+trait OuterUnapplied<A = Fam<trait Bad<NoBar>>> {}
+trait OuterApplied<A = App<trait Bad<NoBar>, u8>> {}
+struct Fam<P: * -> Constraint> {}
+type FromUnapplied = App<trait OuterUnapplied, u8>
+type FromApplied = App<trait OuterApplied, u8>

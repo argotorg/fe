@@ -1,0 +1,15 @@
+// A binding the trait does not declare is reported at the binding, a missing
+// argument at the trait path, and a binding written twice at the second one.
+trait HasItem { type Item }
+trait NoDef<A> {}
+struct Fam<P: * -> Constraint> {}
+fn a(_ x: Fam<trait HasItem<Item = u8, Item = u16>>) {}
+fn b(_ x: Fam<trait HasItem<NoSuch = u8>>) {}
+fn c(_ x: Fam<trait NoDef>) {}
+fn d<T: HasItem<Item = u8, Item = u16>>() {}
+trait Driver {
+    shape Step
+}
+fn e(_ x: Fam<trait Driver<Step = u8>>) {}
+fn g(_ x: Fam<trait HasItem<Item<ref> = u8>>) {}
+type InAlias = Fam<trait Driver<Step = u8>>

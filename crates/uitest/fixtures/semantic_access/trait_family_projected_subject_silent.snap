@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/trait_family_projected_subject_silent.fe
+---
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_projected_subject_silent.fe:19:16
+   │
+ 4 │ trait T<const N: usize = { 1 / Self::V }>: K {}
+   │                            ----------- cannot divide by zero
+   ·
+19 │ type BadOnly = App<trait T, <S as Get>::Out>
+   │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ in a default this reference applies

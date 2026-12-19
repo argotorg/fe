@@ -1,0 +1,69 @@
+// Where the trait a family names is checked. Signatures, bounds, bodies,
+// `where` subjects, and effect keys match an ordinary written type. An
+// applied family is checked like the bound `subject: Trait<..>` wherever a
+// written type is checked: signatures, bodies, constants, call arguments,
+// generic defaults, and effect keys. Both `uses` and keyed `with` check the
+// visibility of a trait named in a family.
+mod hidden {
+    trait Secret {}
+}
+struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+trait D<P: * -> Constraint> {}
+trait Marker {}
+
+fn closure_param() {
+    let _f = |_x: Fam<trait hidden::Secret>| {}
+}
+fn let_annotation() {
+    let _x: Fam<trait hidden::Secret> = Fam {}
+}
+fn with_type() {
+    let x: Fam<trait Marker> = Fam {}
+    with (Fam<trait hidden::Secret> = x) {}
+}
+fn where_subject() where Fam<trait hidden::Secret>: Marker {}
+fn where_bound_argument<T>() where T: D<trait hidden::Secret> {}
+const fn probe<P: * -> Constraint>() -> bool { true }
+fn where_const() where { probe<trait hidden::Secret>() } {}
+contract Provider uses (e: Fam<trait hidden::Secret>) {
+    init() {}
+}
+fn function_uses_key() uses (e: Fam<trait hidden::Secret>) {}
+struct Holder {}
+trait Row {
+    uses E
+    fn run() uses E
+}
+impl Row for Holder {
+    uses E = (
+        a: Fam<trait hidden::Secret>,
+    )
+    fn run() uses E {}
+}
+fn parameter(_ x: Fam<trait hidden::Secret>) {}
+
+// An applied family whose default fails for its subject.
+trait K {
+    const V: usize
+}
+trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+struct Z {}
+impl K for Z {
+    const V: usize = 0
+}
+fn applied_let() {
+    let _x: App<trait DivZ, Z> = Req {}
+}
+fn applied_closure() {
+    let _f = |_x: App<trait DivZ, Z>| {}
+}
+const APPLIED_CONST: App<trait DivZ, Z> = Req {}
+fn accept<T>() {}
+fn applied_call_argument() {
+    accept<App<trait DivZ, Z>>()
+}
+struct AppliedDefault<T = App<trait DivZ, Z>> {}
+fn applied_uses_key() uses (x: App<trait DivZ, Z>) {}
+fn applied_parameter(_ x: App<trait DivZ, Z>) {}
