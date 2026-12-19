@@ -1725,6 +1725,10 @@ impl<'a> IngotHandler<'a> {
     }
 
     fn revalidate_workspace_builtin_entries(&mut self, workspace_root: &Url) {
+        let ws_manifest_text = self
+            .manifest_from_db_or_disk(workspace_root)
+            .ok()
+            .map(|(text, _)| text);
         for reserved in ["core", "std"] {
             let name = SmolStr::new(reserved);
             let Some(existing_url) =
@@ -1742,9 +1746,24 @@ impl<'a> IngotHandler<'a> {
             let still_valid = if moved_elsewhere {
                 false
             } else {
-                match self.config_from_db_or_disk(&existing_url) {
-                    Ok(Config::Ingot(existing_config)) => {
+                match self.manifest_from_db_or_disk(&existing_url) {
+                    Ok((ingot_text, Config::Ingot(existing_config))) => {
+                        let snapshot_valid = self.loaded_ingots.contains(&existing_url)
+                            || (self
+                                .db
+                                .dependency_graph()
+                                .contains_url(self.db, &existing_url)
+                                && self
+                                    .db
+                                    .dependency_graph()
+                                    .resolved_manifest_snapshot_matches(
+                                        self.db,
+                                        &existing_url,
+                                        &ingot_text,
+                                        ws_manifest_text.as_deref(),
+                                    ));
                         existing_config.metadata.name.as_ref() == Some(&name)
+                            && snapshot_valid
                             && self.is_unique_workspace_builtin_member(
                                 workspace_root,
                                 &existing_url,
@@ -1759,6 +1778,9 @@ impl<'a> IngotHandler<'a> {
                 self.db
                     .dependency_graph()
                     .unregister_workspace_builtin_name(self.db, workspace_root, &name);
+                self.db
+                    .dependency_graph()
+                    .clear_resolved_manifest_snapshot(self.db, &existing_url);
             }
         }
     }
@@ -2061,6 +2083,14 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                 match &origin {
                     IngotOrigin::Local => {
                         if config_probe.kind_hint() == Some(ConfigKind::Workspace) {
+                            self.db
+                                .dependency_graph()
+                                .clear_workspace_members(self.db, &ingot_url);
+                            self.db.dependency_graph().reconcile_workspace_member_roots(
+                                self.db,
+                                &ingot_url,
+                                &HashSet::new(),
+                            );
                             self.report_error(IngotInitDiagnostics::WorkspaceConfigParseError {
                                 workspace_url: ingot_url.clone(),
                                 error,

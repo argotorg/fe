@@ -484,7 +484,8 @@ unrelated sibling's `allow_unsafe = true`. Only the embedded `core` and `std`
 and a checked workspace's unique registered `core` or `std` member may call
 non-`const` foreign functions without `unsafe` (`extern { const fn }`
 declarations are not currently treated as unsafe to call); a package that names
-itself `core` or `std` in its manifest is judged like any other dependency.
+itself `core` or `std` in its manifest is judged like any other dependency,
+unless registered as above.
 
 ```fe
 unsafe impl<K: StorageKey + Copy, V> StateIndex for StorageMap<K, V> {

@@ -148,12 +148,15 @@ impl UntrustedUnsafeUse<'_> {
     fn dependency_name(&self, db: &dyn SpannedHirAnalysisDb, target: &Url) -> String {
         let graph = db.dependency_graph();
         let root = self.root.base(db);
-        if let Some((alias, _)) = graph
+        let mut direct_aliases: Vec<String> = graph
             .direct_dependencies(db, root)
             .into_iter()
-            .find(|(_, dependency)| dependency == target)
-        {
-            return alias.to_string();
+            .filter(|(_, dependency)| dependency == target)
+            .map(|(alias, _)| alias.to_string())
+            .collect();
+        direct_aliases.sort();
+        if let Some(alias) = direct_aliases.into_iter().next() {
+            return alias;
         }
         let reachable = graph.reachable_ingots_for(db, root);
         let mut granting_aliases = Vec::new();

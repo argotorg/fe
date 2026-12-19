@@ -455,6 +455,10 @@ impl DependencyGraph {
                 .map(|record| record.url.clone());
             if let Some(url) = matches.next()
                 && matches.next().is_none()
+                && self
+                    .workspace_root_by_member(db)
+                    .get(&url)
+                    .is_none_or(|owner| owner == workspace_root)
             {
                 self.register_workspace_builtin_member(
                     db,
@@ -791,14 +795,21 @@ impl DependencyGraph {
         };
         let members = self.workspace_root_by_member(db);
         let workspace = |url: &Url| members.get(url).unwrap_or(url).clone();
-        self.root_ingots(db)
+        let roots = self.root_ingots(db);
+        if roots
             .iter()
             .any(|root| root == url || workspace(root) == workspace(url))
-            || self
-                .graph(db)
-                .edges_directed(idx, Incoming)
-                .next()
-                .is_none()
+        {
+            return true;
+        }
+        if !roots.is_empty() && members.contains_key(url) {
+            return false;
+        }
+        self.graph(db)
+            .edges_directed(idx, Incoming)
+            .next()
+            .is_none()
+            && self.implicit_builtin_dependents(db, url).is_empty()
     }
 
     /// The ingots that depend on `url`, each with whether it declares the
@@ -1579,6 +1590,14 @@ mod tests {
         assert_eq!(
             graph.implicit_builtin_dependents(&db, &dep_std.url),
             vec![dep_lib.url.clone()]
+        );
+        assert!(
+            !graph.is_trust_root(&db, &dep_std.url),
+            "dependency workspace implicit builtin must not be promoted to a trust root"
+        );
+        assert!(
+            !graph.is_trust_root(&db, &dep_lib.url),
+            "dependency workspace member must not be promoted to a trust root"
         );
 
         // Marking `dep_ws` as a checked root preserves identical reachability

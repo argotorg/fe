@@ -2967,3 +2967,84 @@ fn implicit_std_missing_src_dir_is_not_published_or_cached() {
         Some(WorkspaceHarness::builtin_std_url())
     );
 }
+
+#[test]
+fn direct_core_reinit_revokes_non_default_std_authority_when_std_manifest_changes() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/core", "ingots/std"],
+        Some(&["ingots/core"]),
+    );
+    let core = h.write_ingot("ws/ingots/core", "core", "");
+    let std = h.write_ingot("ws/ingots/std", "std", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &std));
+    assert!(is_authorized_builtin_library(
+        &db,
+        std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+
+    // Modify non-default `std`'s manifest on disk while keeping name/version
+    // valid, then reinitialize only `core`. Stale builtin authority and
+    // snapshot for `std` must be revoked.
+    h.write_manifest(
+        "ws/ingots/std",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing = { path = \"../does_not_exist\" }\n",
+    );
+    assert!(!init_ingot(&mut db, &core));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert!(!is_authorized_builtin_library(
+        &db,
+        std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+}
+
+#[test]
+fn workspace_config_parse_error_clears_stale_membership_and_same_workspace_trust() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace("ws", "ws", &["ingots/app", "ingots/sib"], None);
+    let app = h.write_ingot("ws/ingots/app", "app", "sib = { path = \"../sib\" }");
+    let sib = h.write_ingot("ws/ingots/sib", "sib", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &sib),
+        Some(ws.clone())
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&sib)
+    );
+
+    // Corrupt `ws/fe.toml` so `config_probe` still hints `Workspace` while
+    // `Config::parse` fails (both `[workspace]` and `[ingot]` headers).
+    let broken_ws_toml = "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\", \"ingots/sib\"]\n\n[ingot]\nname = \"bad\"\n";
+    h.update_manifest(&mut db, "ws", broken_ws_toml);
+    assert!(init_workspace(&mut db, &ws));
+
+    assert!(
+        db.dependency_graph()
+            .workspace_member_records(&db, &ws)
+            .is_empty()
+    );
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &sib),
+        None
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&sib)
+    );
+}

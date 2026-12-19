@@ -415,9 +415,26 @@ fn dependency_workspace_implicit_std_matches_between_cold_and_warm_db() {
         );
     }
 
-    // Builtin authority (e.g. non-const extern exemption) remains strictly gated
-    // on `is_checked_workspace`: unauthorized on cold DB, authorized when `dep_ws`
-    // itself is checked on warm DB.
+    // Builtin authority (e.g. non-const extern exemption) and trust-root
+    // status remain gated on checked roots: unauthorized and not a trust root
+    // on cold DB, authorized and a trust root when `dep_ws` itself is checked
+    // on warm DB.
+    assert!(
+        !cold_db
+            .dependency_graph()
+            .is_trust_root(&cold_db, &dep_std_url)
+    );
+    assert!(
+        !cold_db
+            .dependency_graph()
+            .is_trust_root(&cold_db, &dep_lib_url)
+    );
+    assert!(
+        warm_db
+            .dependency_graph()
+            .is_trust_root(&warm_db, &dep_std_url)
+    );
+
     let cold_dep_std = cold_db
         .workspace()
         .containing_ingot(&cold_db, dep_std_url.clone())
