@@ -1955,6 +1955,9 @@ fn spin(_ n: u256) -> u256 {
 const HEAVY: u256 = spin(30000)
 const TWICE: u256 = HEAVY + spin(30000)
 const THRICE: u256 = HEAVY + HEAVY + HEAVY
+const HEAVY_A: u256 = spin(30000)
+const HEAVY_B: u256 = spin(30000)
+const BOTH_HEAVY: u256 = HEAVY_A + HEAVY_B + spin(30000)
 "#,
     );
     let (top_mod, _) = db.top_mod(file);
@@ -1964,6 +1967,7 @@ const THRICE: u256 = HEAVY + HEAVY + HEAVY
         ("HEAVY", 30_000usize),
         ("TWICE", 60_000),
         ("THRICE", 90_000),
+        ("BOTH_HEAVY", 90_000),
     ] {
         let const_def = top_mod
             .all_items(&db)

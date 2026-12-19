@@ -2165,6 +2165,24 @@ pub(crate) fn first_non_trivial_drop_diag<'db>(
         NDropTarget::Value(value) => body.values[value.index()].ty,
     };
     let owner = instance.key(db).owner(db);
+    let fallback_origin = match statement.origin {
+        SemOrigin::Synthetic => match target {
+            NDropTarget::Place(place) => match place.origin {
+                SemOrigin::Synthetic => match place.base {
+                    NPlaceBase::Root(root) => body.roots[root.index()].origin,
+                    _ => SemOrigin::Body(owner),
+                },
+                origin => origin,
+            },
+            NDropTarget::Value(value) => body.values[value.index()].origin,
+        },
+        origin => origin,
+    };
+    let origin = if matches!(fallback_origin, SemOrigin::Synthetic) {
+        SemOrigin::Body(owner)
+    } else {
+        fallback_origin
+    };
     Some(SemanticDiagnosticId::new(
         db,
         SemanticDiagnostic::new(
@@ -2174,9 +2192,10 @@ pub(crate) fn first_non_trivial_drop_diag<'db>(
                 "destroying `{}` may run a `Drop` implementation, which compile-time code cannot",
                 ty.pretty_print(db)
             ),
-            SemanticDiagnosticSpan::Origin {
+            SemanticDiagnosticSpan::OriginWithTemplateFallback {
                 owner,
-                origin: statement.origin,
+                template_owner: body.template_owner,
+                origin,
             },
         ),
     ))
