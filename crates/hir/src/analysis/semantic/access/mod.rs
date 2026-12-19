@@ -469,28 +469,37 @@ fn collect_semantic_access_with_blocked<'db>(
             let root = entry
                 .then(|| root_semantic_instance_key(db, owner).ok())
                 .flatten();
-            iter::once(identity_semantic_instance_key(db, owner)).chain(root)
-        })
-        .map(|key| {
-            (
-                SemanticInstance::new(db, key),
-                None::<SemanticDiagnosticSpan>,
-            )
+            iter::once(identity_semantic_instance_key(db, owner))
+                .chain(root)
+                .map(move |key| {
+                    (
+                        SemanticInstance::new(db, key),
+                        None::<SemanticDiagnosticSpan>,
+                        entry,
+                    )
+                })
         })
         .collect();
     // Warnings are reported once, for the module's own bodies.
-    let own: FxHashSet<_> = pending.iter().map(|(instance, _)| *instance).collect();
+    let own: FxHashSet<_> = pending.iter().map(|(instance, _, _)| *instance).collect();
     let trust = UnsafeTrust::for_root(db, top_mod);
     let mut seen = FxHashSet::default();
+    let mut seen_runtime = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
-    while let Some((instance, call)) = pending.pop_front() {
-        if !seen.insert(instance) {
+    while let Some((instance, call, is_runtime)) = pending.pop_front() {
+        let first_visit = seen.insert(instance);
+        let first_runtime_visit = is_runtime && seen_runtime.insert(instance);
+        if !first_visit && !first_runtime_visit {
             continue;
         }
         let owner = instance.key(db).owner(db);
-        if let (Some(trust), Some(call)) = (&trust, &call)
+        if first_runtime_visit {
+            emit_runtime_compile_time_only_diags(db, instance, &mut diags);
+        }
+        if first_visit
+            && let (Some(trust), Some(call)) = (&trust, &call)
             && let Some(site) = trust.untrusted_site(db, owner)
             && seen_untrusted.insert((owner.scope().ingot(db), call.clone()))
         {
@@ -503,7 +512,7 @@ fn collect_semantic_access_with_blocked<'db>(
         }
         match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { warnings, .. } => {
-                if own.contains(&instance) {
+                if first_visit && own.contains(&instance) {
                     diags.extend(
                         warnings
                             .iter()
@@ -548,14 +557,18 @@ fn collect_semantic_access_with_blocked<'db>(
                     }
                 };
                 pending.extend(
-                    callees
-                        .into_iter()
-                        .map(|(key, call)| (SemanticInstance::new(db, key), Some(call))),
+                    callees.into_iter().map(|(key, call)| {
+                        (SemanticInstance::new(db, key), Some(call), is_runtime)
+                    }),
                 );
             }
-            SemanticAccessCheckResult::Blocked(body) => blocked.push(body.clone()),
+            SemanticAccessCheckResult::Blocked(body) => {
+                if first_visit {
+                    blocked.push(body.clone());
+                }
+            }
             SemanticAccessCheckResult::Err(diag) => {
-                if seen_diags.insert(*diag) {
+                if first_visit && seen_diags.insert(*diag) {
                     diags.push(Box::new(*diag));
                 }
             }
@@ -1019,6 +1032,70 @@ fn collect_runtime_const_eval_failures<'db>(
         }
     }
     diags
+}
+
+fn emit_runtime_compile_time_only_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    diags: &mut Vec<Box<dyn DiagnosticVoucher + 'db>>,
+) {
+    use crate::analysis::semantic::normalized::NRootKind;
+    use crate::analysis::ty::diagnostics::TyLowerDiag;
+    use crate::analysis::ty::ty_check::LocalBinding;
+    use crate::analysis::ty::ty_def::TyId;
+    use crate::span::DynLazySpan;
+
+    let owner = instance.key(db).owner(db);
+    let Some(body) = owner.body(db) else {
+        return;
+    };
+    let Ok(artifacts) = normalize_semantic_body(db, instance) else {
+        return;
+    };
+    let sbody = &artifacts.body;
+    let mut reported_bindings = FxHashSet::default();
+    let mut reported_fallback = false;
+    let mut check_ty =
+        |ty: TyId<'db>, binding: Option<LocalBinding<'db>>, origin: SemOrigin<'db>| {
+            if !ty.contains_compile_time_only(db) {
+                return;
+            }
+            let span: DynLazySpan<'db> = match binding {
+                Some(b @ LocalBinding::Local { pat, .. }) => {
+                    if !reported_bindings.insert(b) {
+                        return;
+                    }
+                    pat.span(body).into()
+                }
+                _ => {
+                    if reported_fallback {
+                        return;
+                    }
+                    reported_fallback = true;
+                    match origin {
+                        SemOrigin::Expr(expr) => expr.span(body).into(),
+                        SemOrigin::Pat(pat) => pat.span(body).into(),
+                        SemOrigin::Stmt(stmt) => stmt.span(body).into(),
+                        _ => body.span().into(),
+                    }
+                }
+            };
+            diags.push(Box::new(TyLowerDiag::CompileTimeOnlyType {
+                span,
+                ty,
+                position: "a runtime value",
+            }));
+        };
+    for root in &sbody.roots {
+        let binding = match root.kind {
+            NRootKind::LocalSlot { binding } => binding,
+            _ => None,
+        };
+        check_ty(root.ty, binding, root.origin);
+    }
+    for value in &sbody.values {
+        check_ty(value.ty, value.source, value.origin);
+    }
 }
 
 /// A contract's bodies: its `init` and each recv arm.

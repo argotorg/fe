@@ -1,0 +1,81 @@
+struct Leaf<T> {
+    pub value: T,
+}
+
+// B.1 #1 (probes p18, p19): neutral type call argument must not be dropped when ignored.
+fn positive(_ t: Type, _ n: usize) -> Type {
+    assert!(n > 0)
+    t
+}
+
+fn ignore(_ t: Type) -> Type {
+    u256
+}
+
+type Pos<const N: usize> = positive(u64, N)
+
+fn generic<const N: usize>(_ x: own ignore(Pos<N>)) -> u256 {
+    x
+}
+
+fn generic_id<const N: usize>(_ x: own ignore(Pos<N>)) -> ignore(Pos<N>) {
+    x
+}
+
+fn use_generic() -> u256 {
+    let _ = generic<0>(7)
+    generic_id<0>(7)
+}
+
+fn concrete(_ x: own ignore(Pos<0>)) -> u256 {
+    x
+}
+
+// B.1 #3 / Q1 (probe p2): Type is stratified and not a value of type Type.
+fn type_of_types() -> Type {
+    Type
+}
+
+fn ty_arg(_ t: Type) -> Type {
+    Leaf<t>
+}
+
+type T1 = ty_arg(Type)
+
+// B.1 #2 (probe p3): runtime-reachable function with Type local refused in fe check.
+fn id<T>(_ x: own T) -> T {
+    x
+}
+
+fn runtime_holds_type() -> u256 {
+    let t: Type = u256
+    let _u = id(t)
+    7
+}
+
+msg M {
+    #[selector = 0x01000001]
+    Check -> u256,
+}
+
+pub contract C {
+    recv M {
+        Check -> u256 {
+            runtime_holds_type()
+        }
+    }
+}
+
+// B.5 / Q5 (probe p12 negative): unequal concrete sizes still rejected.
+fn needs_eq<const N: usize, const M: usize>(_ x: own [u8; N], _ y: own [u8; M]) -> u256
+where
+    N == M,
+{
+    1
+}
+
+fn call_bad() -> u256 {
+    let a: [u8; 2] = [0; 2]
+    let b: [u8; 3] = [0; 3]
+    needs_eq(a, b)
+}

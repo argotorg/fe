@@ -1123,20 +1123,40 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         value: SemConstId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
-        if let SemConstValue::Type(ty) = value.value(self.db)
-            && ty.has_invalid(self.db)
-        {
-            if matches!(
-                ty.invalid_cause(self.db),
-                Some(
-                    crate::analysis::ty::ty_def::InvalidCause::AliasCycle(_)
+        if let SemConstValue::Type(ty) = value.value(self.db) {
+            if ty.has_invalid(self.db) {
+                match ty.invalid_cause(self.db) {
+                    Some(
+                        crate::analysis::ty::ty_def::InvalidCause::AliasCycle(_)
                         | crate::analysis::ty::ty_def::InvalidCause::TypeLoweringCycle
-                        | crate::analysis::ty::ty_def::InvalidCause::ConstEvalRecursiveConst { .. }
-                )
-            ) {
-                return Err(CtfeError::RecursiveConst { origin }.into());
+                        | crate::analysis::ty::ty_def::InvalidCause::ConstEvalRecursiveConst {
+                            ..
+                        },
+                    ) => {
+                        return Err(CtfeError::RecursiveConst { origin }.into());
+                    }
+                    Some(crate::analysis::ty::ty_def::InvalidCause::ConstEvalAssertionFailed {
+                        message,
+                        ..
+                    }) => {
+                        return Err(CtfeError::AssertionFailed {
+                            origin,
+                            message: message.clone(),
+                        }
+                        .into());
+                    }
+                    _ => {
+                        return Err(CtfeError::InvalidBody { origin }.into());
+                    }
+                }
             }
-            return Err(CtfeError::InvalidBody { origin }.into());
+            if ty.contains_type_eval(self.db) {
+                return Err(EvalStop::Blocked(BlockedInfo::new(
+                    ConstDemandKind::Value,
+                    ConstDependency::Type(*ty),
+                    origin,
+                )));
+            }
         }
         if sem_const_dependency(self.db, value).is_some() {
             let term = ConstTyId::new(self.db, ConstTyData::Description(value));

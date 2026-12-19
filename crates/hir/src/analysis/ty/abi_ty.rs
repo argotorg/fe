@@ -238,14 +238,12 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
             PrimTy::I128 => Ok(AbiTypeDesc::simple("int128")),
             PrimTy::I256 | PrimTy::Isize => Ok(AbiTypeDesc::simple("int256")),
             PrimTy::String | PrimTy::Array | PrimTy::Tuple(_) => unreachable!(),
-            PrimTy::Type
-            | PrimTy::Ptr(_)
-            | PrimTy::View
-            | PrimTy::BorrowMut
-            | PrimTy::BorrowRef => Err(AbiTypeError::unsupported(format!(
-                "unsupported ABI type `{}`",
-                ty.pretty_print(db)
-            ))),
+            PrimTy::Ptr(_) | PrimTy::View | PrimTy::BorrowMut | PrimTy::BorrowRef => {
+                Err(AbiTypeError::unsupported(format!(
+                    "unsupported ABI type `{}`",
+                    ty.pretty_print(db)
+                )))
+            }
         },
         TyData::TyBase(TyBase::Adt(adt)) => {
             let adt_ref = adt.adt_ref(db);

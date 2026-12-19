@@ -1,0 +1,81 @@
+struct Leaf<T> {
+    pub value: T,
+}
+
+struct Node<L, R> {
+    pub left: L,
+    pub right: R,
+}
+
+fn tree(_ t: Type, _ n: usize) -> Type {
+    if n == 0 {
+        Leaf<t>
+    } else {
+        let sub = tree(t, n - 1)
+        Node<sub, sub>
+    }
+}
+
+// Q3 (probe p4): two textually identical inline conditional types at different sites.
+fn same_if<const B: bool>(_ x: own if B { u256 } else { u64 }) -> if B { u256 } else { u64 } {
+    x
+}
+
+// Probe p4: nested congruence under size equality.
+fn nested_eq<T, const N: usize, const M: usize>(_ x: own Leaf<tree(T, N)>) -> Leaf<tree(T, M)>
+where
+    N == M,
+{
+    x
+}
+
+// B.1 #4 (probe p10b): inference independent of parameter order.
+fn tree_first<T, const N: usize>(_ a: own tree(T, N), _ b: [u8; N]) -> u256 {
+    1
+}
+
+fn len_first<T, const N: usize>(_ b: [u8; N], _ a: own tree(T, N)) -> u256 {
+    1
+}
+
+fn use_len_first() -> u256 {
+    let z: [u8; 0] = []
+    let v: u256 = 1
+    len_first(z, Leaf { value: v })
+}
+
+fn use_tree_first() -> u256 {
+    let z: [u8; 0] = []
+    let v: u256 = 1
+    tree_first(Leaf { value: v }, z)
+}
+
+// B.5 / Q5 (probes p11, p12): uniform size-equality quotient across all constant positions.
+type Pick<const N: usize> = if N == 0 { u256 } else { u64 }
+
+fn pick_eq<const N: usize, const M: usize>(_ x: own Pick<N>) -> Pick<M>
+where
+    N == M,
+{
+    x
+}
+
+fn arr_eq<const N: usize, const M: usize>(_ x: own [u8; N]) -> [u8; M]
+where
+    N == M,
+{
+    x
+}
+
+fn needs_eq<const N: usize, const M: usize>(_ x: own [u8; N], _ y: own [u8; M]) -> u256
+where
+    N == M,
+{
+    1
+}
+
+fn call_ok() -> u256 {
+    let a: [u8; 2] = [0; 2]
+    let b: [u8; 2] = [0; 2]
+    needs_eq(a, b)
+}
