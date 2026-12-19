@@ -509,7 +509,7 @@ pub fn mentions_mode<'db>(db: &'db dyn HirAnalysisDb, ty: HirTyId<'db>) -> bool 
                 })
             })
         }),
-        TypeKind::Never | TypeKind::TraitFamily(_) => false,
+        TypeKind::Never | TypeKind::TraitFamily(_) | TypeKind::Expr(..) => false,
     }
 }
 

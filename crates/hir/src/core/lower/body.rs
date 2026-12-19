@@ -63,6 +63,37 @@ impl<'db> Body<'db> {
         ctxt.build(None, expr, BodyKind::Anonymous)
     }
 
+    /// A body for a call expression written in type position (`Tree(u256, 3)`).
+    pub(super) fn lower_call_type(
+        f_ctxt: &mut FileLowerCtxt<'db>,
+        call_ty: &ast::CallType,
+    ) -> Self {
+        let id = f_ctxt.joined_id(TrackedItemVariant::NamelessBody);
+        let mut ctxt = BodyCtxt::new(f_ctxt, id);
+        let callee_path = call_ty
+            .callee()
+            .and_then(|callee| callee.path())
+            .map(|path| PathId::lower_ast(ctxt.f_ctxt, path));
+        let callee_origin = call_ty.callee().map_or_else(
+            || HirOrigin::Expanded(SyntaxNodePtr::new(call_ty.syntax())),
+            |callee| HirOrigin::Expanded(SyntaxNodePtr::new(callee.syntax())),
+        );
+        let callee = ctxt.push_expr(Expr::Path(callee_path.into()), callee_origin);
+        let args = call_ty
+            .args()
+            .map(|args| {
+                args.into_iter()
+                    .map(|arg| crate::core::hir_def::CallArg::lower_ast(&mut ctxt, arg))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let expr = ctxt.push_expr(
+            Expr::Call(callee, args),
+            HirOrigin::Expanded(SyntaxNodePtr::new(call_ty.syntax())),
+        );
+        ctxt.build(None, expr, BodyKind::Anonymous)
+    }
+
     /// A body that binds `params`, if it has any.
     pub(super) fn lower_ast_with_variant(
         f_ctxt: &mut FileLowerCtxt<'db>,

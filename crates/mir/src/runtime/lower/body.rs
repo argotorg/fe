@@ -381,7 +381,8 @@ fn expr_requires_runtime_eval_when_erased(expr: &NExpr<'_>) -> bool {
         | NExpr::GetEnumTag { .. }
         | NExpr::IsEnumVariant { .. }
         | NExpr::CodeRegionOffset { .. }
-        | NExpr::CodeRegionLen { .. } => false,
+        | NExpr::CodeRegionLen { .. }
+        | NExpr::ConstructType { .. } => false,
     }
 }
 
@@ -1009,7 +1010,8 @@ impl<'db> RmirEmitter<'db> {
                 | NExpr::IsEnumVariant { .. }
                 | NExpr::Call { .. }
                 | NExpr::CodeRegionOffset { .. }
-                | NExpr::CodeRegionLen { .. } => false,
+                | NExpr::CodeRegionLen { .. }
+                | NExpr::ConstructType { .. } => false,
             };
             if self.value_class(temp) == Some(&slot_class)
                 && !stored_by_normalized_root
@@ -1373,6 +1375,9 @@ impl<'db> RmirEmitter<'db> {
                         expr: RExpr::Use(value),
                     },
                 );
+            }
+            NExpr::ConstructType { .. } => {
+                unreachable!("compile-time type construction cannot reach runtime MIR lowering")
             }
         }
     }
@@ -5092,7 +5097,8 @@ impl<'db> RmirEmitter<'db> {
             | NExpr::IsEnumVariant { .. }
             | NExpr::Call { .. }
             | NExpr::CodeRegionOffset { .. }
-            | NExpr::CodeRegionLen { .. } => false,
+            | NExpr::CodeRegionLen { .. }
+            | NExpr::ConstructType { .. } => false,
         }
     }
 

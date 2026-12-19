@@ -1456,6 +1456,9 @@ fn expression_const_bodies<'db>(
 
     let mut found: Vec<(Body<'db>, TyId<'db>)> = Vec::new();
     for (expr, data) in body.exprs(db).iter() {
+        if typed.type_construct_lowering(expr).is_some() {
+            continue;
+        }
         let entries = match data.borrowed().to_opt() {
             Some(Expr::ArrayRep(_, len)) => {
                 len.to_opt().zip(array_length_ty(db)).into_iter().collect()

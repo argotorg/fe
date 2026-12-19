@@ -51,7 +51,7 @@ impl<'db> TypeId<'db> {
                     })
                 })
             }),
-            TypeKind::Never | TypeKind::TraitFamily(_) => false,
+            TypeKind::Never | TypeKind::TraitFamily(_) | TypeKind::Expr(..) => false,
         }
     }
 
@@ -113,6 +113,7 @@ impl<'db> TypeId<'db> {
                 format!("[{elem_ty}; {len_str}]")
             }
             TypeKind::Never => "!".into(),
+            TypeKind::Expr(..) => "<type expr>".into(),
             TypeKind::TraitFamily(reference) => reference.to_opt().map_or_else(
                 || "<missing>".into(),
                 |reference| format!("trait {}", reference.pretty_print(db)),
@@ -150,6 +151,10 @@ pub enum TypeKind<'db> {
     Tuple(TupleTypeId<'db>),
     /// The first `TypeId` is the element type, the second `Body` is the length.
     Array(Partial<TypeId<'db>>, Partial<Body<'db>>),
+    /// A compile-time expression producing a `Type` value, with optional
+    /// trailing generic arguments (e.g., `Tree(u256, 3)`, `if BIG { u256 } else { u64 }`,
+    /// or `rpow(Pair, 2)<u32>`).
+    Expr(Partial<Body<'db>>, super::GenericArgListId<'db>),
     Never,
 }
 

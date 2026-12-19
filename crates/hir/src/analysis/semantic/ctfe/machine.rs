@@ -1123,6 +1123,21 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         value: SemConstId<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, CtfeValue<'db>> {
+        if let SemConstValue::Type(ty) = value.value(self.db)
+            && ty.has_invalid(self.db)
+        {
+            if matches!(
+                ty.invalid_cause(self.db),
+                Some(
+                    crate::analysis::ty::ty_def::InvalidCause::AliasCycle(_)
+                        | crate::analysis::ty::ty_def::InvalidCause::TypeLoweringCycle
+                        | crate::analysis::ty::ty_def::InvalidCause::ConstEvalRecursiveConst { .. }
+                )
+            ) {
+                return Err(CtfeError::RecursiveConst { origin }.into());
+            }
+            return Err(CtfeError::InvalidBody { origin }.into());
+        }
         if sem_const_dependency(self.db, value).is_some() {
             let term = ConstTyId::new(self.db, ConstTyData::Description(value));
             let value = self.force_term(term, ConstDemandKind::Value, origin)?;
@@ -1848,6 +1863,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             SExpr::AggregateMake { fields, .. } => {
                 let fields = self.eval_value_args(frame_idx, &fields, origin)?;
                 Ok(self.make_aggregate_value(result_ty, fields))
+            }
+            SExpr::ConstructType { op, args } => {
+                let args = self.eval_value_args(frame_idx, &args, origin)?;
+                Ok(self.eval_construct_type(op, args, origin)?)
             }
             SExpr::ArrayRepeat { ty, value } => {
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, value, origin)? else {
@@ -3197,6 +3216,103 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let value = execute_scalar_cast(self.db, result_ty, value.materialize(self.db))
             .map_err(|fault| primitive_error(origin, fault))?;
         self.load_sem_const(value, origin)
+    }
+
+    fn eval_construct_type(
+        &self,
+        op: crate::analysis::semantic::TypeConstructOp<'db>,
+        args: Vec<CtfeConstValue<'db>>,
+        origin: SemOrigin<'db>,
+    ) -> Result<CtfeValue<'db>, CtfeError<'db>> {
+        use crate::analysis::semantic::TypeConstructOp;
+        use crate::analysis::ty::ty_def::{PrimTy, TyBase, TyData};
+
+        let ty = match op {
+            TypeConstructOp::Apply { base } => {
+                let mut acc = base;
+                for arg in args {
+                    let arg_ty = match arg.kind {
+                        CtfeConstKind::Type(ty) => ty,
+                        _ => {
+                            let sem_const = arg.materialize(self.db);
+                            let verified =
+                                VerifiedConstValueId::from_complete_execution(self.db, sem_const)
+                                    .map_err(|message| CtfeError::InvalidOperation {
+                                    origin,
+                                    message: message.into(),
+                                })?;
+                            let const_ty = ConstTyId::new(self.db, ConstTyData::Value(verified));
+                            TyId::const_ty(self.db, const_ty)
+                        }
+                    };
+                    acc = TyId::app(self.db, acc, arg_ty);
+                    if acc.has_invalid(self.db) {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "invalid compile-time type application".into(),
+                        });
+                    }
+                }
+                acc
+            }
+            TypeConstructOp::Tuple => {
+                let mut elem_tys = Vec::with_capacity(args.len());
+                for arg in args {
+                    let CtfeConstKind::Type(ty) = arg.kind else {
+                        return Err(CtfeError::InvalidOperation {
+                            origin,
+                            message: "tuple type construction expects `Type` operands".into(),
+                        });
+                    };
+                    elem_tys.push(ty);
+                }
+                TyId::tuple_with_elems(self.db, &elem_tys)
+            }
+            TypeConstructOp::Array => {
+                if args.len() != 2 {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "array type construction expects element type and length".into(),
+                    });
+                }
+                let CtfeConstKind::Type(elem_ty) = args[0].kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "array type construction expects a `Type` element".into(),
+                    });
+                };
+                let CtfeConstKind::Int { value: ref len, .. } = args[1].kind else {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "array type construction expects an integer length".into(),
+                    });
+                };
+                let len_bigint = len.to_bigint();
+                if len_bigint.sign() == Sign::Minus {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "array type length cannot be negative".into(),
+                    });
+                }
+                let len_const = ConstTyId::integer(self.db, TyId::usize(self.db), len_bigint);
+                let array_base = TyId::new(self.db, TyData::TyBase(TyBase::Prim(PrimTy::Array)));
+                let array_ty = TyId::app(
+                    self.db,
+                    TyId::app(self.db, array_base, elem_ty),
+                    TyId::const_ty(self.db, len_const),
+                );
+                if array_ty.has_invalid(self.db) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "invalid compile-time array type".into(),
+                    });
+                }
+                array_ty
+            }
+        };
+        Ok(CtfeValue::Value(CtfeConstValue {
+            kind: CtfeConstKind::Type(ty),
+        }))
     }
 
     fn make_aggregate_value(

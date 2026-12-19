@@ -280,7 +280,8 @@ impl<'db> RuntimeSemanticBody<'db> {
             | NExpr::GetEnumTag { .. }
             | NExpr::IsEnumVariant { .. }
             | NExpr::CodeRegionOffset { .. }
-            | NExpr::CodeRegionLen { .. } => {}
+            | NExpr::CodeRegionLen { .. }
+            | NExpr::ConstructType { .. } => {}
         }
     }
 

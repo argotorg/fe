@@ -1708,6 +1708,7 @@ fn typed_body_for_bodyless_func<'db>(
         covered_providers: FxHashSet::default(),
         const_refs: SecondaryMap::new(),
         value_path_refs: SecondaryMap::new(),
+        type_construct_lowerings: BTreeMap::new(),
         semantic_expr_lowering: BTreeMap::new(),
         record_init_lowering: SecondaryMap::new(),
         closure_infos: SecondaryMap::new(),
@@ -5234,6 +5235,7 @@ mod typed_body_tables {
         pub(super) covered_providers: FxHashSet<ExprId>,
         pub(super) const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
         pub(super) value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
+        pub(super) type_construct_lowerings: BTreeMap<ExprId, TypeConstructLowering<'db>>,
         pub(super) semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
         pub(super) record_init_lowering: SecondaryMap<ExprId, Option<RecordInitLowering<'db>>>,
         pub(super) closure_infos: SecondaryMap<ExprId, Option<ClosureInfo<'db>>>,
@@ -5389,7 +5391,27 @@ fn call_like_expr_args(expr: &Expr<'_>, value_call: bool) -> Option<Vec<ExprId>>
 pub enum ValuePathRef<'db> {
     UnitVariant(ResolvedVariant<'db>),
     TypeConst(TyId<'db>),
+    /// A static compile-time `Type` value (e.g., `u256`, `Leaf<u256>`, `T`).
+    TypeValue(TyId<'db>),
     FunctionItem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
+pub enum TypeConstructArg<'db> {
+    Static(TyId<'db>),
+    Local(LocalBinding<'db>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+pub enum TypeConstructLowering<'db> {
+    Apply {
+        base: TyId<'db>,
+        args: Vec<TypeConstructArg<'db>>,
+    },
+    Tuple,
+    Array {
+        len: TypeConstructArg<'db>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
@@ -5494,8 +5516,63 @@ impl<'db> TyVisitable<'db> for ValuePathRef<'db> {
     {
         match self {
             Self::UnitVariant(variant) => variant.ty.visit_with(visitor),
-            Self::TypeConst(ty) => ty.visit_with(visitor),
+            Self::TypeConst(ty) | Self::TypeValue(ty) => ty.visit_with(visitor),
             Self::FunctionItem => {}
+        }
+    }
+}
+
+impl<'db> TyVisitable<'db> for TypeConstructLowering<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
+    {
+        match self {
+            Self::Apply { base, args } => {
+                base.visit_with(visitor);
+                for arg in args {
+                    if let TypeConstructArg::Static(ty) = arg {
+                        ty.visit_with(visitor);
+                    }
+                }
+            }
+            Self::Tuple => {}
+            Self::Array { len } => {
+                if let TypeConstructArg::Static(ty) = len {
+                    ty.visit_with(visitor);
+                }
+            }
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for TypeConstructLowering<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: crate::analysis::ty::fold::TyFolder<'db>,
+    {
+        match self {
+            Self::Apply { base, args } => Self::Apply {
+                base: base.fold_with(db, folder),
+                args: args
+                    .into_iter()
+                    .map(|arg| match arg {
+                        TypeConstructArg::Static(ty) => {
+                            TypeConstructArg::Static(ty.fold_with(db, folder))
+                        }
+                        TypeConstructArg::Local(binding) => TypeConstructArg::Local(binding),
+                    })
+                    .collect(),
+            },
+            Self::Tuple => Self::Tuple,
+            Self::Array { len } => Self::Array {
+                len: match len {
+                    TypeConstructArg::Static(ty) => {
+                        TypeConstructArg::Static(ty.fold_with(db, folder))
+                    }
+                    TypeConstructArg::Local(binding) => TypeConstructArg::Local(binding),
+                },
+            },
         }
     }
 }
@@ -5518,6 +5595,7 @@ impl<'db> TyFoldable<'db> for ValuePathRef<'db> {
             // Folding it here would retain only the actual value and erase
             // which formal const parameter the expression referenced.
             Self::TypeConst(ty) => Self::TypeConst(ty),
+            Self::TypeValue(ty) => Self::TypeValue(ty.fold_with(db, folder)),
             Self::FunctionItem => Self::FunctionItem,
         }
     }
@@ -5633,6 +5711,9 @@ impl<'db> TypedBody<'db> {
         for value_path in self.tables.value_path_refs.values().flatten() {
             value_path.visit_with(visitor);
         }
+        for lowering in self.tables.type_construct_lowerings.values() {
+            lowering.visit_with(visitor);
+        }
         for lowering in self.tables.semantic_expr_lowering.values() {
             lowering.visit_with(visitor);
         }
@@ -5700,6 +5781,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
             .values_mut()
             .flatten()
             .for_each(|path| *path = (*path).fold_with(db, folder));
+        this.type_construct_lowerings
+            .values_mut()
+            .for_each(|lowering| *lowering = lowering.clone().fold_with(db, folder));
         this.semantic_expr_lowering
             .values_mut()
             .for_each(|lowering| *lowering = lowering.clone().fold_with(db, folder));
@@ -6184,6 +6268,10 @@ impl<'db> TypedBody<'db> {
 
     pub fn value_path_ref(&self, expr: ExprId) -> Option<ValuePathRef<'db>> {
         self.tables.value_path_refs[expr]
+    }
+
+    pub fn type_construct_lowering(&self, expr: ExprId) -> Option<&TypeConstructLowering<'db>> {
+        self.tables.type_construct_lowerings.get(&expr)
     }
 
     pub fn expr_code_region_ref(
@@ -7792,6 +7880,7 @@ impl<'db> TypedBody<'db> {
             covered_providers: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
+            type_construct_lowerings: BTreeMap::new(),
             semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
             closure_infos: SecondaryMap::new(),

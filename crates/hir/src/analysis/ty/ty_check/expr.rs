@@ -562,7 +562,7 @@ impl<'db> TyChecker<'db> {
                 ExprProp::invalid(self.db)
             }
             Expr::MethodCall(..) => self.check_method_call(expr, expr_data),
-            Expr::Path(..) => self.check_path(expr, expr_data),
+            Expr::Path(..) => self.check_path(expr, expr_data, expected),
             Expr::RecordInit(..) => self.check_record_init(expr, expr_data, expected),
             Expr::Field(..) => self.check_field(expr, expr_data),
             Expr::Tuple(..) => self.check_tuple(expr, expr_data, expected),
@@ -4713,7 +4713,201 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn check_path(&mut self, expr: ExprId, expr_data: &Expr<'db>) -> ExprProp<'db> {
+    fn try_check_dynamic_type_app(
+        &mut self,
+        expr: ExprId,
+        path: PathId<'db>,
+        expected: TyId<'db>,
+        path_span: crate::span::path::LazyPathSpan<'db>,
+        path_expr_span: crate::span::expr::LazyPathExprSpan<'db>,
+        lowering_cx: &LoweringContext<'db>,
+    ) -> Option<ExprProp<'db>> {
+        use super::{TypeConstructArg, TypeConstructLowering};
+        use crate::hir_def::{GenericArg, GenericArgListId, PathKind};
+
+        let generic_args = path.generic_args(self.db);
+        if generic_args.data(self.db).is_empty() {
+            return None;
+        }
+        let expected_type_kind = expected
+            .fold_with(self.db, &mut self.table)
+            .is_type_val(self.db);
+        let has_local_arg = generic_args.data(self.db).iter().any(|arg| match arg {
+            GenericArg::Type(ty_arg) => ty_arg
+                .ty
+                .to_opt()
+                .and_then(|ty| ty.as_path(self.db))
+                .filter(|p| p.is_bare_ident(self.db))
+                .and_then(|p| p.as_ident(self.db))
+                .is_some_and(|ident| self.env.visible_binding(ident).is_some()),
+            GenericArg::Const(const_arg) => const_arg
+                .value
+                .to_opt()
+                .and_then(|body| {
+                    let expr_id = body.expr(self.db);
+                    match body.exprs(self.db).get(expr_id)?.clone().to_opt()? {
+                        Expr::Path(Partial::Present(p)) if p.is_bare_ident(self.db) => {
+                            p.as_ident(self.db)
+                        }
+                        _ => None,
+                    }
+                })
+                .is_some_and(|ident| self.env.visible_binding(ident).is_some()),
+            _ => false,
+        });
+        if expected_type_kind.is_none() && !has_local_arg {
+            return None;
+        }
+
+        let head_path = PathId::new(
+            self.db,
+            PathKind::Ident {
+                ident: path.ident(self.db),
+                generic_args: GenericArgListId::none(self.db),
+            },
+            path.parent(self.db),
+        );
+        let head_res = self
+            .resolve_path(
+                head_path,
+                false,
+                path_span,
+                path_expr_span.clone().into(),
+                BodyPathSite::Expr(self.body(), expr),
+                lowering_cx,
+            )
+            .ok()?;
+        let (PathRes::Ty(head_ty) | PathRes::TyAlias(_, head_ty, _)) = head_res else {
+            return None;
+        };
+        let head_ty = head_ty.base_ty(self.db);
+        if head_ty.const_ty_ty(self.db).is_some() || head_ty.applicable_ty(self.db).is_none() {
+            return None;
+        }
+
+        let mut args = Vec::with_capacity(generic_args.data(self.db).len());
+        let mut any_local = false;
+        let mut probe_ty = head_ty;
+        for arg in generic_args.data(self.db) {
+            let expected_const_ty = probe_ty
+                .applicable_ty(self.db)
+                .and_then(|applicable| applicable.const_ty);
+            match arg {
+                GenericArg::Type(ty_arg) => {
+                    if let Some(ident) = ty_arg
+                        .ty
+                        .to_opt()
+                        .and_then(|ty| ty.as_path(self.db))
+                        .filter(|p| p.is_bare_ident(self.db))
+                        .and_then(|p| p.as_ident(self.db))
+                        && let Some(binding) = self.env.visible_binding(ident)
+                    {
+                        let binding_ty = self
+                            .env
+                            .lookup_binding_ty(&binding)
+                            .fold_with(self.db, &mut self.table);
+                        let expected_arg_ty =
+                            expected_const_ty.unwrap_or_else(|| TyId::type_ty(self.db));
+                        let _ = self.unify_ty(
+                            (expr, ExprProp::new(binding_ty, false)),
+                            binding_ty,
+                            expected_arg_ty,
+                        );
+                        if expected_const_ty.is_none() {
+                            probe_ty = TyId::app(self.db, probe_ty, TyId::unit(self.db));
+                        } else {
+                            probe_ty = TyId::app(
+                                self.db,
+                                probe_ty,
+                                TyId::const_ty(
+                                    self.db,
+                                    ConstTyId::integer(self.db, expected_arg_ty, BigInt::from(0)),
+                                ),
+                            );
+                        }
+                        args.push(TypeConstructArg::Local(binding));
+                        any_local = true;
+                        continue;
+                    }
+                    let lowered = ty_arg.ty.to_opt().map_or_else(
+                        || TyId::invalid(self.db, InvalidCause::ParseError),
+                        |hir_ty| {
+                            crate::analysis::ty::ty_lower::lower_hir_ty(
+                                self.db,
+                                hir_ty,
+                                self.env.scope(),
+                                self.env.assumptions(),
+                            )
+                        },
+                    );
+                    probe_ty = TyId::app(self.db, probe_ty, lowered);
+                    args.push(TypeConstructArg::Static(lowered));
+                }
+                GenericArg::Const(const_arg) => {
+                    if let Some(ident) = const_arg.value.to_opt().and_then(|body| {
+                        let expr_id = body.expr(self.db);
+                        match body.exprs(self.db).get(expr_id)?.clone().to_opt()? {
+                            Expr::Path(Partial::Present(p)) if p.is_bare_ident(self.db) => {
+                                p.as_ident(self.db)
+                            }
+                            _ => None,
+                        }
+                    }) && let Some(binding) = self.env.visible_binding(ident)
+                    {
+                        let binding_ty = self
+                            .env
+                            .lookup_binding_ty(&binding)
+                            .fold_with(self.db, &mut self.table);
+                        if let Some(expected_const_ty) = expected_const_ty {
+                            let _ = self.unify_ty(
+                                (expr, ExprProp::new(binding_ty, false)),
+                                binding_ty,
+                                expected_const_ty,
+                            );
+                            probe_ty = TyId::app(
+                                self.db,
+                                probe_ty,
+                                TyId::const_ty(
+                                    self.db,
+                                    ConstTyId::integer(self.db, expected_const_ty, BigInt::from(0)),
+                                ),
+                            );
+                        }
+                        args.push(TypeConstructArg::Local(binding));
+                        any_local = true;
+                        continue;
+                    }
+                    let const_ty = const_arg.value.to_opt().map_or_else(
+                        || ConstTyId::invalid(self.db, InvalidCause::ParseError),
+                        |body| ConstTyId::from_body(self.db, body, expected_const_ty, None),
+                    );
+                    let lowered = TyId::const_ty(self.db, const_ty);
+                    probe_ty = TyId::app(self.db, probe_ty, lowered);
+                    args.push(TypeConstructArg::Static(lowered));
+                }
+                _ => return None,
+            }
+        }
+
+        if !any_local {
+            return None;
+        }
+        self.env.register_type_construct_lowering(
+            expr,
+            TypeConstructLowering::Apply {
+                base: head_ty,
+                args,
+            },
+        );
+        Some(ExprProp::new(TyId::type_ty(self.db), true))
+    }
+
+    fn check_path(
+        &mut self,
+        expr: ExprId,
+        expr_data: &Expr<'db>,
+        expected: TyId<'db>,
+    ) -> ExprProp<'db> {
         let Expr::Path(path) = expr_data else {
             unreachable!()
         };
@@ -4737,6 +4931,18 @@ impl<'db> TyChecker<'db> {
         let generic_args = path.generic_args(self.db);
         let generic_args_span = path_span.clone().segment(idx).generic_args();
         let lowering_cx = self.operand_lowering_context();
+        if !is_call_callee
+            && let Some(prop) = self.try_check_dynamic_type_app(
+                expr,
+                path,
+                expected,
+                path_span.clone(),
+                path_expr_span.clone(),
+                &lowering_cx,
+            )
+        {
+            return prop;
+        }
         let unify_generic_args = |tc: &mut Self, callable: &mut Callable<'db>| {
             callable.unify_generic_args(tc, expr, generic_args, generic_args_span.clone())
         };
@@ -4880,6 +5086,15 @@ impl<'db> TyChecker<'db> {
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::TypeConst(ty));
                         ExprProp::new(self.table.instantiate_to_term(const_ty_ty), true)
+                    } else if !is_call_callee
+                        && let Some(expected_kind) = expected
+                            .fold_with(self.db, &mut self.table)
+                            .is_type_val(self.db)
+                        && ty.kind(self.db).does_match(&expected_kind)
+                    {
+                        self.env
+                            .register_value_path_ref(expr, ValuePathRef::TypeValue(ty));
+                        ExprProp::new(TyId::type_ty(self.db), true)
                     } else if matches!(reso, PathRes::Ty(_))
                         && let Some(ctor_ty) = ty.tuple_struct_ctor_ty(self.db)
                     {
@@ -5462,13 +5677,27 @@ impl<'db> TyChecker<'db> {
 
     fn check_tuple(
         &mut self,
-        _expr: ExprId,
+        expr: ExprId,
         expr_data: &Expr<'db>,
         expected: TyId<'db>,
     ) -> ExprProp<'db> {
         let Expr::Tuple(elems) = expr_data else {
             unreachable!()
         };
+
+        if expected
+            .fold_with(self.db, &mut self.table)
+            .is_type_val(self.db)
+            .is_some()
+        {
+            let type_ty = TyId::type_ty(self.db);
+            for elem in elems {
+                self.check_expr(*elem, type_ty);
+            }
+            self.env
+                .register_type_construct_lowering(expr, super::TypeConstructLowering::Tuple);
+            return ExprProp::new(type_ty, true);
+        }
 
         let elem_tys = match expected.decompose_ty_app(self.db) {
             (base, args) if base.is_tuple(self.db) && args.len() == elems.len() => args.to_vec(),
@@ -5515,6 +5744,53 @@ impl<'db> TyChecker<'db> {
         let Expr::ArrayRep(elem, len) = expr_data else {
             unreachable!()
         };
+
+        if expected
+            .fold_with(self.db, &mut self.table)
+            .is_type_val(self.db)
+            .is_some()
+        {
+            let type_ty = TyId::type_ty(self.db);
+            self.check_expr(*elem, type_ty);
+            let usize_ty = TyId::usize(self.db);
+            let len_arg = if let Some(len_body) = len.to_opt() {
+                if let Some(ident) = {
+                    let expr_id = len_body.expr(self.db);
+                    match len_body
+                        .exprs(self.db)
+                        .get(expr_id)
+                        .and_then(|e| e.clone().to_opt())
+                    {
+                        Some(Expr::Path(Partial::Present(p))) if p.is_bare_ident(self.db) => {
+                            p.as_ident(self.db)
+                        }
+                        _ => None,
+                    }
+                } && let Some(binding) = self.env.visible_binding(ident)
+                {
+                    let binding_ty = self
+                        .env
+                        .lookup_binding_ty(&binding)
+                        .fold_with(self.db, &mut self.table);
+                    let _ = self.unify_ty(
+                        (expr, ExprProp::new(binding_ty, false)),
+                        binding_ty,
+                        usize_ty,
+                    );
+                    super::TypeConstructArg::Local(binding)
+                } else {
+                    let len_ty = ConstTyId::from_body(self.db, len_body, Some(usize_ty), None);
+                    super::TypeConstructArg::Static(TyId::const_ty(self.db, len_ty))
+                }
+            } else {
+                super::TypeConstructArg::Static(TyId::invalid(self.db, InvalidCause::ParseError))
+            };
+            self.env.register_type_construct_lowering(
+                expr,
+                super::TypeConstructLowering::Array { len: len_arg },
+            );
+            return ExprProp::new(type_ty, true);
+        }
 
         let mut expected_elem_ty = match expected.decompose_ty_app(self.db) {
             (base, args) if base.is_array(self.db) => args[0],

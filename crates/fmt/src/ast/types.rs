@@ -982,10 +982,38 @@ impl ToDoc for ast::Type {
             TypeKind::Mode(mode) => mode.to_doc(ctx),
             TypeKind::Ptr(ptr) => ptr.to_doc(ctx),
             TypeKind::Path(path) => path.to_doc(ctx),
+            TypeKind::Call(call) => call.to_doc(ctx),
+            TypeKind::Expr(expr) => expr.to_doc(ctx),
             TypeKind::TraitFamily(family) => family.to_doc(ctx),
             TypeKind::Tuple(tuple) => tuple.to_doc(ctx),
             TypeKind::Array(array) => array.to_doc(ctx),
             TypeKind::Never(never) => never.to_doc(ctx),
+        }
+    }
+}
+
+impl ToDoc for ast::CallType {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        let alloc = &ctx.alloc;
+        let mut doc = match self.callee() {
+            Some(callee) => callee.to_doc(ctx),
+            None => alloc.nil(),
+        };
+        if let Some(args) = self.args() {
+            doc = doc.append(args.to_doc(ctx));
+        }
+        if let Some(generic_args) = self.generic_args() {
+            doc = doc.append(generic_args.to_doc(ctx));
+        }
+        doc
+    }
+}
+
+impl ToDoc for ast::ExprType {
+    fn to_doc<'a>(&self, ctx: &'a RewriteContext<'a>) -> Doc<'a> {
+        match self.expr() {
+            Some(expr) => expr.to_doc(ctx),
+            None => ctx.alloc.nil(),
         }
     }
 }
