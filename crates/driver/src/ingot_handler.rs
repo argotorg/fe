@@ -213,6 +213,10 @@ impl<'a> IngotHandler<'a> {
                     return true;
                 }
                 !failed_builtins.contains(&record.url)
+                    && self
+                        .db
+                        .dependency_graph()
+                        .contains_url(self.db, &record.url)
                     && matches!(self.config_at_url(&record.url), Ok(Config::Ingot(_)))
             });
             self.db
@@ -937,6 +941,7 @@ impl<'a> IngotHandler<'a> {
                     .dependency_graph()
                     .register_expected_member_metadata(
                         self.db,
+                        &resource.ingot_url,
                         &member.url,
                         name.clone(),
                         version.clone(),

@@ -29,7 +29,7 @@ pub struct DependencyGraph {
     /// builtin dependency does not add it to a workspace's selected targets.
     workspace_builtin_members: HashMap<(Url, SmolStr), Url>,
     workspace_root_by_member: HashMap<Url, Url>,
-    expected_member_metadata: HashMap<Url, (SmolStr, Version)>,
+    expected_member_metadata: HashMap<Url, (Url, SmolStr, Version)>,
     forced_dependency_arithmetic: HashMap<Url, ArithmeticMode>,
     /// The ingots and workspaces a build was asked for, not reached as
     /// dependencies.
@@ -400,20 +400,27 @@ impl DependencyGraph {
             })
             .map(|(member_url, _)| member_url.clone())
             .collect();
-        if removed.is_empty() {
-            return;
+        if !removed.is_empty() {
+            for member_url in &removed {
+                roots.remove(member_url);
+            }
+            self.set_workspace_root_by_member(db).to(roots);
         }
-        for member_url in &removed {
-            roots.remove(member_url);
-        }
-        self.set_workspace_root_by_member(db).to(roots);
 
-        let mut expected = self.expected_member_metadata(db).clone();
-        let mut expected_changed = false;
-        for member_url in &removed {
-            expected_changed |= expected.remove(member_url).is_some();
-        }
-        if expected_changed {
+        let current_expected = self.expected_member_metadata(db);
+        let expected_to_remove: Vec<Url> = current_expected
+            .iter()
+            .filter(|&(member_url, (owner_ws, _, _))| {
+                removed.contains(member_url)
+                    || (owner_ws == workspace_root && !retained_member_urls.contains(member_url))
+            })
+            .map(|(member_url, _)| member_url.clone())
+            .collect();
+        if !expected_to_remove.is_empty() {
+            let mut expected = current_expected.clone();
+            for member_url in expected_to_remove {
+                expected.remove(&member_url);
+            }
             self.set_expected_member_metadata(db).to(expected);
         }
     }
@@ -494,12 +501,13 @@ impl DependencyGraph {
     pub fn register_expected_member_metadata(
         &self,
         db: &mut dyn InputDb,
+        workspace_root: &Url,
         url: &Url,
         name: SmolStr,
         version: Version,
     ) {
         let mut map = self.expected_member_metadata(db).clone();
-        map.insert(url.clone(), (name, version));
+        map.insert(url.clone(), (workspace_root.clone(), name, version));
         self.set_expected_member_metadata(db).to(map);
     }
 
@@ -508,7 +516,9 @@ impl DependencyGraph {
         db: &dyn InputDb,
         url: &Url,
     ) -> Option<(SmolStr, Version)> {
-        self.expected_member_metadata(db).get(url).cloned()
+        self.expected_member_metadata(db)
+            .get(url)
+            .map(|(_, name, version)| (name.clone(), version.clone()))
     }
 
     pub fn clear_expected_member_metadata(&self, db: &mut dyn InputDb, url: &Url) {
@@ -526,21 +536,28 @@ impl DependencyGraph {
         workspace_root: &Url,
         expected_by_member: &HashMap<Url, (SmolStr, Version)>,
     ) {
-        let roots = self.workspace_root_by_member(db);
         let current = self.expected_member_metadata(db);
-        let to_remove: Vec<Url> = roots
+        let to_remove: Vec<Url> = current
             .iter()
-            .filter(|&(member_url, ws)| {
-                ws == workspace_root
-                    && !expected_by_member.contains_key(member_url)
-                    && current.contains_key(member_url)
+            .filter(|&(member_url, (owner_ws, _, _))| {
+                owner_ws == workspace_root && !expected_by_member.contains_key(member_url)
             })
             .map(|(member_url, _)| member_url.clone())
             .collect();
-        let to_upsert: Vec<(Url, (SmolStr, Version))> = expected_by_member
+        let to_upsert: Vec<(Url, (Url, SmolStr, Version))> = expected_by_member
             .iter()
-            .filter(|&(member_url, desired)| current.get(member_url) != Some(desired))
-            .map(|(member_url, desired)| (member_url.clone(), desired.clone()))
+            .filter(|&(member_url, (name, version))| {
+                !matches!(
+                    current.get(member_url),
+                    Some((ws, n, v)) if ws == workspace_root && n == name && v == version
+                )
+            })
+            .map(|(member_url, (name, version))| {
+                (
+                    member_url.clone(),
+                    (workspace_root.clone(), name.clone(), version.clone()),
+                )
+            })
             .collect();
         if to_remove.is_empty() && to_upsert.is_empty() {
             return;
@@ -678,21 +695,6 @@ impl DependencyGraph {
         idx: Option<NodeIndex>,
         authorized_only: bool,
     ) -> Vec<Url> {
-        self.implicit_builtin_targets_with_aliases(db, graph, members, url, idx, authorized_only)
-            .into_iter()
-            .map(|(_, target_url)| target_url)
-            .collect()
-    }
-
-    fn implicit_builtin_targets_with_aliases(
-        &self,
-        db: &dyn InputDb,
-        graph: &DiGraph<Url, EdgeWeight>,
-        members: &HashMap<Url, Url>,
-        url: &Url,
-        idx: Option<NodeIndex>,
-        authorized_only: bool,
-    ) -> Vec<(DependencyAlias, Url)> {
         let Some(node_ws) = members.get(url) else {
             return Vec::new();
         };
@@ -718,7 +720,7 @@ impl DependencyGraph {
             && let Some(core_url) =
                 self.selected_workspace_builtin(db, node_ws, "core", authorized_only)
         {
-            targets.push((SmolStr::new_inline("core"), core_url));
+            targets.push(core_url);
         }
         if !is_core
             && !is_std
@@ -726,7 +728,7 @@ impl DependencyGraph {
             && let Some(std_url) =
                 self.selected_workspace_builtin(db, node_ws, "std", authorized_only)
         {
-            targets.push((SmolStr::new_inline("std"), std_url));
+            targets.push(std_url);
         }
         targets
     }
@@ -987,34 +989,113 @@ impl DependencyGraph {
         let original_graph = self.graph(db);
         let graph_node_map = self.node_map(db);
         let members = self.workspace_root_by_member(db);
-        let mut graph = original_graph.clone();
+        let ws_members = self.workspace_members(db);
+        let ws_builtins = self.workspace_builtin_members(db);
 
-        for node_idx in original_graph.node_indices() {
-            let url = &original_graph[node_idx];
-            if self.is_workspace_root(db, url) {
+        struct WorkspaceBuiltins {
+            core: Option<NodeIndex>,
+            std: Option<NodeIndex>,
+            auth_core: Option<NodeIndex>,
+            auth_std: Option<NodeIndex>,
+        }
+
+        let mut builtins_by_workspace: HashMap<&Url, WorkspaceBuiltins> = HashMap::new();
+        for (ws_root, selected_records) in ws_members {
+            let selected_idx = |name: &str| {
+                selected_records
+                    .iter()
+                    .find(|record| record.name.as_str() == name)
+                    .and_then(|record| graph_node_map.get(&record.url).copied())
+            };
+            let core_idx = selected_idx("core");
+            let std_idx = selected_idx("std");
+            if core_idx.is_none() && std_idx.is_none() {
                 continue;
             }
-            for (alias, target_url) in self.implicit_builtin_targets_with_aliases(
-                db,
-                original_graph,
-                members,
-                url,
-                Some(node_idx),
-                false,
-            ) {
-                if let Some(&target_idx) = graph_node_map.get(&target_url)
-                    && graph.find_edge(node_idx, target_idx).is_none()
+            let auth_core_idx = ws_builtins
+                .get(&(ws_root.clone(), SmolStr::new_inline("core")))
+                .and_then(|url| graph_node_map.get(url).copied());
+            let auth_std_idx = ws_builtins
+                .get(&(ws_root.clone(), SmolStr::new_inline("std")))
+                .and_then(|url| graph_node_map.get(url).copied());
+            builtins_by_workspace.insert(
+                ws_root,
+                WorkspaceBuiltins {
+                    core: core_idx,
+                    std: std_idx,
+                    auth_core: auth_core_idx,
+                    auth_std: auth_std_idx,
+                },
+            );
+        }
+
+        let augmented;
+        let graph: &DiGraph<Url, EdgeWeight> = if builtins_by_workspace.is_empty() {
+            original_graph
+        } else {
+            let mut workspace_roots: HashSet<&Url> = ws_members.keys().collect();
+            workspace_roots.extend(members.values());
+            let mut tmp = original_graph.clone();
+            for node_idx in original_graph.node_indices() {
+                let url = &original_graph[node_idx];
+                if workspace_roots.contains(url) {
+                    continue;
+                }
+                let Some(node_ws) = members.get(url) else {
+                    continue;
+                };
+                let Some(&WorkspaceBuiltins {
+                    core: core_idx,
+                    std: std_idx,
+                    auth_core: auth_core_idx,
+                    auth_std: auth_std_idx,
+                }) = builtins_by_workspace.get(node_ws)
+                else {
+                    continue;
+                };
+                let is_core = core_idx == Some(node_idx) || auth_core_idx == Some(node_idx);
+                let is_std = std_idx == Some(node_idx) || auth_std_idx == Some(node_idx);
+                let (mut has_explicit_core, mut has_explicit_std) = (false, false);
+                for edge in original_graph.edges(node_idx) {
+                    let alias = edge.weight().0.as_str();
+                    if alias == "core" {
+                        has_explicit_core = true;
+                    } else if alias == "std" {
+                        has_explicit_std = true;
+                    }
+                    if has_explicit_core && has_explicit_std {
+                        break;
+                    }
+                }
+                if !is_core
+                    && !has_explicit_core
+                    && let Some(target_idx) = core_idx
+                    && tmp.find_edge(node_idx, target_idx).is_none()
                 {
-                    graph.add_edge(
+                    tmp.add_edge(
                         node_idx,
                         target_idx,
-                        (alias, DependencyArguments::default()),
+                        (SmolStr::new_inline("core"), DependencyArguments::default()),
+                    );
+                }
+                if !is_core
+                    && !is_std
+                    && !has_explicit_std
+                    && let Some(target_idx) = std_idx
+                    && tmp.find_edge(node_idx, target_idx).is_none()
+                {
+                    tmp.add_edge(
+                        node_idx,
+                        target_idx,
+                        (SmolStr::new_inline("std"), DependencyArguments::default()),
                     );
                 }
             }
-        }
+            augmented = tmp;
+            &augmented
+        };
 
-        let sccs = tarjan_scc(&graph);
+        let sccs = tarjan_scc(graph);
 
         let mut cyclic_nodes = HashSet::new();
         for scc in sccs {
