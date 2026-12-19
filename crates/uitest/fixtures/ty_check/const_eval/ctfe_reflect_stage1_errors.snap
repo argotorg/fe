@@ -10,27 +10,33 @@ error[3-0023]: the expression cannot be evaluated at compile time
    │                            ^^^^^^^^^^^ unsupported in const evaluation
 
 error[3-0052]: invalid operation in const context
-   ┌─ src/reflect.fe:81:9
-   │
-81 │         __reflect_size_of(t)
-   │         ^^^^^^^^^^^^^^^^^^^^ ConstEvalInvalidOperation
+    ┌─ src/reflect.fe:131:9
+    │
+131 │         __reflect_size_of(t)
+    │         ^^^^^^^^^^^^^^^^^^^^ ConstEvalInvalidOperation
 
 error[3-0073]: invalid operation in const context
-   ┌─ ctfe_reflect_stage1_errors.fe:48:41
-   │
-48 │ const SELF_SIZE: usize uses (Reflect) = size_of(SelfRef)
-   │                                         ^^^^^^^^^^^^^^^^ while evaluating this
-   │
-   ┌─ src/reflect.fe:81:9
-   │
-81 │         __reflect_size_of(t)
-   │         -------------------- ConstEvalInvalidOperation
+    ┌─ ctfe_reflect_stage1_errors.fe:48:41
+    │
+ 48 │ const SELF_SIZE: usize uses (Reflect) = size_of(SelfRef)
+    │                                         ^^^^^^^^^^^^^^^^ while evaluating this
+    │
+    ┌─ src/reflect.fe:131:9
+    │
+131 │         __reflect_size_of(t)
+    │         -------------------- ConstEvalInvalidOperation
 
 error[3-0099]: `CompileTime` is a compile-time-only type
    ┌─ ctfe_reflect_stage1_errors.fe:27:13
    │
 27 │     pub ct: CompileTime,
    │             ^^^^^^^^^^^ a compile-time-only type cannot be a field
+
+error[6-0002]: not all trait methods are implemented
+   ┌─ ctfe_reflect_stage1_errors.fe:32:18
+   │
+32 │ impl Reflect for FakeCap {
+   │                  ^^^^^^^ missing implementations: describe, field_type
 
 error[6-0003]: trait bound is not satisfied
    ┌─ ctfe_reflect_stage1_errors.fe:32:18

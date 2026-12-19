@@ -2312,10 +2312,12 @@ pub(crate) fn provisional_provider_idx_for_requirement<'db>(
     requirement_idx: u32,
 ) -> Option<u32> {
     match site {
-        EffectParamSite::Func(..) | EffectParamSite::Const(_) => effect_resolutions_for_site(db, site)
-            .iter()
-            .find(|resolution| resolution.requirement_idx == requirement_idx)
-            .map(|resolution| resolution.provider_idx),
+        EffectParamSite::Func(..) | EffectParamSite::Const(_) => {
+            effect_resolutions_for_site(db, site)
+                .iter()
+                .find(|resolution| resolution.requirement_idx == requirement_idx)
+                .map(|resolution| resolution.provider_idx)
+        }
         EffectParamSite::Contract(contract)
         | EffectParamSite::ContractInit { contract }
         | EffectParamSite::ContractRecvArm { contract, .. } => {

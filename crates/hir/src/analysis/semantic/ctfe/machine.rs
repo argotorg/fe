@@ -2760,10 +2760,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .assumptions(),
         );
         if ty.has_invalid(self.db) {
-            let message = first_invalid_ty_cause(self.db, ty)
-                .map_or_else(|| "invalid type in reflection query".to_string(), |c| {
-                    c.pretty_print(self.db)
-                });
+            let message = first_invalid_ty_cause(self.db, ty).map_or_else(
+                || "invalid type in reflection query".to_string(),
+                |c| c.pretty_print(self.db),
+            );
             return Err(CtfeError::InvalidOperation { origin, message }.into());
         }
         // Strictness law (Fire Triangle soundness): block on any open or
@@ -2823,9 +2823,9 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             origin,
                             message: "concrete type size could not be determined".to_string(),
                         },
-                        RuntimeSizeError::InvalidType(
-                            InvalidCause::ConstEvalDivisionByZero { .. },
-                        ) => CtfeError::DivisionByZero { origin },
+                        RuntimeSizeError::InvalidType(InvalidCause::ConstEvalDivisionByZero {
+                            ..
+                        }) => CtfeError::DivisionByZero { origin },
                         RuntimeSizeError::InvalidType(
                             InvalidCause::ConstEvalArithmeticOverflow { .. },
                         ) => CtfeError::ArithmeticOverflow { origin },
@@ -2844,11 +2844,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                             origin,
                         ))
                     })?;
-                Ok(CtfeConstValue::int(
-                    self.db,
-                    result_ty,
-                    BigInt::from(size),
-                ))
+                Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(size)))
             }
             ReflectIntrinsic::KindOf => {
                 let [arg] = args else {
@@ -2863,7 +2859,290 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     Vec::new(),
                 ))
             }
+            ReflectIntrinsic::Describe => {
+                let [arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.expect_type_const(arg, origin)?;
+                let ty = self.require_finished_type(instance, ty, origin)?;
+                self.eval_reflect_describe(instance, ty, result_ty, origin)
+            }
+            ReflectIntrinsic::FieldType => {
+                let [ty_arg, idx_arg] = args else {
+                    return Err(CtfeError::NotConstEvaluable { origin }.into());
+                };
+                let ty = self.expect_type_const(ty_arg, origin)?;
+                let ty = self.require_finished_type(instance, ty, origin)?;
+                let index = self.expect_usize_const(idx_arg, origin)?;
+                self.eval_reflect_field_type(instance, ty, index, origin)
+            }
         }
+    }
+
+    fn expect_usize_const(
+        &self,
+        value: &CtfeConstValue<'db>,
+        origin: SemOrigin<'db>,
+    ) -> Result<usize, CtfeError<'db>> {
+        let materialized = value.materialize(self.db);
+        match materialized.value(self.db) {
+            SemConstValue::Scalar {
+                value: SemConstScalar::Int { value },
+                ..
+            } => value.to_usize().ok_or(CtfeError::OutOfBounds { origin }),
+            _ => Err(CtfeError::NotConstEvaluable { origin }),
+        }
+    }
+
+    fn reflection_caller_scope(
+        &self,
+        instance: SemanticInstance<'db>,
+    ) -> crate::hir_def::scope_graph::ScopeId<'db> {
+        let is_core_reflect = |scope: crate::hir_def::scope_graph::ScopeId<'db>| {
+            let top_mod = scope.top_mod(self.db);
+            top_mod.ingot(self.db).kind(self.db) == common::ingot::IngotKind::Core
+                && top_mod.name(self.db).data(self.db) == "reflect"
+        };
+        for frame in self.frames.iter().rev() {
+            let scope = frame.body.template_owner.scope();
+            if !is_core_reflect(scope) {
+                return scope;
+            }
+        }
+        instance.key(self.db).owner(self.db).scope()
+    }
+
+    fn fixed_string_const(&self, ty: TyId<'db>, text: &str) -> CtfeConstValue<'db> {
+        const MAX_LEN: usize = 31;
+        let bytes = text.as_bytes();
+        let truncated = if bytes.len() <= MAX_LEN {
+            bytes
+        } else {
+            let mut end = MAX_LEN;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &bytes[..end]
+        };
+        let mut padded = vec![0u8; MAX_LEN - truncated.len()];
+        padded.extend_from_slice(truncated);
+        CtfeConstValue {
+            kind: CtfeConstKind::Bytes {
+                ty,
+                bytes: Rc::from(padded.as_slice()),
+            },
+        }
+    }
+
+    fn visible_fields_for_ty(
+        &self,
+        ty: TyId<'db>,
+        caller_scope: crate::hir_def::scope_graph::ScopeId<'db>,
+    ) -> Vec<(String, TyId<'db>, bool)> {
+        use crate::analysis::name_resolution::is_scope_visible_from;
+        use crate::analysis::ty::adt_def::AdtRef;
+        use crate::hir_def::{FieldParent, Visibility, scope_graph::ScopeId};
+
+        let ty = ty.as_view(self.db).unwrap_or(ty);
+        if let Some(AdtRef::Struct(struct_)) = ty.adt_ref(self.db) {
+            let field_tys = ty.field_types(self.db);
+            let mut visible = Vec::new();
+            for (idx, (field_view, &field_ty)) in FieldParent::Struct(struct_)
+                .fields(self.db)
+                .zip(field_tys.iter())
+                .enumerate()
+            {
+                let field_scope = ScopeId::Field(FieldParent::Struct(struct_), idx as u16);
+                if !is_scope_visible_from(self.db, field_scope, caller_scope) {
+                    continue;
+                }
+                let name = field_view
+                    .name(self.db)
+                    .map_or_else(String::new, |ident| ident.data(self.db).to_string());
+                let is_public = field_view.vis(self.db) == Visibility::Public;
+                visible.push((name, field_ty, is_public));
+            }
+            visible
+        } else if ty.is_tuple(self.db) {
+            ty.field_types(self.db)
+                .into_iter()
+                .map(|elem_ty| (String::new(), elem_ty, true))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn eval_reflect_field_type(
+        &self,
+        instance: SemanticInstance<'db>,
+        ty: TyId<'db>,
+        index: usize,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        let caller_scope = self.reflection_caller_scope(instance);
+        let visible_fields = self.visible_fields_for_ty(ty, caller_scope);
+        let Some((_, field_ty, _)) = visible_fields.get(index) else {
+            return Err(CtfeError::OutOfBounds { origin }.into());
+        };
+        Ok(CtfeConstValue {
+            kind: CtfeConstKind::Type(*field_ty),
+        })
+    }
+
+    fn eval_reflect_describe(
+        &self,
+        instance: SemanticInstance<'db>,
+        ty: TyId<'db>,
+        result_ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, CtfeConstValue<'db>> {
+        use crate::analysis::ty::adt_def::AdtRef;
+        const MAX_FIELDS: usize = 16;
+        const MAX_VARIANTS: usize = 16;
+
+        let caller_scope = self.reflection_caller_scope(instance);
+        let desc_field_tys = result_ty.field_types(self.db);
+        let [
+            name_ty,
+            kind_ty,
+            usize_ty,
+            _field_count_ty,
+            fields_arr_ty,
+            _variant_count_ty,
+            variants_arr_ty,
+        ] = desc_field_tys.as_slice()
+        else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "unexpected `TypeDesc` layout".into(),
+            }
+            .into());
+        };
+        let (_, fields_arr_args) = fields_arr_ty.decompose_ty_app(self.db);
+        let Some(&field_desc_ty) = fields_arr_args.first() else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "unexpected `TypeDesc.fields` layout".into(),
+            }
+            .into());
+        };
+        let (_, variants_arr_args) = variants_arr_ty.decompose_ty_app(self.db);
+        let Some(&variant_desc_ty) = variants_arr_args.first() else {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "unexpected `TypeDesc.variants` layout".into(),
+            }
+            .into());
+        };
+
+        let type_name = match ty.adt_ref(self.db) {
+            Some(adt_ref) => adt_ref.name(self.db).map_or_else(
+                || ty.pretty_print(self.db).to_string(),
+                |n| n.data(self.db).to_string(),
+            ),
+            None => ty.pretty_print(self.db).to_string(),
+        };
+        let kind_tag = self.classify_type_kind(ty);
+        let size = runtime_size_bytes(self.db, ty).ok().flatten().unwrap_or(0);
+
+        let visible_fields = self.visible_fields_for_ty(ty, caller_scope);
+        if visible_fields.len() > MAX_FIELDS {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!("reflected type exceeds MAX_FIELDS ({MAX_FIELDS})"),
+            }
+            .into());
+        }
+        let field_count = visible_fields.len();
+        let mut field_elems = Vec::with_capacity(MAX_FIELDS);
+        for (visible_idx, (field_name, field_ty, is_public)) in
+            visible_fields.into_iter().enumerate()
+        {
+            let field_size = runtime_size_bytes(self.db, field_ty)
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            let field_kind = self.classify_type_kind(field_ty);
+            field_elems.push(CtfeConstValue::struct_(
+                field_desc_ty,
+                vec![
+                    self.fixed_string_const(*name_ty, &field_name),
+                    CtfeConstValue::int(self.db, *usize_ty, BigInt::from(visible_idx)),
+                    CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_size)),
+                    CtfeConstValue::enum_(*kind_ty, VariantIndex(field_kind), Vec::new()),
+                    CtfeConstValue::bool(is_public),
+                ],
+            ));
+        }
+        let empty_field_desc = CtfeConstValue::struct_(
+            field_desc_ty,
+            vec![
+                self.fixed_string_const(*name_ty, ""),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
+                CtfeConstValue::enum_(*kind_ty, VariantIndex(0), Vec::new()),
+                CtfeConstValue::bool(false),
+            ],
+        );
+        while field_elems.len() < MAX_FIELDS {
+            field_elems.push(empty_field_desc.clone());
+        }
+
+        let mut variant_elems = Vec::with_capacity(MAX_VARIANTS);
+        let mut variant_count = 0usize;
+        if let Some(AdtRef::Enum(enum_)) = ty.adt_ref(self.db) {
+            let adt_def = ty.adt_def(self.db);
+            let variants: Vec<_> = enum_.variants(self.db).collect();
+            if variants.len() > MAX_VARIANTS {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: format!("reflected enum exceeds MAX_VARIANTS ({MAX_VARIANTS})"),
+                }
+                .into());
+            }
+            variant_count = variants.len();
+            for (v_idx, variant) in variants.into_iter().enumerate() {
+                let v_name = variant
+                    .name(self.db)
+                    .map_or_else(String::new, |ident| ident.data(self.db).to_string());
+                let v_field_count = adt_def
+                    .and_then(|adt| adt.fields(self.db).get(v_idx))
+                    .map_or(0, |fields| fields.iter_types(self.db).count());
+                variant_elems.push(CtfeConstValue::struct_(
+                    variant_desc_ty,
+                    vec![
+                        self.fixed_string_const(*name_ty, &v_name),
+                        CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_idx)),
+                        CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_field_count)),
+                    ],
+                ));
+            }
+        }
+        let empty_variant_desc = CtfeConstValue::struct_(
+            variant_desc_ty,
+            vec![
+                self.fixed_string_const(*name_ty, ""),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
+            ],
+        );
+        while variant_elems.len() < MAX_VARIANTS {
+            variant_elems.push(empty_variant_desc.clone());
+        }
+
+        Ok(CtfeConstValue::struct_(
+            result_ty,
+            vec![
+                self.fixed_string_const(*name_ty, &type_name),
+                CtfeConstValue::enum_(*kind_ty, VariantIndex(kind_tag), Vec::new()),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::from(size)),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_count)),
+                CtfeConstValue::array(*fields_arr_ty, field_elems),
+                CtfeConstValue::int(self.db, *usize_ty, BigInt::from(variant_count)),
+                CtfeConstValue::array(*variants_arr_ty, variant_elems),
+            ],
+        ))
     }
 
     fn classify_type_kind(&self, ty: TyId<'db>) -> u16 {
@@ -2884,7 +3163,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             6 // TypeKind::Struct
         } else if ty.as_enum(self.db).is_some() {
             7 // TypeKind::Enum
-        } else if matches!(ty.base_ty(self.db).data(self.db), TyData::TyBase(TyBase::Contract(_))) {
+        } else if matches!(
+            ty.base_ty(self.db).data(self.db),
+            TyData::TyBase(TyBase::Contract(_))
+        ) {
             8 // TypeKind::Contract
         } else if matches!(
             ty.base_ty(self.db).data(self.db),
@@ -4376,7 +4658,10 @@ mod tests {
         };
         assert_eq!(*value, BigInt::from(32));
         assert!(
-            report.evidence.reflected_ingots.contains(&module.ingot(&db)),
+            report
+                .evidence
+                .reflected_ingots
+                .contains(&module.ingot(&db)),
             "expected defining ingot to be recorded in reflection evidence"
         );
     }

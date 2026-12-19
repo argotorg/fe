@@ -121,7 +121,9 @@ pub fn registered_root_providers<'db>(
 ) -> &'db [RootProviderRegistration<'db>] {
     match site {
         EffectParamSite::Func(func, _) => registered_root_providers_for_func(db, func).as_slice(),
-        EffectParamSite::Const(const_) => registered_root_providers_for_const(db, const_).as_slice(),
+        EffectParamSite::Const(const_) => {
+            registered_root_providers_for_const(db, const_).as_slice()
+        }
         EffectParamSite::Closure(_) => &[],
         EffectParamSite::Contract(contract) => {
             registered_root_providers_for_contract(db, contract, RootProviderSiteKind::Contract)
