@@ -946,9 +946,7 @@ impl<'db> BodyTermWalk<'_, 'db> {
                         }
                         CalleeAdmission::DisallowedExtern
                         | CalleeAdmission::CapabilityDenied { .. }
-                        | CalleeAdmission::UnsupportedEffects => {
-                            false
-                        }
+                        | CalleeAdmission::UnsupportedEffects => false,
                     };
                 let term = if let Some(term) = inlined {
                     term

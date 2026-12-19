@@ -2030,7 +2030,7 @@ impl<'db> TyChecker<'db> {
                 is_mut: local_binding.is_mut(),
             };
 
-            if let Some(req) = EffectRequirementDecl::from_effect_requirement(self.db, &binding)
+            if let Some(req) = EffectRequirementDecl::from_effect_requirement(self.db, binding)
                 && let Some(forwarder) =
                     seed_forwarder_from_requirement(self, &req, provided, func.scope(), assumptions)
             {
@@ -2397,11 +2397,7 @@ fn effect_param_name<'db>(
 ) -> Option<IdentId<'db>> {
     match site {
         EffectParamSite::Func(func, _) => func.effect_params(db).nth(idx).and_then(|p| p.name(db)),
-        EffectParamSite::Const(const_) => const_
-            .effects(db)
-            .data(db)
-            .get(idx)
-            .and_then(|p| p.name),
+        EffectParamSite::Const(const_) => const_.effects(db).data(db).get(idx).and_then(|p| p.name),
         EffectParamSite::Contract(contract) => {
             contract.effects(db).data(db).get(idx).and_then(|p| p.name)
         }

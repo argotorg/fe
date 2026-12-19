@@ -1,0 +1,89 @@
+use core::reflect::{Reflect, TypeDesc, TypeKind, describe, field_type, type_eq}
+
+mod vault {
+    use core::reflect::{Reflect, TypeDesc, describe, field_type, type_eq}
+
+    pub struct Account {
+        pub id: u64,
+        secret: u256,
+        pub active: bool,
+    }
+
+    pub fn describe_from_inside() -> TypeDesc uses (Reflect) {
+        describe(Account)
+    }
+
+    pub fn inside_secret_is_u256() -> bool uses (Reflect) {
+        type_eq(field_type(Account, 1), u256)
+    }
+}
+
+enum Choice {
+    Empty,
+    One(u256),
+    Pair(u8, bool),
+}
+
+// External caller sees only public fields of `vault::Account`.
+const OUTSIDE_DESC: TypeDesc uses (Reflect) = describe(vault::Account)
+
+// Caller inside `vault` sees both public and private fields.
+const INSIDE_DESC: TypeDesc uses (Reflect) = vault::describe_from_inside()
+
+// Visible field index 1 outside `vault` is `active: bool`, whereas inside it is `secret: u256`.
+const OUTSIDE_FIELD1_IS_BOOL: bool uses (Reflect) = type_eq(field_type(vault::Account, 1), bool)
+const INSIDE_FIELD1_IS_U256: bool uses (Reflect) = vault::inside_secret_is_u256()
+
+// Enum and tuple descriptors.
+const ENUM_DESC: TypeDesc uses (Reflect) = describe(Choice)
+const TUPLE_DESC: TypeDesc uses (Reflect) = describe((u8, u256))
+
+const VERIFY_STAGE2: bool uses (Reflect) = {
+    core::assert(OUTSIDE_DESC.kind == TypeKind::Struct)
+    core::assert(OUTSIDE_DESC.name == "Account")
+    core::assert(OUTSIDE_DESC.field_count == 2)
+    core::assert(OUTSIDE_DESC.fields[0].name == "id")
+    core::assert(OUTSIDE_DESC.fields[0].index == 0)
+    core::assert(OUTSIDE_DESC.fields[0].kind == TypeKind::Int)
+    core::assert(OUTSIDE_DESC.fields[0].is_public)
+    core::assert(OUTSIDE_DESC.fields[1].name == "active")
+    core::assert(OUTSIDE_DESC.fields[1].index == 1)
+    core::assert(OUTSIDE_DESC.fields[1].kind == TypeKind::Bool)
+    core::assert(OUTSIDE_DESC.fields[1].is_public)
+
+    core::assert(INSIDE_DESC.field_count == 3)
+    core::assert(INSIDE_DESC.fields[0].name == "id")
+    core::assert(INSIDE_DESC.fields[0].is_public)
+    core::assert(INSIDE_DESC.fields[1].name == "secret")
+    core::assert(INSIDE_DESC.fields[1].index == 1)
+    core::assert(INSIDE_DESC.fields[1].kind == TypeKind::Int)
+    core::assert(INSIDE_DESC.fields[1].size == 32)
+    core::assert(!INSIDE_DESC.fields[1].is_public)
+    core::assert(INSIDE_DESC.fields[2].name == "active")
+    core::assert(INSIDE_DESC.fields[2].index == 2)
+    core::assert(INSIDE_DESC.fields[2].is_public)
+
+    core::assert(OUTSIDE_FIELD1_IS_BOOL)
+    core::assert(INSIDE_FIELD1_IS_U256)
+
+    core::assert(ENUM_DESC.kind == TypeKind::Enum)
+    core::assert(ENUM_DESC.name == "Choice")
+    core::assert(ENUM_DESC.variant_count == 3)
+    core::assert(ENUM_DESC.variants[0].name == "Empty")
+    core::assert(ENUM_DESC.variants[0].field_count == 0)
+    core::assert(ENUM_DESC.variants[1].name == "One")
+    core::assert(ENUM_DESC.variants[1].field_count == 1)
+    core::assert(ENUM_DESC.variants[2].name == "Pair")
+    core::assert(ENUM_DESC.variants[2].field_count == 2)
+
+    core::assert(TUPLE_DESC.kind == TypeKind::Tuple)
+    core::assert(TUPLE_DESC.field_count == 2)
+    core::assert(TUPLE_DESC.fields[0].size == 1)
+    core::assert(TUPLE_DESC.fields[1].size == 32)
+    true
+}
+
+// Runtime constant crossing of pure level-0 `TypeDesc` values.
+pub fn runtime_read_desc() -> (TypeDesc, usize, bool) {
+    (OUTSIDE_DESC, ENUM_DESC.variant_count, VERIFY_STAGE2)
+}

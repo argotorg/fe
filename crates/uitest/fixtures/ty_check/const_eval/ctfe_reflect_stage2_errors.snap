@@ -1,0 +1,48 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_reflect_stage2_errors.fe
+---
+error[3-0073]: index out of bounds in const context
+    ┌─ ctfe_reflect_stage2_errors.fe:15:50
+    │
+ 15 │ const OOB_PRIVATE: bool uses (Reflect) = type_eq(field_type(vault::Account, 2), bool)
+    │                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ while evaluating this
+    │
+    ┌─ src/reflect.fe:143:9
+    │
+143 │         __reflect_field_type(t, index)
+    │         ------------------------------ index is outside the evaluated value
+
+error[8-0036]: missing effect `Reflect` required by `describe`
+   ┌─ ctfe_reflect_stage2_errors.fe:18:28
+   │
+18 │ const BAD_DESC: TypeDesc = describe(vault::Account)
+   │                            ^^^^^^^^^^^^^^^^^^^^^^^^ `describe` requires effect `Reflect` to be in scope
+   │
+   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
+   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+
+error[8-0036]: missing effect `Reflect` required by `type_eq`
+   ┌─ ctfe_reflect_stage2_errors.fe:19:22
+   │
+19 │ const BAD_FT: bool = type_eq(field_type(vault::Account, 0), u64)
+   │                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `type_eq` requires effect `Reflect` to be in scope
+   │
+   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
+   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+
+error[8-0036]: missing effect `Reflect` required by `field_type`
+   ┌─ ctfe_reflect_stage2_errors.fe:19:30
+   │
+19 │ const BAD_FT: bool = type_eq(field_type(vault::Account, 0), u64)
+   │                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `field_type` requires effect `Reflect` to be in scope
+   │
+   = require it in this function's signature with `uses (r: Reflect)`, so that its callers provide it
+   = or provide it to a block of this function with `with (Reflect = value) { .. }`
+
+error[8-0064]: const value must be resolvable during type checking
+   ┌─ ctfe_reflect_stage2_errors.fe:12:42
+   │
+12 │ const ESCAPE_TYPE: Type uses (Reflect) = field_type(vault::Account, 0)
+   │                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ requires fully-resolved const value

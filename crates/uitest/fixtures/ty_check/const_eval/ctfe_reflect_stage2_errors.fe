@@ -1,0 +1,19 @@
+use core::reflect::{Reflect, TypeDesc, describe, field_type, type_eq}
+
+mod vault {
+    pub struct Account {
+        pub id: u64,
+        secret: u256,
+        pub active: bool,
+    }
+}
+
+// Compile-time `Type` returned by `field_type` cannot escape into a runtime const.
+const ESCAPE_TYPE: Type uses (Reflect) = field_type(vault::Account, 0)
+
+// External caller sees only 2 public fields, so index 2 is out of bounds.
+const OOB_PRIVATE: bool uses (Reflect) = type_eq(field_type(vault::Account, 2), bool)
+
+// Calling `describe` or `field_type` without `uses (Reflect)` is rejected.
+const BAD_DESC: TypeDesc = describe(vault::Account)
+const BAD_FT: bool = type_eq(field_type(vault::Account, 0), u64)

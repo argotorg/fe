@@ -6213,6 +6213,10 @@ impl<'db> FieldView<'db> {
         list.data(db)[self.idx].name.to_opt()
     }
 
+    pub fn vis(self, db: &dyn HirDb) -> Visibility {
+        self.parent.fields_list(db).data(db)[self.idx].vis
+    }
+
     /// Whether this is an `unsafe` field, whose value its type's safe
     /// methods trust.
     pub fn is_unsafe(self, db: &'db dyn HirDb) -> bool {

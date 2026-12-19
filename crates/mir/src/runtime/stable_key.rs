@@ -380,6 +380,7 @@ fn root_provider_scope_identity<'db>(
 ) -> String {
     match scope {
         RootProviderScope::Func(func) => format!("func${}", item_identity(db, func.into())),
+        RootProviderScope::Const(const_) => format!("const${}", item_identity(db, const_.into())),
         RootProviderScope::Contract(contract) => {
             format!("contract${}", item_identity(db, contract.into()))
         }
@@ -396,6 +397,7 @@ fn effect_param_site_identity<'db>(
             item_identity(db, func.into()),
             mode_identity(mode.or(mode_body(db, func)))
         ),
+        EffectParamSite::Const(const_) => format!("const${}", item_identity(db, const_.into())),
         EffectParamSite::Contract(contract) => {
             format!("contract${}", item_identity(db, contract.into()))
         }

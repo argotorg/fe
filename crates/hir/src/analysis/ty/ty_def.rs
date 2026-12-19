@@ -239,12 +239,7 @@ impl<'db> TyId<'db> {
     }
 
     pub fn type_eval(db: &'db dyn HirAnalysisDb, data: TypeEvalData<'db>, kind: Kind<'db>) -> Self {
-        Self::type_eval_with_profile(
-            db,
-            data,
-            kind,
-            super::const_check::EvalProfile::PureType,
-        )
+        Self::type_eval_with_profile(db, data, kind, super::const_check::EvalProfile::PureType)
     }
 
     pub fn type_eval_with_profile(
@@ -2282,7 +2277,10 @@ impl<'db> InvalidCause<'db> {
             } => Some((
                 *body,
                 *expr,
-                format!("reflection query requires `{}` capability profile", required.name()),
+                format!(
+                    "reflection query requires `{}` capability profile",
+                    required.name()
+                ),
             )),
             InvalidCause::ConstEvalDivisionByZero { body, expr } => Some((
                 *body,

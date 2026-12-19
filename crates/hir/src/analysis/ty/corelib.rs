@@ -305,6 +305,8 @@ pub(crate) enum ReflectIntrinsic {
     TypeEq,
     SizeOf,
     KindOf,
+    Describe,
+    FieldType,
 }
 
 #[derive(Clone, Copy)]
@@ -382,6 +384,10 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::SizeOf))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_kind_of") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::KindOf))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_describe") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Describe))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_type") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldType))
     } else {
         core_numeric_const_intrinsic(db, func).map(CtfeExternIntrinsic::Numeric)
     }
