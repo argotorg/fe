@@ -15,11 +15,35 @@ error[3-0036]: assertion failed in const context
 30 │ fn concrete(_ x: own ignore(Pos<0>)) -> u256 {
    │                             ^^^^^^ `assert!` evaluated to `false`
 
+error[3-0036]: assertion failed in const context
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:123:5
+    │
+123 │     assert!(false)
+    │     ^^^^^^^^^^^^^^ `assert!` evaluated to `false`
+
+error[3-0052]: invalid operation in const context
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:111:5
+    │
+111 │     T
+    │     ^ compile-time-only type cannot be a `Type` value
+
+error[3-0052]: invalid operation in const context
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:115:6
+    │
+115 │     (T, u256)
+    │      ^ compile-time-only type cannot be a `Type` value
+
 error[3-0099]: `Type` is a compile-time-only type
    ┌─ ctfe_type_to_type_review_probes_errors.fe:36:5
    │
 36 │     Type
    │     ^^^^ a compile-time-only type cannot be a `Type` value
+
+error[3-0099]: `Boxed<Type>` is a compile-time-only type
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:106:8
+    │
+106 │     b: Boxed<Type>,
+    │        ^^^^^^^^^^^ a compile-time-only type cannot be a field
 
 error[8-0000]: type mismatch
    ┌─ ctfe_type_to_type_review_probes_errors.fe:18:5
@@ -37,6 +61,15 @@ error[8-0093]: const requirement is not satisfied
    │     ^^^^^^^^^^^^^^ condition evaluated to `false`
 
 error[8-0096]: assertion failed in const context
+   ┌─ ctfe_type_to_type_review_probes_errors.fe:26:24
+   │
+ 7 │     assert!(n > 0)
+   │     -------------- `assert!` evaluated to `false`
+   ·
+26 │     let _ = generic<0>(7)
+   │                        ^ in the return type of this call
+
+error[8-0096]: assertion failed in const context
    ┌─ ctfe_type_to_type_review_probes_errors.fe:27:5
    │
  7 │     assert!(n > 0)
@@ -44,3 +77,21 @@ error[8-0096]: assertion failed in const context
    ·
 27 │     generic_id<0>(7)
    │     ^^^^^^^^^^^^^^^^ in the return type of this call
+
+error[8-0096]: assertion failed in const context
+   ┌─ ctfe_type_to_type_review_probes_errors.fe:27:19
+   │
+ 7 │     assert!(n > 0)
+   │     -------------- `assert!` evaluated to `false`
+   ·
+27 │     generic_id<0>(7)
+   │                   ^ in the return type of this call
+
+error[8-0096]: assertion failed in const context
+   ┌─ ctfe_type_to_type_review_probes_errors.fe:93:23
+   │
+ 7 │     assert!(n > 0)
+   │     -------------- `assert!` evaluated to `false`
+   ·
+93 │     use_ignore_gen<0>(7)
+   │                       ^ in the return type of this call

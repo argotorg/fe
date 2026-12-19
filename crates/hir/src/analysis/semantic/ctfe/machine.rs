@@ -728,7 +728,7 @@ impl<'db> CtfeConstValue<'db> {
         match &self.kind {
             CtfeConstKind::Interned(value) => sem_const_ty(db, value.value()),
             CtfeConstKind::Unit => TyId::unit(db),
-            CtfeConstKind::Type(_) => TyId::type_ty(db),
+            CtfeConstKind::Type(ty) => TyId::type_of_kind(db, ty.kind(db).clone()),
             CtfeConstKind::Bool(_) => TyId::bool(db),
             CtfeConstKind::Int { ty, .. }
             | CtfeConstKind::Bytes { ty, .. }
@@ -1157,6 +1157,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                     origin,
                 )));
             }
+            if ty.contains_compile_time_only(self.db) {
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: "compile-time-only type cannot be a `Type` value".into(),
+                }
+                .into());
+            }
         }
         if sem_const_dependency(self.db, value).is_some() {
             let term = ConstTyId::new(self.db, ConstTyData::Description(value));
@@ -1507,6 +1514,41 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         key: SemanticInstanceKey<'db>,
         origin: SemOrigin<'db>,
     ) -> EvalResult<'db, ()> {
+        if let Some(mapping) = key.subst(self.db).mapping(self.db) {
+            for &arg_ty in mapping.values() {
+                if arg_ty.has_invalid(self.db) {
+                    match arg_ty.invalid_cause(self.db) {
+                        Some(
+                            crate::analysis::ty::ty_def::InvalidCause::AliasCycle(_)
+                            | crate::analysis::ty::ty_def::InvalidCause::TypeLoweringCycle
+                            | crate::analysis::ty::ty_def::InvalidCause::ConstEvalRecursiveConst {
+                                ..
+                            },
+                        ) => return Err(CtfeError::RecursiveConst { origin }.into()),
+                        Some(
+                            crate::analysis::ty::ty_def::InvalidCause::ConstEvalAssertionFailed {
+                                message,
+                                ..
+                            },
+                        ) => {
+                            return Err(CtfeError::AssertionFailed {
+                                origin,
+                                message: message.clone(),
+                            }
+                            .into());
+                        }
+                        _ => return Err(CtfeError::InvalidBody { origin }.into()),
+                    }
+                }
+                if arg_ty.contains_type_eval(self.db) {
+                    return Err(EvalStop::Blocked(BlockedInfo::new(
+                        ConstDemandKind::Value,
+                        ConstDependency::Type(arg_ty),
+                        origin,
+                    )));
+                }
+            }
+        }
         match self.config.profile.admit_instance_effects(self.db, key) {
             InstanceEffects::Pure | InstanceEffects::MemoryProviders => Ok(()),
             InstanceEffects::Unsupported => Err(CtfeError::NotConstEvaluable { origin }.into()),
@@ -3310,6 +3352,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 array_ty
             }
         };
+        if ty.contains_compile_time_only(self.db) {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "compile-time-only type cannot be a `Type` value".into(),
+            });
+        }
         Ok(CtfeValue::Value(CtfeConstValue {
             kind: CtfeConstKind::Type(ty),
         }))

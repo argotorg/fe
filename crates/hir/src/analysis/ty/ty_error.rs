@@ -1833,6 +1833,7 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         }
 
         InvalidCause::TypeLoweringCycle => TyLowerDiag::TypeLoweringCycle(span).into(),
+        InvalidCause::DeferredTypeExpr => return None,
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),
 

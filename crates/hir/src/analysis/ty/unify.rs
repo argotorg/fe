@@ -355,6 +355,9 @@ where
                         else {
                             return Err(UnificationError::TypeMismatch);
                         };
+                        if s1.domain() != s2.domain() {
+                            return Err(UnificationError::TypeMismatch);
+                        }
                         let v1 = s1.values();
                         let v2 = s2.values();
                         if v1.len() != v2.len() {
@@ -1139,8 +1142,6 @@ fn type_expr_bodies_structurally_equal<'db>(
     let expected = TyId::type_of_kind(db, kind.clone());
     let (_, typed1) = infer_body(db, BodyOwner::AnonConstBody { body: b1, expected });
     let (_, typed2) = infer_body(db, BodyOwner::AnonConstBody { body: b2, expected });
-    let exprs1 = b1.exprs(db);
-    let exprs2 = b2.exprs(db);
 
     fn expr_eq<'db>(
         db: &'db dyn HirAnalysisDb,
@@ -1160,8 +1161,20 @@ fn type_expr_bodies_structurally_equal<'db>(
         match (d1, d2) {
             (Expr::Lit(l1), Expr::Lit(l2)) => l1 == l2,
             (Expr::Path(_), Expr::Path(_)) => {
-                typed1.value_path_ref(e1).is_some()
-                    && typed1.value_path_ref(e1) == typed2.value_path_ref(e2)
+                use crate::analysis::ty::ty_check::{ValuePathRef, canonical_size_equality_const};
+                match (typed1.value_path_ref(e1), typed2.value_path_ref(e2)) {
+                    (Some(ValuePathRef::TypeConst(t1)), Some(ValuePathRef::TypeConst(t2))) => {
+                        let norm = |b: crate::hir_def::Body<'db>, t: TyId<'db>| match t.data(db) {
+                            TyData::ConstTy(c) => {
+                                TyId::const_ty(db, canonical_size_equality_const(db, b.scope(), *c))
+                            }
+                            _ => t,
+                        };
+                        norm(b1, t1) == norm(b2, t2)
+                    }
+                    (r1 @ Some(_), r2) => r1 == r2,
+                    _ => false,
+                }
             }
             (Expr::Bin(l1, r1, op1), Expr::Bin(l2, r2, op2)) => {
                 op1 == op2
@@ -1241,7 +1254,6 @@ fn type_expr_bodies_structurally_equal<'db>(
         }
     }
 
-    let _ = (exprs1, exprs2);
     expr_eq(db, b1, b2, typed1, typed2, b1.expr(db), b2.expr(db))
 }
 

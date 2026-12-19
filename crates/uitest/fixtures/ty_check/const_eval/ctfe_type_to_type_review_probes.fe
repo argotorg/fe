@@ -79,3 +79,95 @@ fn call_ok() -> u256 {
     let b: [u8; 2] = [0; 2]
     needs_eq(a, b)
 }
+
+// [P2] #9: inline conditional types with #2180 size-equality canonicalization.
+fn inline_size_eq<const N: usize, const M: usize>(
+    _ x: own if N == 0 { u256 } else { u64 },
+) -> if M == 0 { u256 } else { u64 }
+where
+    N == M,
+{
+    x
+}
+
+// [P1] #6: higher-kinded type call inside generic arg list + capture preservation.
+struct Id<A> {
+    val: A,
+}
+
+struct Pair<A> {
+    fst: A,
+    snd: A,
+}
+
+struct Comp<F: * -> *, G: * -> *, A> {
+    inner: F<G<A>>,
+}
+
+fn rpow(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Id
+    } else {
+        let prev = rpow(h, n - 1)
+        Comp<h, prev>
+    }
+}
+
+struct Wrap<T> {
+    v: T,
+}
+
+type WrappedRpow = Wrap<rpow(Pair, 1)<u256>>
+
+struct TreeWrap<const N: usize> {
+    x: Wrap<tree(u256, N)>,
+}
+
+fn use_wrapped() -> u256 {
+    let w: WrappedRpow = Wrap {
+        v: Comp {
+            inner: Pair {
+                fst: Id { val: 1 },
+                snd: Id { val: 2 },
+            },
+        },
+    }
+    let tw: TreeWrap<0> = TreeWrap {
+        x: Wrap { v: Leaf { value: 3 } },
+    }
+    w.v.inner.fst.val + tw.x.v.value
+}
+
+// [P1] #5: deferred trait solving on tree(T, ?N): Sum.
+trait Sum {
+    fn sum(self) -> u256
+}
+
+impl Sum for Leaf<u256> {
+    fn sum(self) -> u256 {
+        self.value
+    }
+}
+
+impl<L, R> Sum for Node<L, R>
+where
+    L: Sum,
+    R: Sum,
+{
+    fn sum(self) -> u256 {
+        self.left.sum() + self.right.sum()
+    }
+}
+
+fn check_sum<T, const N: usize>(_ x: own tree(T, N), _ y: [u8; N]) -> u256
+where
+    tree(T, N): Sum,
+{
+    x.sum()
+}
+
+fn use_deferred_sum() -> u256 {
+    let z: [u8; 0] = []
+    let v: u256 = 5
+    check_sum(Leaf { value: v }, z)
+}

@@ -1502,7 +1502,28 @@ fn find_written_path<'db, R>(
             let path_span = span.map(|span| span.into_trait_family_type().trait_ref().path());
             find_segment_written_path(db, path, path_span, walk, true, visit)
         }
-        TypeKind::Never | TypeKind::TraitFamily(_) | TypeKind::Expr(..) => None,
+        TypeKind::Expr(_, generic_args) => {
+            let args_span = span.map(|s| s.into_call_type().generic_args());
+            generic_args
+                .data(db)
+                .iter()
+                .enumerate()
+                .find_map(|(idx, arg)| {
+                    let arg_span = args_span.clone().map(|s| s.arg(idx));
+                    match arg {
+                        GenericArg::Type(ty_arg) => find_written_path(
+                            db,
+                            ty_arg.ty.to_opt()?,
+                            TypePosition::Type,
+                            arg_span.map(|s| s.into_type_arg().ty()),
+                            walk,
+                            visit,
+                        ),
+                        _ => None,
+                    }
+                })
+        }
+        TypeKind::Never | TypeKind::TraitFamily(_) => None,
     }
 }
 
