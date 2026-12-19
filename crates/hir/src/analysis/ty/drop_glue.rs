@@ -140,7 +140,11 @@ pub fn ty_destructor_status<'db>(
             ty_destructor_status_list(db, scope, assumptions, closure.captures(db))
         }
         TyData::TyBase(
-            TyBase::Prim(_) | TyBase::Contract(_) | TyBase::Func(_) | TyBase::TraitFamily(_),
+            TyBase::Prim(_)
+            | TyBase::Contract(_)
+            | TyBase::Func(_)
+            | TyBase::TraitFamily(_)
+            | TyBase::TypeVal(_),
         ) => DestructorStatus::Trivial,
         TyData::TyBase(TyBase::Shape(ShapeCon::Value | ShapeCon::Carrier)) => {
             DestructorStatus::Unresolved
@@ -225,7 +229,9 @@ pub fn ty_has_drop_glue<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool 
         TyData::TyBase(TyBase::Prim(PrimTy::Array)) => any(&ty.generic_args(db)[..1]),
         TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_))) => any(ty.generic_args(db)),
         TyData::TyBase(TyBase::Closure(closure)) => any(closure.captures(db)),
-        TyData::TyBase(TyBase::Prim(_) | TyBase::Contract(_) | TyBase::Func(_)) => false,
+        TyData::TyBase(
+            TyBase::Prim(_) | TyBase::Contract(_) | TyBase::Func(_) | TyBase::TypeVal(_),
+        ) => false,
         // A goal is no value.
         TyData::TyBase(TyBase::TraitFamily(_)) => false,
         // A value of a shape not yet known may hold anything, as a type

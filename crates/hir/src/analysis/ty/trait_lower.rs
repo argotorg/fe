@@ -84,7 +84,8 @@ fn raw_impl_self_key<'db>(
                     | TyBase::Func(_)
                     | TyBase::Closure(_)
                     | TyBase::Shape(_)
-                    | TyBase::TraitFamily(_) => unreachable!(),
+                    | TyBase::TraitFamily(_)
+                    | TyBase::TypeVal(_) => unreachable!(),
                 },
                 NameResKind::Scope(
                     scope @ ScopeId::Item(
@@ -696,7 +697,7 @@ pub(crate) fn lower_trait_ref_parts<'db>(
     for (arg, lowered) in generic_args.data(db).iter().zip(lowered) {
         match arg {
             GenericArg::Type(_) | GenericArg::Const(_) => parts.explicit.push(lowered),
-            GenericArg::Mode(_) | GenericArg::Infer => {
+            GenericArg::Mode(_) | GenericArg::Infer | GenericArg::Kind(_) => {
                 parts.has_non_arguments = true;
                 return parts;
             }

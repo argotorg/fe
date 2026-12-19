@@ -91,6 +91,10 @@ impl<'db> GenericArgListId<'db> {
                         }
                         GenericArg::Mode(mode) => mode.keyword().to_string(),
                         GenericArg::Infer => "_".to_string(),
+                        GenericArg::Kind(kind) => match kind {
+                            Partial::Present(k) => k.pretty_print(),
+                            Partial::Absent => "<missing>".into(),
+                        },
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -233,6 +237,8 @@ pub enum GenericArg<'db> {
     Mode(TypeMode),
     /// `_`: an argument a call infers, `f<_, u8>(x)`.
     Infer,
+    /// `*` or `* -> *`: a kind argument, `Type<* -> *>`.
+    Kind(Partial<KindBound>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]

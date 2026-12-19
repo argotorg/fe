@@ -1297,6 +1297,7 @@ impl ToDoc for ast::GenericArg {
             GenericArgKind::AssocType(assoc_arg) => assoc_arg.to_doc(ctx),
             GenericArgKind::Mode(mode) => ctx.alloc.text(if mode.is_mut() { "mut" } else { "ref" }),
             GenericArgKind::Infer(_) => ctx.alloc.text("_"),
+            GenericArgKind::Kind(kind_arg) => ctx.alloc.text(ctx.snippet_trimmed(&kind_arg)),
         }
     }
 }

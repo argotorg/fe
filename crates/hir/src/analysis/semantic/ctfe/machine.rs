@@ -1866,7 +1866,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             }
             SExpr::ConstructType { op, args } => {
                 let args = self.eval_value_args(frame_idx, &args, origin)?;
-                Ok(self.eval_construct_type(op, args, origin)?)
+                Ok(self.eval_construct_type(result_ty, op, args, origin)?)
             }
             SExpr::ArrayRepeat { ty, value } => {
                 let CtfeValue::Value(value) = self.read_operand(frame_idx, value, origin)? else {
@@ -3220,12 +3220,13 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
 
     fn eval_construct_type(
         &self,
+        expected_ty: TyId<'db>,
         op: crate::analysis::semantic::TypeConstructOp<'db>,
         args: Vec<CtfeConstValue<'db>>,
         origin: SemOrigin<'db>,
     ) -> Result<CtfeValue<'db>, CtfeError<'db>> {
         use crate::analysis::semantic::TypeConstructOp;
-        use crate::analysis::ty::ty_def::{PrimTy, TyBase, TyData};
+        use crate::analysis::ty::ty_def::{Kind, PrimTy, TyBase, TyData};
 
         let ty = match op {
             TypeConstructOp::Apply { base } => {
@@ -3253,7 +3254,8 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         });
                     }
                 }
-                if !acc.is_star_kind(self.db) {
+                let expected_kind = expected_ty.is_type_val(self.db).unwrap_or(Kind::Star);
+                if !acc.kind(self.db).does_match(&expected_kind) {
                     return Err(CtfeError::InvalidOperation {
                         origin,
                         message: "incomplete compile-time type application".into(),

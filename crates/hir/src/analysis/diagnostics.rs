@@ -108,9 +108,11 @@ fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId
                 .scope()
                 .pretty_path(db)
                 .unwrap_or_else(|| ty.pretty_print(db).to_string()),
-            TyBase::Prim(_) | TyBase::Func(_) | TyBase::Closure(_) | TyBase::Shape(_) => {
-                ty.pretty_print(db).to_string()
-            }
+            TyBase::Prim(_)
+            | TyBase::Func(_)
+            | TyBase::Closure(_)
+            | TyBase::Shape(_)
+            | TyBase::TypeVal(_) => ty.pretty_print(db).to_string(),
             TyBase::TraitFamily(family) => family.render(db, &family_path(db, *family), &[]),
         },
         TyData::ConstTy(_) => ty.pretty_print(db).to_string(),

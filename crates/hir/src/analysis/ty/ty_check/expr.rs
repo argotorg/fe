@@ -4787,11 +4787,19 @@ impl<'db> TyChecker<'db> {
 
         let mut args = Vec::with_capacity(generic_args.data(self.db).len());
         let mut any_local = false;
-        let mut probe_ty = head_ty;
+        let mut cur_kind = head_ty.kind(self.db).clone();
         for arg in generic_args.data(self.db) {
-            let expected_const_ty = probe_ty
-                .applicable_ty(self.db)
-                .and_then(|applicable| applicable.const_ty);
+            let (param_kind, expected_const_ty, next_kind) = match cur_kind {
+                crate::analysis::ty::ty_def::Kind::Abs(pair) => {
+                    let (lhs, rhs) = *pair;
+                    (Some(lhs), None, rhs)
+                }
+                crate::analysis::ty::ty_def::Kind::ConstAbs(pair) => {
+                    let (const_ty, rhs) = *pair;
+                    (None, const_ty, rhs)
+                }
+                other => (None, None, other),
+            };
             match arg {
                 GenericArg::Type(ty_arg) => {
                     if let Some(ident) = ty_arg
@@ -4809,25 +4817,19 @@ impl<'db> TyChecker<'db> {
                         if self.env.binding_is_capture(binding) {
                             self.env.record_capture(binding, binding_ty);
                         }
-                        let expected_arg_ty =
-                            expected_const_ty.unwrap_or_else(|| TyId::type_ty(self.db));
+                        let expected_arg_ty = if let Some(const_ty) = expected_const_ty {
+                            const_ty
+                        } else if let Some(ref k) = param_kind {
+                            TyId::type_of_kind(self.db, k.clone())
+                        } else {
+                            TyId::type_ty(self.db)
+                        };
                         let _ = self.unify_ty(
                             (expr, ExprProp::new(binding_ty, false)),
                             binding_ty,
                             expected_arg_ty,
                         );
-                        if expected_const_ty.is_none() {
-                            probe_ty = TyId::app(self.db, probe_ty, TyId::unit(self.db));
-                        } else {
-                            probe_ty = TyId::app(
-                                self.db,
-                                probe_ty,
-                                TyId::const_ty(
-                                    self.db,
-                                    ConstTyId::integer(self.db, expected_arg_ty, BigInt::from(0)),
-                                ),
-                            );
-                        }
+                        cur_kind = next_kind;
                         args.push(TypeConstructArg::Local(binding));
                         any_local = true;
                         continue;
@@ -4843,7 +4845,7 @@ impl<'db> TyChecker<'db> {
                             )
                         },
                     );
-                    probe_ty = TyId::app(self.db, probe_ty, lowered);
+                    cur_kind = next_kind;
                     args.push(TypeConstructArg::Static(lowered));
                 }
                 GenericArg::Const(const_arg) => {
@@ -4870,15 +4872,8 @@ impl<'db> TyChecker<'db> {
                                 binding_ty,
                                 expected_const_ty,
                             );
-                            probe_ty = TyId::app(
-                                self.db,
-                                probe_ty,
-                                TyId::const_ty(
-                                    self.db,
-                                    ConstTyId::integer(self.db, expected_const_ty, BigInt::from(0)),
-                                ),
-                            );
                         }
+                        cur_kind = next_kind;
                         args.push(TypeConstructArg::Local(binding));
                         any_local = true;
                         continue;
@@ -4888,7 +4883,7 @@ impl<'db> TyChecker<'db> {
                         |body| ConstTyId::from_body(self.db, body, expected_const_ty, None),
                     );
                     let lowered = TyId::const_ty(self.db, const_ty);
-                    probe_ty = TyId::app(self.db, probe_ty, lowered);
+                    cur_kind = next_kind;
                     args.push(TypeConstructArg::Static(lowered));
                 }
                 _ => return None,
@@ -4905,7 +4900,8 @@ impl<'db> TyChecker<'db> {
                 args,
             },
         );
-        Some(ExprProp::new(TyId::type_ty(self.db), true))
+        let result_ty = TyId::type_of_kind(self.db, cur_kind);
+        Some(ExprProp::new(result_ty, true))
     }
 
     fn check_path(
@@ -5096,11 +5092,19 @@ impl<'db> TyChecker<'db> {
                         && let Some(expected_kind) = expected
                             .fold_with(self.db, &mut self.table)
                             .is_type_val(self.db)
-                        && ty.kind(self.db).does_match(&expected_kind)
                     {
+                        let candidate = if path.generic_args(self.db).data(self.db).is_empty()
+                            && !ty.kind(self.db).does_match(&expected_kind)
+                        {
+                            ty.base_ty(self.db)
+                        } else {
+                            ty
+                        };
+                        let actual_ty =
+                            TyId::type_of_kind(self.db, candidate.kind(self.db).clone());
                         self.env
-                            .register_value_path_ref(expr, ValuePathRef::TypeValue(ty));
-                        ExprProp::new(TyId::type_ty(self.db), true)
+                            .register_value_path_ref(expr, ValuePathRef::TypeValue(candidate));
+                        ExprProp::new(actual_ty, true)
                     } else if matches!(reso, PathRes::Ty(_))
                         && let Some(ctor_ty) = ty.tuple_struct_ctor_ty(self.db)
                     {

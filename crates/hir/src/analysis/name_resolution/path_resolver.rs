@@ -548,7 +548,10 @@ impl<'db> PathResError<'db> {
                             arg.into_assoc_type_arg().ty(),
                             TypePosition::Type,
                         ),
-                        GenericArg::Const(_) | GenericArg::Mode(_) | GenericArg::Infer => {
+                        GenericArg::Const(_)
+                        | GenericArg::Mode(_)
+                        | GenericArg::Infer
+                        | GenericArg::Kind(_) => {
                             return None;
                         }
                     };
@@ -1584,7 +1587,9 @@ fn trait_arg_path_error<'db>(
     let (ty, position) = match arg {
         GenericArg::Type(ty_arg) => (ty_arg.ty, TypePosition::GenericArg),
         GenericArg::AssocType(binding) => (binding.ty, TypePosition::Type),
-        GenericArg::Const(_) | GenericArg::Mode(_) | GenericArg::Infer => return None,
+        GenericArg::Const(_) | GenericArg::Mode(_) | GenericArg::Infer | GenericArg::Kind(_) => {
+            return None;
+        }
     };
     let mut visited = 0;
     find_written_path(
@@ -3200,6 +3205,20 @@ fn resolve_name_res_reporting<'db>(
     let res = match nameres.kind {
         NameResKind::Prim(prim) => {
             let ty = TyId::from_hir_prim_ty(db, prim);
+            if ty.is_type_val(db).is_some() {
+                let raw_args = path.generic_args(db).data(db);
+                if raw_args.len() == 1
+                    && let GenericArg::Kind(kind_bound) = &raw_args[0]
+                {
+                    let ty = match kind_bound {
+                        Partial::Present(kb) => {
+                            TyId::type_of_kind(db, crate::analysis::ty::ty_lower::lower_kind(kb))
+                        }
+                        Partial::Absent => TyId::invalid(db, InvalidCause::ParseError),
+                    };
+                    return Ok(PathRes::Ty(ty));
+                }
+            }
             PathRes::Ty(apply(ty, &args()))
         }
         NameResKind::Scope(scope_id) => match scope_id {

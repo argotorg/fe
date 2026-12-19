@@ -399,7 +399,7 @@ pub(crate) fn lower_type_expr_body<'db>(
         // CTFE before the surrounding definitions are indexed.
         return TyId::invalid(db, InvalidCause::Other);
     }
-    let expected = TyId::type_ty(db);
+    let expected = infer_type_expr_expected_ty(db, body);
     let const_ty = ConstTyId::from_body(db, body, Some(expected), None);
     let evaluated = const_ty.evaluate(db, Some(expected));
     match evaluated.data(db) {
@@ -416,6 +416,33 @@ pub(crate) fn lower_type_expr_body<'db>(
         ConstTyData::Invalid(ty) => *ty,
         _ => build_stuck_type_eval(db, body, expected),
     }
+}
+
+fn infer_type_expr_expected_ty<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> TyId<'db> {
+    use crate::hir_def::Expr;
+    let exprs = body.exprs(db);
+    if let Some(Expr::Call(callee_expr, _)) =
+        exprs.get(body.expr(db)).and_then(|e| e.clone().to_opt())
+        && let Some(Expr::Path(Partial::Present(callee_path))) =
+            exprs.get(callee_expr).and_then(|e| e.clone().to_opt())
+        && let Ok(NameResKind::Scope(ScopeId::Item(ItemKind::Func(func)))) =
+            resolve_ident_to_bucket(db, callee_path, body.scope())
+                .pick(NameDomain::VALUE)
+                .as_ref()
+                .map(|res| res.kind)
+        && let Some(hir_ret_ty) = func.ret_type_ref(db)
+    {
+        let ret_ty = lower_hir_ty(
+            db,
+            hir_ret_ty,
+            func.scope(),
+            PredicateListId::empty_list(db),
+        );
+        if ret_ty.is_type_val(db).is_some() {
+            return ret_ty;
+        }
+    }
+    TyId::type_ty(db)
 }
 
 fn build_stuck_type_eval<'db>(
@@ -1307,6 +1334,8 @@ pub(crate) fn lower_generic_arg_list_reporting<'db>(
             GenericArg::AssocType(_) => {
                 invalid_argument(index, InvalidCause::AssocBindingNotOnTrait)
             }
+            // Kind arguments are only valid on `Type<K>`, handled in path resolution.
+            GenericArg::Kind(_) => invalid_argument(index, InvalidCause::Other),
         })
         .collect()
 }
@@ -2214,7 +2243,7 @@ fn non_recursive_const_param_ty<'db>(
     }
 }
 
-pub(super) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
+pub(crate) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
     match kind {
         HirKindBound::Mono => Kind::Star,
         HirKindBound::Constraint => Kind::Constraint,

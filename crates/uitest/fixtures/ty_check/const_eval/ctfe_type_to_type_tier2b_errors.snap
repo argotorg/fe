@@ -1,0 +1,28 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_type_to_type_tier2b_errors.fe
+---
+error[3-0011]: given type doesn't match the expected const type
+   ┌─ ctfe_type_to_type_tier2b_errors.fe:30:16
+   │
+30 │ type BadCall = rpow(u256, 0)<u256>
+   │                ^^^^^^^^^^^^^^^^^^^ expected `Type<(* -> *)>` type here, but `Type` is given
+
+error[3-0099]: `Type<(* -> *)>` is a compile-time-only type
+   ┌─ ctfe_type_to_type_tier2b_errors.fe:10:11
+   │
+10 │     ctor: Type<* -> *>,
+   │           ^^^^^^^^^^^^ a compile-time-only type cannot be a field
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_type_to_type_tier2b_errors.fe:14:5
+   │
+14 │     Id
+   │     ^^ expected `Type`, but `Type<(* -> *)>` is given
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_type_to_type_tier2b_errors.fe:18:5
+   │
+18 │     Comp<t, h>
+   │     ^^^^^^^^^^ expected `Type<(* -> *)>`, but `Type` is given

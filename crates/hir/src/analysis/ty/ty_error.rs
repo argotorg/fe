@@ -307,7 +307,7 @@ pub(crate) fn path_arg_diags<'db>(
                         }
                     }
                 }
-                GenericArg::Const(_) => Vec::new(),
+                GenericArg::Const(_) | GenericArg::Kind(_) => Vec::new(),
                 GenericArg::Mode(_) => vec![TyLowerDiag::ModeArgNotShape(span.into()).into()],
                 GenericArg::Infer => vec![TyLowerDiag::InferArgOutsideCall(span.into()).into()],
             }
@@ -752,7 +752,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             let mut slot_idx = 0usize;
             for (arg, arg_span) in path_generic_args(db, path, path_span) {
                 match arg {
-                    GenericArg::Infer | GenericArg::Mode(_) => slot_idx += 1,
+                    GenericArg::Infer | GenericArg::Mode(_) | GenericArg::Kind(_) => slot_idx += 1,
                     GenericArg::Type(_) | GenericArg::Const(_) => {
                         let param = match params {
                             Some(params) => params
@@ -811,6 +811,7 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                     GenericArg::Infer => self
                         .diags
                         .push(TyLowerDiag::InferArgOutsideCall(arg_span.into()).into()),
+                    GenericArg::Kind(_) => {}
                 }
             }
         }

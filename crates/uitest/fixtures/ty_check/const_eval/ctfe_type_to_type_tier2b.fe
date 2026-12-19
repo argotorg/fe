@@ -1,0 +1,103 @@
+struct Id<A> {
+    val: A,
+}
+
+struct Pair<A> {
+    fst: A,
+    snd: A,
+}
+
+struct Comp<F: * -> *, G: * -> *, A> {
+    inner: F<G<A>>,
+}
+
+trait Sum {
+    fn sum(self) -> u256
+}
+
+impl Sum for u256 {
+    fn sum(self) -> u256 {
+        self
+    }
+}
+
+impl<A> Sum for Id<A>
+where
+    A: Sum,
+{
+    fn sum(self) -> u256 {
+        self.val.sum()
+    }
+}
+
+impl<A> Sum for Pair<A>
+where
+    A: Sum,
+{
+    fn sum(self) -> u256 {
+        self.fst.sum() + self.snd.sum()
+    }
+}
+
+impl<F: * -> *, G: * -> *, A> Sum for Comp<F, G, A>
+where
+    F<G<A>>: Sum,
+{
+    fn sum(self) -> u256 {
+        self.inner.sum()
+    }
+}
+
+fn rpow(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Id
+    } else {
+        let prev = rpow(h, n - 1)
+        Comp<prev, h>
+    }
+}
+
+type RTree0 = rpow(Pair, 0)<u256>
+type RTree1 = rpow(Pair, 1)<u256>
+type RTree2 = rpow(Pair, 2)<u256>
+type RTree<const N: usize, A> = rpow(Pair, N)<A>
+
+fn sum_rpow<H: * -> *, const N: usize, A>(_ x: rpow(H, N)<A>) -> u256
+where
+    rpow(H, N)<A>: Sum,
+{
+    x.sum()
+}
+
+fn sum_rpow_eq<H: * -> *, const N: usize, const M: usize, A>(_ x: rpow(H, N)<A>) -> u256
+where
+    N == M,
+    rpow(H, M)<A>: Sum,
+{
+    sum_rpow<H, M, A>(x)
+}
+
+fn exercise() -> u256 {
+    let t0: RTree0 = Id { val: 1 }
+    let t1: RTree1 = Comp {
+        inner: Id {
+            val: Pair { fst: 2, snd: 3 },
+        },
+    }
+    let t2: RTree2 = Comp {
+        inner: Comp {
+            inner: Id {
+                val: Pair {
+                    fst: Pair { fst: 4, snd: 5 },
+                    snd: Pair { fst: 6, snd: 7 },
+                },
+            },
+        },
+    }
+    let r0: RTree<0, u256> = Id { val: 8 }
+    let s0 = sum_rpow<Pair, 0, u256>(t0)
+    let s1 = sum_rpow<Pair, 1, u256>(t1)
+    let s2 = sum_rpow<Pair, 2, u256>(t2)
+    let s3 = sum_rpow_eq<Pair, 0, 0, u256>(r0)
+    s0 + s1 + s2 + s3
+}

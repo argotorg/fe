@@ -281,7 +281,8 @@ ast_node! {
     | SK::ConstGenericArg
     | SK::AssocTypeGenericArg
     | SK::ModeGenericArg
-    | SK::InferGenericArg,
+    | SK::InferGenericArg
+    | SK::KindGenericArg,
 }
 impl GenericArg {
     pub fn kind(&self) -> GenericArgKind {
@@ -300,6 +301,9 @@ impl GenericArg {
             }
             SK::InferGenericArg => {
                 GenericArgKind::Infer(AstNode::cast(self.syntax().clone()).unwrap())
+            }
+            SK::KindGenericArg => {
+                GenericArgKind::Kind(AstNode::cast(self.syntax().clone()).unwrap())
             }
             _ => unreachable!(),
         }
@@ -530,6 +534,18 @@ pub enum GenericArgKind {
     AssocType(AssocTypeGenericArg),
     Mode(ModeGenericArg),
     Infer(InferGenericArg),
+    Kind(KindGenericArg),
+}
+
+ast_node! {
+    /// `*` or `* -> *`: a kind argument, `Type<* -> *>`.
+    pub struct KindGenericArg,
+    SK::KindGenericArg,
+}
+impl KindGenericArg {
+    pub fn kind_bound(&self) -> Option<KindBound> {
+        support::child(self.syntax())
+    }
 }
 
 ast_node! {
