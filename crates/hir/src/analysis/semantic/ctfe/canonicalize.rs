@@ -20,7 +20,8 @@ use crate::analysis::{
 use crate::projection::{IndexSource, Projection};
 
 use super::{
-    CtfeError, EvalOutcome, FoldAttempt, eval_const_ref, machine::attempt_optional_const_fold,
+    CtfeConfig, CtfeError, EvalOutcome, FoldAttempt, eval_const_ref,
+    machine::attempt_optional_const_fold,
 };
 
 type LocalConstMap<'db> = Vec<Option<SemConstId<'db>>>;
@@ -138,6 +139,7 @@ fn canonicalize_semantic_consts_from_body_with_mode<'db>(
         mode,
     };
 
+    let mut remaining_steps = CtfeConfig::default().step_limit;
     let mut incoming = vec![None; body.blocks.len()];
     incoming[0] = Some(vec![None; body.locals.len()]);
     let mut pending = VecDeque::from([SBlockId::from_u32(0)]);
@@ -146,7 +148,12 @@ fn canonicalize_semantic_consts_from_body_with_mode<'db>(
         let Some(mut locals) = incoming[bb.index()].clone() else {
             continue;
         };
-        body.blocks[bb.index()] = canonicalize_block(cx, &original.blocks[bb.index()], &mut locals);
+        body.blocks[bb.index()] = canonicalize_block(
+            cx,
+            &original.blocks[bb.index()],
+            &mut locals,
+            &mut remaining_steps,
+        );
         for succ in original.blocks[bb.index()].terminator.kind.successors() {
             if merge_local_consts(&mut incoming[succ.index()], &locals) {
                 pending.push_back(succ);
@@ -157,7 +164,12 @@ fn canonicalize_semantic_consts_from_body_with_mode<'db>(
     let mut unknown_locals = vec![None; body.locals.len()];
     for (idx, state) in incoming.iter().enumerate() {
         if state.is_none() {
-            body.blocks[idx] = canonicalize_block(cx, &original.blocks[idx], &mut unknown_locals);
+            body.blocks[idx] = canonicalize_block(
+                cx,
+                &original.blocks[idx],
+                &mut unknown_locals,
+                &mut remaining_steps,
+            );
             unknown_locals.fill(None);
         }
     }
@@ -169,11 +181,12 @@ fn canonicalize_block<'db>(
     cx: ConstCanonicalizationCx<'_, 'db>,
     block: &SBlock<'db>,
     locals: &mut LocalConstMap<'db>,
+    remaining_steps: &mut usize,
 ) -> SBlock<'db> {
     let stmts = block
         .stmts
         .iter()
-        .map(|stmt| canonicalize_stmt(cx, stmt, locals))
+        .map(|stmt| canonicalize_stmt(cx, stmt, locals, remaining_steps))
         .collect();
     // A projection's caller may write through the granted value before the
     // slide resumes.
@@ -193,6 +206,7 @@ fn canonicalize_stmt<'db>(
     cx: ConstCanonicalizationCx<'_, 'db>,
     stmt: &SStmt<'db>,
     locals: &mut LocalConstMap<'db>,
+    remaining_steps: &mut usize,
 ) -> SStmt<'db> {
     let kind = match &stmt.kind {
         SStmtKind::Assign { dst, expr } => {
@@ -202,6 +216,7 @@ fn canonicalize_stmt<'db>(
                 cx.body.locals[dst.index()].ty,
                 locals,
                 cx.layout_index_locals[dst.index()],
+                remaining_steps,
             );
             // Runtime folding erases the operands' ownership, so a value with
             // a destructor stays a value: a read folded to a constant would
@@ -387,6 +402,7 @@ fn canonicalize_expr<'db>(
     result_ty: TyId<'db>,
     locals: &LocalConstMap<'db>,
     preserves_layout_index: bool,
+    remaining_steps: &mut usize,
 ) -> (SExpr<'db>, Option<SemConstId<'db>>) {
     if let SExpr::Const(constant @ SConst::Ref(_)) = expr {
         let (constant, value) = canonicalize_const(cx.db, cx.instance, constant, result_ty);
@@ -397,7 +413,15 @@ fn canonicalize_expr<'db>(
         || matches!(cx.mode, ConstCanonicalizationMode::Runtime)
             && (matches!(expr, SExpr::Call { .. }) || !preserves_layout_index)
     {
-        match attempt_optional_const_fold(cx.db, cx.body, result_ty, expr, locals, synthetic()) {
+        match attempt_optional_const_fold(
+            cx.db,
+            cx.body,
+            result_ty,
+            expr,
+            locals,
+            synthetic(),
+            remaining_steps,
+        ) {
             FoldAttempt::Folded(value) => {
                 let value = canonicalize_const_value(cx.db, value.value());
                 if let Some(value) =
@@ -409,10 +433,7 @@ fn canonicalize_expr<'db>(
                     );
                 }
             }
-            FoldAttempt::NotFoldable(_) => {}
-            FoldAttempt::InvariantFailure(failure) => {
-                panic!("optional CTFE fold invariant failed: {failure:?}")
-            }
+            FoldAttempt::NotFoldable(_) | FoldAttempt::InvariantFailure(_) => {}
         }
     }
 

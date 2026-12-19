@@ -10,11 +10,11 @@ error[3-0073]: compile-time destructor in `fn drop_inside_mut`
 161 │         drop_inside_mut()
     │         ^^^^^^^^^^^^^^^^^ while evaluating this
 
-error[3-0073]: non-const function call in const context
+error[3-0073]: unsupported call in const context
     ┌─ capability_gated_local_mut_effects.fe:177:9
     │
 170 │     c.value += unsafe { host_tick() }
-    │                         ----------- calls in const context must be `const fn`
+    │                         ----------- cannot be called in const context
     ·
 177 │         host_inside_mut()
     │         ^^^^^^^^^^^^^^^^^ while evaluating this

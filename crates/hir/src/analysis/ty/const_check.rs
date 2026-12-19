@@ -1,3 +1,5 @@
+use salsa::SalsaValue;
+
 use crate::analysis::HirAnalysisDb;
 use crate::analysis::semantic::{SemanticInstanceKey, instance::row_expansion_for_key};
 use crate::analysis::ty::corelib::ctfe_extern_intrinsic_kind;
@@ -13,13 +15,18 @@ use crate::semantic::{EffectEnvView, EffectRequirement, EffectRequirementKey};
 use crate::span::DynLazySpan;
 
 /// Execution capability profile for compile-time evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum EvalProfile {
+///
+/// A profile governs what a callee or instance may do when entered at compile
+/// time. `const fn` declarations are checked eagerly once for every possible
+/// instantiation under [`EvalProfile::PureType`], whereas ordinary `fn` items are
+/// admitted per instantiation when actually called at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub enum EvalProfile {
     /// Pure compile-time evaluation for types, constants, array lengths,
     /// `where` predicates, and opportunistic folding of pure `const fn` calls.
     ///
-    /// Future metaprogramming or proof-checking profiles must be added here
-    /// alongside their own distinct capability and sealing boundaries.
+    /// Future metaprogramming or reflection profiles belong here alongside
+    /// their own capability and sealing boundaries.
     PureType,
 }
 
@@ -221,6 +228,10 @@ pub(crate) fn body_supports_const_closures(db: &dyn HirAnalysisDb, body: Body<'_
         )
 }
 
+/// Declaration-time admission check for `const fn` bodies: verifies that all
+/// instantiations satisfy `EvalProfile::PureType` regardless of generic
+/// parameters. Ordinary functions omit this check and are verified per
+/// instantiation when evaluated at compile time.
 pub(crate) fn check_const_fn_body<'db>(
     db: &'db dyn HirAnalysisDb,
     func: Func<'db>,
@@ -231,7 +242,7 @@ pub(crate) fn check_const_fn_body<'db>(
         return Vec::new();
     };
 
-    let mut diags = ConstFnChecker::run(db, body, typed_body, true).diags;
+    let mut diags = ConstFnChecker::run(db, body, typed_body, EvalProfile::PureType, true).diags;
     if const_fn_requirements(db, func, mode).is_none() {
         diags.insert(
             0,
@@ -247,7 +258,7 @@ pub(crate) fn check_const_body_expressions<'db>(
     body: Body<'db>,
     typed_body: &TypedBody<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
-    ConstFnChecker::run(db, body, typed_body, false).diags
+    ConstFnChecker::run(db, body, typed_body, EvalProfile::PureType, false).diags
 }
 
 /// The first call that a constant may not make, as the failure evaluation
@@ -260,13 +271,14 @@ pub(crate) fn const_body_language_failure<'db>(
     typed_body: &TypedBody<'db>,
     allow_closures: bool,
 ) -> Option<InvalidCause<'db>> {
-    ConstFnChecker::run(db, body, typed_body, allow_closures).failure
+    ConstFnChecker::run(db, body, typed_body, EvalProfile::PureType, allow_closures).failure
 }
 
 struct ConstFnChecker<'db, 'a> {
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     typed_body: &'a TypedBody<'db>,
+    profile: EvalProfile,
     allow_closures: bool,
     diags: Vec<FuncBodyDiag<'db>>,
     failure: Option<InvalidCause<'db>>,
@@ -277,12 +289,14 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         db: &'db dyn HirAnalysisDb,
         body: Body<'db>,
         typed_body: &'a TypedBody<'db>,
+        profile: EvalProfile,
         allow_closures: bool,
     ) -> Self {
         let mut checker = Self {
             db,
             body,
             typed_body,
+            profile,
             allow_closures,
             diags: Vec::new(),
             failure: None,
@@ -296,8 +310,8 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         self.failure.get_or_insert(failure);
     }
 
-    /// Reports a callee that a `const fn` cannot call at `site`, and returns
-    /// whether it reported one.
+    /// Reports a callee that cannot be called under `self.profile` at `site`,
+    /// and returns whether it reported one.
     fn check_callable(
         &mut self,
         primary: DynLazySpan<'db>,
@@ -309,24 +323,23 @@ impl<'db, 'a> ConstFnChecker<'db, 'a> {
         };
 
         let (body, expr) = (self.body, site);
-        let (diag, failure) =
-            match EvalProfile::PureType.admit_func(self.db, callee, callable.mode()) {
-                CalleeAdmission::Executable | CalleeAdmission::SymbolicExtern => return false,
-                CalleeAdmission::DisallowedExtern => (
-                    BodyDiag::ConstFnNonConstCall {
-                        primary,
-                        callee: callable.callable_def(),
-                    },
-                    InvalidCause::ConstEvalNonConstCall { body, expr },
-                ),
-                CalleeAdmission::UnsupportedEffects => (
-                    BodyDiag::ConstFnEffectfulCall {
-                        primary,
-                        callee: callable.callable_def(),
-                    },
-                    InvalidCause::ConstEvalUnsupported { body, expr },
-                ),
-            };
+        let (diag, failure) = match self.profile.admit_func(self.db, callee, callable.mode()) {
+            CalleeAdmission::Executable | CalleeAdmission::SymbolicExtern => return false,
+            CalleeAdmission::DisallowedExtern => (
+                BodyDiag::ConstFnNonConstCall {
+                    primary,
+                    callee: callable.callable_def(),
+                },
+                InvalidCause::ConstEvalNonConstCall { body, expr },
+            ),
+            CalleeAdmission::UnsupportedEffects => (
+                BodyDiag::ConstFnEffectfulCall {
+                    primary,
+                    callee: callable.callable_def(),
+                },
+                InvalidCause::ConstEvalUnsupported { body, expr },
+            ),
+        };
         self.push(diag, failure);
         true
     }

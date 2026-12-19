@@ -5,6 +5,7 @@ mod primitive;
 mod request;
 mod service;
 
+pub use crate::analysis::ty::const_check::EvalProfile;
 pub use canonicalize::canonicalize_semantic_consts;
 pub(crate) use canonicalize::{
     canonicalize_semantic_const_refs, canonicalize_semantic_consts_for_runtime,

@@ -44,11 +44,11 @@ fn bump_now() -> u256 uses (c: mut Counter) {
     c.bump()
 }
 
-const BAD_EFF: u256 = {
+const OK_LOCAL_MUT_EFF: u256 = {
     var box = BoxCounter { n: 0 }
     with (Counter = box) {
         bump_now()
     }
 }
 
-static_assert(A == 42 && B == 7 && C == 42 && D == 42)
+static_assert(A == 42 && B == 7 && C == 42 && D == 42 && OK_LOCAL_MUT_EFF == 1)
