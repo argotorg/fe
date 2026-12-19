@@ -263,10 +263,10 @@ impl GitResolver {
                     let mut repo = self.clone_repository(description, checkout_path)?;
                     self.checkout_revision(
                         &mut repo,
-                        checkout_path,
                         &oid,
                         requested_coverage.sparse_path(),
                         /* destination_is_initially_empty */ true,
+                        None,
                     )?;
                     self.write_checkout_coverage_marker(
                         &repo,
@@ -289,10 +289,10 @@ impl GitResolver {
                 let mut repo = self.clone_repository(description, checkout_path)?;
                 self.checkout_revision(
                     &mut repo,
-                    checkout_path,
                     &oid,
                     requested_coverage.sparse_path(),
                     /* destination_is_initially_empty */ true,
+                    None,
                 )?;
                 self.write_checkout_coverage_marker(&repo, requested_coverage.sparse_path(), &oid)?;
                 return Ok(CheckoutStatus::Fresh);
@@ -307,13 +307,13 @@ impl GitResolver {
                 || requested_coverage.clone(),
                 |current| current.merge(&requested_coverage),
             );
-            let destination_is_initially_empty = false;
+
             self.checkout_revision(
                 &mut repo,
-                checkout_path,
                 &oid,
                 target_coverage.sparse_path(),
-                destination_is_initially_empty,
+                false,
+                current_coverage.as_ref(),
             )?;
             self.write_checkout_coverage_marker(&repo, target_coverage.sparse_path(), &oid)?;
             return Ok(CheckoutStatus::Existing);
@@ -331,10 +331,10 @@ impl GitResolver {
         let mut repo = self.clone_repository(description, checkout_path)?;
         self.checkout_revision(
             &mut repo,
-            checkout_path,
             &oid,
             requested_coverage.sparse_path(),
             /* destination_is_initially_empty */ true,
+            None,
         )?;
         self.write_checkout_coverage_marker(&repo, requested_coverage.sparse_path(), &oid)?;
         Ok(CheckoutStatus::Fresh)
@@ -343,10 +343,10 @@ impl GitResolver {
     fn checkout_revision(
         &self,
         repo: &mut gix::Repository,
-        checkout_path: &Utf8Path,
         oid: &gix::ObjectId,
         sparse_path: Option<&Utf8Path>,
         destination_is_initially_empty: bool,
+        published: Option<&CheckoutCoverage>,
     ) -> Result<(), GitResolutionError> {
         let commit =
             repo.find_commit(*oid)
@@ -367,38 +367,47 @@ impl GitResolver {
                     error: error.to_string(),
                 })?;
 
-        if let Some(sparse_path) = sparse_path {
-            let preserved_configs = sparse_checkout_ancestor_config_paths(sparse_path)
-                .map_err(|message| GitResolutionError::Checkout {
-                    rev: oid.to_string(),
-                    error: message,
-                })?
-                .into_iter()
-                .map(String::into_bytes)
-                .collect::<Vec<_>>();
-            if let Some(prefix) = sparse_checkout_prefix(sparse_path).map_err(|message| {
-                GitResolutionError::Checkout {
-                    rev: oid.to_string(),
-                    error: message,
-                }
-            })? {
-                let prefix = prefix.as_bytes().as_bstr();
-                index.remove_entries(|_idx, path, _entry| {
-                    !path.starts_with(prefix)
-                        && !preserved_configs
-                            .iter()
-                            .any(|config_path| path == config_path.as_slice().as_bstr())
-                });
-            }
-        } else {
-            // Full checkouts are handled by leaving the index intact.
-            let _ = checkout_path;
-        }
-
         let workdir = repo.workdir().ok_or_else(|| GitResolutionError::Checkout {
             rev: oid.to_string(),
             error: "Bare repositories cannot be checked out".to_string(),
         })?;
+        let paths = |sparse: &Utf8Path| {
+            SparsePaths::new(sparse).map_err(|error| GitResolutionError::Checkout {
+                rev: oid.to_string(),
+                error,
+            })
+        };
+        if let Some(sparse) = sparse_path {
+            let requested = paths(sparse)?;
+            index.remove_entries(|_, path, _| !requested.contains(path));
+        }
+
+        // A reader may keep using a published path after the checkout lock is
+        // released. Widening may add files but must never truncate those paths,
+        // including the fe.toml files above a sparse subtree.
+        if let Some(published) = published {
+            let sparse = published.sparse_path().map(paths).transpose()?;
+            for (entry, path) in index.entries_mut_with_paths() {
+                if sparse.as_ref().is_none_or(|paths| paths.contains(path)) {
+                    let relative = gix::path::try_from_bstr(path).map_err(|error| {
+                        GitResolutionError::Checkout {
+                            rev: oid.to_string(),
+                            error: error.to_string(),
+                        }
+                    })?;
+                    match fs::symlink_metadata(workdir.join(relative)) {
+                        Ok(_) => entry.flags.insert(gix::index::entry::Flags::SKIP_WORKTREE),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(GitResolutionError::Checkout {
+                                rev: oid.to_string(),
+                                error: err.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
 
         let objects =
             repo.objects
@@ -434,6 +443,12 @@ impl GitResolver {
             error: error.to_string(),
         })?;
 
+        // SKIP_WORKTREE is only an instruction to this checkout operation.
+        if published.is_some() {
+            for entry in index.entries_mut() {
+                entry.flags.remove(gix::index::entry::Flags::SKIP_WORKTREE);
+            }
+        }
         index
             .write(Default::default())
             .map_err(|error| GitResolutionError::Checkout {
@@ -498,22 +513,25 @@ impl GitResolver {
                     source,
                 }
             })?;
-            fs::write(&sparse_marker, root.as_bytes()).map_err(|source| {
-                GitResolutionError::PrepareCheckoutDirectory {
+            // Readers probe coverage without taking the writers' lock. Publish
+            // the complete root atomically and keep the old marker on failure.
+            let tmp = sparse_marker.with_extension("tmp");
+            fs::write(&tmp, root.as_bytes())
+                .and_then(|()| fs::rename(tmp, &sparse_marker))
+                .map_err(|source| GitResolutionError::PrepareCheckoutDirectory {
                     path: utf8_path_buf(&sparse_marker, &self.checkout_root),
                     source,
-                }
-            })?;
+                })?;
         } else {
-            remove_marker_if_exists(&sparse_marker).map_err(|source| {
-                GitResolutionError::PrepareCheckoutDirectory {
-                    path: utf8_path_buf(&sparse_marker, &self.checkout_root),
-                    source,
-                }
-            })?;
             fs::write(&full_marker, b"").map_err(|source| {
                 GitResolutionError::PrepareCheckoutDirectory {
                     path: utf8_path_buf(&full_marker, &self.checkout_root),
+                    source,
+                }
+            })?;
+            remove_marker_if_exists(&sparse_marker).map_err(|source| {
+                GitResolutionError::PrepareCheckoutDirectory {
+                    path: utf8_path_buf(&sparse_marker, &self.checkout_root),
                     source,
                 }
             })?;
@@ -741,6 +759,28 @@ fn repo_relative_path_string(path: &Utf8Path) -> String {
     path.iter().collect::<Vec<_>>().join("/")
 }
 
+struct SparsePaths {
+    prefix: String,
+    ancestor_configs: Vec<String>,
+}
+
+impl SparsePaths {
+    fn new(root: &Utf8Path) -> Result<Self, String> {
+        Ok(Self {
+            prefix: sparse_checkout_prefix(root)?.ok_or("empty sparse checkout root")?,
+            ancestor_configs: sparse_checkout_ancestor_config_paths(root)?,
+        })
+    }
+
+    fn contains(&self, path: &gix::bstr::BStr) -> bool {
+        path.starts_with(self.prefix.as_bytes())
+            || self
+                .ancestor_configs
+                .iter()
+                .any(|config| path == config.as_bytes().as_bstr())
+    }
+}
+
 fn sparse_checkout_ancestor_config_paths(path: &Utf8Path) -> Result<Vec<String>, String> {
     let normalized = normalize_relative_path(path)?;
     let mut configs = vec!["fe.toml".to_string()];
@@ -779,8 +819,7 @@ fn sparse_checkout_prefix(path: &Utf8Path) -> Result<Option<String>, String> {
 fn read_sparse_checkout_marker(repo: &gix::Repository) -> Option<String> {
     let marker = repo.git_dir().join(SPARSE_CHECKOUT_MARKER);
     let root = fs::read_to_string(marker).ok()?;
-    let root = root.trim();
-    (!root.is_empty()).then(|| root.to_owned())
+    (!root.is_empty()).then_some(root)
 }
 
 fn remove_marker_if_exists(path: &std::path::Path) -> io::Result<()> {
@@ -1266,6 +1305,69 @@ mod tests {
             ),
             other => panic!("expected checkout error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn widening_keeps_published_files_stable_for_readers() {
+        use std::{io::Read, time::SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
+        let repo = root.join("remote");
+        // The marker stores an exact Git path, including a leading space.
+        fs::create_dir_all(repo.join(" alpha/src")).unwrap();
+        fs::create_dir_all(repo.join("beta")).unwrap();
+        git(&repo, &["init"]);
+        fs::write(repo.join("fe.toml"), "workspace config").unwrap();
+        fs::write(repo.join(" alpha/src/lib.fe"), "published source").unwrap();
+        fs::write(repo.join("beta/fe.toml"), "new config").unwrap();
+        let rev = commit_all(&repo, "two ingots");
+        let full = GitDescription::new(Url::from_directory_path(&repo).unwrap(), rev);
+        let resolver = GitResolver::new(root.join("cache"));
+        let alpha = full.clone().with_path(" alpha");
+        let first = resolver.ensure_checkout_resource(&alpha).unwrap();
+        assert!(resolver.has_valid_cached_checkout(&alpha));
+        let checkout = first.checkout_path;
+        // Hold readers across a real checkout on another thread. Backdate
+        // files so even a truncate+rewrite between two reads is detectable.
+        let mut readers = [
+            (" alpha/src/lib.fe", "published source"),
+            ("fe.toml", "workspace config"),
+        ]
+        .map(|(path, contents)| {
+            let path = checkout.join(path);
+            let file = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86400))
+                .unwrap();
+            let modified = file.metadata().unwrap().modified().unwrap();
+            (path, file, modified, contents)
+        });
+        std::thread::scope(|s| {
+            s.spawn(|| resolver.ensure_checkout_resource(&full.clone().with_path("beta")))
+                .join()
+                .unwrap()
+                .unwrap();
+        });
+        for (path, reader, modified, expected) in &mut readers {
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            assert_eq!(text, *expected);
+            assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), *modified);
+        }
+        assert_eq!(
+            fs::read_to_string(checkout.join("beta/fe.toml")).unwrap(),
+            "new config"
+        );
+        assert!(resolver.has_valid_cached_checkout(&full));
+        assert!(
+            git(&checkout, &["ls-files", "-v"])
+                .lines()
+                .all(|line| line.starts_with("H "))
+        );
     }
 
     #[test]
