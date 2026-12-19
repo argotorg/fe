@@ -1904,6 +1904,10 @@ pub(crate) fn evaluate_const_ty<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    let caller_policy = match const_ty.data(db) {
+        ConstTyData::UnEvaluated { policy, .. } => Some(*policy),
+        _ => None,
+    };
     let (key_const_ty, key_expected_ty) = match const_ty.data(db) {
         ConstTyData::UnEvaluated {
             body,
@@ -1935,6 +1939,29 @@ pub(crate) fn evaluate_const_ty<'db>(
     let (evaluated, origin) = evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty);
     if evaluated == key_const_ty {
         (const_ty, origin)
+    } else if let Some(policy) = caller_policy
+        && let ConstTyData::UnEvaluated {
+            body,
+            ty,
+            template_ty,
+            const_def,
+            capture,
+            policy: eval_policy,
+        } = evaluated.data(db)
+        && *eval_policy != policy
+    {
+        let restored = ConstTyId::new(
+            db,
+            ConstTyData::UnEvaluated {
+                body: *body,
+                ty: *ty,
+                template_ty: *template_ty,
+                const_def: *const_def,
+                capture: capture.clone(),
+                policy,
+            },
+        );
+        (restored, origin)
     } else {
         (evaluated, origin)
     }
@@ -2602,6 +2629,17 @@ fn evaluate_const_ty_cycle_initial<'db>(
     (const_ty, ArgumentFailureOrigin::Application)
 }
 
+fn non_cycle_const_failure<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
+    let cause = match const_ty.data(db) {
+        ConstTyData::Invalid(ty) => ty.invalid_cause(db),
+        _ => const_ty.ty(db).invalid_cause(db),
+    };
+    matches!(
+        cause,
+        Some(cause) if !matches!(cause, InvalidCause::TypeLoweringCycle | InvalidCause::Other)
+    )
+}
+
 /// Keeps an oscillating ill-formed evaluation cycle from toggling between an
 /// invalid evaluation and a recovered value past the bounded fixpoint window,
 /// locking in the real failure once seen.
@@ -2613,7 +2651,7 @@ fn evaluate_const_ty_cycle_fn<'db>(
     _const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
-    if cycle.iteration() >= 8 && matches!(last.0.data(db), ConstTyData::Invalid(_)) {
+    if cycle.iteration() >= 8 && non_cycle_const_failure(db, last.0) {
         *last
     } else {
         value

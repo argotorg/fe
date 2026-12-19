@@ -351,7 +351,7 @@ fn omitted_and_written_arguments_name_different_families() {
     );
 
     // Omitting a closed default, writing its value, and writing an equivalent
-    // constant expression all intern as one family.
+    // constant expression canonicalize to one family under `ConstCanonMode::Identity`.
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(
         "family_default_identity.fe".into(),
@@ -4445,6 +4445,74 @@ type AppliedU8 = App<trait LoopF<3>, u8>
 ";
     assert_eq!(
         diagnostic_codes("family_closed_loop_match.fe", loop_match),
+        Vec::<String>::new()
+    );
+
+    // Nested deferred constants in non-const closed defaults and associated bindings
+    // of applied trait families are still checked by ground constant demand.
+    let nested_non_const_default = "\
+struct S<const N: usize> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+trait Tr<const A: usize, T = S<{ 1 / (A - 1) }>> {}
+type Bad = App<trait Tr<1>, u8>
+";
+    assert_eq!(
+        diagnostic_codes(
+            "family_applied_nested_non_const_default.fe",
+            nested_non_const_default
+        ),
+        ["3-0025"]
+    );
+
+    let assoc_binding_nested_const = "\
+struct S<const N: usize> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+trait TrBinding {
+    type Assoc
+}
+type BadBinding = App<trait TrBinding<Assoc = S<{ 1 / 0 }>>, u8>
+";
+    assert_eq!(
+        diagnostic_codes(
+            "family_applied_binding_nested_const.fe",
+            assoc_binding_nested_const
+        ),
+        ["3-0025"]
+    );
+
+    // Indirect cycles through struct defaults and type-alias const parameter defaults
+    // keep the closed-default check order-independent.
+    let indirect_cycles = "\
+const fn sz<T>() -> usize { 1 }
+struct Fam<P: * -> Constraint> {}
+struct Holder<T, U = Fam<trait A>> {}
+trait A<T = Holder<u8>> {}
+type X1 = Fam<trait A>
+type Y1 = Holder<u8>
+
+type Alias<const N: usize = { sz<Fam<trait B>>() }> = [u8; N]
+trait B<T = Alias> {}
+type X2 = Fam<trait B>
+type Y2 = Alias
+";
+    assert_eq!(
+        diagnostic_codes("family_indirect_cycles.fe", indirect_cycles),
+        Vec::<String>::new()
+    );
+
+    // Closed trait defaults with erased formed_types operands keep explicit-only
+    // captures when applied.
+    let erased_formed = "\
+type Id<const X: usize> = u8
+trait Tr<const N: usize, T = Id<{ N + 1 }>> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+type Use = App<trait Tr<3>, u8>
+";
+    assert_eq!(
+        diagnostic_codes("family_erased_formed_explicit_capture.fe", erased_formed),
         Vec::<String>::new()
     );
 }

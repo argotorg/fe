@@ -1572,10 +1572,17 @@ pub(crate) fn demanded_ground_const_cause<'db>(
             if let TyData::TyBase(TyBase::TraitFamily(family)) = head.data(self.db)
                 && args.len() == family.subject_slot(self.db) + 1
             {
-                // `written_goal_wf` -> `family_goal` owns validating the
-                // arguments of an applied trait family; only visit the
-                // subject so ground constants inside it are still checked.
-                self.visit_ty(args[family.subject_slot(self.db)]);
+                // `written_goal_wf` -> `family_goal` owns evaluating top-level
+                // const arguments in the written prefix of an applied family;
+                // still visit nested constants in non-const arguments, bindings,
+                // and the subject.
+                let written = usize::from(family.written(self.db));
+                for (idx, &arg) in args.iter().enumerate() {
+                    if idx < written && matches!(arg.data(self.db), TyData::ConstTy(_)) {
+                        continue;
+                    }
+                    self.visit_ty(arg);
+                }
                 return;
             }
             if let TyData::ConstTy(const_ty) = ty.data(self.db)

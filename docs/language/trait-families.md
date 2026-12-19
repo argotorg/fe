@@ -246,8 +246,10 @@ without asserting or requiring it, so a goal that has no implementation, such as
   fails for the written arguments (`trait Tr<const A: usize, const D: usize = {
   A + 1 }, Rhs = Self, const B: usize = { 1 / (A - 1) }>` written `trait Tr<1>`)
   is accepted in `Fam<trait Tr<1>>`, and reported where the family is applied
-  to a subject. Closed defaults before any `Self`-dependent parameter complete
-  onto the family itself.
+  to a subject. Closed defaults before any `Self`-dependent parameter (such as
+  `D = { A + 1 }`) complete onto `trait Tr<1>`, and deferred closed defaults
+  are validated at type-alias and goal well-formedness sites as struct defaults
+  are.
 - An application formed in generic code, `Requirement<P<T>>`, is checked where
   it is written and not again after `P` and `T` are replaced in a field of a
   struct or an enum, as for other type constructor parameters. `struct Hold<P:
