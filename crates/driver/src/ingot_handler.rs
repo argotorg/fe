@@ -779,6 +779,54 @@ impl<'a> IngotHandler<'a> {
         }
     }
 
+    fn current_workspace_config(&mut self, url: &Url) -> Result<Config, String> {
+        if let Ok(path) = url.to_file_path()
+            && !path.join("fe.toml").is_file()
+        {
+            return Err(format!("Missing config at {}fe.toml", url));
+        }
+        self.config_from_db_or_disk(url)
+    }
+
+    fn is_owned_by_other_workspace(&mut self, workspace_root: &Url, member_url: &Url) -> bool {
+        let Some(owner) = self
+            .db
+            .dependency_graph()
+            .workspace_root_for_member(self.db, member_url)
+        else {
+            return false;
+        };
+        if owner == *workspace_root {
+            return false;
+        }
+        let still_owned = match self.current_workspace_config(&owner) {
+            Ok(Config::Workspace(workspace_config)) => crate::expand_workspace_members(
+                &workspace_config.workspace,
+                &owner,
+                WorkspaceMemberSelection::All,
+            )
+            .is_ok_and(|all_members| all_members.iter().any(|m| m.url == *member_url)),
+            _ => false,
+        };
+        if !still_owned {
+            self.db
+                .dependency_graph()
+                .unregister_workspace_member_root(self.db, member_url);
+            self.db
+                .dependency_graph()
+                .remove_workspace_member_record(self.db, &owner, member_url);
+            self.db
+                .dependency_graph()
+                .unregister_checked_workspace_builtin_member(
+                    self.db,
+                    Some(&owner),
+                    None,
+                    member_url,
+                );
+        }
+        still_owned
+    }
+
     fn workspace_member_metadata_from_db_or_disk(
         &mut self,
         member: &crate::ExpandedWorkspaceMember,
@@ -1270,6 +1318,12 @@ impl<'a> IngotHandler<'a> {
                         WorkspaceMemberSelection::All,
                     ) {
                         Ok(all_members) => {
+                            for member in &all_members {
+                                if member.url != *workspace_root {
+                                    let _ = self
+                                        .is_owned_by_other_workspace(workspace_root, &member.url);
+                                }
+                            }
                             let expected_by_member =
                                 self.expected_member_metadata_map(workspace_root, &all_members);
                             let all_member_urls: HashSet<Url> = all_members
@@ -1651,6 +1705,11 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                 self.db
                     .dependency_graph()
                     .clear_expected_member_metadata(self.db, &ingot_url);
+                self.db.dependency_graph().remove_workspace_member_record(
+                    self.db,
+                    previous_ws,
+                    &ingot_url,
+                );
                 self.db
                     .dependency_graph()
                     .unregister_checked_workspace_builtin_member(
@@ -1676,6 +1735,11 @@ impl<'a> ResolutionHandler<IngotResolverImpl> for IngotHandler<'a> {
                 self.db
                     .dependency_graph()
                     .unregister_workspace_member_root(self.db, &ingot_url);
+                self.db.dependency_graph().remove_workspace_member_record(
+                    self.db,
+                    &previous_ws,
+                    &ingot_url,
+                );
                 self.db
                     .dependency_graph()
                     .unregister_checked_workspace_builtin_member(

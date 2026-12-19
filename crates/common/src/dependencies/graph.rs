@@ -359,6 +359,28 @@ impl DependencyGraph {
         }
     }
 
+    /// Removes `member_url` from `workspace_root`'s selected member records
+    /// without removing `workspace_root` itself.
+    pub fn remove_workspace_member_record(
+        &self,
+        db: &mut dyn InputDb,
+        workspace_root: &Url,
+        member_url: &Url,
+    ) {
+        let has_member = self
+            .workspace_members(db)
+            .get(workspace_root)
+            .is_some_and(|records| records.iter().any(|record| record.url == *member_url));
+        if !has_member {
+            return;
+        }
+        let mut members = self.workspace_members(db).clone();
+        if let Some(records) = members.get_mut(workspace_root) {
+            records.retain(|record| record.url != *member_url);
+        }
+        self.set_workspace_members(db).to(members);
+    }
+
     pub fn register_workspace_member_root(
         &self,
         db: &mut dyn InputDb,

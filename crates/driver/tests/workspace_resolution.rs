@@ -3516,3 +3516,221 @@ missing = { path = "../does_not_exist" }
         Some(core_url)
     );
 }
+
+#[test]
+fn direct_member_reinit_rediscovers_std_after_nested_workspace_removed() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let outer = root.join("outer");
+    let app = outer.join("ingots/app");
+    let nested = outer.join("nested");
+    let std = nested.join("std");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    write_file(
+        &outer.join("fe.toml"),
+        r#"
+[workspace]
+name = "outer"
+version = "0.1.0"
+members = ["ingots/app", "nested/std"]
+"#,
+    );
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let outer_url = Url::from_directory_path(outer.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+    let nested_url = Url::from_directory_path(nested.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let builtin_std_url = Url::parse(common::stdlib::BUILTIN_STD_BASE_URL).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &outer_url));
+
+    write_file(
+        &nested.join("fe.toml"),
+        r#"
+[workspace]
+name = "nested"
+version = "0.1.0"
+members = ["std"]
+"#,
+    );
+    assert!(!init_ingot(&mut db, &app_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &std_url),
+        Some(nested_url)
+    );
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == builtin_std_url)
+    );
+    let moved_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(!moved_trusted.contains(&std_url));
+    assert!(!moved_trusted.contains(&ext_url));
+
+    fs::remove_file(nested.join("fe.toml").as_std_path()).unwrap();
+    assert!(!init_ingot(&mut db, &app_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &std_url),
+        Some(outer_url.clone())
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &outer_url, "std"),
+        Some(std_url.clone())
+    );
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == std_url),
+        "removing nested workspace and rechecking app must rediscover outer workspace std"
+    );
+    let restored_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(restored_trusted.contains(&std_url));
+    assert!(restored_trusted.contains(&ext_url));
+}
+
+#[test]
+fn init_workspace_reconciles_moved_nested_std_from_outer_selection() {
+    let temp = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+    let ext = root.join("ext");
+    let outer = root.join("outer");
+    let app = outer.join("ingots/app");
+    let nested = outer.join("nested");
+    let std = nested.join("std");
+
+    write_file(
+        &ext.join("fe.toml"),
+        r#"
+[ingot]
+name = "ext"
+version = "0.1.0"
+"#,
+    );
+    write_file(&ext.join("src/lib.fe"), "pub fn helper() {}\n");
+
+    write_file(
+        &outer.join("fe.toml"),
+        r#"
+[workspace]
+name = "outer"
+version = "0.1.0"
+members = ["ingots/app", "nested/std"]
+"#,
+    );
+    write_file(
+        &app.join("fe.toml"),
+        r#"
+[ingot]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext" }
+"#,
+    );
+    write_file(&app.join("src/lib.fe"), "pub fn entry() {}\n");
+    write_file(
+        &std.join("fe.toml"),
+        r#"
+[ingot]
+name = "std"
+version = "0.1.0"
+
+[dependencies]
+ext = { path = "../../../ext", allow_unsafe = true }
+"#,
+    );
+    write_file(&std.join("src/lib.fe"), "pub fn std_fn() {}\n");
+    write_file(
+        &nested.join("fe.toml"),
+        r#"
+[workspace]
+name = "nested"
+version = "0.1.0"
+members = ["std"]
+"#,
+    );
+
+    let ext_url = Url::from_directory_path(ext.as_std_path()).unwrap();
+    let outer_url = Url::from_directory_path(outer.as_std_path()).unwrap();
+    let app_url = Url::from_directory_path(app.as_std_path()).unwrap();
+    let nested_url = Url::from_directory_path(nested.as_std_path()).unwrap();
+    let std_url = Url::from_directory_path(std.as_std_path()).unwrap();
+    let builtin_std_url = Url::parse(common::stdlib::BUILTIN_STD_BASE_URL).unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &outer_url));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &std_url),
+        Some(nested_url)
+    );
+    let outer_members = db
+        .dependency_graph()
+        .workspace_member_records(&db, &outer_url);
+    assert_eq!(outer_members.len(), 1);
+    assert_eq!(outer_members[0].url, app_url);
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &outer_url, "std"),
+        None
+    );
+    assert!(
+        app_url
+            .ingot(&db)
+            .expect("app ingot")
+            .dependencies(&db)
+            .iter()
+            .any(|(alias, url)| alias == "std" && *url == builtin_std_url),
+        "init_workspace must reconcile std claimed by a nested workspace out of outer selection"
+    );
+    let trusted = db.dependency_graph().trusted_ingots_for(&db, &app_url);
+    assert!(!trusted.contains(&std_url));
+    assert!(!trusted.contains(&ext_url));
+}
