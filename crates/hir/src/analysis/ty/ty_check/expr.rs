@@ -2949,13 +2949,15 @@ impl<'db> TyChecker<'db> {
     pub(super) fn report_instantiated_param_const_fault(
         &mut self,
         param_ty: TyId<'db>,
+        ret_ty: TyId<'db>,
         arg_span: DynLazySpan<'db>,
     ) {
         if let Some(cause) = first_invalid_ty_cause(self.db, param_ty)
             && cause.const_eval_fault().is_some()
+            && first_invalid_ty_cause(self.db, ret_ty).as_ref() != Some(&cause)
             && let Some(fault) = diag_from_invalid_cause(arg_span.clone(), &cause)
         {
-            self.push_diag(BodyDiag::CallReturnTypeConstFault {
+            self.push_diag(BodyDiag::CallParamTypeConstFault {
                 call: arg_span,
                 fault: Box::new(fault),
             });

@@ -870,6 +870,12 @@ pub enum BodyDiag<'db> {
         call: DynLazySpan<'db>,
         fault: Box<TyDiagCollection<'db>>,
     },
+    /// A constant or compile-time type expression in a callee's parameter type
+    /// fails to evaluate for the generic arguments of this call.
+    CallParamTypeConstFault {
+        call: DynLazySpan<'db>,
+        fault: Box<TyDiagCollection<'db>>,
+    },
     /// A constant in a field's type fails to evaluate for the generic
     /// arguments of this initializer, as `[u256; N - 1]` does at `N = 0`.
     /// `fault` is the evaluation failure, reported at the constant.
@@ -1664,7 +1670,7 @@ impl<'db> BodyDiag<'db> {
             Self::RuntimeParameterInConst { .. } => 158,
             Self::ConstDependencyMustBeKnown { .. } => 90,
             Self::ConstEvaluationFailed { .. } => 89,
-            Self::CallReturnTypeConstFault { .. } => 96,
+            Self::CallReturnTypeConstFault { .. } | Self::CallParamTypeConstFault { .. } => 96,
             Self::FieldTypeConstFault { .. } => 163,
             Self::WhereConstPredicateFailed(..) => 91,
             Self::GenericConstPredicateUnsupported(..) => 92,
