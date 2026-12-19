@@ -1499,7 +1499,7 @@ fn find_written_path<'db, R>(
             let path_span = span.map(|span| span.into_trait_family_type().trait_ref().path());
             find_segment_written_path(db, path, path_span, walk, true, visit)
         }
-        TypeKind::Never | TypeKind::TraitFamily(_) => None,
+        TypeKind::Never | TypeKind::TraitFamily(_) | TypeKind::Expr(..) => None,
     }
 }
 

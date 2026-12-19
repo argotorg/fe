@@ -669,6 +669,22 @@ pub enum SExpr<'db> {
         args: Box<[SOperand]>,
         effect_args: Box<[SEffectArg<'db>]>,
     },
+    /// Compile-time construction of a `Type` value from `Type` and scalar operands.
+    ConstructType {
+        op: TypeConstructOp<'db>,
+        args: Box<[SOperand]>,
+    },
+}
+
+/// Compile-time type construction operation evaluated under `EvalProfile::PureType`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub enum TypeConstructOp<'db> {
+    /// Apply `base` (nominal ADT or `String`) to type and/or const arguments.
+    Apply { base: TyId<'db> },
+    /// Construct a tuple type `(T0, T1, ...)` from `Type` operands.
+    Tuple,
+    /// Construct an array type `[T; N]` from `(elem: Type, len: usize)`.
+    Array,
 }
 
 impl SExpr<'_> {
@@ -698,7 +714,9 @@ impl SExpr<'_> {
                 locals.push(lhs.value);
                 locals.push(rhs.value);
             }
-            Self::AggregateMake { fields, .. } | Self::EnumMake { fields, .. } => {
+            Self::AggregateMake { fields, .. }
+            | Self::EnumMake { fields, .. }
+            | Self::ConstructType { args: fields, .. } => {
                 locals.extend(fields.iter().map(|field| field.value));
             }
             Self::Call {

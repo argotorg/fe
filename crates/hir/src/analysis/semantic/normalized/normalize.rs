@@ -292,7 +292,8 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                             | SExpr::IsEnumVariant { .. }
                             | SExpr::ExtractEnumField { .. }
                             | SExpr::CodeRegionOffset { .. }
-                            | SExpr::CodeRegionLen { .. } => {}
+                            | SExpr::CodeRegionLen { .. }
+                            | SExpr::ConstructType { .. } => {}
                         }
                         if let SExpr::ReadPlace { place } = expr
                             && self.normalized_local_ty(*dst).as_view(self.db).is_some()
@@ -859,6 +860,18 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             },
             SExpr::Const(value) => {
                 self.normalize_constant(block, origin, dst, dst_ty, value.clone())?
+            }
+            SExpr::ConstructType { op, args } => {
+                let normalized_args = args
+                    .iter()
+                    .copied()
+                    .map(|arg| self.read_scalar_operand(block, origin, arg, None))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_boxed_slice();
+                NExpr::ConstructType {
+                    op: op.clone(),
+                    args: normalized_args,
+                }
             }
             SExpr::Unary { op, value } => NExpr::Unary {
                 op: *op,

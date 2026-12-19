@@ -335,7 +335,8 @@ fn collect_local_roots(body: &SemanticBody<'_>) -> LocalRoots {
                         | SExpr::GetEnumTag { .. }
                         | SExpr::IsEnumVariant { .. }
                         | SExpr::CodeRegionOffset { .. }
-                        | SExpr::CodeRegionLen { .. } => Vec::new(),
+                        | SExpr::CodeRegionLen { .. }
+                        | SExpr::ConstructType { .. } => Vec::new(),
                     };
                     (*dst, sources, address, writes)
                 }

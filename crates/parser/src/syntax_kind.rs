@@ -481,6 +481,10 @@ pub enum SyntaxKind {
     ModeType,
     /// `foo::Type<T, U + 2>`
     PathType,
+    /// `Tree(u256, 3)`
+    CallType,
+    /// `if BIG { u256 } else { u64 }`
+    ExprType,
     /// `trait Decode<Sol>`
     TraitFamilyType,
     /// `Self`
@@ -849,6 +853,8 @@ impl SyntaxKind {
             SyntaxKind::TupleType => "tuple type definition",
             SyntaxKind::NeverType => "never type",
             SyntaxKind::ArrayType => "array type definition",
+            SyntaxKind::CallType => "type call expression",
+            SyntaxKind::ExprType => "type expression",
             SyntaxKind::Path => "path",
             SyntaxKind::Attr => "attribute",
             SyntaxKind::AttrArgList => "attribute argument list",

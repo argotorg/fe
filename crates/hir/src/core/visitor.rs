@@ -2060,6 +2060,12 @@ pub fn walk_type<'db, V>(
             },
         ),
 
+        TypeKind::Expr(body, _) => {
+            if let Some(body) = body.to_opt() {
+                visitor.visit_body(&mut VisitorCtxt::with_body(ctxt.db, body), body);
+            }
+        }
+
         TypeKind::TraitFamily(reference) => {
             if let Some(reference) = reference.to_opt() {
                 ctxt.with_new_ctxt(

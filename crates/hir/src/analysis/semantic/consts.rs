@@ -642,6 +642,9 @@ pub(crate) fn retype_verified_sem_const<'db>(
     value: SemConstId<'db>,
     expected_ty: TyId<'db>,
 ) -> Option<SemConstId<'db>> {
+    if matches!(value.value(db), SemConstValue::Type(_)) {
+        return (sem_const_ty(db, value) == expected_ty).then_some(value);
+    }
     let value = reify_runtime_const_impl(db, None, value, expected_ty)?;
     (sem_const_ty(db, value) == expected_ty).then_some(value)
 }

@@ -146,6 +146,17 @@ fn lower_hir_ty_impl<'db>(
             TyId::app(db, array, TyId::const_ty(db, len_ty))
         }
 
+        HirTyKind::Expr(body, generic_args) => {
+            let base = lower_type_expr_body(db, *body, lowering_cx.const_bodies());
+            if generic_args.data(db).is_empty() {
+                base
+            } else {
+                let args =
+                    lower_generic_arg_list(db, *generic_args, scope, assumptions, lowering_cx);
+                TyId::foldl(db, base, &args)
+            }
+        }
+
         HirTyKind::Never => TyId::never(db),
     };
     // A `#[view]` type exists only behind accesses, never inside a value.
@@ -372,6 +383,54 @@ pub(crate) fn lower_opt_const_body<'db>(
     }
     lower_const_body_path(db, body, scope, assumptions, lowering_cx)
         .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None))
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = lower_type_expr_body_cycle_initial)]
+pub(crate) fn lower_type_expr_body<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Partial<Body<'db>>,
+    mode: ConstBodyLowering,
+) -> TyId<'db> {
+    let Some(body) = body.to_opt() else {
+        return TyId::invalid(db, InvalidCause::ParseError);
+    };
+    if mode == ConstBodyLowering::Deferred {
+        // Deferred lowering (used for structural/cycle scans) avoids running
+        // CTFE before the surrounding definitions are indexed.
+        return TyId::invalid(db, InvalidCause::Other);
+    }
+    let expected = TyId::type_ty(db);
+    let const_ty = ConstTyId::from_body(db, body, Some(expected), None);
+    let evaluated = const_ty.evaluate(db, Some(expected));
+    match evaluated.data(db) {
+        ConstTyData::Value(value) => match value.value().value(db) {
+            crate::analysis::semantic::SemConstValue::Type(ty) => *ty,
+            _ => TyId::invalid(
+                db,
+                InvalidCause::ConstTyMismatch {
+                    expected,
+                    given: evaluated.ty(db),
+                },
+            ),
+        },
+        ConstTyData::Invalid(ty) => *ty,
+        _ => TyId::invalid(
+            db,
+            InvalidCause::ConstEvalUnsupported {
+                body,
+                expr: body.expr(db),
+            },
+        ),
+    }
+}
+
+fn lower_type_expr_body_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: Partial<Body<'db>>,
+    _: ConstBodyLowering,
+) -> TyId<'db> {
+    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
 }
 
 /// Whether lowering reads an anonymous constant as the constant, trait
@@ -962,6 +1021,13 @@ fn lower_type_alias_from_hir_in_mode<'db>(
             cycle.push(alias);
             TyId::invalid(db, InvalidCause::AliasCycle(cycle))
         }
+    } else if matches!(
+        alias_to.data(db),
+        TyData::Invalid(
+            InvalidCause::ConstEvalRecursiveConst { .. } | InvalidCause::TypeLoweringCycle
+        )
+    ) {
+        TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias]))
     } else if alias_to.has_invalid(db) {
         // Should be reported by TypeAliasAnalysisPass
         TyId::invalid(db, InvalidCause::Other)

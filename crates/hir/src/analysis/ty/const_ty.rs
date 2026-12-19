@@ -115,7 +115,7 @@ pub enum CallableInputOrigin {
 
 /// Whether lowering evaluates anonymous const bodies now or keeps them as
 /// typed-later metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ConstBodyLowering {
     Eager,
     Deferred,

@@ -150,6 +150,7 @@ pub(crate) struct TyCheckEnv<'db> {
     rejected_exprs: FxHashSet<ExprId>,
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
+    type_construct_lowerings: BTreeMap<ExprId, super::TypeConstructLowering<'db>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
     semantic_expr_lowering: BTreeMap<ExprId, SemanticExprLowering<'db>>,
     record_init_lowering: SecondaryMap<ExprId, Option<super::RecordInitLowering<'db>>>,
@@ -337,6 +338,7 @@ impl<'db> TyCheckEnv<'db> {
             rejected_exprs: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
+            type_construct_lowerings: BTreeMap::new(),
             callables: SecondaryMap::new(),
             semantic_expr_lowering: BTreeMap::new(),
             record_init_lowering: SecondaryMap::new(),
@@ -748,6 +750,14 @@ impl<'db> TyCheckEnv<'db> {
         if self.value_path_refs[expr].replace(value_path).is_some() {
             panic!("value path ref is already registered for the given expr")
         }
+    }
+
+    pub(super) fn register_type_construct_lowering(
+        &mut self,
+        expr: ExprId,
+        lowering: super::TypeConstructLowering<'db>,
+    ) {
+        self.type_construct_lowerings.insert(expr, lowering);
     }
 
     pub(super) fn register_path_requirements(
@@ -1853,6 +1863,7 @@ impl<'db> TyCheckEnv<'db> {
             covered_providers: self.covered_providers,
             const_refs: self.const_refs,
             value_path_refs: self.value_path_refs,
+            type_construct_lowerings: self.type_construct_lowerings,
             semantic_expr_lowering: self.semantic_expr_lowering,
             record_init_lowering: self.record_init_lowering,
             closure_infos: self.closure_infos,

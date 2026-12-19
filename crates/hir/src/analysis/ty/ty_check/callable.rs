@@ -860,11 +860,12 @@ impl<'db> Callable<'db> {
             let expected_hint = self
                 .compile_time_string_literal_arg_expected(tc, hir_arg.expr, param_ty)
                 .or_else(|| {
-                    matches!(
+                    let norm_param = tc.normalize_ty(param_ty);
+                    (matches!(
                         self.callable_def,
                         CallableDef::VariantCtor(_) | CallableDef::StructCtor(_)
-                    )
-                    .then(|| tc.normalize_ty(param_ty))
+                    ) || norm_param.is_type_val(db).is_some())
+                    .then_some(norm_param)
                 });
             if !already_typed
                 && matches!(
