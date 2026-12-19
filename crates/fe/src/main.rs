@@ -677,9 +677,9 @@ pub enum DebugExportFormat {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum DevDebugCommand {
-    /// Emit an experimental debug artifact from a validated trace snapshot.
+    /// Emit an experimental ethdebug info document from a validated trace snapshot.
     Emit(DevDebugEmitArgs),
-    /// Validate an experimental debug artifact.
+    /// Validate an experimental ethdebug info document.
     Validate(DevDebugValidateArgs),
 }
 
@@ -691,13 +691,13 @@ pub struct DevDebugEmitArgs {
     /// Trace JSONL bundle to read.
     #[arg(long = "from", value_name = "TRACE_JSONL")]
     pub from: Utf8PathBuf,
-    /// Output artifact path.
+    /// Output info document path.
     #[arg(long)]
     pub out: Utf8PathBuf,
-    /// Fe-specific ethdebug view schema; use `pinned` for the vendored schema.
+    /// ethdebug specification version; `pinned` is 0.1.0-draft.3.
     #[arg(long, default_value = "pinned")]
     pub schema_version: String,
-    /// Fe-specific view phase; only `instruction-source` is emitted.
+    /// Export phase; only `instruction-source` is emitted.
     #[arg(long)]
     pub phase: Option<String>,
     /// Write experimental Fe attribution details (no compatibility guarantee).
@@ -710,13 +710,13 @@ pub struct DevDebugValidateArgs {
     /// Debug export format.
     #[arg(long, value_enum)]
     pub format: DebugExportFormat,
-    /// Input artifact path.
+    /// Input info document path.
     #[arg(long)]
     pub input: Utf8PathBuf,
-    /// Fe-specific ethdebug view schema; use `pinned` for the vendored schema.
+    /// ethdebug specification version; `pinned` is 0.1.0-draft.3.
     #[arg(long, default_value = "pinned")]
     pub schema_version: String,
-    /// Validate experimental Fe attribution details alongside the Fe-specific view.
+    /// Validate experimental Fe attribution details against the document.
     #[arg(long)]
     pub attribution_details: Option<Utf8PathBuf>,
     /// Optional validation JSON output path.
