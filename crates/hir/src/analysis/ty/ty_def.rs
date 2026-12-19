@@ -225,15 +225,30 @@ impl<'db> TyId<'db> {
         Self::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Type)))
     }
 
+    /// Returns the compile-time `Type<K>` type carrying types of kind `kind`.
+    /// When `kind == Kind::Star`, returns the canonical bare `Type` (`PrimTy::Type`).
+    pub fn type_of_kind(db: &'db dyn HirAnalysisDb, kind: Kind<'db>) -> Self {
+        if kind == Kind::Star {
+            Self::type_ty(db)
+        } else {
+            Self::new(
+                db,
+                TyData::TyBase(TyBase::TypeVal(TypeValKindId::new(db, kind))),
+            )
+        }
+    }
+
     pub fn type_eval(db: &'db dyn HirAnalysisDb, data: TypeEvalData<'db>, kind: Kind<'db>) -> Self {
         Self::new(db, TyData::TypeEval(TypeEvalId::new(db, data, kind)))
     }
 
-    /// If `self` is a compile-time `Type` value type (e.g., `Type` for `*`),
-    /// returns the kind of the types it carries.
+    /// If `self` is a compile-time `Type` value type (e.g., `Type` for `*` or
+    /// `Type<* -> *>` for higher-kinded constructors), returns the kind of the
+    /// types it carries.
     pub fn is_type_val(self, db: &'db dyn HirAnalysisDb) -> Option<Kind<'db>> {
         match self.data(db) {
             TyData::TyBase(TyBase::Prim(PrimTy::Type)) => Some(Kind::Star),
+            TyData::TyBase(TyBase::TypeVal(kind_id)) => Some(kind_id.kind(db).clone()),
             _ => None,
         }
     }
@@ -1028,7 +1043,9 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.scope(db)),
             TyData::TyBase(TyBase::Contract(c)) => Some(c.scope()),
             TyData::TyBase(TyBase::Func(func)) => Some(func.scope()),
-            TyData::TyBase(TyBase::Closure(_) | TyBase::Prim(..) | TyBase::Shape(_)) => None,
+            TyData::TyBase(
+                TyBase::Closure(_) | TyBase::Prim(..) | TyBase::Shape(_) | TyBase::TypeVal(_),
+            ) => None,
             TyData::ConstTy(const_ty) => match const_ty.data(db) {
                 ConstTyData::TyVar(..) => None,
                 ConstTyData::TyParam(ty_param, _) => Some(ty_param.scope(db)),
@@ -1056,7 +1073,9 @@ impl<'db> TyId<'db> {
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.name_span(db)),
             TyData::TyBase(TyBase::Contract(c)) => c.scope().name_span(db),
             TyData::TyBase(TyBase::Func(func)) => Some(func.name_span()),
-            TyData::TyBase(TyBase::Closure(_) | TyBase::Prim(_) | TyBase::Shape(_)) => None,
+            TyData::TyBase(
+                TyBase::Closure(_) | TyBase::Prim(_) | TyBase::Shape(_) | TyBase::TypeVal(_),
+            ) => None,
 
             TyData::ConstTy(ty) => match ty.data(db) {
                 ConstTyData::TyParam(param, _) => param.scope(db).name_span(db),
@@ -2900,6 +2919,16 @@ pub enum TyBase<'db> {
     /// `TyApp` to the arguments written after the subject, to the values of
     /// the written associated bindings and then to the subject.
     TraitFamily(FamilyCon<'db>),
+    /// A higher-kinded compile-time `Type<K>` value type for `K != *`.
+    /// Bare `Type` (`Type<*>`) uses `Prim(PrimTy::Type)`.
+    TypeVal(TypeValKindId<'db>),
+}
+
+#[salsa::interned]
+#[derive(Debug, PartialOrd, Ord)]
+pub struct TypeValKindId<'db> {
+    #[returns(ref)]
+    pub kind: Kind<'db>,
 }
 
 /// The head of a trait family: the trait, how many arguments were written
@@ -3208,6 +3237,7 @@ impl<'db> TyBase<'db> {
             Self::Shape(ShapeCon::Params(_)) => "()".to_string(),
 
             Self::TraitFamily(family) => family.render(db, &family.display_name(db), &[]),
+            Self::TypeVal(kind_id) => format!("Type<{}>", kind_id.kind(db).pretty_print(db)),
         }
     }
 
@@ -3435,6 +3465,7 @@ impl<'db> HasKind<'db> for TyBase<'db> {
             TyBase::Closure(_) => Kind::Star,
             TyBase::Shape(con) => con.kind(),
             TyBase::TraitFamily(family) => family.kind(db),
+            TyBase::TypeVal(_) => Kind::Star,
         }
     }
 }

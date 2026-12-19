@@ -572,6 +572,20 @@ impl super::Parse for GenericArgScope {
             return Ok(());
         }
 
+        // `*` or `(*...)` is a kind argument, e.g. `Type<* -> *>`.
+        let starts_kind = parser.current_kind() == Some(SyntaxKind::Star)
+            || (parser.current_kind() == Some(SyntaxKind::LParen)
+                && parser
+                    .peek_n_non_trivia(8)
+                    .iter()
+                    .find(|&&k| k != SyntaxKind::LParen)
+                    == Some(&SyntaxKind::Star));
+        if starts_kind {
+            parser.set_scope_kind(SyntaxKind::KindGenericArg);
+            parse_kind_bound(parser)?;
+            return Ok(());
+        }
+
         // `ref` or `mut` alone is the mode of an associated shape.
         if matches!(
             parser.peek_n_non_trivia(2).as_slice(),

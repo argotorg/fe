@@ -138,7 +138,7 @@ pub enum SemConstScalar {
 pub fn sem_const_ty<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> TyId<'db> {
     match value.value(db) {
         SemConstValue::Unit => TyId::unit(db),
-        SemConstValue::Type(_) => TyId::type_ty(db),
+        SemConstValue::Type(ty) => TyId::type_of_kind(db, ty.kind(db).clone()),
         SemConstValue::Description(term) => term.ty(db),
         SemConstValue::Scalar { ty, .. }
         | SemConstValue::Tuple { ty, .. }

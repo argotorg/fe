@@ -849,11 +849,12 @@ pub(crate) fn eval_type_eval<'db>(
                 ImplEnv::empty(db, func.scope()),
                 EvidenceList::none(db),
             );
+            let expected_ty = TyId::type_of_kind(db, eval.kind(db).clone());
             let request = ConstComputationId::new(
                 db,
                 ConstEntry::Resolved(key),
                 inputs,
-                TyId::type_ty(db),
+                expected_ty,
                 func.scope(),
                 SemOrigin::Body(owner),
             );
@@ -879,7 +880,7 @@ pub(crate) fn eval_type_eval<'db>(
             {
                 return None;
             }
-            let expected = TyId::type_ty(db);
+            let expected = TyId::type_of_kind(db, eval.kind(db).clone());
             let const_ty = ConstTyId::unevaluated(
                 db,
                 Partial::Present(*body),

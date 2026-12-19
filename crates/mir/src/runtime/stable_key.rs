@@ -497,6 +497,7 @@ pub fn type_identity<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> String {
                     family.written(db)
                 )
             }
+            TyBase::TypeVal(kind_id) => format!("type_val${}", kind_id.kind(db).pretty_print(db)),
         },
         TyData::TyParam(param) => {
             format!(

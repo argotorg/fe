@@ -1076,7 +1076,8 @@ fn sum_type_args<'db>(db: &'db dyn HirAnalysisDb, path: PathId<'db>) -> Option<V
             GenericArg::Const(_)
             | GenericArg::AssocType(_)
             | GenericArg::Mode(_)
-            | GenericArg::Infer => None,
+            | GenericArg::Infer
+            | GenericArg::Kind(_) => None,
         })
         .collect()
 }

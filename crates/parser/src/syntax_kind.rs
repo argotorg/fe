@@ -312,6 +312,8 @@ pub enum SyntaxKind {
     ModeGenericArg,
     /// `_`: a generic argument a call infers, `f<_, u8>(x)`
     InferGenericArg,
+    /// `*` or `* -> *`: a kind argument, `Type<* -> *>`
+    KindGenericArg,
     /// `FOO::Bar`
     PathExpr,
     /// `Foo { x: 1, y: "String"` }`
@@ -773,6 +775,7 @@ impl SyntaxKind {
             SyntaxKind::AssocTypeGenericArg => "associated type argument",
             SyntaxKind::ModeGenericArg => "mode argument",
             SyntaxKind::InferGenericArg => "inferred generic argument",
+            SyntaxKind::KindGenericArg => "kind argument",
             SyntaxKind::PathExpr => "path",
             SyntaxKind::RecordInitExpr => "record initialization expression",
             SyntaxKind::RecordFieldList => "record field list",

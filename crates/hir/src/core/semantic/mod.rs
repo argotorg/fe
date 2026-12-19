@@ -4956,7 +4956,8 @@ impl<'db> ImplTrait<'db> {
             | TyBase::Func(_)
             | TyBase::Closure(_)
             | TyBase::Shape(_)
-            | TyBase::TraitFamily(_) => false,
+            | TyBase::TraitFamily(_)
+            | TyBase::TypeVal(_) => false,
         })
     }
 
