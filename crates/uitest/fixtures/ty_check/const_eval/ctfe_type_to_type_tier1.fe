@@ -90,3 +90,24 @@ fn check_arr(_ a: ArrTy) -> [u8; 4] {
 fn check_loop_ty(_ x: LoopTy) -> u64 {
     x
 }
+
+// Nested computed types in generic arguments (call and conditional).
+type WrappedTree = Leaf<tree(u256, 0)>
+type WrappedCond = Leaf<if BIG { u256 } else { u64 }>
+
+fn check_wrapped(_ a: WrappedTree, _ b: WrappedCond) -> (Leaf<Leaf<u256>>, Leaf<u256>) {
+    (a, b)
+}
+
+// Closure capturing a `Type` parameter inside a dynamic type constructor.
+fn apply_type<F: Fn() -> Type>(_ f: F) -> Type uses F::E {
+    f()
+}
+
+fn wrap_via_closure(_ t: Type) -> Type {
+    apply_type(|| Leaf<t>)
+}
+
+fn check_closure_ty(_ x: wrap_via_closure(u256)) -> Leaf<u256> {
+    x
+}

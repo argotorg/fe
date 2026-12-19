@@ -1253,6 +1253,16 @@ impl<'db> TyId<'db> {
                 }
             }
             (None, TyData::ConstTy(const_ty)) => {
+                if let ConstTyData::UnEvaluated { body, .. } = const_ty.data(db) {
+                    let evaluated = super::ty_lower::lower_type_expr_body(
+                        db,
+                        crate::hir_def::Partial::Present(*body),
+                        super::const_ty::ConstBodyLowering::Eager,
+                    );
+                    if !evaluated.has_invalid(db) {
+                        return Ok(evaluated);
+                    }
+                }
                 Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
                     given: TyId::const_ty(db, *const_ty),
                 }))
@@ -1390,6 +1400,16 @@ impl<'db> TyId<'db> {
             }
 
             (None, TyData::ConstTy(const_ty)) => {
+                if let ConstTyData::UnEvaluated { body, .. } = const_ty.data(db) {
+                    let evaluated = super::ty_lower::lower_type_expr_body(
+                        db,
+                        crate::hir_def::Partial::Present(*body),
+                        super::const_ty::ConstBodyLowering::Eager,
+                    );
+                    if !evaluated.has_invalid(db) {
+                        return Ok(evaluated);
+                    }
+                }
                 Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
                     given: TyId::const_ty(db, *const_ty),
                 }))

@@ -4806,6 +4806,9 @@ impl<'db> TyChecker<'db> {
                             .env
                             .lookup_binding_ty(&binding)
                             .fold_with(self.db, &mut self.table);
+                        if self.env.binding_is_capture(binding) {
+                            self.env.record_capture(binding, binding_ty);
+                        }
                         let expected_arg_ty =
                             expected_const_ty.unwrap_or_else(|| TyId::type_ty(self.db));
                         let _ = self.unify_ty(
@@ -4858,6 +4861,9 @@ impl<'db> TyChecker<'db> {
                             .env
                             .lookup_binding_ty(&binding)
                             .fold_with(self.db, &mut self.table);
+                        if self.env.binding_is_capture(binding) {
+                            self.env.record_capture(binding, binding_ty);
+                        }
                         if let Some(expected_const_ty) = expected_const_ty {
                             let _ = self.unify_ty(
                                 (expr, ExprProp::new(binding_ty, false)),
@@ -5772,6 +5778,9 @@ impl<'db> TyChecker<'db> {
                         .env
                         .lookup_binding_ty(&binding)
                         .fold_with(self.db, &mut self.table);
+                    if self.env.binding_is_capture(binding) {
+                        self.env.record_capture(binding, binding_ty);
+                    }
                     let _ = self.unify_ty(
                         (expr, ExprProp::new(binding_ty, false)),
                         binding_ty,

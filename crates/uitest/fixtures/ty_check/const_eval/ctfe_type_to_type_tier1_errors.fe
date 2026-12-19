@@ -35,3 +35,15 @@ fn host_ty() -> Type {
 }
 
 type HostTy = host_ty()
+
+// Negative control 5: incomplete dynamic type application rejected in CTFE.
+struct Pair2<A, B> {
+    pub a: A,
+    pub b: B,
+}
+
+fn incomplete_pair(_ t: Type) -> Type {
+    Pair2<t>
+}
+
+type BadPair = incomplete_pair(u256)
