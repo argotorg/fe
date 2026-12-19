@@ -5373,7 +5373,7 @@ impl<'db> TyChecker<'db> {
 
     fn check_array_rep(
         &mut self,
-        _expr: ExprId,
+        expr: ExprId,
         expr_data: &Expr<'db>,
         expected: TyId<'db>,
     ) -> ExprProp<'db> {
@@ -5389,6 +5389,7 @@ impl<'db> TyChecker<'db> {
         let prop = self.check_expr(*elem, expected_elem_ty);
         expected_elem_ty = prop.ty;
         if !expected_elem_ty.has_invalid(self.db) && !self.ty_is_copy(expected_elem_ty) {
+            self.env.reject_expr_for_lowering(expr);
             self.push_diag(BodyDiag::ArrayRepeatRequiresCopy {
                 primary: elem.span(self.body()).into(),
                 ty: expected_elem_ty,
