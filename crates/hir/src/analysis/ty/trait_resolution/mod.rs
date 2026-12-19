@@ -827,6 +827,7 @@ fn check_ty_wf_structural<'db>(
         | TyData::TyVar(_)
         | TyData::TyParam(_)
         | TyData::TyBase(_)
+        | TyData::TypeEval(_)
         | TyData::Never
         | TyData::Invalid(_) => {}
     }

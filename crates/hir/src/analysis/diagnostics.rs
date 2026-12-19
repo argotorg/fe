@@ -82,7 +82,9 @@ fn format_kind_mismatch<'db>(
 
 fn pretty_print_ty_for_mismatch<'db>(db: &'db dyn SpannedHirAnalysisDb, ty: TyId<'db>) -> String {
     match ty.data(db) {
-        TyData::TyVar(_) | TyData::TyParam(_) => ty.pretty_print(db).to_string(),
+        TyData::TyVar(_) | TyData::TyParam(_) | TyData::TypeEval(_) => {
+            ty.pretty_print(db).to_string()
+        }
         TyData::AssocTy(assoc_ty) => {
             let self_ty = pretty_print_ty_for_mismatch(db, assoc_ty.trait_.self_ty(db));
             format!(

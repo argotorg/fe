@@ -414,14 +414,89 @@ pub(crate) fn lower_type_expr_body<'db>(
             ),
         },
         ConstTyData::Invalid(ty) => *ty,
-        _ => TyId::invalid(
-            db,
-            InvalidCause::ConstEvalUnsupported {
-                body,
-                expr: body.expr(db),
-            },
-        ),
+        _ => build_stuck_type_eval(db, body, expected),
     }
+}
+
+fn build_stuck_type_eval<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expected: TyId<'db>,
+) -> TyId<'db> {
+    use super::ty_check::{BodyOwner, ValuePathRef, infer_body};
+    use super::ty_def::{TypeEvalArg, TypeEvalData};
+    use crate::hir_def::{Expr, LitKind};
+
+    let expected_kind = expected.is_type_val(db).unwrap_or(Kind::Star);
+    let owner = BodyOwner::AnonConstBody { body, expected };
+    let (_, typed_body) = infer_body(db, owner);
+    let root_expr = body.expr(db);
+
+    if let Some(Expr::Call(_, call_args)) = body
+        .exprs(db)
+        .get(root_expr)
+        .and_then(|e| e.clone().to_opt())
+        && let Some(callable) = typed_body.callable_expr(root_expr)
+    {
+        let mut extracted_args = Vec::with_capacity(call_args.len());
+        let mut all_extracted = true;
+        for arg in &call_args {
+            let arg_ty = typed_body.expr_ty(db, arg.expr);
+            if arg_ty.is_type_val(db).is_some() {
+                if let Some(ValuePathRef::TypeValue(ty)) = typed_body.value_path_ref(arg.expr) {
+                    extracted_args.push(TypeEvalArg::Type(ty));
+                } else {
+                    all_extracted = false;
+                    break;
+                }
+            } else if let Some(ValuePathRef::TypeConst(ty)) = typed_body.value_path_ref(arg.expr)
+                && let TyData::ConstTy(const_ty) = ty.data(db)
+            {
+                extracted_args.push(TypeEvalArg::Const(*const_ty));
+            } else if let Some(Expr::Lit(LitKind::Int(int_id))) = body
+                .exprs(db)
+                .get(arg.expr)
+                .and_then(|e| e.clone().to_opt())
+            {
+                let value = num_bigint::BigInt::from(int_id.data(db).clone());
+                let const_ty = ConstTyId::integer(db, arg_ty, value);
+                extracted_args.push(TypeEvalArg::Const(const_ty));
+            } else if let Some(Expr::Lit(LitKind::Bool(b))) = body
+                .exprs(db)
+                .get(arg.expr)
+                .and_then(|e| e.clone().to_opt())
+            {
+                let const_ty = crate::analysis::ty::const_ty::const_ty_from_sem_const(
+                    db,
+                    crate::analysis::semantic::bool_const(db, b),
+                );
+                extracted_args.push(TypeEvalArg::Const(const_ty));
+            } else {
+                all_extracted = false;
+                break;
+            }
+        }
+        if all_extracted {
+            return TyId::type_eval(
+                db,
+                TypeEvalData::Call {
+                    callee: callable.callable_def(),
+                    generic_args: callable.generic_args().to_vec(),
+                    args: extracted_args,
+                },
+                expected_kind,
+            );
+        }
+    }
+
+    TyId::type_eval(
+        db,
+        TypeEvalData::Expr {
+            body,
+            capture: ConstCaptureEnv::identity_for_body(db, body),
+        },
+        expected_kind,
+    )
 }
 
 fn lower_type_expr_body_cycle_initial<'db>(

@@ -507,6 +507,7 @@ pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>)
         TyData::TyVar(_)
         | TyData::TyParam(_)
         | TyData::AssocTy(_)
+        | TyData::TypeEval(_)
         | TyData::QualifiedTy(_)
         | TyData::Invalid(_) => false,
         TyData::TyApp(abs, arg) => ty_is_fully_ground(db, *abs) && ty_is_fully_ground(db, *arg),
@@ -1362,6 +1363,49 @@ pub fn canonicalize_ty_for_mode<'db>(
                 db,
                 canonicalize_trait_inst_for_mode(db, *trait_inst, env, mode),
             ),
+            TyData::TypeEval(eval) => {
+                use super::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
+                let kind = eval.kind(db).clone();
+                let data = match eval.data(db) {
+                    TypeEvalData::Call {
+                        callee,
+                        generic_args,
+                        args,
+                    } => TypeEvalData::Call {
+                        callee: *callee,
+                        generic_args: generic_args
+                            .iter()
+                            .map(|&arg| canonicalize_ty_impl(db, arg, env, mode, true, memo))
+                            .collect(),
+                        args: args
+                            .iter()
+                            .map(|arg| match arg {
+                                TypeEvalArg::Type(t) => TypeEvalArg::Type(canonicalize_ty_impl(
+                                    db, *t, env, mode, true, memo,
+                                )),
+                                TypeEvalArg::Const(c) => TypeEvalArg::Const(
+                                    canonicalize_const_ty_for_mode(db, *c, env, mode),
+                                ),
+                            })
+                            .collect(),
+                    },
+                    TypeEvalData::Expr { body, capture } => TypeEvalData::Expr {
+                        body: *body,
+                        capture: match capture {
+                            ConstCaptureEnv::Bound(subst) => ConstCaptureEnv::from_subst(
+                                db,
+                                subst.map_values(|t| {
+                                    canonicalize_ty_impl(db, t, env, mode, true, memo)
+                                }),
+                            ),
+                            ConstCaptureEnv::Empty | ConstCaptureEnv::Identity(_) => {
+                                capture.clone()
+                            }
+                        },
+                    },
+                };
+                TyId::new(db, TyData::TypeEval(TypeEvalId::new(db, data, kind)))
+            }
             TyData::TyVar(_)
             | TyData::TyParam(_)
             | TyData::TyBase(_)

@@ -2,7 +2,9 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
-pub(crate) use const_requirements::{check_declared_type_requirements, written_type_bounds};
+pub(crate) use const_requirements::{
+    canonical_size_equality_const, check_declared_type_requirements, written_type_bounds,
+};
 mod contract;
 mod effect_env;
 pub(crate) mod env;
