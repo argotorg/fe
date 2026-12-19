@@ -34,19 +34,19 @@ error[6-0003]: trait bound is not satisfied
    │                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `u8` doesn't implement `Need<1>`
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_family_wf_cycles_errors.fe:52:13
+   ┌─ trait_family_wf_cycles_errors.fe:52:17
    │
 52 │     let _y: App<trait LoopHelpUnsat, u8> = Req {}
-   │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   │             │
-   │             `u8` doesn't implement `HelpUnsat`
-   │             trait bound `u8: Need<1>` is not satisfied
+   │                 ^^^^^^^^^^^^^^^^^^^
+   │                 │
+   │                 `u8` doesn't implement `HelpUnsat`
+   │                 trait bound `u8: Need<1>` is not satisfied
 
 error[6-0003]: trait bound is not satisfied
-   ┌─ trait_family_wf_cycles_errors.fe:59:25
+   ┌─ trait_family_wf_cycles_errors.fe:59:29
    │
 59 │ type UseHelpUnsat = Box<App<trait LoopHelpUnsat, u8>>
-   │                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   │                         │
-   │                         `u8` doesn't implement `HelpUnsat`
-   │                         trait bound `u8: Need<1>` is not satisfied
+   │                             ^^^^^^^^^^^^^^^^^^^
+   │                             │
+   │                             `u8` doesn't implement `HelpUnsat`
+   │                             trait bound `u8: Need<1>` is not satisfied

@@ -35,16 +35,18 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         name_resolution::{
-            EarlyNameQueryId, NameResKind, QueryDirective, TypePosition, resolve_query,
+            EarlyNameQueryId, NameResKind, QueryDirective, TypePosition,
+            path_resolver::{resolve_trait_path_definition, resolve_type_path_definition},
+            resolve_query,
         },
     },
     hir_def::{
-        Body, Const, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, PathId,
-        scope_graph::ScopeId,
+        Body, Const, GenericParam, GenericParamOwner, IdentId, ItemKind, Partial, PathId, Trait,
+        TypeAlias, TypeId, TypeKind, scope_graph::ScopeId,
     },
     semantic::trait_self_predicate,
-    span::{item::LazyBodySpan, path::LazyPathSpan},
-    visitor::{Visitor, VisitorCtxt, walk_body, walk_path},
+    span::{item::LazyBodySpan, path::LazyPathSpan, types::LazyTySpan},
+    visitor::{Visitor, VisitorCtxt, walk_body, walk_path, walk_type, walk_type_alias},
 };
 use rustc_hash::FxHashSet;
 
@@ -486,7 +488,20 @@ impl<'db> GenericParamTypeSet<'db> {
                 let from_default = source_param_idx >= provided.len();
                 let arg = match provided.get(source_param_idx) {
                     Some(&arg) => Some(arg),
-                    None => default_arg(db, owner, index, &subst, application)?,
+                    None => {
+                        if let GenericParamOwner::Trait(trait_) = owner
+                            && offset == 1
+                            && trait_default_is_closed_and_self_free(db, trait_, source_param_idx)
+                            && let Some(explicit_domain) = param_schema(db, owner, self.basis(db))
+                                .explicit_default_dependencies(db, index)
+                            && let Ok(explicit_subst) =
+                                CompleteSubst::new(explicit_domain, db, args[offset..].to_vec())
+                        {
+                            default_arg(db, owner, index, &explicit_subst, application)?
+                        } else {
+                            default_arg(db, owner, index, &subst, application)?
+                        }
+                    }
                 };
                 let Some(arg) = arg else { break };
                 if !from_default && let Some(lowering_cx) = application.lowering_cx() {
@@ -593,6 +608,370 @@ fn default_arg<'db>(
     }))
 }
 
+#[salsa::tracked(cycle_initial=trait_default_closed_cycle_initial)]
+pub(crate) fn trait_default_closed_for_family<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    param_idx: usize,
+) -> bool {
+    let owner = GenericParamOwner::Trait(trait_);
+    if has_forward_source_dependency(db, owner, param_idx) {
+        return false;
+    }
+    let view = owner.param_view(db, param_idx);
+    let has_default = match view.param {
+        GenericParam::Type(param) => param.default_ty.is_some(),
+        GenericParam::Const(param) => param.default.is_some(),
+    };
+    if !has_default {
+        return false;
+    }
+    let mut visitor = ClosedFamilyDefaultVisitor {
+        db,
+        root_trait: trait_,
+        visiting_aliases: FxHashSet::default(),
+        open: false,
+    };
+    visit_default(db, owner, param_idx, &mut visitor);
+    !visitor.open
+}
+
+fn trait_default_closed_cycle_initial(
+    _db: &dyn HirAnalysisDb,
+    _id: salsa::Id,
+    _trait: Trait<'_>,
+    _param_idx: usize,
+) -> bool {
+    false
+}
+
+struct ClosedFamilyDefaultVisitor<'db> {
+    db: &'db dyn HirAnalysisDb,
+    root_trait: Trait<'db>,
+    visiting_aliases: FxHashSet<TypeAlias<'db>>,
+    open: bool,
+}
+
+impl<'db> Visitor<'db> for ClosedFamilyDefaultVisitor<'db> {
+    fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, ty: TypeId<'db>) {
+        if self.open {
+            return;
+        }
+        walk_type(self, ctxt, ty);
+        if self.open {
+            return;
+        }
+        if let TypeKind::TraitFamily(reference) = ty.data(self.db) {
+            let Some(trait_ref) = reference.to_opt() else {
+                self.open = true;
+                return;
+            };
+            let Some(path) = trait_ref.path(self.db).to_opt() else {
+                self.open = true;
+                return;
+            };
+            let Some(target) = resolve_trait_path_definition(self.db, path, ctxt.scope()) else {
+                self.open = true;
+                return;
+            };
+            if trait_family_reaches_cycle(self.db, self.root_trait, target) {
+                self.open = true;
+            }
+        }
+    }
+
+    fn visit_path(&mut self, ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>, path: PathId<'db>) {
+        if self.open {
+            return;
+        }
+        let self_ident = IdentId::make_self_ty(self.db);
+        if path.ident(self.db).to_opt() == Some(self_ident)
+            || path.root_ident(self.db) == Some(self_ident)
+        {
+            self.open = true;
+            return;
+        }
+        if let Some(crate::analysis::name_resolution::NameResKind::Scope(ScopeId::Item(
+            ItemKind::TypeAlias(alias),
+        ))) = resolve_type_path_definition(self.db, path, ctxt.scope())
+        {
+            if !self.visiting_aliases.insert(alias) {
+                self.open = true;
+                return;
+            }
+            walk_type_alias(
+                self,
+                &mut VisitorCtxt::with_type_alias(self.db, alias),
+                alias,
+            );
+            self.visiting_aliases.remove(&alias);
+            if self.open {
+                return;
+            }
+        }
+        walk_path(self, ctxt, path);
+    }
+}
+
+fn trait_family_reaches_cycle<'db>(
+    db: &'db dyn HirAnalysisDb,
+    root_trait: Trait<'db>,
+    target: Trait<'db>,
+) -> bool {
+    struct CycleVisitor<'db> {
+        db: &'db dyn HirAnalysisDb,
+        visiting_traits: FxHashSet<Trait<'db>>,
+        visiting_aliases: FxHashSet<TypeAlias<'db>>,
+        cyclic: bool,
+    }
+
+    impl<'db> CycleVisitor<'db> {
+        fn visit_trait(&mut self, trait_: Trait<'db>) {
+            if self.cyclic {
+                return;
+            }
+            if !self.visiting_traits.insert(trait_) {
+                self.cyclic = true;
+                return;
+            }
+            let owner = GenericParamOwner::Trait(trait_);
+            for view in owner.params(self.db) {
+                if has_forward_source_dependency(self.db, owner, view.idx) {
+                    continue;
+                }
+                visit_default(self.db, owner, view.idx, self);
+                if self.cyclic {
+                    break;
+                }
+            }
+            self.visiting_traits.remove(&trait_);
+        }
+    }
+
+    impl<'db> Visitor<'db> for CycleVisitor<'db> {
+        fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, ty: TypeId<'db>) {
+            if self.cyclic {
+                return;
+            }
+            if let TypeKind::TraitFamily(reference) = ty.data(self.db) {
+                let Some(path) = reference.to_opt().and_then(|tr| tr.path(self.db).to_opt()) else {
+                    self.cyclic = true;
+                    return;
+                };
+                let Some(next) = resolve_trait_path_definition(self.db, path, ctxt.scope()) else {
+                    self.cyclic = true;
+                    return;
+                };
+                self.visit_trait(next);
+                if self.cyclic {
+                    return;
+                }
+            }
+            walk_type(self, ctxt, ty);
+        }
+
+        fn visit_path(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>,
+            path: PathId<'db>,
+        ) {
+            if self.cyclic {
+                return;
+            }
+            if let Some(crate::analysis::name_resolution::NameResKind::Scope(ScopeId::Item(
+                ItemKind::TypeAlias(alias),
+            ))) = resolve_type_path_definition(self.db, path, ctxt.scope())
+            {
+                if !self.visiting_aliases.insert(alias) {
+                    self.cyclic = true;
+                    return;
+                }
+                walk_type_alias(
+                    self,
+                    &mut VisitorCtxt::with_type_alias(self.db, alias),
+                    alias,
+                );
+                self.visiting_aliases.remove(&alias);
+                if self.cyclic {
+                    return;
+                }
+            }
+            walk_path(self, ctxt, path);
+        }
+    }
+
+    let mut visiting_traits = FxHashSet::default();
+    visiting_traits.insert(root_trait);
+    let mut visitor = CycleVisitor {
+        db,
+        visiting_traits,
+        visiting_aliases: FxHashSet::default(),
+        cyclic: false,
+    };
+    visitor.visit_trait(target);
+    visitor.cyclic
+}
+
+fn mentions_trait_self<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_scope: ScopeId<'db>,
+    ty: TyId<'db>,
+) -> bool {
+    struct SelfFinder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        trait_scope: ScopeId<'db>,
+        found: bool,
+    }
+
+    impl<'db> TyVisitor<'db> for SelfFinder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_param(&mut self, param: &TyParam<'db>) {
+            if param.owner == self.trait_scope && param.idx == 0 {
+                self.found = true;
+            }
+        }
+
+        fn visit_const_param(&mut self, param: &TyParam<'db>, const_ty_ty: TyId<'db>) {
+            self.visit_param(param);
+            self.visit_ty(const_ty_ty);
+        }
+    }
+
+    let mut finder = SelfFinder {
+        db,
+        trait_scope,
+        found: false,
+    };
+    ty.visit_with(&mut finder);
+    finder.found
+}
+
+fn trait_default_is_closed_and_self_free<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    param_idx: usize,
+) -> bool {
+    if !trait_default_closed_for_family(db, trait_, param_idx) {
+        return false;
+    }
+    let owner = GenericParamOwner::Trait(trait_);
+    match generic_default(db, owner, param_idx) {
+        Ok(Some(GenericDefault::Type { ty, formed_types })) => {
+            !mentions_trait_self(db, trait_.scope(), *ty.skip_binder())
+                && formed_types
+                    .skip_binder()
+                    .iter()
+                    .all(|&t| !mentions_trait_self(db, trait_.scope(), t))
+        }
+        Ok(Some(GenericDefault::Const { expected, .. })) => {
+            !mentions_trait_self(db, trait_.scope(), *expected.skip_binder())
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
+/// Completes the longest contiguous prefix of omitted parameters of `trait_`
+/// whose defaults do not depend on the family subject (`Self`), so closed
+/// defaults are resolved where a family is written while subject-dependent
+/// defaults remain open until the family is applied.
+pub(crate) fn complete_closed_family_defaults<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    lowering_cx: &LoweringContext<'db>,
+    args: &mut Vec<TyId<'db>>,
+) {
+    let set = trait_.param_set(db);
+    let offset = set.offset_to_explicit_params_position(db);
+    if offset != 1 {
+        return;
+    }
+    let owner = GenericParamOwner::Trait(trait_);
+    let schema = param_schema(db, owner, set.basis(db));
+    let total_explicit = set.explicit_param_count(db);
+    if args.len() >= total_explicit {
+        return;
+    }
+    let initial_len = args.len();
+    let params = set.params(db);
+    let mut completed_prefix = Vec::with_capacity(total_explicit);
+
+    for (param_idx, &arg) in args.iter().enumerate() {
+        let Some(&formal) = params.get(offset + param_idx) else {
+            return;
+        };
+        let index = SourceParamIndex(param_idx);
+        let Some(domain) = schema.explicit_default_dependencies(db, index) else {
+            return;
+        };
+        let Ok(subst) = CompleteSubst::new(domain, db, completed_prefix.clone()) else {
+            return;
+        };
+        let Ok(expected) =
+            const_parameter_expectation(db, formal, ParameterSubst::Complete(&subst))
+        else {
+            return;
+        };
+        let evaluate = !arg.preserves_const_arg_metadata(db);
+        let Ok(checked) = check_argument(db, arg, formal.kind(db), expected, evaluate) else {
+            return;
+        };
+        completed_prefix.push(checked);
+    }
+
+    let deferred_cx = LoweringContext::deferred();
+    let application = DefaultApplication::StructuralMetadata(&deferred_cx);
+    for param_idx in initial_len..total_explicit {
+        if !trait_default_is_closed_and_self_free(db, trait_, param_idx) {
+            break;
+        }
+        let Some(&formal) = params.get(offset + param_idx) else {
+            break;
+        };
+        let index = SourceParamIndex(param_idx);
+        let Some(domain) = schema.explicit_default_dependencies(db, index) else {
+            break;
+        };
+        let Ok(subst) = CompleteSubst::new(domain, db, completed_prefix.clone()) else {
+            break;
+        };
+        let Ok(expected) =
+            const_parameter_expectation(db, formal, ParameterSubst::Complete(&subst))
+        else {
+            break;
+        };
+        let Ok(Some(arg)) = default_arg(db, owner, index, &subst, application) else {
+            break;
+        };
+        let Ok(checked) = check_argument(db, arg, formal.kind(db), expected, false) else {
+            break;
+        };
+        completed_prefix.push(checked);
+        args.push(checked);
+    }
+
+    if args.len() > initial_len {
+        lowering_cx.record_formed_types(|terms| {
+            let domain = ParamDomainId::range(db, schema, offset, completed_prefix.len());
+            if let Ok(subst) = CompleteSubst::new(domain, db, completed_prefix.clone()) {
+                for (index, &arg) in args.iter().enumerate().skip(initial_len) {
+                    if arg.flags(db).intersects(
+                        TyFlags::HAS_PARAM
+                            | TyFlags::HAS_VAR
+                            | TyFlags::HAS_PROJECTION
+                            | TyFlags::HAS_FAMILY,
+                    ) {
+                        terms.push(arg);
+                    }
+                    terms.extend(instantiate_formed_default_types(db, owner, index, &subst));
+                }
+            }
+        });
+    }
+}
+
 fn instantiate_formed_default_types<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
@@ -687,12 +1066,28 @@ fn instantiate_const_default<'db>(
     let expected = expected
         .instantiate_subst(db, subst)
         .unwrap_or_else(|error| panic!("invalid const default type for {owner:?}: {error:?}"));
+    let capture = if subst.domain().start(db) == 0 {
+        ConstCaptureEnv::bound(db, owner, Some(index), subst.values().to_vec())
+    } else {
+        let full_schema = ParamSchemaId::full(db, owner);
+        let domain = ParamDomainId::range(
+            db,
+            full_schema,
+            subst.domain().start(db),
+            subst.domain().len(db),
+        );
+        ConstCaptureEnv::from_subst(
+            db,
+            CompleteSubst::new(domain, db, subst.values().to_vec())
+                .expect("complete const capture"),
+        )
+    };
     let value = ConstTyId::unevaluated(
         db,
         Partial::Present(value),
         Some(template_ty),
         Some(expected),
-        ConstCaptureEnv::bound(db, owner, Some(index), subst.values().to_vec()),
+        capture,
         application.const_policy(),
     );
     TyId::const_ty(db, value)

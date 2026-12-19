@@ -219,6 +219,9 @@ where
             | (_, TyData::Never) => Ok(()),
 
             (TyData::ConstTy(const_ty1), TyData::ConstTy(const_ty2)) => {
+                if const_ty1 == const_ty2 {
+                    return Ok(());
+                }
                 let const_ty1 = match normalize_const_tys_for_comparison(
                     self.db,
                     TyId::const_ty(self.db, *const_ty1),

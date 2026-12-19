@@ -40,7 +40,7 @@ use super::{
     },
     trait_lower::TraitArgError,
     trait_resolution::PredicateListId,
-    ty_def::{InvalidCause, Kind, ShapeMode, TyData, TyId},
+    ty_def::{InvalidCause, Kind, ShapeMode, TyBase, TyData, TyId},
     ty_lower::{lower_hir_ty_in_mode, lower_kind_in_bounds, lower_opt_const_body, lower_type_arg},
 };
 use crate::core::semantic::mut_grant;
@@ -1566,6 +1566,16 @@ pub(crate) fn demanded_ground_const_cause<'db>(
         }
         fn visit_ty(&mut self, ty: TyId<'db>) {
             if self.cause.is_some() {
+                return;
+            }
+            let (head, args) = ty.decompose_ty_app(self.db);
+            if let TyData::TyBase(TyBase::TraitFamily(family)) = head.data(self.db)
+                && args.len() == family.subject_slot(self.db) + 1
+            {
+                // `written_goal_wf` -> `family_goal` owns validating the
+                // arguments of an applied trait family; only visit the
+                // subject so ground constants inside it are still checked.
+                self.visit_ty(args[family.subject_slot(self.db)]);
                 return;
             }
             if let TyData::ConstTy(const_ty) = ty.data(self.db)

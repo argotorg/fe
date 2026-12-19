@@ -16,6 +16,7 @@ trait TBlock<const N: usize>
     }>: Bar
 {}
 trait TOpen<const N: usize, const M: usize = 0> where Arr<{ M + 1 }>: Bar {}
+trait TOpenAfterSelf<const N: usize, R = Self, const M: usize = 0> where Arr<{ M + 1 }>: Bar {}
 
 struct Fam<P: * -> Constraint> {}
 type FamDirect = Fam<trait TDirect<99>>
@@ -23,3 +24,4 @@ type FamAdd = Fam<trait TAdd<99>>
 type FamCall = Fam<trait TCall<99>>
 type FamBlock = Fam<trait TBlock<99>>
 type FamOpen = Fam<trait TOpen<99>>
+type FamOpenAfterSelf = Fam<trait TOpenAfterSelf<99>>

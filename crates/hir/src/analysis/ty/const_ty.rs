@@ -1899,8 +1899,53 @@ pub(super) fn try_eval_const_int_expr<'db>(
     .ok()
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=evaluate_const_ty_cycle_initial)]
 pub(crate) fn evaluate_const_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    let (key_const_ty, key_expected_ty) = match const_ty.data(db) {
+        ConstTyData::UnEvaluated {
+            body,
+            ty,
+            template_ty,
+            const_def,
+            capture,
+            policy,
+        } => {
+            let normalized = if *policy == UnevaluatedConstPolicy::Evaluate {
+                const_ty
+            } else {
+                ConstTyId::new(
+                    db,
+                    ConstTyData::UnEvaluated {
+                        body: *body,
+                        ty: *ty,
+                        template_ty: *template_ty,
+                        const_def: *const_def,
+                        capture: capture.clone(),
+                        policy: UnevaluatedConstPolicy::Evaluate,
+                    },
+                )
+            };
+            (normalized, expected_ty.or(*ty))
+        }
+        _ => (const_ty, expected_ty),
+    };
+    let (evaluated, origin) = evaluate_const_ty_tracked(db, key_const_ty, key_expected_ty);
+    if evaluated == key_const_ty {
+        (const_ty, origin)
+    } else {
+        (evaluated, origin)
+    }
+}
+
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = evaluate_const_ty_cycle_initial,
+    cycle_fn = evaluate_const_ty_cycle_fn
+)]
+fn evaluate_const_ty_tracked<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
@@ -2555,6 +2600,24 @@ fn evaluate_const_ty_cycle_initial<'db>(
     _expected_ty: Option<TyId<'db>>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
     (const_ty, ArgumentFailureOrigin::Application)
+}
+
+/// Keeps an oscillating ill-formed evaluation cycle from toggling between an
+/// invalid evaluation and a recovered value past the bounded fixpoint window,
+/// locking in the real failure once seen.
+fn evaluate_const_ty_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &(ConstTyId<'db>, ArgumentFailureOrigin),
+    value: (ConstTyId<'db>, ArgumentFailureOrigin),
+    _const_ty: ConstTyId<'db>,
+    _expected_ty: Option<TyId<'db>>,
+) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    if cycle.iteration() >= 8 && matches!(last.0.data(db), ConstTyData::Invalid(_)) {
+        *last
+    } else {
+        value
+    }
 }
 
 pub(crate) fn const_ty_from_assoc_const_use<'db>(
@@ -3327,7 +3390,40 @@ impl<'db> ConstCaptureEnv<'db> {
         };
         let identity = self.complete(db)?;
         let domain = identity.domain();
-        let subst_schema = subst.domain().schema(db);
+        let subst_domain = subst.domain();
+        let subst_schema = subst_domain.schema(db);
+        if domain.schema(db) == subst_schema
+            && domain.start(db) == 0
+            && subst_domain.start(db) > 0
+            && domain.len(db) >= subst_domain.start(db)
+        {
+            let target_start = subst_domain.start(db);
+            let bound_domain = ParamDomainId::range(
+                db,
+                domain.schema(db),
+                target_start,
+                domain.len(db) - target_start,
+            );
+            let values = bound_domain
+                .slots(db)
+                .map(|slot| {
+                    let key = domain
+                        .schema(db)
+                        .key_at(db, slot)
+                        .expect("capture slot has a key");
+                    subst.get(db, key).ok_or(SubstError::MissingArgument {
+                        domain: subst_domain,
+                        key,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>();
+            return Some(values.map(|values| {
+                Self::from_subst(
+                    db,
+                    CompleteSubst::new(bound_domain, db, values).expect("explicit capture domain"),
+                )
+            }));
+        }
         let mut affected = false;
         let values = domain
             .slots(db)
@@ -3342,7 +3438,7 @@ impl<'db> ConstCaptureEnv<'db> {
                     Ok(value)
                 } else if subst_schema.slot_for(db, key).is_some() {
                     Err(SubstError::MissingArgument {
-                        domain: subst.domain(),
+                        domain: subst_domain,
                         key,
                     })
                 } else {
@@ -3364,12 +3460,13 @@ impl<'db> ConstCaptureEnv<'db> {
     /// the declared formals is that domain's identity, so both spellings of
     /// one environment intern as the same type.
     pub(crate) fn from_subst(db: &'db dyn HirAnalysisDb, subst: CompleteSubst<'db>) -> Self {
-        if subst
-            .values()
-            .iter()
-            .all(|value| value.as_generic_param(db).is_some())
+        let domain = subst.domain();
+        if domain.start(db) == 0
+            && subst
+                .values()
+                .iter()
+                .all(|value| value.as_generic_param(db).is_some())
         {
-            let domain = subst.domain();
             let schema = domain.schema(db);
             let before = if domain.len(db) == schema.keys(db).len() {
                 Some(None)

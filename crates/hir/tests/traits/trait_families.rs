@@ -1,8 +1,21 @@
 use fe_hir::{
-    analysis::ty::ty_def::{FamilyCon, Kind, TyBase, TyData, TyId},
-    hir_def::ItemKind,
+    analysis::ty::{
+        const_ty::{ConstCanonEnv, ConstCanonMode, canonicalize_ty_for_mode},
+        trait_resolution::PredicateListId,
+        ty_def::{FamilyCon, Kind, TyBase, TyData, TyId},
+    },
+    hir_def::{ItemKind, TypeAlias},
     test_db::{HirAnalysisTestDb, initialize_test_analysis_pass},
 };
+
+fn canonical_alias_ty<'db>(db: &'db HirAnalysisTestDb, alias: TypeAlias<'db>) -> TyId<'db> {
+    canonicalize_ty_for_mode(
+        db,
+        alias.ty(db),
+        ConstCanonEnv::new(alias.scope(), PredicateListId::empty_list(db), None),
+        ConstCanonMode::Identity,
+    )
+}
 
 #[test]
 fn substituted_trait_family_is_the_application_of_the_family() {
@@ -300,20 +313,19 @@ fn omitted_and_written_arguments_name_different_families() {
     let diagnostics =
         |body: &str| diagnostic_codes("family_defaults.fe", &format!("{header}{body}"));
 
-    // A family is the trait reference as written: an omitted argument is not
-    // the argument its default would give, whether or not the default names the
-    // subject.
+    // Closed defaults (those not naming `Self`) are completed where a family is
+    // written, so omitting them names the same family as writing them out.
     assert_eq!(
         diagnostics(
             "fn c1(_ x: own ForField<trait Fixed, u8>) -> ForField<trait Fixed<4>, u8> { x }\n"
         ),
-        ["8-0000"]
+        Vec::<String>::new()
     );
     assert_eq!(
         diagnostics(
             "fn c2(_ x: own ForField<trait Kind, u8>) -> ForField<trait Kind<u8>, u8> { x }\n"
         ),
-        ["8-0000"]
+        Vec::<String>::new()
     );
     // The same spelling twice, and written constants that evaluate alike, are
     // one family.
@@ -323,7 +335,8 @@ fn omitted_and_written_arguments_name_different_families() {
         ),
         Vec::<String>::new()
     );
-    // A different written argument is a different family.
+    // A different written argument is a different family, and a Self-dependent
+    // default remains uncompleted until the family is applied.
     assert_eq!(
         diagnostics(
             "fn c3(_ x: own ForField<trait Fixed<5>, u8>) -> ForField<trait Fixed, u8> { x }\n"
@@ -337,8 +350,8 @@ fn omitted_and_written_arguments_name_different_families() {
         ["8-0000"]
     );
 
-    // The omitted spelling is a family of its own; the written and the computed
-    // argument are one interned family.
+    // Omitting a closed default, writing its value, and writing an equivalent
+    // constant expression all intern as one family.
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(
         "family_default_identity.fe".into(),
@@ -347,8 +360,14 @@ fn omitted_and_written_arguments_name_different_families() {
     let (module, _) = db.top_mod(file);
     db.assert_no_diags(module);
     let aliases = module.all_type_aliases(&db);
-    assert_ne!(aliases[0].ty(&db), aliases[1].ty(&db));
-    assert_eq!(aliases[1].ty(&db), aliases[2].ty(&db));
+    assert_eq!(
+        canonical_alias_ty(&db, aliases[0]),
+        canonical_alias_ty(&db, aliases[1])
+    );
+    assert_eq!(
+        canonical_alias_ty(&db, aliases[1]),
+        canonical_alias_ty(&db, aliases[2])
+    );
 }
 
 #[test]
@@ -597,8 +616,8 @@ fn diagnostic_codes(name: &str, source: &str) -> Vec<String> {
 
 #[test]
 fn written_arguments_are_the_identity_of_a_family() {
-    // `trait Add0<1>`, `trait Add0<1, 1>` and `trait Add0<1, { 0 + 1 }>`: the
-    // omitted argument is not filled in, and a written constant is evaluated.
+    // Closed const defaults complete onto the family and normalize when
+    // concrete, while generic const expressions still compare by form.
     let mut db = HirAnalysisTestDb::default();
     let file = db.new_stand_alone(
         "family_written_identity.fe".into(),
@@ -607,32 +626,49 @@ fn written_arguments_are_the_identity_of_a_family() {
     let (module, _) = db.top_mod(file);
     db.assert_no_diags(module);
     let aliases = module.all_type_aliases(&db);
-    assert_ne!(aliases[0].ty(&db), aliases[1].ty(&db));
-    assert_eq!(aliases[1].ty(&db), aliases[2].ty(&db));
+    assert_eq!(
+        canonical_alias_ty(&db, aliases[0]),
+        canonical_alias_ty(&db, aliases[1])
+    );
+    assert_eq!(
+        canonical_alias_ty(&db, aliases[1]),
+        canonical_alias_ty(&db, aliases[2])
+    );
 
-    // Across a generic caller the two spellings are two types.
-    let shift = "trait Shift<const N: usize, const M: usize = { N + 1 }> {}\nstruct Family<P: * -> Constraint> {}\nfn same<const K: usize>(_ x: own Family<trait Shift<K>>) -> Family<trait Shift<K, { K + 1 }>> { x }\n";
+    // Across a generic caller, completing `{ K + 1 }` matches writing `{ K + 1 }`,
+    // whereas an open Self-dependent default remains uncompleted.
+    let shift = "trait Shift<const N: usize, const M: usize = { N + 1 }> {}\ntrait OpenShift<const N: usize, R = Self, const M: usize = { N + 1 }> {}\nstruct Family<P: * -> Constraint> {}\nfn same<const K: usize>(_ x: own Family<trait Shift<K>>) -> Family<trait Shift<K, { K + 1 }>> { x }\n";
     assert_eq!(
         diagnostic_codes("family_written_generic.fe", shift),
+        Vec::<String>::new()
+    );
+    let open_shift = "trait OpenShift<const N: usize, R = Self, const M: usize = { N + 1 }> {}\nstruct Family<P: * -> Constraint> {}\nfn diff<const K: usize>(_ x: own Family<trait OpenShift<K>>) -> Family<trait OpenShift<K, u8, { K + 1 }>> { x }\n";
+    assert_eq!(
+        diagnostic_codes("family_written_open.fe", open_shift),
         ["8-0000"]
     );
 }
 
 #[test]
 fn impls_over_spellings_with_and_without_a_default_do_not_overlap() {
-    // Each type has the one implementation written for it; no type can select
-    // two. That each spelling selects its own is run in the `fe_test` fixture
-    // `trait_family_spellings_select_impls.fe`.
-    let sources = [
+    // Closed defaults unify omitted and written spellings so overlapping impls
+    // are rejected with 5-0001, while Self-dependent defaults remain distinct.
+    let overlapping = [
         "trait Add0<const N: usize, const M: usize = { N + 0 }> {}\nstruct Fam<P: * -> Constraint> {}\ntrait Tag {\n    const fn v() -> u256\n}\nimpl<const K: usize> Tag for Fam<trait Add0<K>> {\n    const fn v() -> u256 { 1 }\n}\nimpl Tag for Fam<trait Add0<1, 1>> {\n    const fn v() -> u256 { 2 }\n}\n",
         "trait Shift<const N: usize, const M: usize = { N + 1 }> {}\nstruct Family<P: * -> Constraint> {}\ntrait Marker {\n    const fn id() -> u256\n}\nimpl<const K: usize> Marker for Family<trait Shift<K>> {\n    const fn id() -> u256 { 1 }\n}\nimpl Marker for Family<trait Shift<4, 5>> {\n    const fn id() -> u256 { 2 }\n}\n",
         "trait HasLen {\n    const LEN: usize\n}\nstruct Four {}\nimpl HasLen for Four {\n    const LEN: usize = 4\n}\ntrait Sized<T: HasLen, const N: usize = { T::LEN }> {}\nstruct Family<P: * -> Constraint> {}\ntrait Marker {\n    const fn id() -> u256\n}\nimpl<T: HasLen> Marker for Family<trait Sized<T>> {\n    const fn id() -> u256 { 1 }\n}\nimpl Marker for Family<trait Sized<Four, 4>> {\n    const fn id() -> u256 { 2 }\n}\n",
         "trait Shift<const N: usize, const M: usize = { N + 1 }> {}\nstruct Family<P: * -> Constraint> {}\ntrait Assoc {\n    type Out\n    fn make() -> Self::Out\n}\nimpl<const K: usize> Assoc for Family<trait Shift<K>> {\n    type Out = u8\n    fn make() -> u8 { 7 }\n}\nimpl Assoc for Family<trait Shift<4, 5>> {\n    type Out = bool\n    fn make() -> bool { true }\n}\n",
     ];
-    for source in sources {
+    for source in overlapping {
         let codes = diagnostic_codes("family_spellings_overlap.fe", source);
-        assert_eq!(codes, Vec::<String>::new(), "{source}");
+        assert_eq!(codes, vec!["5-0001".to_string()], "{source}");
     }
+
+    let distinct = "trait Hash<Rhs = Self> {}\nstruct Family<P: * -> Constraint> {}\ntrait Marker {\n    const fn id() -> u256\n}\nimpl Marker for Family<trait Hash> {\n    const fn id() -> u256 { 1 }\n}\nimpl Marker for Family<trait Hash<u8>> {\n    const fn id() -> u256 { 2 }\n}\n";
+    assert_eq!(
+        diagnostic_codes("family_spellings_open_distinct.fe", distinct),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -641,7 +677,7 @@ fn enclosing_self_argument_is_written_as_it_is() {
         "struct Family<P: * -> Constraint> {}\ntrait Tr<A, B = A> {\n    fn same(_ x: own Family<trait Tr<Self>>) -> Family<trait Tr<Self, Self>> {\n        x\n    }\n}\n",
         "struct Family<P: * -> Constraint> {}\ntrait Marker {\n    fn id() -> u256\n}\ntrait Tr<A, B = A> {\n    fn check_id() -> u256 {\n        Family<trait Tr<Self>>::id()\n    }\n}\nimpl<T> Marker for Family<trait Tr<T>> {\n    fn id() -> u256 { 42 }\n}\n",
     ];
-    let expected = [vec!["8-0000".to_string()], Vec::<String>::new()];
+    let expected = [Vec::<String>::new(), Vec::<String>::new()];
     for (source, expected) in sources.into_iter().zip(expected) {
         assert_eq!(
             diagnostic_codes("family_self_argument.fe", source),
@@ -815,13 +851,18 @@ type ByteOf<P: * -> Constraint> = u8
         );
     }
 
-    let open = "const N: usize, const M: usize = 4";
+    let open = "const N: usize, R = Self, const M: usize = 4";
     for computation in [
         loop_.replace("i < N", "i < M"),
         loop_.replace("\n        i", "\n        if N == 0 { M } else { i }"),
     ] {
         assert!(check(open, "", &computation, alias).is_empty());
     }
+    let closed_default = "const N: usize, const M: usize = 4";
+    assert_eq!(
+        check(closed_default, "", &loop_.replace("i < N", "i < M"), alias,),
+        missing("trait T<3>")
+    );
     for computation in [
         loop_.replace("i < N", "i < Self::END"),
         loop_.replace(
@@ -907,7 +948,7 @@ type ByteOf<P: * -> Constraint> = u8
     assert!(wrong.is_empty(), "{wrong:#?}");
     for (formals, computation) in [
         (
-            "const N: usize, bump = u8",
+            "const N: usize, R = Self, bump = u8",
             loop_.replace("i += 1", "i += bump<bump>()"),
         ),
         (open, loop_.replace("i < N", "i < N + Fixed<{M}>::END - 3")),
@@ -4252,4 +4293,158 @@ fn good_default<P: * -> * -> Constraint, A = App<trait GoodDefault<P>, u8>>(_ x:
             "{declaration}",
         );
     }
+}
+
+#[test]
+fn closed_family_defaults_preserve_kind_polymorphism() {
+    let source = "\
+struct Opt<T> { none: () }
+struct Fam<P: * -> Constraint> {}
+struct FamHK<P: (* -> *) -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+
+trait Functor<const N: usize = 4> where Self: * -> * {}
+trait Wrap<F: * -> * = Opt> {}
+trait Closed2<A, B = u8> {}
+trait Open2<A, B = Self> {}
+
+fn same_hk(_ x: own FamHK<trait Functor>) -> FamHK<trait Functor<4>> { x }
+fn same_wrap(_ x: own Fam<trait Wrap>) -> Fam<trait Wrap<Opt>> { x }
+fn same_closed2(_ x: own Fam<trait Closed2<bool>>) -> Fam<trait Closed2<bool, u8>> { x }
+fn take2<P: * -> * -> Constraint, B, S>(_ r: Req<P<B, S>>) {}
+fn call_closed(r: App<trait Closed2<bool>, u16>) { take2(r) }
+fn call_explicit(r: App<trait Closed2<bool, u8>, u16>) { take2(r) }
+";
+    assert_eq!(
+        diagnostic_codes("family_closed_defaults_kind_poly.fe", source),
+        Vec::<String>::new()
+    );
+
+    let open_src = "\
+struct Fam<P: * -> Constraint> {}
+trait Open2<A, B = Self> {}
+fn open_diff(_ x: own Fam<trait Open2<bool>>) -> Fam<trait Open2<bool, u8>> { x }
+";
+    assert_eq!(
+        diagnostic_codes("family_open_defaults_kind_poly.fe", open_src),
+        ["8-0000"]
+    );
+}
+
+#[test]
+fn closed_family_defaults_stop_at_self_and_handle_nested_bodies_and_cycles() {
+    // Mixed prefix/open defaults: Mix completes A and B, stops at C = Self,
+    // and leaves D uncompleted until C is explicitly written.
+    let mixed = "\
+struct Fam<P: * -> Constraint> {}
+trait Mix<A = u8, B = A, C = Self, D = u16> {}
+fn ok_prefix(_ x: own Fam<trait Mix>) -> Fam<trait Mix<u8, u8>> { x }
+fn ok_tail(_ x: own Fam<trait Mix<u8, u8, bool>>) -> Fam<trait Mix<u8, u8, bool, u16>> { x }
+";
+    assert_eq!(
+        diagnostic_codes("family_mixed_prefix.fe", mixed),
+        Vec::<String>::new()
+    );
+    let mixed_diff = "\
+struct Fam<P: * -> Constraint> {}
+trait Mix<A = u8, B = A, C = Self, D = u16> {}
+fn diff(_ x: own Fam<trait Mix>) -> Fam<trait Mix<u8, u8, bool, u16>> { x }
+";
+    assert_eq!(
+        diagnostic_codes("family_mixed_diff.fe", mixed_diff),
+        ["8-0000"]
+    );
+
+    // Closed type default containing nested const bodies: no `Self` leak.
+    let arr_def = "\
+struct Fam<P: * -> Constraint> {}
+trait ArrDef<const N: usize, T = [u8; { N + 1 }]> {}
+trait ArrDef0<T = [u8; { 1 + 2 }]> {}
+trait Tag { const fn v() -> u256 }
+impl<const K: usize> Tag for Fam<trait ArrDef<K>> {
+    const fn v() -> u256 { 7 }
+}
+fn same_arr0(_ x: own Fam<trait ArrDef0>) -> Fam<trait ArrDef0<[u8; 3]>> { x }
+fn same_arr(_ x: own Fam<trait ArrDef<4>>) -> Fam<trait ArrDef<4, [u8; 5]>> { x }
+const V: u256 = Fam<trait ArrDef<4, [u8; 5]>>::v()
+";
+    assert_eq!(
+        diagnostic_codes("family_closed_type_const_body.fe", arr_def),
+        Vec::<String>::new()
+    );
+
+    // Recursive vs non-cyclic trait-family defaults.
+    let cycles_and_non_cyclic = "\
+struct Fam<P: * -> Constraint> {}
+trait Rec<T = Fam<trait Rec>> {}
+trait RecA<T = Fam<trait RecB>> {}
+trait RecB<T = Fam<trait RecA>> {}
+type A = Fam<trait Rec>
+type B = Fam<trait RecA>
+trait Base {}
+trait Outer<P: * -> Constraint = trait Base> {}
+fn same_outer(_ x: own Fam<trait Outer>) -> Fam<trait Outer<trait Base>> { x }
+";
+    assert_eq!(
+        diagnostic_codes("family_cycles_and_non_cyclic.fe", cycles_and_non_cyclic),
+        Vec::<String>::new()
+    );
+
+    // Dependent closed default fault and Self-guarded fault.
+    let dep_faults_ok = "\
+struct Req<G: (Constraint)> {}
+struct Fam<P: * -> Constraint> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+trait DivA<const A: usize, const B: usize = { 1 / (A - 1) }> {}
+trait DivSelf<const A: usize, Rhs = Self, const B: usize = { 1 / (A - 1) }> {}
+type OkApplied = App<trait DivA<2>, u8>
+type OkUnappliedGuarded = Fam<trait DivSelf<1>>
+";
+    assert_eq!(
+        diagnostic_codes("family_closed_dep_ok.fe", dep_faults_ok),
+        Vec::<String>::new()
+    );
+    let dep_fault_bad = "\
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+trait DivA<const A: usize, const B: usize = { 1 / (A - 1) }> {}
+type BadApplied = App<trait DivA<1>, u8>
+";
+    assert_eq!(
+        diagnostic_codes("family_closed_dep_bad.fe", dep_fault_bad),
+        ["3-0025"]
+    );
+
+    // Non-reducible loop const default matches between direct trait ref,
+    // omitted family, and explicit family without Self-capture mismatch.
+    let loop_match = "\
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+struct Fam<P: * -> Constraint> {}
+const fn loop_fn(_ n: usize) -> usize {
+    var i: usize = 0
+    while i < n {
+        i += 1
+    }
+    i
+}
+trait LoopF<const N: usize, const M: usize = { loop_fn(N) }> {}
+trait Check<T, const K: usize> where T: LoopF<K> {}
+impl<const K: usize> LoopF<K> for u8 {}
+impl<const K: usize> LoopF<K, { loop_fn(K) }> for bool {}
+fn same_app<T: LoopF<K>, const K: usize>(
+    _ x: own App<trait LoopF<K>, T>,
+) -> App<trait LoopF<K, { loop_fn(K) }>, T> {
+    x
+}
+fn same_fam<const K: usize>(_ x: own Fam<trait LoopF<K>>) -> Fam<trait LoopF<K, { loop_fn(K) }>> {
+    x
+}
+type AppliedU8 = App<trait LoopF<3>, u8>
+";
+    assert_eq!(
+        diagnostic_codes("family_closed_loop_match.fe", loop_match),
+        Vec::<String>::new()
+    );
 }

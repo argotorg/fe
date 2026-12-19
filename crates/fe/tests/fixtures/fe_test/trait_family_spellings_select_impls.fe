@@ -1,8 +1,11 @@
-// A family written with an argument and the same family written without it
-// are different types, and each selects the implementation written for it.
+// Closed defaults unify omitted and written spellings so one impl serves both,
+// while Self-dependent defaults remain open and keep distinct family types.
 trait Add0<const N: usize, const M: usize = { N + 0 }> {}
 trait Shift<const N: usize, const M: usize = { N + 1 }> {}
+trait Hash<Rhs = Self> {}
 struct Fam<P: * -> Constraint> {}
+struct Req<G: (Constraint)> {}
+type ForField<P: * -> Constraint, T> = Req<P<T>>
 
 trait Tag {
     fn v() -> u256
@@ -10,20 +13,22 @@ trait Tag {
 impl<const K: usize> Tag for Fam<trait Add0<K>> {
     fn v() -> u256 { 1 }
 }
-impl Tag for Fam<trait Add0<1, 1>> {
-    fn v() -> u256 { 2 }
-}
 impl<const K: usize> Tag for Fam<trait Shift<K>> {
     fn v() -> u256 { 3 }
 }
-impl Tag for Fam<trait Shift<4, 5>> {
-    fn v() -> u256 { 4 }
+impl Tag for ForField<trait Hash, u8> {
+    fn v() -> u256 { 5 }
+}
+impl Tag for ForField<trait Hash<u8>, u8> {
+    fn v() -> u256 { 6 }
 }
 
 #[test]
-fn each_spelling_selects_its_own_implementation() {
+fn closed_defaults_unify_and_open_defaults_stay_distinct() {
     assert(Fam<trait Add0<1>>::v() == 1)
-    assert(Fam<trait Add0<1, 1>>::v() == 2)
+    assert(Fam<trait Add0<1, 1>>::v() == 1)
     assert(Fam<trait Shift<4>>::v() == 3)
-    assert(Fam<trait Shift<4, 5>>::v() == 4)
+    assert(Fam<trait Shift<4, 5>>::v() == 3)
+    assert(ForField<trait Hash, u8>::v() == 5)
+    assert(ForField<trait Hash<u8>, u8>::v() == 6)
 }

@@ -540,6 +540,7 @@ fn lower_trait_family<'db>(
         bindings,
         ..
     } = parts;
+    super::generic_defaults::complete_closed_family_defaults(db, trait_, lowering_cx, &mut args);
     let mut bindings: Vec<(AssocBinding<'db>, TyId<'db>)> = bindings.into_iter().collect();
     bindings.sort_by(|(lhs, _), (rhs, _)| lhs.canonical_cmp(db, rhs));
     let head = TyId::new(
@@ -1383,6 +1384,17 @@ impl<'db> ParamSchemaId<'db> {
         })
     }
 
+    pub(crate) fn explicit_default_dependencies(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        index: SourceParamIndex,
+    ) -> Option<ParamDomainId<'db>> {
+        let set = self.param_set(db);
+        let offset = set.offset_to_explicit_params_position(db);
+        (index.0 < set.explicit_param_count(db))
+            .then(|| ParamDomainId::range(db, self, offset, index.0))
+    }
+
     /// The source parameter whose allowed default dependencies are the
     /// leading `len` slots; the inverse of `allowed_default_dependencies`.
     pub(crate) fn default_dependency_index(
@@ -1397,20 +1409,23 @@ impl<'db> ParamSchemaId<'db> {
     }
 }
 
-/// The leading `len` slots of one parameter schema: the full schema, a
-/// default's allowed prefix, or a deferred const's capture set.
+/// A contiguous slice `start..start + len` of one parameter schema: the full
+/// schema, a default's allowed prefix, an explicit-only default slice, or a
+/// deferred const's capture set.
 #[salsa::interned]
 #[derive(Debug)]
 pub struct ParamDomainId<'db> {
     #[returns(copy)]
     pub schema: ParamSchemaId<'db>,
     #[returns(copy)]
+    pub start: usize,
+    #[returns(copy)]
     pub len: usize,
 }
 
 impl<'db> ParamDomainId<'db> {
     pub fn full(db: &'db dyn HirAnalysisDb, schema: ParamSchemaId<'db>) -> Self {
-        Self::prefix(db, schema, schema.keys(db).len())
+        Self::range(db, schema, 0, schema.keys(db).len())
     }
 
     pub(crate) fn prefix(
@@ -1418,20 +1433,31 @@ impl<'db> ParamDomainId<'db> {
         schema: ParamSchemaId<'db>,
         len: usize,
     ) -> Self {
+        Self::range(db, schema, 0, len)
+    }
+
+    pub(crate) fn range(
+        db: &'db dyn HirAnalysisDb,
+        schema: ParamSchemaId<'db>,
+        start: usize,
+        len: usize,
+    ) -> Self {
         assert!(
-            len <= schema.keys(db).len(),
+            start + len <= schema.keys(db).len(),
             "parameter domain exceeds schema"
         );
-        Self::new(db, schema, len)
+        Self::new(db, schema, start, len)
     }
 
     pub fn slots(self, db: &'db dyn HirAnalysisDb) -> impl Iterator<Item = LoweredSlot> {
-        (0..self.len(db)).map(LoweredSlot)
+        let start = self.start(db);
+        (start..start + self.len(db)).map(LoweredSlot)
     }
 
     pub fn position_for(self, db: &'db dyn HirAnalysisDb, key: ParamKey<'db>) -> Option<usize> {
         let slot = self.schema(db).slot_for(db, key)?;
-        (slot.0 < self.len(db)).then_some(slot.0)
+        let start = self.start(db);
+        (slot.0 >= start && slot.0 < start + self.len(db)).then_some(slot.0 - start)
     }
 }
 
@@ -1518,7 +1544,8 @@ impl<'db> PartialSubst<'db> {
     /// Completes the substitution, leaving unbound slots at their declaration
     /// formals.
     pub fn residualize(&self, db: &'db dyn HirAnalysisDb) -> CompleteSubst<'db> {
-        CompleteSubst::from_optional_values(db, self.domain, |slot| self.values[slot.0])
+        let start = self.domain.start(db);
+        CompleteSubst::from_optional_values(db, self.domain, |slot| self.values[slot.0 - start])
     }
 }
 
@@ -1568,7 +1595,8 @@ impl<'db> CompleteSubst<'db> {
             prefix.len() <= domain.len(db),
             "substitution prefix exceeds its domain"
         );
-        Self::from_optional_values(db, domain, |slot| prefix.get(slot.0).copied())
+        let start = domain.start(db);
+        Self::from_optional_values(db, domain, |slot| prefix.get(slot.0 - start).copied())
     }
 
     fn from_optional_values(
