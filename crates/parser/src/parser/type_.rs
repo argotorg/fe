@@ -2,7 +2,7 @@ use std::convert::Infallible;
 
 use super::{
     Checkpoint, ErrProof, Parser, Recovery, define_scope,
-    expr::parse_expr,
+    expr::{parse_const_generic_expr, parse_expr},
     param::{CallArgListScope, GenericArgListScope, TraitRefScope},
     parse_list,
     path::{PathScope, is_path_segment},
@@ -175,7 +175,7 @@ impl super::Parse for ExprTypeScope {
     type Error = Recovery<ErrProof>;
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
-        parse_expr(parser)?;
+        parse_const_generic_expr(parser)?;
         Ok(())
     }
 }

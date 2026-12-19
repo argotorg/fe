@@ -3225,6 +3225,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         });
                     }
                 }
+                if !acc.is_star_kind(self.db) {
+                    return Err(CtfeError::InvalidOperation {
+                        origin,
+                        message: "incomplete compile-time type application".into(),
+                    });
+                }
                 acc
             }
             TypeConstructOp::Tuple => {
