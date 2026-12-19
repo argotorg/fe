@@ -9,9 +9,9 @@ error[6-0003]: trait bound is not satisfied
  14 │     core::keccak(Mixed::B)
     │     ^^^^^^^^^^^^ `Mixed` doesn't implement `AsBytes`
     │
-    ┌─ src/bytes.fe:679:24
+    ┌─ src/bytes.fe:926:24
     │
-679 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
+926 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
     │                        ------- required by this bound on `keccak`
 
 error[6-0003]: trait bound is not satisfied
@@ -20,20 +20,20 @@ error[6-0003]: trait bound is not satisfied
  17 │     core::keccak(AddrSpace::Stor)
     │     ^^^^^^^^^^^^ `AddrSpace` doesn't implement `AsBytes`
     │
-    ┌─ src/bytes.fe:679:24
+    ┌─ src/bytes.fe:926:24
     │
-679 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
+926 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
     │                        ------- required by this bound on `keccak`
 
 error[6-0003]: trait bound is not satisfied
     ┌─ as_bytes_mixed_enum_unsupported.fe:20:5
     │
- 20 │     core::keccak(26 as u16)
-    │     ^^^^^^^^^^^^ `u16` doesn't implement `AsBytes`
+ 20 │     core::keccak(26 as usize)
+    │     ^^^^^^^^^^^^ `usize` doesn't implement `AsBytes`
     │
-    ┌─ src/bytes.fe:679:24
+    ┌─ src/bytes.fe:926:24
     │
-679 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
+926 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
     │                        ------- required by this bound on `keccak`
 
 error[6-0003]: trait bound is not satisfied
@@ -42,9 +42,9 @@ error[6-0003]: trait bound is not satisfied
  24 │     core::keccak(xs)
     │     ^^^^^^^^^^^^ `[u16; 2]` doesn't implement `AsBytes`
     │
-    ┌─ src/bytes.fe:679:24
+    ┌─ src/bytes.fe:926:24
     │
-679 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
+926 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
     │                        ------- required by this bound on `keccak`
 
 error[6-0003]: trait bound is not satisfied
@@ -53,7 +53,7 @@ error[6-0003]: trait bound is not satisfied
  27 │     core::keccak(NotBytes { value: 1 })
     │     ^^^^^^^^^^^^ `NotBytes` doesn't implement `AsBytes`
     │
-    ┌─ src/bytes.fe:679:24
+    ┌─ src/bytes.fe:926:24
     │
-679 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
+926 │ pub const fn keccak<T: AsBytes>(_ x: T) -> u256 {
     │                        ------- required by this bound on `keccak`
