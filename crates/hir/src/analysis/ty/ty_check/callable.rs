@@ -938,7 +938,12 @@ impl<'db> Callable<'db> {
             let shape = param.shape.map_tys(db, &mut |ty| tc.normalize_ty(ty));
             let expected = tc.normalize_ty(shape.erased_ty(db));
             if expected.has_invalid(db) && had_type_eval {
-                tc.report_instantiated_param_const_fault(expected, given.expr_span.clone());
+                let norm_ret = tc.normalize_ty(self.ret_ty(db));
+                tc.report_instantiated_param_const_fault(
+                    expected,
+                    norm_ret,
+                    given.expr_span.clone(),
+                );
             }
             let mut actual = given.expr_prop.ty;
 

@@ -906,6 +906,44 @@ impl<'db> TypeNormalizer<'db> {
     }
 }
 
+/// Returns `true` if `ty` contains an unresolved const inference variable.
+///
+/// Plain type inference variables (`?T`) are kept parametric in `TypeEvalArg::Type`
+/// so calls like `tree(?T, 0)` can reduce to `Leaf<?T>` and infer `?T` from the
+/// call argument, whereas unresolved const inference variables inside compound
+/// type arguments (such as `Pos<?N>`) must defer until `?N` is known so const
+/// assertions are not dropped prematurely.
+fn contains_const_var<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
+    if !ty.has_var(db) {
+        return false;
+    }
+    struct Finder<'db> {
+        db: &'db dyn HirAnalysisDb,
+        found: bool,
+    }
+    impl<'db> TyVisitor<'db> for Finder<'db> {
+        fn db(&self) -> &'db dyn HirAnalysisDb {
+            self.db
+        }
+
+        fn visit_ty(&mut self, ty: TyId<'db>) {
+            if self.found || !ty.has_var(self.db) {
+                return;
+            }
+            walk_ty(self, ty);
+        }
+
+        fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
+            if TyId::const_ty(self.db, *const_ty).has_var(self.db) {
+                self.found = true;
+            }
+        }
+    }
+    let mut finder = Finder { db, found: false };
+    finder.visit_ty(ty);
+    finder.found
+}
+
 /// Evaluates a stuck `TyData::TypeEval` node under `EvalProfile::PureType`
 /// once its control-flow inputs are concrete. Returns `None` if evaluation is
 /// still blocked on generic parameters or inference variables.
@@ -935,9 +973,7 @@ pub(crate) fn eval_type_eval<'db>(
                 if arg.has_invalid(db) {
                     return Some(arg);
                 }
-                if arg.contains_type_eval(db)
-                    || (matches!(arg.data(db), TyData::ConstTy(_)) && arg.has_var(db))
-                {
+                if arg.has_var(db) || arg.contains_type_eval(db) {
                     return None;
                 }
             }
@@ -951,7 +987,7 @@ pub(crate) fn eval_type_eval<'db>(
                         if arg_ty.has_invalid(db) {
                             return Some(*arg_ty);
                         }
-                        if arg_ty.contains_type_eval(db) {
+                        if contains_const_var(db, *arg_ty) || arg_ty.contains_type_eval(db) {
                             return None;
                         }
                         let sem_val = type_const(db, *arg_ty);

@@ -123,6 +123,10 @@ struct TreeWrap<const N: usize> {
     x: Wrap<tree(u256, N)>,
 }
 
+fn use_tree_wrap_symbolic<const M: usize>(_ tw: own TreeWrap<M>) -> Wrap<tree(u256, M)> {
+    tw.x
+}
+
 fn use_wrapped() -> u256 {
     let w: WrappedRpow = Wrap {
         v: Comp {

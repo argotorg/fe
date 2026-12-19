@@ -16,21 +16,21 @@ error[3-0036]: assertion failed in const context
    │                             ^^^^^^ `assert!` evaluated to `false`
 
 error[3-0036]: assertion failed in const context
-    ┌─ ctfe_type_to_type_review_probes_errors.fe:123:5
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:151:5
     │
-123 │     assert!(false)
+151 │     assert!(false)
     │     ^^^^^^^^^^^^^^ `assert!` evaluated to `false`
 
 error[3-0052]: invalid operation in const context
-    ┌─ ctfe_type_to_type_review_probes_errors.fe:111:5
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:139:5
     │
-111 │     T
+139 │     T
     │     ^ compile-time-only type cannot be a `Type` value
 
 error[3-0052]: invalid operation in const context
-    ┌─ ctfe_type_to_type_review_probes_errors.fe:115:6
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:143:6
     │
-115 │     (T, u256)
+143 │     (T, u256)
     │      ^ compile-time-only type cannot be a `Type` value
 
 error[3-0099]: `Type` is a compile-time-only type
@@ -40,10 +40,16 @@ error[3-0099]: `Type` is a compile-time-only type
    │     ^^^^ a compile-time-only type cannot be a `Type` value
 
 error[3-0099]: `Boxed<Type>` is a compile-time-only type
-    ┌─ ctfe_type_to_type_review_probes_errors.fe:106:8
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:124:8
     │
-106 │     b: Boxed<Type>,
+124 │     b: Boxed<Type>,
     │        ^^^^^^^^^^^ a compile-time-only type cannot be a field
+
+error[3-0099]: `BoxedAlias<Type>` is a compile-time-only type
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:134:8
+    │
+134 │     b: BoxedAlias<Type>,
+    │        ^^^^^^^^^^^^^^^^ a compile-time-only type cannot be a field
 
 error[8-0000]: type mismatch
    ┌─ ctfe_type_to_type_review_probes_errors.fe:18:5
@@ -67,7 +73,7 @@ error[8-0096]: assertion failed in const context
    │     -------------- `assert!` evaluated to `false`
    ·
 26 │     let _ = generic<0>(7)
-   │                        ^ in the return type of this call
+   │                        ^ in a parameter type of this call
 
 error[8-0096]: assertion failed in const context
    ┌─ ctfe_type_to_type_review_probes_errors.fe:27:5
@@ -79,19 +85,28 @@ error[8-0096]: assertion failed in const context
    │     ^^^^^^^^^^^^^^^^ in the return type of this call
 
 error[8-0096]: assertion failed in const context
-   ┌─ ctfe_type_to_type_review_probes_errors.fe:27:19
-   │
- 7 │     assert!(n > 0)
-   │     -------------- `assert!` evaluated to `false`
-   ·
-27 │     generic_id<0>(7)
-   │                   ^ in the return type of this call
-
-error[8-0096]: assertion failed in const context
    ┌─ ctfe_type_to_type_review_probes_errors.fe:93:23
    │
  7 │     assert!(n > 0)
    │     -------------- `assert!` evaluated to `false`
    ·
 93 │     use_ignore_gen<0>(7)
-   │                       ^ in the return type of this call
+   │                       ^ in a parameter type of this call
+
+error[8-0096]: assertion failed in const context
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:102:29
+    │
+  7 │     assert!(n > 0)
+    │     -------------- `assert!` evaluated to `false`
+    ·
+102 │     use_ignore_gen_inferred(7, z)
+    │                             ^ in a parameter type of this call
+
+error[8-0096]: assertion failed in const context
+    ┌─ ctfe_type_to_type_review_probes_errors.fe:111:29
+    │
+  7 │     assert!(n > 0)
+    │     -------------- `assert!` evaluated to `false`
+    ·
+111 │     use_ignore_arg_inferred(7, z)
+    │                             ^ in a parameter type of this call

@@ -2893,8 +2893,16 @@ impl<'db> TyChecker<'db> {
             equality.actual = equality.actual.fold_with(self.db, &mut prober);
             equality.expected = equality.expected.fold_with(self.db, &mut prober);
         }
+        let expected_had_type_eval = equality.expected.contains_type_eval(self.db);
         equality.actual = self.normalize_ty(equality.actual);
         equality.expected = self.normalize_ty(equality.expected);
+        if expected_had_type_eval {
+            self.report_instantiated_param_const_fault(
+                equality.expected,
+                TyId::invalid(self.db, InvalidCause::Other),
+                equality.span.clone(),
+            );
+        }
         match self.table.unify(equality.actual, equality.expected) {
             Ok(()) => true,
             Err(UnificationError::TypeMismatch) => !self.retain_or_report_mismatch(equality),

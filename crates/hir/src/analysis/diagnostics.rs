@@ -4308,6 +4308,14 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 error_code,
             ),
 
+            Self::CallParamTypeConstFault { call, fault } => revealed_const_fault(
+                db,
+                fault,
+                "in a parameter type of this call",
+                call,
+                error_code,
+            ),
+
             Self::FieldTypeConstFault { field, fault } => revealed_const_fault(
                 db,
                 fault,

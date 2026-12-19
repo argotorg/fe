@@ -408,6 +408,10 @@ pub(crate) fn lower_type_expr_body<'db>(
     )
 }
 
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = lower_type_expr_body_with_capture_cycle_initial
+)]
 pub(crate) fn lower_type_expr_body_with_capture<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Partial<Body<'db>>,
@@ -426,7 +430,7 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
         Partial::Present(body),
         Some(expected),
         Some(expected),
-        capture,
+        capture.clone(),
         super::const_ty::UnevaluatedConstPolicy::Evaluate,
     );
     let evaluated = const_ty.evaluate(db, Some(expected));
@@ -442,8 +446,18 @@ pub(crate) fn lower_type_expr_body_with_capture<'db>(
             ),
         },
         ConstTyData::Invalid(ty) => *ty,
-        _ => build_stuck_type_eval(db, body, expected),
+        _ => build_stuck_type_eval(db, body, expected, capture),
     }
+}
+
+fn lower_type_expr_body_with_capture_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: Partial<Body<'db>>,
+    _: ConstCaptureEnv<'db>,
+    _: ConstBodyLowering,
+) -> TyId<'db> {
+    TyId::invalid(db, InvalidCause::TypeLoweringCycle)
 }
 
 fn infer_type_expr_expected_ty<'db>(db: &'db dyn HirAnalysisDb, body: Body<'db>) -> TyId<'db> {
@@ -477,6 +491,7 @@ fn build_stuck_type_eval<'db>(
     db: &'db dyn HirAnalysisDb,
     body: Body<'db>,
     expected: TyId<'db>,
+    capture: ConstCaptureEnv<'db>,
 ) -> TyId<'db> {
     use super::ty_check::{BodyOwner, ValuePathRef, infer_body};
     use super::ty_def::{TypeEvalArg, TypeEvalData};
@@ -532,7 +547,7 @@ fn build_stuck_type_eval<'db>(
             }
         }
         if all_extracted {
-            return TyId::type_eval(
+            let eval_ty = TyId::type_eval(
                 db,
                 TypeEvalData::Call {
                     callee: callable.callable_def(),
@@ -541,17 +556,17 @@ fn build_stuck_type_eval<'db>(
                 },
                 expected_kind,
             );
+            return match capture {
+                ConstCaptureEnv::Bound(subst) => {
+                    crate::analysis::ty::subst::substitute_complete(db, eval_ty, &subst)
+                        .unwrap_or(eval_ty)
+                }
+                ConstCaptureEnv::Empty | ConstCaptureEnv::Identity(_) => eval_ty,
+            };
         }
     }
 
-    TyId::type_eval(
-        db,
-        TypeEvalData::Expr {
-            body,
-            capture: ConstCaptureEnv::identity_for_body(db, body),
-        },
-        expected_kind,
-    )
+    TyId::type_eval(db, TypeEvalData::Expr { body, capture }, expected_kind)
 }
 
 fn lower_type_expr_body_cycle_initial<'db>(
@@ -1146,6 +1161,11 @@ fn lower_type_alias_from_hir_in_mode<'db>(
         )
     ) {
         TyId::invalid(db, InvalidCause::AliasCycle(smallvec![alias]))
+    } else if matches!(
+        alias_to.data(db),
+        TyData::Invalid(InvalidCause::DeferredTypeExpr)
+    ) {
+        alias_to
     } else if alias_to.has_invalid(db) {
         // Should be reported by TypeAliasAnalysisPass
         TyId::invalid(db, InvalidCause::Other)

@@ -93,6 +93,24 @@ fn call_ignore_gen_zero() -> u256 {
     use_ignore_gen<0>(7)
 }
 
+fn use_ignore_gen_inferred<const N: usize>(_ x: own ignore_gen<Pos<N>>(), _ z: [u8; N]) -> u256 {
+    7
+}
+
+fn call_ignore_gen_inferred_zero() -> u256 {
+    let z: [u8; 0] = [0; 0]
+    use_ignore_gen_inferred(7, z)
+}
+
+fn use_ignore_arg_inferred<const N: usize>(_ x: own ignore(Pos<N>), _ z: [u8; N]) -> u256 {
+    7
+}
+
+fn call_ignore_arg_inferred_zero() -> u256 {
+    let z: [u8; 0] = [0; 0]
+    use_ignore_arg_inferred(7, z)
+}
+
 // [P1] #3: ADT with TypeKind::Expr field must conservatively hold its type params.
 fn id_ty(_ t: Type) -> Type {
     t
@@ -104,6 +122,16 @@ struct Boxed<T> {
 
 struct OuterBad {
     b: Boxed<Type>,
+}
+
+type IdAlias<T> = id_ty(T)
+
+struct BoxedAlias<T> {
+    x: IdAlias<T>,
+}
+
+struct OuterAliasBad {
+    b: BoxedAlias<Type>,
 }
 
 // [P1] #4: stratification enforced in CTFE type construction and verification.
