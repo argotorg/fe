@@ -36,20 +36,23 @@ use super::{
 };
 use crate::analysis::{
     HirAnalysisDb,
+    diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb, revealed_const_fault_with_span},
     name_resolution::{PathRes, resolve_path},
     semantic::{
         BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, EvalFailure,
         EvalOutcome, GenericSubst, ImplEnv, PrimitiveFault, SConst, SemConstId, SemConstScalar,
-        SemConstValue, SemOrigin, SemanticInstanceKey, UnaryOp, VariantIndex, VerifiedConstValueId,
-        const_computation_for_instance, describe_const_computation, enum_const,
-        eval_body_owner_const, execute_source_int_binary, execute_source_int_unary,
-        force_const_description, force_const_term_value, int_const, int_ty_shape,
-        normalize_int_to_shape, sem_const_from_ty,
+        SemConstValue, SemOrigin, SemanticDiagnosticSpan, SemanticInstanceKey, UnaryOp,
+        VariantIndex, VerifiedConstValueId, const_computation_for_instance,
+        describe_const_computation, enum_const, eval_body_owner_const, execute_source_int_binary,
+        execute_source_int_unary, force_const_description, force_const_term_value, int_const,
+        int_ty_shape, normalize_int_to_shape, sem_const_from_ty,
     },
     ty::trait_resolution::PredicateListId,
     ty::ty_def::{ArgumentFailure, ArgumentFailureOrigin, Kind, TyBase, TyData, TyVarSort},
 };
 use crate::hir_def::{CallableDef, ItemKind, scope_graph::ScopeId};
+use crate::span::DynLazySpan;
+use common::diagnostics::{CompleteDiagnostic, DiagnosticPass, GlobalErrorCode};
 use common::indexmap::{IndexMap, IndexSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -2397,6 +2400,37 @@ pub(crate) fn invalid_cause_from_eval_failure<'db>(
                 message,
             }
         }
+    }
+}
+
+/// Renders a compile-time evaluation failure on `const_owner` as a structured
+/// diagnostic, wrapping it with a primary label at `revealed_site` when that
+/// site resolves to a different span than the underlying fault.
+pub fn const_eval_failure_diagnostic<'db>(
+    db: &'db dyn SpannedHirAnalysisDb,
+    const_owner: BodyOwner<'db>,
+    failure: EvalFailure<'db>,
+    revealed_site: Option<SemanticDiagnosticSpan<'db>>,
+) -> Option<CompleteDiagnostic> {
+    let cause = invalid_cause_from_eval_failure(db, const_owner, failure);
+    let fallback_span = const_owner
+        .body(db)
+        .map(|body| body.span().into())
+        .unwrap_or_else(DynLazySpan::invalid);
+    let fault = TyId::invalid(db, cause).emit_diag(db, fallback_span)?;
+    let diag = fault.to_complete(db);
+    let site_span = revealed_site.and_then(|site| site.resolve(db));
+    match site_span {
+        Some(site_span) if diag.primary_span().as_ref() != Some(&site_span) => {
+            Some(revealed_const_fault_with_span(
+                db,
+                &fault,
+                "while evaluating this",
+                Some(site_span),
+                GlobalErrorCode::new(DiagnosticPass::TypeDefinition, 73),
+            ))
+        }
+        _ => Some(diag),
     }
 }
 

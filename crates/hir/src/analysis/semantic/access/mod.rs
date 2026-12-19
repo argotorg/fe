@@ -18,7 +18,10 @@ mod trust;
 
 use std::{collections::VecDeque, fmt, iter};
 
-use common::{compilation::Target, diagnostics::CompleteDiagnostic};
+use common::{
+    compilation::Target,
+    diagnostics::{CompleteDiagnostic, DiagnosticPass, GlobalErrorCode, Severity},
+};
 use cranelift_entity::EntityRef;
 use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
@@ -34,17 +37,19 @@ use crate::{
         analysis_pass::ModuleAnalysisPass,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef, SemanticCodeRegionTarget,
-            SemanticInstance, SemanticInstanceKey, contract_init_decode_key,
+            EvalFailure, EvalOutcome, SConst, SExpr, SStmtKind, SemOrigin, SemanticCodeRegionRef,
+            SemanticCodeRegionTarget, SemanticConstRef, SemanticInstance, SemanticInstanceKey,
+            VariantIndex, const_eval_failure_diagnostic, contract_init_decode_key,
             core_method_callee_key,
             diagnostics::{
                 BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
                 SemanticNormalizationFailure,
             },
-            identity_semantic_instance_key,
+            eval_const_ref, identity_semantic_instance_key,
             normalized::{
-                NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NStatementId,
-                NStatementKind, NormalizedBody, SemanticBodyAdmission, normalize_semantic_body,
+                NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NPlaceBase, NRootKind,
+                NStatementId, NStatementKind, NValueDefinition, NormalizedBody,
+                SemanticBodyAdmission, normalize_runtime_semantic_body, normalize_semantic_body,
                 runtime_semantic_body_admission, semantic_body_admission,
             },
             panic_payload_revert_key, recv_arm_decode_args_key, recv_arm_field_decoders,
@@ -52,9 +57,10 @@ use crate::{
         },
         ty::{
             corelib::{RuntimeBuiltinFuncKind, runtime_builtin_func_kind},
-            drop_glue::{DestructorStatus, adt_drop_impl, ty_destructor_status},
+            drop_glue::{DestructorStatus, adt_drop_impl, implements_drop, ty_destructor_status},
             provider::AddressSpace,
             ty_check::{BodyOwner, ReturnProjectionStep},
+            ty_def::{BorrowKind, TyId},
         },
     },
     hir_def::{Contract, ItemKind, StmtId, TopLevelMod},
@@ -394,7 +400,9 @@ pub fn collect_semantic_access_diagnostic_vouchers<'db>(
     db: &'db dyn HirAnalysisDb,
     top_mod: TopLevelMod<'db>,
 ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
-    collect_semantic_access_with_blocked(db, top_mod, &mut Vec::new())
+    let mut diags = collect_semantic_access_with_blocked(db, top_mod, &mut Vec::new());
+    diags.extend(collect_runtime_const_eval_failures(db, top_mod));
+    diags
 }
 
 /// Returns blocked bodies reached by the module's semantic access analysis.
@@ -555,6 +563,350 @@ fn collect_semantic_access_with_blocked<'db>(
     diags
 }
 
+fn is_concrete_runtime_instance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+) -> bool {
+    !key.subst(db)
+        .generic_args(db)
+        .iter()
+        .any(|ty| ty.has_param(db))
+}
+
+struct InstanceConstSummary<'db> {
+    direct_failures: Vec<(SemanticInstanceKey<'db>, EvalFailure<'db>, SemOrigin<'db>)>,
+    callees: Vec<(SemanticInstance<'db>, SemOrigin<'db>)>,
+}
+
+struct RuntimeConstEvalCollector<'db> {
+    db: &'db dyn HirAnalysisDb,
+    root_set: FxHashSet<SemanticInstance<'db>>,
+    const_evals: FxHashMap<SemanticInstanceKey<'db>, Option<EvalFailure<'db>>>,
+    summaries: FxHashMap<SemanticInstance<'db>, InstanceConstSummary<'db>>,
+    next_index: u32,
+    indices: FxHashMap<SemanticInstance<'db>, u32>,
+    lowlink: FxHashMap<SemanticInstance<'db>, u32>,
+    on_stack: FxHashSet<SemanticInstance<'db>>,
+    tarjan_stack: Vec<SemanticInstance<'db>>,
+    scc_of: FxHashMap<SemanticInstance<'db>, usize>,
+    scc_failures: Vec<Vec<(SemanticInstanceKey<'db>, EvalFailure<'db>)>>,
+}
+
+impl<'db> RuntimeConstEvalCollector<'db> {
+    fn eval_const(
+        &mut self,
+        cref: SemanticConstRef<'db>,
+        const_key: SemanticInstanceKey<'db>,
+    ) -> Option<EvalFailure<'db>> {
+        self.const_evals
+            .entry(const_key)
+            .or_insert_with(|| match eval_const_ref(self.db, cref) {
+                EvalOutcome::Failed(failure) => Some(failure),
+                _ => None,
+            })
+            .clone()
+    }
+
+    fn summary(&mut self, instance: SemanticInstance<'db>) -> &InstanceConstSummary<'db> {
+        if !self.summaries.contains_key(&instance) {
+            let summary = self.build_summary(instance);
+            self.summaries.insert(instance, summary);
+        }
+        &self.summaries[&instance]
+    }
+
+    fn build_summary(&mut self, instance: SemanticInstance<'db>) -> InstanceConstSummary<'db> {
+        let mut summary = InstanceConstSummary {
+            direct_failures: Vec::new(),
+            callees: Vec::new(),
+        };
+        if !matches!(
+            body_check(self.db, instance),
+            SemanticAccessCheckResult::Ok { .. }
+        ) {
+            return summary;
+        }
+        let owner = instance.key(self.db).owner(self.db);
+        if let Some((_, contract)) = instance.contract_metadata(self.db) {
+            for body_owner in contract_bodies(self.db, contract) {
+                if let Ok(key) = root_semantic_instance_key(self.db, body_owner)
+                    && is_concrete_runtime_instance(self.db, key)
+                {
+                    summary
+                        .callees
+                        .push((SemanticInstance::new(self.db, key), SemOrigin::Body(owner)));
+                }
+            }
+            return summary;
+        }
+        let Ok(artifacts) = normalize_runtime_semantic_body(self.db, instance) else {
+            return summary;
+        };
+        let body = &artifacts.body;
+        let mut push_callee = |key: SemanticInstanceKey<'db>, origin: SemOrigin<'db>| {
+            if !matches!(
+                key.owner(self.db),
+                BodyOwner::Const(_) | BodyOwner::AnonConstBody { .. }
+            ) && is_concrete_runtime_instance(self.db, key)
+            {
+                summary
+                    .callees
+                    .push((SemanticInstance::new(self.db, key), origin));
+            }
+        };
+        for statement in body.blocks.iter().flat_map(|block| &block.statements) {
+            match &statement.kind {
+                NStatementKind::Define {
+                    expr: NExpr::Const(SConst::Ref(cref)),
+                    ..
+                } => {
+                    let const_key = cref.instance(self.db);
+                    if !const_key.subst(self.db).generic_args(self.db).is_empty()
+                        && is_concrete_runtime_instance(self.db, const_key)
+                        && let Some(failure) = self.eval_const(*cref, const_key)
+                    {
+                        summary
+                            .direct_failures
+                            .push((const_key, failure, cref.origin(self.db)));
+                    }
+                }
+                NStatementKind::Define {
+                    expr: NExpr::Call { callee, .. },
+                    ..
+                } => {
+                    push_callee(callee.key, statement.origin);
+                    let env = instance.key(self.db).impl_env(self.db);
+                    if let BodyOwner::Func(func, _) = callee.key.owner(self.db)
+                        && let &[ty] = callee.key.subst(self.db).generic_args(self.db)
+                        && runtime_builtin_func_kind(self.db, func)
+                            .is_some_and(RuntimeBuiltinFuncKind::is_panic_with_value)
+                        && !ty.has_param(self.db)
+                        && let Some(revert_key) = panic_payload_revert_key(
+                            self.db,
+                            env.normalization_scope(self.db),
+                            env.assumptions(self.db),
+                            ty,
+                        )
+                        .ok()
+                        .flatten()
+                    {
+                        push_callee(revert_key, statement.origin);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut generated = Vec::new();
+        let drop_elaboration = runtime_drop_elaboration(self.db, instance);
+        generated_body_callees(
+            self.db,
+            instance,
+            body,
+            drop_elaboration.as_ref(),
+            &mut generated,
+        );
+        for (key, origin) in generated {
+            push_callee(key, origin);
+        }
+        summary
+    }
+
+    fn enter_tarjan_node(
+        &mut self,
+        node: SemanticInstance<'db>,
+        frames: &mut Vec<(SemanticInstance<'db>, usize)>,
+    ) {
+        self.summary(node);
+        let index = self.next_index;
+        self.next_index += 1;
+        self.indices.insert(node, index);
+        self.lowlink.insert(node, index);
+        self.tarjan_stack.push(node);
+        self.on_stack.insert(node);
+        frames.push((node, 0));
+    }
+
+    fn reachable_failures_scc(&mut self, start: SemanticInstance<'db>) -> usize {
+        if let Some(&scc_id) = self.scc_of.get(&start) {
+            return scc_id;
+        }
+        let mut frames = Vec::new();
+        self.enter_tarjan_node(start, &mut frames);
+        while let Some((node, next_edge)) = frames.last_mut() {
+            let v = *node;
+            let callee = self.summaries[&v].callees.get(*next_edge).map(|(c, _)| *c);
+            if let Some(w) = callee {
+                *next_edge += 1;
+                if self.root_set.contains(&w) || self.scc_of.contains_key(&w) {
+                    continue;
+                }
+                if !self.indices.contains_key(&w) {
+                    self.enter_tarjan_node(w, &mut frames);
+                } else if self.on_stack.contains(&w) {
+                    let w_idx = self.indices[&w];
+                    let low = self.lowlink.get_mut(&v).unwrap();
+                    *low = (*low).min(w_idx);
+                }
+                continue;
+            }
+            frames.pop();
+            if self.lowlink[&v] == self.indices[&v] {
+                let mut members = Vec::new();
+                while let Some(member) = self.tarjan_stack.pop() {
+                    self.on_stack.remove(&member);
+                    members.push(member);
+                    if member == v {
+                        break;
+                    }
+                }
+                let scc_id = self.scc_failures.len();
+                let mut seen_consts = FxHashSet::default();
+                let mut seen_child_sccs = FxHashSet::default();
+                let mut failures = Vec::new();
+                for &member in &members {
+                    self.scc_of.insert(member, scc_id);
+                    for (const_key, failure, _) in &self.summaries[&member].direct_failures {
+                        if seen_consts.insert(*const_key) {
+                            failures.push((*const_key, failure.clone()));
+                        }
+                    }
+                }
+                for &member in &members {
+                    for &(callee, _) in &self.summaries[&member].callees {
+                        if let Some(&child_scc) = self.scc_of.get(&callee)
+                            && child_scc != scc_id
+                            && seen_child_sccs.insert(child_scc)
+                        {
+                            for (const_key, failure) in &self.scc_failures[child_scc] {
+                                if seen_consts.insert(*const_key) {
+                                    failures.push((*const_key, failure.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.scc_failures.push(failures);
+            }
+            if let Some(&(parent, _)) = frames.last() {
+                let v_low = self.lowlink[&v];
+                let p_low = self.lowlink.get_mut(&parent).unwrap();
+                *p_low = (*p_low).min(v_low);
+            }
+        }
+        self.scc_of[&start]
+    }
+}
+
+fn collect_runtime_const_eval_failures<'db>(
+    db: &'db dyn HirAnalysisDb,
+    top_mod: TopLevelMod<'db>,
+) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+    let mut roots = Vec::new();
+    for item in top_mod
+        .all_items(db)
+        .iter()
+        .filter(|item| item.top_mod(db) == top_mod)
+    {
+        match item {
+            ItemKind::Func(func) => {
+                let entry = func.is_main_entry(db)
+                    || func.is_test(db)
+                    || func.is_exported(db)
+                    || func.manual_contract_root_attr(db).is_some();
+                if entry || !func.is_const(db) {
+                    roots.extend(BodyOwner::func_bodies(db, *func).map(|owner| (owner, entry)));
+                }
+            }
+            ItemKind::Contract(contract) => {
+                roots.extend(contract_bodies(db, *contract).map(|owner| (owner, true)));
+            }
+            ItemKind::Const(_)
+            | ItemKind::Mod(_)
+            | ItemKind::Struct(_)
+            | ItemKind::Enum(_)
+            | ItemKind::Trait(_)
+            | ItemKind::Impl(_)
+            | ItemKind::ImplTrait(_)
+            | ItemKind::TypeAlias(_)
+            | ItemKind::StaticAssert(_)
+            | ItemKind::Use(_)
+            | ItemKind::TopMod(_)
+            | ItemKind::Body(_) => {}
+        }
+    }
+    let mut root_set = FxHashSet::default();
+    let mut root_instances = Vec::new();
+    for key in roots
+        .into_iter()
+        .flat_map(|(owner, entry)| {
+            let root = entry
+                .then(|| root_semantic_instance_key(db, owner).ok())
+                .flatten();
+            iter::once(identity_semantic_instance_key(db, owner)).chain(root)
+        })
+        .filter(|key| is_concrete_runtime_instance(db, *key))
+    {
+        let instance = SemanticInstance::new(db, key);
+        if root_set.insert(instance) {
+            root_instances.push(instance);
+        }
+    }
+    let mut collector = RuntimeConstEvalCollector {
+        db,
+        root_set,
+        const_evals: FxHashMap::default(),
+        summaries: FxHashMap::default(),
+        next_index: 0,
+        indices: FxHashMap::default(),
+        lowlink: FxHashMap::default(),
+        on_stack: FxHashSet::default(),
+        tarjan_stack: Vec::new(),
+        scc_of: FxHashMap::default(),
+        scc_failures: Vec::new(),
+    };
+    let mut emitted = FxHashSet::default();
+    let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
+    for root in root_instances {
+        let owner = root.key(db).owner(db);
+        let make_site = |origin| SemanticDiagnosticSpan::OriginWithTemplateFallback {
+            owner,
+            template_owner: owner,
+            origin,
+        };
+        let (direct_failures, callees) = {
+            let summary = collector.summary(root);
+            (summary.direct_failures.clone(), summary.callees.clone())
+        };
+        for (const_key, failure, origin) in direct_failures {
+            let site = make_site(origin);
+            if emitted.insert((const_key, site.clone())) {
+                diags.push(Box::new(ReachedConstEvalFailure {
+                    const_owner: const_key.owner(db),
+                    failure,
+                    call: Some(site),
+                }));
+            }
+        }
+        for (callee, origin) in callees {
+            if collector.root_set.contains(&callee) {
+                continue;
+            }
+            let site = make_site(origin);
+            let scc_id = collector.reachable_failures_scc(callee);
+            for (const_key, failure) in &collector.scc_failures[scc_id] {
+                if emitted.insert((*const_key, site.clone())) {
+                    diags.push(Box::new(ReachedConstEvalFailure {
+                        const_owner: const_key.owner(db),
+                        failure: failure.clone(),
+                        call: Some(site.clone()),
+                    }));
+                }
+            }
+        }
+    }
+    diags
+}
+
 /// A contract's bodies: its `init` and each recv arm.
 fn contract_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
@@ -609,8 +961,6 @@ fn generated_callees<'db>(
         return Vec::new();
     };
     let body = admitted.body(db);
-    let scope = instance.key(db).owner(db).scope();
-    let assumptions = instance.assumptions(db);
     // Admission folds constants, so they are found before it.
     let mut callees: Vec<_> = instance
         .body(db)
@@ -645,6 +995,36 @@ fn generated_callees<'db>(
                 .ok()??;
         Some((key, SemOrigin::Expr(expr)))
     }));
+    generated_body_callees(db, instance, body, None, &mut callees);
+    callees
+}
+
+fn drop_part_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    ty: TyId<'db>,
+    path: &[DropStep],
+) -> TyId<'db> {
+    path.iter().fold(ty, |ty, step| match *step {
+        DropStep::Field(field) => instance.normalized_field_types(db, ty)[field as usize],
+        DropStep::Variant { variant, field } => {
+            instance.normalized_enum_variant_field_tys(db, ty, VariantIndex(variant))
+                [field as usize]
+        }
+        DropStep::Index(_) => instance.normalized_ty(db, ty.generic_args(db)[0]),
+    })
+}
+
+fn generated_body_callees<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    body: &NormalizedBody<'db>,
+    drop_elaboration: Option<&DropElaboration>,
+    callees: &mut Vec<(SemanticInstanceKey<'db>, SemOrigin<'db>)>,
+) {
+    let root = |owner| root_semantic_instance_key(db, owner).ok();
+    let scope = instance.key(db).owner(db).scope();
+    let assumptions = instance.assumptions(db);
     // Only the EVM builds contracts.
     if db.compilation_settings().target(db) == Target::Evm {
         let owner = instance.key(db).owner(db);
@@ -680,10 +1060,17 @@ fn generated_callees<'db>(
                 .map(|key| (key, SemOrigin::Body(owner))),
         );
     }
-    // Each type's drop is followed once, whichever drop reaches it first.
+    #[derive(Clone, Copy)]
+    enum LaneAccess {
+        Read,
+        Write,
+        ReadWrite,
+    }
+
+    // Each type's drop (and field-wise `self` drop) is followed once.
     let mut dropped = FxHashSet::default();
     for statement in body.blocks.iter().flat_map(|block| &block.statements) {
-        let mut visit = |place: &NPlace<'db>| {
+        let mut visit = |place: &NPlace<'db>, access: LaneAccess| {
             for (idx, projection) in place.path.iter().enumerate() {
                 let NDataProjection::Entry(_) = projection else {
                     continue;
@@ -700,12 +1087,27 @@ fn generated_callees<'db>(
                     "locate",
                     vec![collection],
                 );
+                let methods: &[&str] = if drop_elaboration.is_some() {
+                    match access {
+                        LaneAccess::Read => &["get"],
+                        LaneAccess::ReadWrite => &["get", "set"],
+                        LaneAccess::Write => {
+                            if idx + 1 == place.path.len() {
+                                &["set"]
+                            } else {
+                                &["get", "set"]
+                            }
+                        }
+                    }
+                } else {
+                    &["get", "set"]
+                };
                 let codec_args = instance
                     .state_index_lanes(db, collection)
                     .zip(body.place_prefix_ty(db, place, idx + 1))
                     .map(|(lanes, element)| vec![lanes.codec, instance.normalized_ty(db, element)]);
                 let codec = codec_args.into_iter().flat_map(|args| {
-                    ["get", "set"].map(|name| {
+                    methods.iter().map(move |name| {
                         core_method_callee_key(
                             db,
                             scope,
@@ -724,9 +1126,80 @@ fn generated_callees<'db>(
                 );
             }
         };
+        let place_is_lane_entry = |place: &NPlace<'db>| {
+            place
+                .path
+                .as_slice()
+                .iter()
+                .rposition(|projection| matches!(projection, NDataProjection::Entry(_)))
+                .is_some_and(|idx| {
+                    body.place_prefix_ty(db, place, idx).is_some_and(|ty| {
+                        instance
+                            .state_index_lanes(db, instance.normalized_ty(db, ty))
+                            .is_some()
+                    })
+                })
+        };
         match &statement.kind {
-            NStatementKind::Define { expr, .. } => {
-                expr.for_each_place_operand(&mut visit);
+            NStatementKind::Define { result, expr } => {
+                match expr {
+                    NExpr::Load { place, .. } => {
+                        visit(place, LaneAccess::Read);
+                    }
+                    NExpr::MakeView { place, .. } => {
+                        let dead = drop_elaboration.is_some()
+                            && !body.access_is_used(*result)
+                            && (place_is_lane_entry(place)
+                                || !body.roots.iter().any(|root| {
+                                    matches!(
+                                        root.kind,
+                                        NRootKind::CapabilityRepresentation { carrier }
+                                            if carrier == *result
+                                    )
+                                }));
+                        if !dead {
+                            visit(place, LaneAccess::Read);
+                        }
+                    }
+                    NExpr::Borrow { place, kind, .. } => {
+                        let dead = drop_elaboration.is_some()
+                            && !body.access_is_used(*result)
+                            && place_is_lane_entry(place);
+                        if !dead {
+                            let access = match kind {
+                                BorrowKind::Mut => LaneAccess::ReadWrite,
+                                BorrowKind::Ref => LaneAccess::Read,
+                            };
+                            visit(place, access);
+                        }
+                    }
+                    NExpr::Call { effect_args, .. } => {
+                        for arg in effect_args {
+                            let access = if arg.required_mut {
+                                LaneAccess::ReadWrite
+                            } else {
+                                LaneAccess::Read
+                            };
+                            visit(&arg.place, access);
+                        }
+                    }
+                    NExpr::Forward { .. }
+                    | NExpr::ProjectValue { .. }
+                    | NExpr::StructuralRepack { .. }
+                    | NExpr::CodeRegionRef { .. }
+                    | NExpr::Const(_)
+                    | NExpr::Unary { .. }
+                    | NExpr::Binary { .. }
+                    | NExpr::PointerCast { .. }
+                    | NExpr::ScalarCast { .. }
+                    | NExpr::ArrayRepeat { .. }
+                    | NExpr::AggregateMake { .. }
+                    | NExpr::EnumMake { .. }
+                    | NExpr::GetEnumTag { .. }
+                    | NExpr::IsEnumVariant { .. }
+                    | NExpr::CodeRegionOffset { .. }
+                    | NExpr::CodeRegionLen { .. } => {}
+                }
                 if let NExpr::CodeRegionRef { region }
                 | NExpr::CodeRegionOffset {
                     target: SemanticCodeRegionTarget::Resolved(region),
@@ -741,29 +1214,68 @@ fn generated_callees<'db>(
                     );
                 }
             }
-            NStatementKind::Store { destination, .. } => visit(destination),
+            NStatementKind::Store { destination, .. } => visit(destination, LaneAccess::Write),
             NStatementKind::Drop { target } => {
+                if drop_elaboration.is_some() {
+                    dropped.clear();
+                }
                 let ty = match target {
                     NDropTarget::Place(place) => {
-                        visit(place);
+                        if drop_elaboration.is_none_or(|e| !e.parts(statement.id).is_empty()) {
+                            visit(place, LaneAccess::Read);
+                        }
                         place.ty
                     }
                     NDropTarget::Value(value) => body.values[value.index()].ty,
                 };
+                let drops_own_self = match instance.key(db).owner(db) {
+                    BodyOwner::Func(func, _) if implements_drop(db, func) => match target {
+                        NDropTarget::Value(value) => matches!(
+                            body.values[value.index()].definition,
+                            NValueDefinition::EntryParam { param: 0 }
+                        ),
+                        NDropTarget::Place(place) => {
+                            place.path.is_empty()
+                                && matches!(
+                                    place.base,
+                                    NPlaceBase::Root(root)
+                                        if matches!(
+                                            body.roots[root.index()].kind,
+                                            NRootKind::ParamPlace { param: 0 }
+                                        )
+                                )
+                        }
+                    },
+                    _ => false,
+                };
                 // Destroying a value runs the `drop` of each part whose type
                 // implements `Drop`, and that `drop` destroys its `self`
                 // field by field.
-                let mut parts = vec![instance.normalized_ty(db, ty)];
-                while let Some(ty) = parts.pop() {
-                    if !dropped.insert(ty)
+                let mut parts: Vec<_> = match drop_elaboration {
+                    Some(elaboration) => elaboration
+                        .parts(statement.id)
+                        .iter()
+                        .map(|part| {
+                            let part_ty = drop_part_ty(db, instance, ty, &part.path);
+                            (
+                                instance.normalized_ty(db, part_ty),
+                                drops_own_self && part.path.is_empty(),
+                            )
+                        })
+                        .collect(),
+                    None => vec![(instance.normalized_ty(db, ty), false)],
+                };
+                while let Some((ty, field_wise)) = parts.pop() {
+                    if !dropped.insert((ty, field_wise))
                         || ty_destructor_status(db, scope, assumptions, ty)
                             == DestructorStatus::Trivial
                     {
                         continue;
                     }
-                    if ty
-                        .adt_def(db)
-                        .is_some_and(|adt| adt_drop_impl(db, adt.adt_ref(db)).is_some())
+                    if !field_wise
+                        && ty
+                            .adt_def(db)
+                            .is_some_and(|adt| adt_drop_impl(db, adt.adt_ref(db)).is_some())
                     {
                         callees.extend(
                             core_method_callee_key(
@@ -777,19 +1289,24 @@ fn generated_callees<'db>(
                             .ok()
                             .map(|key| (key, statement.origin)),
                         );
+                        if drop_elaboration.is_some() {
+                            continue;
+                        }
                     }
                     // An array's elements share their type.
                     if ty.is_array(db)
                         && let Some(len) = ty.array_len(db)
                     {
                         parts.extend(
-                            (len > 0).then(|| instance.normalized_ty(db, ty.generic_args(db)[0])),
+                            (len > 0).then(|| {
+                                (instance.normalized_ty(db, ty.generic_args(db)[0]), false)
+                            }),
                         );
                     } else {
                         parts.extend(
                             drop_components(db, instance, ty)
                                 .into_iter()
-                                .map(|(_, ty)| ty),
+                                .map(|(_, ty)| (ty, false)),
                         );
                     }
                 }
@@ -797,5 +1314,30 @@ fn generated_callees<'db>(
             NStatementKind::End { .. } | NStatementKind::CheckIndex { .. } => {}
         }
     }
-    callees
+}
+
+struct ReachedConstEvalFailure<'db> {
+    const_owner: BodyOwner<'db>,
+    failure: EvalFailure<'db>,
+    call: Option<SemanticDiagnosticSpan<'db>>,
+}
+
+impl DiagnosticVoucher for ReachedConstEvalFailure<'_> {
+    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        const_eval_failure_diagnostic(
+            db,
+            self.const_owner,
+            self.failure.clone(),
+            self.call.clone(),
+        )
+        .unwrap_or_else(|| {
+            CompleteDiagnostic::new(
+                Severity::Error,
+                "compile-time constant evaluation failed".to_string(),
+                Vec::new(),
+                Vec::new(),
+                GlobalErrorCode::new(DiagnosticPass::TypeDefinition, 73),
+            )
+        })
+    }
 }

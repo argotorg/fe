@@ -10,6 +10,7 @@ pub mod lower;
 pub mod normalized;
 mod verify;
 
+pub use crate::analysis::ty::const_ty::const_eval_failure_diagnostic;
 pub use access::*;
 pub use consts::*;
 pub use ctfe::*;

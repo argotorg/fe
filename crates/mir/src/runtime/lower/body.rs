@@ -8,8 +8,9 @@ use hir::analysis::{
         BinaryOp, DropFlagPoint, EvalOutcome, FailReason, FieldIndex, GeneratedCallError, Overflow,
         RuntimeSizeError, SConst, SLocalId, SStmtId, SemConstId, SemConstScalar, SemConstValue,
         SemOrigin, SemanticCalleeRef, SemanticCodeRegionRef, SemanticCodeRegionTarget,
-        SemanticConstRef, SemanticInstance, SemanticInstanceKey, SemanticLocalRole, VariantIndex,
-        core_method_callee_key, eval_const_ref, generated_callee_key,
+        SemanticConstRef, SemanticDiagnosticSpan, SemanticInstance, SemanticInstanceKey,
+        SemanticLocalRole, VariantIndex, const_eval_failure_diagnostic, core_method_callee_key,
+        eval_const_ref, generated_callee_key,
         normalized::{
             NBlockId, NDataPath, NDataProjection, NEffectArg, NExpr, NIndex, NOperand, NPlace,
             NPlaceBase, NRootKind, NStatement, NStatementId, NStatementKind, NSuccessor,
@@ -224,9 +225,20 @@ pub(super) fn check_runtime_body_supported<'db>(
                         )));
                     }
                     EvalOutcome::Failed(failure) => {
+                        let site = SemanticDiagnosticSpan::Origin {
+                            owner: key.owner(db),
+                            origin: cref.origin(db),
+                        };
+                        if let Some(diag) = const_eval_failure_diagnostic(
+                            db,
+                            cref.instance(db).owner(db),
+                            failure.clone(),
+                            Some(site),
+                        ) {
+                            return Err(LowerError::Analysis(diag));
+                        }
                         return Err(LowerError::Unsupported(format!(
-                            "semantic constant `{const_name}` referenced from {:?} failed CTFE: {failure:?}",
-                            cref.origin(db)
+                            "semantic constant `{const_name}` failed compile-time evaluation"
                         )));
                     }
                 };

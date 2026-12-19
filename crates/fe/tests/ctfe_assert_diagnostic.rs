@@ -1,0 +1,828 @@
+use std::{fs, process::Command};
+
+fn run_fe(args: &[&str], file: &std::path::Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_fe"))
+        .args(args)
+        .arg(file)
+        .output()
+        .unwrap()
+}
+
+fn assert_structured_const_assert_diag(
+    output: &str,
+    expected_site: &str,
+    expected_note: Option<&str>,
+) {
+    assert!(
+        output.contains("assertion failed in const context"),
+        "expected structured const assert diagnostic, got:\n{output}"
+    );
+    assert!(
+        output.contains("while evaluating this"),
+        "expected caller evaluation site label, got:\n{output}"
+    );
+    assert!(
+        output.contains(expected_site),
+        "expected `{expected_site}` in diagnostic output, got:\n{output}"
+    );
+    assert!(
+        output.contains("`assert!` evaluated to `false`"),
+        "expected inner assert! span label, got:\n{output}"
+    );
+    if let Some(note) = expected_note {
+        assert!(
+            output.contains(&format!("assertion message: {note}")),
+            "expected assertion message `{note}`, got:\n{output}"
+        );
+    }
+    assert!(
+        !output.contains("MIR lowering failed")
+            && !output.contains("ExprId(")
+            && !output.contains("CalleeError"),
+        "unexpected raw debug output in diagnostic:\n{output}"
+    );
+}
+
+fn reproducer_source(message: Option<&str>, call_body: &str) -> String {
+    let assert_stmt = match message {
+        Some(message) => format!("assert!(n > 0 && n <= 32, \"{message}\")"),
+        None => "assert!(n > 0 && n <= 32)".to_string(),
+    };
+    format!(
+        r#"
+const fn prefix_shift(_ n: usize) -> u256 {{
+    {assert_stmt}
+    ((32 - n) * 8) as u256
+}}
+
+pub struct BoundedWord<const N: usize> {{
+    word: u256,
+}}
+
+impl<const N: usize> BoundedWord<N> {{
+    const SHIFT: u256 = prefix_shift(N)
+
+    pub const fn from_word(_ word: u256) -> Self {{
+        let _ = Self::SHIFT
+        Self {{ word }}
+    }}
+}}
+
+{call_body}
+"#
+    )
+}
+
+#[test]
+fn associated_const_assert_without_message_reports_spans_in_check_and_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounded_word.fe");
+    fs::write(
+        &path,
+        reproducer_source(
+            None,
+            "#[test]\nfn bad() {\n    let _ = BoundedWord<0>::from_word(1)\n}\n",
+        ),
+    )
+    .unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(&check_stderr, "BoundedWord<0>::from_word(1)", None);
+    assert!(
+        check_stderr.contains("bounded_word.fe:22:")
+            && check_stderr.contains("3 │     assert!(n > 0 && n <= 32)"),
+        "expected both call-site and assert spans in fe check:\n{check_stderr}"
+    );
+
+    let test = run_fe(&["test", "--color", "never"], &path);
+    assert!(!test.status.success(), "fe test unexpectedly succeeded");
+    let test_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+    assert_structured_const_assert_diag(&test_out, "BoundedWord<0>::from_word(1)", None);
+}
+
+#[test]
+fn associated_const_assert_with_message_reports_message_and_spans() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bounded_word_msg.fe");
+    let msg = "BoundedWord length must be in 1..=32";
+    fs::write(
+        &path,
+        reproducer_source(
+            Some(msg),
+            "#[test]\nfn bad() {\n    let _ = BoundedWord<0>::from_word(1)\n}\n",
+        ),
+    )
+    .unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(&check_stderr, "BoundedWord<0>::from_word(1)", Some(msg));
+
+    let test = run_fe(&["test", "--color", "never"], &path);
+    assert!(!test.status.success(), "fe test unexpectedly succeeded");
+    let test_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+    assert_structured_const_assert_diag(&test_out, "BoundedWord<0>::from_word(1)", Some(msg));
+}
+
+#[test]
+fn direct_associated_const_reference_reports_assert_message_and_spans() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("direct_const.fe");
+    let msg = "BoundedWord length must be in 1..=32";
+    fs::write(
+        &path,
+        reproducer_source(
+            Some(msg),
+            "fn bad() {\n    let _ = BoundedWord<0>::SHIFT\n}\n",
+        ),
+    )
+    .unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(&check_stderr, "BoundedWord<0>::SHIFT", Some(msg));
+}
+
+#[test]
+fn valid_and_uninstantiated_generic_associated_const_checks_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let generic_path = dir.path().join("generic_only.fe");
+    fs::write(
+        &generic_path,
+        reproducer_source(Some("BoundedWord length must be in 1..=32"), ""),
+    )
+    .unwrap();
+    let check = run_fe(
+        &["check", "--standalone", "--color", "never"],
+        &generic_path,
+    );
+    assert!(
+        check.status.success(),
+        "uninstantiated generic definition failed fe check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let valid_path = dir.path().join("valid_word.fe");
+    fs::write(
+        &valid_path,
+        reproducer_source(
+            Some("BoundedWord length must be in 1..=32"),
+            "#[test]\nfn ok() {\n    let w = BoundedWord<8>::from_word(1)\n    assert!(w.word == 1)\n}\n",
+        ),
+    )
+    .unwrap();
+    let check_ok = run_fe(&["check", "--standalone", "--color", "never"], &valid_path);
+    assert!(
+        check_ok.status.success(),
+        "valid BoundedWord instantiation failed fe check:\n{}",
+        String::from_utf8_lossy(&check_ok.stderr)
+    );
+    let test_ok = run_fe(&["test", "--color", "never"], &valid_path);
+    assert!(
+        test_ok.status.success(),
+        "valid BoundedWord instantiation failed fe test:\n{}\n{}",
+        String::from_utf8_lossy(&test_ok.stdout),
+        String::from_utf8_lossy(&test_ok.stderr)
+    );
+}
+
+#[test]
+fn untaken_ctfe_branch_with_failing_associated_const_passes_check_and_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("untaken_ctfe_branch.fe");
+    let source = r#"
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "boom")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+    const OK_WRAP: usize = if true { 1 } else { Self::BAD }
+}
+
+const OK: usize = if true { 1 } else { Foo<0>::BAD }
+
+const fn pick(_ b: bool) -> usize {
+    if b { 1 } else { Foo<0>::BAD }
+}
+
+const OK_VIA_FN: usize = pick(true)
+
+fn wrap<const N: bool>() -> usize {
+    pick(N)
+}
+
+fn abort_now() -> ! {
+    core::panic()
+}
+
+fn unreachable_const(_ run: bool) {
+    if run {
+        abort_now()
+        let _ = Foo<0>::BAD
+    }
+}
+
+#[test]
+fn ok() {
+    assert!(OK == 1)
+    assert!(OK_VIA_FN == 1)
+    assert!(Foo<0>::OK_WRAP == 1)
+    assert!(pick(true) == 1)
+    assert!(wrap<true>() == 1)
+    unreachable_const(false)
+}
+"#;
+    fs::write(&path, source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(
+        check.status.success(),
+        "untaken CTFE branch with failing associated const failed fe check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = run_fe(&["test", "--color", "never"], &path);
+    assert!(
+        test.status.success(),
+        "untaken CTFE branch with failing associated const failed fe test:\n{}\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+}
+
+#[test]
+fn runtime_unfolded_call_to_failing_associated_const_reports_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unfolded_runtime_branch.fe");
+    let source = r#"
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "boom")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+const fn pick(_ b: bool) -> usize {
+    if b { 1 } else { Foo<0>::BAD }
+}
+
+fn bad_runtime(_ b: bool) -> usize {
+    pick(b)
+}
+"#;
+    fs::write(&path, source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(&check_stderr, "pick(b)", Some("boom"));
+}
+
+#[test]
+fn forgotten_drop_with_failing_associated_const_passes_check_and_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("forgotten_drop.fe");
+    let source = r#"
+use core::mem
+use core::ops::Drop
+
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "boom")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+fn helper<const N: usize>() {
+    let _ = Foo<N>::BAD
+}
+
+struct Token<const N: usize> {
+    x: u256,
+}
+
+impl<const N: usize> Drop for Token<N> {
+    fn drop(own self) {
+        helper<N>()
+    }
+}
+
+#[test]
+fn no_drop() {
+    let t = Token<0> { x: 1 }
+    mem::forget(t)
+}
+"#;
+    fs::write(&path, source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(
+        check.status.success(),
+        "forgotten drop value with failing const failed fe check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = run_fe(&["test", "--color", "never"], &path);
+    assert!(
+        test.status.success(),
+        "forgotten drop value with failing const failed fe test:\n{}\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+}
+
+#[test]
+fn panic_with_value_encoder_failing_associated_const_reports_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("panic_encoder.fe");
+    let source = r#"
+use core::abi::{Abi, AbiFrame, AbiSize, Encode}
+
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "boom")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+struct Oops<const N: usize> {}
+
+impl<const N: usize> AbiSize for Oops<N> {
+    const HEAD_SIZE: u256 = 32
+    const IS_DYNAMIC: bool = false
+}
+
+impl<A: Abi, const N: usize> Encode<A> for Oops<N> {
+    fn encode(self, _ out: core::abi::AbiFrame) {
+        let _ = Foo<N>::BAD
+    }
+}
+
+fn bad_panic() {
+    core::panic_with_value(Oops<0> {})
+}
+"#;
+    fs::write(&path, source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(
+        &check_stderr,
+        "core::panic_with_value(Oops<0> {})",
+        Some("boom"),
+    );
+}
+
+#[test]
+fn custom_drop_forgetting_inner_field_passes_while_default_field_drop_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let forget_path = dir.path().join("custom_drop_forget.fe");
+    let forget_source = r#"
+use core::mem
+use core::ops::Drop
+
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "token drop forbidden")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+fn helper<const N: usize>() {
+    let _ = Foo<N>::BAD
+}
+
+struct Token<const N: usize> {
+    x: u256,
+}
+
+impl<const N: usize> Drop for Token<N> {
+    fn drop(own self) {
+        helper<N>()
+    }
+}
+
+struct ForgettingWrapper<const N: usize> {
+    inner: Token<N>,
+}
+
+impl<const N: usize> Drop for ForgettingWrapper<N> {
+    fn drop(own self) {
+        mem::forget(self.inner)
+    }
+}
+
+#[test]
+fn drop_forgetting_wrapper() {
+    let _w = ForgettingWrapper<0> { inner: Token<0> { x: 1 } }
+}
+"#;
+    fs::write(&forget_path, forget_source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &forget_path);
+    assert!(
+        check.status.success(),
+        "custom Drop forgetting inner field failed fe check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = run_fe(&["test", "--color", "never"], &forget_path);
+    assert!(
+        test.status.success(),
+        "custom Drop forgetting inner field failed fe test:\n{}\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+
+    let delegate_path = dir.path().join("custom_drop_delegate.fe");
+    let delegate_source = r#"
+use core::ops::Drop
+
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "token drop forbidden")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+fn helper<const N: usize>() {
+    let _ = Foo<N>::BAD
+}
+
+struct Token<const N: usize> {
+    x: u256,
+}
+
+impl<const N: usize> Drop for Token<N> {
+    fn drop(own self) {
+        helper<N>()
+    }
+}
+
+struct DelegatingWrapper<const N: usize> {
+    inner: Token<N>,
+}
+
+impl<const N: usize> Drop for DelegatingWrapper<N> {
+    fn drop(own self) {}
+}
+
+#[test]
+fn drop_delegating_wrapper() {
+    let _w = DelegatingWrapper<0> { inner: Token<0> { x: 1 } }
+}
+"#;
+    fs::write(&delegate_path, delegate_source).unwrap();
+
+    let check = run_fe(
+        &["check", "--standalone", "--color", "never"],
+        &delegate_path,
+    );
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(
+        &check_stderr,
+        "DelegatingWrapper<0>",
+        Some("token drop forbidden"),
+    );
+}
+
+#[test]
+fn read_only_lane_codec_skips_failing_set_while_write_reports_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let common_prefix = r#"
+use core::marker::{Pinned, Storage}
+use core::ops::{LaneCodec, Location, StateIndex}
+use std::evm::{Evm, RawStorage, keccak_words}
+
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "lane set forbidden")
+    n
+}
+
+struct Bad<const N: usize> {}
+
+impl<const N: usize> Bad<N> {
+    const VAL: usize = fail(N)
+}
+
+struct ReadOnlyLanes<const N: usize> {}
+
+impl<const N: usize> LaneCodec<u32> for ReadOnlyLanes<N> {
+    const BITS: u256 = 32
+
+    fn get(_ word: u256, offset: u256) -> u32 {
+        ((word >> offset) & 0xffffffff).downcast_truncate()
+    }
+
+    fn set(_ word: u256, offset: u256, value: own u32) -> u256 {
+        let _ = Bad<N>::VAL
+        (word & !(0xffffffff << offset)) | ((value as u256) << offset)
+    }
+}
+
+struct Counters<const N: usize> {
+    slot: u256,
+}
+
+impl<const N: usize> Pinned for Counters<N> {
+    type Space = Storage
+}
+
+unsafe impl<const N: usize> StateIndex for Counters<N> {
+    type Key = u256
+    type Entry = u32
+    type Lanes = ReadOnlyLanes<N>
+
+    fn locate(self, _ root: u256, _ key: u256) -> Location {
+        let bits = <Self::Lanes as LaneCodec<Self::Entry>>::BITS
+        let per_word = 256 / bits
+        Location { slot: keccak_words([key / per_word, root]), offset: (key % per_word) * bits }
+    }
+}
+"#;
+
+    let read_path = dir.path().join("lane_read_only.fe");
+    let read_source = format!(
+        r#"{common_prefix}
+msg M {{
+    #[selector = 1]
+    Get {{ key: u256 }} -> u32,
+}}
+
+pub contract C uses (storage: mut RawStorage) {{
+    mut counters: Counters<0>,
+
+    recv M {{
+        Get {{ key }} -> u32 uses (counters) {{
+            counters[key]
+        }}
+    }}
+}}
+
+#[test]
+fn read_lane_only() uses (evm: mut Evm) {{
+    let c = evm.create2<C>(value: Wei::zero(), args: (), salt: 0)
+    let got: u32 = evm.call(addr: c, gas: 300000, value: Wei::zero(), message: M::Get {{ key: 0 }})
+    assert!(got == 0)
+}}
+"#
+    );
+    fs::write(&read_path, &read_source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &read_path);
+    assert!(
+        check.status.success(),
+        "read-only lane access failed fe check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = run_fe(&["test", "--color", "never"], &read_path);
+    assert!(
+        test.status.success(),
+        "read-only lane access failed fe test:\n{}\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+
+    let write_path = dir.path().join("lane_write.fe");
+    let write_source = format!(
+        r#"{common_prefix}
+msg M {{
+    #[selector = 1]
+    Set {{ key: u256, val: u32 }},
+}}
+
+pub contract C uses (storage: mut RawStorage) {{
+    mut counters: Counters<0>,
+
+    recv M {{
+        Set {{ key, val }} uses (mut counters) {{
+            counters[key] = val
+        }}
+    }}
+}}
+"#
+    );
+    fs::write(&write_path, &write_source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &write_path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(
+        &check_stderr,
+        "counters[key] = val",
+        Some("lane set forbidden"),
+    );
+
+    let unused_borrow_path = dir.path().join("lane_unused_borrow.fe");
+    let unused_borrow_source = format!(
+        r#"{common_prefix}
+msg M {{
+    #[selector = 1]
+    Ignore {{ key: u256 }} -> u32,
+}}
+
+pub contract C uses (storage: mut RawStorage) {{
+    mut counters: Counters<0>,
+
+    recv M {{
+        Ignore {{ key }} -> u32 uses (mut counters) {{
+            let _ = mut counters[key]
+            0
+        }}
+    }}
+}}
+
+#[test]
+fn unused_mut_lane_borrow_passes() uses (evm: mut Evm) {{
+    let c = evm.create2<C>(value: Wei::zero(), args: (), salt: 0)
+    let got: u32 = evm.call(addr: c, gas: 300000, value: Wei::zero(), message: M::Ignore {{ key: 0 }})
+    assert!(got == 0)
+}}
+"#
+    );
+    fs::write(&unused_borrow_path, &unused_borrow_source).unwrap();
+
+    let check = run_fe(
+        &["check", "--standalone", "--color", "never"],
+        &unused_borrow_path,
+    );
+    assert!(
+        check.status.success(),
+        "unused mut lane borrow failed fe check:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let test = run_fe(&["test", "--color", "never"], &unused_borrow_path);
+    assert!(
+        test.status.success(),
+        "unused mut lane borrow failed fe test:\n{}\n{}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+}
+
+#[test]
+fn multiple_call_sites_to_same_failing_instantiation_report_each_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multiple_callers.fe");
+    let source = r#"
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "boom")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+fn helper<const N: usize>(_ tag: usize) -> usize {
+    Foo<N>::BAD + tag
+}
+
+fn first_caller() -> usize {
+    helper<0>(1)
+}
+
+fn second_caller() -> usize {
+    let a = helper<0>(2)
+    let b = helper<0>(3)
+    a + b
+}
+"#;
+    fs::write(&path, source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(&check_stderr, "helper<0>(1)", Some("boom"));
+    assert_structured_const_assert_diag(&check_stderr, "helper<0>(2)", Some("boom"));
+    assert_structured_const_assert_diag(&check_stderr, "helper<0>(3)", Some("boom"));
+}
+
+#[test]
+fn repeated_assignment_drops_report_each_drop_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeated_drops.fe");
+    let source = r#"
+use core::mem
+use core::ops::Drop
+
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "drop boom")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+fn helper<const N: usize>() {
+    let _ = Foo<N>::BAD
+}
+
+struct Token<const N: usize> {
+    x: u256,
+}
+
+impl<const N: usize> Drop for Token<N> {
+    fn drop(own self) {
+        helper<N>()
+    }
+}
+
+fn reassign_and_forget() {
+    var t = Token<0> { x: 1 }
+    t = Token<0> { x: 2 }
+    t = Token<0> { x: 3 }
+    mem::forget(t)
+}
+"#;
+    fs::write(&path, source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(&check_stderr, "t = Token<0> { x: 2 }", Some("drop boom"));
+    assert_structured_const_assert_diag(&check_stderr, "t = Token<0> { x: 3 }", Some("drop boom"));
+}
+
+#[test]
+fn mutual_recursion_and_shared_chain_report_each_caller_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mutual_recursion.fe");
+    let source = r#"
+const fn fail(_ n: usize) -> usize {
+    assert!(n > 0, "cycle boom")
+    n
+}
+
+struct Foo<const N: usize> {}
+
+impl<const N: usize> Foo<N> {
+    const BAD: usize = fail(N)
+}
+
+fn ping<const N: usize>(_ b: bool) -> usize {
+    if b { pong<N>(false) } else { 0 }
+}
+
+fn pong<const N: usize>(_ b: bool) -> usize {
+    if b {
+        ping<N>(false)
+    } else {
+        Foo<N>::BAD
+    }
+}
+
+fn caller() -> usize {
+    let a = ping<0>(true)
+    let b = pong<0>(false)
+    a + b
+}
+"#;
+    fs::write(&path, source).unwrap();
+
+    let check = run_fe(&["check", "--standalone", "--color", "never"], &path);
+    assert!(!check.status.success(), "fe check unexpectedly succeeded");
+    let check_stderr = String::from_utf8_lossy(&check.stderr);
+    assert_structured_const_assert_diag(&check_stderr, "ping<0>(true)", Some("cycle boom"));
+    assert_structured_const_assert_diag(&check_stderr, "pong<0>(false)", Some("cycle boom"));
+}
