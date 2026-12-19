@@ -266,7 +266,7 @@ pub(crate) fn ty_contains_compile_time_only<'db>(
     }
     let (base, args) = ty.decompose_ty_app(db);
     match base.data(db) {
-        TyData::TyBase(TyBase::Prim(PrimTy::Type) | TyBase::TypeVal(_)) => true,
+        TyData::TyBase(TyBase::TypeVal(_)) => true,
         TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => args
             .iter()
             .any(|&arg| !arg.is_const_ty(db) && ty_contains_compile_time_only(db, arg)),

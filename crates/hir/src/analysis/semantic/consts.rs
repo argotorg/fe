@@ -1142,7 +1142,7 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
                 // A memory address is a `usize`; a state pointer is its slot word.
                 PrimTy::Ptr(AddressSpace::Memory) => Some((target.pointer_memory_layout(), false)),
                 PrimTy::String | PrimTy::Ptr(_) => Some((target.scalar_memory_layout(256), false)),
-                PrimTy::Type | PrimTy::Array | PrimTy::Tuple(_) => None,
+                PrimTy::Array | PrimTy::Tuple(_) => None,
                 _ => prim_int_bits(*prim, target)
                     .map(|bits| (target.scalar_memory_layout(bits as u16), false)),
             }

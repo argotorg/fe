@@ -1783,7 +1783,7 @@ fn depends_on_type_inference<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
                         | ConstTyData::Computation { .. }
                         | ConstTyData::UnEvaluated { .. }
                 ),
-                TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
+                TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => true,
                 _ => false,
             };
             if !self.found {

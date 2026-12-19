@@ -53,6 +53,15 @@ fn rpow(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
         Id
     } else {
         let prev = rpow(h, n - 1)
+        Comp<h, prev>
+    }
+}
+
+fn lpow(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Id
+    } else {
+        let prev = lpow(h, n - 1)
         Comp<prev, h>
     }
 }
@@ -60,6 +69,8 @@ fn rpow(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
 type RTree0 = rpow(Pair, 0)<u256>
 type RTree1 = rpow(Pair, 1)<u256>
 type RTree2 = rpow(Pair, 2)<u256>
+type LTree1 = lpow(Pair, 1)<u256>
+type LTree2 = lpow(Pair, 2)<u256>
 type RTree<const N: usize, A> = rpow(Pair, N)<A>
 
 fn sum_rpow<H: * -> *, const N: usize, A>(_ x: rpow(H, N)<A>) -> u256
@@ -80,16 +91,38 @@ where
 fn exercise() -> u256 {
     let t0: RTree0 = Id { val: 1 }
     let t1: RTree1 = Comp {
-        inner: Id {
-            val: Pair { fst: 2, snd: 3 },
+        inner: Pair {
+            fst: Id { val: 2 },
+            snd: Id { val: 3 },
         },
     }
     let t2: RTree2 = Comp {
+        inner: Pair {
+            fst: Comp {
+                inner: Pair {
+                    fst: Id { val: 4 },
+                    snd: Id { val: 5 },
+                },
+            },
+            snd: Comp {
+                inner: Pair {
+                    fst: Id { val: 6 },
+                    snd: Id { val: 7 },
+                },
+            },
+        },
+    }
+    let l1: LTree1 = Comp {
+        inner: Id {
+            val: Pair { fst: 1, snd: 2 },
+        },
+    }
+    let l2: LTree2 = Comp {
         inner: Comp {
             inner: Id {
                 val: Pair {
-                    fst: Pair { fst: 4, snd: 5 },
-                    snd: Pair { fst: 6, snd: 7 },
+                    fst: Pair { fst: 1, snd: 2 },
+                    snd: Pair { fst: 3, snd: 4 },
                 },
             },
         },
@@ -99,5 +132,5 @@ fn exercise() -> u256 {
     let s1 = sum_rpow<Pair, 1, u256>(t1)
     let s2 = sum_rpow<Pair, 2, u256>(t2)
     let s3 = sum_rpow_eq<Pair, 0, 0, u256>(r0)
-    s0 + s1 + s2 + s3
+    s0 + s1 + s2 + s3 + l1.sum() + l2.sum()
 }

@@ -473,6 +473,11 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                     )
                 })
             }
+            TyData::ConstTy(const_ty) if matches!(const_ty.data(db), ConstTyData::TyParam(..)) => {
+                let canon =
+                    super::ty_check::canonical_size_equality_const(db, self.scope, *const_ty);
+                TyId::const_ty(db, canon)
+            }
             TyData::TypeEval(eval) => {
                 use super::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
                 let kind = eval.kind(db).clone();
@@ -497,9 +502,6 @@ impl<'db> TyFolder<'db> for TypeNormalizer<'db> {
                                         TyData::ConstTy(c) => *c,
                                         _ => ConstTyId::new(db, ConstTyData::Invalid(folded)),
                                     };
-                                    let c = super::ty_check::canonical_size_equality_const(
-                                        db, self.scope, c,
-                                    );
                                     TypeEvalArg::Const(c)
                                 }
                             })
@@ -818,6 +820,9 @@ pub(crate) fn eval_type_eval<'db>(
                     TypeEvalArg::Type(arg_ty) => {
                         if arg_ty.has_invalid(db) {
                             return Some(*arg_ty);
+                        }
+                        if arg_ty.contains_type_eval(db) {
+                            return None;
                         }
                         let sem_val = type_const(db, *arg_ty);
                         let verified =

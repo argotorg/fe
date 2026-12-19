@@ -1,0 +1,46 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_type_to_type_review_probes_errors.fe
+---
+error[3-0023]: the expression cannot be evaluated at compile time
+   ┌─ ctfe_type_to_type_review_probes_errors.fe:43:11
+   │
+43 │ type T1 = ty_arg(Type)
+   │           ^^^^^^^^^^^^ unsupported in const evaluation
+
+error[3-0036]: assertion failed in const context
+   ┌─ ctfe_type_to_type_review_probes_errors.fe:30:29
+   │
+30 │ fn concrete(_ x: own ignore(Pos<0>)) -> u256 {
+   │                             ^^^^^^ `assert!` evaluated to `false`
+
+error[3-0099]: `Type` is a compile-time-only type
+   ┌─ ctfe_type_to_type_review_probes_errors.fe:36:5
+   │
+36 │     Type
+   │     ^^^^ a compile-time-only type cannot be a `Type` value
+
+error[8-0000]: type mismatch
+   ┌─ ctfe_type_to_type_review_probes_errors.fe:18:5
+   │
+18 │     x
+   │     ^ expected `u256`, but `ignore(positive(u64, const N: usize))` is given
+
+error[8-0093]: const requirement is not satisfied
+   ┌─ ctfe_type_to_type_review_probes_errors.fe:80:5
+   │
+72 │     N == M,
+   │     ------ required by this predicate
+   ·
+80 │     needs_eq(a, b)
+   │     ^^^^^^^^^^^^^^ condition evaluated to `false`
+
+error[8-0096]: assertion failed in const context
+   ┌─ ctfe_type_to_type_review_probes_errors.fe:27:5
+   │
+ 7 │     assert!(n > 0)
+   │     -------------- `assert!` evaluated to `false`
+   ·
+27 │     generic_id<0>(7)
+   │     ^^^^^^^^^^^^^^^^ in the return type of this call

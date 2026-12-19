@@ -4712,6 +4712,16 @@ impl<'db> TyChecker<'db> {
                             )
                         },
                     );
+                    if lowered.contains_compile_time_only(self.db) {
+                        self.push_diag(TyDiagCollection::from(
+                            crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
+                                span: path_expr_span.clone().into(),
+                                ty: lowered,
+                                position: "a `Type` value",
+                            },
+                        ));
+                        return Some(ExprProp::invalid(self.db));
+                    }
                     cur_kind = next_kind;
                     args.push(TypeConstructArg::Static(lowered));
                 }
@@ -4967,6 +4977,16 @@ impl<'db> TyChecker<'db> {
                         } else {
                             ty
                         };
+                        if candidate.contains_compile_time_only(self.db) {
+                            self.push_diag(TyDiagCollection::from(
+                                crate::analysis::ty::diagnostics::TyLowerDiag::CompileTimeOnlyType {
+                                    span: path_expr_span.clone().into(),
+                                    ty: candidate,
+                                    position: "a `Type` value",
+                                },
+                            ));
+                            return ExprProp::invalid(self.db);
+                        }
                         let actual_ty = if candidate.has_invalid(self.db) {
                             TyId::type_of_kind(self.db, expected_kind)
                         } else {

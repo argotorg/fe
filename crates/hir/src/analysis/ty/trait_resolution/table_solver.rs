@@ -287,6 +287,12 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
             {
                 self.normalize_trait_consts(ty)
             }
+            TyData::ConstTy(const_ty) if matches!(const_ty.data(db), ConstTyData::TyParam(..)) => {
+                let canon = crate::analysis::ty::ty_check::canonical_size_equality_const(
+                    db, self.scope, *const_ty,
+                );
+                TyId::const_ty(db, canon)
+            }
             TyData::TypeEval(eval) => {
                 use crate::analysis::ty::ty_def::{TypeEvalArg, TypeEvalData, TypeEvalId};
                 let kind = eval.kind(db).clone();
@@ -311,9 +317,6 @@ impl<'db> TyFolder<'db> for StructuralNormalizer<'db> {
                                         TyData::ConstTy(c) => *c,
                                         _ => ConstTyId::new(db, ConstTyData::Invalid(folded)),
                                     };
-                                    let c = crate::analysis::ty::ty_check::canonical_size_equality_const(
-                                        db, self.scope, c,
-                                    );
                                     TypeEvalArg::Const(c)
                                 }
                             })

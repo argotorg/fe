@@ -77,15 +77,15 @@ fn raw_impl_self_key<'db>(
             HirTyKind::Mode(TypeMode::Own, inner) => lower(db, inner.to_opt()?, scope),
             HirTyKind::Path(path) => match resolve_type_path_definition(db, path.to_opt()?, scope)?
             {
-                NameResKind::Prim(prim) => match TyBase::from(prim) {
+                NameResKind::Prim(prim) => match TyBase::from_hir_prim_ty(db, prim) {
                     TyBase::Prim(prim) => Some(ImplSelfKey::Prim(prim)),
+                    TyBase::TypeVal(_) => None,
                     TyBase::Adt(_)
                     | TyBase::Contract(_)
                     | TyBase::Func(_)
                     | TyBase::Closure(_)
                     | TyBase::Shape(_)
-                    | TyBase::TraitFamily(_)
-                    | TyBase::TypeVal(_) => unreachable!(),
+                    | TyBase::TraitFamily(_) => unreachable!(),
                 },
                 NameResKind::Scope(
                     scope @ ScopeId::Item(

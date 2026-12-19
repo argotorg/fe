@@ -222,24 +222,53 @@ impl<'db> TyId<'db> {
 
     /// Returns the built-in compile-time `Type` type (representing types of kind `*`).
     pub fn type_ty(db: &'db dyn HirAnalysisDb) -> Self {
-        Self::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Type)))
+        Self::new(
+            db,
+            TyData::TyBase(TyBase::TypeVal(TypeValKindId::new(db, Kind::Star))),
+        )
     }
 
     /// Returns the compile-time `Type<K>` type carrying types of kind `kind`.
-    /// When `kind == Kind::Star`, returns the canonical bare `Type` (`PrimTy::Type`).
+    /// Invalid (`Kind::Any`) kinds canonicalize to `Kind::Star`.
     pub fn type_of_kind(db: &'db dyn HirAnalysisDb, kind: Kind<'db>) -> Self {
-        if kind == Kind::Star || kind == Kind::Any {
-            Self::type_ty(db)
-        } else {
-            Self::new(
-                db,
-                TyData::TyBase(TyBase::TypeVal(TypeValKindId::new(db, kind))),
-            )
-        }
+        let kind = if kind == Kind::Any { Kind::Star } else { kind };
+        Self::new(
+            db,
+            TyData::TyBase(TyBase::TypeVal(TypeValKindId::new(db, kind))),
+        )
     }
 
     pub fn type_eval(db: &'db dyn HirAnalysisDb, data: TypeEvalData<'db>, kind: Kind<'db>) -> Self {
         Self::new(db, TyData::TypeEval(TypeEvalId::new(db, data, kind)))
+    }
+
+    /// Returns `true` if `self` structurally contains any neutral `TyData::TypeEval` node.
+    pub fn contains_type_eval(self, db: &'db dyn HirAnalysisDb) -> bool {
+        if !self.has_projection(db) {
+            return false;
+        }
+        struct Finder<'db> {
+            db: &'db dyn HirAnalysisDb,
+            found: bool,
+        }
+        impl<'db> super::visitor::TyVisitor<'db> for Finder<'db> {
+            fn db(&self) -> &'db dyn HirAnalysisDb {
+                self.db
+            }
+            fn visit_ty(&mut self, ty: TyId<'db>) {
+                if self.found || !ty.has_projection(self.db) {
+                    return;
+                }
+                if matches!(ty.data(self.db), TyData::TypeEval(_)) {
+                    self.found = true;
+                    return;
+                }
+                super::visitor::walk_ty(self, ty);
+            }
+        }
+        let mut finder = Finder { db, found: false };
+        super::visitor::TyVisitable::visit_with(&self, &mut finder);
+        finder.found
     }
 
     /// If `self` is a compile-time `Type` value type (e.g., `Type` for `*` or
@@ -247,7 +276,6 @@ impl<'db> TyId<'db> {
     /// types it carries.
     pub fn is_type_val(self, db: &'db dyn HirAnalysisDb) -> Option<Kind<'db>> {
         match self.data(db) {
-            TyData::TyBase(TyBase::Prim(PrimTy::Type)) => Some(Kind::Star),
             TyData::TyBase(TyBase::TypeVal(kind_id)) => Some(kind_id.kind(db).clone()),
             _ => None,
         }
@@ -1378,7 +1406,10 @@ impl<'db> TyId<'db> {
     }
 
     pub(crate) fn from_hir_prim_ty(db: &'db dyn HirAnalysisDb, hir_prim: HirPrimTy) -> Self {
-        Self::new(db, TyData::TyBase(hir_prim.into()))
+        if hir_prim == HirPrimTy::Type {
+            return Self::type_ty(db);
+        }
+        Self::new(db, TyData::TyBase(TyBase::from_hir_prim_ty(db, hir_prim)))
     }
 
     pub(crate) fn evaluate_const_ty(
@@ -3197,7 +3228,6 @@ impl<'db> TyBase<'db> {
                 PrimTy::I256 => "i256",
                 PrimTy::Isize => "isize",
                 PrimTy::String => "String",
-                PrimTy::Type => "Type",
                 PrimTy::Array => "[]",
                 PrimTy::Tuple(_) => "()",
                 PrimTy::Ptr(AddressSpace::Memory) => "*",
@@ -3237,7 +3267,14 @@ impl<'db> TyBase<'db> {
             Self::Shape(ShapeCon::Params(_)) => "()".to_string(),
 
             Self::TraitFamily(family) => family.render(db, &family.display_name(db), &[]),
-            Self::TypeVal(kind_id) => format!("Type<{}>", kind_id.kind(db).pretty_print(db)),
+            Self::TypeVal(kind_id) => {
+                let kind = kind_id.kind(db);
+                if *kind == Kind::Star {
+                    "Type".to_string()
+                } else {
+                    format!("Type<{}>", kind.pretty_print(db))
+                }
+            }
         }
     }
 
@@ -3256,8 +3293,8 @@ impl<'db> TyBase<'db> {
     }
 }
 
-impl From<HirPrimTy> for TyBase<'_> {
-    fn from(hir_prim: HirPrimTy) -> Self {
+impl<'db> TyBase<'db> {
+    pub(crate) fn from_hir_prim_ty(db: &'db dyn HirAnalysisDb, hir_prim: HirPrimTy) -> Self {
         match hir_prim {
             HirPrimTy::Bool => Self::Prim(PrimTy::Bool),
 
@@ -3282,7 +3319,7 @@ impl From<HirPrimTy> for TyBase<'_> {
             },
 
             HirPrimTy::String => Self::Prim(PrimTy::String),
-            HirPrimTy::Type => Self::Prim(PrimTy::Type),
+            HirPrimTy::Type => Self::TypeVal(TypeValKindId::new(db, Kind::Star)),
         }
     }
 }
@@ -3305,8 +3342,6 @@ pub enum PrimTy {
     I256,
     Isize,
     String,
-    /// Compile-time-only type representing a Fe type value.
-    Type,
     Array,
     Tuple(usize),
     /// A raw pointer into an address space: `*T` in memory, or `StorPtr<T>`,

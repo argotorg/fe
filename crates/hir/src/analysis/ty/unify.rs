@@ -340,7 +340,14 @@ where
                             body: b2,
                             capture: cap2,
                         },
-                    ) if b1 == b2 => {
+                    ) if b1 == b2
+                        || type_expr_bodies_structurally_equal(
+                            self.db,
+                            *b1,
+                            *b2,
+                            e1.kind(self.db),
+                        ) =>
+                    {
                         if cap1 == cap2 {
                             return Ok(());
                         }
@@ -1115,6 +1122,127 @@ where
         }
         capture.fold_ranges(db, self)
     }
+}
+
+/// Compares two inline type-expression bodies by resolved structure so two
+/// textually/semantically identical inline conditionals (e.g. `if B { u256 } else { u64 }`)
+/// in different source positions unify as the same neutral type.
+fn type_expr_bodies_structurally_equal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    b1: crate::hir_def::Body<'db>,
+    b2: crate::hir_def::Body<'db>,
+    kind: &Kind<'db>,
+) -> bool {
+    use crate::analysis::ty::ty_check::{BodyOwner, infer_body};
+    use crate::hir_def::{Expr, ExprId, Partial, Stmt};
+
+    let expected = TyId::type_of_kind(db, kind.clone());
+    let (_, typed1) = infer_body(db, BodyOwner::AnonConstBody { body: b1, expected });
+    let (_, typed2) = infer_body(db, BodyOwner::AnonConstBody { body: b2, expected });
+    let exprs1 = b1.exprs(db);
+    let exprs2 = b2.exprs(db);
+
+    fn expr_eq<'db>(
+        db: &'db dyn HirAnalysisDb,
+        b1: crate::hir_def::Body<'db>,
+        b2: crate::hir_def::Body<'db>,
+        typed1: &crate::analysis::ty::ty_check::TypedBody<'db>,
+        typed2: &crate::analysis::ty::ty_check::TypedBody<'db>,
+        e1: ExprId,
+        e2: ExprId,
+    ) -> bool {
+        let Some(d1) = b1.exprs(db).get(e1).and_then(|e| e.clone().to_opt()) else {
+            return false;
+        };
+        let Some(d2) = b2.exprs(db).get(e2).and_then(|e| e.clone().to_opt()) else {
+            return false;
+        };
+        match (d1, d2) {
+            (Expr::Lit(l1), Expr::Lit(l2)) => l1 == l2,
+            (Expr::Path(_), Expr::Path(_)) => {
+                typed1.value_path_ref(e1).is_some()
+                    && typed1.value_path_ref(e1) == typed2.value_path_ref(e2)
+            }
+            (Expr::Bin(l1, r1, op1), Expr::Bin(l2, r2, op2)) => {
+                op1 == op2
+                    && expr_eq(db, b1, b2, typed1, typed2, l1, l2)
+                    && expr_eq(db, b1, b2, typed1, typed2, r1, r2)
+            }
+            (Expr::Un(x1, op1), Expr::Un(x2, op2)) => {
+                op1 == op2 && expr_eq(db, b1, b2, typed1, typed2, x1, x2)
+            }
+            (Expr::If(c1, t1, el1), Expr::If(c2, t2, el2)) => {
+                let cond_eq = match (b1.conds(db).get(c1), b2.conds(db).get(c2)) {
+                    (
+                        Some(Partial::Present(crate::hir_def::Cond::Expr(ce1))),
+                        Some(Partial::Present(crate::hir_def::Cond::Expr(ce2))),
+                    ) => expr_eq(db, b1, b2, typed1, typed2, *ce1, *ce2),
+                    _ => false,
+                };
+                cond_eq
+                    && expr_eq(db, b1, b2, typed1, typed2, t1, t2)
+                    && match (el1, el2) {
+                        (Some(a), Some(b)) => expr_eq(db, b1, b2, typed1, typed2, a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (Expr::Block(s1, k1), Expr::Block(s2, k2)) => {
+                if k1 != k2 || s1.len() != s2.len() {
+                    return false;
+                }
+                s1.iter().zip(s2.iter()).all(|(&st1, &st2)| {
+                    match (
+                        b1.stmts(db).get(st1).and_then(|s| s.clone().to_opt()),
+                        b2.stmts(db).get(st2).and_then(|s| s.clone().to_opt()),
+                    ) {
+                        (Some(Stmt::Expr(x1)), Some(Stmt::Expr(x2))) => {
+                            expr_eq(db, b1, b2, typed1, typed2, x1, x2)
+                        }
+                        _ => false,
+                    }
+                })
+            }
+            (Expr::Tuple(t1), Expr::Tuple(t2)) => {
+                t1.len() == t2.len()
+                    && t1
+                        .iter()
+                        .zip(t2.iter())
+                        .all(|(&x1, &x2)| expr_eq(db, b1, b2, typed1, typed2, x1, x2))
+            }
+            (Expr::ArrayRep(v1, l1), Expr::ArrayRep(v2, l2)) => {
+                expr_eq(db, b1, b2, typed1, typed2, v1, v2) && l1.to_opt().is_some() && l1 == l2
+            }
+            (Expr::Call(_, a1), Expr::Call(_, a2)) => {
+                let (Some(c1), Some(c2)) = (typed1.callable_expr(e1), typed2.callable_expr(e2))
+                else {
+                    return false;
+                };
+                c1.callable_def() == c2.callable_def()
+                    && c1.generic_args() == c2.generic_args()
+                    && a1.len() == a2.len()
+                    && a1
+                        .iter()
+                        .zip(a2.iter())
+                        .all(|(x1, x2)| expr_eq(db, b1, b2, typed1, typed2, x1.expr, x2.expr))
+            }
+            (
+                Expr::Match(sc1, Partial::Present(arms1)),
+                Expr::Match(sc2, Partial::Present(arms2)),
+            ) => {
+                expr_eq(db, b1, b2, typed1, typed2, sc1, sc2)
+                    && arms1.len() == arms2.len()
+                    && arms1.iter().zip(arms2.iter()).all(|(a1, a2)| {
+                        b1.pats(db).get(a1.pat) == b2.pats(db).get(a2.pat)
+                            && expr_eq(db, b1, b2, typed1, typed2, a1.body, a2.body)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    let _ = (exprs1, exprs2);
+    expr_eq(db, b1, b2, typed1, typed2, b1.expr(db), b2.expr(db))
 }
 
 #[cfg(test)]
