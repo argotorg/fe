@@ -228,7 +228,7 @@ impl<'db> TyId<'db> {
     /// Returns the compile-time `Type<K>` type carrying types of kind `kind`.
     /// When `kind == Kind::Star`, returns the canonical bare `Type` (`PrimTy::Type`).
     pub fn type_of_kind(db: &'db dyn HirAnalysisDb, kind: Kind<'db>) -> Self {
-        if kind == Kind::Star {
+        if kind == Kind::Star || kind == Kind::Any {
             Self::type_ty(db)
         } else {
             Self::new(

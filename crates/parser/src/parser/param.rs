@@ -572,14 +572,26 @@ impl super::Parse for GenericArgScope {
             return Ok(());
         }
 
-        // `*` or `(*...)` is a kind argument, e.g. `Type<* -> *>`.
-        let starts_kind = parser.current_kind() == Some(SyntaxKind::Star)
-            || (parser.current_kind() == Some(SyntaxKind::LParen)
-                && parser
-                    .peek_n_non_trivia(8)
-                    .iter()
-                    .find(|&&k| k != SyntaxKind::LParen)
-                    == Some(&SyntaxKind::Star));
+        // `*` or `(*...)` is a kind argument, e.g. `Type<*>` or `Type<* -> *>`,
+        // distinct from pointer types like `Option<*u8>` where `*` is followed
+        // by a pointee type rather than `->`, `>`, `,`, or `)`.
+        let starts_kind = matches!(
+            parser.current_kind(),
+            Some(SyntaxKind::Star | SyntaxKind::LParen)
+        ) && {
+            let tokens = parser.peek_n_non_trivia(8);
+            let mut iter = tokens.iter().skip_while(|&&k| k == SyntaxKind::LParen);
+            matches!(iter.next(), Some(&SyntaxKind::Star))
+                && matches!(
+                    iter.next(),
+                    Some(
+                        &SyntaxKind::Arrow
+                            | &SyntaxKind::Gt
+                            | &SyntaxKind::Comma
+                            | &SyntaxKind::RParen
+                    )
+                )
+        };
         if starts_kind {
             parser.set_scope_kind(SyntaxKind::KindGenericArg);
             parse_kind_bound(parser)?;
