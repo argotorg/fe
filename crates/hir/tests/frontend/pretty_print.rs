@@ -1,5 +1,8 @@
 use dir_test::{Fixture, dir_test};
-use fe_hir::hir_def::{LitKind, StringId};
+use fe_hir::hir_def::{
+    GenericParam, GenericParamOwner, KindBound, LitKind, Partial, StringId, TypeBound,
+    WhereClauseOwner,
+};
 use fe_hir::lower::map_file_to_mod;
 use fe_hir::test_db::HirAnalysisTestDb;
 use parser::{
@@ -89,4 +92,86 @@ fn byte_literal_printing_roundtrips_every_byte() {
     assert_eq!(LitKind::Byte(b'a').pretty_print(&db), "b'a'");
     assert_eq!(LitKind::Byte(b'\'').pretty_print(&db), r"b'\''");
     assert_eq!(LitKind::Byte(0).pretty_print(&db), r"b'\x00'");
+}
+
+#[test]
+fn kind_bound_arrow_printing_roundtrips_associativity() {
+    fn first_param_kind(source: &str) -> KindBound {
+        let (_, errors) = parse_source_file(source, RecoveryMode::Recover);
+        assert!(errors.is_empty(), "{source:?}: {errors:?}");
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("kind_roundtrip.fe".into(), source);
+        let top_mod = map_file_to_mod(&db, file);
+        let func = *top_mod.all_funcs(&db).first().expect("expected func");
+        for param in GenericParamOwner::Func(func).params(&db) {
+            if let GenericParam::Type(ty_param) = param.param {
+                for bound in &ty_param.bounds {
+                    if let TypeBound::Kind(Partial::Present(kb)) = bound {
+                        return kb.clone();
+                    }
+                }
+            }
+        }
+        for (_, pred) in WhereClauseOwner::Func(func)
+            .clause(&db)
+            .id
+            .type_predicates(&db)
+        {
+            for bound in &pred.bounds {
+                if let TypeBound::Kind(Partial::Present(kb)) = bound {
+                    return kb.clone();
+                }
+            }
+        }
+        panic!("expected kind bound in {source:?}");
+    }
+
+    let arrow = |lhs: KindBound, rhs: KindBound| {
+        KindBound::Abs(
+            Partial::Present(Box::new(lhs)),
+            Partial::Present(Box::new(rhs)),
+        )
+    };
+
+    let right_expected = arrow(KindBound::Mono, arrow(KindBound::Mono, KindBound::Mono));
+    let left_expected = arrow(arrow(KindBound::Mono, KindBound::Mono), KindBound::Mono);
+    let nested_expected = arrow(
+        arrow(arrow(KindBound::Mono, KindBound::Mono), KindBound::Mono),
+        arrow(arrow(KindBound::Mono, KindBound::Mono), KindBound::Mono),
+    );
+
+    for (source, expected_kind, expected_substring) in [
+        (
+            "fn right<F: * -> * -> *>() {}",
+            &right_expected,
+            "* -> * -> *",
+        ),
+        (
+            "fn left<F: (* -> *) -> *>() {}",
+            &left_expected,
+            "(* -> *) -> *",
+        ),
+        (
+            "fn nested<F: ((* -> *) -> *) -> (* -> *) -> *>() {}",
+            &nested_expected,
+            "((* -> *) -> *) -> (* -> *) -> *",
+        ),
+        (
+            "fn where_left<F>() where F: (* -> *) -> * {}",
+            &left_expected,
+            "(* -> *) -> *",
+        ),
+    ] {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("kind_src.fe".into(), source);
+        let printed = map_file_to_mod(&db, file).pretty_print(&db);
+        assert!(
+            printed.contains(expected_substring),
+            "expected {expected_substring:?} in {printed:?}"
+        );
+        let original = first_param_kind(source);
+        assert_eq!(&original, expected_kind, "{source}");
+        let reparsed = first_param_kind(&printed);
+        assert_eq!(reparsed, original, "printed: {printed:?}");
+    }
 }
