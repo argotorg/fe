@@ -444,7 +444,7 @@ impl<'db> TyChecker<'db> {
         let mut plan = if self.refuse_waiting_literal(prop.ty, base.0.span(self.body()).into()) {
             None
         } else {
-            self.plan_for_loop(base, false)
+            self.plan_for_loop(stmt, base, false)
         };
         if let Some(read) = &plan {
             let items: Vec<_> = self
@@ -466,7 +466,7 @@ impl<'db> TyChecker<'db> {
                 .find_map(|&item| self.first_marked_binding(item, BindingMarker::Mut))
                 && self.open_loop_base(held, mut_pat)
             {
-                plan = self.plan_for_loop(base, true);
+                plan = self.plan_for_loop(stmt, base, true);
             }
         }
         match plan {
@@ -566,6 +566,7 @@ impl<'db> TyChecker<'db> {
     /// driver over it.
     fn plan_for_loop(
         &mut self,
+        stmt: StmtId,
         base: (ExprId, TyId<'db>),
         mutates: bool,
     ) -> Option<ForLoopPlan<'db>> {
@@ -578,8 +579,8 @@ impl<'db> TyChecker<'db> {
             return None;
         }
         let plan = match self.chain_base(expr, ty) {
-            Some(chain_base) => self.plan_protocol(chain_base, Some(base), mutates),
-            None => self.plan_protocol(base, None, mutates),
+            Some(chain_base) => self.plan_protocol(stmt, chain_base, Some(base), mutates),
+            None => self.plan_protocol(stmt, base, None, mutates),
         };
         if plan.is_none() {
             let primary = expr.span(self.body()).into();
@@ -685,6 +686,7 @@ impl<'db> TyChecker<'db> {
     /// owned values come before a driver's steps.
     fn plan_protocol(
         &mut self,
+        stmt: StmtId,
         base: (ExprId, TyId<'db>),
         driver: Option<(ExprId, TyId<'db>)>,
         mutates: bool,
@@ -742,7 +744,11 @@ impl<'db> TyChecker<'db> {
             callable.set_checked_input_tys(inputs);
             // `check_for` defers the effects of a call whose rows wait.
             let effect_args = if this.rows_awaiting_inference(&callable).is_empty() {
-                this.resolve_callable_effects(span.clone(), &mut callable, None)
+                this.resolve_callable_effects(
+                    span.clone(),
+                    &mut callable,
+                    PendingEffectsTarget::Loop(stmt),
+                )
             } else {
                 Vec::new()
             };
