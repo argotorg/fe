@@ -146,6 +146,7 @@ pub(crate) struct TyCheckEnv<'db> {
 
     pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
     expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
+    rejected_exprs: FxHashSet<ExprId>,
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
@@ -237,6 +238,7 @@ pub(crate) struct TyCheckEnv<'db> {
     /// The compound assignments that assign their operator method's result
     /// (`x = x.wrapping_add(y)`) rather than call an `*Assign` method.
     operator_assigns: FxHashSet<ExprId>,
+    rejected_effect_calls: FxHashSet<PendingEffectsTarget>,
     covered_providers: FxHashSet<ExprId>,
     /// The part of a projection's return shape each yield site grants.
     yield_shapes: SecondaryMap<ExprId, Option<Shape<'db>>>,
@@ -329,6 +331,7 @@ impl<'db> TyCheckEnv<'db> {
             body,
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
+            rejected_exprs: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             callables: SecondaryMap::new(),
@@ -375,6 +378,7 @@ impl<'db> TyCheckEnv<'db> {
             value_calls: FxHashSet::default(),
             builtin_ops: FxHashMap::default(),
             operator_assigns: FxHashSet::default(),
+            rejected_effect_calls: FxHashSet::default(),
             covered_providers: FxHashSet::default(),
             yield_shapes: SecondaryMap::new(),
             for_loop_plans: SecondaryMap::new(),
@@ -1108,6 +1112,10 @@ impl<'db> TyCheckEnv<'db> {
         &self.effect_env
     }
 
+    pub(super) fn reject_effect_call(&mut self, call: PendingEffectsTarget) {
+        self.rejected_effect_calls.insert(call);
+    }
+
     pub(super) fn call_effect_args_mut(
         &mut self,
         call_expr: ExprId,
@@ -1473,6 +1481,10 @@ impl<'db> TyCheckEnv<'db> {
         self.expr_stack.iter().nth_back(1).copied()
     }
 
+    pub(super) fn reject_expr_for_lowering(&mut self, expr: ExprId) {
+        self.rejected_exprs.insert(expr);
+    }
+
     pub(super) fn type_expr(&mut self, expr: ExprId, typed: ExprProp<'db>) {
         self.expr_ty[expr] = Some(typed);
     }
@@ -1794,6 +1806,7 @@ impl<'db> TyCheckEnv<'db> {
             assumptions,
             pat_ty: self.pat_ty,
             expr_ty: self.expr_ty,
+            rejected_exprs: self.rejected_exprs,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
             never_coercions: self.never_coercions,
@@ -1804,6 +1817,7 @@ impl<'db> TyCheckEnv<'db> {
             operator_assigns: self.operator_assigns,
             matched_places: self.matched_places,
             inspected_places: self.inspected_places,
+            rejected_effect_calls: self.rejected_effect_calls,
             covered_providers: self.covered_providers,
             const_refs: self.const_refs,
             value_path_refs: self.value_path_refs,
@@ -2728,7 +2742,7 @@ pub(super) struct PendingEffects<'db> {
     pub site: CallSite<'db>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PendingEffectsTarget {
     Call(ExprId),
     Loop(StmtId),

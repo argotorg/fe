@@ -1,0 +1,17 @@
+struct Entry { index: u32 }
+
+const fn rows() -> [Entry; 2] {
+    [Entry { index: 0 }; 2]
+}
+const ROWS: [Entry; 2] = rows()
+static_assert(ROWS[0].index == 0)
+
+fn non_copy_zero() -> [Entry; 0] { [Entry { index: 0 }; 0] }
+fn non_copy_one() -> [Entry; 1] { [Entry { index: 0 }; 1] }
+
+const COPY_ZERO: [u32; 0] = [7; 0]
+const COPY_ONE: [u32; 1] = [7; 1]
+const COPY_TWO: [u32; 2] = [7; 2]
+static_assert(COPY_ONE[0] == 7 && COPY_TWO[1] == 7)
+
+fn independent_error() -> bool { 0 }

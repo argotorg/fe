@@ -75,7 +75,8 @@ use crate::analysis::ty::{
     trait_def::TraitInstId,
     trait_lower::{complete_impl_trait, lower_impl_trait},
     trait_resolution::{
-        GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx, is_goal_satisfiable,
+        GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx, goal_holds,
+        is_goal_satisfiable,
     },
     ty_check::callable::{
         Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
@@ -3038,7 +3039,8 @@ impl<'db> TyChecker<'db> {
 
     fn resolve_call_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
         let call_span: DynLazySpan<'db> = expr.span(self.body()).into();
-        let args = self.resolve_callable_effects(call_span, callable, Some(expr));
+        let args =
+            self.resolve_callable_effects(call_span, callable, PendingEffectsTarget::Call(expr));
         for arg in args {
             self.env.push_call_effect_arg(expr, arg);
         }
@@ -3114,8 +3116,11 @@ impl<'db> TyChecker<'db> {
                 if let Some(plan) = self.env.for_loop_plan(stmt) {
                     let span: DynLazySpan<'db> = plan.base.span(self.body()).into();
                     for (step, mut callable) in callables.into_iter().enumerate() {
-                        let effect_args =
-                            self.resolve_callable_effects(span.clone(), &mut callable, None);
+                        let effect_args = self.resolve_callable_effects(
+                            span.clone(),
+                            &mut callable,
+                            PendingEffectsTarget::Loop(stmt),
+                        );
                         self.env.set_for_loop_call(
                             stmt,
                             step,
@@ -3139,7 +3144,7 @@ impl<'db> TyChecker<'db> {
         &mut self,
         call_span: DynLazySpan<'db>,
         callable: &mut Callable<'db>,
-        call: Option<ExprId>,
+        target: PendingEffectsTarget,
     ) -> Vec<super::ResolvedEffectArg<'db>> {
         let CallableDef::Func(func) = callable.callable_def else {
             return Vec::new();
@@ -3149,6 +3154,10 @@ impl<'db> TyChecker<'db> {
             return Vec::new();
         }
 
+        let call = match target {
+            PendingEffectsTarget::Call(expr) => Some(expr),
+            PendingEffectsTarget::Loop(_) => None,
+        };
         let mut resolved_args: Vec<super::ResolvedEffectArg<'db>> = Vec::new();
         let mut specialized_providers: FxHashMap<u32, EffectProviderSpecialization<'db>> =
             FxHashMap::default();
@@ -3174,6 +3183,7 @@ impl<'db> TyChecker<'db> {
                 }))
                 .collect();
         let in_drop = self.env.in_drop();
+        let mut requested = 0;
         for &(path, ref req) in &reqs {
             let key_ty = req.key_ty;
             let mode = if req.required_mut {
@@ -3196,6 +3206,7 @@ impl<'db> TyChecker<'db> {
             let Some(query) = build_effect_query_for_call(self, callable, req) else {
                 continue;
             };
+            requested += 1;
             let provider_arg_idx_for_param = path
                 .is_none()
                 .then(|| callee_provider_arg_idx_by_effect.get(req.binding_idx as usize))
@@ -3373,6 +3384,7 @@ impl<'db> TyChecker<'db> {
                 Some((&component.requirement, component.path.clone(), row))
             }));
         for (requirement, path, row) in forwarded {
+            requested += 1;
             match self.own_row_binding(requirement, row) {
                 Some((binding, own)) => resolved_args.push(super::ResolvedEffectArg {
                     target: EffectArgTarget::Forwarded { callee: path, own },
@@ -3412,6 +3424,12 @@ impl<'db> TyChecker<'db> {
                     },
                 }),
             }
+        }
+        // Each requested effect contributes one argument or an error.
+        // A rejected binding may already have reported the error. Keep
+        // checking the call, but never lower a partial provider list.
+        if resolved_args.len() < requested {
+            self.env.reject_effect_call(target);
         }
         let mut providers = specialized_providers.into_values().collect::<Vec<_>>();
         providers.sort_by_key(|provider| provider.provider.provider_idx);
@@ -4045,9 +4063,53 @@ impl<'db> TyChecker<'db> {
                     pattern.clone(),
                 );
                 let trait_goal = instantiate_trait_self(self.db, instantiated, provider.ty);
-                let GoalSatisfiability::Satisfied(solution) =
-                    self.trait_effect_goal_satisfiability_in_scope(scope, assumptions, trait_goal)
-                else {
+                // A fully specified key without associated types needs only a
+                // proof. An impl and a caller bound can prove the same key.
+                // The impl header itself can still contain declaration parameters.
+                let fixed_key = matches!(mode, WitnessBuildMode::ExplicitKeyedWith)
+                    && slot_bindings.is_empty()
+                    && pattern.assoc_bindings.is_empty()
+                    && pattern.def.assoc_types(self.db).next().is_none()
+                    && pattern.def.super_trait_bounds(self.db).next().is_none()
+                    && trait_goal.args(self.db).iter().all(|ty| {
+                        !ty.has_var(self.db)
+                            && !ty.has_invalid(self.db)
+                            && !ty.has_projection(self.db)
+                    });
+                let specialized = if fixed_key
+                    && goal_holds(
+                        self.db,
+                        TraitSolveCx::new(self.db, scope).with_assumptions(assumptions),
+                        trait_goal,
+                    ) {
+                    trait_goal
+                } else if !fixed_key
+                    && let GoalSatisfiability::Satisfied(solution) = self
+                        .trait_effect_goal_satisfiability_in_scope(scope, assumptions, trait_goal)
+                {
+                    let canonical_goal = Canonicalized::new(self.db, trait_goal);
+                    let solved = canonical_goal.extract_solution(&mut table, solution);
+                    let solved_inst = complete_impl_trait(self.db, solved.implementor)
+                        .trait_inst(self.db)
+                        .fold_with(self.db, &mut table);
+                    let instantiated = reify_unresolved_pattern_slots(
+                        self.db,
+                        instantiated.fold_with(self.db, &mut table),
+                        &slot_bindings,
+                    );
+                    if matches!(mode, WitnessBuildMode::SeededRequirement)
+                        && (stored_value_contains_implicit_layout_params(self.db, solved_inst)
+                            || stored_value_contains_out_of_scope_params(
+                                self.db,
+                                scope,
+                                solved_inst,
+                            ))
+                    {
+                        instantiated
+                    } else {
+                        solved_inst
+                    }
+                } else {
                     if emit_diag {
                         self.push_diag(BodyDiag::WithEffectTraitUnsatisfied {
                             primary: span.clone(),
@@ -4057,24 +4119,6 @@ impl<'db> TyChecker<'db> {
                         });
                     }
                     return Err(Box::new(EffectPatternKey::Trait(pattern)));
-                };
-                let canonical_goal = Canonicalized::new(self.db, trait_goal);
-                let solved = canonical_goal.extract_solution(&mut table, solution);
-                let solved_inst = complete_impl_trait(self.db, solved.implementor)
-                    .trait_inst(self.db)
-                    .fold_with(self.db, &mut table);
-                let instantiated = reify_unresolved_pattern_slots(
-                    self.db,
-                    instantiated.fold_with(self.db, &mut table),
-                    &slot_bindings,
-                );
-                let specialized = if matches!(mode, WitnessBuildMode::SeededRequirement)
-                    && (stored_value_contains_implicit_layout_params(self.db, solved_inst)
-                        || stored_value_contains_out_of_scope_params(self.db, scope, solved_inst))
-                {
-                    instantiated
-                } else {
-                    solved_inst
                 };
                 let Some(key) = finalize_stored_effect_key(
                     self.db,
@@ -5308,7 +5352,7 @@ impl<'db> TyChecker<'db> {
 
     fn check_array_rep(
         &mut self,
-        _expr: ExprId,
+        expr: ExprId,
         expr_data: &Expr<'db>,
         expected: TyId<'db>,
     ) -> ExprProp<'db> {
@@ -5324,6 +5368,7 @@ impl<'db> TyChecker<'db> {
         let prop = self.check_expr(*elem, expected_elem_ty);
         expected_elem_ty = prop.ty;
         if !expected_elem_ty.has_invalid(self.db) && !self.ty_is_copy(expected_elem_ty) {
+            self.env.reject_expr_for_lowering(expr);
             self.push_diag(BodyDiag::ArrayRepeatRequiresCopy {
                 primary: elem.span(self.body()).into(),
                 ty: expected_elem_ty,

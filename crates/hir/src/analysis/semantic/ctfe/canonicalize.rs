@@ -13,7 +13,7 @@ use crate::analysis::{
     },
     ty::{
         const_ty::evaluate_type_level_const_ty,
-        drop_glue::ty_has_drop_glue,
+        drop_glue::{DestructorStatus, ty_destructor_status},
         ty_def::{BorrowKind, TyId},
     },
 };
@@ -208,11 +208,13 @@ fn canonicalize_stmt<'db>(
             // evaluate it again, and leave the first owner undestroyed because
             // the drop analysis saw it move.
             let owner = matches!(cx.mode, ConstCanonicalizationMode::Runtime)
-                && ty_has_drop_glue(
+                && ty_destructor_status(
                     cx.db,
+                    cx.instance.key(cx.db).owner(cx.db).scope(),
+                    cx.instance.assumptions(cx.db),
                     cx.instance
                         .normalized_ty(cx.db, cx.body.locals[dst.index()].ty),
-                );
+                ) != DestructorStatus::Trivial;
             locals[dst.index()] = value.filter(|_| !owner);
             if let SExpr::Call {
                 args, effect_args, ..

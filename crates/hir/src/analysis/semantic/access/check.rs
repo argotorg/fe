@@ -55,13 +55,13 @@ use crate::{
                 MemoryAccessKind, bounded_by_sealed_capabilities, effect_key_state_access,
                 external_call_state_access, is_sealed_evm_capability,
             },
-            drop_glue::{adt_drop_impl, implements_drop, ty_has_drop_glue},
+            drop_glue::{DestructorStatus, adt_drop_impl, implements_drop, ty_destructor_status},
             provider::{AddressSpace, provider_semantics},
             shape::Shape,
             trait_resolution::PredicateListId,
             ty_check::{BindingAccess, BodyOwner, EffectArg, LocalBinding, infer_body},
             ty_def::{BorrowKind, CapabilityKind, ShapeMode, TyData, TyId},
-            ty_is_copy, ty_is_snapshot,
+            ty_is_snapshot,
         },
     },
     hir_def::{Partial, Stmt, scope_graph::ScopeId},
@@ -1796,10 +1796,10 @@ impl<'a, 'db> Analysis<'a, 'db> {
         Ok(())
     }
 
-    /// Whether a value of `ty` may own something to destroy. A `Copy` value
-    /// owns nothing.
+    /// Whether destroying a value of `ty` may run a `Drop` implementation
+    /// (or cannot yet be proved trivial).
     fn owns_drop_glue(&self, ty: TyId<'db>) -> bool {
-        ty_has_drop_glue(self.db, ty) && !ty_is_copy(self.db, self.scope, ty, self.assumptions)
+        ty_destructor_status(self.db, self.scope, self.assumptions, ty) != DestructorStatus::Trivial
     }
 
     /// A value whose type implements `Drop` is destroyed whole, so no part
