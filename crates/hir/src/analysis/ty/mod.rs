@@ -111,7 +111,12 @@ pub fn ty_is_copy<'db>(
     }
 
     // Built-in primitives are always `Copy`, independent of trait solving.
-    if ty == TyId::unit(db) || ty.is_bool(db) || ty.is_integral(db) || ty.as_ptr(db).is_some() {
+    if ty == TyId::unit(db)
+        || ty.is_bool(db)
+        || ty.is_integral(db)
+        || ty.as_ptr(db).is_some()
+        || ty.is_type_val(db).is_some()
+    {
         return true;
     }
 
@@ -134,6 +139,7 @@ pub fn ty_is_snapshot<'db>(
         || ty.is_integral(db)
         || ty.is_string(db)
         || ty.as_ptr(db).is_some()
+        || ty.is_type_val(db).is_some()
     {
         return true;
     }

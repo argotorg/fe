@@ -1765,6 +1765,14 @@ impl DiagnosticVoucher for TyLowerDiag<'_> {
                 error_code,
             ),
 
+            Self::CompileTimeOnlyType { span, ty, position } => primary_diag(
+                Severity::Error,
+                format!("`{}` is a compile-time-only type", ty.pretty_print(db)),
+                format!("a compile-time-only type cannot be {position}"),
+                span.resolve(db),
+                error_code,
+            ),
+
             Self::StateOnlyValue {
                 span,
                 ty,

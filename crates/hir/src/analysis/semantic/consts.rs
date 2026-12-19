@@ -34,6 +34,7 @@ impl<'db> SemConstId<'db> {
     pub fn pretty_print(self, db: &'db dyn HirAnalysisDb) -> String {
         match self.value(db) {
             SemConstValue::Unit => "()".to_string(),
+            SemConstValue::Type(ty) => ty.pretty_print(db).to_string(),
             SemConstValue::Scalar { value, .. } => match value {
                 SemConstScalar::Bool(value) => value.to_string(),
                 SemConstScalar::Int { value } => value.to_string(),
@@ -101,6 +102,8 @@ impl<'db> SemConstId<'db> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum SemConstValue<'db> {
     Unit,
+    /// A compile-time-only type value (`Type`).
+    Type(TyId<'db>),
     Scalar {
         ty: TyId<'db>,
         value: SemConstScalar,
@@ -135,6 +138,7 @@ pub enum SemConstScalar {
 pub fn sem_const_ty<'db>(db: &'db dyn HirAnalysisDb, value: SemConstId<'db>) -> TyId<'db> {
     match value.value(db) {
         SemConstValue::Unit => TyId::unit(db),
+        SemConstValue::Type(_) => TyId::type_ty(db),
         SemConstValue::Description(term) => term.ty(db),
         SemConstValue::Scalar { ty, .. }
         | SemConstValue::Tuple { ty, .. }
@@ -152,6 +156,14 @@ pub(crate) fn retype_sem_const_description<'db>(
     let value = match value.value(db).clone() {
         SemConstValue::Unit if ty == TyId::unit(db) => SemConstValue::Unit,
         SemConstValue::Unit => return None,
+        SemConstValue::Type(inner)
+            if ty
+                .is_type_val(db)
+                .is_some_and(|expected_kind| inner.kind(db).does_match(&expected_kind)) =>
+        {
+            SemConstValue::Type(inner)
+        }
+        SemConstValue::Type(_) => return None,
         SemConstValue::Scalar { value, .. } => SemConstValue::Scalar { ty, value },
         SemConstValue::Description(term) => {
             let term = term.swap_ty(db, ty);
@@ -257,6 +269,13 @@ fn verify_sem_const_shape_impl<'db>(
 ) -> Result<(), &'static str> {
     match value.value(db) {
         SemConstValue::Unit => Ok(()),
+        SemConstValue::Type(inner) => {
+            if inner.has_invalid(db) {
+                Err("compile-time type value contains an invalid type")
+            } else {
+                Ok(())
+            }
+        }
         SemConstValue::Description(term) if allow_dependent && !term.ty(db).has_invalid(db) => {
             match term.data(db) {
                 ConstTyData::Value(..) | ConstTyData::Invalid(..) => {
@@ -419,6 +438,9 @@ pub fn sem_const_eq<'db>(
     }
     match (lhs.value(db), rhs.value(db)) {
         (SemConstValue::Unit, SemConstValue::Unit) => true,
+        (SemConstValue::Type(lhs_ty), SemConstValue::Type(rhs_ty)) => {
+            const_identity_ty(db, *lhs_ty) == const_identity_ty(db, *rhs_ty)
+        }
         (
             SemConstValue::Scalar {
                 ty: lhs_ty,
@@ -638,6 +660,7 @@ fn reify_runtime_const_impl<'db>(
     });
     let reified = match value.value(db) {
         SemConstValue::Unit => unit_const(db),
+        SemConstValue::Type(_) => return None,
         SemConstValue::Scalar { ty, value } => {
             let ty = if ty.pretty_print(db) == "{integer}" || ty.is_integral_var(db) {
                 expected_ty
@@ -778,6 +801,10 @@ fn reify_runtime_const_impl<'db>(
 
 pub fn unit_const<'db>(db: &'db dyn HirAnalysisDb) -> SemConstId<'db> {
     SemConstId::new(db, SemConstValue::Unit)
+}
+
+pub fn type_const<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> SemConstId<'db> {
+    SemConstId::new(db, SemConstValue::Type(ty))
 }
 
 pub fn bool_const<'db>(db: &'db dyn HirAnalysisDb, value: bool) -> SemConstId<'db> {
@@ -1112,7 +1139,7 @@ pub(crate) fn runtime_size_bytes_with_source<'db>(
                 // A memory address is a `usize`; a state pointer is its slot word.
                 PrimTy::Ptr(AddressSpace::Memory) => Some((target.pointer_memory_layout(), false)),
                 PrimTy::String | PrimTy::Ptr(_) => Some((target.scalar_memory_layout(256), false)),
-                PrimTy::Array | PrimTy::Tuple(_) => None,
+                PrimTy::Type | PrimTy::Array | PrimTy::Tuple(_) => None,
                 _ => prim_int_bits(*prim, target)
                     .map(|bits| (target.scalar_memory_layout(bits as u16), false)),
             }

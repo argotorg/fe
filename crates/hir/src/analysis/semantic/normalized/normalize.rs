@@ -1251,7 +1251,10 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
             SemConstValue::Enum {
                 variant, fields, ..
             } => (Some(*variant), fields),
-            SemConstValue::Scalar { .. } | SemConstValue::Unit | SemConstValue::Description(..) => {
+            SemConstValue::Scalar { .. }
+            | SemConstValue::Unit
+            | SemConstValue::Type(_)
+            | SemConstValue::Description(..) => {
                 return Err(NormalizeError::UnresolvedCapabilityConst(ty));
             }
         };

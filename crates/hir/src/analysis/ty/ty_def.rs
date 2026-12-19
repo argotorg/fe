@@ -220,6 +220,27 @@ impl<'db> TyId<'db> {
         }
     }
 
+    /// Returns the built-in compile-time `Type` type (representing types of kind `*`).
+    pub fn type_ty(db: &'db dyn HirAnalysisDb) -> Self {
+        Self::new(db, TyData::TyBase(TyBase::Prim(PrimTy::Type)))
+    }
+
+    /// If `self` is a compile-time `Type` value type (e.g., `Type` for `*`),
+    /// returns the kind of the types it carries.
+    pub fn is_type_val(self, db: &'db dyn HirAnalysisDb) -> Option<Kind<'db>> {
+        match self.data(db) {
+            TyData::TyBase(TyBase::Prim(PrimTy::Type)) => Some(Kind::Star),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `self` is or structurally contains a compile-time-only
+    /// type (such as `Type`), which cannot appear in runtime data structures,
+    /// ABI/storage layout, or runtime codegen.
+    pub fn contains_compile_time_only(self, db: &'db dyn HirAnalysisDb) -> bool {
+        super::adt_def::ty_contains_compile_time_only(db, self)
+    }
+
     /// Returns `true` if the type is a never type.
     pub fn is_never(self, db: &dyn HirAnalysisDb) -> bool {
         matches!(self.data(db), TyData::Never)
@@ -3052,6 +3073,7 @@ impl<'db> TyBase<'db> {
                 PrimTy::I256 => "i256",
                 PrimTy::Isize => "isize",
                 PrimTy::String => "String",
+                PrimTy::Type => "Type",
                 PrimTy::Array => "[]",
                 PrimTy::Tuple(_) => "()",
                 PrimTy::Ptr(AddressSpace::Memory) => "*",
@@ -3135,6 +3157,7 @@ impl From<HirPrimTy> for TyBase<'_> {
             },
 
             HirPrimTy::String => Self::Prim(PrimTy::String),
+            HirPrimTy::Type => Self::Prim(PrimTy::Type),
         }
     }
 }
@@ -3157,6 +3180,8 @@ pub enum PrimTy {
     I256,
     Isize,
     String,
+    /// Compile-time-only type representing a Fe type value.
+    Type,
     Array,
     Tuple(usize),
     /// A raw pointer into an address space: `*T` in memory, or `StorPtr<T>`,

@@ -77,7 +77,7 @@ fn sem_const_is_zero_and_count<'db>(
             }
             Some(total)
         }
-        SemConstValue::Description(_) | SemConstValue::Enum { .. } => None,
+        SemConstValue::Type(_) | SemConstValue::Description(_) | SemConstValue::Enum { .. } => None,
     }
 }
 
@@ -113,6 +113,7 @@ pub(crate) fn const_scalar_from_value<'db>(
     let ty = sem_const_ty(db, value);
     match value.value(db) {
         SemConstValue::Unit
+        | SemConstValue::Type(_)
         | SemConstValue::Tuple { .. }
         | SemConstValue::Struct { .. }
         | SemConstValue::Array { .. }
@@ -273,7 +274,10 @@ fn lower_const_node<'db>(
         });
     }
     match value.value(db) {
-        SemConstValue::Unit | SemConstValue::Scalar { .. } | SemConstValue::Description(..) => None,
+        SemConstValue::Unit
+        | SemConstValue::Type(_)
+        | SemConstValue::Scalar { .. }
+        | SemConstValue::Description(..) => None,
         SemConstValue::Tuple { elems, .. }
         | SemConstValue::Struct { fields: elems, .. }
         | SemConstValue::Array { elems, .. } => Some(ConstNode::Aggregate {
