@@ -283,14 +283,27 @@ pub(crate) fn ty_contains_compile_time_only<'db>(
             }) {
                 return true;
             }
-            adt.fields(db).iter().any(|variant| {
-                variant
-                    .iter_types(db)
-                    .any(|field| ty_contains_compile_time_only(db, field.instantiate(db, args)))
-            })
+            adt_def_contains_compile_time_only(db, *adt)
         }
         _ => false,
     }
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = adt_def_contains_compile_time_only_cycle_initial)]
+fn adt_def_contains_compile_time_only<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
+    adt.fields(db).iter().any(|variant| {
+        variant
+            .iter_types(db)
+            .any(|field| ty_contains_compile_time_only(db, *field.skip_binder()))
+    })
+}
+
+fn adt_def_contains_compile_time_only_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: AdtDef<'db>,
+) -> bool {
+    false
 }
 
 fn ty_contains_compile_time_only_cycle_initial<'db>(

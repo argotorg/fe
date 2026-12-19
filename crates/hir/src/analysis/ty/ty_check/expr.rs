@@ -4967,8 +4967,11 @@ impl<'db> TyChecker<'db> {
                         } else {
                             ty
                         };
-                        let actual_ty =
-                            TyId::type_of_kind(self.db, candidate.kind(self.db).clone());
+                        let actual_ty = if candidate.has_invalid(self.db) {
+                            TyId::type_of_kind(self.db, expected_kind)
+                        } else {
+                            TyId::type_of_kind(self.db, candidate.kind(self.db).clone())
+                        };
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::TypeValue(candidate));
                         ExprProp::new(actual_ty, true)
