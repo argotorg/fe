@@ -146,6 +146,7 @@ pub(crate) struct TyCheckEnv<'db> {
 
     pat_ty: SecondaryMap<PatId, Option<TyId<'db>>>,
     expr_ty: SecondaryMap<ExprId, Option<ExprProp<'db>>>,
+    rejected_exprs: FxHashSet<ExprId>,
     const_refs: SecondaryMap<ExprId, Option<ConstRef<'db>>>,
     value_path_refs: SecondaryMap<ExprId, Option<ValuePathRef<'db>>>,
     callables: SecondaryMap<ExprId, Option<Callable<'db>>>,
@@ -330,6 +331,7 @@ impl<'db> TyCheckEnv<'db> {
             body,
             pat_ty: SecondaryMap::new(),
             expr_ty: SecondaryMap::new(),
+            rejected_exprs: FxHashSet::default(),
             const_refs: SecondaryMap::new(),
             value_path_refs: SecondaryMap::new(),
             callables: SecondaryMap::new(),
@@ -1479,6 +1481,10 @@ impl<'db> TyCheckEnv<'db> {
         self.expr_stack.iter().nth_back(1).copied()
     }
 
+    pub(super) fn reject_expr_for_lowering(&mut self, expr: ExprId) {
+        self.rejected_exprs.insert(expr);
+    }
+
     pub(super) fn type_expr(&mut self, expr: ExprId, typed: ExprProp<'db>) {
         self.expr_ty[expr] = Some(typed);
     }
@@ -1800,6 +1806,7 @@ impl<'db> TyCheckEnv<'db> {
             assumptions,
             pat_ty: self.pat_ty,
             expr_ty: self.expr_ty,
+            rejected_exprs: self.rejected_exprs,
             yield_shapes: self.yield_shapes,
             place_entries: self.place_entries,
             never_coercions: self.never_coercions,
