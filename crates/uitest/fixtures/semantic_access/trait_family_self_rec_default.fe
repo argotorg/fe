@@ -1,0 +1,3 @@
+struct Fam<P: * -> Constraint> {}
+trait SelfRecType<A = Fam<trait SelfRecType>> {}
+type Boom = Fam<trait SelfRecType>

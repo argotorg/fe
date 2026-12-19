@@ -45,6 +45,7 @@ module.exports = grammar({
   ],
 
   word: $ => $.identifier,
+  inline: $ => [$._contextual_identifier],
 
   supertypes: $ => [
     $._type,
@@ -148,7 +149,7 @@ module.exports = grammar({
     use_tree: $ => prec.right(seq(
       repeat(seq($.use_path_segment, '::')),
       choice(
-        seq($.use_path_segment, optional(seq('as', choice($.identifier, '_')))),
+        seq($.use_path_segment, optional(seq('as', choice($._contextual_identifier, '_')))),
         $.use_tree_list,
         '*',
       ),
@@ -161,7 +162,7 @@ module.exports = grammar({
     ),
 
     use_path_segment: $ => choice(
-      $.identifier,
+      $._contextual_identifier,
       'self',
       'super',
       'ingot',
@@ -172,7 +173,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'const',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       ':',
       field('type', $._type),
       '=',
@@ -195,7 +196,7 @@ module.exports = grammar({
       optional('unsafe'),
       optional('const'),
       'fn',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional($.generic_param_list),
       $.parameter_list,
       optional(seq('->', field('return_type', $._type))),
@@ -221,8 +222,8 @@ module.exports = grammar({
       // e.g., `from sender: address`, `_ val: u256`, `var _ p: own Packed`
       seq(
         optional(choice('mut', 'var', 'ref', 'own')),
-        field('label', choice($.identifier, '_')),
-        field('name', choice($.identifier, '_')),
+        field('label', choice($._contextual_identifier, '_')),
+        field('name', choice($._contextual_identifier, '_')),
         ':',
         field('type', $._type),
       ),
@@ -230,7 +231,7 @@ module.exports = grammar({
       // e.g., `bar: i32`, `var baz: own u256`
       seq(
         optional(choice('mut', 'var', 'ref', 'own')),
-        field('name', choice($.identifier, '_')),
+        field('name', choice($._contextual_identifier, '_')),
         ':',
         field('type', $._type),
       ),
@@ -256,7 +257,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'struct',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional($.generic_param_list),
       choice(
         seq(
@@ -297,7 +298,7 @@ module.exports = grammar({
       optional($.visibility),
       optional('unsafe'),
       optional('mut'),
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       ':',
       field('type', $._type),
     ),
@@ -307,7 +308,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'enum',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional($.generic_param_list),
       optional($.where_clause),
       field('body', $.variant_def_list),
@@ -321,7 +322,7 @@ module.exports = grammar({
 
     variant_def: $ => seq(
       optional($.attribute_list),
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional(choice(
         $.tuple_type,
         $.record_field_def_list,
@@ -333,7 +334,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'contract',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional($.uses_clause),
       '{',
       optional($.contract_fields),
@@ -378,13 +379,13 @@ module.exports = grammar({
     recv_arm_pattern: $ => choice(
       $.wildcard_pattern,
       seq(
-        field('name', choice($.identifier, $.path)),
+        field('name', choice($._contextual_identifier, $.path)),
         optional(seq(
           '{',
           sepTrailing(choice(
             // Labeled binding: `a: x` or `a: (x, y)`
-            seq(field('name', $.identifier), ':', field('binding', $._pattern)),
-            $.identifier,
+            seq(field('name', $._contextual_identifier), ':', field('binding', $._pattern)),
+            $._contextual_identifier,
             $.rest_pattern,
           ), ','),
           '}',
@@ -397,7 +398,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'msg',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       '{',
       sepTrailing($.msg_variant, ','),
       '}',
@@ -405,7 +406,7 @@ module.exports = grammar({
 
     msg_variant: $ => seq(
       optional($.attribute_list),
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional($.msg_variant_params),
       optional(seq('->', field('return_type', $._type))),
     ),
@@ -436,7 +437,7 @@ module.exports = grammar({
       // (mode prefix on type handled by mode_type in _type rule)
       seq(
         optional(choice('mut', 'mut?', 'ref', 'own')),
-        field('name', choice($.identifier, '_')),
+        field('name', choice($._contextual_identifier, '_')),
         ':',
         field('type', $._type),
       ),
@@ -454,7 +455,7 @@ module.exports = grammar({
       optional($.visibility),
       optional('unsafe'),
       'trait',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional($.generic_param_list),
       optional($.super_trait_list),
       optional($.where_clause),
@@ -467,17 +468,17 @@ module.exports = grammar({
     ),
 
     trait_ref: $ => choice(
-      seq(
+      prec.right(seq(
         $.path,
         optional($.generic_arg_list),
-      ),
+      )),
       $.fn_shape,
     ),
 
     // `Fn(own A, B) -> R`: the callable trait of a parameter list; `-> _`
     // leaves the result open
     fn_shape: $ => prec.right(seq(
-      field('name', $.identifier),
+      field('name', alias(choice('Fn', 'FnMut'), $.identifier)),
       field('params', $.tuple_type),
       optional(seq('->', field('return_type', choice($._type, '_')))),
     )),
@@ -498,7 +499,7 @@ module.exports = grammar({
     trait_shape_item: $ => seq(
       optional($.attribute_list),
       'shape',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional(seq('=', $._type)),
     ),
 
@@ -506,14 +507,14 @@ module.exports = grammar({
     trait_uses_item: $ => seq(
       optional($.attribute_list),
       'uses',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional(seq('=', choice($.uses_param_list, $.uses_param))),
     ),
 
     trait_type_item: $ => seq(
       optional($.attribute_list),
       'type',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional(seq(':', $.type_bound_list)),
       optional(seq('=', $._type)),
     ),
@@ -521,7 +522,7 @@ module.exports = grammar({
     trait_const_item: $ => seq(
       optional($.attribute_list),
       'const',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       ':',
       field('type', $._type),
       optional(seq('=', field('value', $._expression))),
@@ -533,7 +534,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'const',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       ':',
       field('type', $._type),
       optional(seq('=', field('value', $._expression))),
@@ -572,7 +573,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'type',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional($.generic_param_list),
       '=',
       field('type', $._type),
@@ -583,7 +584,7 @@ module.exports = grammar({
       optional($.attribute_list),
       optional($.visibility),
       'mod',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       '{',
       optional($.inner_attribute_list),
       repeat($._item),
@@ -612,18 +613,18 @@ module.exports = grammar({
     // `shape A`: a callable's parameter list
     shape_generic_param: $ => seq(
       'shape',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
     ),
 
     type_generic_param: $ => seq(
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional(seq(':', $.type_bound_list)),
       optional(seq('=', field('default', $._type))),
     ),
 
     const_generic_param: $ => seq(
       'const',
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       ':',
       field('type', $._type),
       optional(seq('=', field('default', choice($.block, $.literal)))),
@@ -644,9 +645,15 @@ module.exports = grammar({
     ),
 
     kind_bound: $ => prec.right(choice(
-      seq('*', optional(seq('->', $.kind_bound))),
-      seq('(', $.kind_bound, ')', optional(seq('->', $.kind_bound))),
+      seq('*', optional(seq('->', $._kind_expression))),
+      seq('(', $._kind_expression, ')', optional(seq('->', $._kind_expression))),
+      seq('Constraint', '->', $._kind_expression),
     )),
+
+    _kind_expression: $ => choice(
+      $.kind_bound,
+      'Constraint',
+    ),
 
     // Uses external scanner token _generic_open instead of '<' to avoid
     // precedence conflict with binary_expression's '<' operator.
@@ -678,7 +685,7 @@ module.exports = grammar({
 
     // `Item = T`, or an associated shape at a mode, `Step<ref> = ref T`
     assoc_type_generic_arg: $ => seq(
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       optional(field('mode', $.generic_arg_list)),
       '=',
       field('type', $._type),
@@ -710,6 +717,7 @@ module.exports = grammar({
 
     _type: $ => choice(
       $.path_type,
+      $.trait_family_type,
       $.tuple_type,
       $.array_type,
       $.pointer_type,
@@ -718,6 +726,8 @@ module.exports = grammar({
       $.never_type,
       $.qualified_path_type,
     ),
+
+    trait_family_type: $ => seq('trait', $.trait_ref),
 
     // Mode-prefixed type: ref Foo, mut Foo, mut? Foo, own Foo
     mode_type: $ => seq(
@@ -732,7 +742,7 @@ module.exports = grammar({
       'as',
       field('trait', $.trait_ref),
       '>',
-      repeat1(seq('::', field('name', $.identifier))),
+      repeat1(seq('::', field('name', $._contextual_identifier))),
     )),
 
     path_type: $ => prec.right(PREC.PATH + 5, seq(
@@ -777,7 +787,7 @@ module.exports = grammar({
       $.index_expression,
       $.try_expression,
       // Path expressions: identifier and scoped paths directly in expression
-      prec.left($.identifier),
+      prec.left($._contextual_identifier),
       $.scoped_path,
       'self',
       'Self',
@@ -817,7 +827,7 @@ module.exports = grammar({
       'as',
       field('trait', $.trait_ref),
       '>',
-      repeat1(seq('::', field('name', $.identifier))),
+      repeat1(seq('::', field('name', $._contextual_identifier))),
     )),
 
     binary_expression: $ => {
@@ -983,7 +993,7 @@ module.exports = grammar({
       prec.left(PREC.POSTFIX + 1, seq(
         field('value', $._expression),
         '.',
-        field('method', $.identifier),
+        field('method', $._contextual_identifier),
         '::',
         $.generic_arg_list,
         field('arguments', $.call_arg_list),
@@ -992,7 +1002,7 @@ module.exports = grammar({
       prec.left(PREC.POSTFIX, seq(
         field('value', $._expression),
         '.',
-        field('method', $.identifier),
+        field('method', $._contextual_identifier),
         field('arguments', $.call_arg_list),
       )),
     ),
@@ -1000,7 +1010,7 @@ module.exports = grammar({
     field_expression: $ => prec.left(PREC.POSTFIX, seq(
       field('value', $._expression),
       '.',
-      field('field', choice($.identifier, $.integer_literal)),
+      field('field', choice($._contextual_identifier, $.integer_literal)),
     )),
 
     try_expression: $ => prec(PREC.POSTFIX, seq(
@@ -1022,14 +1032,14 @@ module.exports = grammar({
       prec(1, seq(
         field('path', $._path),
         '::',
-        field('name', choice($.identifier, 'self', 'Self', 'super', 'ingot')),
+        field('name', choice($._contextual_identifier, 'self', 'Self', 'super', 'ingot')),
       )),
       // Generic path segment: Foo<T>::name, Self::Ptr<T>::name
       prec(1, seq(
         field('path', $._path),
         field('type_arguments', $.generic_arg_list),
         '::',
-        field('name', choice($.identifier, 'self', 'Self', 'super', 'ingot')),
+        field('name', choice($._contextual_identifier, 'self', 'Self', 'super', 'ingot')),
       )),
     ),
 
@@ -1051,11 +1061,11 @@ module.exports = grammar({
 
     record_field: $ => choice(
       seq(
-        field('name', $.identifier),
+        field('name', $._contextual_identifier),
         ':',
         field('value', $._expression),
       ),
-      field('value', $.identifier),
+      field('value', $._contextual_identifier),
     ),
 
     tuple_expression: $ => seq(
@@ -1100,7 +1110,7 @@ module.exports = grammar({
       $.field_expression,
       $.index_expression,
       $.try_expression,
-      prec.left($.identifier),
+      prec.left($._contextual_identifier),
       $.scoped_path,
       'self',
       'Self',
@@ -1174,7 +1184,7 @@ module.exports = grammar({
       $.field_expression,
       $.index_expression,
       $.try_expression,
-      prec.left($.identifier),
+      prec.left($._contextual_identifier),
       $.scoped_path,
       'self',
       'Self',
@@ -1278,7 +1288,7 @@ module.exports = grammar({
     // `x`, `x: own`, `x: own u256`, `x: u256`, `(a, b)`.
     closure_parameter: $ => seq(
       choice(
-        seq(optional('mut'), field('name', choice($.identifier, '_'))),
+        seq(optional('mut'), field('name', choice($._contextual_identifier, '_'))),
         field('pattern', $._parameter_pattern),
       ),
       optional(seq(':', field('type', choice($._type, $.closure_mode)))),
@@ -1329,7 +1339,7 @@ module.exports = grammar({
 
     call_arg: $ => choice(
       seq(
-        field('label', $.identifier),
+        field('label', $._contextual_identifier),
         ':',
         field('value', $._expression),
       ),
@@ -1437,7 +1447,7 @@ module.exports = grammar({
       seq('-', $.integer_literal),
     ),
 
-    identifier_pattern: $ => prec(-1, $.identifier),
+    identifier_pattern: $ => prec(-1, $._contextual_identifier),
 
     // Mutable binding in pattern: `Some(mut t)`, `Foo { mut x }`
     mut_pattern: $ => prec(1, seq('mut', $._pattern)),
@@ -1481,7 +1491,7 @@ module.exports = grammar({
 
     record_pattern_field: $ => choice(
       seq(
-        field('name', $.identifier),
+        field('name', $._contextual_identifier),
         ':',
         field('pattern', $._pattern),
       ),
@@ -1490,7 +1500,7 @@ module.exports = grammar({
       $.path_tuple_pattern,
       // Scoped path in field position: e.g., `Bar::Unit` inside `Foo { x, Bar::Unit }`
       $.scoped_path,
-      field('name', $.identifier),
+      field('name', $._contextual_identifier),
       // Marked shorthand bindings: `Foo { mut x, ref y, var z }`
       $.mut_pattern,
       $.maybe_mut_pattern,
@@ -1510,7 +1520,7 @@ module.exports = grammar({
     // _path: shared between expression and type contexts
     // Used as the left side of scoped_path for recursive qualification
     _path: $ => choice(
-      $.identifier,
+      $._contextual_identifier,
       $.scoped_path,
       'self',
       'Self',
@@ -1525,11 +1535,18 @@ module.exports = grammar({
     )),
 
     path_segment: $ => choice(
-      $.identifier,
+      $._contextual_identifier,
       'self',
       'Self',
       'super',
       'ingot',
+    ),
+
+    // These names are keywords in kind bounds and callable trait shapes.
+    // They serve as ordinary identifiers in other name positions.
+    _contextual_identifier: $ => choice(
+      $.identifier,
+      alias(choice('Constraint', 'Fn', 'FnMut'), $.identifier),
     ),
 
     // ==================== ATTRIBUTES ====================
@@ -1550,7 +1567,7 @@ module.exports = grammar({
     inner_attribute: $ => seq('#!', '[', $._attribute_body, ']'),
 
     _attribute_body: $ => seq(
-      field('name', choice(prec(2, $.identifier), $.path)),
+      field('name', choice(prec(2, $._contextual_identifier), $.path)),
       optional(choice(
         $.attribute_arg_list,
         // Direct key = value form: #[selector = 0x01] or #[selector = sol("...")]
@@ -1566,7 +1583,7 @@ module.exports = grammar({
 
     attribute_arg: $ => choice(
       seq(
-        field('key', $.identifier),
+        field('key', $._contextual_identifier),
         optional(seq(
           choice('=', ':'),
           field('value', $._attribute_value),
@@ -1579,7 +1596,7 @@ module.exports = grammar({
     // Attribute values: literals, identifiers, paths, or call expressions
     // e.g., `0x01`, `sol("transfer(address,uint256)")`, `std::abi::sol("...")`
     _attribute_value: $ => choice(
-      $.identifier,
+      $._contextual_identifier,
       $.integer_literal,
       $.string_literal,
       $.byte_literal,
@@ -1589,9 +1606,9 @@ module.exports = grammar({
     ),
 
     attribute_call_expression: $ => prec(2, seq(
-      field('function', choice(prec(3, $.identifier), $.path)),
+      field('function', choice(prec(3, $._contextual_identifier), $.path)),
       '(',
-      sepTrailing(choice($.string_literal, $.integer_literal, $.identifier), ','),
+      sepTrailing(choice($.string_literal, $.integer_literal, $._contextual_identifier), ','),
       ')',
     )),
 

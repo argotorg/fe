@@ -61,20 +61,34 @@ pub(crate) fn traits_available_for_selection<'db>(
         if !available.insert(trait_def) {
             continue;
         }
-        let super_refs = trait_def
-            .super_trait_refs(db)
-            .map(|super_ref| super_ref.trait_ref(db));
-        let self_bounds = WhereClauseOwner::Trait(trait_def)
-            .clause(db)
-            .predicates(db)
-            .filter(|pred| pred.is_self_subject(db))
-            .flat_map(|pred| pred.bounds(db).map(|bound| bound.trait_ref(db)));
-        pending.extend(super_refs.chain(self_bounds).filter_map(|trait_ref| {
-            let path = trait_ref.path(db).to_opt()?;
-            resolve_trait_path_definition(db, path, trait_def.scope())
-        }));
+        pending.extend(declared_super_traits(db, trait_def));
     }
     available
+}
+
+/// The traits that the declaration of `trait_def` names as its super-traits,
+/// in `trait_def: Super` and in a `Self: Super` predicate of its `where`
+/// clause. They are found from the paths alone: no argument is lowered and no
+/// parameter or bound of any trait is evaluated.
+pub(crate) fn declared_super_traits<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_def: Trait<'db>,
+) -> Vec<Trait<'db>> {
+    let super_refs = trait_def
+        .super_trait_refs(db)
+        .map(|super_ref| super_ref.trait_ref(db));
+    let self_bounds = WhereClauseOwner::Trait(trait_def)
+        .clause(db)
+        .predicates(db)
+        .filter(|pred| pred.is_self_subject(db))
+        .flat_map(|pred| pred.bounds(db).map(|bound| bound.trait_ref(db)));
+    super_refs
+        .chain(self_bounds)
+        .filter_map(|trait_ref| {
+            let path = trait_ref.path(db).to_opt()?;
+            resolve_trait_path_definition(db, path, trait_def.scope())
+        })
+        .collect()
 }
 
 #[salsa::tracked]

@@ -1,0 +1,16 @@
+// A constant is a value, so its type must have `*` kind: goals, trait
+// families, and unapplied type constructors (`Opt`) are all refused uniformly
+// at the constant's type declaration in top-level, trait, and impl constants,
+// with no internal error.
+trait Eq {}
+struct Opt<T> {}
+const GOAL: trait Eq = 1
+trait HasConst {
+    const D: Opt
+    const E: trait Eq
+}
+const C: Opt = 1
+impl HasConst for u8 {
+    const D: Opt = 1
+    const E: trait Eq = 1
+}

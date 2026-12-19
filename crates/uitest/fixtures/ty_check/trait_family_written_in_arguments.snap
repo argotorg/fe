@@ -1,0 +1,22 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_written_in_arguments.fe
+---
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_written_in_arguments.fe:20:35
+   │
+ 6 │ trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+20 │ fn bound_argument<T>() where T: D<App<trait DivZ, Z>> {}
+   │                                   ^^^^^^^^^^^^^^^^^^ in a default this reference applies
+
+error[3-0073]: division by zero in const context
+   ┌─ trait_family_written_in_arguments.fe:21:21
+   │
+ 6 │ trait DivZ<const N: usize = { 1 / Self::V }>: K {}
+   │                               ----------- cannot divide by zero
+   ·
+21 │ type Qual = <S as D<App<trait DivZ, Z>>>::Out
+   │                     ^^^^^^^^^^^^^^^^^^ in a default this reference applies

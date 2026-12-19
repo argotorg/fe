@@ -1,0 +1,37 @@
+// A failed family argument reports its own missing argument or unknown trait.
+// Ordinary trait keys also report the errors in their written arguments.
+// An unapplied family has a constraint arrow kind, so writing it
+// directly as a key still reports an unresolved effect.
+trait NoDef<A> {}
+trait Eq {}
+trait One<A> {}
+struct Two<A, B> {}
+trait Tr<P> {}
+trait Derive<P: * -> Constraint> {}
+fn missing_argument() uses (x: Derive<trait NoDef>) {}
+fn unknown_trait() uses (x: Derive<trait NoSuchTrait>) {}
+fn ordinary_unknown() uses (x: Tr<NoSuch>) {}
+fn ordinary_wrong_arity() uses (x: Tr<Two<u8>>) {}
+fn nested_wrong_arity() uses (x: Tr<One<Two<u8, u8, u8>>>) {}
+
+// A name written inside a family that is the argument of a trait key is reported
+// where it is written, as it is inside any other type there.
+trait Rel<T> {}
+trait HasItem {
+    type Item
+}
+struct Fam<P: * -> Constraint> {}
+fn family_unknown() uses (x: Derive<trait Rel<NoSuch>>) {}
+fn family_wrong_arity() uses (x: Derive<trait Rel<Two<u8, u8, u8>>>) {}
+fn family_binding_unknown() uses (x: Derive<trait HasItem<Item = NoSuch>>) {}
+fn nested_family_unknown() uses (x: Tr<Fam<trait Rel<NoSuch>>>) {}
+fn nested_family_binding_unknown() uses (x: Tr<Fam<trait HasItem<Item = NoSuch>>>) {}
+fn family_as_key() uses (x: trait Eq) {}
+
+// The trait resolves in all three keys. Each reports the mistake in its
+// written argument.
+struct Fixed<const N: usize> {}
+trait Plain<P> {}
+fn plain_infer() uses (x: Plain<_>) {}
+fn plain_mode() uses (x: Plain<ref>) {}
+fn plain_constant() uses (x: Plain<Fixed<{ 1 / 0 }>>) {}

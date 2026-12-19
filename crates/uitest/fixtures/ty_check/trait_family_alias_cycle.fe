@@ -1,0 +1,13 @@
+// An alias that names itself through a family is a cycle, as one that names
+// itself through `Box` is.
+trait Rel<T> {}
+trait HasItem {
+    type Item
+}
+struct Family<P: * -> Constraint> {}
+
+type Direct = trait Rel<Direct>
+type Wrapped = Family<trait Rel<Wrapped>>
+type Binding = trait HasItem<Item = Binding>
+
+fn used(_ x: Family<Direct>) {}

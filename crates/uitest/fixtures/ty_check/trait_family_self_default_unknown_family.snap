@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_self_default_unknown_family.fe
+---
+error[8-0000]: type mismatch
+   ┌─ trait_family_self_default_unknown_family.fe:20:45
+   │
+20 │     let same: Applied<trait Hash<u8>, u8> = x
+   │                                             ^ expected `PairRev<u8: Hash<u8>, trait Hash<u8>>`, but `PairRev<u8: Hash, trait Hash>` is given

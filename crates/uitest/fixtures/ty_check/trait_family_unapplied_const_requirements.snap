@@ -1,0 +1,28 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_unapplied_const_requirements.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_unapplied_const_requirements.fe:21:22
+   │
+21 │ type FamDirect = Fam<trait TDirect<99>>
+   │                      ^^^^^^^^^^^^^^^^^ `Arr<99>` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_unapplied_const_requirements.fe:22:19
+   │
+22 │ type FamAdd = Fam<trait TAdd<99>>
+   │                   ^^^^^^^^^^^^^^ `Arr<100>` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_unapplied_const_requirements.fe:23:20
+   │
+23 │ type FamCall = Fam<trait TCall<99>>
+   │                    ^^^^^^^^^^^^^^^ `Arr<99>` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_unapplied_const_requirements.fe:24:21
+   │
+24 │ type FamBlock = Fam<trait TBlock<99>>
+   │                     ^^^^^^^^^^^^^^^^ `Arr<99>` doesn't implement `Bar`

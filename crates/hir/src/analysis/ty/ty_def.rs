@@ -2,8 +2,8 @@
 
 use crate::{
     hir_def::{
-        Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, PathId, Struct,
-        TypeAlias as HirTypeAlias, VariantKind,
+        Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, ModeMarker, PathId, Struct,
+        Trait, TypeAlias as HirTypeAlias, VariantKind,
         prim_ty::{IntTy as HirIntTy, PrimTy as HirPrimTy, UintTy as HirUintTy},
         scope_graph::ScopeId,
     },
@@ -25,15 +25,16 @@ use smallvec::SmallVec;
 use super::{
     adt_def::{AdtDef, Pin, instantiate_adt_field_shape},
     const_ty::{
-        ConstCaptureEnv, ConstTyData, ConstTyId, TypePrintMode, UnevaluatedConstPolicy,
-        const_ty_from_sem_const, demand_concrete_array_length,
+        ConstCaptureEnv, ConstTyData, ConstTyId, LoweringContext, TypePrintMode,
+        UnevaluatedConstPolicy, const_ty_from_sem_const, demand_concrete_array_length,
     },
     diagnostics::TyDiagCollection,
     effects::{place_effect_provider_param_index_map, rows::RowComponent},
     fold::{TyFoldable, TyFolder},
     normalize::normalize_ty,
     shape::Shape,
-    trait_def::{TraitInstId, TraitRefId},
+    trait_def::{AssocBinding, TraitInstId, TraitRefId},
+    trait_lower::{TraitArgError, complete_trait_args},
     trait_resolution::PredicateListId,
     ty_lower::collect_generic_params,
     unify::{InferenceKey, UnificationTable},
@@ -46,6 +47,46 @@ use crate::analysis::{
     ty::{adt_def::AdtRef, provider::AddressSpace, ty_error::emit_invalid_ty_error},
 };
 use crate::hir_def::CallableDef;
+
+/// Status of a generic argument check before it is embedded in a type.
+pub(crate) enum ArgumentFailure<'db> {
+    Local(InvalidCause<'db>),
+    Forwarded(InvalidCause<'db>),
+    Unavailable(InvalidCause<'db>),
+}
+
+impl<'db> ArgumentFailure<'db> {
+    pub(crate) fn origin(&self) -> ArgumentFailureOrigin {
+        match self {
+            Self::Local(_) => ArgumentFailureOrigin::Application,
+            Self::Forwarded(_) => ArgumentFailureOrigin::Input,
+            Self::Unavailable(_) => ArgumentFailureOrigin::Unavailable,
+        }
+    }
+
+    pub(crate) fn into_cause(self) -> InvalidCause<'db> {
+        match self {
+            Self::Local(cause) | Self::Forwarded(cause) | Self::Unavailable(cause) => cause,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
+pub(crate) enum ArgumentFailureOrigin {
+    Application,
+    Input,
+    Unavailable,
+}
+
+impl ArgumentFailureOrigin {
+    pub(crate) fn failure(self, cause: InvalidCause<'_>) -> ArgumentFailure<'_> {
+        match self {
+            Self::Application => ArgumentFailure::Local(cause),
+            Self::Input => ArgumentFailure::Forwarded(cause),
+            Self::Unavailable => ArgumentFailure::Unavailable(cause),
+        }
+    }
+}
 
 pub const MAX_INLINE_STRING_BYTES: usize = 31;
 
@@ -198,6 +239,9 @@ impl<'db> TyId<'db> {
                     }
                     TyData::TyBase(TyBase::Func(def)) => return def.ingot(db).into(),
                     TyData::TyBase(TyBase::Closure(_)) => return None,
+                    TyData::TyBase(TyBase::TraitFamily(family)) => {
+                        return Some(family.trait_(db).ingot(db));
+                    }
                     TyData::TyApp(lhs, _) => {
                         ty = *lhs;
                     }
@@ -226,6 +270,7 @@ impl<'db> TyId<'db> {
                 .iter()
                 .copied()
                 .find_map(|arg| ingot_from_non_projection(db, arg)),
+            TyData::TyBase(TyBase::TraitFamily(family)) => Some(family.trait_(db).ingot(db)),
             _ => None,
         }
     }
@@ -241,6 +286,7 @@ impl<'db> TyId<'db> {
         // Leaf types have fixed flags; only composite types need the cached walk.
         match self.data(db) {
             TyData::TyBase(TyBase::Closure(_)) => ty_flags(db, self),
+            TyData::TyBase(TyBase::TraitFamily(_)) => TyFlags::HAS_FAMILY,
             TyData::TyBase(_) | TyData::Never => TyFlags::empty(),
             TyData::TyVar(_) => TyFlags::HAS_VAR,
             TyData::TyParam(_) => TyFlags::HAS_PARAM,
@@ -310,6 +356,11 @@ impl<'db> TyId<'db> {
         if self.is_param(db) {
             return false;
         };
+        // A type whose kind ends in `Constraint` names a goal, however it is
+        // named, and no inherent implementation extends it.
+        if self.kind(db).yields_constraint() {
+            return false;
+        }
 
         let ty_ingot = self.ingot(db);
         match ingot.kind(db) {
@@ -946,6 +997,7 @@ impl<'db> TyId<'db> {
             TyData::TyParam(param) => Some(param.scope(db)),
             TyData::AssocTy(assoc_ty) => assoc_ty.scope(db),
             TyData::QualifiedTy(trait_inst) => Some(trait_inst.def(db).scope()),
+            TyData::TyBase(TyBase::TraitFamily(family)) => Some(family.trait_(db).scope()),
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.scope(db)),
             TyData::TyBase(TyBase::Contract(c)) => Some(c.scope()),
             TyData::TyBase(TyBase::Func(func)) => Some(func.scope()),
@@ -972,6 +1024,7 @@ impl<'db> TyId<'db> {
             TyData::TyParam(param) => param.scope(db).name_span(db),
             TyData::AssocTy(assoc_ty) => assoc_ty.scope(db)?.name_span(db),
             TyData::QualifiedTy(trait_inst) => trait_inst.def(db).scope().name_span(db),
+            TyData::TyBase(TyBase::TraitFamily(family)) => family.trait_(db).scope().name_span(db),
 
             TyData::TyBase(TyBase::Adt(adt)) => Some(adt.name_span(db)),
             TyData::TyBase(TyBase::Contract(c)) => c.scope().name_span(db),
@@ -1022,54 +1075,99 @@ impl<'db> TyId<'db> {
         Self::new(db, TyData::ConstTy(ConstTyId::new(db, data)))
     }
 
+    /// The head of a trait family, if this type is one or an application
+    /// of one: the family named by `trait Name<..>`, whatever slots are
+    /// filled.
+    pub fn family_head(self, db: &'db dyn HirAnalysisDb) -> Option<FamilyCon<'db>> {
+        match self.base_ty(db).data(db) {
+            TyData::TyBase(TyBase::TraitFamily(family)) => Some(*family),
+            _ => None,
+        }
+    }
+
     /// Perform type level application.
     pub(crate) fn app_structural(db: &'db dyn HirAnalysisDb, lhs: Self, rhs: Self) -> TyId<'db> {
         Self::new(db, TyData::TyApp(lhs, rhs))
     }
 
-    pub fn app(db: &'db dyn HirAnalysisDb, lhs: Self, rhs: Self) -> TyId<'db> {
-        let Some(applicable_ty) = lhs.applicable_ty(db) else {
-            return Self::invalid(
-                db,
-                InvalidCause::KindMismatch {
-                    expected: None,
-                    given: rhs,
-                },
-            );
-        };
-
-        let rhs = if rhs.preserves_const_arg_metadata(db) {
-            rhs.check_const_ty_without_eval(db, applicable_ty.const_ty)
+    pub(crate) fn check_const_arg(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_const_ty: Option<TyId<'db>>,
+    ) -> Result<Self, InvalidCause<'db>> {
+        if self.preserves_const_arg_metadata(db) {
+            self.check_const_ty_without_eval(db, expected_const_ty)
         } else {
-            rhs.evaluate_const_ty(db, applicable_ty.const_ty)
+            self.evaluate_const_ty(db, expected_const_ty)
         }
-        .unwrap_or_else(|cause| Self::invalid(db, cause));
+    }
+
+    pub fn app(db: &'db dyn HirAnalysisDb, lhs: Self, rhs: Self) -> TyId<'db> {
+        Self::app_reporting(db, lhs, rhs, |_| {}, |_, _| {})
+    }
+
+    fn app_reporting(
+        db: &'db dyn HirAnalysisDb,
+        lhs: Self,
+        rhs: Self,
+        mut report: impl FnMut(&InvalidCause<'db>),
+        mut observe: impl FnMut(TyId<'db>, Option<TyId<'db>>),
+    ) -> TyId<'db> {
+        let mut invalid = |cause| {
+            report(&cause);
+            Self::invalid(db, cause)
+        };
+        let Some(applicable_ty) = lhs.applicable_ty(db) else {
+            return invalid(InvalidCause::KindMismatch {
+                expected: None,
+                given: rhs,
+            });
+        };
+        observe(rhs, applicable_ty.const_ty);
+
+        let rhs = rhs
+            .check_argument_const(
+                db,
+                applicable_ty.const_ty,
+                !rhs.preserves_const_arg_metadata(db),
+            )
+            .unwrap_or_else(|failure| match failure {
+                ArgumentFailure::Local(cause) => invalid(cause),
+                _ => Self::invalid(db, failure.into_cause()),
+            });
 
         let applicable_kind = applicable_ty.kind;
         if !applicable_kind.does_match(rhs.kind(db)) {
-            return Self::invalid(
-                db,
-                InvalidCause::KindMismatch {
-                    expected: Some(applicable_kind),
-                    given: rhs,
-                },
-            );
+            return invalid(InvalidCause::KindMismatch {
+                expected: Some(applicable_kind),
+                given: rhs,
+            });
         };
 
         if lhs.base_ty(db).is_string(db)
             && let Some(given) = string_capacity_from_const_ty(db, rhs)
             && given > MAX_INLINE_STRING_BYTES
         {
-            return Self::invalid(
-                db,
-                InvalidCause::StringTooLarge {
-                    max: MAX_INLINE_STRING_BYTES,
-                    given,
-                },
-            );
+            return invalid(InvalidCause::StringTooLarge {
+                max: MAX_INLINE_STRING_BYTES,
+                given,
+            });
         }
 
         Self::new(db, TyData::TyApp(lhs, rhs))
+    }
+
+    pub(crate) fn check_argument_const(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+        evaluate: bool,
+    ) -> Result<Self, ArgumentFailure<'db>> {
+        if evaluate {
+            self.evaluate_const_arg(db, expected_ty)
+        } else {
+            self.check_const_metadata(db, expected_ty)
+        }
     }
 
     /// Whether application must retain this const argument as deferred metadata.
@@ -1083,10 +1181,19 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
     ) -> Result<TyId<'db>, InvalidCause<'db>> {
+        self.check_const_metadata(db, expected_ty)
+            .map_err(ArgumentFailure::into_cause)
+    }
+
+    fn check_const_metadata(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+    ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
-                    return Err(InvalidCause::Other);
+                    return Err(ArgumentFailure::Unavailable(InvalidCause::Other));
                 }
                 if matches!(
                     const_ty.data(db),
@@ -1098,14 +1205,14 @@ impl<'db> TyId<'db> {
                     return Ok(TyId::const_ty(db, const_ty.with_ty(db, expected_const_ty)));
                 }
                 if matches!(const_ty.data(db), ConstTyData::UnEvaluated { .. }) {
-                    return super::const_ty::validate_unevaluated_const_ty(
+                    return super::const_ty::validate_unevaluated_const_arg(
                         db,
                         *const_ty,
                         Some(expected_const_ty),
                     )
                     .map(|validated| TyId::const_ty(db, validated.const_ty));
                 }
-                let ty = super::const_ty::check_const_ty(
+                let ty = super::const_ty::check_const_argument_type(
                     db,
                     const_ty.ty(db),
                     Some(expected_const_ty),
@@ -1114,19 +1221,21 @@ impl<'db> TyId<'db> {
                 Ok(TyId::const_ty(db, const_ty.with_ty(db, ty)))
             }
             // An argument that is already invalid keeps its own cause.
-            (Some(_), TyData::Invalid(cause)) => Err(cause.clone()),
+            (Some(_), TyData::Invalid(cause)) => Err(ArgumentFailure::Forwarded(cause.clone())),
             (Some(expected_const_ty), _) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(InvalidCause::Other)
+                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
-                    Err(InvalidCause::ConstTyExpected {
+                    Err(ArgumentFailure::Local(InvalidCause::ConstTyExpected {
                         expected: expected_const_ty,
-                    })
+                    }))
                 }
             }
-            (None, TyData::ConstTy(const_ty)) => Err(InvalidCause::NormalTypeExpected {
-                given: TyId::const_ty(db, *const_ty),
-            }),
+            (None, TyData::ConstTy(const_ty)) => {
+                Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
+                    given: TyId::const_ty(db, *const_ty),
+                }))
+            }
             (None, _) => Ok(self),
         }
     }
@@ -1173,18 +1282,36 @@ impl<'db> TyId<'db> {
     ///
     /// For example, given base type B and arg types [A1, A2, A3],
     /// foldl would produce ((B A1) A2) A3).
-    pub fn foldl(db: &'db dyn HirAnalysisDb, mut base: Self, args: &[Self]) -> Self {
+    pub fn foldl(db: &'db dyn HirAnalysisDb, base: Self, args: &[Self]) -> Self {
+        Self::foldl_reporting(db, base, args, |_, _| {})
+    }
+
+    pub(crate) fn foldl_reporting(
+        db: &'db dyn HirAnalysisDb,
+        base: Self,
+        args: &[Self],
+        report: impl FnMut(usize, &InvalidCause<'db>),
+    ) -> Self {
+        Self::foldl_reporting_operands(db, base, args, report, |_, _| {})
+    }
+
+    pub(crate) fn foldl_reporting_operands(
+        db: &'db dyn HirAnalysisDb,
+        mut base: Self,
+        args: &[Self],
+        mut report: impl FnMut(usize, &InvalidCause<'db>),
+        mut observe: impl FnMut(TyId<'db>, Option<TyId<'db>>),
+    ) -> Self {
         for (i, arg) in args.iter().enumerate() {
             if base.applicable_ty(db).is_some() {
-                base = Self::app(db, base, *arg);
+                base = Self::app_reporting(db, base, *arg, |cause| report(i, cause), &mut observe);
             } else {
-                return Self::invalid(
-                    db,
-                    InvalidCause::TooManyGenericArgs {
-                        expected: i,
-                        given: args.len(),
-                    },
-                );
+                let cause = InvalidCause::TooManyGenericArgs {
+                    expected: i,
+                    given: args.len(),
+                };
+                report(i, &cause);
+                return Self::invalid(db, cause);
             }
         }
         base
@@ -1203,15 +1330,25 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
     ) -> Result<TyId<'db>, InvalidCause<'db>> {
+        self.evaluate_const_arg(db, expected_ty)
+            .map_err(ArgumentFailure::into_cause)
+    }
+
+    fn evaluate_const_arg(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+    ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(InvalidCause::Other)
+                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
-                    let evaluated_const_ty = const_ty.evaluate(db, expected_const_ty.into());
+                    let (evaluated_const_ty, origin) =
+                        super::const_ty::evaluate_const_ty(db, *const_ty, Some(expected_const_ty));
                     let evaluated_const_ty_ty = evaluated_const_ty.ty(db);
                     if let Some(cause) = evaluated_const_ty_ty.invalid_cause(db) {
-                        Err(cause)
+                        Err(origin.failure(cause))
                     } else {
                         Ok(TyId::const_ty(db, evaluated_const_ty))
                     }
@@ -1219,21 +1356,23 @@ impl<'db> TyId<'db> {
             }
 
             // An argument that is already invalid keeps its own cause.
-            (Some(_), TyData::Invalid(cause)) => Err(cause.clone()),
+            (Some(_), TyData::Invalid(cause)) => Err(ArgumentFailure::Forwarded(cause.clone())),
 
             (Some(expected_const_ty), _) => {
                 if expected_const_ty.has_invalid(db) {
-                    Err(InvalidCause::Other)
+                    Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
-                    Err(InvalidCause::ConstTyExpected {
+                    Err(ArgumentFailure::Local(InvalidCause::ConstTyExpected {
                         expected: expected_const_ty,
-                    })
+                    }))
                 }
             }
 
-            (None, TyData::ConstTy(const_ty)) => Err(InvalidCause::NormalTypeExpected {
-                given: TyId::const_ty(db, *const_ty),
-            }),
+            (None, TyData::ConstTy(const_ty)) => {
+                Err(ArgumentFailure::Local(InvalidCause::NormalTypeExpected {
+                    given: TyId::const_ty(db, *const_ty),
+                }))
+            }
 
             (None, _) => Ok(self),
         }
@@ -1242,7 +1381,7 @@ impl<'db> TyId<'db> {
     /// Returns the property of the type that can be applied to the `self`.
     pub fn applicable_ty(self, db: &'db dyn HirAnalysisDb) -> Option<ApplicableTyProp<'db>> {
         match self.kind(db) {
-            Kind::Star | Kind::Shape | Kind::Const => None,
+            Kind::Star | Kind::Shape | Kind::Const | Kind::Constraint => None,
             Kind::Abs(inner) => Some(ApplicableTyProp {
                 kind: inner.0.clone(),
                 const_ty: None,
@@ -1875,6 +2014,9 @@ pub enum InvalidCause<'db> {
 
     NotAType(PathRes<'db>),
 
+    /// A fault of a written trait family (`trait Name<..>`).
+    Family(Box<super::family_fault::FamilyFault<'db>>),
+
     /// `Other` indicates the cause is already reported in other analysis
     /// passes, e.g., parser or name resolution.
     Other,
@@ -2074,6 +2216,7 @@ impl InvalidCause<'_> {
             InvalidCause::ConstEvalBodyCheck { .. } => "ConstEvalBodyCheck".into(),
             InvalidCause::TypeLoweringCycle => "TypeLoweringCycle".into(),
             InvalidCause::TypeNormalizationLimit => "TypeNormalizationLimit".into(),
+            InvalidCause::Family(fault) => fault.describe(db),
             InvalidCause::DivergentAssocTy => "DivergentAssocTy".into(),
         }
     }
@@ -2090,6 +2233,9 @@ fn string_capacity_from_const_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> Option
 pub enum Kind<'db> {
     /// Represents star kind, i.e., `*` kind.
     Star,
+
+    /// Represents a fully applied trait obligation.
+    Constraint,
 
     /// Represents higher kinded types taking a type argument.
     /// e.g.,
@@ -2140,9 +2286,10 @@ impl<'db> Kind<'db> {
 
     pub fn does_match(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Star, Self::Star) | (Self::Shape, Self::Shape) | (Self::Const, Self::Const) => {
-                true
-            }
+            (Self::Star, Self::Star)
+            | (Self::Shape, Self::Shape)
+            | (Self::Const, Self::Const)
+            | (Self::Constraint, Self::Constraint) => true,
             (Self::Abs(a), Self::Abs(b)) => a.0.does_match(&b.0) && a.1.does_match(&b.1),
             (Self::ConstAbs(a), Self::ConstAbs(b)) => {
                 (a.0.is_none() || b.0.is_none() || a.0 == b.0) && a.1.does_match(&b.1)
@@ -2153,9 +2300,19 @@ impl<'db> Kind<'db> {
         }
     }
 
+    /// Whether a type of this kind is a goal or a function to one.
+    pub(crate) fn yields_constraint(&self) -> bool {
+        match self {
+            Self::Constraint => true,
+            Self::Abs(inner) => inner.1.yields_constraint(),
+            Self::ConstAbs(inner) => inner.1.yields_constraint(),
+            Self::Star | Self::Any | Self::Shape | Self::Const => false,
+        }
+    }
+
     fn contains_const_abs(&self) -> bool {
         match self {
-            Self::Star | Self::Any | Self::Shape | Self::Const => false,
+            Self::Star | Self::Constraint | Self::Any | Self::Shape | Self::Const => false,
             Self::Abs(inner) => inner.0.contains_const_abs() || inner.1.contains_const_abs(),
             Self::ConstAbs(_) => true,
         }
@@ -2164,6 +2321,7 @@ impl<'db> Kind<'db> {
     fn pretty_print_const_arrow(&self, db: &dyn HirAnalysisDb, wrap_arrow: bool) -> String {
         match self {
             Self::Star => "*".to_string(),
+            Self::Constraint => "Constraint".to_string(),
             Self::Shape => "shape".to_string(),
             Self::Const => "const".to_string(),
             Self::Any => "_".to_string(),
@@ -2197,6 +2355,7 @@ impl<'db> Kind<'db> {
         }
         match self {
             Self::Star => "*".to_string(),
+            Self::Constraint => "Constraint".to_string(),
             Self::Abs(inner) => format!(
                 "({} -> {})",
                 inner.0.pretty_print(db),
@@ -2621,6 +2780,207 @@ pub enum TyBase<'db> {
     Func(CallableDef<'db>),
     Closure(ClosureTy<'db>),
     Shape(ShapeCon),
+    /// The head of a trait family, `trait Name<..>`. It is applied by
+    /// `TyApp` to the arguments written after the subject, to the values of
+    /// the written associated bindings and then to the subject.
+    TraitFamily(FamilyCon<'db>),
+}
+
+/// The head of a trait family: the trait, how many arguments were written
+/// after the subject, and the names of the associated bindings written, in
+/// canonical order. It holds no types: the arguments, the binding values and
+/// the subject are the children of the application that follows it, so each
+/// is lowered, folded, normalized, unified and walked as any argument is.
+///
+/// Two families are the same type when their spines are equal.
+#[salsa::interned]
+#[derive(Debug)]
+pub struct FamilyCon<'db> {
+    #[returns(copy)]
+    pub trait_: Trait<'db>,
+    /// How many arguments after the subject were written.
+    #[returns(copy)]
+    pub written: u16,
+    /// The associated bindings written, in `AssocBinding::canonical_cmp` order.
+    #[returns(ref)]
+    pub bindings: Vec<AssocBinding<'db>>,
+}
+
+/// The kind of the associated item `name` that `trait_` declares.
+fn assoc_item_kind<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+    name: IdentId<'db>,
+) -> Option<Kind<'db>> {
+    let decl = trait_.assoc_ty(db, name)?;
+    Some(super::ty_lower::lower_kind_in_bounds(&decl.bounds).unwrap_or(Kind::Star))
+}
+
+impl<'db> FamilyCon<'db> {
+    /// The head of the family of `trait_` with `written` arguments after the
+    /// subject and the bindings `bindings` already in `AssocBinding::canonical_cmp`
+    /// order.
+    pub fn form(
+        db: &'db dyn HirAnalysisDb,
+        trait_: Trait<'db>,
+        written: usize,
+        bindings: Vec<AssocBinding<'db>>,
+    ) -> Self {
+        debug_assert!(
+            bindings
+                .windows(2)
+                .all(|pair| pair[0].canonical_cmp(db, &pair[1]).is_le())
+        );
+        let written = u16::try_from(written).expect("a trait takes fewer than 65536 arguments");
+        Self::new(db, trait_, written, bindings)
+    }
+
+    /// The slot after the last one that is not the subject.
+    pub fn subject_slot(self, db: &'db dyn HirAnalysisDb) -> usize {
+        usize::from(self.written(db)) + self.bindings(db).len()
+    }
+
+    /// Not inlined: `<TyBase as HasKind>::kind` runs on every application, and
+    /// the loops here would otherwise enlarge its stack frame.
+    #[inline(never)]
+    fn kind(self, db: &'db dyn HirAnalysisDb) -> Kind<'db> {
+        let trait_ = self.trait_(db);
+        let mut kind = Kind::abs(trait_.self_param(db).kind(db).clone(), Kind::Constraint);
+        for binding in self.bindings(db).iter().rev() {
+            let slot = assoc_item_kind(db, trait_, binding.name).unwrap_or(Kind::Any);
+            kind = Kind::abs(slot, kind);
+        }
+        let params = trait_.original_params(db);
+        for idx in (0..usize::from(self.written(db))).rev() {
+            kind = match params.get(idx) {
+                Some(param) => {
+                    if let Some(const_ty) = param.const_ty_ty(db) {
+                        let const_ty = (!const_ty.has_invalid(db)).then_some(const_ty);
+                        Kind::const_abs(const_ty, kind)
+                    } else {
+                        Kind::abs(param.kind(db).clone(), kind)
+                    }
+                }
+                None => Kind::abs(Kind::Any, kind),
+            };
+        }
+        kind
+    }
+
+    /// The trait's name, or its path where `path` is set.
+    fn display_name(self, db: &'db dyn HirAnalysisDb) -> String {
+        self.trait_(db)
+            .name(db)
+            .to_opt()
+            .map_or_else(|| "<missing>".to_string(), |name| name.data(db).to_string())
+    }
+
+    /// The family written out: `trait name<arguments, bindings>`, or, with
+    /// the subject filled, the goal `subject: name<arguments, bindings>`.
+    /// `filled` holds the printed slots that are filled, in order; an open
+    /// slot before the last filled one prints as `_`.
+    pub(crate) fn render(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        name: &str,
+        filled: &[String],
+    ) -> String {
+        let written = usize::from(self.written(db));
+        let bindings = self.bindings(db);
+        let slot = |idx: usize| filled.get(idx).map_or("_", String::as_str);
+        let mut items: Vec<String> = (0..written).map(|idx| slot(idx).to_string()).collect();
+        items.extend(bindings.iter().enumerate().map(|(idx, binding)| {
+            format!("{} = {}", binding.pretty_print(db), slot(written + idx))
+        }));
+        let head = if items.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}<{}>", items.join(", "))
+        };
+        match filled.get(written + bindings.len()) {
+            Some(subject) => format!("{subject}: {head}"),
+            None => format!("trait {head}"),
+        }
+    }
+}
+
+/// The goal an applied family stands for: `subject: Trait<written.., defaults..>`
+/// with the bindings, the arguments omitted after the written ones filled in
+/// from the defaults of the trait as for any trait reference. `None` unless
+/// `ty` is a family head applied to every slot.
+///
+/// This is the one place the goal is formed. It is never formed while a family
+/// is lowered, applied or folded: the default of a trait may write its own
+/// family at a larger subject, and forming the goal there would not end.
+#[salsa::tracked(
+    returns(ref),
+    cycle_initial = family_goal_cycle_initial,
+    cycle_fn = family_goal_cycle_fn
+)]
+pub(crate) fn family_goal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> Option<Result<TraitInstId<'db>, TraitArgError<'db>>> {
+    let (head, args) = ty.decompose_ty_app(db);
+    let TyData::TyBase(TyBase::TraitFamily(family)) = head.data(db) else {
+        return None;
+    };
+    let written = usize::from(family.written(db));
+    let bindings = family.bindings(db);
+    if args.len() != written + bindings.len() + 1 {
+        return None;
+    }
+    let trait_ = family.trait_(db);
+    let subject = args[args.len() - 1];
+    let assoc: common::indexmap::IndexMap<_, _> = bindings
+        .iter()
+        .copied()
+        .zip(args[written..written + bindings.len()].iter().copied())
+        .collect();
+    Some(
+        complete_trait_args(
+            db,
+            trait_,
+            subject,
+            &args[..written],
+            &LoweringContext::new(),
+        )
+        .map(|completed| TraitInstId::new(db, trait_, completed, assoc, ModeMarker::None)),
+    )
+}
+
+/// The goal of a family that is being formed is taken to be an error reported
+/// elsewhere until it is known: the default that forms it may be written with
+/// the same family in a type of its body, whose check asks for the goal. The
+/// goal is then formed again from the value the default has, and the question
+/// is settled when two rounds agree.
+fn family_goal_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _ty: TyId<'db>,
+) -> Option<Result<TraitInstId<'db>, TraitArgError<'db>>> {
+    Some(Err(TraitArgError::Ignored))
+}
+
+/// If a family-goal cycle oscillates instead of converging (for instance when
+/// an ill-formed bound or default toggles between failing and being skipped
+/// across rounds), lock in a real error once seen so fixpoint iteration settles
+/// on the failure rather than hitting Salsa's iteration limit.
+fn family_goal_cycle_fn<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &Option<Result<TraitInstId<'db>, TraitArgError<'db>>>,
+    value: Option<Result<TraitInstId<'db>, TraitArgError<'db>>>,
+    _ty: TyId<'db>,
+) -> Option<Result<TraitInstId<'db>, TraitArgError<'db>>> {
+    if cycle.iteration() >= 8 {
+        let last_err = matches!(last, Some(Err(err)) if !matches!(err, TraitArgError::Ignored));
+        let value_err = matches!(&value, Some(Err(err)) if !matches!(err, TraitArgError::Ignored));
+        if last_err || (matches!(last, Some(Ok(_))) && !value_err) {
+            return last.clone();
+        }
+    }
+    value
 }
 
 /// A constructor of shape terms, the types of `shape` kind a callable's
@@ -2729,6 +3089,8 @@ impl<'db> TyBase<'db> {
             Self::Shape(ShapeCon::Value) => "value".to_string(),
             Self::Shape(ShapeCon::Carrier) => "carrier".to_string(),
             Self::Shape(ShapeCon::Params(_)) => "()".to_string(),
+
+            Self::TraitFamily(family) => family.render(db, &family.display_name(db), &[]),
         }
     }
 
@@ -2950,6 +3312,7 @@ impl<'db> HasKind<'db> for TyBase<'db> {
             TyBase::Func(func) => func.kind(db),
             TyBase::Closure(_) => Kind::Star,
             TyBase::Shape(con) => con.kind(),
+            TyBase::TraitFamily(family) => family.kind(db),
         }
     }
 }
@@ -3085,6 +3448,17 @@ fn pretty_print_ty_app<'db>(
 
     let (base, args) = decompose_ty_app(db, ty);
     match base.data(db) {
+        // A trait family prints as the goal it stands for once its subject is
+        // filled, and with `_` for each slot left open before the last one
+        // filled.
+        TyData::TyBase(TraitFamily(family)) => {
+            let filled: Vec<_> = args
+                .iter()
+                .map(|arg| arg.pretty_print_with_mode(db, mode).to_string())
+                .collect();
+            family.render(db, &family.display_name(db), &filled)
+        }
+
         TyData::TyBase(Prim(BorrowMut)) => {
             let Some(inner) = args.first() else {
                 return "mut <missing>".to_string();
@@ -3224,6 +3598,7 @@ bitflags! {
         const HAS_VAR = 0b0000_0010;
         const HAS_PARAM = 0b0000_0100;
         const HAS_PROJECTION = 0b0000_1000;
+        const HAS_FAMILY = 0b0001_0000;
     }
 }
 

@@ -1,0 +1,49 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_wf_cycles_errors.fe
+---
+error[3-0023]: the expression cannot be evaluated at compile time
+   ┌─ trait_family_wf_cycles_errors.fe:12:41
+   │
+12 │ trait LoopMissingOuter<const N: usize = { count_missing_outer<u8>() }> {}
+   │                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsupported in const evaluation
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_wf_cycles_errors.fe:24:24
+   │
+20 │ const fn count_pick<X: MissingOuterPick<App<trait LoopPick, u8>>>() -> usize {
+   │                        ----------------------------------------- required by this bound on `count_pick`
+   ·
+24 │     const VAL: usize = count_pick<u8>()
+   │                        ^^^^^^^^^^^^^^ `u8` doesn't implement `MissingOuterPick<Req<u8: LoopPick>>`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_wf_cycles_errors.fe:36:37
+   │
+36 │ const fn count_unsat_req<X: OkOuter<App<trait LoopUnsatReq, u8>>>() -> usize {
+   │                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `u8` doesn't implement `Need<1>`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_wf_cycles_errors.fe:43:20
+   │
+43 │ type UseUnsatReq = App<trait LoopUnsatReq, u8>
+   │                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^ `u8` doesn't implement `Need<1>`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_wf_cycles_errors.fe:52:13
+   │
+52 │     let _y: App<trait LoopHelpUnsat, u8> = Req {}
+   │             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │             │
+   │             `u8` doesn't implement `HelpUnsat`
+   │             trait bound `u8: Need<1>` is not satisfied
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_wf_cycles_errors.fe:59:25
+   │
+59 │ type UseHelpUnsat = Box<App<trait LoopHelpUnsat, u8>>
+   │                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │                         │
+   │                         `u8` doesn't implement `HelpUnsat`
+   │                         trait bound `u8: Need<1>` is not satisfied

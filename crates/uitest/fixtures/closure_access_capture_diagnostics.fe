@@ -1,0 +1,74 @@
+struct Shift {
+    by: u32,
+}
+
+impl Fn(u32) -> _ for Shift {
+    uses E = ()
+    type Out = u32
+    fn call(self, _ x: u32) -> u32 uses E {
+        x + self.by
+    }
+}
+
+trait Driver {
+    shape Step
+
+    fn at(mut? self) -> Self::Step
+}
+
+fn apply<F: Fn(u32) -> u32>(_ f: F) -> u32 uses F::E {
+    f(41)
+}
+
+// View-mode non-Copy callable parameter wrapped in a closure.
+fn through<F: Fn(u32) -> u32>(_ rest: F) -> u32 uses F::E {
+    apply(|x: u32| rest(x))
+}
+
+// Explicit `ref` callable parameter wrapped in a closure.
+fn through_ref<F: Fn(u32) -> u32>(_ rest: ref F) -> u32 uses F::E {
+    apply(|x: u32| rest(x))
+}
+
+fn call_wrapped() -> u32 {
+    through(Shift { by: 1 }) + through_ref(|n: u32| n + 1)
+}
+
+fn view_shift(_ o: Option<Shift>) -> u32 {
+    match o {
+        Option::Some(ref s) => s.by
+        Option::None => 0
+    }
+}
+
+// Access type inferred only after the closure captures it.
+fn deferred_access_capture() -> u32 {
+    var o = Option::None
+    let r = ref o
+    let f = |x: u32| view_shift(r) + x
+    o = Option::Some(Shift { by: 5 })
+    f(1)
+}
+
+// Opaque shape capture must diagnose without cascading semantic errors.
+fn pass_opaque<D: Driver>(_ s: D::Step<ref>) {}
+
+fn capture_opaque<D: Driver>(_ s: D::Step<ref>) {
+    let f = || pass_opaque<D>(s)
+    f()
+}
+
+// Real move conflict outside a rejected closure capture is still reported.
+fn consume_shift(_ s: own Shift) -> u32 {
+    s.by
+}
+
+fn real_move_conflict(_ s: Shift) -> u32 {
+    consume_shift(s)
+}
+
+// Valid closure control passes cleanly.
+fn valid_closure() -> u32 {
+    let k: u32 = 2
+    apply(|x: u32| x + k)
+}

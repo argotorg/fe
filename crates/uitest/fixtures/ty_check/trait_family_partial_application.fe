@@ -1,0 +1,25 @@
+// A family completed through a higher-kinded parameter is checked for the
+// arguments already given, as the same constructor is: `NoBar` does not
+// implement `Bar`.
+trait Bar {}
+trait Bad2<A: Bar, B> {}
+trait Bad1<A: Bar> {
+    type Item
+}
+struct HasBar {}
+impl Bar for HasBar {}
+struct NoBar {}
+struct Fam<P: * -> Constraint> {}
+struct Hold2<P: * -> * -> Constraint> {}
+
+fn hide<P: * -> * -> * -> Constraint, A, B>(_ x: Fam<P<A, B>>) -> Hold2<P<NoBar>> {
+    Hold2 {}
+}
+
+fn bypass(x: Fam<trait Bad2<HasBar, u8>>) {
+    let _h = hide(x)
+}
+
+fn bypass_with_binding(x: Fam<trait Bad1<HasBar, Item = u8>>) {
+    let _h = hide(x)
+}

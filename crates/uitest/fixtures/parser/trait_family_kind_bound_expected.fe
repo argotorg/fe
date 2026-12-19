@@ -1,0 +1,2 @@
+struct S<G: * -> > {}
+struct T<G: Constraint -> > {}

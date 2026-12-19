@@ -47,6 +47,7 @@ pub mod msg_selector;
 pub mod decision_tree;
 pub mod diagnostics;
 pub mod drop_glue;
+pub(crate) mod family_fault;
 pub mod fold;
 pub(crate) mod generic_defaults;
 
@@ -1202,7 +1203,7 @@ impl ModuleAnalysisPass for TypeAliasAnalysisPass {
             }
 
             let ta = lower_type_alias(db, alias);
-            let ty = ta.alias_to.skip_binder();
+            let ty = ta.alias_to(db).instantiate_identity();
             if let TyData::Invalid(InvalidCause::AliasCycle(cycle)) = ty.data(db) {
                 if let Some(diag) = ty.emit_diag(db, alias.span().ty().into()) {
                     diags.push(diag.to_voucher());

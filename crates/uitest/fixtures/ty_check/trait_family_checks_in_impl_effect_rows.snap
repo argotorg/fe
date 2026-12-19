@@ -1,0 +1,36 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_checks_in_impl_effect_rows.fe
+---
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_impl_effect_rows.fe:19:30
+   │
+ 4 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+19 │         a: Fam<trait hidden::Secret>,
+   │                              ^^^^^^ `Secret` is not visible
+
+error[2-0003]: `Secret` is not visible
+   ┌─ trait_family_checks_in_impl_effect_rows.fe:22:33
+   │
+ 4 │     trait Secret {}
+   │           ------ `Secret` is defined here
+   ·
+22 │         d: Derive<trait hidden::Secret>,
+   │                                 ^^^^^^ `Secret` is not visible
+
+error[3-0086]: `Item` is bound more than once
+   ┌─ trait_family_checks_in_impl_effect_rows.fe:21:41
+   │
+21 │         c: Fam<trait HasItem<Item = u8, Item = u16>>,
+   │                              ----       ^^^^ `Item` is bound again here
+   │                              │
+   │                              `Item` is first bound here
+
+error[3-0097]: `HasItem` has no associated type `NoSuch`
+   ┌─ trait_family_checks_in_impl_effect_rows.fe:20:30
+   │
+20 │         b: Fam<trait HasItem<NoSuch = u8>>,
+   │                              ^^^^^^ `NoSuch` is not declared by `HasItem`

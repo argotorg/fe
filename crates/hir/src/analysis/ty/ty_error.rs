@@ -1,20 +1,24 @@
 use crate::{
     hir_def::{
-        GenericArg, GenericArgListId, IdentId, ItemKind, PathId, PathKind, TraitRefId, TypeId,
-        TypeKind, TypeMode, scope_graph::ScopeId,
+        AssocTypeGenericArg, GenericArg, GenericArgListId, IdentId, ItemKind, Partial, PathId,
+        PathKind, Trait, TraitRefId, TypeId, TypeKind, TypeMode, scope_graph::ScopeId,
     },
     span::{
         params::{LazyGenericArgListSpan, LazyGenericArgSpan},
         path::LazyPathSpan,
         types::LazyTySpan,
     },
-    visitor::{Visitor, VisitorCtxt, prelude::DynLazySpan, walk_generic_arg, walk_type},
+    visitor::{
+        Visitor, VisitorCtxt, prelude::DynLazySpan, walk_body, walk_generic_arg, walk_path,
+        walk_type,
+    },
 };
 
 use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{
-        ExpectedPathKind, NameResKind, PathRes, PathResErrorKind, diagnostics::PathResDiag,
+        ExpectedPathKind, FamilyTraitHead, FamilyTraitHeadResolution, NameResKind, PathRes,
+        PathResError, PathResErrorKind, diagnostics::PathResDiag, resolve_family_trait_head,
         resolve_path_with_minter, resolve_path_with_observer_and_minter,
         resolve_trait_path_definition, resolve_trait_path_with_observer_and_minter,
         resolve_type_path_definition, segment_visibility_error, trait_arg_path_diag,
@@ -24,12 +28,20 @@ use crate::analysis::{
 
 use super::{
     const_ty::{ConstBodyLowering, ConstTyData, LoweringContext, ty_is_fully_ground},
-    diagnostics::{ImplDiag, TyDiagCollection, TyLowerDiag},
+    diagnostics::{ImplDiag, RevealedBy, TyDiagCollection, TyLowerDiag},
+    family_fault::{
+        FamilyFault, FaultSite, family_faults, first_invalid_const_param,
+        first_non_plain_const_param, refused_family_params,
+    },
+    generic_defaults::tuple_as_shape,
     normalize::normalize_ty,
-    shape::{check_param_product, check_shape_value, lower_shape_list, lower_shape_value},
+    shape::{
+        check_param_product, check_shape_value, lower_shape_list, lower_shape_value, mentions_mode,
+    },
+    trait_lower::TraitArgError,
     trait_resolution::PredicateListId,
     ty_def::{InvalidCause, Kind, ShapeMode, TyData, TyId},
-    ty_lower::{lower_hir_ty_in_mode, lower_kind_in_bounds},
+    ty_lower::{lower_hir_ty_in_mode, lower_kind_in_bounds, lower_opt_const_body, lower_type_arg},
 };
 use crate::core::semantic::mut_grant;
 use crate::visitor::prelude::LazyTraitRefSpan;
@@ -76,6 +88,61 @@ pub(crate) fn trait_ref_arg_diags<'db>(
     })
 }
 
+fn invisible_segment_diag<'db>(
+    db: &'db dyn HirAnalysisDb,
+    invisible: Option<(PathId<'db>, Option<DynLazySpan<'db>>)>,
+    path_span: &LazyPathSpan<'db>,
+) -> Option<TyDiagCollection<'db>> {
+    let (p, deriv_span) = invisible?;
+    let ident = p.ident(db).to_opt()?;
+    let span = path_span.clone().segment(p.segment_index(db)).ident();
+    Some(PathResDiag::Invisible(span.into(), ident, deriv_span).into())
+}
+
+fn expected_trait_diag<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    trait_ref_span: &LazyTraitRefSpan<'db>,
+    res: &PathRes<'db>,
+) -> TyDiagCollection<'db> {
+    if let Some(ident) = path.ident(db).to_opt() {
+        let seg_span = trait_ref_span.clone().name();
+        PathResDiag::ExpectedTrait(seg_span.into(), ident, res.kind_name()).into()
+    } else {
+        let ident = IdentId::new(db, path.pretty_print(db));
+        PathResDiag::ExpectedTrait(trait_ref_span.clone().path().into(), ident, res.kind_name())
+            .into()
+    }
+}
+
+fn duplicate_assoc_binding_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    path_span: LazyPathSpan<'db>,
+) -> Vec<TyDiagCollection<'db>> {
+    let mut bound: Vec<(_, LazyGenericArgSpan<'db>)> = Vec::new();
+    let mut duplicates = Vec::new();
+    for (arg, span) in path_generic_args(db, path, path_span) {
+        if let GenericArg::AssocType(binding) = arg
+            && let Some(name) = binding.name.to_opt()
+        {
+            match bound.iter().find(|(key, _)| *key == (name, binding.mode)) {
+                Some((_, first)) => duplicates.push(
+                    TyLowerDiag::DuplicateAssocBinding {
+                        span: span.into_assoc_type_arg().name().into(),
+                        first: first.clone().into_assoc_type_arg().name().into(),
+                        name,
+                        mode: binding.mode,
+                    }
+                    .into(),
+                ),
+                None => bound.push(((name, binding.mode), span)),
+            }
+        }
+    }
+    duplicates
+}
+
 /// `2-0003` for the first segment of a trait path that is not visible from
 /// `scope`. Trait-ref lowering resolves the path without a visibility check,
 /// so every place that names a trait (an `impl` header, a bound, a
@@ -102,10 +169,7 @@ fn trait_path_visibility_diag<'db>(
         },
         &LoweringContext::new(),
     );
-    let (p, deriv_span) = invisible.filter(|_| resolved.is_ok())?;
-    let ident = p.ident(db).to_opt()?;
-    let span = path_span.segment(p.segment_index(db)).ident();
-    Some(PathResDiag::Invisible(span.into(), ident, deriv_span).into())
+    invisible_segment_diag(db, invisible.filter(|_| resolved.is_ok()), &path_span)
 }
 
 /// Diagnostics for the types `path`'s last segment writes as generic
@@ -122,26 +186,7 @@ pub(crate) fn path_arg_diags<'db>(
     lowering_cx: &LoweringContext<'db>,
 ) -> Vec<TyDiagCollection<'db>> {
     // A bound fixes each associated item, at each mode, once.
-    let mut bound: Vec<(_, LazyGenericArgSpan<'db>)> = Vec::new();
-    let mut duplicates = Vec::new();
-    for (arg, span) in path_generic_args(db, path, path_span.clone()) {
-        if let GenericArg::AssocType(binding) = arg
-            && let Some(name) = binding.name.to_opt()
-        {
-            match bound.iter().find(|(key, _)| *key == (name, binding.mode)) {
-                Some((_, first)) => duplicates.push(
-                    TyLowerDiag::DuplicateAssocBinding {
-                        span: span.into_assoc_type_arg().name().into(),
-                        first: first.clone().into_assoc_type_arg().name().into(),
-                        name,
-                        mode: binding.mode,
-                    }
-                    .into(),
-                ),
-                None => bound.push(((name, binding.mode), span)),
-            }
-        }
-    }
+    let duplicates = duplicate_assoc_binding_diags(db, path, path_span.clone());
     path_generic_args(db, path, path_span.clone())
         .enumerate()
         .flat_map(|(idx, (arg, span))| {
@@ -165,6 +210,7 @@ pub(crate) fn path_arg_diags<'db>(
                         diags: Vec::new(),
                         effect_key: None,
                         needs_unresolved_effect: false,
+                        walking_untyped_const: false,
                     };
                     checker.visit_generic_arg(&mut VisitorCtxt::new(db, scope, span), arg);
                     checker.diags
@@ -311,6 +357,7 @@ pub(crate) fn check_written_path<'db>(
             _ => Some(mode),
         },
         needs_unresolved_effect: false,
+        walking_untyped_const: false,
     };
     match mode {
         WrittenPath::Arguments { call } => {
@@ -339,6 +386,7 @@ pub(crate) fn generic_arg_list_diags<'db>(
         diags: Vec::new(),
         effect_key: None,
         needs_unresolved_effect: false,
+        walking_untyped_const: false,
     };
     for (idx, arg) in args.data(db).iter().enumerate() {
         if !matches!(arg, GenericArg::Infer) {
@@ -346,6 +394,31 @@ pub(crate) fn generic_arg_list_diags<'db>(
         }
     }
     checker.diags
+}
+
+/// The paths through tuple elements to every `mut?` part of a shape argument.
+pub(crate) fn maybe_mut_part_positions<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TypeId<'db>,
+) -> Vec<Vec<usize>> {
+    match ty.data(db) {
+        TypeKind::Mode(TypeMode::MaybeMut, _) => vec![Vec::new()],
+        TypeKind::Tuple(elems) => elems
+            .data(db)
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, elem)| Some((elem.to_opt()?, idx)))
+            .flat_map(|(elem, idx)| {
+                maybe_mut_part_positions(db, elem)
+                    .into_iter()
+                    .map(move |mut part| {
+                        part.insert(0, idx);
+                        part
+                    })
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The parts of a shape argument written `mut?`, at any depth: a shape's
@@ -422,6 +495,7 @@ pub(crate) fn check_written_ty_with_cx<'db>(
         diags: Vec::new(),
         effect_key: None,
         needs_unresolved_effect: false,
+        walking_untyped_const: false,
     };
     checker.visit_ty(&mut VisitorCtxt::new(db, scope, span), hir_ty);
     checker.diags
@@ -434,9 +508,92 @@ struct WrittenTyChecker<'a, 'db> {
     diags: Vec<TyDiagCollection<'db>>,
     effect_key: Option<WrittenPath>,
     needs_unresolved_effect: bool,
+    walking_untyped_const: bool,
 }
 
 impl<'db> WrittenTyChecker<'_, 'db> {
+    fn visit_written_type(
+        &mut self,
+        ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+        hir_ty: TypeId<'db>,
+    ) {
+        #[cfg(test)]
+        WRITTEN_TY_VISITS.with(|count| count.set(count.get() + 1));
+
+        if let TypeKind::TraitFamily(reference) = hir_ty.data(self.db) {
+            self.visit_trait_family(ctxt, *reference);
+            return;
+        }
+
+        let ty = lower_hir_ty_in_mode(
+            self.db,
+            hir_ty,
+            ctxt.scope(),
+            self.assumptions,
+            self.lowering_cx.const_bodies(),
+        );
+
+        // This will report errors with nested types that are fundamental to the nested type,
+        // but will not catch cases where the nested type is fine on its own, but incompatible
+        // with the current type we're visiting. An invalid nested type makes the current type
+        // invalid too, so it's only reported here if no nested type reported an error; the
+        // downside of this is that the diag's span will be too wide (it'll be the span of the
+        // current type, not the nested type).
+        let errors_before = self.diags.len();
+        // If the semantic type is a const type, don't traverse the underlying HIR type
+        // structure as a normal type. Const expressions inside types are validated via
+        // const-ty lowering/evaluation, and walking their HIR representation as a type
+        // produces spurious "expected type" diagnostics for paths like `SALT`.
+        if !ty.is_const_ty(self.db) {
+            walk_type(self, ctxt, hir_ty);
+        }
+        if has_non_visibility_written_ty_error(&self.diags[errors_before..]) {
+            return;
+        }
+
+        let span: DynLazySpan<'db> = ctxt.span().unwrap().into();
+        match ty.data(self.db) {
+            TyData::TyApp(base, _) if matches!(base.data(self.db), TyData::Invalid(..)) => {
+                let TyData::Invalid(cause) = base.data(self.db) else {
+                    unreachable!()
+                };
+                self.push_opt_diag(diag_from_invalid_cause(span.clone(), cause));
+            }
+            TyData::Invalid(cause) => {
+                self.push_opt_diag(diag_from_invalid_cause(span.clone(), cause))
+            }
+            _ => {
+                // The span of a diag found here will cover the current type, not the nested
+                // type. For example:
+                //   Foo<true>
+                //   ^^^^^^^^^ expected `u32`, but `bool` is given
+                // (ideally this would only underline `true`).
+                //
+                // We could match other TyId structures manually to refine the spans
+                // for common error cases.
+                if ty.has_invalid(self.db) {
+                    self.push_opt_diag(emit_invalid_ty_error(self.db, ty, span.clone()))
+                }
+            }
+        }
+
+        // A type is checked further only when nothing inside it failed beyond visibility.
+        if ty.has_invalid(self.db)
+            || has_non_visibility_written_ty_error(&self.diags[errors_before..])
+        {
+            return;
+        }
+        if ty.has_projection(self.db)
+            && first_invalid_ty_cause(
+                self.db,
+                normalize_ty(self.db, ty, ctxt.scope(), self.assumptions),
+            ) == Some(InvalidCause::TypeNormalizationLimit)
+        {
+            self.diags
+                .push(TyLowerDiag::TypeNormalizationLimit(span).into());
+        }
+    }
+
     fn push_opt_diag(&mut self, diag: Option<TyDiagCollection<'db>>) {
         if let Some(diag) = diag {
             self.diags.push(diag)
@@ -454,9 +611,20 @@ impl<'db> WrittenTyChecker<'_, 'db> {
         scope: ScopeId<'db>,
         call: bool,
     ) -> bool {
+        self.visit_path_args_in(path, path_span, scope, call, false)
+    }
+
+    fn visit_path_args_in(
+        &mut self,
+        path: PathId<'db>,
+        path_span: LazyPathSpan<'db>,
+        scope: ScopeId<'db>,
+        call: bool,
+        family_ancestor: bool,
+    ) -> bool {
         let db = self.db;
         if let Some(parent) = path.parent(db) {
-            self.visit_path_args(parent, path_span.clone(), scope, false);
+            self.visit_path_args_in(parent, path_span.clone(), scope, false, family_ancestor);
         }
         let before = self.diags.len();
         if path.generic_args(db).is_given(db)
@@ -485,12 +653,580 @@ impl<'db> WrittenTyChecker<'_, 'db> {
             );
         }
         for (arg, span) in path_generic_args(db, path, path_span) {
-            if !(call && matches!(arg, GenericArg::Infer)) {
+            if family_ancestor && matches!(arg, GenericArg::AssocType(_)) {
+                walk_generic_arg(self, &mut VisitorCtxt::new(db, scope, span), arg);
+            } else if !(call && matches!(arg, GenericArg::Infer)) {
                 self.visit_generic_arg(&mut VisitorCtxt::new(db, scope, span), arg);
             }
         }
         self.diags.len() != before
     }
+
+    /// Checks a written trait family `trait Path<..>` in a single pass.
+    ///
+    /// Head resolution, visibility, structural family faults, ancestor path
+    /// arguments, and final-segment slots and bindings each run unconditionally,
+    /// reusing the ordinary path, shape, and argument checkers.
+    #[inline(never)]
+    fn visit_trait_family(
+        &mut self,
+        ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+        reference: Partial<TraitRefId<'db>>,
+    ) {
+        let db = self.db;
+        let Some(path) = reference.to_opt().and_then(|r| r.path(db).to_opt()) else {
+            return;
+        };
+        let scope = ctxt.scope();
+        let ty_span = ctxt.span().unwrap();
+        let trait_ref_span = ty_span.clone().into_trait_family_type().trait_ref();
+        let path_span = trait_ref_span.clone().path();
+
+        let FamilyTraitHeadResolution {
+            head,
+            invisible,
+            applications,
+            blocked_member,
+        } = resolve_family_trait_head(db, path, scope, self.assumptions, self.lowering_cx);
+
+        self.push_opt_diag(invisible_segment_diag(db, invisible, &path_span));
+        for fault in applications {
+            let segment = path_span.clone().segment(fault.segment.segment_index(db));
+            let span: DynLazySpan<'db> = match fault.argument {
+                Some(index) => segment.generic_args().arg(index).into(),
+                None if fault.segment.generic_args(db).is_given(db) => {
+                    segment.generic_args().into()
+                }
+                None => segment.ident().into(),
+            };
+            self.push_opt_diag(diag_from_invalid_cause(span, &fault.cause));
+        }
+
+        let resolved_trait = match head {
+            Ok(FamilyTraitHead::Trait(trait_)) => {
+                let faults = family_faults(db, trait_, path, |_, ty| {
+                    Some(lower_shape_value(
+                        db,
+                        ty,
+                        scope,
+                        self.assumptions,
+                        self.lowering_cx,
+                    ))
+                });
+                for fault in faults {
+                    self.diags.push(fault.diag(|site| {
+                        family_fault_span(db, path, &ty_span, path_span.clone(), site)
+                    }));
+                }
+                Some(trait_)
+            }
+            Ok(FamilyTraitHead::NonTrait(res)) => {
+                self.diags
+                    .push(expected_trait_diag(db, path, &trait_ref_span, &res));
+                None
+            }
+            Err(err) => {
+                if !blocked_member {
+                    self.push_family_path_error(
+                        err,
+                        path,
+                        path_span.clone(),
+                        ExpectedPathKind::Trait,
+                    );
+                }
+                None
+            }
+        };
+
+        if let Some(parent) = path.parent(db) {
+            self.visit_path_args_in(parent, path_span.clone(), scope, false, true);
+        }
+
+        if let Some(trait_) = resolved_trait {
+            let params = (first_non_plain_const_param(db, trait_).is_none()
+                && first_invalid_const_param(db, trait_).is_none())
+            .then(|| trait_.original_params(db));
+            let refused = params.is_none().then(|| {
+                refused_family_params(db, trait_, path, scope, self.assumptions, self.lowering_cx)
+            });
+            let mut slot_idx = 0usize;
+            for (arg, arg_span) in path_generic_args(db, path, path_span) {
+                match arg {
+                    GenericArg::Infer | GenericArg::Mode(_) => slot_idx += 1,
+                    GenericArg::Type(_) | GenericArg::Const(_) => {
+                        let param = match params {
+                            Some(params) => params
+                                .get(slot_idx)
+                                .map(|&formal| (formal, formal.const_ty_ty(db))),
+                            None => refused
+                                .as_ref()
+                                .and_then(|params| params.get(slot_idx))
+                                .and_then(Option::as_ref)
+                                .map(|param| (param.formal, param.expected)),
+                        };
+                        slot_idx += 1;
+                        if matches!(arg, GenericArg::Const(_))
+                            && param.is_none_or(|(formal, expected)| {
+                                formal.is_const_ty(db) && expected.is_none()
+                            })
+                        {
+                            self.visit_untyped_const_arg(arg, arg_span, scope);
+                        } else {
+                            self.check_family_slot_arg(arg, arg_span, scope, param);
+                        }
+                    }
+                    GenericArg::AssocType(binding) => {
+                        self.check_family_assoc_binding(
+                            binding,
+                            arg_span,
+                            scope,
+                            Some(trait_),
+                            false,
+                        );
+                    }
+                }
+            }
+        } else {
+            let lexical_trait = resolve_trait_path_definition(db, path, scope);
+            self.diags
+                .extend(duplicate_assoc_binding_diags(db, path, path_span.clone()));
+            for (arg, arg_span) in path_generic_args(db, path, path_span) {
+                match arg {
+                    GenericArg::Type(_) => {
+                        self.visit_generic_arg(&mut VisitorCtxt::new(db, scope, arg_span), arg);
+                    }
+                    GenericArg::AssocType(binding) => {
+                        self.check_family_assoc_binding(
+                            binding,
+                            arg_span,
+                            scope,
+                            lexical_trait,
+                            true,
+                        );
+                    }
+                    GenericArg::Const(_) => self.visit_untyped_const_arg(arg, arg_span, scope),
+                    GenericArg::Mode(_) => self
+                        .diags
+                        .push(TyLowerDiag::ModeArgNotShape(arg_span.into()).into()),
+                    GenericArg::Infer => self
+                        .diags
+                        .push(TyLowerDiag::InferArgOutsideCall(arg_span.into()).into()),
+                }
+            }
+        }
+    }
+
+    fn push_family_path_error(
+        &mut self,
+        err: PathResError<'db>,
+        path: PathId<'db>,
+        path_span: LazyPathSpan<'db>,
+        expected: ExpectedPathKind,
+    ) {
+        let db = self.db;
+        match &err.kind {
+            // Ancestor segment argument, binding, and qualified-type errors are
+            // reported by `visit_path_args(parent)` at their exact inner spans.
+            PathResErrorKind::AssocArgKindMismatch { .. }
+            | PathResErrorKind::TraitGenericArgType { .. }
+            | PathResErrorKind::QualifiedTypeType(_)
+            | PathResErrorKind::QualifiedTypeTrait(_)
+                if err.failed_at != path => {}
+            _ => {
+                self.push_opt_diag(err.into_diag(db, path, path_span, expected));
+            }
+        }
+    }
+
+    fn visit_untyped_const_arg(
+        &mut self,
+        arg: &GenericArg<'db>,
+        span: LazyGenericArgSpan<'db>,
+        scope: ScopeId<'db>,
+    ) {
+        let outer = std::mem::replace(&mut self.walking_untyped_const, true);
+        walk_generic_arg(self, &mut VisitorCtxt::new(self.db, scope, span), arg);
+        self.walking_untyped_const = outer;
+    }
+
+    fn check_family_slot_arg(
+        &mut self,
+        arg: &GenericArg<'db>,
+        arg_span: LazyGenericArgSpan<'db>,
+        scope: ScopeId<'db>,
+        param: Option<(TyId<'db>, Option<TyId<'db>>)>,
+    ) {
+        let db = self.db;
+        let arg_ty = match arg {
+            GenericArg::Type(type_arg) => {
+                let Some(hir_ty) = type_arg.ty.to_opt() else {
+                    return;
+                };
+                if let Some(shape_ty) =
+                    lower_shape_list(db, hir_ty, scope, self.assumptions, self.lowering_cx)
+                {
+                    // `family_faults` already reported any `mut?` parts.
+                    let ty_span = arg_span.clone().into_type_arg().ty();
+                    self.diags.extend(check_param_product(
+                        db,
+                        hir_ty,
+                        scope,
+                        ty_span,
+                        self.assumptions,
+                        self.lowering_cx,
+                    ));
+                    shape_ty
+                } else {
+                    self.visit_generic_arg(&mut VisitorCtxt::new(db, scope, arg_span.clone()), arg);
+                    lower_type_arg(db, type_arg.ty, scope, self.assumptions, self.lowering_cx)
+                }
+            }
+            GenericArg::Const(const_arg) => TyId::const_ty(
+                db,
+                lower_opt_const_body(
+                    db,
+                    const_arg.value,
+                    scope,
+                    self.assumptions,
+                    self.lowering_cx,
+                ),
+            ),
+            _ => return,
+        };
+
+        let Some((formal, expected)) = param else {
+            return;
+        };
+
+        if formal.is_const_ty(db) {
+            let Some(const_ty) = expected else { return };
+            if !(const_ty.is_integral(db)
+                || const_ty.is_bool(db)
+                || const_ty.is_unit_variant_only_enum(db))
+            {
+                return;
+            }
+            if arg_ty.is_const_ty(db) {
+                if let Err(cause) = arg_ty.check_const_arg(db, Some(const_ty)) {
+                    self.push_opt_diag(diag_from_invalid_cause(arg_span.into(), &cause));
+                }
+            } else if !matches!(arg_ty.data(db), TyData::Invalid(_)) {
+                self.diags.push(
+                    TyLowerDiag::ConstTyExpected {
+                        span: arg_span.into(),
+                        expected: const_ty,
+                    }
+                    .into(),
+                );
+            }
+            return;
+        }
+
+        if arg_ty.is_const_ty(db) {
+            self.diags.push(
+                TyLowerDiag::NormalTypeExpected {
+                    span: arg_span.into(),
+                    given: arg_ty,
+                }
+                .into(),
+            );
+            return;
+        }
+
+        let expected = formal.kind(db).clone();
+        let shaped = tuple_as_shape(db, &expected, arg_ty);
+        if !expected.does_match(shaped.kind(db)) {
+            self.diags.push(
+                TyLowerDiag::InvalidTypeArgKind {
+                    span: arg_span.into(),
+                    expected: Some(expected),
+                    given: shaped,
+                }
+                .into(),
+            );
+        }
+    }
+
+    fn check_family_assoc_binding(
+        &mut self,
+        binding: &AssocTypeGenericArg<'db>,
+        arg_span: LazyGenericArgSpan<'db>,
+        scope: ScopeId<'db>,
+        trait_: Option<Trait<'db>>,
+        report_binding_faults: bool,
+    ) {
+        let db = self.db;
+        let Some(ty) = binding.ty.to_opt() else {
+            return;
+        };
+        let assoc_span = arg_span.into_assoc_type_arg();
+        let rhs_span = assoc_span.clone().ty();
+        let decl = trait_.and_then(|t| binding.name.to_opt().and_then(|n| t.assoc_ty(db, n)));
+        match (decl, binding.mode) {
+            (Some(decl), Some(mode)) if decl.is_shape() => {
+                if report_binding_faults {
+                    self.diags.extend(maybe_mut_parts(db, ty, rhs_span.clone()));
+                }
+                self.diags.extend(check_shape_value(
+                    db,
+                    ty,
+                    scope,
+                    rhs_span.clone(),
+                    self.assumptions,
+                    self.lowering_cx,
+                ));
+                if report_binding_faults && mode != TypeMode::Mut {
+                    let lowered =
+                        lower_shape_value(db, ty, scope, self.assumptions, self.lowering_cx);
+                    let value = lowered.at_shape_mode(db, ShapeMode::Ref).as_shape_part(db);
+                    self.diags
+                        .extend(binding.name.to_opt().zip(mut_grant(db, &value)).map(
+                            |(name, param)| {
+                                ImplDiag::ShapeGrantsMut {
+                                    primary: rhs_span.clone().into(),
+                                    name,
+                                    param,
+                                    bound: true,
+                                }
+                                .into()
+                            },
+                        ));
+                }
+            }
+            (Some(decl), None) if decl.is_shape() => {
+                if report_binding_faults {
+                    self.diags
+                        .push(TyLowerDiag::ShapeWithoutMode(assoc_span.name().into()).into());
+                }
+                self.check_family_binding_rhs(ty, None, rhs_span, scope);
+            }
+            (Some(_), Some(_)) => {
+                if report_binding_faults {
+                    self.diags.push(
+                        TyLowerDiag::ModeArgNotShape(assoc_span.generic_args().into()).into(),
+                    );
+                }
+                self.check_family_binding_rhs(ty, None, rhs_span, scope);
+            }
+            (Some(decl), None) => {
+                let expected = lower_kind_in_bounds(&decl.bounds).unwrap_or(Kind::Star);
+                self.check_family_binding_rhs(ty, Some(expected), rhs_span, scope);
+            }
+            (None, _) => {
+                self.check_family_binding_rhs(ty, None, rhs_span, scope);
+            }
+        }
+    }
+
+    fn check_family_binding_rhs(
+        &mut self,
+        ty: TypeId<'db>,
+        expected: Option<Kind<'db>>,
+        span: LazyTySpan<'db>,
+        scope: ScopeId<'db>,
+    ) {
+        let db = self.db;
+        if expected.is_none() && mentions_mode(db, ty) {
+            self.diags.extend(check_shape_value(
+                db,
+                ty,
+                scope,
+                span,
+                self.assumptions,
+                self.lowering_cx,
+            ));
+            return;
+        }
+        self.visit_ty(&mut VisitorCtxt::new(db, scope, span.clone()), ty);
+        let given = lower_hir_ty_in_mode(
+            db,
+            ty,
+            scope,
+            self.assumptions,
+            self.lowering_cx.const_bodies(),
+        );
+        if given.is_const_ty(db) {
+            self.check_const_in_type_slot(ty, given, expected, span, scope);
+        } else if let Some(expected) = expected
+            && !expected.does_match(given.kind(db))
+        {
+            self.diags.push(
+                TyLowerDiag::InvalidTypeArgKind {
+                    span: span.into(),
+                    expected: Some(expected),
+                    given,
+                }
+                .into(),
+            );
+        }
+    }
+
+    fn check_const_in_type_slot(
+        &mut self,
+        hir_ty: TypeId<'db>,
+        given: TyId<'db>,
+        expected: Option<Kind<'db>>,
+        span: LazyTySpan<'db>,
+        scope: ScopeId<'db>,
+    ) {
+        if let TypeKind::Path(Partial::Present(path)) = hir_ty.data(self.db) {
+            let path_span = span.clone().into_path_type().path();
+            if !self.visit_type_path(*path, path_span, scope) {
+                return;
+            }
+        }
+        if matches!(
+            given.data(self.db),
+            TyData::ConstTy(c) if matches!(c.data(self.db), ConstTyData::Invalid(_))
+        ) {
+            return;
+        }
+        let diag = match expected {
+            Some(expected) if !expected.does_match(given.kind(self.db)) => {
+                TyLowerDiag::InvalidTypeArgKind {
+                    span: span.into(),
+                    expected: Some(expected),
+                    given,
+                }
+                .into()
+            }
+            _ => TyLowerDiag::NormalTypeExpected {
+                span: span.into(),
+                given,
+            }
+            .into(),
+        };
+        self.diags.push(diag);
+    }
+
+    /// Visits `path` as a type path, returning `true` when it resolved to a
+    /// type or type alias (including a const generic parameter or const alias).
+    fn visit_type_path(
+        &mut self,
+        path: PathId<'db>,
+        path_span: LazyPathSpan<'db>,
+        scope: ScopeId<'db>,
+    ) -> bool {
+        // Only the root of an effect key can name a trait.
+        let key_mode = self.effect_key.take();
+        let effect_key = key_mode.is_some();
+        let unresolved_key = matches!(key_mode, Some(WrittenPath::UnresolvedEffectKey));
+        let mut invisible = None;
+        let mut check_visibility =
+            |path: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
+                if invisible.is_none() {
+                    invisible =
+                        segment_visibility_error(self.db, path, reso, assoc_trait_nameable, scope);
+                }
+            };
+
+        let resolved = resolve_path_with_observer_and_minter(
+            self.db,
+            path,
+            scope,
+            self.assumptions,
+            false,
+            &mut check_visibility,
+            self.lowering_cx,
+        );
+        let res = match resolved {
+            Ok(res) => res,
+
+            // Written arguments that could be why the path failed report their
+            // own errors, and what fails through them reports nothing more.
+            Err(err) => {
+                let before = self.diags.len();
+                let independent = err.is_independent_of_args(self.db);
+                let last_arg_error = (effect_key || !independent)
+                    && self.visit_path_args(path, path_span.clone(), scope, false);
+                if unresolved_key {
+                    match err.kind {
+                        PathResErrorKind::NotFound { .. } => {
+                            // The effect list historically substitutes a final
+                            // segment's argument diagnostic for an unknown key.
+                            // An earlier unknown name with no such diagnostic
+                            // still needs the unresolved-key error.
+                            self.needs_unresolved_effect = independent && !last_arg_error;
+                        }
+                        PathResErrorKind::TraitGenericArgType { .. }
+                        | PathResErrorKind::AssocArgKindMismatch { .. } => {}
+                        // The resolver's positional mismatches and the
+                        // written binding diagnostics concern separate checks.
+                        _ => {
+                            self.push_opt_diag(err.into_diag(
+                                self.db,
+                                path,
+                                path_span,
+                                ExpectedPathKind::Trait,
+                            ));
+                        }
+                    }
+                    return false;
+                }
+                if !effect_key
+                    && self.diags.len() == before
+                    && let Some(diag) =
+                        err.into_diag(self.db, path, path_span.clone(), ExpectedPathKind::Type)
+                {
+                    self.diags.push(diag);
+                }
+                return false;
+            }
+        };
+
+        let is_type_res = matches!(res, PathRes::Ty(_) | PathRes::TyAlias(..));
+        if !effect_key
+            && !is_type_res
+            && let Some(ident) = path.ident(self.db).to_opt()
+        {
+            let span = path_span.clone().segment(path.segment_index(self.db));
+            self.diags
+                .push(PathResDiag::ExpectedType(span.into(), ident, res.kind_name()).into());
+        }
+        self.push_opt_diag(invisible_segment_diag(self.db, invisible, &path_span));
+        let before_args = self.diags.len();
+        self.visit_path_args(path, path_span.clone(), scope, false);
+        if effect_key
+            && self.diags.len() == before_args
+            && let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = res
+            && ty.has_invalid(self.db)
+        {
+            self.push_opt_diag(emit_invalid_ty_error(self.db, ty, path_span.into()));
+        }
+        is_type_res
+    }
+}
+
+fn family_fault_span<'db>(
+    db: &'db dyn HirAnalysisDb,
+    path: PathId<'db>,
+    ty_span: &LazyTySpan<'db>,
+    path_span: LazyPathSpan<'db>,
+    site: FaultSite,
+) -> DynLazySpan<'db> {
+    let seg = path_span.segment(path.segment_index(db));
+    let arg_span = |arg: usize| seg.clone().generic_args().arg(arg);
+    match site {
+        FaultSite::Family => ty_span.clone().into(),
+        FaultSite::Trait => seg.ident().into(),
+        FaultSite::Arg(arg) => arg_span(arg).into(),
+        FaultSite::BindingName(arg) => arg_span(arg).into_assoc_type_arg().name().into(),
+        FaultSite::BindingMode(arg) => arg_span(arg).into_assoc_type_arg().generic_args().into(),
+        FaultSite::Ty { arg, part } => {
+            let base = match path.generic_args(db).data(db).get(arg) {
+                Some(GenericArg::AssocType(_)) => arg_span(arg).into_assoc_type_arg().ty(),
+                _ => arg_span(arg).into_type_arg().ty(),
+            };
+            tuple_part_span(base, &part).into()
+        }
+    }
+}
+
+fn tuple_part_span<'db>(mut span: LazyTySpan<'db>, part: &[usize]) -> LazyTySpan<'db> {
+    for &idx in part {
+        span = span.into_tuple_type().elem_ty(idx);
+    }
+    span
 }
 
 impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
@@ -627,16 +1363,9 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
                     );
                     match resolved {
                         Ok(_) => {
-                            if let Some((path, deriv_span)) = invisible
-                                && let Some(ident) = path.ident(self.db).to_opt()
-                            {
-                                let span = path_span
-                                    .clone()
-                                    .segment(path.segment_index(self.db))
-                                    .ident();
-                                let diag = PathResDiag::Invisible(span.into(), ident, deriv_span);
-                                self.diags.push(diag.into());
-                            }
+                            self.push_opt_diag(invisible_segment_diag(
+                                self.db, invisible, &path_span,
+                            ));
                         }
                         Err(err) => {
                             if let Some(diag) = err.into_diag(
@@ -663,184 +1392,29 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
 
     fn visit_body(
         &mut self,
-        _ctxt: &mut VisitorCtxt<'db, crate::core::span::item::LazyBodySpan<'db>>,
-        _body: crate::core::hir_def::Body<'db>,
+        ctxt: &mut VisitorCtxt<'db, crate::core::span::item::LazyBodySpan<'db>>,
+        body: crate::core::hir_def::Body<'db>,
     ) {
         // Skip traversing bodies when collecting type-lowering errors from type
         // positions. This avoids emitting name-resolution diagnostics for const
         // expressions that appear inside types (e.g., array lengths or const
         // generic arguments), which are handled by dedicated const-ty lowering.
+        if self.walking_untyped_const {
+            walk_body(self, ctxt, body);
+        }
     }
 
     fn visit_ty(&mut self, ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>, hir_ty: TypeId<'db>) {
-        let ty = lower_hir_ty_in_mode(
-            self.db,
-            hir_ty,
-            ctxt.scope(),
-            self.assumptions,
-            self.lowering_cx.const_bodies(),
-        );
-
-        // This will report errors with nested types that are fundamental to the nested type,
-        // but will not catch cases where the nested type is fine on its own, but incompatible
-        // with the current type we're visiting. An invalid nested type makes the current type
-        // invalid too, so it's only reported here if no nested type reported an error; the
-        // downside of this is that the diag's span will be too wide (it'll be the span of the
-        // current type, not the nested type).
-        let errors_before = self.diags.len();
-        // If the semantic type is a const type, don't traverse the underlying HIR type
-        // structure as a normal type. Const expressions inside types are validated via
-        // const-ty lowering/evaluation, and walking their HIR representation as a type
-        // produces spurious "expected type" diagnostics for paths like `SALT`.
-        if !ty.is_const_ty(self.db) {
-            walk_type(self, ctxt, hir_ty);
-        }
-        if has_non_visibility_written_ty_error(&self.diags[errors_before..]) {
-            return;
-        }
-
-        let span: DynLazySpan<'db> = ctxt.span().unwrap().into();
-        match ty.data(self.db) {
-            TyData::TyApp(base, _) if matches!(base.data(self.db), TyData::Invalid(..)) => {
-                let TyData::Invalid(cause) = base.data(self.db) else {
-                    unreachable!()
-                };
-                self.push_opt_diag(diag_from_invalid_cause(span.clone(), cause));
-            }
-            TyData::Invalid(cause) => {
-                self.push_opt_diag(diag_from_invalid_cause(span.clone(), cause))
-            }
-            _ => {
-                // The span of a diag found here will cover the current type, not the nested
-                // type. For example:
-                //   Foo<true>
-                //   ^^^^^^^^^ expected `u32`, but `bool` is given
-                // (ideally this would only underline `true`).
-                //
-                // We could match other TyId structures manually to refine the spans
-                // for common error cases.
-                if ty.has_invalid(self.db) {
-                    self.push_opt_diag(emit_invalid_ty_error(self.db, ty, span.clone()))
-                }
-            }
-        }
-
-        // A type is checked further only when nothing inside it failed beyond visibility.
-        if ty.has_invalid(self.db)
-            || has_non_visibility_written_ty_error(&self.diags[errors_before..])
-        {
-            return;
-        }
-        if ty.has_projection(self.db)
-            && first_invalid_ty_cause(
-                self.db,
-                normalize_ty(self.db, ty, ctxt.scope(), self.assumptions),
-            ) == Some(InvalidCause::TypeNormalizationLimit)
-        {
-            self.diags
-                .push(TyLowerDiag::TypeNormalizationLimit(span).into());
-        }
+        let in_const = std::mem::replace(&mut self.walking_untyped_const, false);
+        self.visit_written_type(ctxt, hir_ty);
+        self.walking_untyped_const = in_const;
     }
 
     fn visit_path(&mut self, ctxt: &mut VisitorCtxt<'db, LazyPathSpan<'db>>, path: PathId<'db>) {
-        // Only the key's root can name a trait. Its arguments are ordinary
-        // written types.
-        let key_mode = self.effect_key.take();
-        let effect_key = key_mode.is_some();
-        let unresolved_key = matches!(key_mode, Some(WrittenPath::UnresolvedEffectKey));
-        let scope = ctxt.scope();
-        let path_span = ctxt.span().unwrap();
-        let mut invisible = None;
-        let mut check_visibility = |path: PathId<'db>,
-                                    reso: &mut PathRes<'db>,
-                                    assoc_trait_nameable| {
-            if invisible.is_some() {
-                return;
-            }
-            invisible = segment_visibility_error(self.db, path, reso, assoc_trait_nameable, scope);
-        };
-
-        let resolved = resolve_path_with_observer_and_minter(
-            self.db,
-            path,
-            scope,
-            self.assumptions,
-            false,
-            &mut check_visibility,
-            self.lowering_cx,
-        );
-        let res = match resolved {
-            Ok(res) => res,
-
-            // Written arguments that could be why the path failed report their
-            // own errors, and what fails through them reports nothing more.
-            Err(err) => {
-                let before = self.diags.len();
-                let independent = err.is_independent_of_args(self.db);
-                let last_arg_error = (effect_key || !independent)
-                    && self.visit_path_args(path, path_span.clone(), scope, false);
-                if unresolved_key {
-                    match err.kind {
-                        PathResErrorKind::NotFound { .. } => {
-                            // The effect list historically substitutes a final
-                            // segment's argument diagnostic for an unknown key.
-                            // An earlier unknown name with no such diagnostic
-                            // still needs the unresolved-key error.
-                            self.needs_unresolved_effect = independent && !last_arg_error;
-                        }
-                        PathResErrorKind::TraitGenericArgType { .. }
-                        | PathResErrorKind::AssocArgKindMismatch { .. } => {}
-                        // The resolver's positional mismatches and the
-                        // written binding diagnostics concern separate checks.
-                        _ => {
-                            self.push_opt_diag(err.into_diag(
-                                self.db,
-                                path,
-                                path_span,
-                                ExpectedPathKind::Trait,
-                            ));
-                        }
-                    }
-                    return;
-                }
-                if !effect_key
-                    && self.diags.len() == before
-                    && let Some(diag) =
-                        err.into_diag(self.db, path, path_span.clone(), ExpectedPathKind::Type)
-                {
-                    self.diags.push(diag);
-                }
-                return;
-            }
-        };
-
-        if !effect_key
-            && !matches!(res, PathRes::Ty(_) | PathRes::TyAlias(..))
-            && let Some(ident) = path.ident(self.db).to_opt()
-        {
-            let span = path_span.clone().segment(path.segment_index(self.db));
-            self.diags
-                .push(PathResDiag::ExpectedType(span.into(), ident, res.kind_name()).into());
-        }
-        if let Some((path, deriv_span)) = invisible
-            && let Some(ident) = path.ident(self.db).to_opt()
-        {
-            let span = path_span
-                .clone()
-                .segment(path.segment_index(self.db))
-                .ident();
-            let diag = PathResDiag::Invisible(span.into(), ident, deriv_span);
-            self.diags.push(diag.into());
-        }
-
-        let before_args = self.diags.len();
-        self.visit_path_args(path, path_span.clone(), scope, false);
-        if effect_key
-            && self.diags.len() == before_args
-            && let PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) = res
-            && ty.has_invalid(self.db)
-        {
-            self.push_opt_diag(emit_invalid_ty_error(self.db, ty, path_span.into()));
+        if self.walking_untyped_const {
+            walk_path(self, ctxt, path);
+        } else {
+            self.visit_type_path(path, ctxt.span().unwrap(), ctxt.scope());
         }
     }
 
@@ -882,36 +1456,15 @@ impl<'db> Visitor<'db> for WrittenTyChecker<'_, 'db> {
             Ok(res) => {
                 if !matches!(res, crate::analysis::name_resolution::PathRes::Trait(_)) {
                     // Expected a trait in this context
-                    if let Some(ident) = path.ident(self.db).to_opt() {
-                        let seg_span = span.clone().name();
-                        self.diags.push(
-                            PathResDiag::ExpectedTrait(seg_span.into(), ident, res.kind_name())
-                                .into(),
-                        );
-                    } else {
-                        let ident = IdentId::new(self.db, path.pretty_print(self.db));
-                        self.diags.push(
-                            PathResDiag::ExpectedTrait(
-                                span.clone().path().into(),
-                                ident,
-                                res.kind_name(),
-                            )
-                            .into(),
-                        );
-                    }
+                    self.diags
+                        .push(expected_trait_diag(self.db, path, &span, &res));
                 }
 
-                if let Some((p, deriv_span)) = invisible
-                    && let Some(ident) = p.ident(self.db).to_opt()
-                {
-                    let seg_span = span
-                        .clone()
-                        .path()
-                        .segment(p.segment_index(self.db))
-                        .ident();
-                    let diag = PathResDiag::Invisible(seg_span.into(), ident, deriv_span);
-                    self.diags.push(diag.into());
-                }
+                self.push_opt_diag(invisible_segment_diag(
+                    self.db,
+                    invisible,
+                    &span.clone().path(),
+                ));
             }
             // Written arguments that could be why the trait failed report their
             // own errors, as a bound's do, and what fails through them reports
@@ -1033,6 +1586,59 @@ pub(crate) fn demanded_ground_const_cause<'db>(
     let mut visitor = GroundConstDemand { db, cause: None };
     visitor.visit_ty(ty);
     visitor.cause
+}
+
+/// The diagnostic that `error`, which completing the arguments of `trait_`
+/// gave, reports at `span`: the one a bound `subject: Trait<..>` reports for
+/// the same trait reference.
+pub(crate) fn trait_arg_error_diag<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: crate::hir_def::Trait<'db>,
+    error: &TraitArgError<'db>,
+    span: DynLazySpan<'db>,
+) -> Option<TyDiagCollection<'db>> {
+    let ident = trait_.name(db).to_opt()?;
+    Some(match error.clone() {
+        TraitArgError::InvalidArg {
+            arg,
+            applied_default,
+        } => {
+            let fault = emit_invalid_ty_error(db, arg, span.clone())?;
+            if applied_default {
+                TyLowerDiag::RevealedConstFault {
+                    site: span,
+                    revealed_by: RevealedBy::AppliedDefault,
+                    fault: Box::new(fault),
+                }
+                .into()
+            } else {
+                fault
+            }
+        }
+        TraitArgError::ArgNumMismatch { expected, given } => PathResDiag::ArgNumMismatch {
+            span,
+            ident,
+            expected,
+            given,
+        }
+        .into(),
+        TraitArgError::ArgKindMisMatch { expected, given }
+        | TraitArgError::AssocArgKindMismatch { expected, given } => PathResDiag::ArgKindMismatch {
+            span,
+            ident,
+            expected,
+            given,
+        }
+        .into(),
+        TraitArgError::ArgTypeMismatch { expected, given } => PathResDiag::ArgTypeMismatch {
+            span,
+            ident,
+            expected,
+            given,
+        }
+        .into(),
+        TraitArgError::Ignored => return None,
+    })
 }
 
 pub fn emit_invalid_ty_error<'db>(
@@ -1229,6 +1835,15 @@ pub(crate) fn diag_from_invalid_cause<'db>(
 
         InvalidCause::TypeNormalizationLimit => TyLowerDiag::TypeNormalizationLimit(span).into(),
 
+        InvalidCause::Family(fault) => {
+            // The written family check owns this refusal and checks whether
+            // the declaration already reported the parameter.
+            if matches!(*fault, FamilyFault::NonPlainConstParam { .. }) {
+                return None;
+            }
+            fault.diag(|_| span.clone())
+        }
+
         InvalidCause::NotAType(_) => return None,
 
         // Reported where the impl defines it.
@@ -1240,4 +1855,93 @@ pub(crate) fn diag_from_invalid_cause<'db>(
         | InvalidCause::CycleRecovery
         | InvalidCause::Other => return None,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static WRITTEN_TY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WRITTEN_TY_VISITS;
+    use crate::test_db::HirAnalysisTestDb;
+
+    /// The error codes that `source`'s last type alias reports for its target
+    /// type, one for each diagnostic the visitor pushed, and how many written
+    /// types were visited to check it.
+    fn alias_errors(source: &str) -> (Vec<String>, usize) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("written.fe".into(), source);
+        let (top_mod, _) = db.top_mod(file);
+        let alias = *top_mod
+            .all_type_aliases(&db)
+            .last()
+            .expect("the source has a type alias");
+        WRITTEN_TY_VISITS.with(|count| count.set(0));
+        let codes = alias
+            .ty_errors(&db)
+            .iter()
+            .map(|diag| diag.to_voucher().to_complete(&db).error_code.to_string())
+            .collect();
+        (codes, WRITTEN_TY_VISITS.with(|count| count.get()))
+    }
+
+    /// The error codes that the type of the first parameter of `source`'s last
+    /// function reports, and how many written types were visited to check it.
+    fn param_errors(source: &str) -> (Vec<String>, usize) {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("written.fe".into(), source);
+        let (top_mod, _) = db.top_mod(file);
+        let func = *top_mod
+            .all_funcs(&db)
+            .last()
+            .expect("the source has a function");
+        let param = func
+            .params(&db)
+            .next()
+            .expect("the function has a parameter");
+        WRITTEN_TY_VISITS.with(|count| count.set(0));
+        let codes = param
+            .ty_diags(&db)
+            .iter()
+            .map(|diag| diag.to_voucher().to_complete(&db).error_code.to_string())
+            .collect();
+        (codes, WRITTEN_TY_VISITS.with(|count| count.get()))
+    }
+
+    /// The check of a family reports each fault once, however many of the
+    /// family's arguments are checked for it: a `mut?` in a shape argument is
+    /// the fault of the family, and the check of the argument leaves it.
+    #[test]
+    fn a_mut_part_of_a_family_shape_is_reported_once() {
+        let source = "trait TakeShape<shape A> {}\nstruct Fam<P: * -> Constraint> {}\ntype A = Fam<trait TakeShape<(mut? u8, u8)>>\n";
+        let (codes, _) = alias_errors(source);
+        assert_eq!(codes, ["3-0085"], "{codes:?}");
+    }
+
+    /// Checking a family that nests `d` levels deep visits the types written
+    /// at each level once, and does not walk into the levels inside it again at
+    /// each level: the work grows with `d`, not with `d` squared. The count of
+    /// written types visited is what is bounded, so the test does not depend on
+    /// how long the check takes.
+    #[test]
+    fn the_check_of_nested_families_is_linear_in_the_depth() {
+        let nested = |depth: usize| {
+            format!(
+                "trait Rel<T> {{}}\nstruct Fam<P: * -> Constraint> {{}}\nfn f(_ x: {}u8{}) {{}}\n",
+                "Fam<trait Rel<".repeat(depth),
+                ">>".repeat(depth)
+            )
+        };
+        let (shallow_codes, shallow) = param_errors(&nested(10));
+        let (deep_codes, deep) = param_errors(&nested(20));
+        assert!(shallow_codes.is_empty() && deep_codes.is_empty());
+        assert!(shallow >= 20, "{shallow}");
+        // Twice the depth is twice the work, with a little for the ends.
+        assert!(
+            deep <= 2 * shallow + 2,
+            "{shallow} types at 10, {deep} at 20"
+        );
+    }
 }

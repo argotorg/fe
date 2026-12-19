@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_overlap_self_default.fe
+---
+error[5-0001]: conflicting trait implementations
+   ┌─ trait_family_overlap_self_default.fe:11:43
+   │
+11 │ impl<P: * -> Constraint, A, B> Marker for AppliedBoth<P, A, B> {
+   │                                           ^^^^^^^^^^^^^^^^^^^^ this trait implementation
+   ·
+15 │ impl Marker for AppliedBoth<trait Hash, u8, u16> {
+   │                 -------------------------------- conflicts with this trait implementation

@@ -8,16 +8,17 @@ use crate::core::{
     hir_def::{
         ArithBinOp, BinOp, BindingMarker, CallArg as HirCallArg, CallableDef, CompBinOp, Cond,
         CondId, Expr, ExprId, FieldIndex, Func, FuncParam, FuncParamListId, FuncParamMode, IdentId,
-        IntegerId, LitKind, LogicalBinOp, ModeMarker, Partial, Pat, PatId, PathId, Stmt, StmtId,
-        TypeId as HirTyId, TypeKind, TypeMode, UnOp, VariantKind, WithBinding,
+        IntegerId, LitKind, LogicalBinOp, ModeMarker, Partial, Pat, PatId, PathId, PathKind, Stmt,
+        StmtId, TypeId as HirTyId, TypeKind, TypeMode, UnOp, VariantKind, WithBinding,
     },
     semantic::{EffectRequirement, EffectRequirementKey as SemanticEffectRequirementKey},
 };
 use crate::span::{DynLazySpan, types::LazyTySpan};
 
 use super::{
-    BodyOwner, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef, EffectArg,
-    EffectArgTarget, RecordLike, SemanticExprLowering, SumShapeOp, Typeable, ValuePathRef,
+    BodyOwner, BodyPathSite, BuiltinOp, CodeRegionIntrinsicKind, ConstIntrinsicKind, ConstRef,
+    EffectArg, EffectArgTarget, RecordLike, SemanticExprLowering, SumShapeOp, Typeable,
+    ValuePathRef,
     effect_env::{FrameLookupResult, MatchedKeyedEntry},
     env::{
         BindingAccess, ClosureExpectation, EffectOrigin, EffectParamSite, ExprProp, LocalBinding,
@@ -65,6 +66,7 @@ use crate::analysis::ty::{
         stored_value_contains_implicit_layout_params, stored_value_contains_out_of_scope_params,
     },
     fold::{TyFoldable as _, TyFolder},
+    generic_defaults::visit_trait_default_types,
     instantiate_trait_self,
     normalize::normalize_with_trait_evidence,
     provider::provider_semantics_for_specialized_call,
@@ -75,15 +77,15 @@ use crate::analysis::ty::{
     trait_def::TraitInstId,
     trait_lower::{complete_impl_trait, lower_impl_trait},
     trait_resolution::{
-        GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx, goal_holds,
-        is_goal_satisfiable,
+        GoalSatisfiability, PredicateListId, TraitGoalSolution, TraitSolveCx,
+        explicit_trait_path_arg_count, goal_holds, is_goal_satisfiable,
     },
     ty_check::callable::{
         Callable, EffectArgProvider, EffectProviderProvenance, EffectProviderSpecialization,
     },
     ty_def::{
         BorrowKind, ClosureDef, ClosureTy, MAX_INLINE_STRING_BYTES, PrimTy, TyBase, TyData,
-        TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
+        TyFlags, TyVarSort, inference_keys, int_literal_fits_prim, prim_int_bits,
     },
     ty_error::{
         WrittenPath, diag_from_invalid_cause, first_invalid_ty_cause, generic_arg_list_diags,
@@ -4439,7 +4441,8 @@ impl<'db> TyChecker<'db> {
             }
         };
 
-        if !callable.unify_generic_args(self, *generic_args, call_span.clone().generic_args()) {
+        if !callable.unify_generic_args(self, expr, *generic_args, call_span.clone().generic_args())
+        {
             return ExprProp::invalid(self.db);
         }
 
@@ -4601,9 +4604,9 @@ impl<'db> TyChecker<'db> {
         let idx = path.segment_index(self.db);
         let generic_args = path.generic_args(self.db);
         let generic_args_span = path_span.clone().segment(idx).generic_args();
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         let unify_generic_args = |tc: &mut Self, callable: &mut Callable<'db>| {
-            callable.unify_generic_args(tc, generic_args, generic_args_span.clone())
+            callable.unify_generic_args(tc, expr, generic_args, generic_args_span.clone())
         };
 
         let res = if path.is_bare_ident(self.db) {
@@ -4615,6 +4618,7 @@ impl<'db> TyChecker<'db> {
                 true,
                 path_span.clone(),
                 path_expr_span.clone().into(),
+                BodyPathSite::Expr(self.body(), expr),
                 &lowering_cx,
             ) {
                 Ok(r) => ResolvedPathInBody::Reso(r),
@@ -4652,9 +4656,11 @@ impl<'db> TyChecker<'db> {
                     // A value of an opaque shape is only passed on, never
                     // copied into a closure.
                     if let Some(Shape::Opaque(shape)) = self.env.param_product(&binding) {
+                        let shape = *shape;
+                        self.env.reject_expr_for_lowering(expr);
                         self.push_diag(BodyDiag::OpaqueShapeBound {
                             primary: path_expr_span.clone().into(),
-                            shape: *shape,
+                            shape,
                         });
                     }
                     // A known product's accesses are captured as any access
@@ -4667,6 +4673,7 @@ impl<'db> TyChecker<'db> {
                     if is_access && ty.has_var(self.db) {
                         self.env.record_access_capture(expr, binding, ty);
                     } else if is_access && !self.ty_is_copy(ty) {
+                        self.env.reject_expr_for_lowering(expr);
                         self.push_diag(BodyDiag::AccessCapture {
                             primary: path_expr_span.into(),
                             name: binding.binding_name(&self.env),
@@ -4917,6 +4924,22 @@ impl<'db> TyChecker<'db> {
                         trait_inst
                     };
 
+                    if let Some(trait_path) = path.parent(self.db)
+                        && matches!(trait_path.kind(self.db), PathKind::Ident { .. })
+                    {
+                        let mut formed = Vec::new();
+                        let explicit = explicit_trait_path_arg_count(self.db, trait_path);
+                        visit_trait_default_types(self.db, inst, explicit, |ty| {
+                            if ty.flags(self.db).intersects(
+                                TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR,
+                            ) {
+                                formed.push(ty);
+                            }
+                        });
+                        let site = BodyPathSite::Expr(self.body(), expr);
+                        self.env.register_path_formed_types(site, formed);
+                    }
+
                     self.env.register_trait_obligation(TraitObligation {
                         goal: inst,
                         origin: TraitObligationOrigin::GenericConfirmation,
@@ -5066,12 +5089,13 @@ impl<'db> TyChecker<'db> {
         };
 
         let path_span = span.clone().path();
-        let lowering_cx = LoweringContext::new();
+        let lowering_cx = self.operand_lowering_context();
         let reso = match self.resolve_path(
             *path,
             true,
             path_span.clone(),
             span.clone().into(),
+            BodyPathSite::Expr(self.body(), expr),
             &lowering_cx,
         ) {
             Ok(reso) => reso,
@@ -5383,6 +5407,9 @@ impl<'db> TyChecker<'db> {
 
             let len_ty = ConstTyId::from_body(self.db, len_body, expected_len_ty, None);
             let len_ty = TyId::const_ty(self.db, len_ty);
+            if self.records_const_dependencies() {
+                self.env.const_dependencies.push(len_ty);
+            }
             let array_ty = TyId::app(self.db, array, len_ty);
 
             if let Some(diag) = array_ty.emit_diag(self.db, len_body.span().into()) {

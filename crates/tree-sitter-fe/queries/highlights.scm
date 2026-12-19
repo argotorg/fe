@@ -35,6 +35,9 @@
 (impl_trait trait: (trait_ref (path (path_segment (identifier) @type.interface))))
 (super_trait_list (trait_ref (path (path_segment (identifier) @type.interface))))
 (type_bound (path (path_segment (identifier) @type.interface)))
+(trait_family_type (trait_ref (path (path_segment (identifier) @type.interface))))
+(trait_family_type (trait_ref (fn_shape name: (identifier) @type.interface)))
+(kind_bound "Constraint" @type.builtin)
 
 ; === Struct/Enum/Contract/Msg names ===
 

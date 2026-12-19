@@ -1,0 +1,32 @@
+// Resolving the default of DQ can cycle through the parameters of TSelfConst.
+// Applying the family reports the missing bound on One.
+trait K {
+    const V: usize
+}
+struct Arr<const N: usize> {}
+trait Bar {}
+impl<const N: usize> Bar for Arr<N> {}
+trait TSelfConst<const N: usize>: K where Arr<{ Self::V + N }>: Bar {
+    type Item
+}
+struct One {}
+impl K for One {
+    const V: usize = 1
+}
+struct Req<G: (Constraint)> {}
+type App<P: * -> Constraint, A> = Req<P<A>>
+
+// The default of `DQ` reaches the parameters of `TSelfConst` before the
+// requirements of `DQ` are asked for.
+trait DQ<A = <Self as TSelfConst<99>>::Item>: TSelfConst<99> {}
+type InAlias = App<trait DQ, One>
+struct InField {
+    x: App<trait DQ, One>,
+}
+enum InVariant {
+    V(App<trait DQ, One>),
+}
+
+// Ordinary bounds using the same traits.
+struct OrdinaryBound<T: TSelfConst<99>> {}
+struct OrdinaryDefaultBound<T: DQ> {}

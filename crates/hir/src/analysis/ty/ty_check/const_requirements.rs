@@ -8,17 +8,23 @@ use super::*;
 use crate::analysis::name_resolution::{
     TypePosition,
     method_selection::{MethodCandidate, select_method_candidate},
-    resolve_path_with_minter,
+    resolve_path_with_minter, resolve_valid_trait_path,
 };
 use crate::analysis::ty::canonical::Canonicalized;
-use crate::analysis::ty::trait_resolution::constraint::collect_constraints;
+use crate::analysis::ty::family_fault::{first_non_plain_const_param, refused_family_params};
+use crate::analysis::ty::trait_resolution::{
+    check_written_type_wf, constraint::collect_constraints,
+};
 use crate::analysis::ty::{
     const_ty::ConstBodyLowering,
     subst::substitute_complete,
+    ty_def::TyFlags,
     ty_error::{check_written_ty, has_non_visibility_written_ty_error},
     ty_lower::{CompleteSubst, SubstError, lower_hir_ty_with_resolutions, lower_type_alias},
 };
-use crate::hir_def::{GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId};
+use crate::hir_def::{
+    CompBinOp, GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId,
+};
 use crate::semantic::{constraints_for, param_env};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +52,70 @@ enum PredicateTerm<'db> {
     Unary(UnOp, Box<PredicateKey<'db>>),
     Cast(Box<PredicateKey<'db>>),
     Call(Vec<PredicateKey<'db>>),
+}
+
+/// Only primitive size equalities on resolved paths can compose. In
+/// particular, a user-defined equality need not be transitive.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SizePath<'db> {
+    Param(TyId<'db>),
+    Associated(TraitInstId<'db>, crate::hir_def::IdentId<'db>),
+}
+
+impl<'db> PredicateKey<'db> {
+    fn size_path(&self, db: &'db dyn HirAnalysisDb) -> Option<SizePath<'db>> {
+        if self.ty != TyId::usize(db) || self.operation.is_some() || self.builtin.is_some() {
+            return None;
+        }
+        match self.term {
+            PredicateTerm::TypeConst(ty) => {
+                let TyData::ConstTy(id) = ty.data(db) else {
+                    return None;
+                };
+                matches!(id.data(db), ConstTyData::TyParam(..)).then_some(SizePath::Param(ty))
+            }
+            PredicateTerm::TraitConst(inst, name) => Some(SizePath::Associated(inst, name)),
+            _ => None,
+        }
+    }
+
+    fn size_equality(&self, db: &'db dyn HirAnalysisDb) -> Option<(SizePath<'db>, SizePath<'db>)> {
+        let PredicateTerm::Binary(BinOp::Comp(CompBinOp::Eq), left, right) = &self.term else {
+            return None;
+        };
+        if self.operation.is_some()
+            || self.builtin != Some(BuiltinOp::Binary(BinaryOp::Comp(CompBinOp::Eq)))
+        {
+            return None;
+        }
+        Some((left.size_path(db)?, right.size_path(db)?))
+    }
+}
+
+/// Search only the caller's established equalities. A const parameter
+/// already denotes a value. An associated constant can fail to evaluate,
+/// so even a reflexive goal on that path needs evidence.
+fn sizes_connected<'db>(
+    edges: &FxHashMap<SizePath<'db>, Vec<SizePath<'db>>>,
+    start: SizePath<'db>,
+    end: SizePath<'db>,
+) -> bool {
+    if start == end && matches!(start, SizePath::Param(_)) {
+        return true;
+    }
+    let mut pending = vec![start];
+    let mut seen = FxHashSet::default();
+    while let Some(path) = pending.pop() {
+        if seen.insert(path)
+            && let Some(neighbors) = edges.get(&path)
+        {
+            if neighbors.contains(&end) {
+                return true;
+            }
+            pending.extend(neighbors.iter().copied());
+        }
+    }
+    false
 }
 
 // A declaration's full parameter schema also resolves the parameters that
@@ -521,9 +591,11 @@ fn caller_premises<'db>(
             .parent_item(db)
             .and_then(|parent| impl_self_ty(db, parent)),
         GenericParamOwner::Impl(_) | GenericParamOwner::ImplTrait(_) => impl_self_ty(db, item),
-        GenericParamOwner::TypeAlias(alias) => {
-            Some(lower_type_alias(db, alias).alias_to.instantiate_identity())
-        }
+        GenericParamOwner::TypeAlias(alias) => Some(
+            lower_type_alias(db, alias)
+                .alias_to(db)
+                .instantiate_identity(),
+        ),
         _ => None,
     };
     for ty in caller_args(db, caller, implied.into_iter().collect())? {
@@ -1127,12 +1199,20 @@ pub(crate) struct PathRequirements<'db> {
     /// with `type Tagged<T: Preset> = Small`. The alias's expansion does not
     /// hold them, even when it uses the parameter.
     pub(crate) bounds: Vec<TraitInstId<'db>>,
+    /// Types formed along the path whose obligations the result can discard.
+    pub(crate) formed_types: Vec<TyId<'db>>,
 }
 
 impl<'db> PathRequirements<'db> {
     /// Adds what the resolution of one segment requires. This reads only
     /// declarations, so inference can call it while it resolves.
-    pub(crate) fn add(&mut self, db: &'db dyn HirAnalysisDb, res: &PathRes<'db>) {
+    pub(crate) fn add(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        path: PathId<'db>,
+        res: &PathRes<'db>,
+        is_receiver: impl FnOnce() -> bool,
+    ) {
         fn collect<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, found: &mut Vec<TyId<'db>>) {
             for &arg in ty.decompose_ty_app(db).1 {
                 collect(db, arg, found);
@@ -1147,6 +1227,13 @@ impl<'db> PathRequirements<'db> {
         for ty in path_res_tys(db, res.clone()) {
             collect(db, ty, &mut self.applications);
         }
+        res.add_formed_types(
+            db,
+            path,
+            TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION | TyFlags::HAS_VAR,
+            is_receiver,
+            &mut self.formed_types,
+        );
         if let PathRes::TyAlias(alias, _, Some(args)) = res {
             let bounds = collect_constraints(db, alias.alias.into()).instantiate(db, args);
             self.bounds.extend(bounds.list(db));
@@ -1616,20 +1703,41 @@ fn discharge_requirement<'db>(
         let Ok(key) = predicate_key(db, predicate, typed, &subst) else {
             return not_instantiable;
         };
-        if let (Some(key), Some(caller)) = (&key, caller) {
-            let Ok(premises) = caller_premises(db, caller) else {
-                return not_instantiable;
-            };
-            for (premise, premise_subst) in premises {
-                let Some(premise_typed) = check_predicate_formation(db, premise).well_formed()
-                else {
-                    continue;
-                };
-                let Ok(premise_key) = predicate_key(db, premise, premise_typed, &premise_subst)
-                else {
+        if let Some(key) = &key {
+            let size_goal = key.size_equality(db);
+            if let Some((a, b)) = size_goal
+                && a == b
+                && matches!(a, SizePath::Param(_))
+            {
+                return Discharge::Holds;
+            }
+            if let Some(caller) = caller {
+                let Ok(premises) = caller_premises(db, caller) else {
                     return not_instantiable;
                 };
-                if premise_key.as_ref() == Some(key) {
+                let mut edges = FxHashMap::<_, Vec<_>>::default();
+                for (premise, premise_subst) in premises {
+                    let Some(premise_typed) = check_predicate_formation(db, premise).well_formed()
+                    else {
+                        continue;
+                    };
+                    let Ok(premise_key) = predicate_key(db, premise, premise_typed, &premise_subst)
+                    else {
+                        return not_instantiable;
+                    };
+                    if premise_key.as_ref() == Some(key) {
+                        return Discharge::Holds;
+                    }
+                    if size_goal.is_some()
+                        && let Some((a, b)) = premise_key.and_then(|p| p.size_equality(db))
+                    {
+                        edges.entry(a).or_default().push(b);
+                        edges.entry(b).or_default().push(a);
+                    }
+                }
+                if let Some((a, b)) = size_goal
+                    && sizes_connected(&edges, a, b)
+                {
                     return Discharge::Holds;
                 }
             }
@@ -1776,6 +1884,8 @@ pub(super) struct WrittenType<'db> {
     pub(super) scope: ScopeId<'db>,
     /// The statement it is written in, in a body.
     pub(super) stmt: Option<StmtId>,
+    /// The containing checker has no inferred expressions for this body.
+    pub(super) in_untyped_const: bool,
     /// Its lowering, unless the listing lowers nothing (`written_type_sites`).
     lowered: Option<TyId<'db>>,
     /// How the path was positioned when written (`TypePosition::GenericArg`
@@ -1879,6 +1989,7 @@ fn collect_written<'db>(
         default_depth: usize,
         /// The statement being walked, in a body.
         stmt: Option<StmtId>,
+        in_untyped_const: bool,
         /// How deep the walk is inside a written type.
         type_depth: usize,
     }
@@ -1941,7 +2052,7 @@ fn collect_written<'db>(
             let ty_span = ctxt.span();
             let span = ty_span.clone().map(Into::into);
             self.written_type(hir_ty, scope, span, ty_span, TypePosition::Type, |this| {
-                walk_type(this, ctxt, hir_ty)
+                this.walk_written_type(ctxt, hir_ty)
             });
         }
 
@@ -1967,7 +2078,7 @@ fn collect_written<'db>(
                 Some(ty_span.clone().into()),
                 Some(ty_span),
                 TypePosition::GenericArg,
-                |this| walk_type(this, &mut ty_ctxt, hir_ty),
+                |this| this.walk_written_type(&mut ty_ctxt, hir_ty),
             );
         }
 
@@ -2046,6 +2157,60 @@ fn collect_written<'db>(
         }
     }
     impl<'db> Collector<'db> {
+        fn walk_written_type(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+            hir_ty: crate::hir_def::TypeId<'db>,
+        ) {
+            let db = self.db;
+            let scope = ctxt.scope();
+            let Some((path, trait_)) = refused_family_path(
+                db,
+                hir_ty,
+                scope,
+                || assumptions_at(db, scope),
+                &LoweringContext::new(),
+            ) else {
+                return walk_type(self, ctxt, hir_ty);
+            };
+            if let Some(parent) = path.parent(db)
+                && self.lower
+                && self.default_depth == 0
+            {
+                let bodies = trait_ref_const_args(db, parent, scope, assumptions_at(db, scope));
+                if !bodies.is_empty() {
+                    self.entries.push(WrittenEntry::ConstBodies(bodies));
+                }
+            }
+            let params = (self.lower && self.default_depth == 0).then(|| {
+                refused_family_params(
+                    db,
+                    trait_,
+                    path,
+                    scope,
+                    assumptions_at(db, scope),
+                    &LoweringContext::deferred(),
+                )
+            });
+            walk_refused_family(self, ctxt, path, |this, ctxt, slot, body| {
+                if let Some(expected) = params
+                    .as_ref()
+                    .and_then(|params| params.get(slot))
+                    .and_then(Option::as_ref)
+                    .and_then(|param| param.expected)
+                {
+                    this.entries
+                        .push(WrittenEntry::ConstBodies(vec![(body, expected)]));
+                    return;
+                }
+                let stmt = this.stmt.take();
+                let outer = std::mem::replace(&mut this.in_untyped_const, true);
+                walk_body(this, ctxt, body);
+                this.in_untyped_const = outer;
+                this.stmt = stmt;
+            });
+        }
+
         /// Lists a written type at `span`, written at `position`: the
         /// anonymous constants written in it, then the types nested in it,
         /// which `walk_nested` visits, then the type itself.
@@ -2086,6 +2251,7 @@ fn collect_written<'db>(
                     ty_span,
                     scope,
                     stmt: self.stmt,
+                    in_untyped_const: self.in_untyped_const,
                     lowered,
                     position,
                     requirements,
@@ -2103,6 +2269,7 @@ fn collect_written<'db>(
         defaults: FxHashSet::default(),
         default_depth: 0,
         stmt: None,
+        in_untyped_const: false,
         type_depth: 0,
     };
     collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
@@ -2127,9 +2294,9 @@ fn lower_hir_ty_with_requirements<'db>(
     position: TypePosition,
 ) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
-    let (ty, resolutions) = match hir_ty.data(db) {
+    let (ty, resolutions, formed_types, path) = match hir_ty.data(db) {
         TypeKind::Path(Partial::Present(path)) => {
-            let (ty, resolutions) = lower_hir_ty_with_resolutions(
+            let lowered = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,
@@ -2137,6 +2304,7 @@ fn lower_hir_ty_with_requirements<'db>(
                 position,
                 ConstBodyLowering::Eager,
             );
+            let resolutions = lowered.resolutions;
             let resolutions = if path.len(db) > 1 {
                 resolutions
             } else {
@@ -2145,7 +2313,7 @@ fn lower_hir_ty_with_requirements<'db>(
                     .rfind(|(resolved, _)| resolved == path);
                 own.into_iter().collect()
             };
-            (ty, resolutions)
+            (lowered.ty, resolutions, lowered.formed_types, Some(path))
         }
         _ => (
             match position {
@@ -2159,15 +2327,33 @@ fn lower_hir_ty_with_requirements<'db>(
                         TypePosition::GenericArg,
                         ConstBodyLowering::Eager,
                     )
-                    .0
+                    .ty
                 }
             },
             Vec::new(),
+            Vec::new(),
+            None,
         ),
     };
-    let mut requirements = PathRequirements::default();
-    for (_, res) in &resolutions {
-        requirements.add(db, res);
+    let mut requirements = PathRequirements {
+        formed_types,
+        ..Default::default()
+    };
+    requirements.formed_types.retain(|ty| {
+        ty.flags(db)
+            .intersects(TyFlags::HAS_FAMILY | TyFlags::HAS_PROJECTION)
+    });
+    let mut prefixes = None;
+    for (resolved, res) in &resolutions {
+        requirements.add(db, *resolved, res, || {
+            let prefixes = prefixes.get_or_insert_with(|| {
+                std::iter::successors(path.and_then(|path| path.parent(db)), |path| {
+                    path.parent(db)
+                })
+                .collect::<FxHashSet<_>>()
+            });
+            prefixes.contains(resolved)
+        });
     }
     (ty, requirements)
 }
@@ -2210,9 +2396,9 @@ fn written_type_check_query<'db>(
                 None
             }
             WrittenEntry::Type(written) => {
-                let has_unmet_bound = !written.requirements.bounds.is_empty()
-                    && !check_goals_wf(db, solve_cx(written.scope), &written.requirements.bounds)
-                        .is_wf();
+                let alias_bounds = &written.requirements.bounds;
+                let has_unmet_bound = !alias_bounds.is_empty()
+                    && !check_goals_wf(db, solve_cx(written.scope), alias_bounds).is_wf();
                 if has_unmet_bound {
                     None
                 } else {
@@ -2310,7 +2496,11 @@ fn written_type_bounds_query<'db>(
         })
         .collect();
     WrittenTypeBounds {
-        diags: failures.into_iter().flatten().collect(),
+        diags: failures
+            .into_iter()
+            .flatten()
+            .map(|(_, diag)| diag)
+            .collect(),
         ill_formed,
     }
 }
@@ -2334,7 +2524,7 @@ pub(super) fn written_bound_failures<'db>(
     db: &'db dyn HirAnalysisDb,
     entries: &[WrittenEntry<'db>],
     env: impl Fn(ScopeId<'db>) -> (PredicateListId<'db>, TraitSolveCx<'db>),
-) -> Vec<Option<TyDiagCollection<'db>>> {
+) -> Vec<Option<(WellFormedness<'db>, TyDiagCollection<'db>)>> {
     // Whether each entry, or a type nested in it, fails or has an error.
     let mut blocked: Vec<bool> = Vec::with_capacity(entries.len());
     let mut failures = Vec::with_capacity(entries.len());
@@ -2365,24 +2555,40 @@ pub(super) fn written_bound_failures<'db>(
             }
         };
         let alias_failure = requirements.bounds.iter().find_map(|&bound| {
-            check_goals_wf(db, solve_cx, &[bound]).diag(written.span.clone(), true)
+            let wf = check_goals_wf(db, solve_cx, &[bound]);
+            wf.diag(db, written.span.clone(), true)
+                .map(|diag| (wf, diag))
         });
         let failure = alias_failure.or_else(|| {
-            if ty.has_invalid(db) {
-                return None;
+            let resolved = (!ty.has_invalid(db)).then_some(ty);
+            if !requirements.formed_types.is_empty() {
+                let wf = check_written_type_wf(
+                    db,
+                    solve_cx,
+                    resolved,
+                    &requirements.formed_types,
+                    written.scope,
+                    assumptions,
+                );
+                return wf
+                    .diag(db, written.span.clone(), true)
+                    .map(|diag| (wf, diag));
             }
-            let normalized = ty
-                .has_projection(db)
-                .then(|| normalize_ty(db, ty, written.scope, assumptions));
-            if normalized.is_some_and(|n| n.has_invalid(db)) {
-                return None;
-            }
-            check_ty_wf(db, solve_cx, ty)
-                .diag(written.span.clone(), true)
+            let normalized = resolved
+                .filter(|ty| ty.has_projection(db))
+                .map(|ty| normalize_ty(db, ty, written.scope, assumptions));
+            let resolved = resolved.filter(|_| !normalized.is_some_and(|n| n.has_invalid(db)));
+            let wf = check_ty_wf(db, solve_cx, resolved?);
+            wf.diag(db, written.span.clone(), true)
+                .map(|diag| (wf, diag))
                 .or_else(|| {
                     normalized
-                        .filter(|&n| n != ty)
-                        .and_then(|n| check_ty_wf(db, solve_cx, n).diag(written.span.clone(), true))
+                        .filter(|&n| resolved.is_some() && n != ty)
+                        .and_then(|n| {
+                            let wf = check_ty_wf(db, solve_cx, n);
+                            wf.diag(db, written.span.clone(), true)
+                                .map(|diag| (wf, diag))
+                        })
                 })
         });
         // Not every error makes a type invalid, as a function named as a type
@@ -2409,6 +2615,11 @@ pub(super) fn written_bound_failures<'db>(
     failures
 }
 
+pub(super) enum TypeDefaultConstSlots {
+    All,
+    RefusedFamilies,
+}
+
 /// The anonymous constants written in `hir_ty` and in every type and trait
 /// reference nested in it, each with the type its position checks it
 /// against. This is the rule `written_types` applies to each type and trait
@@ -2423,6 +2634,7 @@ pub(super) fn written_type_const_args<'db>(
     span: crate::span::types::LazyTySpan<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    slots: TypeDefaultConstSlots,
 ) -> Vec<(Body<'db>, TyId<'db>)> {
     use crate::hir_def::TraitRefId;
     use crate::span::types::LazyTySpan;
@@ -2434,6 +2646,7 @@ pub(super) fn written_type_const_args<'db>(
     struct Finder<'db> {
         db: &'db dyn HirAnalysisDb,
         assumptions: PredicateListId<'db>,
+        slots: TypeDefaultConstSlots,
         found: Vec<(Body<'db>, TyId<'db>)>,
     }
     impl<'db> Visitor<'db> for Finder<'db> {
@@ -2442,12 +2655,54 @@ pub(super) fn written_type_const_args<'db>(
             ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
             hir_ty: crate::hir_def::TypeId<'db>,
         ) {
-            self.found.extend(written_const_args(
+            if let Some((path, trait_)) = refused_family_path(
                 self.db,
                 hir_ty,
                 ctxt.scope(),
-                self.assumptions,
-            ));
+                || self.assumptions,
+                &LoweringContext::deferred(),
+            ) {
+                if let Some(parent) = path.parent(self.db) {
+                    self.found.extend(trait_ref_const_args(
+                        self.db,
+                        parent,
+                        ctxt.scope(),
+                        self.assumptions,
+                    ));
+                }
+                let params = refused_family_params(
+                    self.db,
+                    trait_,
+                    path,
+                    ctxt.scope(),
+                    self.assumptions,
+                    &LoweringContext::deferred(),
+                );
+                // A refused key does not invalidate the types of constants
+                // written in its known slots, including nested written types.
+                let slots = std::mem::replace(&mut self.slots, TypeDefaultConstSlots::All);
+                walk_refused_family(self, ctxt, path, |this, ctxt, slot, body| {
+                    if let Some(expected) = params
+                        .get(slot)
+                        .and_then(Option::as_ref)
+                        .and_then(|param| param.expected)
+                    {
+                        this.found.push((body, expected));
+                    } else {
+                        crate::visitor::walk_body(this, ctxt, body);
+                    }
+                });
+                self.slots = slots;
+                return;
+            }
+            if matches!(self.slots, TypeDefaultConstSlots::All) {
+                self.found.extend(written_const_args(
+                    self.db,
+                    hir_ty,
+                    ctxt.scope(),
+                    self.assumptions,
+                ));
+            }
             walk_type(self, ctxt, hir_ty);
         }
 
@@ -2456,7 +2711,9 @@ pub(super) fn written_type_const_args<'db>(
             ctxt: &mut VisitorCtxt<'db, LazyTraitRefSpan<'db>>,
             trait_ref: TraitRefId<'db>,
         ) {
-            if let Some(path) = trait_ref.path(self.db).to_opt() {
+            if matches!(self.slots, TypeDefaultConstSlots::All)
+                && let Some(path) = trait_ref.path(self.db).to_opt()
+            {
                 self.found.extend(trait_ref_const_args(
                     self.db,
                     path,
@@ -2473,10 +2730,73 @@ pub(super) fn written_type_const_args<'db>(
     let mut finder = Finder {
         db,
         assumptions,
+        slots,
         found: Vec::new(),
     };
     finder.visit_ty(&mut VisitorCtxt::new(db, scope, span), hir_ty);
     finder.found
+}
+
+/// The path of a trait family whose trait has a const parameter whose
+/// declared type is not plain. Such a family is refused from HIR without
+/// evaluating the trait's parameters or defaults, so const-requirement
+/// collection must not resolve its trait path either.
+fn refused_family_path<'db>(
+    db: &'db dyn HirAnalysisDb,
+    hir_ty: crate::hir_def::TypeId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: impl FnOnce() -> PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Option<(PathId<'db>, crate::hir_def::Trait<'db>)> {
+    let crate::hir_def::TypeKind::TraitFamily(Partial::Present(reference)) = hir_ty.data(db) else {
+        return None;
+    };
+    let path = reference.path(db).to_opt()?;
+    let trait_ = resolve_valid_trait_path(db, path, scope, assumptions(), lowering_cx)?;
+    first_non_plain_const_param(db, trait_).map(|_| (path, trait_))
+}
+
+/// Visits the written slots of a refused reference without checking the
+/// parameter-dependent trait application. Const bodies use their own slot's
+/// declaration when it can supply a type.
+fn walk_refused_family<'db, V: crate::visitor::Visitor<'db>>(
+    visitor: &mut V,
+    ctxt: &mut crate::visitor::VisitorCtxt<'db, crate::span::types::LazyTySpan<'db>>,
+    path: PathId<'db>,
+    mut const_body: impl FnMut(
+        &mut V,
+        &mut crate::visitor::VisitorCtxt<'db, crate::span::item::LazyBodySpan<'db>>,
+        usize,
+        Body<'db>,
+    ),
+) {
+    use crate::visitor::{VisitorCtxt, walk_path};
+    let db = ctxt.db();
+    let Some(span) = ctxt.span() else { return };
+    let span = span.into_trait_family_type().trait_ref().path();
+    let scope = ctxt.scope();
+    if let Some(parent) = path.parent(db) {
+        walk_path(
+            visitor,
+            &mut VisitorCtxt::new(db, scope, span.clone()),
+            parent,
+        );
+    }
+    let args_span = span.segment(path.segment_index(db)).generic_args();
+    let mut slot = 0;
+    for (index, arg) in path.generic_args(db).data(db).iter().enumerate() {
+        if let GenericArg::Const(arg) = arg {
+            if let Some(body) = arg.value.to_opt() {
+                const_body(visitor, &mut VisitorCtxt::with_body(db, body), slot, body);
+            }
+        } else {
+            visitor.visit_generic_arg(
+                &mut VisitorCtxt::new(db, scope, args_span.clone().arg(index)),
+                arg,
+            );
+        }
+        slot += usize::from(!matches!(arg, GenericArg::AssocType(_)));
+    }
 }
 
 /// The anonymous constants passed to the segments of a trait reference's
@@ -2512,7 +2832,7 @@ fn written_const_args<'db>(
             .into_iter()
             .collect(),
         TypeKind::Path(Partial::Present(path)) if !path_const_bodies(db, *path).is_empty() => {
-            let (_, resolutions) = lower_hir_ty_with_resolutions(
+            let lowered = lower_hir_ty_with_resolutions(
                 db,
                 hir_ty,
                 scope,
@@ -2520,7 +2840,7 @@ fn written_const_args<'db>(
                 TypePosition::Type,
                 ConstBodyLowering::Deferred,
             );
-            segment_const_args(db, *path, &resolutions)
+            segment_const_args(db, *path, &lowered.resolutions)
         }
         _ => Vec::new(),
     }

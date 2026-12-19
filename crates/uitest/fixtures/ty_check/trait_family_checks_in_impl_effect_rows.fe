@@ -1,0 +1,25 @@
+// An impl's effect key checks a written family's associated bindings and
+// the visibility of the trait it names.
+mod hidden {
+    trait Secret {}
+}
+trait HasItem {
+    type Item
+}
+struct Fam<P: * -> Constraint> {}
+trait Derive<P: * -> Constraint> {}
+struct S {}
+
+trait Row {
+    uses E
+    fn run() uses E
+}
+impl Row for S {
+    uses E = (
+        a: Fam<trait hidden::Secret>,
+        b: Fam<trait HasItem<NoSuch = u8>>,
+        c: Fam<trait HasItem<Item = u8, Item = u16>>,
+        d: Derive<trait hidden::Secret>,
+    )
+    fn run() uses E {}
+}

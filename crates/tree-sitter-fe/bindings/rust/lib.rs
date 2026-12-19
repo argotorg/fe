@@ -11,6 +11,96 @@ pub const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/highlights.scm");
 #[cfg(test)]
 mod tests {
     #[test]
+    fn callable_family_arguments_in_expression_paths() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let mut failures = Vec::new();
+        for (source, expected_node) in [
+            (
+                "fn f() { accept<trait Fn(u8) -> u16>() }",
+                "trait_family_type",
+            ),
+            (
+                "fn f() { accept<<T as Trait<trait FnMut(u8) -> u16>>::Out>() }",
+                "trait_family_type",
+            ),
+            ("fn f(a: u8, b: u8) { let n = a < b }", "binary_expression"),
+            ("fn f(a: u8, b: u8) { let n = a << b }", "binary_expression"),
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            let parsed = root.to_sexp();
+            if root.has_error() || !parsed.contains(expected_node) {
+                failures.push((source, parsed));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn family_keywords_are_ordinary_associated_binding_names() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let source = "
+trait Has { type Constraint
+           type Fn
+           type FnMut }
+fn f<T: Has<Constraint = u8, Fn = u8, FnMut = u8>>() {}
+";
+        let tree = parser.parse(source, None).unwrap();
+        let root = tree.root_node();
+        let parsed = root.to_sexp();
+        assert!(!root.has_error(), "{parsed}");
+        assert_eq!(
+            parsed.matches("(assoc_type_generic_arg ").count(),
+            3,
+            "{parsed}"
+        );
+    }
+
+    #[test]
+    fn family_keywords_are_ordinary_expression_and_pattern_names() {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&super::LANGUAGE.into()).unwrap();
+        let mut failures = Vec::new();
+        for (source, expected_node) in [
+            (
+                "fn f(Constraint: u8) -> u8 { Constraint }",
+                "(expression_statement (identifier))",
+            ),
+            ("fn f(Fn: u8) -> u8 { Fn }", "(parameter name: (identifier)"),
+            (
+                "fn f(_ x: u8) -> u8 {\n let FnMut = x\n FnMut\n}",
+                "(let_statement name:",
+            ),
+            (
+                "fn Fn(_ x: u8) -> u8 { x }\nfn f() -> u8 { Fn(7) }",
+                "(call_expression function: (identifier)",
+            ),
+            (
+                "struct Packet { Constraint: u8, Fn: u8, FnMut: u8 }\nfn f() -> u8 { Packet { Constraint: 1, Fn: 2, FnMut: 3 }.Constraint }",
+                "(field_expression value: (record_expression",
+            ),
+            (
+                "struct Packet { Constraint: u8 }\nfn f(_ x: Packet) -> u8 {\n let Packet { Constraint } = x\n Constraint\n}",
+                "(record_pattern_field name: (identifier))",
+            ),
+            (
+                "mod peer { pub const Fn: u8 = 7 }\nfn f() -> u8 { peer::Fn }",
+                "(scoped_path path: (identifier) name: (identifier))",
+            ),
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            let parsed = root.to_sexp();
+            if root.has_error() || !parsed.contains(expected_node) {
+                failures.push((source, parsed));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
     fn test_can_load_grammar() {
         let mut parser = tree_sitter::Parser::new();
         parser

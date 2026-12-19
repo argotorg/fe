@@ -1,0 +1,11 @@
+// A family in the associated type of an impl is lowered once per level, as one
+// in an alias is: the time to check this type grows with its depth.
+trait Rel<T> {}
+struct Fam<P: * -> Constraint> {}
+trait Tr {
+    type Out
+}
+struct S {}
+impl Tr for S {
+    type Out = Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<Fam<trait Rel<u8>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+}

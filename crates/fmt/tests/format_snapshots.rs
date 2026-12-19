@@ -21,6 +21,35 @@ fn format_snap(fixture: Fixture<&str>) {
 }
 
 #[test]
+fn nested_callable_family_comments_format_in_one_pass() {
+    let source = r#"
+type Simple = Fam<trait Fn(u8) -> _>
+type F = Fam<trait Fn(Fam<trait FnMut(u8, // inner argument
+    u16) -> _>, // outer argument
+    bool) -> // return type
+    Fam<trait Fn(u256, // return argument
+    address) -> bool>>
+"#;
+    let config = Config::default();
+    let formatted = format_str(source, &config).expect("format should succeed");
+    let second = format_str(&formatted, &config).expect("reformat should succeed");
+    assert_eq!(formatted, second);
+    for output in [&formatted, &second] {
+        for comment in [
+            "// inner argument",
+            "// outer argument",
+            "// return type",
+            "// return argument",
+        ] {
+            assert_eq!(output.matches(comment).count(), 1, "{output}");
+        }
+        assert!(output.contains("Fn(u8) -> _"), "{output}");
+        let (_, errors) = parse_source_file(output, RecoveryMode::NoRecover);
+        assert!(errors.is_empty(), "{errors:#?}\n{output}");
+    }
+}
+
+#[test]
 fn comments_between_methods_format_in_one_pass() {
     let config = Config::default();
     for modifier in ["pub ", "unsafe ", "pub unsafe "] {

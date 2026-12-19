@@ -1,0 +1,16 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/trait_family_self_rec_use.fe
+---
+error[8-0000]: type mismatch
+  ┌─ trait_family_self_rec_use.fe:4:5
+  │
+4 │     x
+  │     ^ expected `Fam<trait SelfRecType<Fam<trait SelfRecType>>>`, but `Fam<trait SelfRecType>` is given
+
+error[8-0000]: type mismatch
+   ┌─ trait_family_self_rec_use.fe:10:5
+   │
+10 │     x
+   │     ^ expected `Fam<trait SelfRecConst<4>>`, but `Fam<trait SelfRecConst>` is given

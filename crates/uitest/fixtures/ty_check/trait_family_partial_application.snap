@@ -1,0 +1,16 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_partial_application.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_partial_application.fe:20:14
+   │
+20 │     let _h = hide(x)
+   │              ^^^^^^^ `NoBar` doesn't implement `Bar`
+
+error[6-0003]: trait bound is not satisfied
+   ┌─ trait_family_partial_application.fe:24:14
+   │
+24 │     let _h = hide(x)
+   │              ^^^^^^^ `NoBar` doesn't implement `Bar`

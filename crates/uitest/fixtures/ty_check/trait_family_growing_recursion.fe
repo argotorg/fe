@@ -1,0 +1,17 @@
+// A recursive type whose argument grows inside a family or a goal grows
+// without bound, as one that grows inside `Box` does.
+trait Rel<T> {}
+struct Wrap<P: * -> Constraint> {}
+struct Requirement<G: (Constraint)> {}
+type Apply<P: * -> Constraint, S> = Requirement<P<S>>
+
+struct GrowFamily<T> {
+    x: *GrowFamily<Wrap<trait Rel<T>>>
+}
+
+struct GrowGoal<T> {
+    x: *GrowGoal<Apply<trait Rel<u8>, T>>
+}
+
+fn use_family(_ g: GrowFamily<u8>) {}
+fn use_goal(_ g: GrowGoal<u8>) {}

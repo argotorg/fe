@@ -1,0 +1,40 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_type_has_values.fe
+---
+error[3-0000]: expected `*` kind in this context
+  ┌─ const_type_has_values.fe:7:13
+  │
+7 │ const GOAL: trait Eq = 1
+  │             ^^^^^^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+  ┌─ const_type_has_values.fe:9:14
+  │
+9 │     const D: Opt
+  │              ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_type_has_values.fe:10:14
+   │
+10 │     const E: trait Eq
+   │              ^^^^^^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_type_has_values.fe:12:10
+   │
+12 │ const C: Opt = 1
+   │          ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_type_has_values.fe:14:14
+   │
+14 │     const D: Opt = 1
+   │              ^^^ expected `*` kind here
+
+error[3-0000]: expected `*` kind in this context
+   ┌─ const_type_has_values.fe:15:14
+   │
+15 │     const E: trait Eq = 1
+   │              ^^^^^^^^ expected `*` kind here

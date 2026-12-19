@@ -483,6 +483,19 @@ pub fn type_identity<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> String {
                     .collect();
                 format!("closure${owner}${}${shapes:?}${tys}", def.expr.as_u32(),)
             }
+            TyBase::TraitFamily(family) => {
+                let bindings = family
+                    .bindings(db)
+                    .iter()
+                    .map(|binding| binding.pretty_print(db))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "trait_family${}${}${bindings}",
+                    item_identity(db, family.trait_(db).into()),
+                    family.written(db)
+                )
+            }
         },
         TyData::TyParam(param) => {
             format!(

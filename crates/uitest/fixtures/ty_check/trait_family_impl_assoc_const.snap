@@ -1,0 +1,10 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_impl_assoc_const.fe
+---
+error[3-0000]: expected `*` kind in this context
+  ┌─ trait_family_impl_assoc_const.fe:4:14
+  │
+4 │     const A: trait Eq = 1
+  │              ^^^^^^^^ expected `*` kind here

@@ -1,0 +1,22 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/trait_family_alias_cycle.fe
+---
+error[3-0004]: type alias cycle
+  ┌─ trait_family_alias_cycle.fe:9:15
+  │
+9 │ type Direct = trait Rel<Direct>
+  │               ^^^^^^^^^^^^^^^^^ cycle happens here
+
+error[3-0004]: type alias cycle
+   ┌─ trait_family_alias_cycle.fe:10:16
+   │
+10 │ type Wrapped = Family<trait Rel<Wrapped>>
+   │                ^^^^^^^^^^^^^^^^^^^^^^^^^^ cycle happens here
+
+error[3-0004]: type alias cycle
+   ┌─ trait_family_alias_cycle.fe:11:16
+   │
+11 │ type Binding = trait HasItem<Item = Binding>
+   │                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ cycle happens here

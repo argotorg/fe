@@ -1,0 +1,22 @@
+---
+source: crates/language-server/src/functionality/goto.rs
+expression: snapshot
+input_file: test_files/goto_trait_family.fe
+---
+note: 
+  ┌─ goto_trait_family.fe:9:17
+  │
+9 │ fn binding(_ x: Fam<trait HasItem<Item = u8>>) {}
+  │                 ^^^--------------------------
+  │                 │
+  │                 full segment (includes generics)
+  │                 -> goto_trait_family::Fam
+
+note: 
+   ┌─ goto_trait_family.fe:14:20
+   │
+14 │     fn inside(_ x: Inside<trait Secret>) {}
+   │                    ^^^^^^--------------
+   │                    │
+   │                    full segment (includes generics)
+   │                    -> goto_trait_family::hidden::Inside

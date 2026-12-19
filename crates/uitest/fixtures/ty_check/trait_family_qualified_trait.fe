@@ -1,0 +1,3 @@
+trait Eq {}
+struct Fam<P: * -> Constraint> {}
+type X1 = Fam<trait <u8 as Eq>>
