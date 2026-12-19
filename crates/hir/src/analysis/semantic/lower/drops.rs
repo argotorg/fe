@@ -19,7 +19,11 @@ use crate::analysis::{
         SBlockId, SExpr, SLocalId, SOperand, SPlace, SStmtKind, STerminatorKind, SemOrigin,
         SemanticLocalRole, ValueProvenance, capability::semantics::holds_carrier,
     },
-    ty::{drop_glue::ty_has_drop_glue, ty_check::LocalBinding, ty_def::TyId, ty_is_copy},
+    ty::{
+        drop_glue::{DestructorStatus, ty_destructor_status},
+        ty_check::LocalBinding,
+        ty_def::TyId,
+    },
 };
 use crate::hir_def::{Partial, Pat, PatId, params::FuncParamMode};
 use crate::projection::Projection;
@@ -394,11 +398,11 @@ impl<'db> SmirLowerCtxt<'_, 'db> {
         }
     }
 
-    /// Whether a value of `ty` may own something to destroy. A `Copy` value
-    /// owns nothing, whatever its type parameters.
+    /// Whether destroying a value of `ty` may run a `Drop` implementation
+    /// (or cannot yet be proved trivial).
     pub(super) fn needs_destroying(&self, ty: TyId<'db>) -> bool {
-        ty_has_drop_glue(self.db, ty)
-            && !ty_is_copy(self.db, self.body.scope(), ty, self.assumptions)
+        ty_destructor_status(self.db, self.body.scope(), self.assumptions, ty)
+            != DestructorStatus::Trivial
     }
 
     fn is_held(&self, local: SLocalId) -> bool {
