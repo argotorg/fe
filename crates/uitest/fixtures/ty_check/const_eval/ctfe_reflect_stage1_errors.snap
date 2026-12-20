@@ -9,13 +9,13 @@ error[3-0023]: the expression cannot be evaluated at compile time
 21 │ pub fn bad_array() -> [u8; size_of(u8)] {
    │                            ^^^^^^^^^^^ unsupported in const evaluation
 
-error[3-0052]: invalid operation in const context
+error[3-0037]: recursive constant definition
     ┌─ src/reflect.fe:131:9
     │
 131 │         __reflect_size_of(t)
-    │         ^^^^^^^^^^^^^^^^^^^^ ConstEvalInvalidOperation
+    │         ^^^^^^^^^^^^^^^^^^^^ this constant requires its own value
 
-error[3-0073]: invalid operation in const context
+error[3-0073]: recursive constant definition
     ┌─ ctfe_reflect_stage1_errors.fe:48:41
     │
  48 │ const SELF_SIZE: usize uses (Reflect) = size_of(SelfRef)
@@ -24,7 +24,7 @@ error[3-0073]: invalid operation in const context
     ┌─ src/reflect.fe:131:9
     │
 131 │         __reflect_size_of(t)
-    │         -------------------- ConstEvalInvalidOperation
+    │         -------------------- this constant requires its own value
 
 error[3-0099]: `CompileTime` is a compile-time-only type
    ┌─ ctfe_reflect_stage1_errors.fe:27:13
@@ -95,4 +95,4 @@ error[8-0153]: unsupported entry effect
 45 │ const BAD_EFFECT: usize uses (u256) = 1
    │                               ^^^^ the root effect `CompileTime` does not provide `u256`
    │
-   = a test or `main` receives its effects from the target's root effect, `CompileTime`
+   = a `const` item receives its effects from the compile-time root effect, `CompileTime`

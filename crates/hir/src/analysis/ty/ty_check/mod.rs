@@ -245,6 +245,16 @@ pub(crate) fn const_type_diag<'db>(
         }
         return Some(TyLowerDiag::ExpectedStarKind(span).into());
     }
+    if ty.contains_compile_time_only(db) {
+        return Some(
+            TyLowerDiag::CompileTimeOnlyType {
+                span,
+                ty,
+                position: "the type of a `const`",
+            }
+            .into(),
+        );
+    }
     if let Some(view) = ty.is_view(db).then_some(ty).or_else(|| ty.view_part(db)) {
         return Some(
             TyLowerDiag::ViewTypeMode {
@@ -2015,6 +2025,12 @@ impl<'db> TyChecker<'db> {
                         .effect_param_ty_span(self.db, idx)
                         .into(),
                 });
+            } else if effect.mode == ModeMarker::Mut {
+                self.push_diag(BodyDiag::ConstFnEffectsNotAllowed(
+                    EffectParamOwner::Const(const_)
+                        .effect_param_ty_span(self.db, idx)
+                        .into(),
+                ));
             }
             let Some(key_ty) = effect.key_ty.to_opt() else {
                 continue;
@@ -2069,9 +2085,8 @@ impl<'db> TyChecker<'db> {
                             self.env.assumptions(),
                         ) == root_ty
                     }
-                    ResolvedEffectKey::Row(_)
-                    | ResolvedEffectKey::Invalid
-                    | ResolvedEffectKey::Other => true,
+                    ResolvedEffectKey::Row(_) => false,
+                    ResolvedEffectKey::Invalid | ResolvedEffectKey::Other => true,
                 };
                 if !provided {
                     self.push_diag(BodyDiag::EntryEffectNotProvided {

@@ -205,7 +205,7 @@ pub(crate) fn fixed_string_capacity_bytes<'db>(
 
 /// Compares types by their const identities, so a deferred extent and the
 /// value it evaluates to name the same type.
-fn const_identity_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
+pub(crate) fn const_identity_ty<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
     struct ConstIdentity;
 
     impl<'db> TyFolder<'db> for ConstIdentity {

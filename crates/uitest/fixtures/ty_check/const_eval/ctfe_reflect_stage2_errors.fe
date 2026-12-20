@@ -1,4 +1,4 @@
-use core::reflect::{Reflect, TypeDesc, describe, field_type, type_eq}
+use core::reflect::{CompileTime, Reflect, TypeDesc, describe, field_type, size_of, type_eq}
 
 mod vault {
     pub struct Account {
@@ -11,9 +11,72 @@ mod vault {
 // Compile-time `Type` returned by `field_type` cannot escape into a runtime const.
 const ESCAPE_TYPE: Type uses (Reflect) = field_type(vault::Account, 0)
 
+// Compile-time root `CompileTime` cannot be the type of a const item.
+const LEAK_CT: CompileTime uses (r: CompileTime) = r
+
+// Mutable capability effects are rejected on const items at declaration time.
+const BAD_MUT: usize uses (r: mut Reflect) = r.size_of(u256)
+
 // External caller sees only 2 public fields, so index 2 is out of bounds.
 const OOB_PRIVATE: bool uses (Reflect) = type_eq(field_type(vault::Account, 2), bool)
 
 // Calling `describe` or `field_type` without `uses (Reflect)` is rejected.
 const BAD_DESC: TypeDesc = describe(vault::Account)
 const BAD_FT: bool = type_eq(field_type(vault::Account, 0), u64)
+
+// Exceeding MAX_FIELDS (16) fails deterministically.
+struct TooManyFields {
+    pub f0: u8,
+    pub f1: u8,
+    pub f2: u8,
+    pub f3: u8,
+    pub f4: u8,
+    pub f5: u8,
+    pub f6: u8,
+    pub f7: u8,
+    pub f8: u8,
+    pub f9: u8,
+    pub f10: u8,
+    pub f11: u8,
+    pub f12: u8,
+    pub f13: u8,
+    pub f14: u8,
+    pub f15: u8,
+    pub f16: u8,
+}
+const TOO_MANY_FIELDS: TypeDesc uses (Reflect) = describe(TooManyFields)
+
+// Exceeding MAX_VARIANTS (16) fails deterministically.
+enum TooManyVariants {
+    V0,
+    V1,
+    V2,
+    V3,
+    V4,
+    V5,
+    V6,
+    V7,
+    V8,
+    V9,
+    V10,
+    V11,
+    V12,
+    V13,
+    V14,
+    V15,
+    V16,
+}
+const TOO_MANY_VARIANTS: TypeDesc uses (Reflect) = describe(TooManyVariants)
+
+// Exceeding MAX_NAME_LEN (31 bytes) fails deterministically instead of truncating.
+struct LongFieldName {
+    pub a_very_long_field_name_exceeding_31_bytes: u8,
+}
+const LONG_NAME_DESC: TypeDesc uses (Reflect) = describe(LongFieldName)
+
+// Self-referential `describe(SelfRef)` propagates the cycle error instead of returning size 0.
+const DESC_SELF_SIZE: usize uses (Reflect) = size_of(DescSelfRef)
+struct DescSelfRef {
+    pub buf: [u8; DESC_SELF_SIZE],
+}
+const DESC_SELF: TypeDesc uses (Reflect) = describe(DescSelfRef)
