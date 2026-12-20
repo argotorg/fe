@@ -23,7 +23,6 @@ use super::{
         ImplementorId, ImplementorOrigin, ResolvedImplInstance, TraitInstId,
         resolve_trait_impl_instance,
     },
-    trait_lower::lower_impl_trait,
     trait_resolution::{
         PredicateListId, Selection, TraitSolveCx, answering_assumption,
         constraint::collect_candidate_constraints, normalize_trait_inst_preserving_validity,
@@ -441,7 +440,7 @@ pub(crate) fn impl_method_evidence<'db>(
     let Some(ItemKind::ImplTrait(impl_trait)) = body.scope().parent_item(db) else {
         return None;
     };
-    let implementor = lower_impl_trait(db, impl_trait)?;
+    let trait_inst = impl_trait.trait_inst_result(db).ok()?;
     let conditions = collect_candidate_constraints(db, impl_trait.into()).instantiate_identity();
     let nominal_mode = BodyOwner::func_at(db, nominal, mode).mode();
     let mode = BodyOwner::func_at(db, body, mode).mode();
@@ -449,7 +448,7 @@ pub(crate) fn impl_method_evidence<'db>(
         db,
         (CallableDef::Func(body), mode),
         (CallableDef::Func(nominal), nominal_mode),
-        implementor.trait_inst(db),
+        trait_inst,
     );
     let nominal_signature = substitute_complete(
         db,

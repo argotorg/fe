@@ -6,9 +6,9 @@ use super::{
     adt_def::AdtRef,
     corelib::resolve_core_trait,
     normalize::normalize_ty_preserving_validity,
-    trait_def::{ImplementorId, impls_for_trait_def},
-    trait_lower::lower_impl_trait,
+    trait_def::ImplementorId,
     trait_resolution::PredicateListId,
+    trait_resolution::candidates::drop_header,
     ty_def::{PrimTy, ShapeCon, TyBase, TyData, TyId},
     ty_is_copy,
 };
@@ -169,9 +169,8 @@ pub fn ty_destructor_status<'db>(
 /// Whether `func` is an implementation's `Drop::drop`.
 pub fn implements_drop<'db>(db: &'db dyn HirAnalysisDb, func: Func<'db>) -> bool {
     func.containing_impl_trait(db).is_some_and(|impl_trait| {
-        lower_impl_trait(db, impl_trait).is_some_and(|implementor| {
-            Some(implementor.trait_def(db))
-                == resolve_core_trait(db, func.scope(), &["ops", "Drop"])
+        impl_trait.trait_inst_result(db).is_ok_and(|inst| {
+            Some(inst.def(db)) == resolve_core_trait(db, func.scope(), &["ops", "Drop"])
         })
     })
 }
@@ -184,15 +183,7 @@ pub fn adt_drop_impl<'db>(
     adt: AdtRef<'db>,
 ) -> Option<ImplementorId<'db>> {
     let drop = resolve_core_trait(db, adt.scope(), &["ops", "Drop"])?;
-    impls_for_trait_def(db, adt.scope().ingot(db), drop)
-        .iter()
-        .copied()
-        .find(|implementor| {
-            implementor
-                .self_ty(db)
-                .adt_def(db)
-                .is_some_and(|def| def.adt_ref(db) == adt)
-        })
+    drop_header(db, adt, drop)
 }
 
 fn ty_has_drop_glue_cycle_initial<'db>(

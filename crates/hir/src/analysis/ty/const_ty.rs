@@ -121,6 +121,35 @@ pub(crate) enum ConstBodyLowering {
     Deferred,
 }
 
+/// A written associated-type projection (`<T as Tr>::Name`, `Self::Name`, or
+/// `T::Name`) recorded during path resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct AssocProjection<'db> {
+    pub(crate) inst: TraitInstId<'db>,
+    pub(crate) name: IdentId<'db>,
+}
+
+impl<'db> TyVisitable<'db> for AssocProjection<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        self.inst.visit_with(visitor);
+    }
+}
+
+impl<'db> TyFoldable<'db> for AssocProjection<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: TyFolder<'db>,
+    {
+        Self {
+            inst: self.inst.fold_with(db, folder),
+            name: self.name,
+        }
+    }
+}
+
 /// Policy for lowering types and paths.
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
@@ -131,6 +160,9 @@ pub(crate) struct LoweringContext<'db> {
     /// Every path segment this lowering resolved, in resolution order, when
     /// the caller asked for them (`recording_resolutions`).
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
+    /// Associated-type projections resolved through trait instances along
+    /// paths in this lowering, when `recording_resolutions` is enabled.
+    projections: Option<std::cell::RefCell<Vec<AssocProjection<'db>>>>,
     formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
     const_dependencies: Option<Box<std::cell::RefCell<Vec<TyId<'db>>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
@@ -155,6 +187,7 @@ impl<'db> LoweringContext<'db> {
             const_bodies,
             impl_assoc_type: None,
             resolutions: None,
+            projections: None,
             formed_types: None,
             const_dependencies: None,
             recording_paused: std::cell::Cell::new(false),
@@ -179,6 +212,7 @@ impl<'db> LoweringContext<'db> {
     }
 
     pub(crate) fn recording_formed_types(mut self) -> Self {
+        self.projections = Some(Default::default());
         self.formed_types = Some(Default::default());
         self
     }
@@ -271,6 +305,19 @@ impl<'db> LoweringContext<'db> {
         }
     }
 
+    /// Called by path resolution when a segment projects an associated type
+    /// `name` through `inst` (either `<T as Tr>::Out`, `Self::Out`, or
+    /// `T::Out`).
+    pub(crate) fn record_projection(&self, inst: TraitInstId<'db>, name: IdentId<'db>) {
+        if let Some(projections) = &self.projections
+            && !self.recording_paused.get()
+        {
+            projections
+                .borrow_mut()
+                .push(AssocProjection { inst, name });
+        }
+    }
+
     /// Runs `resolve` without recording its resolutions. A path written in
     /// an anonymous constant's body belongs to that body, whose inference
     /// records it, so a type lowering that reads the constant does not.
@@ -285,6 +332,12 @@ impl<'db> LoweringContext<'db> {
         self.resolutions
             .map(std::cell::RefCell::into_inner)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn take_projections(&self) -> Vec<AssocProjection<'db>> {
+        self.projections
+            .as_ref()
+            .map_or_else(Vec::new, |projections| projections.take())
     }
 
     pub(crate) fn const_bodies(&self) -> ConstBodyLowering {
@@ -2969,17 +3022,62 @@ impl<'db> ConstTyId<'db> {
         const_ty_from_sem_const(db, int_const(db, ty, value))
     }
 
+    /// Compare evaluated scalars and single literals in deferred headers
+    /// without lowering a body or evaluating a computation.
+    pub(crate) fn literal_scalar(self, db: &'db dyn HirAnalysisDb) -> Option<SemConstScalar> {
+        if let Some(value @ (SemConstScalar::Int { .. } | SemConstScalar::Bool(_))) =
+            self.scalar_value(db)
+        {
+            return Some(value.clone());
+        }
+        let ConstTyData::UnEvaluated {
+            body,
+            const_def: None,
+            ..
+        } = self.data(db)
+        else {
+            return None;
+        };
+        let mut expr = body.expr(db);
+        loop {
+            match expr.data(db, *body) {
+                Partial::Present(Expr::Block(stmts, _)) => {
+                    let [stmt] = stmts.as_slice() else {
+                        return None;
+                    };
+                    let Partial::Present(Stmt::Expr(inner)) = stmt.data(db, *body) else {
+                        return None;
+                    };
+                    expr = *inner;
+                }
+                Partial::Present(Expr::Lit(LitKind::Int(value))) => {
+                    return Some(SemConstScalar::Int {
+                        value: BigInt::from(value.data(db).clone()),
+                    });
+                }
+                Partial::Present(Expr::Lit(LitKind::Bool(value))) => {
+                    return Some(SemConstScalar::Bool(*value));
+                }
+                _ => return None,
+            }
+        }
+    }
+
     pub fn integer_value(self, db: &'db dyn HirAnalysisDb) -> Option<BigInt> {
+        match self.scalar_value(db)? {
+            SemConstScalar::Int { value } => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    fn scalar_value(self, db: &'db dyn HirAnalysisDb) -> Option<&'db SemConstScalar> {
         let value = match self.data(db) {
             ConstTyData::Value(value) => value.value(),
             ConstTyData::Description(value) => *value,
             _ => return None,
         };
         match value.value(db) {
-            SemConstValue::Scalar {
-                value: SemConstScalar::Int { value },
-                ..
-            } => Some(value.clone()),
+            SemConstValue::Scalar { value, .. } => Some(value),
             _ => None,
         }
     }

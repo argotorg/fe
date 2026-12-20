@@ -15,7 +15,7 @@ use diagnostics::{DefConflictError, TraitLowerDiag, TyLowerDiag};
 use fold::{TyFoldable, TyFolder};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec1::SmallVec;
-use trait_def::impls_for_trait_def;
+use trait_resolution::candidates::copy_head_possible;
 use trait_resolution::constraint::super_trait_cycle;
 use ty_def::{BorrowKind, InvalidCause, TyData, TyId};
 use ty_lower::{collect_generic_params, lower_hir_ty, lower_type_alias};
@@ -213,19 +213,7 @@ fn copy_goal_has_possible_impl<'db>(
         return true;
     };
 
-    let trait_def = inst.def(db);
-    let (primary, secondary) = solve_cx.search_ingots_for_trait_inst(db, inst);
-    [Some(primary), secondary]
-        .into_iter()
-        .flatten()
-        .any(|ingot| {
-            impls_for_trait_def(db, ingot, trait_def)
-                .iter()
-                .any(|implementor| {
-                    let impl_self = implementor.self_ty(db);
-                    copy_impl_self_may_match(db, impl_self, self_base)
-                })
-        })
+    copy_head_possible(db, solve_cx, inst, self_base)
 }
 
 fn concrete_copy_candidate_base<'db>(
@@ -240,24 +228,6 @@ fn concrete_copy_candidate_base<'db>(
         TyData::AssocTy(_) | TyData::QualifiedTy(_) => None,
         _ => Some(base),
     }
-}
-
-fn copy_impl_self_may_match<'db>(
-    db: &'db dyn HirAnalysisDb,
-    impl_self: TyId<'db>,
-    target_base: TyId<'db>,
-) -> bool {
-    let impl_base = impl_self.base_ty(db);
-    if impl_base.has_param(db)
-        || impl_base.has_var(db)
-        || matches!(
-            impl_base.data(db),
-            TyData::AssocTy(_) | TyData::QualifiedTy(_)
-        )
-    {
-        return true;
-    }
-    impl_base == target_base
 }
 
 /// An analysis pass for type definitions.

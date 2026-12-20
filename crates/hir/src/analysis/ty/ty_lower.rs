@@ -160,6 +160,7 @@ fn lower_hir_ty_impl<'db>(
 pub(crate) struct LoweredTypePaths<'db> {
     pub(crate) ty: TyId<'db>,
     pub(crate) resolutions: Vec<(PathId<'db>, PathRes<'db>)>,
+    pub(crate) projections: Vec<super::const_ty::AssocProjection<'db>>,
     pub(crate) formed_types: Vec<TyId<'db>>,
 }
 
@@ -204,9 +205,11 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
         }
     };
     let formed_types = lowering_cx.take_formed_types();
+    let projections = lowering_cx.take_projections();
     LoweredTypePaths {
         ty: lowered,
         resolutions: lowering_cx.into_resolutions(),
+        projections,
         formed_types,
     }
 }
@@ -2001,7 +2004,15 @@ impl<'db> TyParamPrecursor<'db> {
         let Variant::Const(Some(ty)) = self.variant else {
             return None;
         };
-        let assumptions = generic_param_owner_assumptions(db, scope);
+        // The parameter list is needed while indexing an implementation.
+        // Resolve its declared types under the deferred header constraints.
+        // The declaration check still validates the full predicates.
+        let assumptions = match GenericParamOwner::from_item_opt(scope.item()) {
+            Some(owner @ (GenericParamOwner::Impl(_) | GenericParamOwner::ImplTrait(_))) => {
+                collect_candidate_constraints(db, owner).instantiate_identity()
+            }
+            _ => generic_param_owner_assumptions(db, scope),
+        };
         Some(lower_const_ty_ty(db, scope, ty, assumptions))
     }
 }

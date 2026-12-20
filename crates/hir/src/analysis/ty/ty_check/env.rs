@@ -259,6 +259,11 @@ pub(crate) struct TyCheckEnv<'db> {
     /// expression or pattern whose path it is. They are checked once
     /// inference has found the arguments it supplies.
     path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
+    /// Alias bounds and written associated-type projections recorded while
+    /// resolving the body's paths, retained on `TypedBody` for unsafe-impl
+    /// reliance checking.
+    path_trust_goals: Vec<TraitInstId<'db>>,
+    path_trust_projections: Vec<crate::analysis::ty::const_ty::AssocProjection<'db>>,
 }
 
 /// A closure expression's parameters and captured bindings, in the order of
@@ -388,6 +393,8 @@ impl<'db> TyCheckEnv<'db> {
             path_applications: Vec::new(),
             path_formed_types: FxHashMap::default(),
             path_bounds: Vec::new(),
+            path_trust_goals: Vec::new(),
+            path_trust_projections: Vec::new(),
             const_dependencies: Vec::new(),
         };
 
@@ -759,6 +766,8 @@ impl<'db> TyCheckEnv<'db> {
         let PathRequirements {
             applications,
             bounds,
+            projections,
+            alias_uses,
             formed_types,
         } = requirements;
         self.path_applications.extend(
@@ -766,6 +775,13 @@ impl<'db> TyCheckEnv<'db> {
                 .into_iter()
                 .map(|application| (site.clone(), application)),
         );
+        self.path_trust_goals.extend(bounds.iter().copied());
+        self.path_trust_projections.extend(projections);
+        for (alias, args) in alias_uses {
+            let expanded = super::const_requirements::alias_trust_goals(self.db, alias, &args);
+            self.path_trust_goals.extend(expanded.bounds);
+            self.path_trust_projections.extend(expanded.projections);
+        }
         self.path_bounds
             .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
         self.register_path_formed_types(site_node, formed_types);
@@ -1806,6 +1822,12 @@ impl<'db> TyCheckEnv<'db> {
         self.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(self.db, &mut prober));
+        self.path_trust_goals
+            .iter_mut()
+            .for_each(|goal| *goal = goal.fold_with(self.db, &mut prober));
+        self.path_trust_projections
+            .iter_mut()
+            .for_each(|proj| *proj = proj.fold_with(self.db, &mut prober));
         let mut expr_place = SecondaryMap::new();
         let mut expr_places: PrimaryMap<super::ExprPlaceId, Place<'db>> = PrimaryMap::new();
         for expr in self.body.exprs(self.db).keys() {
@@ -1871,6 +1893,8 @@ impl<'db> TyCheckEnv<'db> {
             expr_place,
             expr_places,
             path_applications: self.path_applications,
+            path_trust_goals: self.path_trust_goals,
+            path_trust_projections: self.path_trust_projections,
             const_dependencies: self.const_dependencies,
         }
         .into()

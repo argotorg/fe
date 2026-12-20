@@ -1,9 +1,12 @@
+use std::collections::HashSet;
 use std::fs;
 
 use camino::Utf8PathBuf;
 use common::InputDb;
 use common::cache::remote_git_cache_dir;
 use common::file::IngotFileKind;
+use common::ingot::IngotBaseUrl;
+use common::stdlib::{BUILTIN_STD_BASE_URL, BuiltinLibrary, is_authorized_builtin_library};
 use fe_driver::{DriverDataBase, init_ingot, init_workspace};
 use resolver::git::{GitDescription, GitResolver};
 use tempfile::TempDir;
@@ -1008,5 +1011,2040 @@ fn init_ingot_reports_a_root_that_does_not_exist() {
     assert!(
         init_ingot(&mut db, &url),
         "loading a root that does not exist was not reported"
+    );
+}
+
+struct WorkspaceHarness {
+    _temp: TempDir,
+    root: Utf8PathBuf,
+}
+
+impl WorkspaceHarness {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        Self { _temp: temp, root }
+    }
+
+    fn path(&self, rel: &str) -> Utf8PathBuf {
+        self.root.join(rel)
+    }
+
+    fn url(&self, rel: &str) -> Url {
+        Url::from_directory_path(self.path(rel).as_std_path()).unwrap()
+    }
+
+    fn write_raw(&self, rel: &str, content: &str) {
+        write_file(&self.path(rel), content);
+    }
+
+    fn remove(&self, rel: &str) {
+        fs::remove_file(self.path(rel).as_std_path()).unwrap();
+    }
+
+    fn write_manifest(&self, rel: &str, toml: &str) -> Url {
+        self.write_raw(&format!("{rel}/fe.toml"), toml);
+        self.url(rel)
+    }
+
+    fn update_manifest(&self, db: &mut DriverDataBase, rel: &str, toml: &str) {
+        self.write_raw(&format!("{rel}/fe.toml"), toml);
+        db.workspace()
+            .update(db, self.url(rel).join("fe.toml").unwrap(), toml.to_string());
+    }
+
+    fn write_workspace(
+        &self,
+        rel: &str,
+        name: &str,
+        members: &[&str],
+        default_members: Option<&[&str]>,
+    ) -> Url {
+        let format_list = |items: &[&str]| {
+            items
+                .iter()
+                .map(|m| format!("\"{m}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut toml = format!(
+            "[workspace]\nname = \"{name}\"\nversion = \"0.1.0\"\nmembers = [{}]\n",
+            format_list(members)
+        );
+        if let Some(defaults) = default_members {
+            toml.push_str(&format!("default-members = [{}]\n", format_list(defaults)));
+        }
+        self.write_manifest(rel, &toml)
+    }
+
+    fn write_ingot(&self, rel: &str, name: &str, deps: &str) -> Url {
+        let mut toml = format!("[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        if !deps.is_empty() {
+            toml.push_str("\n[dependencies]\n");
+            toml.push_str(deps);
+            toml.push('\n');
+        }
+        self.write_raw(&format!("{rel}/fe.toml"), &toml);
+        self.write_raw(&format!("{rel}/src/lib.fe"), "pub fn entry() {}\n");
+        self.url(rel)
+    }
+
+    fn builtin_std_url() -> Url {
+        Url::parse(BUILTIN_STD_BASE_URL).unwrap()
+    }
+
+    fn dep_url(db: &DriverDataBase, ingot_url: &Url, alias: &str) -> Option<Url> {
+        ingot_url
+            .ingot(db)
+            .expect("ingot should be indexed")
+            .dependencies(db)
+            .iter()
+            .find(|(a, _)| a == alias)
+            .map(|(_, url)| url.clone())
+    }
+}
+
+#[test]
+fn direct_builtin_member_validates_explicit_workspace_version() {
+    let h = WorkspaceHarness::new();
+    let mismatched_ws = h.write_manifest(
+        "mismatched",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/core\", name = \"core\", version = \"0.2.0\" },\n]\n",
+    );
+    let mismatched_core = h.write_ingot("mismatched/ingots/core", "core", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(init_ingot(&mut db, &mismatched_core));
+    assert!(
+        db.dependency_graph()
+            .workspace_member_records(&db, &mismatched_ws)
+            .is_empty()
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &mismatched_ws, "core"),
+        None
+    );
+    assert!(!is_authorized_builtin_library(
+        &db,
+        mismatched_core.ingot(&db).unwrap(),
+        BuiltinLibrary::Core
+    ));
+
+    let matching_ws = h.write_manifest(
+        "matching",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/core\", name = \"core\", version = \"0.1.0\" },\n]\n",
+    );
+    let matching_core = h.write_ingot("matching/ingots/core", "core", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &matching_core));
+    assert!(
+        db.dependency_graph()
+            .workspace_member_records(&db, &matching_ws)
+            .iter()
+            .any(|r| r.url == matching_core)
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &matching_ws, "core"),
+        Some(matching_core.clone())
+    );
+    assert!(is_authorized_builtin_library(
+        &db,
+        matching_core.ingot(&db).unwrap(),
+        BuiltinLibrary::Core
+    ));
+}
+
+#[test]
+fn direct_builtin_member_rejects_versionless_manifest_and_revokes_stale_authority() {
+    let h = WorkspaceHarness::new();
+    let inherited_ws = h.write_manifest(
+        "versionless_member",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/core\", name = \"core\", version = \"0.1.0\" },\n]\n",
+    );
+    let inherited_core = h.write_manifest(
+        "versionless_member/ingots/core",
+        "[ingot]\nname = \"core\"\n",
+    );
+    h.write_raw(
+        "versionless_member/ingots/core/src/lib.fe",
+        "pub fn helper() {}\n",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &inherited_core));
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &inherited_ws)
+            .iter()
+            .any(|r| r.url == inherited_core)
+    );
+    assert!(!is_authorized_builtin_library(
+        &db,
+        inherited_core.ingot(&db).unwrap(),
+        BuiltinLibrary::Core
+    ));
+
+    let single_ws_toml = "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/core\", name = \"core\", version = \"0.1.0\" },\n]\n";
+    let warm_ws = h.write_manifest("warm_revocation", single_ws_toml);
+    let warm_core = h.write_ingot("warm_revocation/ingots/core", "core", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &warm_core));
+    assert!(is_authorized_builtin_library(
+        &db,
+        warm_core.ingot(&db).unwrap(),
+        BuiltinLibrary::Core
+    ));
+
+    // Adding a duplicate reserved `core` member and checking only `core2` revokes authority.
+    let warm_core2 = h.write_ingot("warm_revocation/ingots/core2", "core", "");
+    h.update_manifest(
+        &mut db,
+        "warm_revocation",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/core\", name = \"core\", version = \"0.1.0\" },\n  { path = \"ingots/core2\", name = \"core\", version = \"0.1.0\" },\n]\n",
+    );
+    assert!(!init_ingot(&mut db, &warm_core2));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &warm_ws, "core"),
+        None
+    );
+    assert!(!is_authorized_builtin_library(
+        &db,
+        warm_core.ingot(&db).unwrap(),
+        BuiltinLibrary::Core
+    ));
+    assert!(!is_authorized_builtin_library(
+        &db,
+        warm_core2.ingot(&db).unwrap(),
+        BuiltinLibrary::Core
+    ));
+
+    // Restoring uniqueness restores builtin authority.
+    h.update_manifest(&mut db, "warm_revocation", single_ws_toml);
+    assert!(!init_ingot(&mut db, &warm_core));
+    assert!(is_authorized_builtin_library(
+        &db,
+        warm_core.ingot(&db).unwrap(),
+        BuiltinLibrary::Core
+    ));
+
+    // Changing the member's declared version revokes authority.
+    h.update_manifest(
+        &mut db,
+        "warm_revocation/ingots/core",
+        "[ingot]\nname = \"core\"\nversion = \"0.2.0\"\n",
+    );
+    assert!(init_ingot(&mut db, &warm_core));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &warm_ws, "core"),
+        None
+    );
+    assert!(!is_authorized_builtin_library(
+        &db,
+        warm_core.ingot(&db).unwrap(),
+        BuiltinLibrary::Core
+    ));
+}
+
+#[test]
+fn default_members_workspace_authorizes_non_default_builtin_without_selecting_it() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace("ws", "ws", &["ingots/*"], Some(&["ingots/app"]));
+    let app = h.write_ingot("ws/ingots/app", "app", "std = { path = \"../std\" }");
+    let std = h.write_ingot("ws/ingots/std", "std", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+
+    let members = db.dependency_graph().workspace_member_records(&db, &ws);
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].url, app);
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        Some(std.clone())
+    );
+    assert!(is_authorized_builtin_library(
+        &db,
+        std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&std)
+    );
+}
+
+#[test]
+fn non_default_builtin_grants_apply_only_to_members_that_resolve_it() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/*"],
+        Some(&["ingots/app_a", "ingots/app_b"]),
+    );
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app_a = h.write_ingot(
+        "ws/ingots/app_a",
+        "app_a",
+        "std = { path = \"../std\" }\next = { path = \"../../../ext\" }",
+    );
+    let app_b = h.write_ingot(
+        "ws/ingots/app_b",
+        "app_b",
+        "ext = { path = \"../../../ext\" }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+
+    let members = db.dependency_graph().workspace_member_records(&db, &ws);
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().any(|r| r.url == app_a));
+    assert!(members.iter().any(|r| r.url == app_b));
+    assert!(!members.iter().any(|r| r.url == std));
+    assert!(is_authorized_builtin_library(
+        &db,
+        std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+
+    let app_a_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_a);
+    assert!(app_a_trusted.contains(&std) && app_a_trusted.contains(&ext));
+    let app_b_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_b);
+    assert!(!app_b_trusted.contains(&std) && !app_b_trusted.contains(&ext));
+}
+
+#[test]
+fn reinit_workspace_refreshes_selected_members_and_revokes_implicit_std() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace("ws", "ws", &["ingots/*"], None);
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app_a = h.write_ingot(
+        "ws/ingots/app_a",
+        "app_a",
+        "std = { path = \"../std\" }\next = { path = \"../../../ext\" }",
+    );
+    let app_b = h.write_ingot(
+        "ws/ingots/app_b",
+        "app_b",
+        "ext = { path = \"../../../ext\" }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app_b)
+            .contains(&ext)
+    );
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/*\"]\ndefault-members = [\"ingots/app_a\", \"ingots/app_b\"]\n",
+    );
+    assert!(!init_workspace(&mut db, &ws));
+
+    let members = db.dependency_graph().workspace_member_records(&db, &ws);
+    assert_eq!(members.len(), 2);
+    assert!(!members.iter().any(|r| r.url == std));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        Some(std.clone())
+    );
+    let app_a_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_a);
+    assert!(app_a_trusted.contains(&std) && app_a_trusted.contains(&ext));
+    let app_b_trusted = db.dependency_graph().trusted_ingots_for(&db, &app_b);
+    assert!(!app_b_trusted.contains(&std) && !app_b_trusted.contains(&ext));
+}
+
+#[test]
+fn reinit_workspace_revokes_removed_member_membership_and_same_workspace_trust() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/app", "ingots/sib", "ingots/non_default"],
+        Some(&["ingots/app", "ingots/sib"]),
+    );
+    let app = h.write_ingot(
+        "ws/ingots/app",
+        "app",
+        "sib = { path = \"../sib\" }\nnon_default = { path = \"../non_default\" }",
+    );
+    let sib = h.write_ingot("ws/ingots/sib", "sib", "");
+    let non_default = h.write_ingot("ws/ingots/non_default", "non_default", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    let initial = db.dependency_graph().trusted_ingots_for(&db, &app);
+    assert!(initial.contains(&sib) && initial.contains(&non_default));
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\", \"ingots/non_default\"]\ndefault-members = [\"ingots/app\"]\n",
+    );
+    assert!(!init_workspace(&mut db, &ws));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &sib),
+        None
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &non_default),
+        Some(ws)
+    );
+    let refreshed = db.dependency_graph().trusted_ingots_for(&db, &app);
+    assert!(!refreshed.contains(&sib) && refreshed.contains(&non_default));
+}
+
+#[test]
+fn reinit_ingot_at_former_workspace_root_restores_trust_root() {
+    let h = WorkspaceHarness::new();
+    let dir = h.write_workspace("dir", "ws", &["ingots/app"], None);
+    let app = h.write_ingot("dir/ingots/app", "app", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &dir));
+    assert!(db.dependency_graph().is_workspace_root(&db, &dir));
+    assert!(!db.dependency_graph().is_trust_root(&db, &dir));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &app),
+        Some(dir.clone())
+    );
+
+    h.write_raw("dir/src/lib.fe", "pub fn converted() {}\n");
+    h.update_manifest(
+        &mut db,
+        "dir",
+        "[ingot]\nname = \"converted\"\nversion = \"0.1.0\"\n",
+    );
+
+    assert!(!init_ingot(&mut db, &dir));
+    assert!(!db.dependency_graph().is_workspace_root(&db, &dir));
+    assert!(db.dependency_graph().is_trust_root(&db, &dir));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &app),
+        None
+    );
+    assert!(
+        db.dependency_graph()
+            .direct_dependencies(&db, &dir)
+            .is_empty()
+    );
+}
+
+#[test]
+fn reinit_workspace_member_removing_std_override_restores_implicit_workspace_std() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let custom_std = h.write_ingot("custom_std", "std", "");
+    let ws = h.write_workspace("ws", "ws", &["ingots/std", "ingots/app"], None);
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app = h.write_ingot(
+        "ws/ingots/app",
+        "app",
+        "std = { path = \"../../../custom_std\" }\next = { path = \"../../../ext\" }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    let initial = db.dependency_graph().trusted_ingots_for(&db, &app);
+    assert!(!initial.contains(&std) && !initial.contains(&ext));
+
+    h.update_manifest(
+        &mut db,
+        "ws/ingots/app",
+        "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\next = { path = \"../../../ext\" }\n",
+    );
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(
+        !db.dependency_graph()
+            .direct_dependencies(&db, &app)
+            .iter()
+            .any(|(_, url)| *url == custom_std)
+    );
+    let restored = db.dependency_graph().trusted_ingots_for(&db, &app);
+    assert!(restored.contains(&std) && restored.contains(&ext));
+    let reachable = db.dependency_graph().reachable_ingots_for(&db, &app);
+    assert!(reachable.contains(&std) && reachable.contains(&ext));
+}
+
+#[test]
+fn direct_member_reinit_refreshes_workspace_default_members_and_revokes_implicit_std() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let initial_ws = "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/*\"]\n";
+    let ws = h.write_manifest("ws", initial_ws);
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/*\"]\ndefault-members = [\"ingots/app\"]\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_member_records(&db, &ws)
+            .len(),
+        1
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&std)
+    );
+    assert!(
+        !db.dependency_graph()
+            .reachable_ingots_for(&db, &app)
+            .contains(&std)
+    );
+
+    h.update_manifest(&mut db, "ws", initial_ws);
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_member_records(&db, &ws)
+            .len(),
+        2
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(std.clone())
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn direct_init_of_removed_workspace_std_clears_previous_workspace_selection() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace("ws", "ws", &["ingots/app", "ingots/std"], None);
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(std.clone())
+    );
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\"]\n",
+    );
+    assert!(!init_ingot(&mut db, &std));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &std),
+        None
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn direct_member_reinit_loads_previously_unloaded_std_when_default_members_lifted() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace("ws", "ws", &["ingots/*"], Some(&["ingots/app"]));
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+    let std_lib_url = std.join("src/lib.fe").unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(db.workspace().get(&db, &std_lib_url).is_none());
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/*\"]\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+    assert!(db.workspace().get(&db, &std_lib_url).is_some());
+    assert!(std.ingot(&db).unwrap().root_file(&db).is_ok());
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(std.clone())
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn nested_workspace_move_reconciles_previous_workspace_std() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let outer = h.write_workspace("outer", "outer", &["ingots/app", "nested/std"], None);
+    let app = h.write_ingot(
+        "outer/ingots/app",
+        "app",
+        "ext = { path = \"../../../ext\" }",
+    );
+    let std = h.write_ingot(
+        "outer/nested/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &outer));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(std.clone())
+    );
+
+    let nested = h.write_workspace("outer/nested", "nested", &["std"], None);
+    assert!(!init_ingot(&mut db, &std));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &std),
+        Some(nested)
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &outer, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn direct_member_reinit_refreshes_revoked_allow_unsafe_on_selected_std() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace("ws", "ws", &["ingots/app", "ingots/std"], None);
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+
+    h.update_manifest(
+        &mut db,
+        "ws/ingots/std",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n\n[dependencies]\next = { path = \"../../../ext\" }\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+    let refreshed = db.dependency_graph().trusted_ingots_for(&db, &app);
+    assert!(refreshed.contains(&std) && !refreshed.contains(&ext));
+}
+
+#[test]
+fn direct_member_reinit_reports_cycle_through_newly_selected_implicit_std() {
+    let h = WorkspaceHarness::new();
+    let cyc_a = h.write_ingot("cyc_a", "cyc_a", "cyc_b = { path = \"../cyc_b\" }");
+    let cyc_b = h.write_ingot("cyc_b", "cyc_b", "cyc_a = { path = \"../cyc_a\" }");
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/app", "ingots/std"],
+        Some(&["ingots/app"]),
+    );
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "cyc_a = { path = \"../../../cyc_a\" }",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\", \"ingots/std\"]\n",
+    );
+    assert!(init_ingot(&mut db, &app));
+    let cyclic = db.dependency_graph().cyclic_subgraph(&db);
+    let urls: HashSet<Url> = cyclic.node_indices().map(|i| cyclic[i].clone()).collect();
+    assert!(
+        urls.contains(&app)
+            && urls.contains(&std)
+            && urls.contains(&cyc_a)
+            && urls.contains(&cyc_b)
+    );
+}
+
+#[test]
+fn direct_member_reinit_of_app_reconciles_nested_workspace_move_of_std() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let outer = h.write_workspace("outer", "outer", &["ingots/app", "nested/std"], None);
+    let app = h.write_ingot(
+        "outer/ingots/app",
+        "app",
+        "ext = { path = \"../../../ext\" }",
+    );
+    let std = h.write_ingot(
+        "outer/nested/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &outer));
+
+    let nested = h.write_workspace("outer/nested", "nested", &["std"], None);
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &std),
+        Some(nested)
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &outer, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn direct_member_reinit_refreshes_updated_explicit_std_metadata() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_manifest(
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/app\", name = \"app\", version = \"0.1.0\" },\n  { path = \"ingots/std\", name = \"std\", version = \"0.1.0\" },\n]\n",
+    );
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/app\", name = \"app\", version = \"0.1.0\" },\n  { path = \"ingots/std\", name = \"std\", version = \"0.2.0\" },\n]\n",
+    );
+    h.update_manifest(
+        &mut db,
+        "ws/ingots/std",
+        "[ingot]\nname = \"std\"\nversion = \"0.2.0\"\n\n[dependencies]\next = { path = \"../../../ext\", allow_unsafe = true }\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .expected_member_metadata_for(&db, &std),
+        Some((
+            "std".into(),
+            common::ingot::Version::parse("0.2.0").unwrap()
+        ))
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn direct_member_reinit_clears_dropped_explicit_std_metadata() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_manifest(
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/app\", name = \"app\", version = \"0.1.0\" },\n  { path = \"ingots/std\", name = \"std\", version = \"0.1.0\" },\n]\n",
+    );
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\", \"ingots/std\"]\n",
+    );
+    h.update_manifest(
+        &mut db,
+        "ws/ingots/std",
+        "[ingot]\nname = \"std\"\nversion = \"0.2.0\"\n\n[dependencies]\next = { path = \"../../../ext\", allow_unsafe = true }\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .expected_member_metadata_for(&db, &std),
+        None
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn direct_member_reinit_preserves_implicit_std_on_unrelated_sibling_metadata_error() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_manifest(
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/app\", name = \"app\", version = \"0.1.0\" },\n  { path = \"ingots/std\", name = \"std\", version = \"0.1.0\" },\n  { path = \"ingots/sib\", name = \"sib\", version = \"0.1.0\" },\n]\n",
+    );
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+    let sib = h.write_ingot("ws/ingots/sib", "sib", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+
+    h.update_manifest(
+        &mut db,
+        "ws/ingots/sib",
+        "[ingot]\nname = \"sib\"\nversion = \"0.2.0\"\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(std.clone())
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        Some(std)
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &ws)
+            .iter()
+            .any(|r| r.url == sib)
+    );
+}
+
+#[test]
+fn removing_unselected_default_member_clears_expected_member_metadata() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_manifest(
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/app\", name = \"app\", version = \"0.1.0\" },\n  { path = \"ingots/other\", name = \"other\", version = \"0.1.0\" },\n]\ndefault-members = [\"ingots/app\"]\n",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "");
+    let other = h.write_ingot("ws/ingots/other", "other", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(
+        db.dependency_graph()
+            .expected_member_metadata_for(&db, &other)
+            .is_some()
+    );
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\n  { path = \"ingots/app\", name = \"app\", version = \"0.1.0\" },\n]\n",
+    );
+    h.update_manifest(
+        &mut db,
+        "ws/ingots/other",
+        "[ingot]\nname = \"other\"\nversion = \"0.2.0\"\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .expected_member_metadata_for(&db, &other),
+        None
+    );
+    assert!(!init_ingot(&mut db, &other));
+}
+
+#[test]
+fn direct_member_reinit_with_std_override_does_not_publish_unresolved_workspace_std() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let _custom_std = h.write_ingot("custom_std", "std", "");
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/app", "ingots/lib", "ingots/std"],
+        Some(&["ingots/app", "ingots/lib"]),
+    );
+    let app = h.write_ingot(
+        "ws/ingots/app",
+        "app",
+        "std = { path = \"../../../custom_std\" }",
+    );
+    let lib = h.write_ingot("ws/ingots/lib", "lib", "ext = { path = \"../../../ext\" }");
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let std_lib_url = std.join("src/lib.fe").unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(db.workspace().get(&db, &std_lib_url).is_none());
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\", \"ingots/lib\", \"ingots/std\"]\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &lib, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+
+    assert!(!init_ingot(&mut db, &lib));
+    assert!(db.workspace().get(&db, &std_lib_url).is_some());
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &lib, "std"),
+        Some(std.clone())
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &lib)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn cold_direct_member_init_discovers_selected_workspace_std_and_grants() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let _ws = h.write_workspace("ws", "ws", &["ingots/app", "ingots/std"], None);
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(std.clone())
+    );
+    assert!(std.ingot(&db).unwrap().root_file(&db).is_ok());
+    let trusted = db.dependency_graph().trusted_ingots_for(&db, &app);
+    assert!(trusted.contains(&std) && trusted.contains(&ext));
+}
+
+#[test]
+fn reselecting_modified_std_while_rechecking_overriding_app_does_not_republish_stale_grants() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let _custom_std = h.write_ingot("custom_std", "std", "");
+    let all_ws = "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\", \"ingots/lib\", \"ingots/std\"]\n";
+    let ws = h.write_manifest("ws", all_ws);
+    let app = h.write_ingot(
+        "ws/ingots/app",
+        "app",
+        "std = { path = \"../../../custom_std\" }",
+    );
+    let lib = h.write_ingot("ws/ingots/lib", "lib", "ext = { path = \"../../../ext\" }");
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &lib)
+            .contains(&ext)
+    );
+
+    h.update_manifest(
+        &mut db,
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\", \"ingots/lib\", \"ingots/std\"]\ndefault-members = [\"ingots/app\", \"ingots/lib\"]\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+
+    h.update_manifest(
+        &mut db,
+        "ws/ingots/std",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n\n[dependencies]\next = { path = \"../../../ext\" }\n",
+    );
+    h.update_manifest(&mut db, "ws", all_ws);
+    assert!(!init_ingot(&mut db, &app));
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &ws)
+            .iter()
+            .any(|r| r.url == std)
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &lib)
+            .contains(&ext)
+    );
+
+    assert!(!init_ingot(&mut db, &lib));
+    let final_trusted = db.dependency_graph().trusted_ingots_for(&db, &lib);
+    assert!(final_trusted.contains(&std) && !final_trusted.contains(&ext));
+}
+
+#[test]
+fn direct_init_of_non_default_core_skips_selected_workspace_std() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/core", "ingots/std"],
+        Some(&["ingots/std"]),
+    );
+    let core = h.write_ingot("ws/ingots/core", "core", "");
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "missing = { path = \"../does_not_exist\" }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &core));
+    assert!(!db.dependency_graph().contains_url(&db, &std));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "core"),
+        Some(core)
+    );
+}
+
+#[test]
+fn direct_member_reinit_rediscovers_std_after_nested_workspace_removed() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let outer = h.write_workspace("outer", "outer", &["ingots/app", "nested/std"], None);
+    let app = h.write_ingot(
+        "outer/ingots/app",
+        "app",
+        "ext = { path = \"../../../ext\" }",
+    );
+    let std = h.write_ingot(
+        "outer/nested/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &outer));
+
+    let nested = h.write_workspace("outer/nested", "nested", &["std"], None);
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &std),
+        Some(nested)
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+
+    h.remove("outer/nested/fe.toml");
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &std),
+        Some(outer.clone())
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &outer, "std"),
+        Some(std.clone())
+    );
+    assert_eq!(WorkspaceHarness::dep_url(&db, &app, "std"), Some(std));
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn init_workspace_reconciles_moved_nested_std_from_outer_selection() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let outer = h.write_workspace("outer", "outer", &["ingots/app", "nested/std"], None);
+    let app = h.write_ingot(
+        "outer/ingots/app",
+        "app",
+        "ext = { path = \"../../../ext\" }",
+    );
+    let std = h.write_ingot(
+        "outer/nested/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let nested = h.write_workspace("outer/nested", "nested", &["std"], None);
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &outer));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &std),
+        Some(nested)
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &outer, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn deleting_workspace_manifest_revokes_membership_same_workspace_trust_and_implicit_std() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/app", "ingots/sib", "ingots/std"],
+        None,
+    );
+    let app = h.write_ingot(
+        "ws/ingots/app",
+        "app",
+        "sib = { path = \"../sib\" }\next = { path = \"../../../ext\" }",
+    );
+    let sib = h.write_ingot("ws/ingots/sib", "sib", "");
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&sib)
+    );
+
+    h.remove("ws/fe.toml");
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &app),
+        None
+    );
+    assert!(!db.dependency_graph().is_workspace_root(&db, &ws));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+    let trusted = db.dependency_graph().trusted_ingots_for(&db, &app);
+    assert!(
+        trusted.contains(&app)
+            && !trusted.contains(&sib)
+            && !trusted.contains(&std)
+            && !trusted.contains(&ext)
+    );
+}
+
+#[test]
+fn deleting_selected_std_manifest_does_not_republish_stale_builtin() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace("ws", "ws", &["ingots/app", "ingots/std"], None);
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+
+    h.remove("ws/ingots/std/fe.toml");
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &ws)
+            .iter()
+            .any(|r| r.url == std)
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn direct_member_reinit_revokes_std_when_sibling_renamed_to_std_on_disk() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/app", "ingots/std", "ingots/other"],
+        None,
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let _other = h.write_ingot("ws/ingots/other", "other", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(std.clone())
+    );
+
+    // Rename `other` to `std` on disk without updating `db.workspace()` directly.
+    h.write_manifest(
+        "ws/ingots/other",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+    );
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert!(!is_authorized_builtin_library(
+        &db,
+        std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn dependency_workspace_implicit_std_is_independent_of_init_order() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let app = h.write_ingot(
+        "app",
+        "app",
+        "dep_lib = { path = \"../dep_ws/ingots/dep_lib\", allow_unsafe = true }",
+    );
+    let dep_ws = h.write_workspace("dep_ws", "dep_ws", &["ingots/dep_lib", "ingots/std"], None);
+    let dep_lib = h.write_ingot("dep_ws/ingots/dep_lib", "dep_lib", "");
+    let dep_std = h.write_ingot(
+        "dep_ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+
+    // Cold DB: only `app` is initialized. `dep_ws` is unchecked, yet `dep_lib`
+    // resolves its own workspace `std` identically to a warm DB, while `dep_std`
+    // does NOT receive builtin authority or trust from `app`.
+    let mut cold_db = DriverDataBase::default();
+    assert!(!init_ingot(&mut cold_db, &app));
+    assert!(
+        !cold_db
+            .dependency_graph()
+            .is_checked_workspace(&cold_db, &dep_ws)
+    );
+    assert!(!is_authorized_builtin_library(
+        &cold_db,
+        dep_std.ingot(&cold_db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&cold_db, &dep_lib, "std"),
+        Some(dep_std.clone())
+    );
+    assert!(
+        cold_db
+            .dependency_graph()
+            .reachable_ingots_for(&cold_db, &app)
+            .contains(&dep_std)
+    );
+    assert!(
+        !cold_db
+            .dependency_graph()
+            .trusted_ingots_for(&cold_db, &app)
+            .contains(&dep_std)
+    );
+    assert!(
+        !cold_db
+            .dependency_graph()
+            .trusted_ingots_for(&cold_db, &app)
+            .contains(&ext)
+    );
+
+    // Warm DB: `dep_ws` is initialized first, then `app`. Dependency selection
+    // and trust for `app` are identical, while `dep_std` gains builtin authority
+    // because `dep_ws` itself is checked.
+    let mut warm_db = DriverDataBase::default();
+    assert!(!init_workspace(&mut warm_db, &dep_ws));
+    assert!(!init_ingot(&mut warm_db, &app));
+    assert!(
+        warm_db
+            .dependency_graph()
+            .is_checked_workspace(&warm_db, &dep_ws)
+    );
+    assert!(is_authorized_builtin_library(
+        &warm_db,
+        dep_std.ingot(&warm_db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&warm_db, &dep_lib, "std"),
+        Some(dep_std.clone())
+    );
+    assert_eq!(
+        cold_db
+            .dependency_graph()
+            .reachable_ingots_for(&cold_db, &app),
+        warm_db
+            .dependency_graph()
+            .reachable_ingots_for(&warm_db, &app)
+    );
+    assert_eq!(
+        cold_db
+            .dependency_graph()
+            .trusted_ingots_for(&cold_db, &app),
+        warm_db
+            .dependency_graph()
+            .trusted_ingots_for(&warm_db, &app)
+    );
+}
+
+#[test]
+fn direct_core_reinit_preserves_selected_workspace_std_when_unchanged() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/app", "ingots/core", "ingots/std"],
+        None,
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "ext = { path = \"../../../ext\" }");
+    let core = h.write_ingot("ws/ingots/core", "core", "");
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(!init_ingot(&mut db, &core));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        Some(std.clone())
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(std.clone())
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+
+    let mut fresh_db = DriverDataBase::default();
+    let discovered = fe_driver::discover_and_init(&mut fresh_db, &ws);
+    assert!(discovered.ingot_urls.contains(&ws));
+    assert!(discovered.ingot_urls.contains(&app));
+    assert!(discovered.ingot_urls.contains(&core));
+    assert!(discovered.ingot_urls.contains(&std));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&fresh_db, &app, "core"),
+        Some(core)
+    );
+    assert_eq!(WorkspaceHarness::dep_url(&fresh_db, &app, "std"), Some(std));
+    assert!(
+        fresh_db
+            .dependency_graph()
+            .trusted_ingots_for(&fresh_db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn direct_core_reinit_revokes_std_authority_when_std_manifest_changes() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace("ws", "ws", &["ingots/core", "ingots/std"], None);
+    let core = h.write_ingot("ws/ingots/core", "core", "");
+    let std = h.write_ingot("ws/ingots/std", "std", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(is_authorized_builtin_library(
+        &db,
+        std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+
+    // Modify `std`'s manifest on disk and reinitialize only `core`. Because `std`
+    // was not re-resolved against its updated manifest, its stale builtin
+    // authorization must be revoked.
+    h.write_manifest(
+        "ws/ingots/std",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing = { path = \"../does_not_exist\" }\n",
+    );
+    assert!(!init_ingot(&mut db, &core));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert!(!is_authorized_builtin_library(
+        &db,
+        std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+}
+
+#[test]
+fn nested_workspace_std_with_missing_dep_is_not_resolved_by_outer_app() {
+    let h = WorkspaceHarness::new();
+    let outer = h.write_workspace("outer", "outer", &["ingots/app", "nested/std"], None);
+    let app = h.write_ingot("outer/ingots/app", "app", "");
+    let _nested = h.write_workspace("outer/nested", "nested", &["std"], None);
+    let _std = h.write_ingot(
+        "outer/nested/std",
+        "std",
+        "missing = { path = \"../does_not_exist\" }",
+    );
+
+    let mut cold_db = DriverDataBase::default();
+    assert!(!init_ingot(&mut cold_db, &app));
+    assert_eq!(
+        cold_db
+            .dependency_graph()
+            .workspace_builtin_member(&cold_db, &outer, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&cold_db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+
+    let warm_outer = h.write_workspace(
+        "warm_outer",
+        "warm_outer",
+        &["ingots/app", "nested/std"],
+        None,
+    );
+    let warm_app = h.write_ingot("warm_outer/ingots/app", "app", "");
+    let warm_std = h.write_ingot("warm_outer/nested/std", "std", "");
+
+    let mut warm_db = DriverDataBase::default();
+    assert!(!init_workspace(&mut warm_db, &warm_outer));
+    assert_eq!(
+        warm_db
+            .dependency_graph()
+            .workspace_builtin_member(&warm_db, &warm_outer, "std"),
+        Some(warm_std)
+    );
+
+    let _warm_nested = h.write_workspace("warm_outer/nested", "warm_nested", &["std"], None);
+    h.write_manifest(
+        "warm_outer/nested/std",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing = { path = \"../does_not_exist\" }\n",
+    );
+    assert!(!init_ingot(&mut warm_db, &warm_app));
+    assert_eq!(
+        warm_db
+            .dependency_graph()
+            .workspace_builtin_member(&warm_db, &warm_outer, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&warm_db, &warm_app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+}
+
+#[test]
+fn implicit_std_with_unresolved_dependency_is_not_published_or_cached() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/app", "ingots/core", "ingots/std"],
+        None,
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "");
+    let core = h.write_ingot("ws/ingots/core", "core", "");
+    let std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "missing = { path = \"../does_not_exist\" }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &ws)
+            .iter()
+            .any(|r| r.url == std)
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+
+    assert!(!init_ingot(&mut db, &core));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+}
+
+#[test]
+fn workspace_with_manifest_diagnostics_does_not_resolve_ineligible_std() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_manifest(
+        "ws",
+        "[workspace]\nname = \"ws\"\nversion = \"not-a-semver\"\nmembers = [\"ingots/app\", \"ingots/std\"]\n",
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "");
+    let _std = h.write_ingot(
+        "ws/ingots/std",
+        "std",
+        "missing = { path = \"../does_not_exist\" }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+}
+
+#[test]
+fn init_workspace_with_broken_std_dependency_does_not_publish_or_cache_std() {
+    let h = WorkspaceHarness::new();
+    let _mid = h.write_ingot("mid", "mid", "missing = { path = \"../does_not_exist\" }");
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/app", "ingots/core", "ingots/std"],
+        None,
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "");
+    let core = h.write_ingot("ws/ingots/core", "core", "");
+    let std = h.write_ingot("ws/ingots/std", "std", "mid = { path = \"../../../mid\" }");
+
+    let mut db = DriverDataBase::default();
+    assert!(init_workspace(&mut db, &ws));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    let members = db.dependency_graph().workspace_member_records(&db, &ws);
+    assert!(members.iter().any(|r| r.url == app));
+    assert!(members.iter().any(|r| r.url == core));
+    assert!(!members.iter().any(|r| r.url == std));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "core"),
+        Some(core.clone())
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+
+    assert!(!init_ingot(&mut db, &core));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+}
+
+#[test]
+fn outer_std_remains_selected_when_nested_workspace_claims_second_std() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let outer = h.write_workspace(
+        "outer",
+        "outer",
+        &["ingots/app", "ingots/std", "nested/std"],
+        None,
+    );
+    let app = h.write_ingot("outer/ingots/app", "app", "");
+    let outer_std = h.write_ingot(
+        "outer/ingots/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+    let nested = h.write_workspace("outer/nested", "nested", &["std"], None);
+    let nested_std = h.write_ingot("outer/nested/std", "std", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &outer, "std"),
+        Some(outer_std.clone())
+    );
+    assert!(is_authorized_builtin_library(
+        &db,
+        outer_std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(outer_std.clone())
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+
+    let mut ws_db = DriverDataBase::default();
+    assert!(!init_workspace(&mut ws_db, &outer));
+    assert_eq!(
+        ws_db
+            .dependency_graph()
+            .workspace_builtin_member(&ws_db, &outer, "std"),
+        Some(outer_std.clone())
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&ws_db, &app, "std"),
+        Some(outer_std)
+    );
+    assert_eq!(
+        ws_db
+            .dependency_graph()
+            .workspace_root_for_member(&ws_db, &nested_std),
+        Some(nested)
+    );
+}
+
+#[test]
+fn unsaved_manifest_update_is_preserved_during_init_ingot() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let ws = h.write_workspace("ws", "ws", &["ingots/app"], None);
+    let initial_app = "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\next = { path = \"../../../ext\" }\n";
+    let app = h.write_manifest("ws/ingots/app", initial_app);
+    h.write_raw("ws/ingots/app/src/lib.fe", "pub fn entry() {}\n");
+    let app_fe_toml = app.join("fe.toml").unwrap();
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+
+    let unsaved_app = "[ingot]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\next = { path = \"../../../ext\", allow_unsafe = true }\n";
+    db.workspace()
+        .update(&mut db, app_fe_toml.clone(), unsaved_app.to_string());
+    assert!(db.workspace().is_explicitly_updated(&db, &app_fe_toml));
+
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.workspace()
+            .get(&db, &app_fe_toml)
+            .unwrap()
+            .text(&db)
+            .as_str(),
+        unsaved_app
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+
+    h.write_raw("ws/ingots/app/fe.toml", unsaved_app);
+    assert!(!init_ingot(&mut db, &app));
+    assert!(!db.workspace().is_explicitly_updated(&db, &app_fe_toml));
+
+    h.write_raw("ws/ingots/app/fe.toml", initial_app);
+    assert!(!init_ingot(&mut db, &app));
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn unsaved_workspace_manifest_removal_excludes_dependency_from_same_workspace_trust() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace("ws", "ws", &["ingots/app", "ingots/sib"], None);
+    let app = h.write_ingot("ws/ingots/app", "app", "sib = { path = \"../sib\" }");
+    let sib = h.write_ingot("ws/ingots/sib", "sib", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&sib)
+    );
+
+    // Unsaved edit removes `sib` from `ws/fe.toml` while disk still lists `sib`.
+    let unsaved_ws =
+        "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\"]\n";
+    db.workspace()
+        .update(&mut db, ws.join("fe.toml").unwrap(), unsaved_ws.to_string());
+
+    assert!(!init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &sib),
+        None
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&sib),
+        "unsaved workspace member removal must not be undone when resolving the path dependency"
+    );
+}
+
+#[test]
+fn nested_workspace_member_init_claims_std_from_cached_outer_owner() {
+    let h = WorkspaceHarness::new();
+    let ext = h.write_ingot("ext", "ext", "");
+    let outer = h.write_workspace("outer", "outer", &["ingots/app", "nested/std"], None);
+    let _app = h.write_ingot("outer/ingots/app", "app", "");
+    let nested_std = h.write_ingot(
+        "outer/nested/std",
+        "std",
+        "ext = { path = \"../../../ext\", allow_unsafe = true }",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &outer));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &nested_std),
+        Some(outer.clone())
+    );
+
+    let nested = h.write_workspace("outer/nested", "nested", &["app", "std"], None);
+    let nested_app = h.write_ingot(
+        "outer/nested/app",
+        "app",
+        "ext = { path = \"../../../ext\" }",
+    );
+
+    assert!(!init_ingot(&mut db, &nested_app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_root_for_member(&db, &nested_std),
+        Some(nested.clone())
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &nested, "std"),
+        Some(nested_std.clone())
+    );
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &outer, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &nested_app, "std"),
+        Some(nested_std)
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &nested_app)
+            .contains(&ext)
+    );
+}
+
+#[test]
+fn implicit_std_missing_src_dir_is_not_published_or_cached() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/app", "ingots/core", "ingots/std"],
+        None,
+    );
+    let app = h.write_ingot("ws/ingots/app", "app", "");
+    let core = h.write_ingot("ws/ingots/core", "core", "");
+    let std = h.write_manifest(
+        "ws/ingots/std",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n",
+    );
+
+    let mut db = DriverDataBase::default();
+    assert!(init_ingot(&mut db, &app));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert!(
+        !db.dependency_graph()
+            .workspace_member_records(&db, &ws)
+            .iter()
+            .any(|r| r.url == std)
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+
+    assert!(!init_ingot(&mut db, &core));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert_eq!(
+        WorkspaceHarness::dep_url(&db, &app, "std"),
+        Some(WorkspaceHarness::builtin_std_url())
+    );
+}
+
+#[test]
+fn direct_core_reinit_revokes_non_default_std_authority_when_std_manifest_changes() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace(
+        "ws",
+        "ws",
+        &["ingots/core", "ingots/std"],
+        Some(&["ingots/core"]),
+    );
+    let core = h.write_ingot("ws/ingots/core", "core", "");
+    let std = h.write_ingot("ws/ingots/std", "std", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_ingot(&mut db, &std));
+    assert!(is_authorized_builtin_library(
+        &db,
+        std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+
+    // Modify non-default `std`'s manifest on disk while keeping name/version
+    // valid, then reinitialize only `core`. Stale builtin authority and
+    // snapshot for `std` must be revoked.
+    h.write_manifest(
+        "ws/ingots/std",
+        "[ingot]\nname = \"std\"\nversion = \"0.1.0\"\n\n[dependencies]\nmissing = { path = \"../does_not_exist\" }\n",
+    );
+    assert!(!init_ingot(&mut db, &core));
+    assert_eq!(
+        db.dependency_graph()
+            .workspace_builtin_member(&db, &ws, "std"),
+        None
+    );
+    assert!(!is_authorized_builtin_library(
+        &db,
+        std.ingot(&db).unwrap(),
+        BuiltinLibrary::Std
+    ));
+}
+
+#[test]
+fn workspace_config_parse_error_clears_stale_membership_and_same_workspace_trust() {
+    let h = WorkspaceHarness::new();
+    let ws = h.write_workspace("ws", "ws", &["ingots/app", "ingots/sib"], None);
+    let app = h.write_ingot("ws/ingots/app", "app", "sib = { path = \"../sib\" }");
+    let sib = h.write_ingot("ws/ingots/sib", "sib", "");
+
+    let mut db = DriverDataBase::default();
+    assert!(!init_workspace(&mut db, &ws));
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &sib),
+        Some(ws.clone())
+    );
+    assert!(
+        db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&sib)
+    );
+
+    // Corrupt `ws/fe.toml` so `config_probe` still hints `Workspace` while
+    // `Config::parse` fails (both `[workspace]` and `[ingot]` headers).
+    let broken_ws_toml = "[workspace]\nname = \"ws\"\nversion = \"0.1.0\"\nmembers = [\"ingots/app\", \"ingots/sib\"]\n\n[ingot]\nname = \"bad\"\n";
+    h.update_manifest(&mut db, "ws", broken_ws_toml);
+    assert!(init_workspace(&mut db, &ws));
+
+    assert!(
+        db.dependency_graph()
+            .workspace_member_records(&db, &ws)
+            .is_empty()
+    );
+    assert_eq!(
+        db.dependency_graph().workspace_root_for_member(&db, &sib),
+        None
+    );
+    assert!(
+        !db.dependency_graph()
+            .trusted_ingots_for(&db, &app)
+            .contains(&sib)
     );
 }

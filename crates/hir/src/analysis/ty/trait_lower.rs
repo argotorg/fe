@@ -4,7 +4,7 @@ use crate::hir_def::ModeMarker;
 use crate::{
     core::hir_def::{
         AssocTypeGenericArg, HirIngot, IdentId, ImplTrait, ItemKind, Partial, PathId, Trait,
-        TraitRefId, TypeId as HirTyId, TypeKind as HirTyKind, TypeMode,
+        TraitRefId, TypeMode,
         params::{FuncParamMode, GenericArg},
         scope_graph::ScopeId,
     },
@@ -19,11 +19,10 @@ use super::{
     const_ty::{ConstBodyLowering, LoweringContext},
     fold::{TyFoldable, TyFolder},
     generic_defaults::DefaultApplication,
-    provider::AddressSpace,
     shape::{Shape, lower_shape_value},
     trait_def::{AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId},
     trait_resolution::PredicateListId,
-    ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyBase, TyId},
+    ty_def::{BorrowKind, InvalidCause, PrimTy, ShapeMode, TyId},
     ty_error::first_invalid_ty_cause,
     ty_lower::{lower_generic_arg_list, lower_hir_ty_with_minter},
 };
@@ -64,42 +63,11 @@ fn raw_impl_self_key<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
 ) -> Option<ImplSelfKey<'db>> {
-    fn lower<'db>(
-        db: &'db dyn HirAnalysisDb,
-        ty: HirTyId<'db>,
-        scope: ScopeId<'db>,
-    ) -> Option<ImplSelfKey<'db>> {
-        match ty.data(db) {
-            HirTyKind::Ptr(_) => Some(ImplSelfKey::Prim(PrimTy::Ptr(AddressSpace::Memory))),
-            HirTyKind::Mode(TypeMode::Mut, _) => Some(ImplSelfKey::Prim(PrimTy::BorrowMut)),
-            HirTyKind::Mode(TypeMode::Ref, _) => Some(ImplSelfKey::Prim(PrimTy::BorrowRef)),
-            HirTyKind::Mode(TypeMode::MaybeMut, _) => None,
-            HirTyKind::Mode(TypeMode::Own, inner) => lower(db, inner.to_opt()?, scope),
-            HirTyKind::Path(path) => match resolve_type_path_definition(db, path.to_opt()?, scope)?
-            {
-                NameResKind::Prim(prim) => match TyBase::from(prim) {
-                    TyBase::Prim(prim) => Some(ImplSelfKey::Prim(prim)),
-                    TyBase::Adt(_)
-                    | TyBase::Contract(_)
-                    | TyBase::Func(_)
-                    | TyBase::Closure(_)
-                    | TyBase::Shape(_)
-                    | TyBase::TraitFamily(_) => unreachable!(),
-                },
-                NameResKind::Scope(
-                    scope @ ScopeId::Item(
-                        ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::Contract(_),
-                    ),
-                ) => Some(ImplSelfKey::Item(scope)),
-                NameResKind::Scope(_) => None,
-            },
-            HirTyKind::Tuple(tuple) => Some(ImplSelfKey::Prim(PrimTy::Tuple(tuple.data(db).len()))),
-            HirTyKind::Array(..) => Some(ImplSelfKey::Prim(PrimTy::Array)),
-            HirTyKind::Never | HirTyKind::TraitFamily(_) => None,
-        }
-    }
-
-    lower(db, impl_trait.type_ref(db).to_opt()?, impl_trait.scope())
+    super::trait_resolution::candidates::raw_self_key(
+        db,
+        impl_trait.type_ref(db).to_opt()?,
+        impl_trait.scope(),
+    )
 }
 
 /// Collect all local trait implementors in the ingot.
@@ -162,12 +130,27 @@ pub(crate) fn lower_impl_trait<'db>(
     ))
 }
 
+/// The checked implementation identity used for selection and method lookup.
+/// Neither operation needs the definitions of unrelated associated types.
+pub(crate) fn checked_impl_header<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> Option<ImplementorId<'db>> {
+    Some(ImplementorId::new(
+        db,
+        impl_trait.trait_inst_result(db).ok()?,
+        impl_trait.impl_params(db),
+        IndexMap::new(),
+        ImplementorOrigin::Hir(impl_trait),
+    ))
+}
+
 pub(crate) fn complete_selected_impl<'db>(
     db: &'db dyn HirAnalysisDb,
     selected: ImplementorId<'db>,
 ) -> Option<ImplementorId<'db>> {
     match selected.origin(db) {
-        ImplementorOrigin::Hir(impl_trait) => lower_impl_trait(db, impl_trait),
+        ImplementorOrigin::Hir(impl_trait) => checked_impl_header(db, impl_trait),
         ImplementorOrigin::VirtualContract(_)
         | ImplementorOrigin::Assumption
         | ImplementorOrigin::Callable
@@ -342,6 +325,43 @@ fn lower_impl_trait_candidate<'db>(
         types,
         implementor.origin(db),
     ))
+}
+
+/// What a trait impl obliges its implementation to prove, with the parameters
+/// of the impl abstract: the supertraits of its trait and the bounds its trait
+/// puts on its associated types, instantiated with the impl's own trait
+/// arguments. The declaration's check proves each once; the second element names
+/// the associated type a bound is on, and is `None` for a supertrait.
+pub(crate) fn impl_declaration_obligations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> Vec<(TraitInstId<'db>, Option<IdentId<'db>>)> {
+    let Ok(trait_inst) = impl_trait.trait_inst_result(db) else {
+        return Vec::new();
+    };
+    let trait_def = trait_inst.def(db);
+    let trait_args = trait_inst.args(db);
+    let mut obligations = Vec::new();
+    for assoc in trait_def.assoc_types(db) {
+        // A bound reads its subject, not the definitions of sibling types.
+        if assoc.bounds(db).next().is_none() {
+            continue;
+        }
+        let Some(name) = assoc.name(db) else { continue };
+        let Some(subject) = lower_checked_impl_assoc_ty(db, impl_trait, name) else {
+            continue;
+        };
+        for bound_inst in assoc.bounds_on_subject_with_owner(db, subject, trait_inst.self_ty(db)) {
+            obligations.push((
+                Binder::bind(trait_def.into(), bound_inst).instantiate(db, trait_args),
+                Some(name),
+            ));
+        }
+    }
+    for super_trait in trait_def.super_traits(db) {
+        obligations.push((super_trait.instantiate(db, trait_args), None));
+    }
+    obligations
 }
 
 /// Lower only the part of an impl needed to index and select it.
