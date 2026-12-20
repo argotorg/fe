@@ -2155,8 +2155,9 @@ fn resolve_type_member<'db>(
         let parent_has_args = path
             .parent(db)
             .is_some_and(|parent| parent.generic_args(db).is_given(db));
-        if !parent_has_args
-            && matches!(parent_res, Some(PathRes::TyAlias(_, _, ref args)) if args.as_ref().is_none_or(Vec::is_empty))
+        if matches!(parent_res, Some(PathRes::TyAlias(ref alias, _, ref args)) if !parent_has_args
+            && args.as_ref().is_none_or(Vec::is_empty)
+            || alias.alias_to(db).skip_binder().has_invalid(db))
         {
             return Err(PathResError::new(PathResErrorKind::InvalidGenericArg, path));
         }
@@ -2224,7 +2225,7 @@ fn resolve_type_member<'db>(
         {
             *decided_by_value = true;
             reject_generic_args(db, path)?;
-            return Ok(PathRes::InherentConst(ty, impl_, ident));
+            return Ok(PathRes::InherentConst(lookup_ty, impl_, ident));
         }
 
         // Probe impls across both the call-site scope and the receiver type's ingot so
@@ -2363,7 +2364,7 @@ fn resolve_type_member<'db>(
     // like `T::IntoIter::Item` into `T::Item`.
     let seg_args =
         lower_generic_arg_list(db, path.generic_args(db), scope, assumptions, lowering_cx);
-    let evidence = assoc_ty_candidate_evidence(db, ty, assumptions);
+    let evidence = assoc_ty_candidate_evidence(db, lookup_ty, assumptions);
     let mut dedup: IndexMap<TyId<'db>, AssociatedTypeCandidate<'db>> = IndexMap::new();
     let record_operands = lowering_cx.records_const_dependencies();
     for (inst, ty_candidate) in assoc_tys.iter().copied() {

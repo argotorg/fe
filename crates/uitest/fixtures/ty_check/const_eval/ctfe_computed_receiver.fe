@@ -139,6 +139,7 @@ impl HasItem for Box {
 }
 
 impl<A> Box<A> {
+    const ITAG: u32 = 5
     fn bump(mut self) -> u32 {
         1
     }
@@ -308,9 +309,72 @@ fn value_mut_method(_ x: mut pick_ty(1)<u32>) -> u32 {
     x.bump()
 }
 
-// 7. Associated consts, associated types, and enum variants on computed receivers.
+// 7. Associated consts, inherent consts, associated types, and enum variants.
 fn assoc_const_and_enum() -> u32 {
-    let _c = pick_enum(1)::One
+    let c = pick_enum(1)::One
+    let tag: u32 = match c {
+        (if true { Choice } else { Choice })::One => 1,
+        _ => 0,
+    }
     let _v: Pick<1>::Item = 7
-    Pick<1>::TAG + rpow(Pair, 2)::TAG
+    Pick<1>::TAG + rpow(Pair, 2)::TAG + pick_ty(1)<u32>::ITAG + Applied<u32, 1>::ITAG + tag
 }
+
+// 8. Binary, unary, and aug-assign operators on unnormalized TypeEval receivers.
+trait AddBox {
+    fn add_val(self, _ rhs: Self) -> u32
+}
+
+impl AddBox for Box<u32> {
+    fn add_val(self, _ rhs: Self) -> u32 {
+        self.a + rhs.a
+    }
+}
+
+impl core::ops::Add for Box<u32> {
+    type Output = Box<u32>
+    fn add(own self, _ rhs: own Self) -> Self::Output {
+        Box { a: self.a + rhs.a }
+    }
+}
+
+fn bin_op_on_computed(_ a: own Applied<u32, 1>, _ b: own Applied<u32, 1>) -> Box<u32> {
+    a + b
+}
+
+const fn num_ty(_ n: usize) -> Type {
+    if n == 0 {
+        i32
+    } else {
+        num_ty(n - 1)
+    }
+}
+
+type Num<const N: usize> = num_ty(N)
+
+fn builtin_ops_on_computed(_ a: mut Num<1>, _ b: Num<1>) -> i32 {
+    a += b
+    let c: i32 = a + b
+    return -c
+}
+
+// 9. CTFE execution checks verifying computed receiver methods and inherent consts evaluate cleanly.
+const CHECK_PICK_SIZE: u32 = Pick<1>::size()
+const CHECK_ITAG: u32 = pick_ty(1)<u32>::ITAG
+const CHECK_APPLIED_ITAG: u32 = Applied<u32, 1>::ITAG
+const CHECK_RPOW_SIZE: u32 = rpow(Pair, 3)::size()
+const CHECK_RPOW_FFT: u32 = rpow(Pair, 3)::fft(5)
+
+const fn verify_computed_receiver_exec() -> u32 {
+    assert!(CHECK_PICK_SIZE == 1)
+    assert!(CHECK_ITAG == 5)
+    assert!(CHECK_APPLIED_ITAG == 5)
+    assert!(CHECK_RPOW_SIZE == 8)
+    assert!(CHECK_RPOW_FFT == 40)
+    assert!(Pick<1>::size() == 1)
+    assert!(rpow(Pair, 3)::size() == 8)
+    assert!(pick_ty(1)<u32>::ITAG == 5)
+    1
+}
+
+const EXEC_OK: u32 = verify_computed_receiver_exec()

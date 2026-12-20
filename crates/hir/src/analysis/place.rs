@@ -258,8 +258,18 @@ pub fn is_pointer_place_expr<'db>(
 }
 
 pub fn projectable_place_ty<'db>(db: &'db dyn HirAnalysisDb, mut ty: TyId<'db>) -> TyId<'db> {
-    while let Some((_, inner)) = ty.as_capability(db) {
-        ty = inner;
+    loop {
+        if let Some((_, inner)) = ty.as_capability(db) {
+            ty = inner;
+            continue;
+        }
+        if let crate::analysis::ty::ty_def::TyData::TypeEval(eval) = ty.data(db)
+            && let Some(evaluated) = crate::analysis::ty::normalize::eval_type_eval(db, *eval)
+        {
+            ty = evaluated;
+            continue;
+        }
+        break;
     }
     ty
 }

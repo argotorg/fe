@@ -86,8 +86,10 @@ pub(crate) enum ProbeKind {
     LShiftOpensGenericArgs,
     /// A path followed by `(`, i.e. a call in const generic argument position.
     ConstCall,
-    /// A computed type path root (`f(...)::...` or `(type_expr)::...`).
-    ComputedTypePath,
+    /// A parenthesized computed type path root (`(type_expr)::...`).
+    ParenTypePath,
+    /// A call-shaped computed type path root (`f(...)::...`).
+    CallTypePath,
     /// A generic argument list, as opposed to a comparison. `expr_path`
     /// marks a segment of an expression's path (see
     /// `path::PathSegmentScope`).

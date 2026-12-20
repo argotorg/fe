@@ -790,6 +790,15 @@ impl<'db> TyChecker<'db> {
         method: &str,
         base_ty: Option<TyId<'db>>,
     ) -> Option<TraitInstId<'db>> {
+        let receiver_ty = if receiver_ty.contains_type_eval(self.db) {
+            let normalized = self.normalize_ty(receiver_ty);
+            if normalized.has_invalid(self.db) {
+                return None;
+            }
+            normalized
+        } else {
+            receiver_ty
+        };
         let canonical = Canonicalized::new(self.db, receiver_ty);
         let (cand, confirm) = match select_method_candidate(
             self.db,

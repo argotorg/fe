@@ -3,28 +3,40 @@ source: crates/uitest/tests/ty_check.rs
 expression: diags
 input_file: fixtures/ty_check/const_eval/ctfe_computed_receiver_errors.fe
 ---
-error[2-0010]: no method named `absent` found for pick_ty(1) `pick_ty(1)`
-   ┌─ ctfe_computed_receiver_errors.fe:98:14
+error[2-0002]: `MissingType` is not found
+   ┌─ ctfe_computed_receiver_errors.fe:91:19
    │
-98 │     Pick<1>::absent()
-   │              ^^^^^^ method not found in `pick_ty(1)`
+91 │ type BadWrap<T> = MissingType<T>
+   │                   ^^^^^^^^^^^ `MissingType` is not found
+
+error[2-0002]: `UnknownType` is not found
+    ┌─ ctfe_computed_receiver_errors.fe:136:16
+    │
+136 │     pick_ty(1)<UnknownType>::size()
+    │                ^^^^^^^^^^^ `UnknownType` is not found
+
+error[2-0010]: no method named `absent` found for pick_ty(1) `pick_ty(1)`
+    ┌─ ctfe_computed_receiver_errors.fe:104:14
+    │
+104 │     Pick<1>::absent()
+    │              ^^^^^^ method not found in `pick_ty(1)`
 
 error[2-0010]: no method named `absent` found for struct `Box`
-    ┌─ ctfe_computed_receiver_errors.fe:102:17
+    ┌─ ctfe_computed_receiver_errors.fe:108:17
     │
-102 │     pick_ty(1)::absent()
+108 │     pick_ty(1)::absent()
     │                 ^^^^^^ method not found in `Box`
 
 error[2-0010]: no method named `size` found for pick_ty(const N: usize) `pick_ty(const N: usize)`
-    ┌─ ctfe_computed_receiver_errors.fe:125:14
+    ┌─ ctfe_computed_receiver_errors.fe:131:14
     │
-125 │     Pick<N>::size()
+131 │     Pick<N>::size()
     │              ^^^^ method not found in `pick_ty(const N: usize)`
 
 error[2-0016]: multiple trait candidates found
-   ┌─ ctfe_computed_receiver_errors.fe:89:14
+   ┌─ ctfe_computed_receiver_errors.fe:95:14
    │
-89 │     Pick<1>::size()
+95 │     Pick<1>::size()
    │              ^^^^
    │              │
    │              `size` is ambiguous
@@ -32,9 +44,9 @@ error[2-0016]: multiple trait candidates found
    │              candidate: `Second::size`
 
 error[2-0016]: multiple trait candidates found
-   ┌─ ctfe_computed_receiver_errors.fe:93:17
+   ┌─ ctfe_computed_receiver_errors.fe:99:17
    │
-93 │     pick_ty(1)::size()
+99 │     pick_ty(1)::size()
    │                 ^^^^
    │                 │
    │                 `size` is ambiguous
@@ -42,9 +54,9 @@ error[2-0016]: multiple trait candidates found
    │                 candidate: `Second::size`
 
 error[2-0017]: trait is not in the scope
-    ┌─ ctfe_computed_receiver_errors.fe:107:14
+    ┌─ ctfe_computed_receiver_errors.fe:113:14
     │
-107 │     Pick<1>::secret()
+113 │     Pick<1>::secret()
     │              ^^^^^^
     │              │
     │              consider importing one of the following traits into the scope to resolve the ambiguity
@@ -62,3 +74,15 @@ error[3-0036]: assertion failed in const context
    │
 79 │     assert!(false)
    │     ^^^^^^^^^^^^^^ `assert!` evaluated to `false`
+
+error[3-0036]: assertion failed in const context
+   ┌─ ctfe_computed_receiver_errors.fe:84:5
+   │
+84 │     assert!(false)
+   │     ^^^^^^^^^^^^^^ `assert!` evaluated to `false`
+
+error[8-0030]: value is expected
+    ┌─ ctfe_computed_receiver_errors.fe:144:14
+    │
+144 │     let _x = PosPick<0>
+    │              ^^^^^^^^^^ `type` cannot be used as a value

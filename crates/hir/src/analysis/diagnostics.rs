@@ -1360,7 +1360,16 @@ impl DiagnosticVoucher for PathResDiag<'_> {
                         let trait_name = trait_.pretty_print(db);
                         format!("<{ty} as {trait_name}>")
                     }
-                    PathKind::Type(type_) => type_.pretty_print(db),
+                    PathKind::Type(type_) => {
+                        let printed = type_.pretty_print(db);
+                        if matches!(type_.data(db), crate::hir_def::TypeKind::Expr(_, _))
+                            && (printed.starts_with("if ") || printed.starts_with("match "))
+                        {
+                            format!("({printed})")
+                        } else {
+                            printed
+                        }
+                    }
                 };
                 let mut labels = vec![SubDiagnostic {
                     style: LabelStyle::Primary,

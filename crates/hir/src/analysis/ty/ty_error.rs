@@ -688,6 +688,10 @@ impl<'db> WrittenTyChecker<'_, 'db> {
                 trait_,
             );
         }
+        if let PathKind::Type(type_) = path.kind(db) {
+            let span = path_span.clone().segment(path.segment_index(db)).ty();
+            self.visit_ty(&mut VisitorCtxt::new(db, scope, span), type_);
+        }
         for (arg, span) in path_generic_args(db, path, path_span) {
             if family_ancestor && matches!(arg, GenericArg::AssocType(_)) {
                 walk_generic_arg(self, &mut VisitorCtxt::new(db, scope, span), arg);

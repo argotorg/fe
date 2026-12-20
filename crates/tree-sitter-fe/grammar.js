@@ -1028,7 +1028,8 @@ module.exports = grammar({
 
     // scoped_path: used in both expression and type contexts
     // Left side uses _path for recursive qualification.
-    // Also supports generic args on intermediate segments: Foo<T>::method
+    // Also supports generic args on intermediate segments: Foo<T>::method,
+    // and computed type roots: rpow(Pair, 3)::fft, (if cond { A } else { B })::new
     scoped_path: $ => choice(
       prec(1, seq(
         field('path', $._path),
@@ -1039,6 +1040,20 @@ module.exports = grammar({
       prec(1, seq(
         field('path', $._path),
         field('type_arguments', $.generic_arg_list),
+        '::',
+        field('name', choice($._contextual_identifier, 'self', 'Self', 'super', 'ingot')),
+      )),
+      // Computed call path root: rpow(Pair, 3)::fft, rpow(Pair, 1)<u256>::make
+      prec(1, seq(
+        field('path', $._path),
+        field('arguments', $.call_arg_list),
+        optional(field('type_arguments', $.generic_arg_list)),
+        '::',
+        field('name', choice($._contextual_identifier, 'self', 'Self', 'super', 'ingot')),
+      )),
+      // Parenthesized computed type root: (if cond { A } else { B })::new
+      prec(1, seq(
+        field('path', $.paren_expression),
         '::',
         field('name', choice($._contextual_identifier, 'self', 'Self', 'super', 'ingot')),
       )),

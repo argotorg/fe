@@ -233,20 +233,22 @@ pub(super) fn is_qualified_type<S: TokenStream>(parser: &mut Parser<S>) -> bool 
 }
 
 pub(super) fn is_paren_type_path<S: TokenStream>(parser: &mut Parser<S>) -> bool {
-    parser.probe(ProbeKind::ComputedTypePath, |parser| {
+    parser.probe(ProbeKind::ParenTypePath, |parser| {
         parser.bump_if(SyntaxKind::LParen)
             && parse_type(parser, None).is_ok()
             && parser.bump_if(SyntaxKind::RParen)
-            && parser.current_kind() == Some(SyntaxKind::Colon2)
+            && parser.current_kind_same_line() == Some(SyntaxKind::Colon2)
+            && parser.peek_two() != (Some(SyntaxKind::Colon2), Some(SyntaxKind::Lt))
     })
 }
 
 fn is_call_type_path<S: TokenStream>(parser: &mut Parser<S>) -> bool {
-    parser.probe(ProbeKind::ComputedTypePath, |parser| {
+    parser.probe(ProbeKind::CallTypePath, |parser| {
         parser.parses_without_error(PathTypeScope::new(true))
             && parser.current_kind() == Some(SyntaxKind::LParen)
             && parser.parses_without_error(CallTypeScope::default())
-            && parser.current_kind() == Some(SyntaxKind::Colon2)
+            && parser.current_kind_same_line() == Some(SyntaxKind::Colon2)
+            && parser.peek_two() != (Some(SyntaxKind::Colon2), Some(SyntaxKind::Lt))
     })
 }
 

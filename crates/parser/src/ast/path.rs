@@ -168,4 +168,35 @@ mod tests {
         assert_eq!(segments.next().unwrap().ident().unwrap().text(), "Dep");
         assert!(segments.next().is_none());
     }
+
+    #[test]
+    #[wasm_bindgen_test]
+    fn computed_type_path_roots() {
+        let call_path = parse_path("rpow(Pair, 3)::fft");
+        let mut segs = call_path.segments();
+        assert!(matches!(
+            segs.next().unwrap().kind(),
+            Some(PathSegmentKind::Type(_))
+        ));
+        assert_eq!(segs.next().unwrap().ident().unwrap().text(), "fft");
+        assert!(segs.next().is_none());
+
+        let applied_path = parse_path("rpow(Pair, 1)<u256>::make");
+        let mut segs = applied_path.segments();
+        assert!(matches!(
+            segs.next().unwrap().kind(),
+            Some(PathSegmentKind::Type(_))
+        ));
+        assert_eq!(segs.next().unwrap().ident().unwrap().text(), "make");
+        assert!(segs.next().is_none());
+
+        let paren_path = parse_path("(if true { A } else { B })::new");
+        let mut segs = paren_path.segments();
+        assert!(matches!(
+            segs.next().unwrap().kind(),
+            Some(PathSegmentKind::Type(_))
+        ));
+        assert_eq!(segs.next().unwrap().ident().unwrap().text(), "new");
+        assert!(segs.next().is_none());
+    }
 }

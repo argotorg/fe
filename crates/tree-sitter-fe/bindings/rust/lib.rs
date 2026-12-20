@@ -112,6 +112,27 @@ fn f<T: Has<Constraint = u8, Fn = u8, FnMut = u8>>() {}
     }
 
     #[test]
+    fn computed_type_path_roots() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&super::LANGUAGE.into())
+            .expect("Error loading Fe parser");
+        for source in [
+            "fn f() -> u32 { rpow(Pair, 3)::fft(5) }",
+            "fn g() -> Pair<u256> { rpow(Pair, 1)<u256>::make(1, 2) }",
+            "fn h() -> u32 { (if cond { A } else { B })::new() }",
+        ] {
+            let tree = parser.parse(source, None).unwrap();
+            let root = tree.root_node();
+            assert!(
+                !root.has_error(),
+                "tree-sitter-fe failed to parse `{source}`:\n{}",
+                root.to_sexp()
+            );
+        }
+    }
+
+    #[test]
     fn test_can_load_grammar() {
         let mut parser = tree_sitter::Parser::new();
         parser

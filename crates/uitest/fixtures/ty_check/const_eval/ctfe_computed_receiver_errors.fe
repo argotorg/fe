@@ -75,14 +75,20 @@ const fn pos_pick(_ n: usize) -> Type<* -> *> {
     Box
 }
 
-const fn fail_ty() -> Type {
+const fn fail_direct_ty() -> Type {
+    assert!(false)
+    u256
+}
+
+const fn fail_alias_ty() -> Type {
     assert!(false)
     u256
 }
 
 type Pick<const N: usize> = pick_ty(N)
 type PosPick<const N: usize> = pos_pick(N)
-type Bad = fail_ty()
+type Bad = fail_alias_ty()
+type BadWrap<T> = MissingType<T>
 
 // 1. Ambiguous trait method must not be silently disambiguated.
 fn ambiguity_alias() -> u32 {
@@ -109,7 +115,7 @@ fn hidden_trait() -> u32 {
 
 // 4. Failing TypeEval must propagate CTFE failure without spurious 2-0010.
 fn failing_direct() -> u32 {
-    fail_ty()::size()
+    fail_direct_ty()::size()
 }
 
 fn failing_generic_alias() -> u32 {
@@ -123,4 +129,17 @@ fn failing_non_generic_alias() -> u32 {
 // 5. Blocked neutral TypeEval without a where bound must fail cleanly.
 fn unbound_neutral<const N: usize>() -> u32 {
     Pick<N>::size()
+}
+
+// 6. Non-CTFE errors in computed type roots and invalid generic aliases must be reported.
+fn unknown_arg_in_computed_root() -> u32 {
+    pick_ty(1)<UnknownType>::size()
+}
+
+fn bad_generic_alias_receiver() -> u32 {
+    BadWrap<u32>::size()
+}
+
+fn failing_alias_in_value_position() {
+    let _x = PosPick<0>
 }

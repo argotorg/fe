@@ -255,7 +255,16 @@ impl<'db> PathId<'db> {
                     trait_.pretty_print(db)
                 )
             }
-            PathKind::Type(type_) => type_.pretty_print(db),
+            PathKind::Type(type_) => {
+                let printed = type_.pretty_print(db);
+                if matches!(type_.data(db), super::TypeKind::Expr(_, _))
+                    && (printed.starts_with("if ") || printed.starts_with("match "))
+                {
+                    format!("({printed})")
+                } else {
+                    printed
+                }
+            }
         };
 
         if let Some(parent) = self.parent(db) {
