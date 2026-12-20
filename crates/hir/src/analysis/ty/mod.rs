@@ -1008,10 +1008,9 @@ pub fn resolve_func_root_effect_ty<'db>(
 pub fn resolve_const_root_effect_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
+    _assumptions: PredicateListId<'db>,
 ) -> Option<TyId<'db>> {
     corelib::resolve_lib_type_path(db, scope, "core::reflect::CompileTime")
-        .or_else(|| resolve_ty_path(db, &["core", "reflect", "CompileTime"], scope, assumptions))
 }
 
 fn resolve_ty_path<'db>(

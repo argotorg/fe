@@ -3651,6 +3651,14 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                 root_ty,
             } => {
                 let root = root_ty.pretty_print(db);
+                let note = match owner {
+                    EffectParamOwner::Const(_) => format!(
+                        "a `const` item receives its effects from the compile-time root effect, `{root}`"
+                    ),
+                    _ => format!(
+                        "a test or `main` receives its effects from the target's root effect, `{root}`"
+                    ),
+                };
                 CompleteDiagnostic {
                     severity,
                     message: "unsupported entry effect".to_string(),
@@ -3662,9 +3670,7 @@ impl DiagnosticVoucher for BodyDiag<'_> {
                         ),
                         span: owner.effect_param_ty_span(db, *idx).resolve(db),
                     }],
-                    notes: vec![format!(
-                        "a test or `main` receives its effects from the target's root effect, `{root}`"
-                    )],
+                    notes: vec![note],
                     error_code,
                 }
             }

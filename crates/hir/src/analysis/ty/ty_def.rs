@@ -1014,6 +1014,7 @@ impl<'db> TyId<'db> {
 
         base.ingot(db)
             .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
+            && adt_ref.scope().top_mod(db).name(db).data(db) == "reflect"
     }
 
     pub(crate) fn is_param(self, db: &dyn HirAnalysisDb) -> bool {

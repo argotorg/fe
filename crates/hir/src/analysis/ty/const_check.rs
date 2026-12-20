@@ -52,15 +52,67 @@ impl EvalProfile {
     }
 }
 
-/// Returns `true` when `const_` has a `uses (...)` clause backed by the
-/// compile-time root capability provider (`core::reflect::CompileTime`).
+/// Returns `true` when `const_` declares a valid, immutable `uses (...)` clause
+/// requesting `core::reflect::Reflect` or `core::reflect::CompileTime` from the
+/// compile-time root capability provider.
 fn const_has_root_capabilities(db: &dyn HirAnalysisDb, const_: crate::hir_def::Const<'_>) -> bool {
-    const_.has_effects(db)
-        && !crate::analysis::ty::provider::registered_root_providers(
-            db,
-            EffectParamSite::Const(const_),
-        )
-        .is_empty()
+    if !const_.has_effects(db) {
+        return false;
+    }
+    let Some(root_ty) = crate::analysis::ty::provider::registered_root_providers(
+        db,
+        EffectParamSite::Const(const_),
+    )
+    .first()
+    .map(|registration| registration.provider_ty) else {
+        return false;
+    };
+    let reflect_trait = crate::analysis::ty::corelib::resolve_core_trait(
+        db,
+        const_.scope(),
+        &["reflect", "Reflect"],
+    );
+    let requirements = EffectEnvView::new(EffectParamSite::Const(const_)).requirements(db);
+    if requirements.len() != const_.effects(db).data(db).len() || requirements.is_empty() {
+        return false;
+    }
+    let mut requests_reflect = false;
+    for req in &requirements {
+        if req.is_mut {
+            return false;
+        }
+        match req.key {
+            EffectRequirementKey::Type(ty) => {
+                if ty != root_ty {
+                    return false;
+                }
+                requests_reflect = true;
+            }
+            EffectRequirementKey::Trait(trait_inst) => {
+                let goal = super::trait_def::TraitInstId::new(
+                    db,
+                    trait_inst.def(db),
+                    std::iter::once(root_ty)
+                        .chain(trait_inst.args(db).iter().copied().skip(1))
+                        .collect::<Vec<_>>(),
+                    trait_inst.assoc_type_bindings(db).clone(),
+                    trait_inst.mode(db),
+                );
+                if !crate::analysis::ty::trait_resolution::goal_holds(
+                    db,
+                    TraitSolveCx::new(db, const_.scope()),
+                    goal,
+                ) {
+                    return false;
+                }
+                if reflect_trait.is_some_and(|reflect| trait_inst.def(db) == reflect) {
+                    requests_reflect = true;
+                }
+            }
+            EffectRequirementKey::Row(_) | EffectRequirementKey::Other => return false,
+        }
+    }
+    requests_reflect
 }
 
 /// Resolves the evaluation profile for the enclosing `const` item of `scope`

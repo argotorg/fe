@@ -2718,10 +2718,14 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
     }
 
     fn record_reflected_ty(&mut self, ty: TyId<'db>) {
+        use crate::analysis::ty::trait_resolution::PredicateListId;
         use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_ty};
+        use rustc_hash::FxHashSet;
+
         struct IngotCollector<'db, 'a> {
             db: &'db dyn HirAnalysisDb,
             ingots: &'a mut Vec<Ingot<'db>>,
+            visited_adts: FxHashSet<TyId<'db>>,
         }
         impl<'db> TyVisitor<'db> for IngotCollector<'db, '_> {
             fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -2734,12 +2738,33 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 {
                     self.ingots.push(ingot);
                 }
+                if let TyData::TyBase(TyBase::Adt(adt)) = ty.base_ty(self.db).data(self.db)
+                    && self.visited_adts.insert(ty)
+                {
+                    let args = ty.generic_args(self.db);
+                    if args.len() == adt.params(self.db).len() {
+                        let scope = adt.scope(self.db);
+                        let empty = PredicateListId::empty_list(self.db);
+                        for variant_fields in adt.fields(self.db) {
+                            for field_ty in variant_fields.iter_types(self.db) {
+                                let inst = normalize_ty(
+                                    self.db,
+                                    field_ty.instantiate(self.db, args),
+                                    scope,
+                                    empty,
+                                );
+                                self.visit_ty(inst);
+                            }
+                        }
+                    }
+                }
                 walk_ty(self, ty);
             }
         }
         let mut collector = IngotCollector {
             db: self.db,
             ingots: &mut self.reflected_ingots,
+            visited_adts: FxHashSet::default(),
         };
         ty.visit_with(&mut collector);
     }
@@ -2760,11 +2785,26 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 .assumptions(),
         );
         if ty.has_invalid(self.db) {
-            let message = first_invalid_ty_cause(self.db, ty).map_or_else(
-                || "invalid type in reflection query".to_string(),
-                |c| c.pretty_print(self.db),
-            );
-            return Err(CtfeError::InvalidOperation { origin, message }.into());
+            if let Some(cause) = first_invalid_ty_cause(self.db, ty) {
+                if matches!(
+                    cause,
+                    InvalidCause::ConstEvalRecursiveConst { .. }
+                        | InvalidCause::AliasCycle(_)
+                        | InvalidCause::TypeLoweringCycle
+                ) {
+                    return Err(CtfeError::RecursiveConst { origin }.into());
+                }
+                return Err(CtfeError::InvalidOperation {
+                    origin,
+                    message: cause.pretty_print(self.db),
+                }
+                .into());
+            }
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: "invalid type in reflection query".to_string(),
+            }
+            .into());
         }
         // Strictness law (Fire Triangle soundness): block on any open or
         // neutral type so reflection never returns an eager approximation.
@@ -2782,6 +2822,46 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         }
         self.record_reflected_ty(ty);
         Ok(ty)
+    }
+
+    fn reflect_type_size_bytes(
+        &self,
+        ty: TyId<'db>,
+        origin: SemOrigin<'db>,
+    ) -> EvalResult<'db, u64> {
+        runtime_size_bytes(self.db, ty)
+            .map_err(|error| match error {
+                RuntimeSizeError::Overflow => CtfeError::ArithmeticOverflow { origin },
+                RuntimeSizeError::UnavailableConcrete => CtfeError::InvalidOperation {
+                    origin,
+                    message: "concrete type size could not be determined".to_string(),
+                },
+                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalDivisionByZero { .. }) => {
+                    CtfeError::DivisionByZero { origin }
+                }
+                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalArithmeticOverflow {
+                    ..
+                }) => CtfeError::ArithmeticOverflow { origin },
+                RuntimeSizeError::InvalidType(InvalidCause::ConstEvalNegativeExponent {
+                    ..
+                }) => CtfeError::NegativeExponent { origin },
+                RuntimeSizeError::InvalidType(
+                    InvalidCause::ConstEvalRecursiveConst { .. }
+                    | InvalidCause::AliasCycle(_)
+                    | InvalidCause::TypeLoweringCycle,
+                ) => CtfeError::RecursiveConst { origin },
+                RuntimeSizeError::InvalidType(cause) => CtfeError::InvalidOperation {
+                    origin,
+                    message: cause.pretty_print(self.db),
+                },
+            })?
+            .ok_or_else(|| {
+                EvalStop::Blocked(BlockedInfo::new(
+                    ConstDemandKind::Reflection,
+                    ConstDependency::Type(ty),
+                    origin,
+                ))
+            })
     }
 
     fn eval_reflect_intrinsic(
@@ -2808,7 +2888,10 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 let rhs_ty = self.expect_type_const(rhs, origin)?;
                 let lhs_ty = self.require_finished_type(instance, lhs_ty, origin)?;
                 let rhs_ty = self.require_finished_type(instance, rhs_ty, origin)?;
-                Ok(CtfeConstValue::bool(lhs_ty == rhs_ty))
+                Ok(CtfeConstValue::bool(
+                    crate::analysis::semantic::consts::const_identity_ty(self.db, lhs_ty)
+                        == crate::analysis::semantic::consts::const_identity_ty(self.db, rhs_ty),
+                ))
             }
             ReflectIntrinsic::SizeOf => {
                 let [arg] = args else {
@@ -2816,34 +2899,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 };
                 let ty = self.expect_type_const(arg, origin)?;
                 let ty = self.require_finished_type(instance, ty, origin)?;
-                let size = runtime_size_bytes(self.db, ty)
-                    .map_err(|error| match error {
-                        RuntimeSizeError::Overflow => CtfeError::ArithmeticOverflow { origin },
-                        RuntimeSizeError::UnavailableConcrete => CtfeError::InvalidOperation {
-                            origin,
-                            message: "concrete type size could not be determined".to_string(),
-                        },
-                        RuntimeSizeError::InvalidType(InvalidCause::ConstEvalDivisionByZero {
-                            ..
-                        }) => CtfeError::DivisionByZero { origin },
-                        RuntimeSizeError::InvalidType(
-                            InvalidCause::ConstEvalArithmeticOverflow { .. },
-                        ) => CtfeError::ArithmeticOverflow { origin },
-                        RuntimeSizeError::InvalidType(
-                            InvalidCause::ConstEvalNegativeExponent { .. },
-                        ) => CtfeError::NegativeExponent { origin },
-                        RuntimeSizeError::InvalidType(cause) => CtfeError::InvalidOperation {
-                            origin,
-                            message: cause.pretty_print(self.db),
-                        },
-                    })?
-                    .ok_or_else(|| {
-                        EvalStop::Blocked(BlockedInfo::new(
-                            ConstDemandKind::Reflection,
-                            ConstDependency::Type(ty),
-                            origin,
-                        ))
-                    })?;
+                let size = self.reflect_type_size_bytes(ty, origin)?;
                 Ok(CtfeConstValue::int(self.db, result_ty, BigInt::from(size)))
             }
             ReflectIntrinsic::KindOf => {
@@ -2912,26 +2968,28 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         instance.key(self.db).owner(self.db).scope()
     }
 
-    fn fixed_string_const(&self, ty: TyId<'db>, text: &str) -> CtfeConstValue<'db> {
+    fn fixed_string_const(
+        &self,
+        ty: TyId<'db>,
+        text: &str,
+        origin: SemOrigin<'db>,
+    ) -> Result<CtfeConstValue<'db>, CtfeError<'db>> {
         const MAX_LEN: usize = 31;
         let bytes = text.as_bytes();
-        let truncated = if bytes.len() <= MAX_LEN {
-            bytes
-        } else {
-            let mut end = MAX_LEN;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            &bytes[..end]
-        };
-        let mut padded = vec![0u8; MAX_LEN - truncated.len()];
-        padded.extend_from_slice(truncated);
-        CtfeConstValue {
+        if bytes.len() > MAX_LEN {
+            return Err(CtfeError::InvalidOperation {
+                origin,
+                message: format!("reflected name `{text}` exceeds MAX_NAME_LEN ({MAX_LEN})"),
+            });
+        }
+        let mut padded = vec![0u8; MAX_LEN - bytes.len()];
+        padded.extend_from_slice(bytes);
+        Ok(CtfeConstValue {
             kind: CtfeConstKind::Bytes {
                 ty,
                 bytes: Rc::from(padded.as_slice()),
             },
-        }
+        })
     }
 
     fn visible_fields_for_ty(
@@ -3044,7 +3102,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
             None => ty.pretty_print(self.db).to_string(),
         };
         let kind_tag = self.classify_type_kind(ty);
-        let size = runtime_size_bytes(self.db, ty).ok().flatten().unwrap_or(0);
+        let size = self.reflect_type_size_bytes(ty, origin)?;
 
         let visible_fields = self.visible_fields_for_ty(ty, caller_scope);
         if visible_fields.len() > MAX_FIELDS {
@@ -3059,15 +3117,12 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         for (visible_idx, (field_name, field_ty, is_public)) in
             visible_fields.into_iter().enumerate()
         {
-            let field_size = runtime_size_bytes(self.db, field_ty)
-                .ok()
-                .flatten()
-                .unwrap_or(0);
+            let field_size = self.reflect_type_size_bytes(field_ty, origin)?;
             let field_kind = self.classify_type_kind(field_ty);
             field_elems.push(CtfeConstValue::struct_(
                 field_desc_ty,
                 vec![
-                    self.fixed_string_const(*name_ty, &field_name),
+                    self.fixed_string_const(*name_ty, &field_name, origin)?,
                     CtfeConstValue::int(self.db, *usize_ty, BigInt::from(visible_idx)),
                     CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_size)),
                     CtfeConstValue::enum_(*kind_ty, VariantIndex(field_kind), Vec::new()),
@@ -3078,7 +3133,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let empty_field_desc = CtfeConstValue::struct_(
             field_desc_ty,
             vec![
-                self.fixed_string_const(*name_ty, ""),
+                self.fixed_string_const(*name_ty, "", origin)?,
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
                 CtfeConstValue::enum_(*kind_ty, VariantIndex(0), Vec::new()),
@@ -3112,7 +3167,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                 variant_elems.push(CtfeConstValue::struct_(
                     variant_desc_ty,
                     vec![
-                        self.fixed_string_const(*name_ty, &v_name),
+                        self.fixed_string_const(*name_ty, &v_name, origin)?,
                         CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_idx)),
                         CtfeConstValue::int(self.db, *usize_ty, BigInt::from(v_field_count)),
                     ],
@@ -3122,7 +3177,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         let empty_variant_desc = CtfeConstValue::struct_(
             variant_desc_ty,
             vec![
-                self.fixed_string_const(*name_ty, ""),
+                self.fixed_string_const(*name_ty, "", origin)?,
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::ZERO),
             ],
@@ -3134,7 +3189,7 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
         Ok(CtfeConstValue::struct_(
             result_ty,
             vec![
-                self.fixed_string_const(*name_ty, &type_name),
+                self.fixed_string_const(*name_ty, &type_name, origin)?,
                 CtfeConstValue::enum_(*kind_ty, VariantIndex(kind_tag), Vec::new()),
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::from(size)),
                 CtfeConstValue::int(self.db, *usize_ty, BigInt::from(field_count)),
@@ -4663,6 +4718,52 @@ mod tests {
                 .reflected_ingots
                 .contains(&module.ingot(&db)),
             "expected defining ingot to be recorded in reflection evidence"
+        );
+    }
+
+    #[test]
+    fn reflect_records_nested_adt_field_ingot_evidence() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "reflect_nested_evidence.fe".into(),
+            "use core::reflect::{Reflect, size_of}\n\
+             struct Outer { pub maybe: core::Option<u256> }\n\
+             const OUTER_SIZE: usize uses (Reflect) = size_of(Outer)\n",
+        );
+        let (module, _) = db.top_mod(file);
+        db.assert_no_diags(module);
+        let const_ = module
+            .children_non_nested(&db)
+            .find_map(|item| match item {
+                crate::hir_def::ItemKind::Const(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected OUTER_SIZE const item");
+        let report = eval_body_owner_const_with_evidence(
+            &db,
+            BodyOwner::Const(const_),
+            GenericSubst::none(&db),
+            EvalProfile::Reflect,
+        );
+        assert!(
+            matches!(report.outcome, EvalOutcome::Ready(_)),
+            "expected Ready outcome, got {:?}",
+            report.outcome
+        );
+        assert!(
+            report
+                .evidence
+                .reflected_ingots
+                .contains(&module.ingot(&db)),
+            "expected Outer defining ingot in reflection evidence"
+        );
+        assert!(
+            report
+                .evidence
+                .reflected_ingots
+                .iter()
+                .any(|ingot| ingot.kind(&db) == common::ingot::IngotKind::Core),
+            "expected nested field defining ingot (core) in reflection evidence"
         );
     }
 

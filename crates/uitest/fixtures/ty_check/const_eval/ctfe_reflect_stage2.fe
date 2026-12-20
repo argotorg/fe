@@ -18,6 +18,19 @@ mod vault {
     }
 }
 
+mod audit {
+    use core::reflect::{Reflect, TypeDesc, describe, field_type, type_eq}
+    use super::vault::Account
+
+    pub fn describe_from_peer() -> TypeDesc uses (Reflect) {
+        describe(Account)
+    }
+
+    pub fn peer_field1_is_bool() -> bool uses (Reflect) {
+        type_eq(field_type(Account, 1), bool)
+    }
+}
+
 enum Choice {
     Empty,
     One(u256),
@@ -80,6 +93,14 @@ const VERIFY_STAGE2: bool uses (Reflect) = {
     core::assert(TUPLE_DESC.field_count == 2)
     core::assert(TUPLE_DESC.fields[0].size == 1)
     core::assert(TUPLE_DESC.fields[1].size == 32)
+
+    // Same struct reflected from two different module scopes within one evaluation.
+    let inside_same_eval = vault::describe_from_inside()
+    let peer_same_eval = audit::describe_from_peer()
+    core::assert(inside_same_eval.field_count == 3)
+    core::assert(peer_same_eval.field_count == 2)
+    core::assert(vault::inside_secret_is_u256())
+    core::assert(audit::peer_field1_is_bool())
     true
 }
 
