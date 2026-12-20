@@ -1323,6 +1323,13 @@ impl<'db> TyChecker<'db> {
             GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
         );
         self.rollback_state(snapshot);
+        // Probing `Wrapping*` compares candidate impls even when the probe
+        // fails and falls back to the checked operator trait.
+        self.env.record_method_lookup(
+            ty,
+            mode_op.trait_method(self.db),
+            TraitFilter::Trait(trait_def),
+        );
         if implemented {
             mode_op
         } else {
@@ -2436,6 +2443,12 @@ impl<'db> TyChecker<'db> {
     /// can take: see `string_receiver_choice`.
     fn string_side(&mut self, ty: Option<TyId<'db>>, method_name: IdentId<'db>) -> StringSide<'db> {
         let db = self.db;
+        // Record the probed representation (`String` constructor or `DynString`)
+        // before rolling back so candidate impls on the losing side are charged.
+        let probed_ty =
+            ty.unwrap_or_else(|| TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::String))));
+        self.env
+            .record_method_lookup(probed_ty, method_name, TraitFilter::Any);
         let snapshot = self.snapshot_state();
         let ty = ty.unwrap_or_else(|| self.fresh_inline_string_ty());
         let canonical = Canonicalized::new(db, ty);

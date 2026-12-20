@@ -345,16 +345,19 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
             .const_dependencies
             .extend(lowering_cx.take_const_dependencies());
     }
-    let completed_args = completed_args?;
-    debug_assert_eq!(completed_args.len(), explicit_arg_count);
-    // The constants written as arguments run when they are evaluated.
+    // Lowering explicit arguments and completing defaults can compare
+    // constant candidates and record written constants/goals even when
+    // completion fails; drain them before propagating the error.
+    tc.env
+        .register_const_lookups(lowering_cx.take_const_lookups());
     for record in lowering_cx.recorded_consts() {
         tc.env.record_path_const(record);
     }
-    // A default that an omitted argument applies brings its own goals.
     for (goal, name) in lowering_cx.recorded_projections() {
         tc.env.record_path_goal(goal, name);
     }
+    let completed_args = completed_args?;
+    debug_assert_eq!(completed_args.len(), explicit_arg_count);
 
     for (idx, (completed, current)) in completed_args
         .into_iter()

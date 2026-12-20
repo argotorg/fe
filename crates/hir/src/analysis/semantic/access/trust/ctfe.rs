@@ -6,7 +6,8 @@ use salsa::SalsaValue;
 
 use super::{
     reliance::{
-        declared_members, impl_obligation_closure, instance_impl_reliance, prove_written_goals,
+        MAX_PROJECTION_EXPANSIONS, declared_members, drain_proofs_and_projections,
+        expanded_row_members, impl_obligation_closure, instance_impl_reliance, prove_written_goals,
         push_unsafe_impls, subst_for_owner, walk_proofs, walk_selected_impls, written_sources,
     },
     unsafe_entry_site,
@@ -193,9 +194,27 @@ fn lowering_entries<'db>(
             found.push((origin, evidence, declared_in));
         }
     }
+    let requester = key.owner(db).scope().ingot(db);
+    for (row_item, row_member, row_subst) in expanded_row_members(db, key) {
+        let mut used = EvidenceBuilder::default();
+        for (evidence, _) in member_requirements(db, row_item, row_member, requester, row_subst) {
+            used.union(db, evidence);
+        }
+        let evidence = used.finish(db);
+        if !evidence.is_empty() {
+            found.push((
+                origin,
+                evidence,
+                Some(DeclaredIn {
+                    ingot: row_item.top_mod(db).ingot(db),
+                    judged_with: JudgedWith::Item(row_item),
+                }),
+            ));
+        }
+    }
     let reads = projected_assoc_ty_reads(db, key, typed_body);
     let (written_consts, truncated) = written_consts_of(db, key, typed_body);
-    if truncated {
+    if truncated || reads.truncated {
         let mut incomplete = EvidenceBuilder::default();
         incomplete.mark_incomplete_recursive_type();
         found.push((origin, incomplete.finish(db), None));
@@ -464,6 +483,9 @@ fn type_default_judgment<'db>(
     }
     for (evidence, _) in reads.evidence {
         judged.union(db, evidence);
+    }
+    if reads.truncated {
+        judged.mark_incomplete_recursive_type();
     }
     judged.finish(db)
 }
@@ -791,17 +813,21 @@ fn written_proofs_evidence<'db>(
         &mut proofs,
         &mut pending_projections,
     );
-    for proj in pending_projections {
-        if !collect_flags(db, proj.inst).contains(TyFlags::HAS_INVALID) {
-            proofs.extend(prove(db, solve_cx, proj.inst));
-        }
-    }
     let user = BodyOwner::Const(constant);
     let mut relied = EvidenceBuilder::default();
-    walk_proofs(db, proofs, &mut |implementation, _, args| {
-        push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
-        relied.union(db, selection_evidence(db, implementation, args));
-    });
+    if drain_proofs_and_projections(
+        db,
+        solve_cx,
+        proofs,
+        pending_projections,
+        true,
+        &mut |implementation, args| {
+            push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
+            relied.union(db, selection_evidence(db, implementation, args));
+        },
+    ) {
+        relied.mark_incomplete_recursive_type();
+    }
     relied.finish(db)
 }
 
@@ -1372,6 +1398,17 @@ fn written_consts_of<'db>(
             ty.generic_args(db),
         ));
     }
+    for (row_item, row_member, row_subst) in expanded_row_members(db, key) {
+        for written in written_consts_in(db, row_item, Members::Only(row_member)) {
+            if let Some(subst) = &row_subst {
+                if let Some(inst) = written.substituted(db, subst) {
+                    found.push(inst);
+                }
+            } else {
+                found.push(written);
+            }
+        }
+    }
     (found, truncated)
 }
 
@@ -1386,6 +1423,8 @@ struct Reads<'db> {
     deferred: Option<Vec<(TraitInstId<'db>, ProjectionName<'db>)>>,
     /// The projections read, each once.
     visited: FxHashSet<(TraitInstId<'db>, ProjectionName<'db>)>,
+    /// Set when projection expansion reached `MAX_PROJECTION_EXPANSIONS`.
+    truncated: bool,
 }
 
 /// Reading an admitted candidate for an associated-type equality uses the
@@ -1542,6 +1581,9 @@ fn written_projection_evidence<'db>(
             ),
         );
     }
+    if reads.truncated {
+        used.mark_incomplete_recursive_type();
+    }
     used.finish(db)
 }
 
@@ -1554,6 +1596,10 @@ fn read_projection<'db>(
     name: ProjectionName<'db>,
     found: &mut Reads<'db>,
 ) {
+    if found.visited.len() >= MAX_PROJECTION_EXPANSIONS {
+        found.truncated = true;
+        return;
+    }
     if collect_flags(db, goal).contains(TyFlags::HAS_INVALID) || !found.visited.insert((goal, name))
     {
         return;

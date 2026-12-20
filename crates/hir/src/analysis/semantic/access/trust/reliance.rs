@@ -167,6 +167,7 @@ fn direct_impl_obligations<'db>(
         solve_cx,
         pending,
         pending_projections,
+        true,
         &mut |selected, args| {
             let entry = (selected, args.to_vec());
             if seen.insert(entry.clone()) {
@@ -253,31 +254,29 @@ pub(super) fn walk_selected_impls<'db>(
     let mut pending = Vec::new();
     let mut pending_projections = Vec::new();
     let mut truncated = false;
+    let expand_assoc_bindings = !with_const_reads;
     // Preserve the root through the proof's conditions. Other roots can
     // independently reach the same declaration and still own its evidence.
     for (&goal, &proof) in goals.list(db).iter().zip(proofs.entries(db)) {
         let Some(proof) = proof else { continue };
         if supplied.iter().any(|&(_, bound)| bound == goal) {
-            if with_const_reads {
-                walk_proofs(db, vec![proof], &mut |implementation, _, args| {
-                    visit(implementation, Some(goal), args);
-                });
-            } else {
-                let mut root_projections = Vec::new();
+            let mut root_projections = Vec::new();
+            if expand_assoc_bindings {
                 record_goal_assoc_bindings(db, goal, &mut root_projections);
-                truncated |= drain_proofs_and_projections(
-                    db,
-                    solve_cx,
-                    vec![proof],
-                    root_projections,
-                    &mut |implementation, args| {
-                        visit(implementation, Some(goal), args);
-                    },
-                );
             }
+            truncated |= drain_proofs_and_projections(
+                db,
+                solve_cx,
+                vec![proof],
+                root_projections,
+                expand_assoc_bindings,
+                &mut |implementation, args| {
+                    visit(implementation, Some(goal), args);
+                },
+            );
         } else {
             pending.push(proof);
-            if !with_const_reads {
+            if expand_assoc_bindings {
                 record_goal_assoc_bindings(db, goal, &mut pending_projections);
             }
         }
@@ -301,7 +300,9 @@ pub(super) fn walk_selected_impls<'db>(
             continue;
         };
         pending.push(proof);
-        record_goal_assoc_bindings(db, row_key.inst, &mut pending_projections);
+        if expand_assoc_bindings {
+            record_goal_assoc_bindings(db, row_key.inst, &mut pending_projections);
+        }
         if let Evidence::Impl {
             selected,
             instantiated,
@@ -346,20 +347,17 @@ pub(super) fn walk_selected_impls<'db>(
                     ConstRef::Const(_) | ConstRef::InherentConst(_) => None,
                 }),
         );
-        walk_proofs(db, pending, &mut |implementation, _, args| {
-            visit(implementation, None, args);
-        });
-    } else {
-        truncated |= drain_proofs_and_projections(
-            db,
-            solve_cx,
-            pending,
-            pending_projections,
-            &mut |implementation, args| {
-                visit(implementation, None, args);
-            },
-        );
     }
+    truncated |= drain_proofs_and_projections(
+        db,
+        solve_cx,
+        pending,
+        pending_projections,
+        expand_assoc_bindings,
+        &mut |implementation, args| {
+            visit(implementation, None, args);
+        },
+    );
     truncated
 }
 
@@ -396,7 +394,7 @@ pub(super) fn walk_proofs<'db>(
 
 /// Cutoff on distinct associated-type projections expanded per instance or
 /// impl obligation walk so type-growing recursive projections terminate.
-const MAX_PROJECTION_EXPANSIONS: usize = 1024;
+pub(super) const MAX_PROJECTION_EXPANSIONS: usize = 1024;
 
 /// Proves `goal`, pushing its proof and any associated-type equality bindings
 /// it carries.
@@ -442,11 +440,12 @@ fn record_goal_assoc_bindings<'db>(
 ///
 /// Returns `true` if `MAX_PROJECTION_EXPANSIONS` was reached and remaining
 /// projections were truncated.
-fn drain_proofs_and_projections<'db>(
+pub(super) fn drain_proofs_and_projections<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     mut pending_proofs: Vec<EvidenceId<'db>>,
     mut pending_projections: Vec<AssocProjection<'db>>,
+    expand_assoc_bindings: bool,
     visit: &mut impl FnMut(ImplTrait<'db>, &[TyId<'db>]),
 ) -> bool {
     // Depth first, in the order the proofs are listed.
@@ -470,9 +469,11 @@ fn drain_proofs_and_projections<'db>(
             if let ImplementorOrigin::Hir(impl_trait) = selected.origin(db) {
                 let impl_args = instantiated.params(db);
                 visit(impl_trait, impl_args);
-                for &cond_goal in instantiated.constraints(db).list(db) {
-                    if !collect_flags(db, cond_goal).contains(TyFlags::HAS_INVALID) {
-                        record_goal_assoc_bindings(db, cond_goal, &mut pending_projections);
+                if expand_assoc_bindings {
+                    for &cond_goal in instantiated.constraints(db).list(db) {
+                        if !collect_flags(db, cond_goal).contains(TyFlags::HAS_INVALID) {
+                            record_goal_assoc_bindings(db, cond_goal, &mut pending_projections);
+                        }
                     }
                 }
                 prove_written_goals(
@@ -503,7 +504,9 @@ fn drain_proofs_and_projections<'db>(
                 continue;
             };
             pending_proofs.push(proof);
-            record_goal_assoc_bindings(db, proj.inst, &mut pending_projections);
+            if expand_assoc_bindings {
+                record_goal_assoc_bindings(db, proj.inst, &mut pending_projections);
+            }
             if let Evidence::Impl {
                 selected,
                 instantiated,
@@ -869,6 +872,62 @@ fn collect_assoc_row_written_goals<'db>(
             pending_projections,
         );
     }
+}
+
+/// The `AssocRow` members (on selected `ImplTrait`s or default `Trait` rows)
+/// expanded by `key`, together with the substitution for their enclosing item.
+pub(super) fn expanded_row_members<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: SemanticInstanceKey<'db>,
+) -> Vec<(ItemKind<'db>, ItemMember, Option<CompleteSubst<'db>>)> {
+    let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
+    let mut out = Vec::new();
+    for row_key in &row_expansion_for_key(db, key).expanded_rows {
+        if collect_flags(db, row_key.inst).contains(TyFlags::HAS_INVALID) {
+            continue;
+        }
+        let Some(proof) = prove(db, solve_cx, row_key.inst) else {
+            continue;
+        };
+        let Evidence::Impl {
+            selected,
+            instantiated,
+            ..
+        } = proof.data(db)
+        else {
+            continue;
+        };
+        if let ImplementorOrigin::Hir(impl_trait) = selected.origin(db) {
+            let impl_args = instantiated.params(db);
+            let trait_inst = instantiated.trait_(db);
+            if let Some(name) = row_key.name(db)
+                && let Some(idx) = impl_trait
+                    .rows(db)
+                    .iter()
+                    .position(|row| row.name.to_opt() == Some(name) && row.effects.is_some())
+            {
+                out.push((
+                    ItemKind::ImplTrait(impl_trait),
+                    ItemMember::AssocRow(idx as u16),
+                    subst_for_owner(db, Some(impl_trait.into()), impl_args),
+                ));
+                continue;
+            }
+            let trait_ = trait_inst.def(db);
+            if trait_
+                .rows(db)
+                .get(row_key.row as usize)
+                .is_some_and(|row| row.effects.is_some())
+            {
+                out.push((
+                    ItemKind::Trait(trait_),
+                    ItemMember::AssocRow(row_key.row),
+                    subst_for_owner(db, Some(trait_.into()), trait_inst.args(db)),
+                ));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

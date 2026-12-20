@@ -407,7 +407,7 @@ impl<'db> LoweringContext<'db> {
     }
 
     pub(crate) fn record_const_lookup(&self, lookup: super::assoc_const::ConstLookup<'db>) {
-        if self.resolutions.is_some() && !self.recording_paused.get() {
+        if self.resolutions.is_some() {
             self.const_lookups.borrow_mut().push(lookup);
         }
     }

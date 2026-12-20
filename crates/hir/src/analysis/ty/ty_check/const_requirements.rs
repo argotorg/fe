@@ -1276,6 +1276,8 @@ pub(crate) struct PathRequirements<'db> {
     /// arguments), unevaluated. Evaluating them runs the code they name, so
     /// the unsafe trust check evaluates them where the type is used.
     pub(crate) consts: Vec<RecordedConst<'db>>,
+    /// Associated-constant lookups performed while lowering this type.
+    pub(crate) const_lookups: Vec<crate::analysis::ty::assoc_const::ConstLookup<'db>>,
     /// Types formed along the path whose obligations the result can discard.
     pub(crate) formed_types: Vec<TyId<'db>>,
 }
@@ -3167,7 +3169,7 @@ fn lower_hir_ty_with_requirements<'db>(
     position: TypePosition,
 ) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
-    let (ty, resolutions, projections, projection_goals, consts, formed_types, path) =
+    let (ty, resolutions, projections, projection_goals, consts, const_lookups, formed_types, path) =
         match hir_ty.data(db) {
             TypeKind::Path(Partial::Present(path)) => {
                 let lowered = lower_hir_ty_with_resolutions(
@@ -3193,6 +3195,7 @@ fn lower_hir_ty_with_requirements<'db>(
                     lowered.projections,
                     lowered.projection_goals,
                     lowered.consts,
+                    lowered.const_lookups,
                     lowered.formed_types,
                     Some(path),
                 )
@@ -3212,6 +3215,7 @@ fn lower_hir_ty_with_requirements<'db>(
                     Vec::new(),
                     Vec::new(),
                     lowered.consts,
+                    lowered.const_lookups,
                     Vec::new(),
                     None,
                 )
@@ -3221,6 +3225,7 @@ fn lower_hir_ty_with_requirements<'db>(
         projections,
         projection_goals,
         consts,
+        const_lookups,
         formed_types,
         ..Default::default()
     };
@@ -3481,6 +3486,64 @@ fn written_requirement_evidence_query<'db>(
     entries
 }
 
+fn charge_const_lookup<'db>(
+    db: &'db dyn HirAnalysisDb,
+    lookup: crate::analysis::ty::assoc_const::ConstLookup<'db>,
+    subst: Option<&CompleteSubst<'db>>,
+    used: &mut EvidenceSink<'db>,
+) {
+    use crate::analysis::{
+        name_resolution::path_resolver::inherent_const_candidates,
+        ty::{
+            assoc_const::ConstLookupKind,
+            trait_resolution::candidates::{MemberName, inherent_candidate_charge},
+        },
+    };
+    let receiver = match subst {
+        Some(subst) => substitute_complete(db, lookup.receiver, subst).unwrap_or(lookup.receiver),
+        None => lookup.receiver,
+    };
+    match lookup.kind {
+        ConstLookupKind::Inherent => {
+            for (scope, candidates) in
+                inherent_const_candidates(db, receiver, lookup.name, lookup.origin)
+            {
+                for candidate in candidates {
+                    used.union(
+                        db,
+                        inherent_candidate_charge(db, candidate, receiver, scope),
+                    );
+                }
+            }
+        }
+        ConstLookupKind::Trait => {
+            used.union(
+                db,
+                candidate_charge(
+                    db,
+                    Pattern::SelfTy {
+                        ty: receiver,
+                        trait_: None,
+                        member: Some(MemberName::Const(lookup.name)),
+                    },
+                    lookup.origin,
+                )
+                .evidence,
+            );
+        }
+        ConstLookupKind::TraitPattern(goal) => {
+            let goal = match subst {
+                Some(subst) => substitute_complete(db, goal, subst).unwrap_or(goal),
+                None => goal,
+            };
+            used.union(
+                db,
+                candidate_charge(db, Pattern::Trait(goal), lookup.origin).evidence,
+            );
+        }
+    }
+}
+
 /// Candidate charges belong to trust evidence. Checking the ordinary
 /// requirements of written types does not need their dependency-graph reads.
 #[salsa::tracked(returns(ref), cycle_initial = written_requirement_evidence_cycle_initial)]
@@ -3496,6 +3559,33 @@ fn written_requirement_evidence_query_cached<'db>(
     let mut candidate_evidence = Vec::new();
     let mut graph_is_empty = false;
     for (index, entry) in written_types_query(db, region).iter().enumerate() {
+        if let WrittenEntry::ConstBodies(bodies, _, _, judgment_site, _) = entry {
+            let mut used = EvidenceSink::for_query();
+            let mut seen_lookups = FxHashSet::default();
+            let mut span = None;
+            for &(body, expected) in bodies {
+                let (_, typed) = infer_body(db, BodyOwner::AnonConstBody { body, expected });
+                for &lookup in typed.const_lookups() {
+                    if seen_lookups.insert(lookup) {
+                        charge_const_lookup(db, lookup, subst.as_ref(), &mut used);
+                    }
+                }
+                span = Some(judgment_site.clone().unwrap_or_else(|| body.span().into()));
+            }
+            let evidence = used.finish(db);
+            if let Some(span) = span
+                && !evidence.is_empty()
+            {
+                candidate_evidence.push(WrittenEvidence {
+                    index,
+                    projections: Vec::new(),
+                    span,
+                    in_default: false,
+                    evidence,
+                });
+            }
+            continue;
+        }
         let WrittenEntry::Type(written) = entry else {
             continue;
         };
@@ -3550,6 +3640,14 @@ fn written_requirement_evidence_query_cached<'db>(
             if charge.graph_is_empty && !crate::analysis::trust_oracle_enabled() {
                 graph_is_empty = true;
                 break;
+            }
+        }
+        if !graph_is_empty {
+            let mut seen_lookups = FxHashSet::default();
+            for &lookup in &written.requirements.const_lookups {
+                if seen_lookups.insert(lookup) {
+                    charge_const_lookup(db, lookup, subst.as_ref(), &mut used);
+                }
             }
         }
         let evidence = used.finish(db);

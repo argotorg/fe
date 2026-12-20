@@ -2817,7 +2817,6 @@ pub struct TyChecker<'db> {
 pub(crate) struct TyCheckerSnapshot<'db> {
     table: Snapshot<InPlace<InferenceKey<'db>>>,
     deferred_len: usize,
-    lookup_len: usize,
 }
 
 enum TraitObligationOutcome<'db> {
@@ -3374,14 +3373,12 @@ impl<'db> TyChecker<'db> {
         TyCheckerSnapshot {
             table: self.table.snapshot(),
             deferred_len: self.env.deferred_len(),
-            lookup_len: self.env.method_lookups.len(),
         }
     }
 
     pub(crate) fn rollback_state(&mut self, snapshot: TyCheckerSnapshot<'db>) {
         self.table.rollback_to(snapshot.table);
         self.env.truncate_deferred_tasks(snapshot.deferred_len);
-        self.env.method_lookups.truncate(snapshot.lookup_len);
     }
 
     fn commit_state(&mut self, snapshot: TyCheckerSnapshot<'db>) {

@@ -832,8 +832,10 @@ impl<'db> TyCheckEnv<'db> {
             projection_goals,
             alias_uses,
             consts,
+            const_lookups,
             formed_types,
         } = requirements;
+        self.register_const_lookups(const_lookups);
         self.path_applications.extend(
             applications
                 .into_iter()

@@ -166,6 +166,7 @@ pub(crate) struct LoweredTypePaths<'db> {
     pub(crate) projections: Vec<super::const_ty::AssocProjection<'db>>,
     pub(crate) projection_goals: Vec<super::const_ty::ProjectionGoal<'db>>,
     pub(crate) consts: Vec<super::const_ty::RecordedConst<'db>>,
+    pub(crate) const_lookups: Vec<super::assoc_const::ConstLookup<'db>>,
     pub(crate) formed_types: Vec<TyId<'db>>,
 }
 
@@ -213,12 +214,14 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
     let projections = lowering_cx.take_projections();
     let projection_goals = lowering_cx.take_projection_goals();
     let consts = lowering_cx.take_consts();
+    let const_lookups = lowering_cx.take_const_lookups();
     LoweredTypePaths {
         ty: lowered,
         resolutions: lowering_cx.into_resolutions(),
         projections,
         projection_goals,
         consts,
+        const_lookups,
         formed_types,
     }
 }

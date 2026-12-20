@@ -631,6 +631,7 @@ impl<'db> TyChecker<'db> {
                 IndexMap::new(),
                 ModeMarker::None,
             );
+            self.env.record_path_goal(inst, None);
             matches!(
                 is_goal_satisfiable(self.db, solve_cx, inst),
                 GoalSatisfiability::Satisfied(_)
@@ -668,6 +669,7 @@ impl<'db> TyChecker<'db> {
                     IndexMap::from_iter([(base, receiver_ty)]),
                     ModeMarker::None,
                 );
+                self.env.record_path_goal(goal, None);
                 !matches!(
                     is_goal_satisfiable(self.db, solve_cx, goal),
                     GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid

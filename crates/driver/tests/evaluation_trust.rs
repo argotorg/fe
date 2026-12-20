@@ -784,3 +784,250 @@ fn reliance_recursive_adt_cutoff_emits_incomplete_trust_check() {
         "root covering all reachable unsafe packages should not report 16-0019, got: {allowed_diags:?}"
     );
 }
+
+fn check_denied_and_allowed(
+    case: &str,
+    u_src: &str,
+    d_src: &str,
+    root_src: &str,
+    expected_code: u16,
+) {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write(
+        &root.join("u/fe.toml"),
+        "[ingot]\nname = \"u\"\nversion = \"0.1.0\"\n",
+    );
+    write(&root.join("u/src/lib.fe"), u_src);
+    write(
+        &root.join("d/fe.toml"),
+        "[ingot]\nname = \"d\"\nversion = \"0.1.0\"\n\n[dependencies]\nu = { path = \"../u\", allow_unsafe = true }\n",
+    );
+    write(&root.join("d/src/lib.fe"), d_src);
+    for (name, allow) in [("denied", false), ("allowed", true)] {
+        let grant = if allow { ", allow_unsafe = true" } else { "" };
+        write(
+            &root.join(name).join("fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\nd = {{ path = \"../d\"{grant} }}\n"
+            ),
+        );
+        write(&root.join(name).join("src/lib.fe"), root_src);
+    }
+
+    let mut db = new_db();
+    let denied_url = Url::from_directory_path(root.join("denied")).unwrap();
+    let allowed_url = Url::from_directory_path(root.join("allowed")).unwrap();
+    assert!(!init_ingot(&mut db, &denied_url), "{case}: init denied");
+    assert!(!init_ingot(&mut db, &allowed_url), "{case}: init allowed");
+
+    let denied_ingot = db
+        .workspace()
+        .containing_ingot(&db, denied_url)
+        .expect("denied ingot");
+    let denied_hir = db.run_on_ingot(denied_ingot);
+    assert!(
+        denied_hir.is_empty(),
+        "{case}: unexpected HIR diagnostics on denied:\n{}",
+        denied_hir.format_diags(&db)
+    );
+    let denied_diags = db.mir_diagnostics_for_ingot(denied_ingot);
+    assert!(
+        denied_diags.iter().any(|diag| diag.error_code
+            == GlobalErrorCode::new(DiagnosticPass::SemanticAccess, expected_code)),
+        "{case}: expected 16-{expected_code:04} on denied, got: {denied_diags:?}"
+    );
+
+    let allowed_ingot = db
+        .workspace()
+        .containing_ingot(&db, allowed_url)
+        .expect("allowed ingot");
+    let allowed_hir = db.run_on_ingot(allowed_ingot);
+    assert!(
+        allowed_hir.is_empty(),
+        "{case}: unexpected HIR diagnostics on allowed:\n{}",
+        allowed_hir.format_diags(&db)
+    );
+    let allowed_diags = db.mir_diagnostics_for_ingot(allowed_ingot);
+    assert!(
+        allowed_diags.is_empty(),
+        "{case}: expected no diagnostics on allowed, got: {allowed_diags:?}"
+    );
+}
+
+const UNSAFE_PEEK_U: &str = "\
+unsafe const fn raw() -> usize { 2 }
+pub const fn peek() -> usize { unsafe { raw() } }
+";
+
+#[test]
+fn const_lookups_charged_on_call_args_type_args_and_array_lengths() {
+    let d_src = "\
+pub struct S<const N: usize> {}
+impl S<{ u::peek() }> { pub const C: usize = 2 }
+impl S<1> { pub const C: usize = 1 }
+";
+    check_denied_and_allowed(
+        "call_generic_arg_const_lookup",
+        UNSAFE_PEEK_U,
+        d_src,
+        "fn take<const N: usize>() {}\npub fn f() { take<d::S<1>::C>() }\n",
+        15,
+    );
+    check_denied_and_allowed(
+        "type_generic_arg_const_lookup",
+        UNSAFE_PEEK_U,
+        d_src,
+        "pub struct Wrap<const N: usize> {}\npub type W = Wrap<d::S<1>::C>\n",
+        15,
+    );
+    check_denied_and_allowed(
+        "array_length_const_lookup",
+        UNSAFE_PEEK_U,
+        d_src,
+        "pub type A = [u8; d::S<1>::C]\n",
+        15,
+    );
+}
+
+#[test]
+fn selected_impl_projection_and_assoc_row_evidence_charged() {
+    let u_one =
+        "unsafe const fn raw() -> usize { 1 }\npub const fn peek() -> usize { unsafe { raw() } }\n";
+    let d_src = "\
+pub trait T1<const N: usize> { type Out }
+pub struct S {}
+impl T1<{ u::peek() }> for S { type Out = u8 }
+pub struct Boxed { pub x: <S as T1<1>>::Out }
+pub type Alias<const N: usize> = u8
+pub trait HasRow { uses Row }
+pub struct RowHolder {}
+impl HasRow for RowHolder { uses Row = (p: Alias<{ u::peek() }>) }
+pub fn run_row<H: HasRow>() -> u8 uses H::Row { 1 }
+";
+    check_denied_and_allowed(
+        "concrete_adt_field_projection",
+        u_one,
+        d_src,
+        "pub fn f() -> u8 {\n    let b = d::Boxed { x: 0 }\n    b.x\n}\n",
+        15,
+    );
+    check_denied_and_allowed(
+        "assoc_row_written_const",
+        u_one,
+        d_src,
+        "pub fn f() -> u8 {\n    let x: u8 = 0\n    with (x) { d::run_row<d::RowHolder>() }\n}\n",
+        15,
+    );
+}
+
+#[test]
+fn speculative_wrapping_arithmetic_probe_charges_candidate() {
+    let u_one =
+        "unsafe const fn raw() -> usize { 1 }\npub const fn peek() -> usize { unsafe { raw() } }\n";
+    let d_src = "\
+use core::ops::{Add, WrappingAdd}
+pub trait Never {}
+pub struct S<const N: usize> {}
+impl<const N: usize> WrappingAdd for S<N> where [u8; u::peek()]: Never {
+    fn wrapping_add(own self, _ rhs: own Self) -> Self { self }
+}
+impl<const N: usize> Add for S<N> {
+    fn add(own self, _ rhs: own Self) -> Self { self }
+}
+";
+    check_denied_and_allowed(
+        "wrapping_add_fallback_probe",
+        u_one,
+        d_src,
+        "#[arithmetic(unchecked)]\npub fn f(a: own d::S<1>, b: own d::S<1>) -> d::S<1> { a + b }\n",
+        15,
+    );
+}
+
+#[test]
+fn open_string_literal_method_probe_charges_losing_side() {
+    let u_one =
+        "unsafe const fn raw() -> usize { 1 }\npub const fn peek() -> usize { unsafe { raw() } }\n";
+    let d_src = "\
+pub trait Probe { fn tag(self) -> usize }
+pub trait Never {}
+impl Probe for String<2> { fn tag(self) -> usize { 1 } }
+impl Probe for core::abi::DynString where [u8; u::peek()]: Never {
+    fn tag(self) -> usize { 2 }
+}
+";
+    check_denied_and_allowed(
+        "string_literal_dyn_string_probe",
+        u_one,
+        d_src,
+        "use d::Probe\npub fn f() -> usize { \"hi\".tag() }\n",
+        15,
+    );
+}
+
+#[test]
+fn for_loop_driver_probe_charges_candidate() {
+    let u_one =
+        "unsafe const fn raw() -> usize { 1 }\npub const fn peek() -> usize { unsafe { raw() } }\n";
+    let d_src = "\
+use core::iter::{Collection, Driver}
+pub trait Never {}
+pub struct Items { pub v: u8 }
+impl Items {
+    pub fn pass(self) -> Items { Items { v: self.v } }
+}
+impl Collection for Items {
+    uses E = ()
+    type Cursor = bool
+    type Item = u8
+    fn start(self) -> bool { false }
+    fn has(self, _ c: bool) -> bool { false }
+    fn next(self, _ c: bool) -> bool { false }
+    fn at(mut? self, _ c: bool) -> mut? u8 { self.v }
+}
+impl Driver for Items where [u8; u::peek()]: Never {
+    type Base = Items
+    type State = bool
+    fn init(self, _ base: Items) -> bool { false }
+    fn has(self, _ base: Items, _ state: bool) -> bool { false }
+    fn next(self, _ base: Items, _ state: bool) -> bool { false }
+    fn cursor(self, _ base: Items, _ state: bool) -> bool { false }
+}
+";
+    check_denied_and_allowed(
+        "for_loop_driver_probe",
+        u_one,
+        d_src,
+        "pub fn f() -> u8 {\n    var sum: u8 = 0\n    let items = d::Items { v: 1 }\n    for x in items.pass() { sum += x }\n    sum\n}\n",
+        15,
+    );
+}
+
+#[test]
+fn projection_expansion_cutoff_emits_incomplete_trust_check() {
+    // Both `reliance.rs` (`drain_proofs_and_projections`) and `ctfe.rs`
+    // (`read_projection`) enforce `MAX_PROJECTION_EXPANSIONS` and fail closed
+    // with 16-0019 when a type-growing projection chain exceeds the cap.
+    let u_unsafe_impl = "\
+pub unsafe trait Marker {}
+pub struct Tag {}
+unsafe impl Marker for Tag {}
+";
+    let d_src = "\
+pub type Erase<T> = u8
+pub trait Step { type Next }
+pub struct Node<const N: usize> {}
+impl<const N: usize> Step for Node<N> {
+    type Next = Erase<<Node<{ N + 1 }> as Step>::Next>
+}
+pub struct Holder { pub x: <Node<0> as Step>::Next }
+";
+    check_denied_and_allowed(
+        "reliance_and_ctfe_projection_expansion_cutoff",
+        u_unsafe_impl,
+        d_src,
+        "pub fn f() -> u8 {\n    let h = d::Holder { x: 0 }\n    h.x\n}\n",
+        19,
+    );
+}
