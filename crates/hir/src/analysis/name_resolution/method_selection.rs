@@ -10,20 +10,27 @@ use crate::analysis::{
         traits_in_scope::{traits_available_for_selection, visible_candidates},
     },
     ty::{
+        binder::Binder,
         canonical::{Canonical, Canonicalized, Solution},
         closure::{CallableTrait, callable_insts},
         fold::TyFoldable as _,
         method_table::{MethodProbe, ProbedMethod, probe_method},
-        trait_def::{ImplementorId, TraitInstId, impls_for_trait_and_ty, impls_for_ty},
+        normalize::normalize_from_assumptions,
+        trait_def::{
+            ImplementorId, ImplementorOrigin, TraitInstId, impls_for_trait_and_ty, impls_for_ty,
+            resolve_trait_impl_instance,
+        },
         trait_resolution::{
-            CanonicalGoalQuery, GoalSatisfiability, PredicateListId, TraitSolveCx,
-            goal_query_has_solution, is_goal_query_satisfiable,
+            CanonicalGoalQuery, GoalSatisfiability, PredicateListId, Selection, TraitSolveCx,
+            assoc_type_implied_supertrait_bounds, goal_query_has_solution,
+            is_goal_query_satisfiable,
         },
         ty_def::{TyData, TyId},
         unify::UnificationTable,
     },
 };
-use crate::hir_def::{CallableDef, Func};
+use crate::core::semantic::trait_self_predicate;
+use crate::hir_def::{CallableDef, Func, ItemKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum MethodCandidate<'db> {
@@ -333,6 +340,19 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
 
         self.receiver.with_materialized(self.db, |cx| {
             let receiver = cx.query();
+            let mut solve_assumptions = self.assumptions;
+            let mut item = Some(self.scope.item());
+            while let Some(current) = item {
+                if let ItemKind::Trait(trait_) = current {
+                    let pred = trait_self_predicate(self.db, trait_);
+                    solve_assumptions =
+                        solve_assumptions.merge(self.db, PredicateListId::new(self.db, vec![pred]));
+                    break;
+                }
+                item = current.scope().parent_item(self.db);
+            }
+            let norm_assumptions = solve_assumptions.extend_all_bounds(self.db);
+
             for &pred in self.assumptions.list(self.db) {
                 let snapshot = cx.snapshot();
                 // `*`-kind receivers need a fully applied self type before
@@ -345,14 +365,81 @@ impl<'db, 'a> CandidateAssembler<'db, 'a> {
                 };
 
                 if cx.unify::<TyId<'db>>(receiver, self_ty).is_ok() {
-                    self.insert_assumption_trait_method_cand(pred);
+                    let norm_pred = normalize_from_assumptions(
+                        self.db,
+                        pred,
+                        self.scope,
+                        norm_assumptions,
+                    );
+                    self.insert_assumption_trait_method_cand(norm_pred);
                     for super_trait in pred.def(self.db).super_traits(self.db) {
                         let super_trait = super_trait.instantiate(self.db, pred.args(self.db));
+                        let super_trait = normalize_from_assumptions(
+                            self.db,
+                            super_trait,
+                            self.scope,
+                            norm_assumptions,
+                        );
                         self.insert_assumption_trait_method_cand(super_trait);
                     }
                 }
 
                 cx.rollback_to(snapshot);
+            }
+
+            let receiver_orig = self.receiver.original();
+            let mut receiver_unwrapped = receiver_orig;
+            while let Some((_, inner)) = receiver_unwrapped.as_capability(self.db) {
+                receiver_unwrapped = inner;
+            }
+            if let TyData::AssocTy(assoc_ty) = receiver_unwrapped.base_ty(self.db).data(self.db) {
+                let solve_cx =
+                    TraitSolveCx::new(self.db, self.scope).with_assumptions(solve_assumptions);
+                let use_assoc_bounds = matches!(
+                    resolve_trait_impl_instance(self.db, solve_cx, assoc_ty.trait_.as_predicate(self.db)),
+                    Selection::Unique(resolved)
+                        if matches!(resolved.selected().origin(self.db), ImplementorOrigin::Assumption)
+                );
+                if use_assoc_bounds {
+                    let owner_trait = assoc_ty.trait_.def(self.db);
+                    let match_receiver = if receiver_unwrapped != receiver_orig {
+                        if receiver_unwrapped.is_star_kind(self.db) {
+                            cx.materialize_to_term(receiver_unwrapped)
+                        } else {
+                            cx.materialize(receiver_unwrapped)
+                        }
+                    } else {
+                        receiver
+                    };
+                    for &bound in
+                        assoc_type_implied_supertrait_bounds(self.db, owner_trait, assoc_ty.name)
+                            .list(self.db)
+                    {
+                        let snapshot = cx.snapshot();
+                        let bound_inst = Binder::bind(owner_trait.into(), bound)
+                            .instantiate(self.db, assoc_ty.trait_.args(self.db));
+                        let bound_inst = normalize_from_assumptions(
+                            self.db,
+                            bound_inst,
+                            self.scope,
+                            norm_assumptions,
+                        );
+                        let self_ty = if receiver_unwrapped.is_star_kind(self.db) {
+                            cx.materialize_to_term(bound_inst.self_ty(self.db))
+                        } else {
+                            cx.materialize(bound_inst.self_ty(self.db))
+                        };
+
+                        if cx.unify::<TyId<'db>>(match_receiver, self_ty).is_ok() {
+                            let materialized = cx.materialize(bound_inst);
+                            if let Some(bound_inst) = cx.try_extract::<TraitInstId<'db>>(materialized) {
+                                self.insert_assumption_trait_method_cand(bound_inst);
+                            }
+                        }
+
+                        cx.rollback_to(snapshot);
+                    }
+                }
             }
         });
     }

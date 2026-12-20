@@ -586,3 +586,502 @@ fn extra<S: Transform>(_ x: own <S as Transform>::Scalar<u32>) {}
         assert!(diags.iter().any(|d| d.message == expected), "{diags:#?}");
     }
 }
+
+#[test]
+fn repeated_projections_require_the_intermediate_trait_and_exact_bound() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "repeated_projection_errors.fe".into(),
+        r#"
+trait Marker {}
+trait Other {}
+trait Mirror {
+    type Out: Marker
+    type Extra
+}
+
+fn needs<T: Marker>() {}
+fn other<T: Other>() {}
+
+fn missing<T: Mirror>() {
+    needs<<<T as Mirror>::Out as Mirror>::Out>()
+}
+
+fn unrelated<T: Mirror>() where T::Out: Mirror {
+    other<T::Out::Out>()
+}
+
+fn wrong<T: Mirror>() where T::Out: Mirror {
+    needs<T::Out::Extra>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    let diags = diagnostics_for(&db, top_mod);
+    assert_unsatisfied_bound(&diags, "`T::Out` doesn't implement `Mirror`");
+    assert_unsatisfied_bound(&diags, "`T::Out::Out` doesn't implement `Other`");
+    assert_unsatisfied_bound(&diags, "`T::Out::Extra` doesn't implement `Marker`");
+}
+
+#[test]
+fn many_parameters_preserve_all_depth_two_bounds_without_cutoff() {
+    let mut src = String::from("trait A { type Next: B }\ntrait B {\n");
+    for i in 0..23 {
+        src.push_str(&format!("    type N{i}: A\n"));
+    }
+    src.push_str("}\nfn needs_a<T: A>() {}\nfn check<");
+    for i in 0..23 {
+        if i > 0 {
+            src.push_str(", ");
+        }
+        src.push_str(&format!("T{i}: A"));
+    }
+    src.push_str(">() {\n");
+    for i in 0..23 {
+        src.push_str(&format!("    needs_a<T{i}::Next::N{i}>()\n"));
+    }
+    src.push_str("}\n");
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("many_params_depth_two.fe".into(), &src);
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn large_acyclic_assoc_graph_preserves_all_bounds() {
+    let mut src = String::from("trait Marker {}\ntrait Inner {\n");
+    for i in 0..24 {
+        src.push_str(&format!("    type M{i}: Marker\n"));
+    }
+    src.push_str("}\ntrait Outer {\n");
+    for i in 0..24 {
+        src.push_str(&format!("    type I{i}: Inner\n"));
+    }
+    src.push_str("}\nfn needs_marker<T: Marker>() {}\nfn check<T: Outer>() {\n");
+    src.push_str("    needs_marker<T::I0::M0>()\n");
+    src.push_str("    needs_marker<T::I23::M23>()\n");
+    src.push_str("}\n");
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("large_acyclic_assoc_graph.fe".into(), &src);
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn mutually_recursive_multi_assoc_traits_stay_bounded() {
+    let src = r#"
+trait A { type Next: A + B + C + D }
+trait B { type Next: A + B + C + D }
+trait C { type Next: A + B + C + D }
+trait D { type Next: A + B + C + D }
+trait Marker {}
+trait R {
+    type A0: R
+    type A1: R
+    type A2: R
+    type A3: R
+    type A4: R
+    type A5: R
+    type A6: R
+    type A7: R
+    type Leaf: Marker
+}
+fn needs_d<T: D>() {}
+fn needs_marker<T: Marker>() {}
+fn check<T: A, U: R>() {
+    needs_d<<T::Next as A>::Next>()
+    needs_marker<U::A0::A7::Leaf>()
+}
+"#;
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone("multi_assoc_cycles.fe".into(), src);
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn acyclic_depth_two_equality_transfer_and_composite_subject_preserve_bounds() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "acyclic_equality_transfer.fe".into(),
+        r#"
+trait Marker {}
+trait Sub {
+    type Elem: Marker
+}
+trait BoundSub<X>: Sub<Elem = X> {}
+trait BoundSubCyclic<X>: Sub<Elem = X> {
+    type Next: BoundSubCyclic<X>
+}
+trait C<X> {
+    type Out: Sub<Elem = X>
+}
+trait CCyclicSibling<X> {
+    type Loop: CCyclicSibling<X>
+    type Out: Sub<Elem = X>
+}
+trait CCyclicTarget<X> {
+    type Out: BoundSubCyclic<X>
+}
+trait WrapC<X> {
+    type Out: BoundSub<X>
+}
+trait SiblingC {
+    type Other
+    type Out: Sub<Elem = Self::Other>
+}
+trait A<X> {
+    type B: C<X>
+}
+trait ACyclicSibling<X> {
+    type B: CCyclicSibling<X>
+}
+trait ACyclicTarget<X> {
+    type B: CCyclicTarget<X>
+}
+trait WrapA<X> {
+    type B: WrapC<X>
+}
+trait SiblingA {
+    type B: SiblingC
+}
+struct Pair<L, R> {
+    left: L,
+    right: R,
+}
+trait Bar {}
+trait Foo: Bar {
+    type Out: Marker
+}
+
+fn needs_marker<T: Marker>() {}
+fn needs_bar<T: Bar>() {}
+
+fn param_transfer<T: A<U>, U>() {
+    needs_marker<U>()
+}
+
+fn cyclic_sibling_transfer<T: ACyclicSibling<U>, U>() {
+    needs_marker<U>()
+}
+
+fn cyclic_target_transfer<T: ACyclicTarget<U>, U>() {
+    needs_marker<U>()
+}
+
+fn supertrait_transfer<T: WrapA<U>, U>() {
+    needs_marker<U>()
+}
+
+fn sibling_transfer<T: SiblingA>() {
+    needs_marker<T::B::Other>()
+}
+
+fn composite_subject<T: A<u8>>() where Pair<T::B, u8>: Foo {
+    needs_bar<Pair<T::B, u8>>()
+    needs_marker<<Pair<T::B, u8> as Foo>::Out>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn depth_three_implied_equality_and_depth_one_normalized_bounds_have_no_ambiguity() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "implied_equality_no_ambiguity.fe".into(),
+        r#"
+trait Marker {}
+trait Sub {
+    type Out: Marker
+}
+trait BoundSub: Sub<Out = u8> {}
+trait Wrap {
+    type Mid: BoundSub
+}
+trait Outer {
+    type Inner: Wrap
+}
+impl Marker for u8 {}
+fn needs_marker<T: Marker>() {}
+fn depth_three_implied<T: Outer>() {
+    needs_marker<T::Inner::Mid::Out>()
+}
+
+trait Base<X> {
+    type Item
+    const K: u256
+    fn base_method(self, _ x: X) -> Self::Item
+}
+trait Derived<X>: Base<X> {}
+trait Mirror {
+    type A
+    type Out: Derived<Self::A>
+}
+fn depth_one_normalized<T: Mirror<A = u8>>(_ x: T::Out) -> u256 {
+    let _: T::Out::Item = x.base_method(1)
+    T::Out::K
+}
+
+fn depth_one_explicit_supertrait<T: Mirror<A = u8>>(_ x: T::Out) -> u256 where T::Out: Derived<T::A> {
+    let _: T::Out::Item = x.base_method(1)
+    T::Out::K
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn depth_two_state_pin_and_effect_rows_resolve_without_spurious_failures() {
+    use fe_hir::analysis::ty::provider::is_state_pin;
+    use fe_hir::hir_def::ItemKind;
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "depth_two_pin_and_effects.fe".into(),
+        r#"
+use core::marker::Pinned
+
+trait InnerPin {
+    type Leaf: Pinned
+}
+trait OuterPin {
+    type Mid: InnerPin
+}
+struct DeepState<T: OuterPin> {
+    marker: u256,
+}
+impl<T: OuterPin> Pinned for DeepState<T> {
+    type Space = T::Mid::Leaf::Space
+}
+
+trait HasRow<X> {
+    uses E
+    fn ping() uses E
+}
+trait MidRow<X> {
+    type Leaf: HasRow<X>
+}
+trait OuterRow<X> {
+    type Mid: MidRow<X>
+}
+trait Holder {
+    type Key
+    type Inner: OuterRow<Self::Key>
+}
+
+fn ping_u8<R: HasRow<u8>>() uses (R::E) {}
+
+fn use_depth_two_row<H: Holder<Key = u8>>() uses (H::Inner::Mid::Leaf::E) {
+    H::Inner::Mid::Leaf::ping()
+    ping_u8<H::Inner::Mid::Leaf>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    let pin_impls: Vec<_> = top_mod
+        .all_items(&db)
+        .iter()
+        .copied()
+        .filter_map(|item| match item {
+            ItemKind::ImplTrait(it) => Some(it),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pin_impls.len(), 1);
+    assert!(is_state_pin(&db, pin_impls[0]));
+
+    let bad_file = db.new_stand_alone(
+        "not_state_pin.fe".into(),
+        r#"
+use core::marker::Pinned
+
+trait FakePin {
+    type Space
+}
+trait InnerBad {
+    type Leaf: FakePin
+}
+trait OuterBad {
+    type Mid: InnerBad
+}
+struct NotState<T: OuterBad> {
+    marker: u256,
+}
+impl<T: OuterBad> Pinned for NotState<T> {
+    type Space = T::Mid::Leaf::Space
+}
+"#,
+    );
+    let (bad_mod, _) = db.top_mod(bad_file);
+    let bad_pin_impls: Vec<_> = bad_mod
+        .all_items(&db)
+        .iter()
+        .copied()
+        .filter_map(|item| match item {
+            ItemKind::ImplTrait(it) => Some(it),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bad_pin_impls.len(), 1);
+    assert!(!is_state_pin(&db, bad_pin_impls[0]));
+}
+
+#[test]
+fn depth_two_projection_concrete_ctfe_evaluates_cleanly() {
+    use fe_hir::analysis::semantic::{
+        EvalOutcome, GenericSubst, SemConstScalar, SemConstValue, eval_body_owner_const,
+    };
+    use fe_hir::analysis::ty::ty_check::BodyOwner;
+    use fe_hir::hir_def::{ItemKind, Partial};
+    use num_bigint::BigInt;
+
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "depth_two_ctfe.fe".into(),
+        r#"
+trait Base {
+    const K: u256
+    const fn val(self) -> u256
+}
+trait Marker: Base {}
+trait Mirror {
+    type Out: Marker
+}
+
+const fn twice<T: Mirror>(_ x: T::Out::Out) -> u256 where T::Out: Mirror {
+    x.val() + T::Out::Out::K
+}
+
+struct Leaf {}
+impl Base for Leaf {
+    const K: u256 = 7
+    const fn val(self) -> u256 {
+        42
+    }
+}
+impl Marker for Leaf {}
+
+struct Mid {}
+impl Base for Mid {
+    const K: u256 = 3
+    const fn val(self) -> u256 {
+        1
+    }
+}
+impl Marker for Mid {}
+impl Mirror for Mid {
+    type Out = Leaf
+}
+
+struct Root {}
+impl Mirror for Root {
+    type Out = Mid
+}
+
+const RESULT: u256 = twice<Root>(Leaf {})
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+
+    let result_const = top_mod
+        .all_items(&db)
+        .iter()
+        .copied()
+        .filter_map(|item| match item {
+            ItemKind::Const(c) => Some(c),
+            _ => None,
+        })
+        .find(|c| matches!(c.name(&db), Partial::Present(n) if n.data(&db) == "RESULT"))
+        .expect("missing `RESULT` const");
+    let EvalOutcome::Ready(val) =
+        eval_body_owner_const(&db, BodyOwner::Const(result_const), GenericSubst::none(&db))
+    else {
+        panic!("expected READY const eval");
+    };
+    let SemConstValue::Scalar {
+        value: SemConstScalar::Int { value },
+        ..
+    } = val.value(&db)
+    else {
+        panic!("expected integer scalar result");
+    };
+    assert_eq!(value, &BigInt::from(49u64));
+}
+
+#[test]
+fn implied_equality_with_unnormalized_non_self_arg_has_no_ambiguity() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "implied_eq_non_self_arg.fe".into(),
+        r#"
+trait Marker {}
+trait Sub<X> {
+    type Out: Marker
+}
+trait BoundSub<X>: Sub<X, Out = u8> {}
+trait Wrap<X> {
+    type Loop: Wrap<X>
+    type Mid: BoundSub<X>
+}
+trait Outer {
+    type A
+    type Inner
+}
+impl Marker for u8 {}
+fn needs_marker<T: Marker>() {}
+fn f<T: Outer<A = u16>>() where T::Inner: Wrap<T::A> {
+    needs_marker<<T::Inner::Mid as Sub<u16>>::Out>()
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}
+
+#[test]
+fn depth_two_capability_receivers_and_trait_default_self_resolve_methods() {
+    let mut db = HirAnalysisTestDb::default();
+    let file = db.new_stand_alone(
+        "depth_two_capabilities.fe".into(),
+        r#"
+trait Marker {
+    fn read_ref(self) -> u256
+    fn write_mut(mut self)
+}
+trait Mirror {
+    type Out: Marker
+}
+
+fn by_ref<T: Mirror>(_ x: ref T::Out::Out) -> u256 where T::Out: Mirror {
+    x.read_ref()
+}
+
+fn by_mut<T: Mirror>(_ x: mut T::Out::Out) where T::Out: Mirror {
+    x.write_mut()
+}
+
+fn by_default<T: Mirror>(_ x: T::Out::Out) -> u256 where T::Out: Mirror {
+    x.read_ref()
+}
+
+trait SelfCaller: Mirror {
+    fn call_through_self(x: ref Self::Out::Out) -> u256 where Self::Out: Mirror {
+        x.read_ref()
+    }
+}
+"#,
+    );
+    let (top_mod, _) = db.top_mod(file);
+    db.assert_no_diags(top_mod);
+}

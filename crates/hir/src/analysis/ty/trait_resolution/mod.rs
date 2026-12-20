@@ -35,7 +35,7 @@ use crate::{
 };
 use common::indexmap::IndexSet;
 use constraint::collect_constraints;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 
 pub(crate) mod constraint;
@@ -1694,7 +1694,7 @@ impl<'db> PredicateListId<'db> {
         )
     }
 
-    pub(super) fn merge(self, db: &'db dyn HirAnalysisDb, other: Self) -> Self {
+    pub(crate) fn merge(self, db: &'db dyn HirAnalysisDb, other: Self) -> Self {
         let mut predicates: IndexSet<_> = self.list(db).iter().copied().collect();
         predicates.extend(other.list(db).iter().copied());
         PredicateListId::new(db, predicates.into_iter().collect::<Vec<_>>())
@@ -1734,6 +1734,39 @@ impl<'db> PredicateListId<'db> {
         extend_all_bounds_query(db, self)
     }
 
+    pub(crate) fn extend_supertraits_only(self, db: &'db dyn HirAnalysisDb) -> Self {
+        extend_supertraits_only_query(db, self)
+    }
+
+    fn extend_supertraits_only_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
+        let mut all_predicates: IndexSet<TraitInstId<'db>> =
+            self.list(db).iter().copied().collect();
+
+        let mut worklist: Vec<TraitInstId<'db>> = self.list(db).to_vec();
+
+        while let Some(pred) = worklist.pop() {
+            let hir_trait = pred.def(db);
+            let evidence = PredicateListId::new(db, vec![pred]);
+            for super_trait in hir_trait.super_traits(db) {
+                let inst = normalize_from_assumptions(
+                    db,
+                    super_trait.instantiate(db, pred.args(db)),
+                    hir_trait.scope(),
+                    evidence,
+                );
+                if step_introduces_recursive_assoc_projection(db, pred, inst) {
+                    continue;
+                }
+
+                if all_predicates.insert(inst) {
+                    worklist.push(inst);
+                }
+            }
+        }
+
+        Self::new(db, all_predicates.into_iter().collect::<Vec<_>>())
+    }
+
     fn extend_all_bounds_uncached(self, db: &'db dyn HirAnalysisDb) -> Self {
         let mut all_predicates: IndexSet<TraitInstId<'db>> =
             self.list(db).iter().copied().collect();
@@ -1751,7 +1784,7 @@ impl<'db> PredicateListId<'db> {
                     hir_trait.scope(),
                     evidence,
                 );
-                if predicate_has_recursive_assoc_projection(db, inst) {
+                if step_introduces_recursive_assoc_projection(db, pred, inst) {
                     continue;
                 }
 
@@ -1761,7 +1794,22 @@ impl<'db> PredicateListId<'db> {
                 }
             }
 
-            // 2. Collect associated type bounds
+            // 2. Collect depth-1 associated type bounds (when `pred`'s subject
+            // is not an associated-type projection), propagate bounds for
+            // explicitly bound associated types (including mode-qualified shape
+            // bindings), and preserve acyclic depth-2+ bounds that can reach an
+            // associated-type equality binding (such as `type Out: Sub<Elem = X>`).
+            // Recursive or pure-bound projection chains are resolved on demand
+            // in the trait solver.
+            let subject_is_assoc_ty = matches!(pred.self_ty(db).data(db), TyData::AssocTy(_));
+            let reaches_assoc_binding =
+                subject_is_assoc_ty && trait_reaches_assoc_type_binding_acyclically(db, hir_trait);
+            if subject_is_assoc_ty
+                && pred.assoc_type_bindings(db).is_empty()
+                && !reaches_assoc_binding
+            {
+                continue;
+            }
             let formal_trait =
                 TraitInstId::new_simple(db, hir_trait, hir_trait.params(db).to_vec());
             for trait_type in hir_trait.assoc_types(db) {
@@ -1769,12 +1817,27 @@ impl<'db> PredicateListId<'db> {
                 let Some(assoc_ty_name) = trait_type.name(db) else {
                     continue;
                 };
+                let explicitly_bound = pred
+                    .assoc_type_bindings(db)
+                    .keys()
+                    .any(|binding| binding.name == assoc_ty_name);
+                if subject_is_assoc_ty && !explicitly_bound && !reaches_assoc_binding {
+                    continue;
+                }
 
                 // Keep the entire bound in declaration coordinates until every
                 // formal, including non-Self trait parameters, is instantiated.
                 let assoc_ty = TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_ty_name);
 
                 for bound in assoc_ty.assoc_type_bounds(db, trait_type) {
+                    if subject_is_assoc_ty
+                        && !explicitly_bound
+                        && bound.assoc_type_bindings(db).is_empty()
+                        && (trait_can_reach_trait(db, bound.def(db), hir_trait)
+                            || !trait_reaches_assoc_type_binding_acyclically(db, bound.def(db)))
+                    {
+                        continue;
+                    }
                     let trait_inst = normalize_from_assumptions(
                         db,
                         Binder::bind(hir_trait.into(), bound).instantiate(db, pred.args(db)),
@@ -1793,7 +1856,8 @@ impl<'db> PredicateListId<'db> {
                     };
                     let concrete = trait_inst.args(db).iter().all(concrete)
                         && trait_inst.assoc_type_bindings(db).values().all(concrete);
-                    if concrete || predicate_has_recursive_assoc_projection(db, trait_inst) {
+                    if concrete || step_introduces_recursive_assoc_projection(db, pred, trait_inst)
+                    {
                         continue;
                     }
                     if all_predicates.insert(trait_inst) {
@@ -1817,6 +1881,14 @@ fn extend_all_bounds_query<'db>(
     predicates.extend_all_bounds_uncached(db)
 }
 
+#[salsa::tracked(returns(copy), cycle_initial = extend_all_bounds_cycle_initial)]
+fn extend_supertraits_only_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    predicates: PredicateListId<'db>,
+) -> PredicateListId<'db> {
+    predicates.extend_supertraits_only_uncached(db)
+}
+
 fn extend_all_bounds_cycle_initial<'db>(
     _db: &'db dyn HirAnalysisDb,
     _: salsa::Id,
@@ -1825,68 +1897,272 @@ fn extend_all_bounds_cycle_initial<'db>(
     predicates
 }
 
+#[salsa::tracked(returns(copy), cycle_initial = assoc_type_implied_supertrait_bounds_cycle_initial)]
+pub(crate) fn assoc_type_implied_supertrait_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner_trait: crate::hir_def::Trait<'db>,
+    assoc_name: IdentId<'db>,
+) -> PredicateListId<'db> {
+    let Some(trait_type) = owner_trait
+        .assoc_types(db)
+        .find(|trait_type| trait_type.name(db) == Some(assoc_name))
+    else {
+        return PredicateListId::empty_list(db);
+    };
+    let formal_trait = TraitInstId::new_simple(db, owner_trait, owner_trait.params(db).to_vec());
+    let formal_assoc_ty = TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_name);
+    let bounds: Vec<_> = formal_assoc_ty.assoc_type_bounds(db, trait_type).collect();
+    PredicateListId::new(db, bounds).extend_supertraits_only(db)
+}
+
+fn assoc_type_implied_supertrait_bounds_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _owner_trait: crate::hir_def::Trait<'db>,
+    _assoc_name: IdentId<'db>,
+) -> PredicateListId<'db> {
+    PredicateListId::empty_list(db)
+}
+
+type AssocKey<'db> = (crate::hir_def::Trait<'db>, crate::hir_def::IdentId<'db>);
+
+fn trait_direct_expansion_edges<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: crate::hir_def::Trait<'db>,
+) -> Vec<TraitInstId<'db>> {
+    let params = trait_.params(db);
+    let mut edges = Vec::new();
+    for super_trait in trait_.super_traits(db) {
+        edges.push(super_trait.instantiate(db, params));
+    }
+    let formal_trait = TraitInstId::new_simple(db, trait_, params.to_vec());
+    for trait_type in trait_.assoc_types(db) {
+        let Some(assoc_ty_name) = trait_type.name(db) else {
+            continue;
+        };
+        let assoc_ty = TyId::assoc_ty(db, formal_trait.trait_ref(db), assoc_ty_name);
+        edges.extend(assoc_ty.assoc_type_bounds(db, trait_type));
+    }
+    edges
+}
+
+fn trait_can_reach_trait<'db>(
+    db: &'db dyn HirAnalysisDb,
+    start: crate::hir_def::Trait<'db>,
+    target: crate::hir_def::Trait<'db>,
+) -> bool {
+    if start == target {
+        return true;
+    }
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![start];
+    while let Some(trait_) = stack.pop() {
+        if !visited.insert(trait_) {
+            continue;
+        }
+        for edge in trait_direct_expansion_edges(db, trait_) {
+            let next = edge.def(db);
+            if next == target {
+                return true;
+            }
+            stack.push(next);
+        }
+    }
+    false
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = trait_reaches_binding_cycle_initial)]
+fn trait_reaches_assoc_type_binding_acyclically<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: crate::hir_def::Trait<'db>,
+) -> bool {
+    trait_direct_expansion_edges(db, trait_)
+        .into_iter()
+        .any(|edge| {
+            !edge.assoc_type_bindings(db).is_empty()
+                || (!trait_can_reach_trait(db, edge.def(db), trait_)
+                    && trait_reaches_assoc_type_binding_acyclically(db, edge.def(db)))
+        })
+}
+
+fn trait_reaches_binding_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _trait: crate::hir_def::Trait<'db>,
+) -> bool {
+    false
+}
+
+fn collect_ty_subtys<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    out: &mut FxHashSet<TyId<'db>>,
+) {
+    if !out.insert(ty) {
+        return;
+    }
+
+    match ty.data(db) {
+        TyData::ConstTy(const_ty) => collect_ty_subtys(db, const_ty.ty(db), out),
+        TyData::AssocTy(assoc_ty) => {
+            for &arg in assoc_ty.trait_.args(db) {
+                collect_ty_subtys(db, arg, out);
+            }
+        }
+        TyData::QualifiedTy(trait_inst) => {
+            for &arg in trait_inst.args(db) {
+                collect_ty_subtys(db, arg, out);
+            }
+            for &ty in trait_inst.assoc_type_bindings(db).values() {
+                collect_ty_subtys(db, ty, out);
+            }
+        }
+        TyData::TyApp(lhs, rhs) => {
+            collect_ty_subtys(db, *lhs, out);
+            collect_ty_subtys(db, *rhs, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_predicate_subtys<'db>(
+    db: &'db dyn HirAnalysisDb,
+    pred: TraitInstId<'db>,
+) -> FxHashSet<TyId<'db>> {
+    let mut subtys = FxHashSet::default();
+    for &arg in pred.args(db) {
+        collect_ty_subtys(db, arg, &mut subtys);
+    }
+    for &ty in pred.assoc_type_bindings(db).values() {
+        collect_ty_subtys(db, ty, &mut subtys);
+    }
+    subtys
+}
+
+fn collect_ty_assoc_keys_checking_cycles<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    skip_existing: Option<&FxHashSet<TyId<'db>>>,
+    memo: &mut FxHashMap<TyId<'db>, FxHashSet<AssocKey<'db>>>,
+    active: &mut FxHashSet<TyId<'db>>,
+) -> Result<FxHashSet<AssocKey<'db>>, ()> {
+    if !ty.has_projection(db) {
+        return Ok(FxHashSet::default());
+    }
+    if let Some(cached) = memo.get(&ty) {
+        return Ok(cached.clone());
+    }
+    if !active.insert(ty) {
+        return Ok(FxHashSet::default());
+    }
+
+    let result = match ty.data(db) {
+        TyData::ConstTy(const_ty) => {
+            collect_ty_assoc_keys_checking_cycles(db, const_ty.ty(db), skip_existing, memo, active)
+        }
+        TyData::AssocTy(assoc_ty) => {
+            let mut keys = FxHashSet::default();
+            for &arg in assoc_ty.trait_.args(db) {
+                keys.extend(collect_ty_assoc_keys_checking_cycles(
+                    db,
+                    arg,
+                    skip_existing,
+                    memo,
+                    active,
+                )?);
+            }
+            let key = (assoc_ty.trait_.def(db), assoc_ty.name);
+            let is_existing = skip_existing.is_some_and(|existing| existing.contains(&ty));
+            if !keys.insert(key) && !is_existing {
+                active.remove(&ty);
+                return Err(());
+            }
+            Ok(keys)
+        }
+        TyData::QualifiedTy(trait_inst) => {
+            let mut keys = FxHashSet::default();
+            for &arg in trait_inst.args(db) {
+                keys.extend(collect_ty_assoc_keys_checking_cycles(
+                    db,
+                    arg,
+                    skip_existing,
+                    memo,
+                    active,
+                )?);
+            }
+            for &bound_ty in trait_inst.assoc_type_bindings(db).values() {
+                keys.extend(collect_ty_assoc_keys_checking_cycles(
+                    db,
+                    bound_ty,
+                    skip_existing,
+                    memo,
+                    active,
+                )?);
+            }
+            Ok(keys)
+        }
+        TyData::TyApp(lhs, rhs) => {
+            let mut keys =
+                collect_ty_assoc_keys_checking_cycles(db, *lhs, skip_existing, memo, active)?;
+            keys.extend(collect_ty_assoc_keys_checking_cycles(
+                db,
+                *rhs,
+                skip_existing,
+                memo,
+                active,
+            )?);
+            Ok(keys)
+        }
+        _ => Ok(FxHashSet::default()),
+    };
+
+    active.remove(&ty);
+    if let Ok(ref keys) = result {
+        memo.insert(ty, keys.clone());
+    }
+    result
+}
+
+fn step_introduces_recursive_assoc_projection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    pred: TraitInstId<'db>,
+    inst: TraitInstId<'db>,
+) -> bool {
+    if !predicate_has_recursive_assoc_projection(db, inst) {
+        return false;
+    }
+
+    let pred_subtys = collect_predicate_subtys(db, pred);
+    let mut memo = FxHashMap::default();
+    let mut active = FxHashSet::default();
+
+    inst.args(db)
+        .iter()
+        .chain(inst.assoc_type_bindings(db).values())
+        .any(|&ty| {
+            collect_ty_assoc_keys_checking_cycles(
+                db,
+                ty,
+                Some(&pred_subtys),
+                &mut memo,
+                &mut active,
+            )
+            .is_err()
+        })
+}
+
 fn predicate_has_recursive_assoc_projection<'db>(
     db: &'db dyn HirAnalysisDb,
     pred: TraitInstId<'db>,
 ) -> bool {
+    let mut memo = FxHashMap::default();
+    let mut active = FxHashSet::default();
     pred.args(db)
         .iter()
-        .any(|&arg| ty_has_recursive_assoc_projection(db, arg))
-}
-
-fn ty_has_recursive_assoc_projection<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
-    fn impl_<'db>(
-        db: &'db dyn HirAnalysisDb,
-        ty: TyId<'db>,
-        visited_tys: &mut FxHashSet<TyId<'db>>,
-        seen_assoc_keys: &mut FxHashSet<(crate::hir_def::Trait<'db>, crate::hir_def::IdentId<'db>)>,
-    ) -> bool {
-        if !visited_tys.insert(ty) {
-            return false;
-        }
-
-        let has_cycle = match ty.data(db) {
-            TyData::ConstTy(const_ty) => impl_(db, const_ty.ty(db), visited_tys, seen_assoc_keys),
-            TyData::AssocTy(assoc_ty) => {
-                let key = (assoc_ty.trait_.def(db), assoc_ty.name);
-                if !seen_assoc_keys.insert(key) {
-                    true
-                } else {
-                    let has_cycle = assoc_ty
-                        .trait_
-                        .args(db)
-                        .iter()
-                        .copied()
-                        .any(|arg| impl_(db, arg, visited_tys, seen_assoc_keys));
-                    seen_assoc_keys.remove(&key);
-                    has_cycle
-                }
-            }
-            TyData::QualifiedTy(trait_inst) => {
-                let args_have_cycle = trait_inst
-                    .args(db)
-                    .iter()
-                    .copied()
-                    .any(|arg| impl_(db, arg, visited_tys, seen_assoc_keys));
-                let assoc_bindings_have_cycle = trait_inst
-                    .assoc_type_bindings(db)
-                    .values()
-                    .copied()
-                    .any(|ty| impl_(db, ty, visited_tys, seen_assoc_keys));
-                args_have_cycle || assoc_bindings_have_cycle
-            }
-            TyData::TyApp(lhs, rhs) => {
-                impl_(db, *lhs, visited_tys, seen_assoc_keys)
-                    || impl_(db, *rhs, visited_tys, seen_assoc_keys)
-            }
-            _ => false,
-        };
-
-        visited_tys.remove(&ty);
-        has_cycle
-    }
-
-    impl_(db, ty, &mut FxHashSet::default(), &mut FxHashSet::default())
+        .chain(pred.assoc_type_bindings(db).values())
+        .any(|&ty| {
+            collect_ty_assoc_keys_checking_cycles(db, ty, None, &mut memo, &mut active).is_err()
+        })
 }
 
 #[cfg(test)]
@@ -2636,5 +2912,508 @@ impl K for Zero { const V: usize = 0 }
                     }))
                 )
         ));
+    }
+
+    #[test]
+    fn extend_all_bounds_is_idempotent_with_repeated_projection_assumptions() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "idempotent_projection_bounds.fe".into(),
+            r#"
+trait Marker {}
+trait GenBase<X> {}
+trait Stronger<X>: GenBase<X> {}
+trait Mirror {
+    type Out: Marker
+}
+fn probe<T: Mirror>() where T::Out: Mirror, T::Out::Out: Stronger<T::Out::Out> {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let probe = find_func(&db, top_mod, "probe");
+        let base = collect_func_def_constraints(&db, probe.into(), true).instantiate_identity();
+        let once = base.extend_all_bounds(&db);
+        let twice = once.extend_all_bounds(&db);
+        assert_eq!(once, twice);
+
+        let gen_base = named_trait(&db, top_mod, "GenBase");
+        let stronger_pred = base
+            .list(&db)
+            .iter()
+            .copied()
+            .find(|pred| pred.def(&db) == named_trait(&db, top_mod, "Stronger"))
+            .expect("missing `Stronger` predicate");
+        let forwarded_super = TraitInstId::new(
+            &db,
+            gen_base,
+            vec![stronger_pred.self_ty(&db), stronger_pred.args(&db)[1]],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        assert!(once.list(&db).contains(&forwarded_super));
+    }
+
+    #[test]
+    fn concrete_equality_on_projection_uses_impl_without_ambiguity() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "concrete_eq_projection.fe".into(),
+            r#"
+trait Marker {}
+trait Mirror {
+    type Out: Marker
+}
+impl Marker for u8 {}
+fn probe<T: Mirror<Out = u8>>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let probe = find_func(&db, top_mod, "probe");
+        let mirror = named_trait(&db, top_mod, "Mirror");
+        let marker = named_trait(&db, top_mod, "Marker");
+        let ty_param = collect_generic_params(&db, probe.into()).explicit_params(&db)[0];
+        let assumptions =
+            collect_func_def_constraints(&db, probe.into(), true).instantiate_identity();
+        let mirror_inst = TraitInstId::new(
+            &db,
+            mirror,
+            vec![ty_param],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let projected = TyId::assoc_ty(&db, mirror_inst.trait_ref(&db), IdentId::new(&db, "Out"));
+        let goal = TraitInstId::new(
+            &db,
+            marker,
+            vec![projected],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let solve_cx = TraitSolveCx::new(&db, probe.scope()).with_assumptions(assumptions);
+        let GoalSatisfiability::Satisfied(solution) = is_goal_satisfiable(&db, solve_cx, goal)
+        else {
+            panic!("expected unique concrete impl without ambiguity");
+        };
+        assert!(!matches!(
+            solution.value.implementor.origin(&db),
+            ImplementorOrigin::Assumption
+        ));
+    }
+
+    #[test]
+    fn multi_assoc_and_mutual_cycles_stay_bounded_in_extend_all_bounds() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "bounded_cycle_expansion.fe".into(),
+            r#"
+trait A { type Next: A + B + C + D }
+trait B { type Next: A + B + C + D }
+trait C { type Next: A + B + C + D }
+trait D { type Next: A + B + C + D }
+trait Marker {}
+trait R {
+    type A0: R
+    type A1: R
+    type A2: R
+    type A3: R
+    type A4: R
+    type A5: R
+    type A6: R
+    type A7: R
+    type Leaf: Marker
+}
+fn probe<T: A, U: R>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let probe = find_func(&db, top_mod, "probe");
+        let base = collect_func_def_constraints(&db, probe.into(), true).instantiate_identity();
+        let extended = base.extend_all_bounds(&db);
+        assert!(
+            extended.list(&db).len() <= 32,
+            "unexpected predicate blowup: {}",
+            extended.list(&db).len()
+        );
+
+        let a_trait = named_trait(&db, top_mod, "A");
+        let d_trait = named_trait(&db, top_mod, "D");
+        let t_param = collect_generic_params(&db, probe.into()).explicit_params(&db)[0];
+        let t_next = TyId::assoc_ty(
+            &db,
+            TraitInstId::new(
+                &db,
+                a_trait,
+                vec![t_param],
+                IndexMap::new(),
+                crate::hir_def::ModeMarker::None,
+            )
+            .trait_ref(&db),
+            IdentId::new(&db, "Next"),
+        );
+        let t_next_next = TyId::assoc_ty(
+            &db,
+            TraitInstId::new(
+                &db,
+                a_trait,
+                vec![t_next],
+                IndexMap::new(),
+                crate::hir_def::ModeMarker::None,
+            )
+            .trait_ref(&db),
+            IdentId::new(&db, "Next"),
+        );
+        let goal = TraitInstId::new(
+            &db,
+            d_trait,
+            vec![t_next_next],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let solve_cx = TraitSolveCx::new(&db, probe.scope()).with_assumptions(base);
+        assert!(matches!(
+            is_goal_satisfiable(&db, solve_cx, goal),
+            GoalSatisfiability::Satisfied(_)
+        ));
+    }
+
+    #[test]
+    fn inference_owner_and_depth_three_implied_equality_defer_to_concrete_impl() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "inference_and_implied_equality_solver.fe".into(),
+            r#"
+trait Marker {}
+trait Sub {
+    type Out: Marker
+}
+trait BoundSub: Sub<Out = u8> {}
+trait Wrap {
+    type Mid: BoundSub
+}
+trait Outer {
+    type Inner: Wrap
+}
+impl Marker for u8 {}
+fn depth_three<T: Outer>() {}
+
+trait Mirror {
+    type Out: Marker
+}
+fn infer_owner<T: Mirror<Out = u8>>() {}
+
+trait SubArg<X> {
+    type Out: Marker
+}
+trait OuterArg {
+    type A
+    type Inner: SubArg<u16, Out = u8>
+}
+fn infer_non_self_arg<T: OuterArg<A = u16>>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+
+        let depth_three = find_func(&db, top_mod, "depth_three");
+        let outer = named_trait(&db, top_mod, "Outer");
+        let wrap = named_trait(&db, top_mod, "Wrap");
+        let sub = named_trait(&db, top_mod, "Sub");
+        let marker = named_trait(&db, top_mod, "Marker");
+        let t_param = collect_generic_params(&db, depth_three.into()).explicit_params(&db)[0];
+        let t_outer = TraitInstId::new(
+            &db,
+            outer,
+            vec![t_param],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let inner = TyId::assoc_ty(&db, t_outer.trait_ref(&db), IdentId::new(&db, "Inner"));
+        let mid = TyId::assoc_ty(
+            &db,
+            TraitInstId::new(
+                &db,
+                wrap,
+                vec![inner],
+                IndexMap::new(),
+                crate::hir_def::ModeMarker::None,
+            )
+            .trait_ref(&db),
+            IdentId::new(&db, "Mid"),
+        );
+        let out = TyId::assoc_ty(
+            &db,
+            TraitInstId::new(
+                &db,
+                sub,
+                vec![mid],
+                IndexMap::new(),
+                crate::hir_def::ModeMarker::None,
+            )
+            .trait_ref(&db),
+            IdentId::new(&db, "Out"),
+        );
+        let assumptions =
+            collect_func_def_constraints(&db, depth_three.into(), true).instantiate_identity();
+        let goal = TraitInstId::new(
+            &db,
+            marker,
+            vec![out],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let solve_cx = TraitSolveCx::new(&db, depth_three.scope()).with_assumptions(assumptions);
+        let GoalSatisfiability::Satisfied(solution) = is_goal_satisfiable(&db, solve_cx, goal)
+        else {
+            panic!(
+                "depth-3 implied equality must resolve to concrete Marker impl without ambiguity"
+            );
+        };
+        assert!(!matches!(
+            solution.value.implementor.origin(&db),
+            ImplementorOrigin::Assumption
+        ));
+
+        let infer_owner = find_func(&db, top_mod, "infer_owner");
+        let mirror = named_trait(&db, top_mod, "Mirror");
+        let infer_assumptions =
+            collect_func_def_constraints(&db, infer_owner.into(), true).instantiate_identity();
+        let mut table = UnificationTable::new(&db);
+        let infer_var = table.new_var(TyVarSort::General, &Kind::Star);
+        let var_out = TyId::assoc_ty(
+            &db,
+            TraitInstId::new(
+                &db,
+                mirror,
+                vec![infer_var],
+                IndexMap::new(),
+                crate::hir_def::ModeMarker::None,
+            )
+            .trait_ref(&db),
+            IdentId::new(&db, "Out"),
+        );
+        let var_goal = TraitInstId::new(
+            &db,
+            marker,
+            vec![var_out],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let var_solve_cx =
+            TraitSolveCx::new(&db, infer_owner.scope()).with_assumptions(infer_assumptions);
+        let var_res = is_goal_satisfiable(&db, var_solve_cx, var_goal);
+        assert!(
+            !matches!(
+                var_res,
+                GoalSatisfiability::Satisfied(sol)
+                    if matches!(sol.value.implementor.origin(&db), ImplementorOrigin::Assumption)
+            ),
+            "inference-variable owner `<?0 as Mirror>::Out: Marker` under `T: Mirror<Out = u8>` must not emit an assumption proof"
+        );
+
+        let infer_non_self = find_func(&db, top_mod, "infer_non_self_arg");
+        let sub_arg = named_trait(&db, top_mod, "SubArg");
+        let outer_arg = named_trait(&db, top_mod, "OuterArg");
+        let t_arg_param =
+            collect_generic_params(&db, infer_non_self.into()).explicit_params(&db)[0];
+        let t_outer_arg = TraitInstId::new(
+            &db,
+            outer_arg,
+            vec![t_arg_param],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let t_a = TyId::assoc_ty(&db, t_outer_arg.trait_ref(&db), IdentId::new(&db, "A"));
+        let infer_non_self_assumptions =
+            collect_func_def_constraints(&db, infer_non_self.into(), true).instantiate_identity();
+        let mut arg_table = UnificationTable::new(&db);
+        let arg_var = arg_table.new_var(TyVarSort::General, &Kind::Star);
+        let arg_out = TyId::assoc_ty(
+            &db,
+            TraitInstId::new(
+                &db,
+                sub_arg,
+                vec![arg_var, t_a],
+                IndexMap::new(),
+                crate::hir_def::ModeMarker::None,
+            )
+            .trait_ref(&db),
+            IdentId::new(&db, "Out"),
+        );
+        let arg_goal = TraitInstId::new(
+            &db,
+            marker,
+            vec![arg_out],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let arg_solve_cx = TraitSolveCx::new(&db, infer_non_self.scope())
+            .with_assumptions(infer_non_self_assumptions);
+        let arg_res = is_goal_satisfiable(&db, arg_solve_cx, arg_goal);
+        let has_assumption_solution = |res: &GoalSatisfiability<'_>| match res {
+            GoalSatisfiability::Satisfied(sol) => {
+                matches!(
+                    sol.value.implementor.origin(&db),
+                    ImplementorOrigin::Assumption
+                )
+            }
+            GoalSatisfiability::NeedsConfirmation { solutions, .. } => {
+                solutions.iter().any(|sol| {
+                    matches!(
+                        sol.value.implementor.origin(&db),
+                        ImplementorOrigin::Assumption
+                    )
+                })
+            }
+            _ => false,
+        };
+        assert!(
+            !has_assumption_solution(&arg_res),
+            "inference-variable owner `<?0 as SubArg<T::A>>::Out: Marker` under `T: OuterArg<A = u16>` must not emit an assumption proof: {arg_res:?}"
+        );
+
+        let t_inner = TyId::assoc_ty(&db, t_outer_arg.trait_ref(&db), IdentId::new(&db, "Inner"));
+        let unified_out = TyId::assoc_ty(
+            &db,
+            TraitInstId::new(
+                &db,
+                sub_arg,
+                vec![t_inner, t_a],
+                IndexMap::new(),
+                crate::hir_def::ModeMarker::None,
+            )
+            .trait_ref(&db),
+            IdentId::new(&db, "Out"),
+        );
+        let unified_goal = TraitInstId::new(
+            &db,
+            marker,
+            vec![unified_out],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let unified_res = is_goal_satisfiable(&db, arg_solve_cx, unified_goal);
+        let GoalSatisfiability::Satisfied(sol) = unified_res else {
+            panic!(
+                "unified `<T::Inner as SubArg<T::A>>::Out: Marker` must defer to concrete Marker impl: {unified_res:?}"
+            );
+        };
+        assert!(!matches!(
+            sol.value.implementor.origin(&db),
+            ImplementorOrigin::Assumption
+        ));
+    }
+
+    #[test]
+    fn shared_dag_recursion_check_runs_in_linear_time() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "shared_dag_linear.fe".into(),
+            r#"
+trait Marker {}
+trait Mirror {
+    type Out
+}
+struct Pair<A, B> {
+    a: A,
+    b: B,
+}
+fn probe<T: Mirror>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+        let probe = find_func(&db, top_mod, "probe");
+        let mirror = named_trait(&db, top_mod, "Mirror");
+        let marker = named_trait(&db, top_mod, "Marker");
+        let pair_con = named_struct_ty(&db, top_mod, "Pair");
+        let t_param = collect_generic_params(&db, probe.into()).explicit_params(&db)[0];
+        let mirror_inst = TraitInstId::new(
+            &db,
+            mirror,
+            vec![t_param],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let mut dag = TyId::assoc_ty(&db, mirror_inst.trait_ref(&db), IdentId::new(&db, "Out"));
+        for _ in 0..30 {
+            let applied = TyId::app(&db, pair_con, dag);
+            dag = TyId::app(&db, applied, dag);
+        }
+        let inst = TraitInstId::new(
+            &db,
+            marker,
+            vec![dag],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        assert!(!super::predicate_has_recursive_assoc_projection(&db, inst));
+        assert!(!super::step_introduces_recursive_assoc_projection(
+            &db,
+            mirror_inst,
+            inst
+        ));
+    }
+
+    #[test]
+    fn mode_qualified_shape_binding_propagates_bounds_on_projection_subject() {
+        use crate::analysis::ty::trait_def::AssocBinding;
+        use crate::analysis::ty::ty_def::ShapeMode;
+
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone(
+            "mode_qualified_shape_binding.fe".into(),
+            r#"
+trait Marker {}
+trait Mirror {
+    type Out: Marker
+}
+trait Holder {
+    type Inner
+}
+fn probe<H: Holder, U>() {}
+"#,
+        );
+        let (top_mod, _) = db.top_mod(file);
+        db.assert_no_diags(top_mod);
+
+        let probe = find_func(&db, top_mod, "probe");
+        let params = collect_generic_params(&db, probe.into()).explicit_params(&db);
+        let holder = named_trait(&db, top_mod, "Holder");
+        let mirror = named_trait(&db, top_mod, "Mirror");
+        let marker = named_trait(&db, top_mod, "Marker");
+        let h_holder = TraitInstId::new(
+            &db,
+            holder,
+            vec![params[0]],
+            IndexMap::new(),
+            crate::hir_def::ModeMarker::None,
+        );
+        let h_inner = TyId::assoc_ty(&db, h_holder.trait_ref(&db), IdentId::new(&db, "Inner"));
+        let mut bindings = IndexMap::new();
+        bindings.insert(
+            AssocBinding {
+                name: IdentId::new(&db, "Out"),
+                mode: Some(ShapeMode::Ref),
+            },
+            params[1],
+        );
+        let pred = TraitInstId::new(
+            &db,
+            mirror,
+            vec![h_inner],
+            bindings,
+            crate::hir_def::ModeMarker::None,
+        );
+        let extended = PredicateListId::new(&db, vec![pred]).extend_all_bounds(&db);
+        assert!(
+            extended
+                .list(&db)
+                .iter()
+                .any(|inst| inst.def(&db) == marker),
+            "mode-qualified binding on projection subject must still trigger assoc-bound propagation: {extended:?}"
+        );
     }
 }

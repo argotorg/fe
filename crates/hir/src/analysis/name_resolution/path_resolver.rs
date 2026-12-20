@@ -38,11 +38,11 @@ use crate::analysis::{
         fold::TyFoldable as _,
         generic_defaults::{DefaultApplication, visit_trait_default_types},
         method_table::{MethodProbe, probe_method},
-        normalize::normalize_ty,
+        normalize::{normalize_from_assumptions, normalize_ty},
         trait_def::{
             AssocBinding, ImplementorId, ImplementorOrigin, TraitInstId,
             impls_for_ty_with_satisfied_constraints,
-            impls_for_ty_with_satisfied_constraints_reporting,
+            impls_for_ty_with_satisfied_constraints_reporting, resolve_trait_impl_instance,
         },
         trait_lower::{
             TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
@@ -50,11 +50,13 @@ use crate::analysis::{
             lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
         },
         trait_resolution::{
-            GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
+            GoalSatisfiability, PredicateListId, Selection, TraitSolveCx,
+            assoc_type_implied_supertrait_bounds, constraint::collect_constraints,
             explicit_trait_ref_arg_count, is_goal_satisfiable,
         },
         ty_def::{
-            ArgumentFailureOrigin, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags, TyId,
+            ArgumentFailureOrigin, AssocTy, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags,
+            TyId,
         },
         ty_error::emit_invalid_ty_error,
         ty_lower::{
@@ -2634,6 +2636,31 @@ fn inherent_impl_self_types_unify<'db>(
     table.unify(a_self, b_self).is_ok()
 }
 
+fn assoc_ty_owner_holds_by_assumption<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    assoc_ty: &AssocTy<'db>,
+) -> Option<PredicateListId<'db>> {
+    let mut solve_assumptions = assumptions;
+    let mut item = Some(scope.item());
+    while let Some(current) = item {
+        if let ItemKind::Trait(trait_) = current {
+            let pred = trait_self_predicate(db, trait_);
+            solve_assumptions = solve_assumptions.merge(db, PredicateListId::new(db, vec![pred]));
+            break;
+        }
+        item = current.scope().parent_item(db);
+    }
+    let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(solve_assumptions);
+    matches!(
+        resolve_trait_impl_instance(db, solve_cx, assoc_ty.trait_.as_predicate(db)),
+        Selection::Unique(resolved)
+            if matches!(resolved.selected().origin(db), ImplementorOrigin::Assumption)
+    )
+    .then(|| solve_assumptions.extend_all_bounds(db))
+}
+
 fn select_assoc_const_candidate<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver_ty: TyId<'db>,
@@ -2684,6 +2711,7 @@ fn select_assoc_const_candidate<'db>(
                 {
                     // Constants inherited through super-trait bounds are
                     // covered by the elaborated assumption list.
+                    let pred = normalize_from_assumptions(db, pred, scope, assumptions);
                     matches.insert(pred);
                 }
 
@@ -2708,15 +2736,32 @@ fn select_assoc_const_candidate<'db>(
                             )
                             && let Some(inst) = cx.try_extract::<TraitInstId<'db>>(inst)
                         {
-                            if inst.def(db).const_(db, name).is_some() {
-                                matches.insert(inst);
-                            }
-
-                            for super_trait in inst.def(db).super_traits(db) {
-                                let super_inst = super_trait.instantiate(db, inst.args(db));
-                                if super_inst.def(db).const_(db, name).is_some() {
-                                    matches.insert(super_inst);
+                            for &bound_inst in PredicateListId::new(db, vec![inst])
+                                .extend_supertraits_only(db)
+                                .list(db)
+                            {
+                                let bound_inst =
+                                    normalize_from_assumptions(db, bound_inst, scope, assumptions);
+                                if bound_inst.def(db).const_(db, name).is_some() {
+                                    matches.insert(bound_inst);
                                 }
+                            }
+                        }
+                    }
+                    if let Some(norm_assumptions) =
+                        assoc_ty_owner_holds_by_assumption(db, scope, assumptions, assoc_ty)
+                    {
+                        for &bound in
+                            assoc_type_implied_supertrait_bounds(db, trait_, assoc_name).list(db)
+                        {
+                            let bound_inst = Binder::bind(trait_.into(), bound)
+                                .instantiate(db, assoc_ty.trait_.args(db));
+                            let bound_inst =
+                                normalize_from_assumptions(db, bound_inst, scope, norm_assumptions);
+                            if bound_inst.self_ty(db) == receiver_ty
+                                && bound_inst.def(db).const_(db, name).is_some()
+                            {
+                                matches.insert(bound_inst);
                             }
                         }
                     }
@@ -3066,13 +3111,12 @@ fn find_associated_type_in_mode<'db>(
                 if cx
                     .unify::<TyId<'db>>(lhs_ty, trait_inst.self_ty(db))
                     .is_ok()
-                    && let Some(assoc_ty) = trait_inst.project_assoc_ty(db, name)
-                    && let (Some(inst), Some(assoc_ty)) = (
-                        cx.try_extract::<TraitInstId<'db>>(trait_inst),
-                        cx.try_extract::<TyId<'db>>(assoc_ty),
-                    )
+                    && let Some(inst) = cx.try_extract::<TraitInstId<'db>>(trait_inst)
                 {
-                    candidates.push((inst, assoc_ty));
+                    let inst = normalize_from_assumptions(db, inst, scope, assumptions);
+                    if let Some(assoc_ty) = inst.project_assoc_ty(db, name) {
+                        candidates.push((inst, assoc_ty));
+                    }
                 }
                 cx.rollback_to(snapshot);
             }
@@ -3107,10 +3151,40 @@ fn find_associated_type_in_mode<'db>(
                         Err(_) => continue,
                     };
 
-                    if inst.def(db).assoc_ty(db, name).is_some()
-                        && let Some(inst) = cx.try_extract::<TraitInstId<'db>>(inst)
+                    if let Some(inst) = cx.try_extract::<TraitInstId<'db>>(inst) {
+                        for &bound_inst in PredicateListId::new(db, vec![inst])
+                            .extend_supertraits_only(db)
+                            .list(db)
+                        {
+                            let bound_inst =
+                                normalize_from_assumptions(db, bound_inst, scope, assumptions);
+                            if bound_inst.def(db).assoc_ty(db, name).is_some() {
+                                candidates.push((
+                                    bound_inst,
+                                    TyId::assoc_ty(db, bound_inst.trait_ref(db), name),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(norm_assumptions) =
+                    assoc_ty_owner_holds_by_assumption(db, scope, assumptions, assoc_ty)
+                {
+                    for &bound in
+                        assoc_type_implied_supertrait_bounds(db, trait_, assoc_name).list(db)
                     {
-                        candidates.push((inst, TyId::assoc_ty(db, inst.trait_ref(db), name)));
+                        let bound_inst = Binder::bind(trait_.into(), bound)
+                            .instantiate(db, assoc_ty.trait_.args(db));
+                        let bound_inst =
+                            normalize_from_assumptions(db, bound_inst, scope, norm_assumptions);
+                        if bound_inst.self_ty(db) == original_ty
+                            && bound_inst.def(db).assoc_ty(db, name).is_some()
+                        {
+                            candidates.push((
+                                bound_inst,
+                                TyId::assoc_ty(db, bound_inst.trait_ref(db), name),
+                            ));
+                        }
                     }
                 }
             }

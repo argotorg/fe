@@ -1,0 +1,109 @@
+trait Base {
+    type Item
+    const K: u256
+    fn base_method(self) -> Self::Item
+}
+
+trait Marker: Base {}
+
+trait Sub {
+    type Elem
+}
+
+trait Mirror {
+    type Out: Marker + Sub<Elem = u8>
+}
+
+fn needs<T: Marker>() {}
+fn needs_base<T: Base>() {}
+fn take_item<T: Base>(_ x: T::Item) {}
+fn take_u8(_ x: u8) {}
+
+fn twice<T: Mirror>(_ x: own T::Out::Out) -> u256 where T::Out: Mirror {
+    needs<<<T as Mirror>::Out as Mirror>::Out>()
+    needs_base<T::Out::Out>()
+    let item: T::Out::Out::Item = x.base_method()
+    take_item<T::Out::Out>(item)
+    let elem: <<T as Mirror>::Out as Mirror>::Out::Elem = 1
+    take_u8(elem)
+    T::Out::Out::K
+}
+
+fn thrice<T: Mirror>() where T::Out: Mirror, T::Out::Out: Mirror {
+    needs<T::Out::Out::Out>()
+}
+
+fn call_generic<W: Mirror>(_ x: own W::Out::Out) -> u256 where W::Out: Mirror {
+    twice<W>(x)
+}
+
+trait BoxBase where Self: * -> * {
+    type Item
+    const TAG: usize
+    fn wrap<A>(_ x: own A) -> Self<A>
+}
+trait Container: BoxBase where Self: * -> * {}
+trait Transform where Self: * -> * {
+    type Out: * -> * + Container
+}
+
+fn needs_container<F: * -> * + Container>() {}
+
+fn twice_hkt<F: * -> * + Transform>(_ x: own F::Out::Out::Item) -> usize where <F as Transform>::Out: Transform {
+    needs_container<<<F as Transform>::Out as Transform>::Out>()
+    let wrapped: <<F as Transform>::Out as Transform>::Out<F::Out::Out::Item> = <<<F as Transform>::Out as Transform>::Out as BoxBase>::wrap(x)
+    let _ = wrapped
+    let _tag: usize = F::Out::Out::TAG
+    _tag
+}
+
+trait GenBase<X> {}
+trait Stronger<X>: GenBase<X> {}
+fn needs_gen_base<A, B: GenBase<A>>() {}
+
+fn explicit_generic_supertrait<T: Mirror>() where T::Out: Mirror, T::Out::Out: Stronger<T::Out::Out> {
+    needs_gen_base<T::Out::Out, T::Out::Out>()
+}
+
+struct ConcreteLeaf {}
+
+impl Base for ConcreteLeaf {
+    type Item = u256
+    const K: u256 = 7
+    fn base_method(self) -> u256 {
+        42
+    }
+}
+
+impl Marker for ConcreteLeaf {}
+impl Sub for ConcreteLeaf {
+    type Elem = u8
+}
+
+struct ConcreteMid {}
+
+impl Base for ConcreteMid {
+    type Item = u256
+    const K: u256 = 3
+    fn base_method(self) -> u256 {
+        1
+    }
+}
+
+impl Marker for ConcreteMid {}
+impl Sub for ConcreteMid {
+    type Elem = u8
+}
+
+impl Mirror for ConcreteMid {
+    type Out = ConcreteLeaf
+}
+
+struct ConcreteRoot {}
+impl Mirror for ConcreteRoot {
+    type Out = ConcreteMid
+}
+
+fn call_concrete() -> u256 {
+    twice<ConcreteRoot>(ConcreteLeaf {})
+}
