@@ -77,7 +77,7 @@ fn test_computed_type_path_roots_idempotent() {
         "fn f() -> u32 {\n    rpow(Pair, 3)::fft(5)\n}\n",
         "fn g() -> Pair<u256> {\n    rpow(Pair, 1)<u256>::make(1, 2)\n}\n",
         "fn h() -> u32 {\n    (if true { A } else { B })::new()\n}\n",
-        "fn with_comments() -> u32 {\n    // lead\n    (if true { A } else { B })::new()\n}\n",
+        "fn with_comments() -> u32 {\n    (\n        // c\n        if true { A } else { B }\n    )::new()\n}\n",
     ];
     for source in cases {
         let first = crate::format_str(source, &config).unwrap();

@@ -306,7 +306,8 @@ fn value_ref_method(_ x: ref tree(u256, 2)) -> u32 {
 }
 
 fn value_mut_method(_ x: mut pick_ty(1)<u32>) -> u32 {
-    x.bump()
+    x.a += 1
+    x.bump() + x.a
 }
 
 // 7. Associated consts, inherent consts, associated types, and enum variants.

@@ -86,3 +86,12 @@ error[8-0030]: value is expected
     │
 144 │     let _x = PosPick<0>
     │              ^^^^^^^^^^ `type` cannot be used as a value
+
+error[8-0096]: assertion failed in const context
+    ┌─ ctfe_computed_receiver_errors.fe:153:14
+    │
+ 74 │     assert!(n > 0)
+    │     -------------- `assert!` evaluated to `false`
+    ·
+153 │     for _ in make_pos_box<0>() {}
+    │              ^^^^^^^^^^^^^^^^^ in the return type of this call

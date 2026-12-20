@@ -5236,6 +5236,8 @@ impl<'db> TyChecker<'db> {
                             .register_value_path_ref(expr, ValuePathRef::FunctionItem);
                         ExprProp::new(self.instantiate_to_term(ctor_ty), true)
                     } else if ty.has_invalid(self.db) {
+                        // Guards already-invalid instantiations in value position so they
+                        // report their const-eval fault instead of a spurious `NotValue`.
                         if first_invalid_ty_cause(self.db, ty)
                             .is_some_and(|cause| cause.const_eval_fault().is_some())
                             && let Some(diag) =
@@ -6266,16 +6268,6 @@ impl<'db> TyChecker<'db> {
             return unit;
         }
 
-        // `x op= y` on an integer or `bool` writes the built-in operation's
-        // result back.
-        let bin_op = BinOp::Arith(*op);
-        if let Some(builtin) = self.builtin_binary_op(lhs_place_ty, bin_op) {
-            self.check_expr(*rhs, lhs_place_ty);
-            self.env
-                .register_builtin_op(expr, BuiltinOp::Binary(builtin));
-            return unit;
-        }
-
         let lhs_place_ty = if lhs_place_ty.contains_type_eval(self.db) {
             let normalized = self.normalize_ty(lhs_place_ty);
             if normalized.has_invalid(self.db) {
@@ -6290,6 +6282,16 @@ impl<'db> TyChecker<'db> {
         } else {
             lhs_place_ty
         };
+
+        // `x op= y` on an integer or `bool` writes the built-in operation's
+        // result back.
+        let bin_op = BinOp::Arith(*op);
+        if let Some(builtin) = self.builtin_binary_op(lhs_place_ty, bin_op) {
+            self.check_expr(*rhs, lhs_place_ty);
+            self.env
+                .register_builtin_op(expr, BuiltinOp::Binary(builtin));
+            return unit;
+        }
 
         let lhs_base_ty = lhs_place_ty.base_ty(self.db);
         if lhs_base_ty.is_ty_var(self.db) {

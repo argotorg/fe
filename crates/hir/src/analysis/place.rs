@@ -263,10 +263,11 @@ pub fn projectable_place_ty<'db>(db: &'db dyn HirAnalysisDb, mut ty: TyId<'db>) 
             ty = inner;
             continue;
         }
-        if let crate::analysis::ty::ty_def::TyData::TypeEval(eval) = ty.data(db)
+        let (base, args) = ty.decompose_ty_app(db);
+        if let crate::analysis::ty::ty_def::TyData::TypeEval(eval) = base.data(db)
             && let Some(evaluated) = crate::analysis::ty::normalize::eval_type_eval(db, *eval)
         {
-            ty = evaluated;
+            ty = TyId::foldl(db, evaluated, args);
             continue;
         }
         break;

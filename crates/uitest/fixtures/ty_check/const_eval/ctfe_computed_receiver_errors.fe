@@ -143,3 +143,12 @@ fn bad_generic_alias_receiver() -> u32 {
 fn failing_alias_in_value_position() {
     let _x = PosPick<0>
 }
+
+// 7. Failing TypeEval iterable in for-loop must not emit spurious Collection error.
+fn make_pos_box<const N: usize>() -> pos_pick(N)<u32> {
+    loop {}
+}
+
+fn for_loop_failing_type_eval() {
+    for _ in make_pos_box<0>() {}
+}
