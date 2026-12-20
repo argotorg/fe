@@ -58,10 +58,6 @@ pub(crate) struct ScratchTraitInst<'q, 'db> {
 }
 
 impl<'q, 'db> ScratchTraitInst<'q, 'db> {
-    pub(crate) fn def(self, db: &'db dyn HirAnalysisDb) -> crate::hir_def::Trait<'db> {
-        self.raw.def(db)
-    }
-
     pub(crate) fn self_ty(self, db: &'db dyn HirAnalysisDb) -> ScratchTy<'q, 'db> {
         ScratchTy::new(self.raw.self_ty(db))
     }
