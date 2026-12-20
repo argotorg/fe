@@ -5767,12 +5767,22 @@ impl<'db> TypedBody<'db> {
                 | Partial::Absent => {}
             }
         }
-        issues.extend(
-            body.pats(db)
-                .keys()
-                .filter(|pat| !sub_pats.contains(pat) && self.pattern_root(*pat).is_none())
-                .map(SmirLoweringIssue::InvalidPat),
-        );
+        let target = db.compilation_settings().target(db);
+        issues.extend(body.pats(db).iter().filter_map(|(pat, pat_data)| {
+            let unlowerable_root = !sub_pats.contains(&pat) && self.pattern_root(pat).is_none();
+            let out_of_range_int = match pat_data {
+                Partial::Present(Pat::Lit(Partial::Present(LitKind::Int(int)))) => {
+                    let pat_ty =
+                        crate::analysis::place::projectable_place_ty(db, self.pat_ty(db, pat));
+                    pat_ty.as_prim(db).is_some_and(|prim| {
+                        prim.is_integral()
+                            && !int_literal_fits_prim(target, prim, int.data(db), false)
+                    })
+                }
+                _ => false,
+            };
+            (unlowerable_root || out_of_range_int).then_some(SmirLoweringIssue::InvalidPat(pat))
+        }));
         issues
     }
 

@@ -1,0 +1,1 @@
+Matches on integer and byte literals now lower through a dedicated `SwitchInt` terminator instead of chained equality branches. Runtime lowering maps `SwitchInt` to Sonatina `br_table`, allowing the backend to generate comparison trees at `-O1` and `-O2` or linear chains at `-Os` as it does for contract dispatch.

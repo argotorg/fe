@@ -70,24 +70,20 @@ func private %balance_of_raw(v0.i256, v1.i256) -> i256 {
         jump block1;
 
     block1:
-        v4.i1 = eq v0 0.i256;
-        br v4 block3 block5;
+        br_table v0 block4 (0.i256 block3);
 
     block2:
-        v5.i256 = phi (v7 block3) (v11 block4);
-        return v5;
+        v4.i256 = phi (v6 block3) (v10 block4);
+        return v4;
 
     block3:
-        v7.i256 = evm_sload v1;
+        v6.i256 = evm_sload v1;
         jump block2;
 
     block4:
-        v10.i256 = add v1 1.i256;
-        v11.i256 = evm_sload v10;
+        v9.i256 = add v1 1.i256;
+        v10.i256 = evm_sload v9;
         jump block2;
-
-    block5:
-        jump block4;
 }
 
 func private %calldataload(v0.i256) -> i256 {
@@ -452,201 +448,177 @@ func private %runtime() {
         jump block1;
 
     block1:
-        jump block20;
+        jump block14;
 
     block2:
         v4.i256 = call %calldataload 4.i256;
         v6.i256 = call %calldataload 36.i256;
-        v7.i1 = eq v4 0.i256;
-        br v7 block12 block14;
+        br_table v4 block9 (0.i256 block8);
 
     block3:
-        v8.i256 = call %calldataload 4.i256;
-        v10.i256 = call %balance_of_raw v8 v61;
-        jump block42;
+        v7.i256 = call %calldataload 4.i256;
+        v9.i256 = call %balance_of_raw v7 v43;
+        jump block32;
 
     block4:
-        v11.i256 = call %calldataload 4.i256;
-        v12.i256 = call %calldataload 36.i256;
-        v13.i1 = eq v11 0.i256;
-        br v13 block16 block18;
+        v10.i256 = call %calldataload 4.i256;
+        v11.i256 = call %calldataload 36.i256;
+        br_table v10 block12 (0.i256 block11);
 
     block5:
-        v15.i256 = call %total_supply v63;
-        jump block44;
+        v13.i256 = call %total_supply v45;
+        jump block34;
 
     block6:
         jump block36;
 
     block7:
-        v18.i1 = eq v66 1818602213.i256;
-        br v18 block3 block8;
-
-    block8:
-        v21.i1 = eq v66 217554442.i256;
-        br v21 block4 block9;
-
-    block9:
-        v24.i1 = eq v66 960555502.i256;
-        br v24 block5 block10;
-
-    block10:
-        jump block46;
-
-    block11:
-        v25.i256 = phi (v29 block27) (v33 block29);
-        call %abi_encode v25;
+        v14.i256 = phi (v18 block21) (v22 block23);
+        call %abi_encode v14;
         unreachable;
 
+    block8:
+        v18.i256 = call %credit_alice v6 v43 v45;
+        jump block38;
+
+    block9:
+        v22.i256 = call %credit_bob v6 v43 v45;
+        jump block40;
+
+    block10:
+        v23.@layout_2 = phi (v27 block25) (v30 block27);
+        v24.i256 = call %transfer_result_code v23;
+        call %abi_encode v24;
+        unreachable;
+
+    block11:
+        v27.@layout_2 = call %transfer_from_alice v11 v43;
+        jump block42;
+
     block12:
-        v29.i256 = call %credit_alice v6 v61 v63;
-        jump block48;
+        v30.@layout_2 = call %transfer_from_bob v11 v43;
+        jump block44;
 
     block13:
-        v33.i256 = call %credit_bob v6 v61 v63;
-        jump block50;
+        jump block30;
 
     block14:
         jump block13;
 
     block15:
-        v34.@layout_2 = phi (v38 block31) (v41 block33);
-        v35.i256 = call %transfer_result_code v34;
-        call %abi_encode v35;
+        call %abi_encode v9;
         unreachable;
 
     block16:
-        v38.@layout_2 = call %transfer_from_alice v12 v61;
-        jump block52;
+        jump block15;
 
     block17:
-        v41.@layout_2 = call %transfer_from_bob v12 v61;
-        jump block54;
+        call %abi_encode v13;
+        unreachable;
 
     block18:
         jump block17;
 
     block19:
-        jump block40;
+        jump block46;
 
     block20:
         jump block19;
 
     block21:
-        call %abi_encode v10;
-        unreachable;
+        jump block7;
 
     block22:
         jump block21;
 
     block23:
-        call %abi_encode v15;
-        unreachable;
+        jump block7;
 
     block24:
         jump block23;
 
     block25:
-        jump block6;
+        jump block10;
 
     block26:
         jump block25;
 
     block27:
-        jump block11;
+        jump block10;
 
     block28:
         jump block27;
 
     block29:
-        jump block11;
+        v42.@layout_3 = agg.make @layout_3 0.i256 2.i256;
+        obj.store v0 v42;
+        v43.i256 = extract_value v42 0.i256;
+        v45.i256 = extract_value v42 1.i256;
+        v46.i256 = call %calldataload 0.i256;
+        v48.i256 = shr 224.i256 v46;
+        br_table v48 block6 (2877082652.i256 block2) (1818602213.i256 block3) (217554442.i256 block4) (960555502.i256 block5);
 
     block30:
         jump block29;
 
     block31:
-        jump block15;
+        jump block16;
 
     block32:
         jump block31;
 
     block33:
-        jump block15;
+        jump block18;
 
     block34:
         jump block33;
 
     block35:
-        call %return_data v1;
-        unreachable;
+        jump block20;
 
     block36:
-        v52.i256 = call %alloc_bytes 0.i256;
-        v53.i256 = call %cast__gf0ab v52;
-        jump block38;
-
-    block37:
         jump block35;
 
+    block37:
+        jump block22;
+
     block38:
-        v57.@layout_1 = agg.make @layout_1 v53 0.i256;
-        obj.store v1 v57;
         jump block37;
 
     block39:
-        v60.@layout_3 = agg.make @layout_3 0.i256 2.i256;
-        obj.store v0 v60;
-        v61.i256 = extract_value v60 0.i256;
-        v63.i256 = extract_value v60 1.i256;
-        v64.i256 = call %calldataload 0.i256;
-        v66.i256 = shr 224.i256 v64;
-        v68.i1 = eq v66 2877082652.i256;
-        br v68 block2 block7;
+        jump block24;
 
     block40:
         jump block39;
 
     block41:
-        jump block22;
+        jump block26;
 
     block42:
         jump block41;
 
     block43:
-        jump block24;
+        jump block28;
 
     block44:
         jump block43;
 
     block45:
-        jump block26;
+        call %return_data v1;
+        unreachable;
 
     block46:
-        jump block45;
+        v55.i256 = call %alloc_bytes 0.i256;
+        v56.i256 = call %cast__gf0ab v55;
+        jump block48;
 
     block47:
-        jump block28;
+        jump block45;
 
     block48:
+        v60.@layout_1 = agg.make @layout_1 v56 0.i256;
+        obj.store v1 v60;
         jump block47;
-
-    block49:
-        jump block30;
-
-    block50:
-        jump block49;
-
-    block51:
-        jump block32;
-
-    block52:
-        jump block51;
-
-    block53:
-        jump block34;
-
-    block54:
-        jump block53;
 }
 
 func private %set_len(noalias nocapture v0.objref<@layout_0>, v1.i256) {

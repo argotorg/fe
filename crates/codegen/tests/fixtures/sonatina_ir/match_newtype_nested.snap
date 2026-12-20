@@ -41,23 +41,19 @@ func private %match_newtype_nested(v0.@layout_1) -> i256 {
     block1:
         v3.@layout_0 = extract_value v0 0.i256;
         v4.i256 = extract_value v3 0.i256;
-        v5.i1 = eq v4 0.i256;
-        br v5 block3 block5;
+        br_table v4 block4 (0.i256 block3);
 
     block2:
-        v6.i256 = phi (0.i256 block3) (v9 block4);
-        return v6;
+        v5.i256 = phi (0.i256 block3) (v8 block4);
+        return v5;
 
     block3:
         jump block2;
 
     block4:
-        v8.@layout_0 = extract_value v0 0.i256;
-        v9.i256 = extract_value v8 0.i256;
+        v7.@layout_0 = extract_value v0 0.i256;
+        v8.i256 = extract_value v7 0.i256;
         jump block2;
-
-    block5:
-        jump block4;
 }
 
 

@@ -7,8 +7,8 @@ use crate::{
         HirAnalysisDb,
         semantic::{
             BinaryOp, FieldIndex, SBlockId, SConst, SExpr, SLocalId, SOperand, SPlace, SStmtKind,
-            STerminatorKind, SValueId, SemOrigin, VariantIndex, bool_const, bytes_const,
-            capability::semantics::holds_carrier, int_const,
+            STerminatorKind, SValueId, SemConstId, SemOrigin, VariantIndex, bool_const,
+            bytes_const, capability::semantics::holds_carrier, int_const,
         },
         ty::{
             decision_tree::{
@@ -31,6 +31,14 @@ use crate::{
 };
 
 use super::body::SmirLowerCtxt;
+
+/// A switch node that tests an integer against literals: the tested type, the
+/// keys with their blocks in case order, and the default block.
+struct IntegerSwitch<'db> {
+    ty: TyId<'db>,
+    cases: Vec<(SemConstId<'db>, SBlockId)>,
+    default: SBlockId,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct PatternCarrierTy<'db>(pub(super) TyId<'db>);
@@ -905,6 +913,22 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                     default: enum_default,
                 },
             );
+        } else if let Some(IntegerSwitch { ty, cases, default }) =
+            self.integer_switch_cases(occurrence.value, &case_blocks)
+        {
+            // One switch on the integer, as a contract's selector is switched
+            // on. How it becomes code (a chain, a search or a table) is the
+            // backend's choice.
+            self.set_terminator(
+                self.current,
+                origin,
+                STerminatorKind::SwitchInt {
+                    value: SOperand::synthetic(occurrence.value),
+                    ty,
+                    cases: cases.into_boxed_slice(),
+                    default,
+                },
+            );
         } else {
             let mut dispatch_bb = self.current;
             for (idx, (case, case_tree, case_bb)) in case_blocks.iter().enumerate() {
@@ -1122,11 +1146,75 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
         }
     }
 
+    /// The value an integer or byte literal pattern of type `ty` matches.
+    fn literal_int_key(&self, ty: TyId<'db>, lit: LitKind<'db>) -> Option<SemConstId<'db>> {
+        match lit {
+            LitKind::Int(int_id) => Some(int_const(
+                self.db,
+                ty,
+                BigInt::from(int_id.data(self.db).clone()),
+            )),
+            LitKind::Byte(byte) => Some(int_const(self.db, ty, BigInt::from(byte))),
+            LitKind::String(_) | LitKind::Bool(_) => None,
+        }
+    }
+
+    /// The type, keys and default of a switch node that tests an integer
+    /// against literals: every case is an integer or byte literal or the
+    /// default, and there is at least one literal. The keys are in the order
+    /// of the node's cases. `bool` and string matches are not integer
+    /// switches.
+    fn integer_switch_cases(
+        &self,
+        occurrence: SValueId,
+        case_blocks: &[(&Case<'db>, &DecisionTree<'db>, SBlockId)],
+    ) -> Option<IntegerSwitch<'db>> {
+        // Match `place_for_local` in normalization, which strips a single
+        // capability layer when reading a scalar scrutinee.
+        let local_ty = self.locals[occurrence.index()].ty;
+        let ty = local_ty
+            .as_capability(self.db)
+            .map_or(local_ty, |(_, inner)| inner);
+        if !ty.as_prim(self.db).is_some_and(PrimTy::is_integral) {
+            return None;
+        }
+        let mut cases = Vec::new();
+        let mut default = None;
+        for (case, _, case_bb) in case_blocks {
+            match case {
+                Case::Constructor(ConstructorKind::Literal(lit, lit_ty)) => {
+                    let case_ty = lit_ty
+                        .as_capability(self.db)
+                        .map_or(*lit_ty, |(_, inner)| inner);
+                    if case_ty != ty {
+                        return None;
+                    }
+                    let key = self.literal_int_key(ty, *lit)?;
+                    assert!(
+                        cases.iter().all(|(seen, _)| *seen != key),
+                        "an integer switch has one case for each key: {}",
+                        key.pretty_print(self.db),
+                    );
+                    cases.push((key, *case_bb));
+                }
+                Case::Default if default.is_none() => default = Some(*case_bb),
+                Case::Default | Case::Constructor(_) => return None,
+            }
+        }
+        if cases.is_empty() {
+            return None;
+        }
+        // The integer constructor space is open, so the tree always ends in
+        // a default case.
+        let default = default.expect("a switch on an integer has a default case");
+        Some(IntegerSwitch { ty, cases, default })
+    }
+
     fn literal_pattern_value(&mut self, ty: TyId<'db>, lit: LitKind<'db>) -> SValueId {
         let value = match lit {
-            LitKind::Int(int_id) => {
-                int_const(self.db, ty, BigInt::from(int_id.data(self.db).clone()))
-            }
+            LitKind::Int(_) | LitKind::Byte(_) => self
+                .literal_int_key(ty, lit)
+                .expect("an integer or byte literal has an integer key"),
             LitKind::String(string_id) => {
                 let mut bytes = string_id.data(self.db).as_bytes().to_vec();
                 if let Some(capacity) = self.fixed_string_capacity_bytes(ty)
@@ -1139,7 +1227,6 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
                 bytes_const(self.db, ty, bytes)
             }
             LitKind::Bool(value) => bool_const(self.db, value),
-            LitKind::Byte(byte) => int_const(self.db, ty, BigInt::from(byte)),
         };
         self.emit_expr(
             ty,

@@ -500,6 +500,11 @@ fn block_successors<'db>(
             .map(|(_, target)| target.block)
             .chain(default.iter().map(|target| target.block))
             .collect(),
+        NTerminatorKind::SwitchInt { cases, default, .. } => cases
+            .iter()
+            .map(|(_, target)| target.block)
+            .chain(std::iter::once(default.block))
+            .collect(),
         NTerminatorKind::Yield { resume, .. } => vec![resume.block],
         NTerminatorKind::Fail(_) | NTerminatorKind::Unreachable | NTerminatorKind::Return(_) => {
             Vec::new()

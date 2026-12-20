@@ -94,8 +94,8 @@ use super::{
     type_info::{
         RuntimeTypeEnv, address_int_class, deref_transport_class_in_env, memory_int_const,
         pointer_class, provider_class_for_target_in_env, runtime_array_len,
-        runtime_interface_ty_in_env, stored_class_for_ty_in_env, top_level_class_for_ty_in_env,
-        validate_runtime_array_extents_in_env,
+        runtime_interface_ty_in_env, scalar_class_for_ty_in_env, stored_class_for_ty_in_env,
+        top_level_class_for_ty_in_env, validate_runtime_array_extents_in_env,
     },
 };
 
@@ -4622,6 +4622,45 @@ impl<'db> RmirEmitter<'db> {
                         })
                         .collect(),
                     default: default.as_ref().map(|target| self.lower_successor(target)),
+                }
+            }
+            NTerminatorKind::SwitchInt {
+                value,
+                ty,
+                cases,
+                default,
+            } => {
+                // The keys are encoded at the width and signedness of the
+                // tested type, which the discriminant must have as well.
+                let class = scalar_class_for_ty_in_env(self.db, self.env, *ty)
+                    .filter(|class| {
+                        matches!(class.repr, ScalarRepr::Int { .. })
+                            && class.role == ScalarRole::Plain
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "an integer switch tests an integer, not `{}`",
+                            ty.pretty_print(self.db)
+                        )
+                    });
+                let discr = self.read_semantic_operand(bb, *value);
+                let discr =
+                    self.coerce_value_if_needed(bb, discr, &RuntimeClass::Scalar(class.clone()));
+                let cases = cases
+                    .iter()
+                    .map(|(key, target)| {
+                        let SemConstValue::Scalar { value, .. } = key.value(self.db) else {
+                            panic!("an integer switch key is a scalar constant");
+                        };
+                        let key = const_scalar_for_class(value, &class)
+                            .expect("an integer switch key encodes in the tested class");
+                        (key, self.lower_successor(target))
+                    })
+                    .collect();
+                RTerminator::SwitchScalar {
+                    discr,
+                    cases,
+                    default: self.lower_successor(default),
                 }
             }
             NTerminatorKind::Fail(FailReason::Assert {
