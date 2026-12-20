@@ -919,6 +919,43 @@ pub fn run_row<H: HasRow>() -> u8 uses H::Row { 1 }
         "pub fn f() -> u8 {\n    let x: u8 = 0\n    with (x) { d::run_row<d::RowHolder>() }\n}\n",
         15,
     );
+    let d_row_proj = "\
+pub type Alias<const N: usize> = u8
+pub trait T1 { type Out }
+pub struct S {}
+impl T1 for S { type Out = Alias<{ u::peek() }> }
+pub trait HasRow { uses Row }
+pub struct RowHolder {}
+impl HasRow for RowHolder { uses Row = (p: <S as T1>::Out) }
+pub fn run_row<H: HasRow>() -> u8 uses H::Row { 1 }
+";
+    check_denied_and_allowed(
+        "assoc_row_written_projection",
+        u_one,
+        d_row_proj,
+        "pub fn f() -> u8 {\n    let x: u8 = 0\n    with (x) { d::run_row<d::RowHolder>() }\n}\n",
+        15,
+    );
+    let d_boxed_alias = "\
+pub trait T1<const N: usize> { type Out }
+pub struct X {}
+impl T1<{ u::peek() }> for X { type Out = u8 }
+pub trait Helper { type Out }
+pub struct H {}
+impl Helper for H { type Out = <X as T1<1>>::Out }
+pub trait Outer {}
+pub struct Wrap<A> {}
+impl<A: Helper<Out = u8>> Outer for Wrap<A> {}
+pub type Alias<T: Outer> = u8
+pub struct Boxed { pub x: Alias<Wrap<H>> }
+";
+    check_denied_and_allowed(
+        "concrete_adt_alias_bound_selection_evidence",
+        u_one,
+        d_boxed_alias,
+        "pub fn f() -> u8 {\n    let b = d::Boxed { x: 0 }\n    b.x\n}\n",
+        15,
+    );
 }
 
 #[test]
@@ -1028,6 +1065,28 @@ pub struct Holder { pub x: <Node<0> as Step>::Next }
         u_unsafe_impl,
         d_src,
         "pub fn f() -> u8 {\n    let h = d::Holder { x: 0 }\n    h.x\n}\n",
+        19,
+    );
+    // Defining `Holder` directly in `denied` exercises `ctfe.rs::read_projection`'s
+    // own `MAX_PROJECTION_EXPANSIONS` cutoff without any `unsafe impl` in `u`.
+    let u_unsafe_fn = "\
+unsafe const fn raw() -> usize { 1 }
+pub const fn peek() -> usize { unsafe { raw() } }
+";
+    let d_ctfe_proj = "\
+pub type Erase<T> = u8
+pub trait Step { type Next }
+pub struct Node<const N: usize> {}
+impl<const N: usize> Step for Node<N> {
+    type Next = Erase<<Node<{ N + 1 }> as Step>::Next>
+}
+";
+    check_denied_and_allowed(
+        "ctfe_read_projection_expansion_cutoff",
+        u_unsafe_fn,
+        d_ctfe_proj,
+        "pub struct LocalHolder { pub x: <d::Node<0> as d::Step>::Next }\n\
+         pub fn f() -> u8 {\n    let h = LocalHolder { x: 0 }\n    h.x\n}\n",
         19,
     );
 }

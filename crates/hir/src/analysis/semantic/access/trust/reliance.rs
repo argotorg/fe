@@ -135,7 +135,14 @@ fn direct_impl_obligations<'db>(
     let mut pending = Vec::new();
     let mut pending_projections = Vec::new();
     for (goal, _) in impl_declaration_obligations(db, implementation) {
-        prove_goal(db, solve_cx, goal, &mut pending, &mut pending_projections);
+        prove_goal(
+            db,
+            solve_cx,
+            goal,
+            true,
+            &mut pending,
+            &mut pending_projections,
+        );
     }
     // Bounded associated types are part of the impl's declaration obligations:
     // proving their bounds relies on the written type-alias bounds and
@@ -154,6 +161,7 @@ fn direct_impl_obligations<'db>(
                     trait_inst,
                     name,
                     solve_cx,
+                    true,
                     &mut pending,
                     &mut pending_projections,
                 );
@@ -287,6 +295,7 @@ pub(super) fn walk_selected_impls<'db>(
                 db,
                 solve_cx,
                 witness,
+                expand_assoc_bindings,
                 &mut pending,
                 &mut pending_projections,
             );
@@ -318,6 +327,7 @@ pub(super) fn walk_selected_impls<'db>(
                 row_key.row,
                 row_key.name(db),
                 solve_cx,
+                expand_assoc_bindings,
                 &mut pending,
                 &mut pending_projections,
             );
@@ -327,6 +337,7 @@ pub(super) fn walk_selected_impls<'db>(
         db,
         solve_cx,
         typed_body,
+        expand_assoc_bindings,
         &mut pending,
         &mut pending_projections,
     );
@@ -335,6 +346,7 @@ pub(super) fn walk_selected_impls<'db>(
         solve_cx,
         key,
         typed_body,
+        expand_assoc_bindings,
         &mut pending,
         &mut pending_projections,
     );
@@ -402,6 +414,7 @@ fn prove_goal<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     goal: TraitInstId<'db>,
+    expand_assoc_bindings: bool,
     proofs: &mut Vec<EvidenceId<'db>>,
     pending_projections: &mut Vec<AssocProjection<'db>>,
 ) {
@@ -412,7 +425,9 @@ fn prove_goal<'db>(
         return;
     };
     proofs.push(proof);
-    record_goal_assoc_bindings(db, goal, pending_projections);
+    if expand_assoc_bindings {
+        record_goal_assoc_bindings(db, goal, pending_projections);
+    }
 }
 
 fn record_goal_assoc_bindings<'db>(
@@ -483,6 +498,7 @@ pub(super) fn drain_proofs_and_projections<'db>(
                     Members::Header,
                     Some(impl_trait.into()),
                     impl_args,
+                    expand_assoc_bindings,
                     &mut pending_proofs,
                     &mut pending_projections,
                 );
@@ -521,6 +537,7 @@ pub(super) fn drain_proofs_and_projections<'db>(
                     instantiated.trait_(db),
                     proj.name,
                     solve_cx,
+                    expand_assoc_bindings,
                     &mut pending_proofs,
                     &mut pending_projections,
                 );
@@ -540,6 +557,7 @@ fn concrete_adt_bound_proofs<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     typed_body: &TypedBody<'db>,
+    expand_assoc_bindings: bool,
     proofs: &mut Vec<EvidenceId<'db>>,
     pending_projections: &mut Vec<AssocProjection<'db>>,
 ) -> bool {
@@ -552,7 +570,14 @@ fn concrete_adt_bound_proofs<'db>(
         if !args.is_empty() {
             let bounds = collect_constraints(db, owner).instantiate(db, args);
             for &goal in bounds.list(db) {
-                prove_goal(db, solve_cx, goal, proofs, pending_projections);
+                prove_goal(
+                    db,
+                    solve_cx,
+                    goal,
+                    expand_assoc_bindings,
+                    proofs,
+                    pending_projections,
+                );
             }
         }
         let item = match adt.adt_ref(db) {
@@ -566,6 +591,7 @@ fn concrete_adt_bound_proofs<'db>(
             Members::All,
             Some(owner),
             args,
+            expand_assoc_bindings,
             proofs,
             pending_projections,
         );
@@ -581,11 +607,19 @@ fn path_and_written_trust_proofs<'db>(
     solve_cx: TraitSolveCx<'db>,
     key: SemanticInstanceKey<'db>,
     typed_body: &TypedBody<'db>,
+    expand_assoc_bindings: bool,
     proofs: &mut Vec<EvidenceId<'db>>,
     pending_projections: &mut Vec<AssocProjection<'db>>,
 ) {
     for &goal in typed_body.path_trust_goals() {
-        prove_goal(db, solve_cx, goal, proofs, pending_projections);
+        prove_goal(
+            db,
+            solve_cx,
+            goal,
+            expand_assoc_bindings,
+            proofs,
+            pending_projections,
+        );
     }
     pending_projections.extend(typed_body.path_trust_projections().iter().copied());
     let args = key.subst(db).generic_args(db);
@@ -599,6 +633,7 @@ fn path_and_written_trust_proofs<'db>(
             members,
             param_owner,
             args,
+            expand_assoc_bindings,
             proofs,
             pending_projections,
         );
@@ -619,6 +654,7 @@ fn path_and_written_trust_proofs<'db>(
                         Members::Only(ItemMember::AssocRow(idx as u16)),
                         param_owner,
                         args,
+                        expand_assoc_bindings,
                         proofs,
                         pending_projections,
                     );
@@ -761,6 +797,7 @@ pub(super) fn prove_written_goals<'db>(
     members: Members,
     param_owner: Option<GenericParamOwner<'db>>,
     args: &[TyId<'db>],
+    expand_assoc_bindings: bool,
     proofs: &mut Vec<EvidenceId<'db>>,
     pending_projections: &mut Vec<AssocProjection<'db>>,
 ) {
@@ -769,7 +806,14 @@ pub(super) fn prove_written_goals<'db>(
         return;
     }
     for goal in substitute_slice_for_owner(db, goals.bounds, param_owner, args) {
-        prove_goal(db, solve_cx, goal, proofs, pending_projections);
+        prove_goal(
+            db,
+            solve_cx,
+            goal,
+            expand_assoc_bindings,
+            proofs,
+            pending_projections,
+        );
     }
     pending_projections.extend(substitute_slice_for_owner(
         db,
@@ -787,6 +831,7 @@ fn collect_assoc_type_written_goals<'db>(
     trait_inst: TraitInstId<'db>,
     name: IdentId<'db>,
     solve_cx: TraitSolveCx<'db>,
+    expand_assoc_bindings: bool,
     proofs: &mut Vec<EvidenceId<'db>>,
     pending_projections: &mut Vec<AssocProjection<'db>>,
 ) {
@@ -802,6 +847,7 @@ fn collect_assoc_type_written_goals<'db>(
             Members::Only(ItemMember::AssocTypeDef(idx as u16)),
             Some(impl_trait.into()),
             impl_args,
+            expand_assoc_bindings,
             proofs,
             pending_projections,
         );
@@ -819,6 +865,7 @@ fn collect_assoc_type_written_goals<'db>(
             Members::Only(ItemMember::AssocTypeDefault(idx as u16)),
             Some(trait_.into()),
             trait_inst.args(db),
+            expand_assoc_bindings,
             proofs,
             pending_projections,
         );
@@ -834,6 +881,7 @@ fn collect_assoc_row_written_goals<'db>(
     row_idx: u16,
     name: Option<IdentId<'db>>,
     solve_cx: TraitSolveCx<'db>,
+    expand_assoc_bindings: bool,
     proofs: &mut Vec<EvidenceId<'db>>,
     pending_projections: &mut Vec<AssocProjection<'db>>,
 ) {
@@ -850,6 +898,7 @@ fn collect_assoc_row_written_goals<'db>(
             Members::Only(ItemMember::AssocRow(idx as u16)),
             Some(impl_trait.into()),
             impl_args,
+            expand_assoc_bindings,
             proofs,
             pending_projections,
         );
@@ -868,6 +917,7 @@ fn collect_assoc_row_written_goals<'db>(
             Members::Only(ItemMember::AssocRow(row_idx)),
             Some(trait_.into()),
             trait_inst.args(db),
+            expand_assoc_bindings,
             proofs,
             pending_projections,
         );

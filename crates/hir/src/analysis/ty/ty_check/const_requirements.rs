@@ -4253,6 +4253,7 @@ fn candidate_written_terms_cached<'db>(
     };
     let cx = LoweringContext::deferred().recording_resolutions();
     record_candidate_trait_refs(db, owner, assumptions, &cx);
+    let mut const_lookups = cx.take_const_lookups();
     let (_, _, mut projected, records) = cx.into_recorded();
     retain(records, &mut terms);
     let mut aliases = FxHashSet::default();
@@ -4276,6 +4277,7 @@ fn candidate_written_terms_cached<'db>(
             TypePosition::Type,
             ConstBodyLowering::Deferred,
         );
+        const_lookups.extend(lowered.const_lookups);
         projected.extend(lowered.projection_goals);
         retain(lowered.consts, &mut terms);
         // Read explicit bodies with the type given by the written
@@ -4308,6 +4310,12 @@ fn candidate_written_terms_cached<'db>(
                     }
                 }
             }
+        }
+    }
+    let mut seen_lookups = FxHashSet::default();
+    for lookup in const_lookups {
+        if seen_lookups.insert(lookup) {
+            charge_const_lookup(db, lookup, None, &mut defaults);
         }
     }
     let mut seen = FxHashSet::default();

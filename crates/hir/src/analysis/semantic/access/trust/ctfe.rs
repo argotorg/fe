@@ -810,6 +810,7 @@ fn written_proofs_evidence<'db>(
         Members::All,
         None,
         &[],
+        true,
         &mut proofs,
         &mut pending_projections,
     );
@@ -1158,15 +1159,38 @@ fn candidate_charge_entries<'db>(
     }
     for (adt, ty) in &adts {
         let args = ty.generic_args(db);
+        let adt_owner = adt.as_generic_param_owner(db);
         if !args.is_empty() {
             goals.extend(
-                collect_constraints(db, adt.as_generic_param_owner(db))
+                collect_constraints(db, adt_owner)
                     .instantiate(db, args)
                     .list(db)
                     .iter()
                     .map(|&goal| (goal, false)),
             );
         }
+        let adt_item = match adt.adt_ref(db) {
+            AdtRef::Struct(s) => ItemKind::Struct(s),
+            AdtRef::Enum(e) => ItemKind::Enum(e),
+        };
+        let adt_subst = subst_for_owner(db, Some(adt_owner), args);
+        let adt_trust_goals = written_type_trust_goals(db, adt_item, Members::All);
+        goals.extend(
+            adt_trust_goals
+                .bounds
+                .into_iter()
+                .chain(
+                    adt_trust_goals
+                        .projections
+                        .into_iter()
+                        .map(|proj| proj.inst),
+                )
+                .filter_map(|goal| match &adt_subst {
+                    Some(subst) => substitute_complete(db, goal, subst).ok(),
+                    None => Some(goal),
+                })
+                .map(|goal| (goal, false)),
+        );
         body.union(db, pin_charge(db, *ty, ingot).evidence);
     }
     let (param_owner, items) = written_sources(db, owner);
@@ -1484,6 +1508,9 @@ fn finish_candidate_reads<'db>(
     for written in found.consts {
         used.union(db, written_const_evidence(db, &written));
     }
+    if found.truncated {
+        used.mark_incomplete_recursive_type();
+    }
     used.finish(db)
 }
 
@@ -1512,6 +1539,18 @@ fn projected_assoc_ty_reads<'db>(
     for item in items {
         let projected = written_type_projected(db, item, declared_members(db, key.owner(db), item));
         for (goal, name) in substitute_projected(db, projected, param_owner, args) {
+            read_projection(db, solve_cx, goal, name, &mut found);
+        }
+    }
+    for (row_item, row_member, row_subst) in expanded_row_members(db, key) {
+        for (goal, name) in written_type_projected(db, row_item, Members::Only(row_member)) {
+            let goal = match &row_subst {
+                Some(subst) => match substitute_complete(db, goal, subst) {
+                    Ok(goal) => goal,
+                    Err(_) => continue,
+                },
+                None => goal,
+            };
             read_projection(db, solve_cx, goal, name, &mut found);
         }
     }
