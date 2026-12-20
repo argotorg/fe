@@ -847,6 +847,30 @@ pub(crate) fn effect_key_wf_diag<'db>(
     report: impl FnMut(FuncBodyDiag<'db>),
 ) -> Option<FuncBodyDiag<'db>> {
     let span = owner.effect_param_ty_span(db, idx);
+    if let ResolvedEffectKey::Row(row) = key
+        && let TypeKind::Path(Partial::Present(path)) = key_ty.data(db)
+        && let Some(parent) = path.parent(db)
+        && let PathKind::QualifiedType { type_, .. } = parent.kind(db)
+        && matches!(
+            is_goal_satisfiable(db, solve_cx, row.inst),
+            GoalSatisfiability::UnSat(_)
+        )
+    {
+        let ty = match row.inst.self_ty(db).data(db) {
+            TyData::TyParam(param) if param.is_effect_provider() => {
+                type_.pretty_print(db).to_string()
+            }
+            _ => row.inst.self_ty(db).pretty_print(db).to_string(),
+        };
+        return row.inst.def(db).name(db).to_opt().map(|trait_name| {
+            BodyDiag::TraitNotImplemented {
+                primary: span.into(),
+                ty,
+                trait_name,
+            }
+            .into()
+        });
+    }
     if matches!(
         key,
         ResolvedEffectKey::Type(_) | ResolvedEffectKey::Trait(_)
@@ -898,7 +922,17 @@ fn check_effect_key_at<'db>(
     solve_cx: TraitSolveCx<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
     let key = resolve_effect_key(db, key_ty, scope, assumptions);
-    if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+    if let ResolvedEffectKey::AmbiguousRow(candidates) = key {
+        vec![
+            BodyDiag::AmbiguousEffectRow {
+                owner,
+                key: key_ty,
+                idx,
+                candidates,
+            }
+            .into(),
+        ]
+    } else if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
         invalid_effect_key_diags(db, owner, idx, key_ty, scope, assumptions)
     } else if owner.key_is_ill_formed(db, key_ty) {
         Vec::new()
@@ -958,9 +992,7 @@ fn check_bodyless_func_effect_keys<'db>(
     mode: Option<BorrowKind>,
 ) -> Vec<FuncBodyDiag<'db>> {
     let scope = func.scope();
-    let assumptions = crate::semantic::func_body_assumptions(db, func)
-        .at_mode(db, mode)
-        .extend_all_bounds(db);
+    let assumptions = func_declared_bounds(db, func, mode).extend_all_bounds(db);
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(assumptions);
     let mut diags = Vec::new();
     for (idx, effect) in func.effects(db).data(db).iter().enumerate() {
@@ -1990,7 +2022,16 @@ impl<'db> TyChecker<'db> {
             let from_row = func.effect_from_row(self.db, idx);
 
             let key = resolve_effect_key(self.db, key_ty, func.scope(), self.env.assumptions());
-            if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+            if let ResolvedEffectKey::AmbiguousRow(candidates) = key {
+                if !from_row {
+                    self.push_diag(BodyDiag::AmbiguousEffectRow {
+                        owner: EffectParamOwner::Func(func),
+                        key: key_ty,
+                        idx,
+                        candidates,
+                    });
+                }
+            } else if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
                 if !from_row {
                     for diag in invalid_effect_key_diags(
                         self.db,
@@ -2047,6 +2088,7 @@ impl<'db> TyChecker<'db> {
                         ) == root_ty
                     }
                     ResolvedEffectKey::Row(_)
+                    | ResolvedEffectKey::AmbiguousRow(_)
                     | ResolvedEffectKey::Invalid
                     | ResolvedEffectKey::Other => true,
                 };
@@ -2178,7 +2220,7 @@ impl<'db> TyChecker<'db> {
                             });
                         }
                     }
-                    ResolvedEffectKey::Row(_) => {
+                    ResolvedEffectKey::Row(_) | ResolvedEffectKey::AmbiguousRow(_) => {
                         self.push_diag(BodyDiag::InvalidEffectKey {
                             owner,
                             key: key_ty,

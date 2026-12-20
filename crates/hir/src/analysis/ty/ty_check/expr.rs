@@ -3028,9 +3028,9 @@ impl<'db> TyChecker<'db> {
     }
 
     pub(super) fn check_callable_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
-        if self.rows_awaiting_inference(callable).is_empty() {
-            self.resolve_call_effects(expr, callable);
-        } else {
+        if !self.rows_awaiting_inference(callable).is_empty()
+            || !self.resolve_call_effects(expr, callable, false)
+        {
             let site = self.env.call_site();
             self.env.register_pending_effects(PendingEffects {
                 target: PendingEffectsTarget::Call(expr),
@@ -3039,13 +3039,25 @@ impl<'db> TyChecker<'db> {
         }
     }
 
-    fn resolve_call_effects(&mut self, expr: ExprId, callable: &mut Callable<'db>) {
+    fn resolve_call_effects(
+        &mut self,
+        expr: ExprId,
+        callable: &mut Callable<'db>,
+        force: bool,
+    ) -> bool {
         let call_span: DynLazySpan<'db> = expr.span(self.body()).into();
-        let args =
-            self.resolve_callable_effects(call_span, callable, PendingEffectsTarget::Call(expr));
+        let Some(args) = self.resolve_callable_effects(
+            call_span,
+            callable,
+            PendingEffectsTarget::Call(expr),
+            force,
+        ) else {
+            return false;
+        };
         for arg in args {
             self.env.push_call_effect_arg(expr, arg);
         }
+        true
     }
 
     /// The rows of `callable`'s callee that stay abstract only because
@@ -3058,6 +3070,19 @@ impl<'db> TyChecker<'db> {
         if !func.has_effects(self.db) {
             return Vec::new();
         }
+        let unbound_provider_vars: Vec<_> = place_effect_provider_param_index_map(self.db, func)
+            .iter()
+            .flatten()
+            .filter_map(|&idx| {
+                let ty = callable
+                    .generic_args()
+                    .get(idx)
+                    .copied()?
+                    .fold_with(self.db, &mut self.table);
+                matches!(ty.data(self.db), TyData::TyVar(_)).then_some(ty)
+            })
+            .collect();
+        let provider_keys = inference_keys(self.db, &unbound_provider_vars);
         let rows = self.callee_rows(callable, func);
         rows.abstract_rows
             .iter()
@@ -3067,7 +3092,11 @@ impl<'db> TyChecker<'db> {
                     .iter()
                     .filter_map(|component| component.requirement.key.key_row()),
             )
-            .filter(|row| row.inst.args(self.db).iter().any(|ty| ty.has_var(self.db)))
+            .filter(|row| {
+                inference_keys(self.db, &row.inst)
+                    .iter()
+                    .any(|key| !provider_keys.contains(key))
+            })
             .collect()
     }
 
@@ -3106,54 +3135,72 @@ impl<'db> TyChecker<'db> {
             self.table.unify(arg, settled).ok();
         }
         self.env.enter_call_site(&pending.site);
+        let mut resolved = true;
         match pending.target {
             PendingEffectsTarget::Call(expr) => {
                 for mut callable in callables {
-                    self.resolve_call_effects(expr, &mut callable);
-                    self.env
-                        .set_call_effect_providers(expr, callable.effect_providers());
+                    if self.resolve_call_effects(expr, &mut callable, force) {
+                        self.env
+                            .set_call_effect_providers(expr, callable.effect_providers());
+                    } else {
+                        resolved = false;
+                        break;
+                    }
                 }
             }
             PendingEffectsTarget::Loop(stmt) => {
                 if let Some(plan) = self.env.for_loop_plan(stmt) {
                     let span: DynLazySpan<'db> = plan.base.span(self.body()).into();
-                    for (step, mut callable) in callables.into_iter().enumerate() {
-                        let effect_args = self.resolve_callable_effects(
+                    let mut loop_calls = Vec::with_capacity(callables.len());
+                    for mut callable in callables {
+                        let Some(effect_args) = self.resolve_callable_effects(
                             span.clone(),
                             &mut callable,
                             PendingEffectsTarget::Loop(stmt),
-                        );
-                        self.env.set_for_loop_call(
-                            stmt,
-                            step,
-                            ForLoopCall {
-                                callable,
-                                effect_args,
-                            },
-                        );
+                            force,
+                        ) else {
+                            resolved = false;
+                            break;
+                        };
+                        loop_calls.push(ForLoopCall {
+                            callable,
+                            effect_args,
+                        });
+                    }
+                    if resolved {
+                        for (step, loop_call) in loop_calls.into_iter().enumerate() {
+                            self.env.set_for_loop_call(stmt, step, loop_call);
+                        }
                     }
                 }
             }
         }
         self.env.leave_call_site();
+        if !resolved {
+            self.env.register_pending_effects(pending);
+            return false;
+        }
         true
     }
 
     /// Resolves the effects `callable` requires where it is called. A missing
     /// effect of a `mut?` call at `ref`, `call`, is reported once the call's
-    /// mode is final.
+    /// mode is final. Returns `None` when a trait-keyed effect provider
+    /// unifies to a type with remaining inference variables needed by row
+    /// expansion and `force` is false.
     pub(super) fn resolve_callable_effects(
         &mut self,
         call_span: DynLazySpan<'db>,
         callable: &mut Callable<'db>,
         target: PendingEffectsTarget,
-    ) -> Vec<super::ResolvedEffectArg<'db>> {
+        force: bool,
+    ) -> Option<Vec<super::ResolvedEffectArg<'db>>> {
         let CallableDef::Func(func) = callable.callable_def else {
-            return Vec::new();
+            return Some(Vec::new());
         };
 
         if !func.has_effects(self.db) {
-            return Vec::new();
+            return Some(Vec::new());
         }
 
         let call = match target {
@@ -3169,211 +3216,266 @@ impl<'db> TyChecker<'db> {
         let callee_site = EffectParamSite::Func(func, callable.mode());
         let callee_effect_env = crate::core::semantic::EffectEnvView::new(callee_site);
 
-        // Each component of a callee row the call expands is resolved like the
-        // callee's own effects, and named by its path.
-        let rows = self.callee_rows(callable, func);
-        let reqs: Vec<(Option<&RowPath>, _)> =
-            effect_requirement_decls_for_callable(self.db, callable.callable_def, callable.mode())
-                .into_iter()
-                .map(|req| (None, req))
-                .chain(rows.components.iter().filter_map(|component| {
-                    let req = EffectRequirementDecl::from_effect_requirement(
-                        self.db,
-                        &component.requirement,
-                    )?;
-                    Some((Some(&component.path), req))
-                }))
-                .collect();
+        let declared_reqs =
+            effect_requirement_decls_for_callable(self.db, callable.callable_def, callable.mode());
         let in_drop = self.env.in_drop();
+        let diag_start = self.diags.len();
+        let missing_start = self.missing_effects.len();
+        let mut failed_provider_vars: Vec<TyId<'db>> = Vec::new();
         let mut requested = 0;
-        for &(path, ref req) in &reqs {
-            let key_ty = req.key_ty;
-            let mode = if req.required_mut {
-                ModeMarker::Mut
-            } else {
-                ModeMarker::None
-            };
-            let missing = || BodyDiag::MissingEffect {
-                primary: call_span.clone(),
-                func,
-                key: key_ty,
-                mode,
-                in_drop,
-            };
-            // A `mut?` call at `ref` may be raised, so its missing effect is
-            // reported once its mode is final.
-            let defer = call
-                .filter(|_| callable.mode() == Some(BorrowKind::Ref) && path.is_none())
-                .map(|call| (call, req.binding_idx));
-            let Some(query) = build_effect_query_for_call(self, callable, req) else {
-                continue;
-            };
-            requested += 1;
-            let provider_arg_idx_for_param = path
-                .is_none()
-                .then(|| callee_provider_arg_idx_by_effect.get(req.binding_idx as usize))
-                .flatten()
-                .copied()
-                .flatten();
+        let mut resolve_one =
+            |this: &mut Self,
+             callable: &mut Callable<'db>,
+             path: Option<&RowPath>,
+             req: &EffectRequirementDecl<'db>,
+             failed_provider_vars: &mut Vec<TyId<'db>>| {
+                let key_ty = req.key_ty;
+                let mode = if req.required_mut {
+                    ModeMarker::Mut
+                } else {
+                    ModeMarker::None
+                };
+                let missing = || BodyDiag::MissingEffect {
+                    primary: call_span.clone(),
+                    func,
+                    key: key_ty,
+                    mode,
+                    in_drop,
+                };
+                // A `mut?` call at `ref` may be raised, so its missing effect is
+                // reported once its mode is final.
+                let defer = call
+                    .filter(|_| callable.mode() == Some(BorrowKind::Ref) && path.is_none())
+                    .map(|call| (call, req.binding_idx));
+                let provider_arg_idx_for_param = path
+                    .is_none()
+                    .then(|| callee_provider_arg_idx_by_effect.get(req.binding_idx as usize))
+                    .flatten()
+                    .copied()
+                    .flatten();
+                let provider_var = provider_arg_idx_for_param
+                    .and_then(|idx| callable.generic_args().get(idx).copied());
+                let Some(query) = build_effect_query_for_call(this, callable, req) else {
+                    if let Some(provider_var) = provider_var {
+                        failed_provider_vars.push(provider_var);
+                    }
+                    return;
+                };
+                requested += 1;
 
-            let mut resolution = self.resolve_effect_query(query.clone());
-            if matches!(resolution, EffectResolution::Missing)
-                && self.provide_closure_effect(req, &query)
-            {
-                resolution = self.resolve_effect_query(query.clone());
-            }
-            match resolution {
-                EffectResolution::Chosen(evidence) => {
-                    let EffectEvidence {
-                        provider,
-                        target_ty: instantiated_key_ty,
-                        commit,
-                    } = *evidence;
-                    let committed = self.apply_effect_commit_plan(commit);
-                    debug_assert!(committed, "chosen effect evidence commit failed");
-                    if !committed {
-                        self.push_missing_effect(defer, missing());
-                        continue;
-                    }
+                let mut resolution = this.resolve_effect_query(query.clone());
+                if matches!(resolution, EffectResolution::Missing)
+                    && this.provide_closure_effect(req, &query)
+                {
+                    resolution = this.resolve_effect_query(query.clone());
+                }
+                match resolution {
+                    EffectResolution::Chosen(evidence) => {
+                        let EffectEvidence {
+                            provider,
+                            target_ty: instantiated_key_ty,
+                            commit,
+                        } = *evidence;
+                        let committed = this.apply_effect_commit_plan(commit);
+                        debug_assert!(committed, "chosen effect evidence commit failed");
+                        if !committed {
+                            if let Some(provider_var) = provider_var {
+                                failed_provider_vars.push(provider_var);
+                            }
+                            this.push_missing_effect(defer, missing());
+                            return;
+                        }
 
-                    if req.required_mut
-                        && !self.require_mut_provider(call_span.clone(), func, key_ty, provider)
-                    {
-                        continue;
-                    }
-                    // A raise to `mut` requires the provider as this does.
-                    if let Some(call) = call
-                        && callable.mode() == Some(BorrowKind::Ref)
-                        && path.is_none()
-                    {
-                        self.effect_providers
-                            .insert((call, req.binding_idx), provider);
-                    }
-                    let arg = match provider.origin {
-                        EffectOrigin::With { value_expr, .. } => EffectArg::With(value_expr),
-                        EffectOrigin::Param(binding) => EffectArg::Binding(binding),
-                    };
-                    // A type key's provider is the place it names, or a
-                    // temporary; a trait key's is the provider as it is.
-                    let place = instantiated_key_ty.and_then(|_| self.provider_place(provider));
-                    let provider_target_ty =
-                        instantiated_key_ty.map(|ty| self.table.fold_ty(self.db, ty));
-                    // A trait key's provider is of the callee's provider
-                    // parameter for the effect.
-                    if instantiated_key_ty.is_none()
-                        && let Some(provider_arg_idx) = provider_arg_idx_for_param
-                        && let Some(provider_var) =
-                            callable.generic_args().get(provider_arg_idx).copied()
-                    {
-                        let given = self.table.fold_ty(self.db, provider.ty);
-                        let existing_provider = self.table.fold_ty(self.db, provider_var);
-                        let snapshot = self.table.snapshot();
-                        if self.table.unify(provider_var, given).is_err() {
-                            self.table.rollback_to(snapshot);
-                            self.push_diag(BodyDiag::EffectProviderMismatch {
-                                primary: call_span.clone(),
-                                func,
-                                key: key_ty,
-                                expected: existing_provider,
-                                given,
-                                provided_span: Some(provider.origin.span(self.db, self.body())),
-                            });
-                        }
-                    }
-                    let provider_space = match (&place, arg) {
-                        (Some(place), _) => self.concrete_borrow_provider_for_place(place),
-                        (None, EffectArg::With(value)) => {
-                            self.env.typed_expr(value).and_then(|prop| {
-                                prop.borrow_provider.or_else(|| {
-                                    self.concrete_borrow_provider_for_capability_ty(prop.ty)
-                                })
-                            })
-                        }
-                        (None, EffectArg::Binding(binding)) => {
-                            self.concrete_borrow_provider_for_binding(binding)
-                        }
-                    }
-                    .or_else(|| self.concrete_borrow_provider_for_capability_ty(provider.ty))
-                    // A temporary lies in memory.
-                    .or_else(|| {
-                        (place.is_none() && instantiated_key_ty.is_some())
-                            .then_some(AddressSpace::Memory)
-                    });
-                    // A declared effect's provider has a slot in every view
-                    // of the callee. A component's is given one by each
-                    // instance of the call.
-                    let target = if let Some(path) = path {
-                        EffectArgTarget::Component {
-                            path: path.clone(),
-                            provider: self.effect_arg_provider(
-                                provider,
-                                place.as_ref(),
-                                provider_target_ty,
-                                provider_space,
-                            ),
-                        }
-                    } else {
-                        if let Some(binding) =
-                            callee_effect_env.resolved_binding(self.db, req.binding_idx as usize)
+                        if req.required_mut
+                            && !this.require_mut_provider(call_span.clone(), func, key_ty, provider)
                         {
-                            let provider_idx = binding.provider.provider_idx;
-                            let specialization = self
-                                .effect_arg_provider(
+                            if let Some(provider_var) = provider_var {
+                                failed_provider_vars.push(provider_var);
+                            }
+                            return;
+                        }
+                        // A raise to `mut` requires the provider as this does.
+                        if let Some(call) = call
+                            && callable.mode() == Some(BorrowKind::Ref)
+                            && path.is_none()
+                        {
+                            this.effect_providers
+                                .insert((call, req.binding_idx), provider);
+                        }
+                        let arg = match provider.origin {
+                            EffectOrigin::With { value_expr, .. } => EffectArg::With(value_expr),
+                            EffectOrigin::Param(binding) => EffectArg::Binding(binding),
+                        };
+                        // A type key's provider is the place it names, or a
+                        // temporary; a trait key's is the provider as it is.
+                        let place = instantiated_key_ty.and_then(|_| this.provider_place(provider));
+                        let provider_target_ty =
+                            instantiated_key_ty.map(|ty| this.table.fold_ty(this.db, ty));
+                        // A trait key's provider is of the callee's provider
+                        // parameter for the effect.
+                        if instantiated_key_ty.is_none()
+                            && let Some(provider_var) = provider_var
+                        {
+                            let given = this.table.fold_ty(this.db, provider.ty);
+                            let existing_provider = this.table.fold_ty(this.db, provider_var);
+                            let snapshot = this.table.snapshot();
+                            if this.table.unify(provider_var, given).is_err() {
+                                this.table.rollback_to(snapshot);
+                                failed_provider_vars.push(provider_var);
+                                this.push_diag(BodyDiag::EffectProviderMismatch {
+                                    primary: call_span.clone(),
+                                    func,
+                                    key: key_ty,
+                                    expected: existing_provider,
+                                    given,
+                                    provided_span: Some(provider.origin.span(this.db, this.body())),
+                                });
+                            }
+                        }
+                        let provider_space = match (&place, arg) {
+                            (Some(place), _) => this.concrete_borrow_provider_for_place(place),
+                            (None, EffectArg::With(value)) => {
+                                this.env.typed_expr(value).and_then(|prop| {
+                                    prop.borrow_provider.or_else(|| {
+                                        this.concrete_borrow_provider_for_capability_ty(prop.ty)
+                                    })
+                                })
+                            }
+                            (None, EffectArg::Binding(binding)) => {
+                                this.concrete_borrow_provider_for_binding(binding)
+                            }
+                        }
+                        .or_else(|| this.concrete_borrow_provider_for_capability_ty(provider.ty))
+                        // A temporary lies in memory.
+                        .or_else(|| {
+                            (place.is_none() && instantiated_key_ty.is_some())
+                                .then_some(AddressSpace::Memory)
+                        });
+                        // A declared effect's provider has a slot in every view
+                        // of the callee. A component's is given one by each
+                        // instance of the call.
+                        let target = if let Some(path) = path {
+                            EffectArgTarget::Component {
+                                path: path.clone(),
+                                provider: this.effect_arg_provider(
                                     provider,
                                     place.as_ref(),
                                     provider_target_ty,
                                     provider_space,
-                                )
-                                .in_slot(provider_idx, binding.provider.source);
-                            if let Some(previous) =
-                                specialized_providers.insert(provider_idx, specialization.clone())
-                            {
-                                assert_eq!(
-                                    previous, specialization,
-                                    "conflicting call-site provider specialization for function effect provider slot {provider_idx} at {key_ty:?}",
-                                );
+                                ),
                             }
-                        }
-                        EffectArgTarget::Declared(req.binding_idx)
-                    };
-                    resolved_args.push(super::ResolvedEffectArg {
-                        target,
-                        key: key_ty,
-                        arg,
-                        required_mut: req.required_mut,
-                        key_kind: if instantiated_key_ty.is_some() {
-                            EffectKeyKind::Type
                         } else {
-                            EffectKeyKind::Trait
-                        },
-                        instantiated_key_ty,
-                        provider_target_ty,
-                        provider: provider_space,
-                    });
-                }
-                EffectResolution::BlockedByBarrier => {}
-                EffectResolution::Missing => {
-                    let diag = match self.env.late_closure() {
-                        Some(closure) => BodyDiag::LateClosureEffect {
+                            if let Some(binding) = callee_effect_env
+                                .resolved_binding(this.db, req.binding_idx as usize)
+                            {
+                                let provider_idx = binding.provider.provider_idx;
+                                let specialization = this
+                                    .effect_arg_provider(
+                                        provider,
+                                        place.as_ref(),
+                                        provider_target_ty,
+                                        provider_space,
+                                    )
+                                    .in_slot(provider_idx, binding.provider.source);
+                                if let Some(previous) = specialized_providers
+                                    .insert(provider_idx, specialization.clone())
+                                {
+                                    assert_eq!(
+                                        previous, specialization,
+                                        "conflicting call-site provider specialization for function effect provider slot {provider_idx} at {key_ty:?}",
+                                    );
+                                }
+                            }
+                            EffectArgTarget::Declared(req.binding_idx)
+                        };
+                        resolved_args.push(super::ResolvedEffectArg {
+                            target,
+                            key: key_ty,
+                            arg,
+                            required_mut: req.required_mut,
+                            key_kind: if instantiated_key_ty.is_some() {
+                                EffectKeyKind::Type
+                            } else {
+                                EffectKeyKind::Trait
+                            },
+                            instantiated_key_ty,
+                            provider_target_ty,
+                            provider: provider_space,
+                        });
+                    }
+                    EffectResolution::BlockedByBarrier => {
+                        if let Some(provider_var) = provider_var {
+                            failed_provider_vars.push(provider_var);
+                        }
+                    }
+                    EffectResolution::Missing => {
+                        if let Some(provider_var) = provider_var {
+                            failed_provider_vars.push(provider_var);
+                        }
+                        let diag = match this.env.late_closure() {
+                            Some(closure) => BodyDiag::LateClosureEffect {
+                                primary: call_span.clone(),
+                                func,
+                                key: key_ty,
+                                is_mut: req.required_mut,
+                                closure: closure.expr.span(this.body()).into(),
+                                literal: call.and_then(|call| this.deferred_literal_label(call)),
+                            },
+                            None => missing(),
+                        };
+                        this.push_missing_effect(defer, diag);
+                    }
+                    EffectResolution::Ambiguous => {
+                        if let Some(provider_var) = provider_var {
+                            failed_provider_vars.push(provider_var);
+                        }
+                        this.push_diag(BodyDiag::AmbiguousEffect {
                             primary: call_span.clone(),
                             func,
                             key: key_ty,
-                            is_mut: req.required_mut,
-                            closure: closure.expr.span(self.body()).into(),
-                            literal: call.and_then(|call| self.deferred_literal_label(call)),
-                        },
-                        None => missing(),
-                    };
-                    self.push_missing_effect(defer, diag);
+                        });
+                    }
                 }
-                EffectResolution::Ambiguous => {
-                    self.push_diag(BodyDiag::AmbiguousEffect {
-                        primary: call_span.clone(),
-                        func,
-                        key: key_ty,
-                    });
-                }
-            }
+            };
+        // Resolve declared effects before expanding callee rows so trait-keyed
+        // effect providers (needed by `stage::E`) unify first.
+        for req in &declared_reqs {
+            resolve_one(self, callable, None, req, &mut failed_provider_vars);
+        }
+        let failed_provider_keys = inference_keys(self.db, &failed_provider_vars);
+        let rows = self.callee_rows(callable, func);
+        let rows_waiting = rows
+            .abstract_rows
+            .iter()
+            .map(|&(_, row)| row)
+            .chain(
+                rows.components
+                    .iter()
+                    .filter_map(|component| component.requirement.key.key_row()),
+            )
+            .any(|row| {
+                inference_keys(self.db, &row.inst)
+                    .iter()
+                    .any(|key| !failed_provider_keys.contains(key))
+            });
+        if !force && rows_waiting {
+            self.diags.truncate(diag_start);
+            self.missing_effects.truncate(missing_start);
+            return None;
+        }
+        for component in &rows.components {
+            let Some(req) =
+                EffectRequirementDecl::from_effect_requirement(self.db, &component.requirement)
+            else {
+                continue;
+            };
+            resolve_one(
+                self,
+                callable,
+                Some(&component.path),
+                &req,
+                &mut failed_provider_vars,
+            );
         }
         // A row that stays abstract is the caller's own row, forwarded.
         let effects = func.effect_requirements(self.db, callable.mode());
@@ -3408,7 +3510,9 @@ impl<'db> TyChecker<'db> {
                         row.inst,
                     ),
                     GoalSatisfiability::UnSat(_)
-                ) => {}
+                ) || inference_keys(self.db, &row.inst)
+                    .iter()
+                    .any(|key| failed_provider_keys.contains(key)) => {}
                 None => self.push_diag(match self.env.late_closure() {
                     Some(closure) => BodyDiag::LateClosureEffect {
                         primary: call_span.clone(),
@@ -3437,7 +3541,7 @@ impl<'db> TyChecker<'db> {
         providers.sort_by_key(|provider| provider.provider.provider_idx);
         *callable.effect_providers_mut() = providers;
 
-        resolved_args
+        Some(resolved_args)
     }
 
     /// The callee's rows as this call instantiates them.

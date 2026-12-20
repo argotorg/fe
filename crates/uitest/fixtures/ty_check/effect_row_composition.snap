@@ -1,0 +1,107 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/effect_row_composition.fe
+---
+error[8-0020]: `Handles` needs to be implemented for Bad
+    ┌─ effect_row_composition.fe:132:34
+    │
+132 │ fn unsatisfied_qualified() uses (<Bad as Handles<Blur>>::E) {}
+    │                                  ^^^^^^^^^^^^^^^^^^^^^^^^^
+    │                                  │
+    │                                  `Handles` needs to be implemented for `Bad`
+    │                                  consider implementing `Handles` for `Bad`
+
+error[8-0020]: `Unimpl` needs to be implemented for stage
+    ┌─ effect_row_composition.fe:185:65
+    │
+185 │ fn unsatisfied_binding_qualified() uses (stage: mut Send<Blur>, <stage as Unimpl>::E) {}
+    │                                                                 ^^^^^^^^^^^^^^^^^^^^
+    │                                                                 │
+    │                                                                 `Unimpl` needs to be implemented for `stage`
+    │                                                                 consider implementing `Unimpl` for `stage`
+
+error[8-0031]: type annotation is needed
+    ┌─ effect_row_composition.fe:191:43
+    │
+191 │     let r = with (mut frame, Send<Blur> = mut d) {
+    │                                           ^^^^^
+    │                                           │
+    │                                           type annotation is needed
+    │                                           consider giving `: Direct<_>` here
+
+error[8-0036]: missing effect `Send<Blur>` required by `client`
+    ┌─ effect_row_composition.fe:199:5
+    │
+199 │     client()
+    │     ^^^^^^^^ `client` requires effect `Send<Blur>` to be in scope
+    │
+    = require it in this function's signature with `uses (stage: mut Send<Blur>)`, so that its callers provide it
+    = or provide it to a block of this function with `with (Send<Blur> = value) { .. }`
+
+error[8-0040]: multiple effect candidates found
+    ┌─ effect_row_composition.fe:205:5
+    │
+205 │     stage.handle(Blur { radius: 1 })
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ effect `Frame` is ambiguous when calling `handle`
+    │
+    = choose its provider with `with (Frame = value) { .. }`
+
+error[8-0106]: missing effect row `stage::E` required by `handle`
+    ┌─ effect_row_composition.fe:110:5
+    │
+110 │     stage.handle(Blur { radius: 2 })
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `stage::E`
+    │
+    = a row whose implementation is not known here is forwarded: require it via `uses stage::E`
+
+error[8-0106]: missing effect row `A::E` required by `handle`
+    ┌─ effect_row_composition.fe:120:5
+    │
+120 │     a.handle(Blur { radius: 1 })
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `A::E`
+    │
+    = a row whose implementation is not known here is forwarded: require it via `uses A::E`
+
+error[8-0106]: missing effect row `A::E` required by `handle`
+    ┌─ effect_row_composition.fe:128:5
+    │
+128 │     a.handle(Blur { radius: 1 })
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `handle` requires the row `A::E`
+    │
+    = a row whose implementation is not known here is forwarded: require it via `uses A::E`
+
+error[8-0106]: missing effect row `stage::E` required by `send`
+    ┌─ effect_row_composition.fe:177:5
+    │
+177 │     stage.send(Blur { radius: 4 })
+    │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `send` requires the row `stage::E`
+    │
+    = a row whose implementation is not known here is forwarded: require it via `uses stage::E`
+
+error[8-0165]: ambiguous effect row
+    ┌─ effect_row_composition.fe:109:51
+    │
+109 │ fn dual_ambiguous() -> u32 uses (stage: mut Dual, stage::E) {
+    │                                                   ^^^^^^^^ multiple bounds define the effect row `stage::E`
+    │
+    = help: qualify the row as `<stage as Handles<Blur>>::E`
+    = help: qualify the row as `<stage as Handles<Threshold>>::E`
+
+error[8-0165]: ambiguous effect row
+    ┌─ effect_row_composition.fe:116:6
+    │
+116 │ uses A::E
+    │      ^^^^ multiple bounds define the effect row `A::E`
+    │
+    = help: qualify the row as `<A as Handles<Blur>>::E`
+    = help: qualify the row as `<A as Handles<Threshold>>::E`
+
+error[8-0165]: ambiguous effect row
+    ┌─ effect_row_composition.fe:124:6
+    │
+124 │ uses A::E
+    │      ^^^^ multiple bounds define the effect row `A::E`
+    │
+    = help: qualify the row as `<A as Handles<Threshold>>::E`
+    = help: qualify the row as `<A as Handles<Blur>>::E`

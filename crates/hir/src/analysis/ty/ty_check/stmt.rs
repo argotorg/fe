@@ -748,7 +748,9 @@ impl<'db> TyChecker<'db> {
                     span.clone(),
                     &mut callable,
                     PendingEffectsTarget::Loop(stmt),
+                    false,
                 )
+                .unwrap_or_default()
             } else {
                 Vec::new()
             };

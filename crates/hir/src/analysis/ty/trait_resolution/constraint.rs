@@ -9,13 +9,14 @@ use either::Either;
 
 use crate::analysis::{
     HirAnalysisDb,
-    name_resolution::{PathRes, resolve_path},
+    name_resolution::{PathRes, resolve_path_with_minter},
     ty::{
         binder::Binder,
         const_ty::{ConstBodyLowering, LoweringContext, RebaseConstUseEnv},
         effects::{canonical_effect_identity_for_binding, place_effect_provider_param_index_map},
         fold::TyFoldable,
         instantiate_trait_self,
+        normalize::normalize_from_assumptions,
         trait_def::TraitInstId,
         trait_lower::{lower_impl_trait, lower_trait_ref, lower_trait_ref_with_minter},
         trait_resolution::PredicateListId,
@@ -24,6 +25,7 @@ use crate::analysis::{
         unify::InferenceKey,
     },
 };
+use crate::hir_def::PathKind;
 
 /// Collect provider constraints induced by a function's `uses` clause.
 ///
@@ -482,50 +484,209 @@ struct Deferred<'db> {
     source: PredicateSource<'db>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AssocItemPathRes<'db> {
+    Found(TraitInstId<'db>, usize),
+    Ambiguous(Vec<TraitInstId<'db>>),
+    NotFound,
+}
+
+fn canonical_row_inst<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId<'db>) -> TraitInstId<'db> {
+    TraitInstId::new(
+        db,
+        inst.def(db),
+        inst.args(db).to_vec(),
+        IndexMap::new(),
+        ModeMarker::None,
+    )
+}
+
+/// If `binding_ident` names a trait-keyed effect parameter of the enclosing
+/// function, returns its provider type parameter and the expanded trait bounds
+/// induced by that effect binding (`stage: mut Send<Blur>` -> `Send<stage, Blur>`).
+fn effect_binding_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    binding_ident: IdentId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Option<(TyId<'db>, PredicateListId<'db>)> {
+    let ItemKind::Func(func) = scope.item() else {
+        return None;
+    };
+    let provider_map = place_effect_provider_param_index_map(db, func);
+    let provider_params = CallableDef::Func(func).params(db);
+    let mut matched_provider = None;
+    let mut bounds = Vec::new();
+    for effect in func.effect_params(db) {
+        if effect.name(db) != Some(binding_ident) {
+            continue;
+        }
+        let Some(provider_idx) = provider_map.get(effect.index()).copied().flatten() else {
+            continue;
+        };
+        let Some(&provider_ty) = provider_params.get(provider_idx) else {
+            continue;
+        };
+        matched_provider.get_or_insert(provider_ty);
+        let Some(key_path) = effect.key_path(db) else {
+            continue;
+        };
+        if let Ok(PathRes::Trait(trait_inst)) =
+            resolve_path_with_minter(db, key_path, func.scope(), assumptions, false, lowering_cx)
+        {
+            let trait_inst = normalize_from_assumptions(db, trait_inst, func.scope(), assumptions);
+            bounds.push(
+                instantiate_trait_self(db, trait_inst, provider_ty).with_mode(db, ModeMarker::None),
+            );
+        }
+    }
+    let provider_ty = matched_provider?;
+    Some((
+        provider_ty,
+        PredicateListId::new(db, bounds).extend_all_bounds(db),
+    ))
+}
+
 /// The trait instance and item a path names, among the items `item` finds
-/// in a trait by name: `I` or `Self::I` in a trait or an implementation of
-/// one (or one of its supertraits), and `X::I` for a type `X` the scope
-/// bounds by a trait with item `I`, else the scope's own `I` when `X` is its
-/// self type, or an associated type of the enclosing trait bounded by one.
+/// in a trait by name: `<A as Trait>::I` directly, `I` or `Self::I` in a trait
+/// or an implementation of one (or one of its supertraits), and `X::I` for a
+/// type `X` or trait-keyed effect binding `stage` bounded by traits defining
+/// `I`. Reports ambiguity when multiple in-scope bounds define `I`.
 pub(crate) fn resolve_assoc_item_path<'db>(
     db: &'db dyn HirAnalysisDb,
     path: PathId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
     item: impl Fn(Trait<'db>, IdentId<'db>) -> Option<usize>,
-) -> Option<(TraitInstId<'db>, usize)> {
+) -> AssocItemPathRes<'db> {
     if !path.generic_args(db).is_empty(db) {
-        return None;
+        return AssocItemPathRes::NotFound;
     }
-    let name = path.ident(db).to_opt()?;
-    // A trait's own items are its methods' whether or not their declarations
-    // assume `Self: Trait`, and an implementation's are its trait's.
-    let own = enclosing_trait_inst(db, scope);
-    let self_ty = match path.parent(db) {
-        None => own?.self_ty(db),
-        Some(parent) => match resolve_path(db, parent, scope, assumptions, false).ok()? {
-            PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) => ty,
-            _ => return None,
-        },
+    let Some(name) = path.ident(db).to_opt() else {
+        return AssocItemPathRes::NotFound;
     };
-    // What the enclosing instance implies includes the bounds on its
-    // associated types: `Self::Base::E` is a row of `Base`'s bound.
+    let own = enclosing_trait_inst(db, scope);
+    let mut extra_bounds = None;
+    let self_ty = match path.parent(db) {
+        None => match own {
+            Some(inst) => inst.self_ty(db),
+            None => return AssocItemPathRes::NotFound,
+        },
+        Some(parent) => {
+            match resolve_path_with_minter(db, parent, scope, assumptions, false, lowering_cx) {
+                Ok(PathRes::Ty(ty)) if let TyData::QualifiedTy(trait_inst) = ty.data(db) => {
+                    return match item(trait_inst.def(db), name) {
+                        Some(idx) => AssocItemPathRes::Found(*trait_inst, idx),
+                        None => AssocItemPathRes::NotFound,
+                    };
+                }
+                Ok(PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _)) => ty,
+                Err(_) => {
+                    if let PathKind::QualifiedType { type_, trait_ } = parent.kind(db)
+                        && let crate::hir_def::TypeKind::Path(crate::hir_def::Partial::Present(
+                            ty_path,
+                        )) = type_.data(db)
+                        && ty_path.parent(db).is_none()
+                        && ty_path.generic_args(db).is_empty(db)
+                        && let Some(binding_ident) = ty_path.ident(db).to_opt()
+                        && let Some((provider_ty, _)) = effect_binding_bounds(
+                            db,
+                            scope,
+                            binding_ident,
+                            assumptions,
+                            lowering_cx,
+                        )
+                    {
+                        let lowered = match lowering_cx.const_bodies() {
+                            ConstBodyLowering::Eager => {
+                                lower_trait_ref(db, provider_ty, trait_, scope, assumptions, None)
+                            }
+                            ConstBodyLowering::Deferred => lower_trait_ref_with_minter(
+                                db,
+                                provider_ty,
+                                trait_,
+                                scope,
+                                assumptions,
+                                None,
+                                lowering_cx,
+                            ),
+                        };
+                        return match lowered {
+                            Ok(inst) => match item(inst.def(db), name) {
+                                Some(idx) => AssocItemPathRes::Found(inst, idx),
+                                None => AssocItemPathRes::NotFound,
+                            },
+                            Err(_) => AssocItemPathRes::NotFound,
+                        };
+                    }
+                    if parent.parent(db).is_none()
+                        && parent.generic_args(db).is_empty(db)
+                        && let Some(binding_ident) = parent.ident(db).to_opt()
+                        && let Some((provider_ty, binding_bounds)) = effect_binding_bounds(
+                            db,
+                            scope,
+                            binding_ident,
+                            assumptions,
+                            lowering_cx,
+                        )
+                    {
+                        extra_bounds = Some(binding_bounds);
+                        provider_ty
+                    } else {
+                        return AssocItemPathRes::NotFound;
+                    }
+                }
+                _ => return AssocItemPathRes::NotFound,
+            }
+        }
+    };
+    if path.parent(db).is_none_or(|parent| parent.is_self_ty(db))
+        && let Some(own_inst) = own
+        && own_inst.self_ty(db) == self_ty
+        && let Some(idx) = item(own_inst.def(db), name)
+    {
+        return AssocItemPathRes::Found(own_inst, idx);
+    }
     let own = own.map(|inst| PredicateListId::new(db, vec![inst]).extend_all_bounds(db));
     let bounds = Some(assumptions.extend_all_bounds(db));
-    // `I` and `Self::I` name the scope's own items first, and `X::I` those of
-    // the bounds on `X`, as an associated type's path does: in a blanket
-    // `impl Tr for F`, `F::E` is the row of a bound on `F`.
     let lists = if path.parent(db).is_none_or(|parent| parent.is_self_ty(db)) {
-        [own, bounds]
+        [own, bounds, None]
     } else {
-        [bounds, own]
+        [extra_bounds, bounds, own]
     };
-    lists
-        .into_iter()
-        .flatten()
-        .flat_map(|list| list.list(db).iter().copied())
-        .filter(|inst| inst.self_ty(db) == self_ty)
-        .find_map(|inst| Some((inst, item(inst.def(db), name)?)))
+    for list in lists.into_iter().flatten() {
+        let mut matches: Vec<(TraitInstId<'db>, usize)> = Vec::new();
+        for inst in list.list(db).iter().copied() {
+            if inst.self_ty(db) != self_ty {
+                continue;
+            }
+            let Some(idx) = item(inst.def(db), name) else {
+                continue;
+            };
+            let canonical = canonical_row_inst(db, inst);
+            if !matches
+                .iter()
+                .any(|(seen, seen_idx)| *seen == canonical && *seen_idx == idx)
+            {
+                matches.push((canonical, idx));
+            }
+        }
+        match matches.len() {
+            0 => continue,
+            1 => {
+                let (inst, idx) = matches.pop().unwrap();
+                return AssocItemPathRes::Found(inst, idx);
+            }
+            _ => {
+                return AssocItemPathRes::Ambiguous(
+                    matches.into_iter().map(|(inst, _)| inst).collect(),
+                );
+            }
+        }
+    }
+    AssocItemPathRes::NotFound
 }
 
 /// The trait instance whose items `scope` names unqualified: that of the
