@@ -121,6 +121,35 @@ pub(crate) enum ConstBodyLowering {
     Deferred,
 }
 
+/// A written associated-type projection (`<T as Tr>::Name`, `Self::Name`, or
+/// `T::Name`) recorded during path resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct AssocProjection<'db> {
+    pub(crate) inst: TraitInstId<'db>,
+    pub(crate) name: IdentId<'db>,
+}
+
+impl<'db> TyVisitable<'db> for AssocProjection<'db> {
+    fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        self.inst.visit_with(visitor);
+    }
+}
+
+impl<'db> TyFoldable<'db> for AssocProjection<'db> {
+    fn super_fold_with<F>(self, db: &'db dyn HirAnalysisDb, folder: &mut F) -> Self
+    where
+        F: TyFolder<'db>,
+    {
+        Self {
+            inst: self.inst.fold_with(db, folder),
+            name: self.name,
+        }
+    }
+}
+
 /// Policy for lowering types and paths.
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
@@ -131,9 +160,9 @@ pub(crate) struct LoweringContext<'db> {
     /// Every path segment this lowering resolved, in resolution order, when
     /// the caller asked for them (`recording_resolutions`).
     resolutions: Option<std::cell::RefCell<Vec<(PathId<'db>, PathRes<'db>)>>>,
-    /// Trait instances selected to project associated types while resolving
+    /// Associated-type projections resolved through trait instances along
     /// paths in this lowering, when `recording_resolutions` is enabled.
-    projections: Option<std::cell::RefCell<Vec<TraitInstId<'db>>>>,
+    projections: Option<std::cell::RefCell<Vec<AssocProjection<'db>>>>,
     formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
     const_dependencies: Option<Box<std::cell::RefCell<Vec<TyId<'db>>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
@@ -277,12 +306,15 @@ impl<'db> LoweringContext<'db> {
     }
 
     /// Called by path resolution when a segment projects an associated type
-    /// through `inst` (either `<T as Tr>::Out`, `Self::Out`, or `T::Out`).
-    pub(crate) fn record_projection(&self, inst: TraitInstId<'db>) {
+    /// `name` through `inst` (either `<T as Tr>::Out`, `Self::Out`, or
+    /// `T::Out`).
+    pub(crate) fn record_projection(&self, inst: TraitInstId<'db>, name: IdentId<'db>) {
         if let Some(projections) = &self.projections
             && !self.recording_paused.get()
         {
-            projections.borrow_mut().push(inst);
+            projections
+                .borrow_mut()
+                .push(AssocProjection { inst, name });
         }
     }
 
@@ -302,7 +334,7 @@ impl<'db> LoweringContext<'db> {
             .unwrap_or_default()
     }
 
-    pub(crate) fn take_projections(&self) -> Vec<TraitInstId<'db>> {
+    pub(crate) fn take_projections(&self) -> Vec<AssocProjection<'db>> {
         self.projections
             .as_ref()
             .map_or_else(Vec::new, |projections| projections.take())

@@ -1199,9 +1199,9 @@ pub(crate) struct PathRequirements<'db> {
     /// with `type Tagged<T: Preset> = Small`. The alias's expansion does not
     /// hold them, even when it uses the parameter.
     pub(crate) bounds: Vec<TraitInstId<'db>>,
-    /// Trait instances selected to project associated types while resolving
-    /// segments along the path (such as `<T as Tr>::Out` or `T::Out`).
-    pub(crate) projections: Vec<TraitInstId<'db>>,
+    /// Associated-type projections resolved along the path (such as
+    /// `<T as Tr>::Out`, `Self::Out`, or `T::Out`).
+    pub(crate) projections: Vec<crate::analysis::ty::const_ty::AssocProjection<'db>>,
     /// Type aliases expanded while resolving segments along the path, with their
     /// arguments, so chained alias bounds and alias-wrapped projections stay
     /// visible to unsafe-impl reliance checking.
@@ -1924,6 +1924,20 @@ pub(super) struct WrittenProjection<'db> {
     pub(super) stmt: Option<StmtId>,
 }
 
+/// Trait bounds and associated-type projections collected from written types
+/// or expanded type aliases for trust reliance checking.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WrittenTrustGoals<'db> {
+    pub(crate) bounds: Vec<TraitInstId<'db>>,
+    pub(crate) projections: Vec<crate::analysis::ty::const_ty::AssocProjection<'db>>,
+}
+
+impl<'db> WrittenTrustGoals<'db> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bounds.is_empty() && self.projections.is_empty()
+    }
+}
+
 /// Trait bounds of type aliases and trait instances selected for written
 /// associated-type projections inside `item` (excluding generic parameter
 /// defaults, which are only relied on when not overridden).
@@ -1931,10 +1945,11 @@ pub(crate) fn written_type_trust_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
     members: Members,
-) -> Vec<TraitInstId<'db>> {
+) -> WrittenTrustGoals<'db> {
     let mut visited = FxHashSet::default();
-    let mut goals = Vec::new();
-    collect_written_type_trust_goals(db, item, members, &mut visited, &mut goals);
+    let mut memo = FxHashMap::default();
+    let mut goals = WrittenTrustGoals::default();
+    collect_written_type_trust_goals(db, item, members, &mut visited, &mut memo, &mut goals);
     goals
 }
 
@@ -1949,6 +1964,8 @@ pub(crate) enum Members {
     Header,
     /// Its header and one member.
     HeaderAnd(crate::visitor::ItemMember),
+    /// Only one member, without its header.
+    Only(crate::visitor::ItemMember),
 }
 
 impl Members {
@@ -1957,6 +1974,7 @@ impl Members {
             Members::All => true,
             Members::Header => member.is_none(),
             Members::HeaderAnd(wanted) => member.is_none() || member == Some(wanted),
+            Members::Only(wanted) => member == Some(wanted),
         }
     }
 }
@@ -1967,10 +1985,11 @@ pub(super) fn alias_trust_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     alias: crate::hir_def::TypeAlias<'db>,
     args: &[TyId<'db>],
-) -> Vec<TraitInstId<'db>> {
+) -> WrittenTrustGoals<'db> {
     let mut visited = FxHashSet::default();
-    let mut goals = Vec::new();
-    collect_alias_trust_goals(db, alias, args, &mut visited, &mut goals);
+    let mut memo = FxHashMap::default();
+    let mut goals = WrittenTrustGoals::default();
+    collect_alias_trust_goals(db, alias, args, &mut visited, &mut memo, &mut goals);
     goals
 }
 
@@ -1979,32 +1998,52 @@ fn collect_alias_trust_goals<'db>(
     alias: crate::hir_def::TypeAlias<'db>,
     args: &[TyId<'db>],
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
-    out: &mut Vec<TraitInstId<'db>>,
-) {
-    if !visited.insert(alias) {
-        return;
-    }
-    let mut raw = Vec::new();
-    collect_written_type_trust_goals(
-        db,
-        ItemKind::TypeAlias(alias),
-        Members::All,
-        visited,
-        &mut raw,
-    );
-    visited.remove(&alias);
+    memo: &mut FxHashMap<crate::hir_def::TypeAlias<'db>, WrittenTrustGoals<'db>>,
+    out: &mut WrittenTrustGoals<'db>,
+) -> bool {
+    let raw = if let Some(cached) = memo.get(&alias) {
+        cached.clone()
+    } else {
+        if !visited.insert(alias) {
+            return true;
+        }
+        let mut raw = WrittenTrustGoals::default();
+        let hit_cycle = collect_written_type_trust_goals(
+            db,
+            ItemKind::TypeAlias(alias),
+            Members::All,
+            visited,
+            memo,
+            &mut raw,
+        );
+        visited.remove(&alias);
+        if !hit_cycle {
+            memo.insert(alias, raw.clone());
+        }
+        if raw.is_empty() {
+            return hit_cycle;
+        }
+        raw
+    };
     if raw.is_empty() {
-        return;
+        return false;
     }
     if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
-        for goal in raw {
+        for goal in raw.bounds {
             if let Ok(instantiated) = substitute_complete(db, goal, &subst) {
-                out.push(instantiated);
+                out.bounds.push(instantiated);
+            }
+        }
+        for proj in raw.projections {
+            if let Ok(instantiated) = substitute_complete(db, proj, &subst) {
+                out.projections.push(instantiated);
             }
         }
     } else if args.is_empty() {
-        out.extend(raw);
+        out.bounds.extend(raw.bounds);
+        out.projections.extend(raw.projections);
     }
+    false
 }
 
 fn collect_written_type_trust_goals<'db>(
@@ -2012,21 +2051,28 @@ fn collect_written_type_trust_goals<'db>(
     item: ItemKind<'db>,
     members: Members,
     visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
-    out: &mut Vec<TraitInstId<'db>>,
-) {
+    memo: &mut FxHashMap<crate::hir_def::TypeAlias<'db>, WrittenTrustGoals<'db>>,
+    out: &mut WrittenTrustGoals<'db>,
+) -> bool {
+    let mut hit_cycle = false;
     for entry in written_types_query(db, WrittenTypeRegion::new(db, item, members)) {
         let WrittenEntry::Type(written) = entry else {
             continue;
         };
+        // Generic type parameter defaults (`written.in_default`) are deferred
+        // to the PR 3 default-application reliance pass.
         if written.in_default || !members.keeps(written.member) {
             continue;
         }
-        out.extend(written.requirements.bounds.iter().copied());
-        out.extend(written.requirements.projections.iter().copied());
+        out.bounds
+            .extend(written.requirements.bounds.iter().copied());
+        out.projections
+            .extend(written.requirements.projections.iter().copied());
         for (alias, args) in &written.requirements.alias_uses {
-            collect_alias_trust_goals(db, *alias, args, visited, out);
+            hit_cycle |= collect_alias_trust_goals(db, *alias, args, visited, memo, out);
         }
     }
+    hit_cycle
 }
 
 #[salsa::interned]

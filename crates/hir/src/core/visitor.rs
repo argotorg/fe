@@ -55,6 +55,8 @@ pub enum ItemMember {
     AssocTypeDefault(u16),
     /// The type and the value of an associated constant.
     AssocConst(u16),
+    /// The effects of an associated effect row (`uses R = ...`).
+    AssocRow(u16),
 }
 
 /// A visitor for traversing the HIR.
@@ -1032,6 +1034,24 @@ pub fn walk_trait<'db, V>(
     walk_assoc_consts(visitor, ctxt, trait_.consts(ctxt.db), |span, idx| {
         span.associated_const(idx)
     });
+
+    for (idx, row) in trait_.rows(ctxt.db).iter().enumerate() {
+        if let Some(effects) = row.effects {
+            visitor.enter_member(ItemMember::AssocRow(idx as u16));
+            ctxt.with_new_ctxt(
+                |span| span.item_list().assoc_row(idx),
+                |ctxt| {
+                    for (param_idx, eff) in effects.data(ctxt.db).iter().enumerate() {
+                        ctxt.with_new_ctxt(
+                            |span| span.param_idx(param_idx),
+                            |ctxt| visitor.visit_effect_param(ctxt, eff),
+                        );
+                    }
+                },
+            );
+            visitor.exit_member();
+        }
+    }
 }
 
 pub fn walk_impl_trait<'db, V>(
@@ -1090,6 +1110,24 @@ pub fn walk_impl_trait<'db, V>(
         impl_trait.hir_consts(ctxt.db),
         |span, idx| span.associated_const(idx),
     );
+
+    for (idx, row) in impl_trait.rows(ctxt.db).iter().enumerate() {
+        if let Some(effects) = row.effects {
+            visitor.enter_member(ItemMember::AssocRow(idx as u16));
+            ctxt.with_new_ctxt(
+                |span| span.item_list().assoc_row(idx),
+                |ctxt| {
+                    for (param_idx, eff) in effects.data(ctxt.db).iter().enumerate() {
+                        ctxt.with_new_ctxt(
+                            |span| span.param_idx(param_idx),
+                            |ctxt| visitor.visit_effect_param(ctxt, eff),
+                        );
+                    }
+                },
+            );
+            visitor.exit_member();
+        }
+    }
 }
 
 pub fn walk_const<'db, V>(

@@ -160,7 +160,7 @@ fn lower_hir_ty_impl<'db>(
 pub(crate) struct LoweredTypePaths<'db> {
     pub(crate) ty: TyId<'db>,
     pub(crate) resolutions: Vec<(PathId<'db>, PathRes<'db>)>,
-    pub(crate) projections: Vec<TraitInstId<'db>>,
+    pub(crate) projections: Vec<super::const_ty::AssocProjection<'db>>,
     pub(crate) formed_types: Vec<TyId<'db>>,
 }
 

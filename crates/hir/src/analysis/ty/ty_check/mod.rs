@@ -1648,6 +1648,7 @@ fn typed_body_for_bodyless_func<'db>(
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
         path_trust_goals: Vec::new(),
+        path_trust_projections: Vec::new(),
         const_dependencies: Vec::new(),
     }
     .into()
@@ -5174,6 +5175,7 @@ mod typed_body_tables {
         /// them there (`check_body_requirements`).
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
         pub(super) path_trust_goals: Vec<TraitInstId<'db>>,
+        pub(super) path_trust_projections: Vec<crate::analysis::ty::const_ty::AssocProjection<'db>>,
         pub(super) const_dependencies: Vec<TyId<'db>>,
     }
 }
@@ -5654,6 +5656,9 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         this.path_trust_goals
             .iter_mut()
             .for_each(|goal| *goal = goal.fold_with(db, folder));
+        this.path_trust_projections
+            .iter_mut()
+            .for_each(|proj| *proj = proj.fold_with(db, folder));
         this.into()
     }
 }
@@ -5721,6 +5726,12 @@ impl<'db> TypedBody<'db> {
 
     pub(crate) fn path_trust_goals(&self) -> &[TraitInstId<'db>] {
         &self.tables.path_trust_goals
+    }
+
+    pub(crate) fn path_trust_projections(
+        &self,
+    ) -> &[crate::analysis::ty::const_ty::AssocProjection<'db>] {
+        &self.tables.path_trust_projections
     }
 
     pub(super) fn const_dependency_operands(&self) -> &[TyId<'db>] {
@@ -7716,6 +7727,7 @@ impl<'db> TypedBody<'db> {
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
             path_trust_goals: Vec::new(),
+            path_trust_projections: Vec::new(),
             const_dependencies: Vec::new(),
         }
         .into()

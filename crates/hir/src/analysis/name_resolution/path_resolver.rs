@@ -2068,7 +2068,7 @@ fn resolve_type_member<'db>(
     if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
         // Associated type projection
         if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
-            lowering_cx.record_projection(*trait_inst);
+            lowering_cx.record_projection(*trait_inst, ident);
             return apply_assoc(assoc_ty);
         }
 
@@ -2206,7 +2206,7 @@ fn resolve_type_member<'db>(
 
     if let Some((assoc_ty, impl_trait_inst)) = impl_self_assoc {
         // `Self::A` reads the implementation's own `A`.
-        lowering_cx.record_projection(impl_trait_inst);
+        lowering_cx.record_projection(impl_trait_inst, ident);
         return apply_assoc(assoc_ty);
     }
 
@@ -2351,7 +2351,7 @@ fn resolve_type_member<'db>(
         0 => unreachable!(),
         1 => {
             let (_, candidate) = dedup.into_iter().next().unwrap();
-            lowering_cx.record_projection(candidate.instance);
+            lowering_cx.record_projection(candidate.instance, ident);
             if let Some(assoc_trait_nameable) = assoc_trait_nameable {
                 *assoc_trait_nameable = candidate.nameable;
             }

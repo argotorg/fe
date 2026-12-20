@@ -13,14 +13,16 @@ use crate::{
                 EvidenceBuilder, PackageEvidence, Reliance, graph_unsafe_impl_ingots,
                 instance_in_embedded_libraries,
             },
+            instance::row_expansion_for_key,
             instantiated_effect_env,
         },
         ty::{
             adt_def::{AdtRef, collect_concrete_adts},
+            const_ty::AssocProjection,
             evidence::{Evidence, EvidenceId, instance_evidence, prove},
             fold::TyFoldable,
             subst::substitute_complete,
-            trait_def::ImplementorOrigin,
+            trait_def::{ImplementorOrigin, TraitInstId},
             trait_lower::impl_declaration_obligations,
             trait_resolution::{TraitSolveCx, constraint::collect_constraints},
             ty_check::{BodyOwner, Members, TypedBody, written_type_trust_goals},
@@ -29,7 +31,7 @@ use crate::{
             visitor::collect_flags,
         },
     },
-    hir_def::{GenericParamOwner, HirIngot, ImplTrait, ItemKind},
+    hir_def::{GenericParamOwner, HirIngot, IdentId, ImplTrait, ItemKind},
     semantic::param_env,
     visitor::ItemMember,
 };
@@ -111,11 +113,36 @@ fn direct_impl_obligations<'db>(
 ) -> Vec<ImplTrait<'db>> {
     let solve_cx = TraitSolveCx::new(db, implementation.scope())
         .with_assumptions(param_env(db, implementation.into()));
-    let pending = impl_declaration_obligations(db, implementation)
+    let mut pending: Vec<EvidenceId<'db>> = impl_declaration_obligations(db, implementation)
         .into_iter()
         .filter(|(goal, _)| !collect_flags(db, *goal).contains(TyFlags::HAS_INVALID))
         .filter_map(|(goal, _)| prove(db, solve_cx, goal))
         .collect();
+    let mut pending_projections = Vec::new();
+    // Bounded associated types are part of the impl's declaration obligations:
+    // proving their bounds relies on the written type-alias bounds and
+    // projections in the associated-type definition (or inherited default).
+    if let Ok(trait_inst) = implementation.trait_inst_result(db) {
+        let trait_ = trait_inst.def(db);
+        for assoc in trait_.assoc_types(db) {
+            if assoc.bounds(db).next().is_none() {
+                continue;
+            }
+            if let Some(name) = assoc.name(db) {
+                collect_assoc_type_written_goals(
+                    db,
+                    implementation,
+                    &[],
+                    trait_inst,
+                    name,
+                    solve_cx,
+                    &mut pending,
+                    &mut pending_projections,
+                );
+            }
+        }
+    }
+    prove_projection_closure(db, solve_cx, pending_projections, &mut pending);
     let mut seen = FxHashSet::default();
     let mut direct = Vec::new();
     walk_proofs(db, pending, &mut |selected| {
@@ -194,6 +221,17 @@ fn walk_selected_impls<'db>(
     let goals = typed_body.signature();
     let proofs = instance_evidence(db, goals, key.evidence(db), solve_cx);
     let mut pending: Vec<EvidenceId<'db>> = proofs.entries(db).iter().flatten().copied().collect();
+    let mut pending_projections = Vec::new();
+    for (&goal, entry) in goals.list(db).iter().zip(proofs.entries(db).iter()) {
+        if entry.is_some() {
+            for binding in goal.assoc_type_bindings(db).keys() {
+                pending_projections.push(AssocProjection {
+                    inst: goal,
+                    name: binding.name,
+                });
+            }
+        }
+    }
     if let Some(env) = instantiated_effect_env(db, instance) {
         pending.extend(
             env.forwarded_witnesses(db)
@@ -201,8 +239,50 @@ fn walk_selected_impls<'db>(
                 .filter_map(|&witness| prove(db, solve_cx, witness)),
         );
     }
-    pending.extend(concrete_adt_bound_proofs(db, solve_cx, typed_body));
-    pending.extend(path_and_written_trust_proofs(db, solve_cx, key, typed_body));
+    for row_key in &row_expansion_for_key(db, key).expanded_rows {
+        if collect_flags(db, row_key.inst).contains(TyFlags::HAS_INVALID) {
+            continue;
+        }
+        let Some(proof) = prove(db, solve_cx, row_key.inst) else {
+            continue;
+        };
+        pending.push(proof);
+        if let Evidence::Impl {
+            selected,
+            instantiated,
+            ..
+        } = proof.data(db)
+            && let ImplementorOrigin::Hir(impl_trait) = selected.origin(db)
+        {
+            collect_assoc_row_written_goals(
+                db,
+                impl_trait,
+                instantiated.params(db),
+                instantiated.trait_(db),
+                row_key.row,
+                row_key.name(db),
+                solve_cx,
+                &mut pending,
+                &mut pending_projections,
+            );
+        }
+    }
+    concrete_adt_bound_proofs(
+        db,
+        solve_cx,
+        typed_body,
+        &mut pending,
+        &mut pending_projections,
+    );
+    path_and_written_trust_proofs(
+        db,
+        solve_cx,
+        key,
+        typed_body,
+        &mut pending,
+        &mut pending_projections,
+    );
+    prove_projection_closure(db, solve_cx, pending_projections, &mut pending);
     walk_proofs(db, pending, &mut visit);
 }
 
@@ -244,18 +324,23 @@ fn concrete_adt_bound_proofs<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     typed_body: &TypedBody<'db>,
-) -> Vec<EvidenceId<'db>> {
+    proofs: &mut Vec<EvidenceId<'db>>,
+    pending_projections: &mut Vec<AssocProjection<'db>>,
+) {
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
+    // Fail-closed `IncompleteTrustCheck` reporting when `collect_concrete_adts`
+    // hits its recursion/expansion cutoff is deferred to PR 3.
     let _ = collect_concrete_adts(db, typed_body, false, &mut seen, &mut adts);
-    let mut proofs = Vec::new();
     for (adt, ty) in adts {
         let args = ty.generic_args(db);
         let owner = adt.as_generic_param_owner(db);
         if !args.is_empty() {
             let bounds = collect_constraints(db, owner).instantiate(db, args);
             for &goal in bounds.list(db) {
-                proofs.extend(prove(db, solve_cx, goal));
+                if !collect_flags(db, goal).contains(TyFlags::HAS_INVALID) {
+                    proofs.extend(prove(db, solve_cx, goal));
+                }
             }
         }
         let item = match adt.adt_ref(db) {
@@ -269,10 +354,10 @@ fn concrete_adt_bound_proofs<'db>(
             Members::All,
             Some(owner),
             args,
-            &mut proofs,
+            proofs,
+            pending_projections,
         );
     }
-    proofs
 }
 
 /// The proofs of type-alias bounds and written associated-type projections
@@ -283,20 +368,53 @@ fn path_and_written_trust_proofs<'db>(
     solve_cx: TraitSolveCx<'db>,
     key: SemanticInstanceKey<'db>,
     typed_body: &TypedBody<'db>,
-) -> Vec<EvidenceId<'db>> {
-    let mut proofs = Vec::new();
+    proofs: &mut Vec<EvidenceId<'db>>,
+    pending_projections: &mut Vec<AssocProjection<'db>>,
+) {
     for &goal in typed_body.path_trust_goals() {
         if !collect_flags(db, goal).contains(TyFlags::HAS_INVALID) {
             proofs.extend(prove(db, solve_cx, goal));
         }
     }
+    pending_projections.extend(typed_body.path_trust_projections().iter().copied());
     let args = key.subst(db).generic_args(db);
     let (param_owner, items) = written_sources(db, key.owner(db));
     for item in items {
         let members = declared_members(db, key.owner(db), item);
-        prove_written_goals(db, solve_cx, item, members, param_owner, args, &mut proofs);
+        prove_written_goals(
+            db,
+            solve_cx,
+            item,
+            members,
+            param_owner,
+            args,
+            proofs,
+            pending_projections,
+        );
+        // An impl method that splices an associated effect row (`uses Row`)
+        // relies on the written types in that row's definition.
+        if let (BodyOwner::Func(func, _), ItemKind::ImplTrait(impl_trait)) = (key.owner(db), item) {
+            for (idx, row) in impl_trait.rows(db).iter().enumerate() {
+                if row.effects.is_some()
+                    && row
+                        .name
+                        .to_opt()
+                        .is_some_and(|name| func.row_splice(db, name).is_some())
+                {
+                    prove_written_goals(
+                        db,
+                        solve_cx,
+                        ItemKind::ImplTrait(impl_trait),
+                        Members::Only(ItemMember::AssocRow(idx as u16)),
+                        param_owner,
+                        args,
+                        proofs,
+                        pending_projections,
+                    );
+                }
+            }
+        }
     }
-    proofs
 }
 
 /// The items whose written types `owner`'s code uses, with the generic
@@ -381,7 +499,7 @@ fn declared_members<'db>(
 }
 
 /// Builds a `CompleteSubst` for `param_owner` and `args` when both are present.
-pub(super) fn subst_for_owner<'db>(
+fn subst_for_owner<'db>(
     db: &'db dyn HirAnalysisDb,
     param_owner: Option<GenericParamOwner<'db>>,
     args: &[TyId<'db>],
@@ -393,7 +511,7 @@ pub(super) fn subst_for_owner<'db>(
 
 /// Substitutes `items` through `subst_for_owner(db, param_owner, args)`,
 /// dropping items whose substitution fails.
-pub(super) fn substitute_slice_for_owner<'db, T: TyFoldable<'db>>(
+fn substitute_slice_for_owner<'db, T: TyFoldable<'db>>(
     db: &'db dyn HirAnalysisDb,
     items: impl IntoIterator<Item = T>,
     param_owner: Option<GenericParamOwner<'db>>,
@@ -409,6 +527,7 @@ pub(super) fn substitute_slice_for_owner<'db, T: TyFoldable<'db>>(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prove_written_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
@@ -417,14 +536,155 @@ fn prove_written_goals<'db>(
     param_owner: Option<GenericParamOwner<'db>>,
     args: &[TyId<'db>],
     proofs: &mut Vec<EvidenceId<'db>>,
+    pending_projections: &mut Vec<AssocProjection<'db>>,
 ) {
     let goals = written_type_trust_goals(db, item, members);
     if goals.is_empty() {
         return;
     }
-    for goal in substitute_slice_for_owner(db, goals, param_owner, args) {
+    for goal in substitute_slice_for_owner(db, goals.bounds, param_owner, args) {
         if !collect_flags(db, goal).contains(TyFlags::HAS_INVALID) {
             proofs.extend(prove(db, solve_cx, goal));
+        }
+    }
+    pending_projections.extend(substitute_slice_for_owner(
+        db,
+        goals.projections,
+        param_owner,
+        args,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_assoc_type_written_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+    impl_args: &[TyId<'db>],
+    trait_inst: TraitInstId<'db>,
+    name: IdentId<'db>,
+    solve_cx: TraitSolveCx<'db>,
+    proofs: &mut Vec<EvidenceId<'db>>,
+    pending_projections: &mut Vec<AssocProjection<'db>>,
+) {
+    if let Some(idx) = impl_trait
+        .types(db)
+        .iter()
+        .position(|assoc| assoc.name.to_opt() == Some(name))
+    {
+        prove_written_goals(
+            db,
+            solve_cx,
+            ItemKind::ImplTrait(impl_trait),
+            Members::Only(ItemMember::AssocTypeDef(idx as u16)),
+            Some(impl_trait.into()),
+            impl_args,
+            proofs,
+            pending_projections,
+        );
+        return;
+    }
+    let trait_ = trait_inst.def(db);
+    if let Some(idx) = trait_
+        .assoc_types(db)
+        .position(|assoc| assoc.name(db) == Some(name) && assoc.default_hir(db).is_some())
+    {
+        prove_written_goals(
+            db,
+            solve_cx,
+            ItemKind::Trait(trait_),
+            Members::Only(ItemMember::AssocTypeDefault(idx as u16)),
+            Some(trait_.into()),
+            trait_inst.args(db),
+            proofs,
+            pending_projections,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_assoc_row_written_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+    impl_args: &[TyId<'db>],
+    trait_inst: TraitInstId<'db>,
+    row_idx: u16,
+    name: Option<IdentId<'db>>,
+    solve_cx: TraitSolveCx<'db>,
+    proofs: &mut Vec<EvidenceId<'db>>,
+    pending_projections: &mut Vec<AssocProjection<'db>>,
+) {
+    if let Some(name) = name
+        && let Some(idx) = impl_trait
+            .rows(db)
+            .iter()
+            .position(|row| row.name.to_opt() == Some(name) && row.effects.is_some())
+    {
+        prove_written_goals(
+            db,
+            solve_cx,
+            ItemKind::ImplTrait(impl_trait),
+            Members::Only(ItemMember::AssocRow(idx as u16)),
+            Some(impl_trait.into()),
+            impl_args,
+            proofs,
+            pending_projections,
+        );
+        return;
+    }
+    let trait_ = trait_inst.def(db);
+    if trait_
+        .rows(db)
+        .get(row_idx as usize)
+        .is_some_and(|row| row.effects.is_some())
+    {
+        prove_written_goals(
+            db,
+            solve_cx,
+            ItemKind::Trait(trait_),
+            Members::Only(ItemMember::AssocRow(row_idx)),
+            Some(trait_.into()),
+            trait_inst.args(db),
+            proofs,
+            pending_projections,
+        );
+    }
+}
+
+/// Proves every projection's trait instance and transitively judges the
+/// written trust goals of the selected associated-type definition or trait
+/// default, without judging unrelated unused associated types.
+fn prove_projection_closure<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    mut pending_projections: Vec<AssocProjection<'db>>,
+    proofs: &mut Vec<EvidenceId<'db>>,
+) {
+    let mut visited = FxHashSet::default();
+    while let Some(proj) = pending_projections.pop() {
+        if collect_flags(db, proj.inst).contains(TyFlags::HAS_INVALID) || !visited.insert(proj) {
+            continue;
+        }
+        let Some(proof) = prove(db, solve_cx, proj.inst) else {
+            continue;
+        };
+        proofs.push(proof);
+        if let Evidence::Impl {
+            selected,
+            instantiated,
+            ..
+        } = proof.data(db)
+            && let ImplementorOrigin::Hir(impl_trait) = selected.origin(db)
+        {
+            collect_assoc_type_written_goals(
+                db,
+                impl_trait,
+                instantiated.params(db),
+                instantiated.trait_(db),
+                proj.name,
+                solve_cx,
+                proofs,
+                &mut pending_projections,
+            );
         }
     }
 }

@@ -75,7 +75,22 @@ pub struct R {}
 impl Runner for R { uses E = (p: PodE) }
 pub struct Bounded<T: PodE> { pub inner: T }
 pub type Aliased<T: PodE> = u256
+pub struct SafePodE {}
+unsafe impl PodE for SafePodE {}
+pub type AliasedPodE<T: PodE> = SafePodE
+pub type ChainedAliased<T> = Aliased<T>
+pub type DiamondAliased<T> = (Aliased<T>, Aliased<T>)
 pub trait Proj { type Out }
+pub trait Proj2 {
+    type Good
+    type Out
+}
+pub trait HasRow2 {
+    uses Row
+    uses GoodRow
+}
+pub fn run_row2<H: HasRow2>() -> u256 uses H::Row { 1 }
+pub fn run_good_row2<H: HasRow2>() -> u256 uses H::GoodRow { 1 }
 ",
     );
 
@@ -111,6 +126,39 @@ impl t::Proj for ProjKey { type Out = EvilE }
 pub unsafe trait ProjUnsafe { type Out }
 pub struct ProjUnsafeKey {}
 unsafe impl ProjUnsafe for ProjUnsafeKey { type Out = u256 }
+
+pub struct ProjWrapper {}
+impl t::Proj2 for ProjWrapper {
+    type Good = u256
+    type Out = <ProjUnsafeKey as ProjUnsafe>::Out
+}
+
+pub struct AliasedAssocHolder {}
+impl t::SafeWithAssoc for AliasedAssocHolder {
+    type Assoc = t::AliasedPodE<EvilE>
+}
+
+pub trait ProjDefault {
+    type Good = u256
+    type Out = <ProjUnsafeKey as ProjUnsafe>::Out
+}
+pub struct DefaultProjKey {}
+impl ProjDefault for DefaultProjKey {}
+
+pub struct AliasedRowHolder {}
+impl t::HasRow2 for AliasedRowHolder {
+    uses Row = (x: t::Aliased<EvilE>)
+    uses GoodRow = (y: u256)
+}
+
+use core::ops::Drop
+pub struct SafeDropReliesOnUnsafeImpl {}
+impl Drop for SafeDropReliesOnUnsafeImpl {
+    fn drop(own self) {
+        let _ = t::peek_e(EvilE {})
+    }
+}
+pub fn mk_safe_drop() -> SafeDropReliesOnUnsafeImpl { SafeDropReliesOnUnsafeImpl {} }
 
 pub fn safe_value() -> u256 { 42 }
 ",
@@ -260,6 +308,46 @@ fn relied_unsafe_impls_are_rejected_across_reliance_shapes() {
             "pub fn entry() -> <u::ProjUnsafeKey as u::ProjUnsafe>::Out { 1 }\n",
             "body relies on an `unsafe impl` that `u` wrote",
         ),
+        (
+            "assoc_type_def_unbounded_projection",
+            "pub fn entry() -> <u::ProjWrapper as t::Proj2>::Out { 1 }\n",
+            "body relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "assoc_type_def_bounded_alias",
+            "pub fn entry() -> u256 { t::peek_assoc(u::AliasedAssocHolder {}) }\n",
+            "call relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "assoc_type_default_projection",
+            "pub fn entry() -> <u::DefaultProjKey as u::ProjDefault>::Out { 1 }\n",
+            "body relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "assoc_effect_row_alias",
+            "pub fn entry() -> u256 { with (1) { t::run_row2<u::AliasedRowHolder>() } }\n",
+            "call relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "chained_type_alias",
+            "pub fn entry() -> t::ChainedAliased<u::EvilE> { 1 }\n",
+            "body relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "diamond_type_alias",
+            "pub fn entry() -> t::DiamondAliased<u::EvilE> { (1, 2) }\n",
+            "body relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "safe_drop_relying_on_unsafe_impl",
+            "pub fn entry() -> u256 {\n    let _d = u::mk_safe_drop()\n    1\n}\n",
+            "relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "root_own_unsafe_plus_untrusted_impl",
+            "pub fn entry() -> u256 {\n    let x = unsafe { 1 }\n    x + t::peek_e(u::EvilE {})\n}\n",
+            "call relies on an `unsafe impl` that `u` wrote",
+        ),
     ];
 
     for &(name, src, expected) in cases {
@@ -267,6 +355,30 @@ fn relied_unsafe_impls_are_rejected_across_reliance_shapes() {
         assert!(
             diags.contains(expected),
             "{name}: expected `{expected}`, got:\n{diags}"
+        );
+    }
+
+    // Precision: unrelated unused associated types and unused effect rows on
+    // the same impl or trait must not be falsely denied.
+    let allowed_precision_cases: &[(&str, &str)] = &[
+        (
+            "unused_sibling_assoc_type_def",
+            "pub fn entry() -> <u::ProjWrapper as t::Proj2>::Good { 1 }\n",
+        ),
+        (
+            "unused_sibling_assoc_type_default",
+            "pub fn entry() -> <u::DefaultProjKey as u::ProjDefault>::Good { 1 }\n",
+        ),
+        (
+            "unused_sibling_assoc_effect_row",
+            "pub fn entry() -> u256 { with (1) { t::run_good_row2<u::AliasedRowHolder>() } }\n",
+        ),
+    ];
+    for &(name, src) in allowed_precision_cases {
+        let diags = check_app(temp.path(), name, false, src);
+        assert!(
+            diags.is_empty(),
+            "{name}: unused sibling member should pass, got:\n{diags}"
         );
     }
 }

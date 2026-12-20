@@ -482,10 +482,14 @@ type alias, or written associated-type projection whose bound or projection
 the implementation proves, calls a method or reads a constant of it, or calls
 a default method of its trait for its type. Supertraits of every selected
 trait, bounds on the provider of an effect (including the effects that a row
-stands for), and bounds that a trait puts on an associated type of a selected
-implementation count in the same way. So it needs `allow_unsafe = true` where
+stands for and the written types inside relied-on associated effect rows),
+and bounds and written types of relied-on associated types (including trait
+defaults) count in the same way. So it needs `allow_unsafe = true` where
 it is relied on, as its `unsafe` blocks do where they run. An `unsafe impl`
-that nothing relies on needs no trust. Only the embedded `core` and `std` are
+that nothing relies on needs no trust. Reliance through un-overridden generic
+type parameter defaults, compile-time constant evaluation, and fail-closed
+diagnostics when recursive or projected ADT expansion hits its cutoff are not
+yet enforced by this check. Only the embedded `core` and `std` are
 trusted without `allow_unsafe = true`,
 and a checked workspace member trusts same-workspace dependencies and
 dependencies reachable through `allow_unsafe = true` from itself, not an
