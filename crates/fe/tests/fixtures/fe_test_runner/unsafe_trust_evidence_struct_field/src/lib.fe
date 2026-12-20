@@ -1,0 +1,1 @@
+pub struct A { x: [u8; l::NAMED] }

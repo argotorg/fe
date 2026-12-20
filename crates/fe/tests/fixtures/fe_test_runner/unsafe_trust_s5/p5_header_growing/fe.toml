@@ -1,0 +1,5 @@
+[ingot]
+name = "p5_header_growing"
+version = "0.1.0"
+[dependencies]
+gh = { path = "../gh" }

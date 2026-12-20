@@ -4,8 +4,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 
 use crate::core::hir_def::{
-    BinOp, Body, Const, Expr, ExprId, GenericParamOwner, HirIngot, IdentId, ImplTrait, IntegerId,
-    LitKind, Partial, PathId, Stmt, UnOp,
+    BinOp, BlockKind, Body, Const, Expr, ExprId, GenericParamOwner, HirIngot, IdentId, ImplTrait,
+    IntegerId, LitKind, Partial, PathId, Stmt, UnOp,
 };
 use salsa::SalsaValue;
 
@@ -23,7 +23,10 @@ use super::{
         ResolvedImplInstance, TraitInstId, resolve_trait_impl_instance,
         selected_assoc_const_body_template,
     },
-    trait_resolution::{Selection, TraitSolveCx, constraint::collect_constraints},
+    trait_resolution::{
+        Selection, TraitSolveCx,
+        constraint::{collect_candidate_constraints, collect_constraints},
+    },
     ty_check::{BodyOwner, infer_body},
     ty_def::{InvalidCause, TyId, TyParam, TyVar, int_literal_fits_prim},
     ty_error::first_invalid_ty_cause,
@@ -38,13 +41,14 @@ use crate::analysis::{
     HirAnalysisDb,
     name_resolution::{PathRes, resolve_path},
     semantic::{
-        BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, EvalFailure,
-        EvalOutcome, GenericSubst, ImplEnv, PrimitiveFault, SConst, SemConstId, SemConstScalar,
-        SemConstValue, SemOrigin, SemanticInstanceKey, UnaryOp, VariantIndex, VerifiedConstValueId,
-        const_computation_for_instance, describe_const_computation, enum_const,
-        eval_body_owner_const, execute_source_int_binary, execute_source_int_unary,
-        force_const_description, force_const_term_value, int_const, int_ty_shape,
-        normalize_int_to_shape, sem_const_from_ty,
+        BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, Escape,
+        EvalFailure, EvalOutcome, EvidenceBuilder, EvidenceSink, GenericSubst, ImplEnv,
+        PackageEvidence, PrimitiveFault, Reliance, SConst, SemConstId, SemConstScalar,
+        SemConstValue, SemOrigin, SemanticInstanceKey, TrustSite, UnaryOp, VariantIndex,
+        VerifiedConstValueId, const_computation_for_instance, describe_const_computation,
+        enum_const, eval_body_owner_const, execute_source_int_binary, execute_source_int_unary,
+        force_const_description, force_const_term_value, graph_unsafe_ingots, int_const,
+        int_ty_shape, normalize_int_to_shape, sem_const_from_ty,
     },
     ty::trait_resolution::PredicateListId,
     ty::ty_def::{ArgumentFailure, ArgumentFailureOrigin, Kind, TyBase, TyData, TyVarSort},
@@ -150,9 +154,46 @@ impl<'db> TyFoldable<'db> for AssocProjection<'db> {
     }
 }
 
+/// An applied type default has already run, even if normalization erased
+/// every constant from its result. Only a constant can need further folding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum RecordedTerm<'db> {
+    Constant(TyId<'db>),
+    AppliedType,
+    SubstitutionFailed,
+}
+
+/// A term, its expected type, its declaration and evidence already obtained.
+pub(crate) type RecordedConst<'db> = (
+    RecordedTerm<'db>,
+    Option<TyId<'db>>,
+    Option<crate::analysis::ty::ty_check::WrittenSource<'db>>,
+    PackageEvidence<'db>,
+);
+
+/// Where the projection was written before substituting a type default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct ProjectionName<'db> {
+    pub(crate) name: IdentId<'db>,
+    pub(crate) source: Option<(GenericParamOwner<'db>, usize)>,
+}
+
+impl<'db> From<IdentId<'db>> for ProjectionName<'db> {
+    fn from(name: IdentId<'db>) -> Self {
+        Self { name, source: None }
+    }
+}
+
+/// A trait instance that reliance proves, with the associated type it
+/// projected when it is the instance of a written projection.
+pub(crate) type ProjectionGoal<'db> = (TraitInstId<'db>, Option<ProjectionName<'db>>);
+
 /// Policy for lowering types and paths.
 #[derive(Debug)]
 pub(crate) struct LoweringContext<'db> {
+    /// In a tracked trait reference the caller already owns explicit
+    /// arguments. Only default evaluations cross this query boundary.
+    only_trait_defaults: bool,
     const_bodies: ConstBodyLowering,
     /// The impl whose associated type this lowering lowers: there `Self::A`
     /// is the impl's own binding of `A`.
@@ -163,6 +204,14 @@ pub(crate) struct LoweringContext<'db> {
     /// Associated-type projections resolved through trait instances along
     /// paths in this lowering, when `recording_resolutions` is enabled.
     projections: Option<std::cell::RefCell<Vec<AssocProjection<'db>>>>,
+    /// Trait instances selected to project associated types (or carried by
+    /// written defaults) while resolving paths in this lowering.
+    projection_goals: Option<std::cell::RefCell<Vec<ProjectionGoal<'db>>>>,
+    const_lookups: std::cell::RefCell<Vec<super::assoc_const::ConstLookup<'db>>>,
+    /// The constants written in the lowered types (unevaluated), when
+    /// `recording_resolutions` is enabled: an array length or a constant
+    /// argument. Evaluating them runs the code they name.
+    consts: Option<std::cell::RefCell<Vec<RecordedConst<'db>>>>,
     formed_types: Option<std::cell::RefCell<Vec<TyId<'db>>>>,
     const_dependencies: Option<Box<std::cell::RefCell<Vec<TyId<'db>>>>>,
     /// Set while lowering resolves a path that an anonymous constant's body
@@ -184,10 +233,14 @@ impl<'db> LoweringContext<'db> {
 
     pub(crate) fn for_const_bodies(const_bodies: ConstBodyLowering) -> Self {
         Self {
+            only_trait_defaults: false,
             const_bodies,
             impl_assoc_type: None,
             resolutions: None,
             projections: None,
+            projection_goals: None,
+            const_lookups: Default::default(),
+            consts: None,
             formed_types: None,
             const_dependencies: None,
             recording_paused: std::cell::Cell::new(false),
@@ -205,10 +258,29 @@ impl<'db> LoweringContext<'db> {
     }
 
     /// Makes this lowering keep every path segment it resolves, with the
-    /// resolution, for `into_resolutions`.
+    /// resolution, for `into_resolutions` and `into_recorded`.
     pub(crate) fn recording_resolutions(mut self) -> Self {
         self.resolutions = Some(Default::default());
+        self.projection_goals = Some(Default::default());
+        self.consts = Some(Default::default());
         self.recording_formed_types()
+    }
+
+    pub(super) fn for_trait_reference() -> Self {
+        Self {
+            only_trait_defaults: true,
+            projection_goals: Some(Default::default()),
+            consts: Some(Default::default()),
+            ..Self::new()
+        }
+    }
+
+    pub(super) fn captures_trait_defaults(&self) -> bool {
+        self.only_trait_defaults && !self.recording_paused.get()
+    }
+
+    pub(super) fn captures_arguments(&self) -> bool {
+        self.consts.is_some() && !self.only_trait_defaults && !self.recording_paused.get()
     }
 
     pub(crate) fn recording_formed_types(mut self) -> Self {
@@ -316,6 +388,103 @@ impl<'db> LoweringContext<'db> {
                 .borrow_mut()
                 .push(AssocProjection { inst, name });
         }
+        self.record_projection_goal(inst, Some(name.into()));
+    }
+
+    pub(crate) fn record_projection_goal(
+        &self,
+        inst: TraitInstId<'db>,
+        name: Option<ProjectionName<'db>>,
+    ) {
+        // Explicit arguments have their own written sites. Anonymous bounds
+        // are checked on the completed type, after alias expansion.
+        if let Some(projection_goals) = &self.projection_goals
+            && (!self.only_trait_defaults || name.is_some_and(|p| p.source.is_some()))
+            && !self.recording_paused.get()
+        {
+            projection_goals.borrow_mut().push((inst, name));
+        }
+    }
+
+    pub(crate) fn record_const_lookup(&self, lookup: super::assoc_const::ConstLookup<'db>) {
+        if self.resolutions.is_some() && !self.recording_paused.get() {
+            self.const_lookups.borrow_mut().push(lookup);
+        }
+    }
+
+    pub(crate) fn take_const_lookups(&self) -> Vec<super::assoc_const::ConstLookup<'db>> {
+        std::mem::take(&mut *self.const_lookups.borrow_mut())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn into_recorded(
+        self,
+    ) -> (
+        Vec<(PathId<'db>, PathRes<'db>)>,
+        Vec<AssocProjection<'db>>,
+        Vec<ProjectionGoal<'db>>,
+        Vec<RecordedConst<'db>>,
+    ) {
+        (
+            self.resolutions
+                .map(std::cell::RefCell::into_inner)
+                .unwrap_or_default(),
+            self.projections
+                .map(std::cell::RefCell::into_inner)
+                .unwrap_or_default(),
+            self.projection_goals
+                .map(std::cell::RefCell::into_inner)
+                .unwrap_or_default(),
+            self.consts
+                .map(std::cell::RefCell::into_inner)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Called by lowering for each constant it writes into a type, with the
+    /// type its position gives it when that is known: the constant has no
+    /// type of its own, and evaluating it needs one.
+    pub(crate) fn record_const(
+        &self,
+        const_ty: TyId<'db>,
+        expected: Option<TyId<'db>>,
+        source: Option<crate::analysis::ty::ty_check::WrittenSource<'db>>,
+    ) {
+        self.record_const_with_evidence((
+            RecordedTerm::Constant(const_ty),
+            expected,
+            source,
+            PackageEvidence::default(),
+        ));
+    }
+
+    /// Forward a qualified trait's applied default through surrounding
+    /// references to the written type or expression that requested it.
+    pub(crate) fn record_const_with_evidence(&self, record: RecordedConst<'db>) {
+        if self.recording_paused.get() || (self.only_trait_defaults && record.3.is_empty()) {
+            return;
+        }
+        if let Some(consts) = &self.consts {
+            consts.borrow_mut().push(record);
+        }
+    }
+
+    /// The explicit argument has its own recorder, including evaluations
+    /// completed before an error. Keep only omitted positions here.
+    pub(crate) fn explicit_trait_argument<R>(&self, lower: impl FnOnce() -> R) -> R {
+        let (Some(projection_goals), Some(consts)) = (&self.projection_goals, &self.consts) else {
+            return lower();
+        };
+        if !self.only_trait_defaults {
+            return lower();
+        }
+        // Keep recording active during lowering. In particular, canonicalizing
+        // a nested default still needs an evidence sink on this path.
+        let start = (projection_goals.borrow().len(), consts.borrow().len());
+        let result = lower();
+        projection_goals.borrow_mut().truncate(start.0);
+        consts.borrow_mut().truncate(start.1);
+        result
     }
 
     /// Runs `resolve` without recording its resolutions. A path written in
@@ -338,6 +507,34 @@ impl<'db> LoweringContext<'db> {
         self.projections
             .as_ref()
             .map_or_else(Vec::new, |projections| projections.take())
+    }
+
+    pub(crate) fn take_projection_goals(&self) -> Vec<ProjectionGoal<'db>> {
+        self.projection_goals
+            .as_ref()
+            .map_or_else(Vec::new, |goals| goals.take())
+    }
+
+    pub(crate) fn take_consts(&self) -> Vec<RecordedConst<'db>> {
+        self.consts
+            .as_ref()
+            .map_or_else(Vec::new, |consts| consts.take())
+    }
+
+    /// The trait instances recorded so far.
+    pub(crate) fn recorded_projections(&self) -> Vec<ProjectionGoal<'db>> {
+        self.projection_goals
+            .as_ref()
+            .map(|projections| projections.borrow().clone())
+            .unwrap_or_default()
+    }
+
+    /// The constants recorded so far.
+    pub(crate) fn recorded_consts(&self) -> Vec<RecordedConst<'db>> {
+        self.consts
+            .as_ref()
+            .map(|consts| consts.borrow().clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn const_bodies(&self) -> ConstBodyLowering {
@@ -467,6 +664,7 @@ pub fn evaluate_type_level_int_const_expr<'db>(
     db: &'db dyn HirAnalysisDb,
     expr: ConstExprId<'db>,
     expected_ty: TyId<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Option<ConstTyId<'db>> {
     if !matches!(
         expr.data(db),
@@ -479,7 +677,9 @@ pub fn evaluate_type_level_int_const_expr<'db>(
         return None;
     }
     let term = ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty));
-    match force_const_term_value(db, term, CtfeConfig::default(), SemOrigin::Synthetic) {
+    let forced = force_const_term_value(db, term, CtfeConfig::default(), SemOrigin::Synthetic);
+    sink.union(db, forced.evidence);
+    match forced.outcome {
         EvalOutcome::Ready(value) => Some(const_ty_from_sem_const(db, value.value())),
         EvalOutcome::Blocked(_) | EvalOutcome::Failed(_) => None,
     }
@@ -490,13 +690,14 @@ pub(crate) fn demand_concrete_specialized_const_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: TyId<'db>,
     expected: TyId<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Option<ConstTyId<'db>> {
     let TyData::ConstTy(const_ty) = const_ty.data(db) else {
         return None;
     };
-    let evaluated = const_ty.evaluate(db, Some(expected));
+    let evaluated = const_ty.evaluate_into(db, sink, Some(expected));
     if let ConstTyData::Abstract(expr, expected_ty) = evaluated.data(db)
-        && let Some(concrete) = evaluate_type_level_int_const_expr(db, *expr, *expected_ty)
+        && let Some(concrete) = evaluate_type_level_int_const_expr(db, *expr, *expected_ty, sink)
     {
         Some(concrete)
     } else {
@@ -521,6 +722,7 @@ pub fn demand_concrete_array_length<'db>(
     fn one<'db>(
         db: &'db dyn HirAnalysisDb,
         ty: TyId<'db>,
+        sink: &mut EvidenceSink<'db>,
     ) -> Result<Option<BigInt>, ConcreteArrayLengthError<'db>> {
         if let Some(cause) = first_invalid_ty_cause(db, ty) {
             return Err(ConcreteArrayLengthError::Invalid(cause));
@@ -534,7 +736,7 @@ pub fn demand_concrete_array_length<'db>(
         ) {
             return Ok(None);
         }
-        let evaluated = demand_concrete_specialized_const_ty(db, ty, const_ty.ty(db))
+        let evaluated = demand_concrete_specialized_const_ty(db, ty, const_ty.ty(db), sink)
             .expect("array length is a const type");
         if let Some(cause) = first_invalid_ty_cause(db, evaluated.ty(db)) {
             return Err(ConcreteArrayLengthError::Invalid(cause));
@@ -542,11 +744,12 @@ pub fn demand_concrete_array_length<'db>(
         Ok(evaluated.integer_value(db))
     }
 
-    let source_len = one(db, source)?;
+    let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
+    let source_len = one(db, source, &mut sink)?;
     let canonical_len = if source == canonical {
         source_len.clone()
     } else {
-        one(db, canonical)?
+        one(db, canonical, &mut sink)?
     };
     if canonical_len.is_some() && source_len.is_some() && canonical_len != source_len {
         Err(ConcreteArrayLengthError::Mismatch)
@@ -556,16 +759,27 @@ pub fn demand_concrete_array_length<'db>(
 }
 
 pub(crate) fn ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> bool {
-    match ty.data(db) {
-        TyData::TyVar(_)
-        | TyData::TyParam(_)
-        | TyData::AssocTy(_)
-        | TyData::QualifiedTy(_)
-        | TyData::Invalid(_) => false,
-        TyData::TyApp(abs, arg) => ty_is_fully_ground(db, *abs) && ty_is_fully_ground(db, *arg),
-        TyData::ConstTy(const_ty) => const_ty_is_fully_ground(db, *const_ty),
-        TyData::TyBase(_) | TyData::Never => true,
+    // A closed capture can share the same subtree in both tuple slots.
+    // Short-circuit on the first open leaf, as in the unshared case.
+    fn ground<'db>(
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+        seen: &mut FxHashSet<TyId<'db>>,
+    ) -> bool {
+        match ty.data(db) {
+            TyData::TyVar(_)
+            | TyData::TyParam(_)
+            | TyData::AssocTy(_)
+            | TyData::QualifiedTy(_)
+            | TyData::Invalid(_) => false,
+            TyData::TyApp(abs, arg) => {
+                !seen.insert(ty) || (ground(db, *abs, seen) && ground(db, *arg, seen))
+            }
+            TyData::ConstTy(const_ty) => const_ty_is_fully_ground(db, *const_ty),
+            TyData::TyBase(_) | TyData::Never => true,
+        }
     }
+    ground(db, ty, &mut FxHashSet::default())
 }
 
 fn trait_inst_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, inst: TraitInstId<'db>) -> bool {
@@ -652,14 +866,15 @@ fn const_expr_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, expr: ConstExprId
     }
 }
 
-struct CanonicalizeInvocation<'db> {
+struct CanonicalizeInvocation<'a, 'db> {
     env: ConstCanonEnv<'db>,
     mode: ConstCanonMode,
+    sink: &'a mut EvidenceSink<'db>,
 }
 
-impl<'db> TyFolder<'db> for CanonicalizeInvocation<'db> {
+impl<'a, 'db> TyFolder<'db> for CanonicalizeInvocation<'a, 'db> {
     fn fold_ty(&mut self, db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> TyId<'db> {
-        canonicalize_ty_for_mode(db, ty, self.env, self.mode)
+        canonicalize_ty_for_mode(db, ty, self.env, self.mode, self.sink)
     }
 }
 
@@ -668,10 +883,11 @@ fn canonicalize_const_expr_for_mode<'db>(
     expr: ConstExprId<'db>,
     env: ConstCanonEnv<'db>,
     mode: ConstCanonMode,
+    sink: &mut EvidenceSink<'db>,
 ) -> ConstExprId<'db> {
     match expr.data(db) {
         ConstExpr::Invocation(invocation) => {
-            let mut folder = CanonicalizeInvocation { env, mode };
+            let mut folder = CanonicalizeInvocation { env, mode, sink };
             ConstExprId::new(
                 db,
                 ConstExpr::Invocation(ConstInvocation {
@@ -684,30 +900,30 @@ fn canonicalize_const_expr_for_mode<'db>(
             db,
             ConstExpr::ArithBinOp {
                 op: *op,
-                lhs: canonicalize_ty_for_mode(db, *lhs, env, mode),
-                rhs: canonicalize_ty_for_mode(db, *rhs, env, mode),
+                lhs: canonicalize_ty_for_mode(db, *lhs, env, mode, sink),
+                rhs: canonicalize_ty_for_mode(db, *rhs, env, mode, sink),
             },
         ),
         ConstExpr::UnOp { op, expr } => ConstExprId::new(
             db,
             ConstExpr::UnOp {
                 op: *op,
-                expr: canonicalize_ty_for_mode(db, *expr, env, mode),
+                expr: canonicalize_ty_for_mode(db, *expr, env, mode, sink),
             },
         ),
         ConstExpr::Cast { expr, to } => ConstExprId::new(
             db,
             ConstExpr::Cast {
-                expr: canonicalize_ty_for_mode(db, *expr, env, mode),
-                to: canonicalize_ty_for_mode(db, *to, env, mode),
+                expr: canonicalize_ty_for_mode(db, *expr, env, mode, sink),
+                to: canonicalize_ty_for_mode(db, *to, env, mode, sink),
             },
         ),
         ConstExpr::Compare { op, lhs, rhs } => ConstExprId::new(
             db,
             ConstExpr::Compare {
                 op: *op,
-                lhs: canonicalize_ty_for_mode(db, *lhs, env, mode),
-                rhs: canonicalize_ty_for_mode(db, *rhs, env, mode),
+                lhs: canonicalize_ty_for_mode(db, *lhs, env, mode, sink),
+                rhs: canonicalize_ty_for_mode(db, *rhs, env, mode, sink),
             },
         ),
         ConstExpr::Select {
@@ -717,29 +933,29 @@ fn canonicalize_const_expr_for_mode<'db>(
         } => ConstExprId::new(
             db,
             ConstExpr::Select {
-                cond: canonicalize_ty_for_mode(db, *cond, env, mode),
-                then: canonicalize_ty_for_mode(db, *then, env, mode),
-                otherwise: canonicalize_ty_for_mode(db, *otherwise, env, mode),
+                cond: canonicalize_ty_for_mode(db, *cond, env, mode, sink),
+                then: canonicalize_ty_for_mode(db, *then, env, mode, sink),
+                otherwise: canonicalize_ty_for_mode(db, *otherwise, env, mode, sink),
             },
         ),
         ConstExpr::ArrayRepeat { value, len } => ConstExprId::new(
             db,
             ConstExpr::ArrayRepeat {
-                value: canonicalize_ty_for_mode(db, *value, env, mode),
-                len: canonicalize_ty_for_mode(db, *len, env, mode),
+                value: canonicalize_ty_for_mode(db, *value, env, mode, sink),
+                len: canonicalize_ty_for_mode(db, *len, env, mode, sink),
             },
         ),
         ConstExpr::ArrayIndex { array, index } => ConstExprId::new(
             db,
             ConstExpr::ArrayIndex {
-                array: canonicalize_ty_for_mode(db, *array, env, mode),
-                index: canonicalize_ty_for_mode(db, *index, env, mode),
+                array: canonicalize_ty_for_mode(db, *array, env, mode, sink),
+                index: canonicalize_ty_for_mode(db, *index, env, mode, sink),
             },
         ),
         ConstExpr::Field { value, index } => ConstExprId::new(
             db,
             ConstExpr::Field {
-                value: canonicalize_ty_for_mode(db, *value, env, mode),
+                value: canonicalize_ty_for_mode(db, *value, env, mode, sink),
                 index: *index,
             },
         ),
@@ -1010,8 +1226,9 @@ pub fn evaluate_type_level_const_expr<'db>(
     expr: ConstExprId<'db>,
     expected_ty: TyId<'db>,
     env: ConstCanonEnv<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Option<ConstTyId<'db>> {
-    let expr = canonicalize_const_expr_for_mode(db, expr, env, ConstCanonMode::Identity);
+    let expr = canonicalize_const_expr_for_mode(db, expr, env, ConstCanonMode::Identity, sink);
     if expr.is_opaque_extern(db) {
         return None;
     }
@@ -1023,7 +1240,9 @@ pub fn evaluate_type_level_const_expr<'db>(
         }
         _ => (SemOrigin::Synthetic, None),
     };
-    match force_const_term_value(db, term, CtfeConfig::default(), origin) {
+    let forced = force_const_term_value(db, term, CtfeConfig::default(), origin);
+    sink.union(db, forced.evidence);
+    match forced.outcome {
         EvalOutcome::Ready(value) => Some(const_ty_from_sem_const(db, value.value())),
         EvalOutcome::Blocked(_) => None,
         EvalOutcome::Failed(failure) => Some(ConstTyId::invalid(
@@ -1041,21 +1260,124 @@ pub(crate) fn evaluate_type_level_const_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
+    sink: &mut EvidenceSink<'db>,
 ) -> ConstTyId<'db> {
     // An implicit view describes access at the use site, not the const's value.
     let ty = const_ty.ty(db);
     let const_ty = const_ty.with_ty(db, ty.as_view(db).unwrap_or(ty));
     let expected_ty = expected_ty.map(|ty| ty.as_view(db).unwrap_or(ty));
-    let evaluated = const_ty.evaluate(db, expected_ty);
+    let evaluated = const_ty.evaluate_into(db, sink, expected_ty);
     let ConstTyData::Abstract(expr, ty) = evaluated.data(db) else {
         return evaluated;
     };
     let concrete = if let Some(env) = const_canon_env(db, evaluated) {
-        evaluate_type_level_const_expr(db, *expr, *ty, env)
+        evaluate_type_level_const_expr(db, *expr, *ty, env, sink)
     } else {
-        evaluate_type_level_int_const_expr(db, *expr, *ty)
+        evaluate_type_level_int_const_expr(db, *expr, *ty, sink)
     };
     concrete.unwrap_or(evaluated)
+}
+
+// A capture may be a DAG. Evidence is a union for this one occurrence,
+// so revisiting the same instantiated type cannot contribute a new part.
+struct ClosedParts<'db> {
+    db: &'db dyn HirAnalysisDb,
+    used: EvidenceSink<'db>,
+    seen: FxHashSet<TyId<'db>>,
+    #[cfg(test)]
+    visits: usize,
+}
+
+impl<'db> ClosedParts<'db> {
+    fn new(db: &'db dyn HirAnalysisDb) -> Self {
+        Self {
+            db,
+            used: EvidenceSink::for_query(),
+            seen: FxHashSet::default(),
+            #[cfg(test)]
+            visits: 0,
+        }
+    }
+}
+
+impl<'db> TyVisitor<'db> for ClosedParts<'db> {
+    fn visit_ty(&mut self, ty: TyId<'db>) {
+        #[cfg(test)]
+        {
+            self.visits += 1;
+        }
+        if self.seen.insert(ty) {
+            super::visitor::walk_ty(self, ty);
+        }
+    }
+    fn db(&self) -> &'db dyn HirAnalysisDb {
+        self.db
+    }
+    fn visit_const_ty(&mut self, part: &ConstTyId<'db>) {
+        let db = self.db;
+        let largest = matches!(
+            part.data(db),
+            ConstTyData::Abstract(..)
+                | ConstTyData::Computation { .. }
+                | ConstTyData::UnEvaluated { .. }
+        ) && const_ty_is_fully_ground(db, *part);
+        if !largest {
+            super::visitor::walk_const_ty(self, part);
+            return;
+        }
+        let evaluated = part.evaluate_with_evidence(db, Some(part.ty(db)));
+        self.used.union(db, evaluated.evidence);
+        if matches!(
+            evaluated.value.data(db),
+            ConstTyData::Abstract(..) | ConstTyData::Computation { .. }
+        ) {
+            let forced = force_const_term_value(
+                db,
+                evaluated.value,
+                CtfeConfig::default(),
+                SemOrigin::Synthetic,
+            );
+            self.used.union(db, forced.evidence);
+        }
+    }
+}
+
+/// The unsafe code used by the largest parameter-free parts of `const_ty`,
+/// each evaluated whole: a part with no parameter and no variable has a value
+/// whether or not the expression around it waits on a parameter. In
+/// `N + u::peek()` the call `u::peek()` is such a part; the written constant
+/// is judged for what it denotes, not for what the compiler happened to
+/// compute while it simplified types. Whatever an evaluation ends in, its
+/// evidence counts.
+pub(crate) fn closed_parts_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+) -> PackageEvidence<'db> {
+    let mut closed = ClosedParts::new(db);
+    super::visitor::walk_const_ty(&mut closed, &const_ty);
+    closed.used.finish(db)
+}
+
+/// The unsafe code used by the largest parameter-free parts of the constant
+/// expression that `body` writes (`closed_parts_evidence`), and by evaluating
+/// it as far as its parameters allow. A constant with no parameter is
+/// evaluated whole by the declaration's own check, so it has none here: an
+/// evaluation made only to find its parts would run what the check does not.
+pub(crate) fn written_body_closed_parts_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    body: Body<'db>,
+    expected: TyId<'db>,
+) -> PackageEvidence<'db> {
+    let written = ConstTyId::from_body(db, body, Some(expected), None);
+    if const_ty_is_fully_ground(db, written) {
+        return PackageEvidence::default();
+    }
+    let evaluated = written.evaluate_with_evidence(db, Some(expected));
+    let mut used = EvidenceSink::for_query();
+    used.union(db, evaluated.evidence);
+    used.union(db, closed_parts_evidence(db, written));
+    used.union(db, closed_parts_evidence(db, evaluated.value));
+    used.finish(db)
 }
 
 fn const_ty_is_fully_ground<'db>(db: &'db dyn HirAnalysisDb, const_ty: ConstTyId<'db>) -> bool {
@@ -1091,6 +1413,7 @@ pub fn concretize_const_ty_if_ground<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     env: ConstCanonEnv<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Option<ConstTyId<'db>> {
     if !const_ty_is_fully_ground(db, const_ty) {
         return None;
@@ -1098,15 +1421,17 @@ pub fn concretize_const_ty_if_ground<'db>(
 
     match const_ty.data(db) {
         ConstTyData::Value(..) | ConstTyData::Description(..) => Some(const_ty),
-        ConstTyData::Computation { .. } => Some(const_ty.evaluate(db, Some(const_ty.ty(db)))),
+        ConstTyData::Computation { .. } => {
+            Some(const_ty.evaluate_into(db, sink, Some(const_ty.ty(db))))
+        }
         ConstTyData::UnEvaluated { ty, .. } => {
             let expected_ty = (*ty).unwrap_or_else(|| const_ty.ty(db));
-            let evaluated = const_ty.evaluate(db, Some(expected_ty));
+            let evaluated = const_ty.evaluate_into(db, sink, Some(expected_ty));
             if !const_ty_is_fully_ground(db, evaluated) {
                 return None;
             }
             if let ConstTyData::Abstract(expr, expected_ty) = evaluated.data(db) {
-                evaluate_type_level_const_expr(db, *expr, *expected_ty, env)
+                evaluate_type_level_const_expr(db, *expr, *expected_ty, env, sink)
                     .filter(|value| const_ty_is_fully_ground(db, *value))
                     .or(Some(evaluated))
             } else {
@@ -1114,7 +1439,7 @@ pub fn concretize_const_ty_if_ground<'db>(
             }
         }
         ConstTyData::Abstract(expr, expected_ty) => {
-            evaluate_type_level_const_expr(db, *expr, *expected_ty, env)
+            evaluate_type_level_const_expr(db, *expr, *expected_ty, env, sink)
                 .filter(|value| const_ty_is_fully_ground(db, *value))
         }
         ConstTyData::TyVar(..) | ConstTyData::TyParam(..) | ConstTyData::Invalid(..) => None,
@@ -1125,18 +1450,19 @@ fn canonicalize_const_ty_for_display<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     env: ConstCanonEnv<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> Option<ConstTyId<'db>> {
     let ConstTyData::UnEvaluated { ty, .. } = const_ty.data(db) else {
         return None;
     };
     let expected_ty = (*ty).unwrap_or_else(|| const_ty.ty(db));
-    let evaluated = const_ty.evaluate(db, Some(expected_ty));
+    let evaluated = const_ty.evaluate_into(db, sink, Some(expected_ty));
     if evaluated == const_ty || evaluated.ty(db).has_invalid(db) {
         return None;
     }
     Some(
         if let ConstTyData::Abstract(expr, expected_ty) = evaluated.data(db) {
-            evaluate_type_level_const_expr(db, *expr, *expected_ty, env).unwrap_or(evaluated)
+            evaluate_type_level_const_expr(db, *expr, *expected_ty, env, sink).unwrap_or(evaluated)
         } else {
             evaluated
         },
@@ -1185,6 +1511,7 @@ pub fn canonicalize_const_ty_for_mode<'db>(
     const_ty: ConstTyId<'db>,
     env: ConstCanonEnv<'db>,
     mode: ConstCanonMode,
+    sink: &mut EvidenceSink<'db>,
 ) -> ConstTyId<'db> {
     let const_ty = if env.assoc_evidence.is_some() {
         let folded = env.apply_assoc_evidence(db, TyId::const_ty(db, const_ty));
@@ -1200,22 +1527,29 @@ pub fn canonicalize_const_ty_for_mode<'db>(
     let canonicalized = match const_ty.data(db) {
         ConstTyData::TyVar(var, ty) => ConstTyId::new(
             db,
-            ConstTyData::TyVar(var.clone(), canonicalize_ty_for_mode(db, *ty, env, mode)),
+            ConstTyData::TyVar(
+                var.clone(),
+                canonicalize_ty_for_mode(db, *ty, env, mode, sink),
+            ),
         ),
         ConstTyData::TyParam(param, ty) => ConstTyId::new(
             db,
-            ConstTyData::TyParam(param.clone(), canonicalize_ty_for_mode(db, *ty, env, mode)),
+            ConstTyData::TyParam(
+                param.clone(),
+                canonicalize_ty_for_mode(db, *ty, env, mode, sink),
+            ),
         ),
         ConstTyData::Value(value) => const_ty_from_sem_const(
             db,
-            canonicalize_sem_const_for_mode(db, value.value(), env, mode),
+            canonicalize_sem_const_for_mode(db, value.value(), env, mode, sink),
         ),
-        ConstTyData::Description(value) => {
-            const_ty_from_sem_const(db, canonicalize_sem_const_for_mode(db, *value, env, mode))
-        }
+        ConstTyData::Description(value) => const_ty_from_sem_const(
+            db,
+            canonicalize_sem_const_for_mode(db, *value, env, mode, sink),
+        ),
         ConstTyData::Invalid(ty) => ConstTyId::new(
             db,
-            ConstTyData::Invalid(canonicalize_ty_for_mode(db, *ty, env, mode)),
+            ConstTyData::Invalid(canonicalize_ty_for_mode(db, *ty, env, mode, sink)),
         ),
         ConstTyData::Computation {
             description,
@@ -1224,6 +1558,7 @@ pub fn canonicalize_const_ty_for_mode<'db>(
             let mut folder = CanonicalizeInvocation {
                 env,
                 mode: ConstCanonMode::Stored,
+                sink,
             };
             ConstTyId::new(
                 db,
@@ -1236,8 +1571,8 @@ pub fn canonicalize_const_ty_for_mode<'db>(
         ConstTyData::Abstract(expr, ty) => ConstTyId::new(
             db,
             ConstTyData::Abstract(
-                canonicalize_const_expr_for_mode(db, *expr, env, mode),
-                canonicalize_ty_for_mode(db, *ty, env, mode),
+                canonicalize_const_expr_for_mode(db, *expr, env, mode, sink),
+                canonicalize_ty_for_mode(db, *ty, env, mode, sink),
             ),
         ),
         ConstTyData::UnEvaluated {
@@ -1251,13 +1586,13 @@ pub fn canonicalize_const_ty_for_mode<'db>(
             db,
             ConstTyData::UnEvaluated {
                 body: *body,
-                ty: ty.map(|ty| canonicalize_ty_for_mode(db, ty, env, mode)),
+                ty: ty.map(|ty| canonicalize_ty_for_mode(db, ty, env, mode, sink)),
                 template_ty: *template_ty,
                 const_def: *const_def,
                 capture: match capture {
                     ConstCaptureEnv::Bound(subst) => ConstCaptureEnv::from_subst(
                         db,
-                        subst.map_values(|arg| canonicalize_ty_for_mode(db, arg, env, mode)),
+                        subst.map_values(|arg| canonicalize_ty_for_mode(db, arg, env, mode, sink)),
                     ),
                     ConstCaptureEnv::Empty | ConstCaptureEnv::Identity(_) => capture.clone(),
                 },
@@ -1274,18 +1609,18 @@ pub fn canonicalize_const_ty_for_mode<'db>(
     if !matches!(mode, ConstCanonMode::Stored)
         && let ConstTyData::Computation { description, .. } = canonicalized.data(db)
     {
-        let evaluated = canonicalized.evaluate(db, Some(description.ty()));
+        let evaluated = canonicalized.evaluate_into(db, sink, Some(description.ty()));
         if evaluated != canonicalized {
-            return canonicalize_const_ty_for_mode(db, evaluated, env, mode);
+            return canonicalize_const_ty_for_mode(db, evaluated, env, mode, sink);
         }
         if let ConstRepr::Term(term) = description.repr() {
-            return canonicalize_const_ty_for_mode(db, *term, env, mode);
+            return canonicalize_const_ty_for_mode(db, *term, env, mode, sink);
         }
     }
 
     match mode {
         ConstCanonMode::Stored => canonicalized,
-        ConstCanonMode::Identity => concretize_const_ty_if_ground(db, canonicalized, env)
+        ConstCanonMode::Identity => concretize_const_ty_if_ground(db, canonicalized, env, sink)
             .or_else(|| {
                 // A selected constant can reduce to an open parameter even
                 // when the whole expression is not ground. Reduce it before
@@ -1303,13 +1638,13 @@ pub fn canonicalize_const_ty_for_mode<'db>(
                     }
                     _ => return None,
                 };
-                let evaluated = canonicalized.evaluate(db, Some(ty));
+                let evaluated = canonicalized.evaluate_into(db, sink, Some(ty));
                 (evaluated != canonicalized && evaluated.ty(db).invalid_cause(db).is_none())
-                    .then(|| canonicalize_const_ty_for_mode(db, evaluated, env, mode))
+                    .then(|| canonicalize_const_ty_for_mode(db, evaluated, env, mode, sink))
             })
             .unwrap_or(canonicalized),
-        ConstCanonMode::Display => concretize_const_ty_if_ground(db, canonicalized, env)
-            .or_else(|| canonicalize_const_ty_for_display(db, canonicalized, env))
+        ConstCanonMode::Display => concretize_const_ty_if_ground(db, canonicalized, env, sink)
+            .or_else(|| canonicalize_const_ty_for_display(db, canonicalized, env, sink))
             .unwrap_or(canonicalized),
     }
 }
@@ -1319,48 +1654,50 @@ fn canonicalize_sem_const_for_mode<'db>(
     value: SemConstId<'db>,
     env: ConstCanonEnv<'db>,
     mode: ConstCanonMode,
+    sink: &mut EvidenceSink<'db>,
 ) -> SemConstId<'db> {
     if let &SemConstValue::Description(term) = value.value(db) {
-        let term = canonicalize_const_ty_for_mode(db, term, env, mode);
+        let term = canonicalize_const_ty_for_mode(db, term, env, mode, sink);
         return sem_const_from_ty(db, TyId::const_ty(db, term))
             .unwrap_or_else(|| SemConstId::new(db, SemConstValue::Description(term)));
     }
-    let canonicalize = |ty| canonicalize_ty_for_mode(db, ty, env, mode);
-    let children = |children: &[SemConstId<'db>]| {
+    let canonicalize =
+        |ty, sink: &mut EvidenceSink<'db>| canonicalize_ty_for_mode(db, ty, env, mode, sink);
+    let children = |children: &[SemConstId<'db>], sink: &mut EvidenceSink<'db>| {
         children
             .iter()
             .copied()
-            .map(|child| canonicalize_sem_const_for_mode(db, child, env, mode))
+            .map(|child| canonicalize_sem_const_for_mode(db, child, env, mode, sink))
             .collect::<Vec<_>>()
             .into_boxed_slice()
     };
     let value = match value.value(db) {
         SemConstValue::Unit => SemConstValue::Unit,
         SemConstValue::Scalar { ty, value } => SemConstValue::Scalar {
-            ty: canonicalize(*ty),
+            ty: canonicalize(*ty, sink),
             value: value.clone(),
         },
         SemConstValue::Description(..) => unreachable!(),
         SemConstValue::Tuple { ty, elems } => SemConstValue::Tuple {
-            ty: canonicalize(*ty),
-            elems: children(elems),
+            ty: canonicalize(*ty, sink),
+            elems: children(elems, sink),
         },
         SemConstValue::Struct { ty, fields } => SemConstValue::Struct {
-            ty: canonicalize(*ty),
-            fields: children(fields),
+            ty: canonicalize(*ty, sink),
+            fields: children(fields, sink),
         },
         SemConstValue::Array { ty, elems } => SemConstValue::Array {
-            ty: canonicalize(*ty),
-            elems: children(elems),
+            ty: canonicalize(*ty, sink),
+            elems: children(elems, sink),
         },
         SemConstValue::Enum {
             ty,
             variant,
             fields,
         } => SemConstValue::Enum {
-            ty: canonicalize(*ty),
+            ty: canonicalize(*ty, sink),
             variant: *variant,
-            fields: children(fields),
+            fields: children(fields, sink),
         },
     };
     SemConstId::new(db, value)
@@ -1371,6 +1708,7 @@ pub fn canonicalize_ty_for_mode<'db>(
     ty: TyId<'db>,
     env: ConstCanonEnv<'db>,
     mode: ConstCanonMode,
+    sink: &mut EvidenceSink<'db>,
 ) -> TyId<'db> {
     // A type is a DAG: `memo` canonicalizes each shared subtree once, where a
     // tree walk is exponential in the depth of a type like `(x, x)`.
@@ -1379,6 +1717,7 @@ pub fn canonicalize_ty_for_mode<'db>(
         ty: TyId<'db>,
         env: ConstCanonEnv<'db>,
         mode: ConstCanonMode,
+        sink: &mut EvidenceSink<'db>,
         finalize_self: bool,
         memo: &mut FxHashMap<(TyId<'db>, bool), TyId<'db>>,
     ) -> TyId<'db> {
@@ -1387,21 +1726,28 @@ pub fn canonicalize_ty_for_mode<'db>(
         }
         let mut canonical = match ty.data(db) {
             TyData::TyApp(abs, arg) => {
-                let abs = canonicalize_ty_impl(db, *abs, env, mode, false, memo);
-                let arg = canonicalize_ty_impl(db, *arg, env, mode, true, memo);
+                let abs = canonicalize_ty_impl(db, *abs, env, mode, sink, false, memo);
+                let arg = canonicalize_ty_impl(db, *arg, env, mode, sink, true, memo);
                 match mode {
                     ConstCanonMode::Stored => TyId::app_structural(db, abs, arg),
                     ConstCanonMode::Identity | ConstCanonMode::Display => TyId::app(db, abs, arg),
                 }
             }
-            TyData::ConstTy(const_ty) => {
-                TyId::const_ty(db, canonicalize_const_ty_for_mode(db, *const_ty, env, mode))
-            }
+            TyData::ConstTy(const_ty) => TyId::const_ty(
+                db,
+                canonicalize_const_ty_for_mode(db, *const_ty, env, mode, sink),
+            ),
             TyData::AssocTy(assoc) => {
                 let canonical = TyId::assoc_ty(
                     db,
-                    canonicalize_trait_inst_for_mode(db, assoc.trait_.as_predicate(db), env, mode)
-                        .trait_ref(db),
+                    canonicalize_trait_inst_for_mode(
+                        db,
+                        assoc.trait_.as_predicate(db),
+                        env,
+                        mode,
+                        sink,
+                    )
+                    .trait_ref(db),
                     assoc.name,
                 );
                 match assoc.mode {
@@ -1411,7 +1757,7 @@ pub fn canonicalize_ty_for_mode<'db>(
             }
             TyData::QualifiedTy(trait_inst) => TyId::qualified_ty(
                 db,
-                canonicalize_trait_inst_for_mode(db, *trait_inst, env, mode),
+                canonicalize_trait_inst_for_mode(db, *trait_inst, env, mode, sink),
             ),
             TyData::TyVar(_)
             | TyData::TyParam(_)
@@ -1435,6 +1781,7 @@ pub fn canonicalize_ty_for_mode<'db>(
         ty,
         env.without_assoc_evidence(),
         mode,
+        sink,
         true,
         &mut FxHashMap::default(),
     )
@@ -1445,13 +1792,14 @@ pub fn canonicalize_trait_inst_for_mode<'db>(
     trait_inst: TraitInstId<'db>,
     env: ConstCanonEnv<'db>,
     mode: ConstCanonMode,
+    sink: &mut EvidenceSink<'db>,
 ) -> TraitInstId<'db> {
     let trait_inst = env.apply_assoc_evidence(db, trait_inst);
     let env = env.without_assoc_evidence();
     let mut assoc_type_bindings: Vec<_> = trait_inst
         .assoc_type_bindings(db)
         .iter()
-        .map(|(name, &ty)| (*name, canonicalize_ty_for_mode(db, ty, env, mode)))
+        .map(|(name, &ty)| (*name, canonicalize_ty_for_mode(db, ty, env, mode, sink)))
         .collect();
     assoc_type_bindings.sort_by(|(lhs, _), (rhs, _)| lhs.canonical_cmp(db, rhs));
     TraitInstId::new(
@@ -1461,7 +1809,7 @@ pub fn canonicalize_trait_inst_for_mode<'db>(
             .args(db)
             .iter()
             .copied()
-            .map(|ty| canonicalize_ty_for_mode(db, ty, env, mode))
+            .map(|ty| canonicalize_ty_for_mode(db, ty, env, mode, sink))
             .collect::<Vec<_>>(),
         assoc_type_bindings.into_iter().collect::<IndexMap<_, _>>(),
         trait_inst.mode(db),
@@ -1511,12 +1859,13 @@ fn const_canon_env<'db>(
 pub(crate) fn normalize_const_tys_for_comparison<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> TyId<'db> {
     let TyData::ConstTy(const_ty) = ty.data(db) else {
         return ty;
     };
     let canonicalized = const_canon_env(db, *const_ty).map_or(ty, |env| {
-        canonicalize_ty_for_mode(db, ty, env, ConstCanonMode::Identity)
+        canonicalize_ty_for_mode(db, ty, env, ConstCanonMode::Identity, sink)
     });
     let TyData::ConstTy(const_ty) = canonicalized.data(db) else {
         return canonicalized;
@@ -1529,7 +1878,7 @@ pub(crate) fn normalize_const_tys_for_comparison<'db>(
                 ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_)
             ) =>
         {
-            evaluate_type_level_int_const_expr(db, *expr, *expected_ty)
+            evaluate_type_level_int_const_expr(db, *expr, *expected_ty, sink)
                 .map_or(canonicalized, |evaluated| TyId::const_ty(db, evaluated))
         }
         // A deferred body or a selected constant reduces as far as its
@@ -1539,12 +1888,12 @@ pub(crate) fn normalize_const_tys_for_comparison<'db>(
             ..
         }
         | ConstTyData::Abstract(_, expected_ty) => {
-            let normalized = const_ty.evaluate(db, Some(*expected_ty));
+            let normalized = const_ty.evaluate_into(db, sink, Some(*expected_ty));
             if normalized.ty(db).invalid_cause(db).is_none()
                 && !matches!(normalized.data(db), ConstTyData::UnEvaluated { .. })
             {
                 if let ConstTyData::Abstract(expr, expected_ty) = normalized.data(db) {
-                    evaluate_type_level_int_const_expr(db, *expr, *expected_ty).map_or_else(
+                    evaluate_type_level_int_const_expr(db, *expr, *expected_ty, sink).map_or_else(
                         || TyId::const_ty(db, normalized),
                         |evaluated| TyId::const_ty(db, evaluated),
                     )
@@ -1701,7 +2050,7 @@ pub(crate) fn validate_unevaluated_const_arg<'db>(
             expected: check_ty,
         };
         if let EvalOutcome::Failed(failure) =
-            eval_body_owner_const(db, owner, capture.generic_subst(db))
+            eval_body_owner_const(db, owner, capture.generic_subst(db)).outcome
         {
             return Err(ArgumentFailure::Forwarded(invalid_cause_from_eval_failure(
                 db, owner, failure,
@@ -1825,19 +2174,50 @@ fn eval_int_expr<'db>(
     expr: ExprId,
     expected: Option<TyId<'db>>,
     has_captures: &dyn Fn() -> bool,
+    unsafe_block_owner: Option<BodyOwner<'db>>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Result<BigInt, ConstIntError<'db>> {
     let Partial::Present(data) = expr.data(db, body) else {
         return Err(ConstIntError::NotIntExpr);
     };
     match data {
-        Expr::Block(stmts, _) => {
+        Expr::Block(stmts, kind) => {
+            if *kind == BlockKind::Unsafe && unsafe_block_owner.is_none() {
+                return Err(ConstIntError::NotIntExpr);
+            }
             let [stmt] = stmts.as_slice() else {
                 return Err(ConstIntError::NotIntExpr);
             };
             let Partial::Present(Stmt::Expr(inner)) = stmt.data(db, body) else {
                 return Err(ConstIntError::NotIntExpr);
             };
-            eval_int_expr(db, body, *inner, expected, has_captures)
+            let value = eval_int_expr(
+                db,
+                body,
+                *inner,
+                expected,
+                has_captures,
+                unsafe_block_owner,
+                evidence,
+            )?;
+            if *kind == BlockKind::Unsafe
+                && let Some(owner) = unsafe_block_owner
+            {
+                let author = owner.scope().ingot(db);
+                if !common::stdlib::is_embedded_builtin(author.base(db))
+                    && graph_unsafe_ingots(db, db.dependency_graph()).contains(&author)
+                {
+                    let mut used = EvidenceBuilder::default();
+                    used.push(Reliance {
+                        author,
+                        user: owner,
+                        site: TrustSite::Origin(SemOrigin::Expr(expr)),
+                        via: None,
+                    });
+                    evidence.union(db, used.finish(db));
+                }
+            }
+            Ok(value)
         }
         Expr::Lit(LitKind::Int(value)) => int_literal_value(db, expr, *value, expected, false),
         Expr::Un(inner, op) => {
@@ -1849,7 +2229,15 @@ fn eval_int_expr<'db>(
                 (UnOp::Minus, Expr::Lit(LitKind::Int(value))) => {
                     int_literal_value(db, expr, *value, expected, true)?
                 }
-                _ => eval_int_expr(db, body, *inner, expected, has_captures)?,
+                _ => eval_int_expr(
+                    db,
+                    body,
+                    *inner,
+                    expected,
+                    has_captures,
+                    unsafe_block_owner,
+                    evidence,
+                )?,
             };
             match op {
                 UnOp::Plus => Ok(value),
@@ -1872,8 +2260,24 @@ fn eval_int_expr<'db>(
                 return Err(ConstIntError::Overflow(expr));
             };
             let expected = expected.unwrap_or_else(|| TyId::u256(db));
-            let lhs = eval_int_expr(db, body, *lhs, Some(expected), has_captures)?;
-            let rhs = eval_int_expr(db, body, *rhs, Some(expected), has_captures)?;
+            let lhs = eval_int_expr(
+                db,
+                body,
+                *lhs,
+                Some(expected),
+                has_captures,
+                unsafe_block_owner,
+                evidence,
+            )?;
+            let rhs = eval_int_expr(
+                db,
+                body,
+                *rhs,
+                Some(expected),
+                has_captures,
+                unsafe_block_owner,
+                evidence,
+            )?;
             let op = BinaryOp::new(*op, body.scope().arithmetic_mode(db).into())
                 .ok_or(ConstIntError::NotIntExpr)?;
             let value = execute_source_int_binary(db, expected, op, lhs, rhs)
@@ -1902,16 +2306,22 @@ fn eval_int_expr<'db>(
                 PathRes::TraitConst(_, inst, name) => {
                     let solve_cx =
                         TraitSolveCx::new(db, body.scope()).with_assumptions(assumptions);
-                    const_ty_from_trait_const(db, solve_cx, inst, name)
+                    trait_const_selected(db, solve_cx, inst, name, evidence)
                         .ok_or(ConstIntError::NotIntExpr)?
                 }
-                PathRes::InherentConst(recv_ty, impl_, name) => {
-                    const_ty_from_inherent_const(db, impl_, recv_ty, name)
-                        .ok_or(ConstIntError::NotIntExpr)?
-                }
+                PathRes::InherentConst(recv_ty, impl_, name) => inherent_const_selected(
+                    db,
+                    body.scope(),
+                    assumptions,
+                    impl_,
+                    recv_ty,
+                    name,
+                    evidence,
+                )
+                .ok_or(ConstIntError::NotIntExpr)?,
                 _ => return Err(ConstIntError::NotIntExpr),
             };
-            let Some(value) = const_ty.evaluate(db, None).integer_value(db) else {
+            let Some(value) = const_ty.evaluate_into(db, evidence, None).integer_value(db) else {
                 return Err(ConstIntError::NotIntExpr);
             };
             wrap_int(db, expected.unwrap_or_else(|| TyId::u256(db)), value)
@@ -1955,11 +2365,15 @@ fn wrap_int<'db>(
     Ok(normalize_int_to_shape(value, bits, signed))
 }
 
+/// The integer value of the expression `expr`, if it has one. The evidence of
+/// what the evaluation ran is added to `evidence` whatever it ends in.
 pub(super) fn try_eval_const_int_expr<'db>(
     db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
     body: Body<'db>,
     expr: ExprId,
     expected_ty: TyId<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<BigInt> {
     eval_int_expr(
         db,
@@ -1967,19 +2381,57 @@ pub(super) fn try_eval_const_int_expr<'db>(
         expr,
         int_ty_shape(db, expected_ty).map(|_| expected_ty),
         &|| false,
+        Some(owner),
+        evidence,
     )
     .ok()
 }
 
-#[salsa::tracked(returns(copy), cycle_initial=evaluate_const_ty_cycle_initial)]
+/// A constant evaluated at the type level, with the evidence of the unsafe
+/// code its evaluation used. The evidence is a field beside the value and
+/// never part of the type: `[u8; 7]` is one type whatever computed the 7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
+pub struct EvaluatedConstTy<'db> {
+    pub value: ConstTyId<'db>,
+    pub(crate) origin: ArgumentFailureOrigin,
+    pub evidence: PackageEvidence<'db>,
+}
+
 pub(crate) fn evaluate_const_ty<'db>(
     db: &'db dyn HirAnalysisDb,
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
+) -> EvaluatedConstTy<'db> {
+    let evaluated = evaluate_const_ty_cached(db, const_ty, expected_ty);
+    evaluated.evidence.record_for_oracle(db);
+    evaluated
+}
+
+pub(crate) fn evaluate_const_ty_into<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
+    let evaluated = evaluate_const_ty(db, const_ty, expected_ty);
+    evidence.union(db, evaluated.evidence);
+    (evaluated.value, evaluated.origin)
+}
+
+#[salsa::tracked(returns(copy), cycle_initial=evaluate_const_ty_cycle_initial)]
+fn evaluate_const_ty_cached<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+    expected_ty: Option<TyId<'db>>,
+) -> EvaluatedConstTy<'db> {
     let mut origin = ArgumentFailureOrigin::Application;
-    let evaluated = evaluate_const_ty_impl(db, const_ty, expected_ty, &mut origin);
-    (evaluated, origin)
+    let mut evidence = EvidenceSink::for_query();
+    let value = evaluate_const_ty_impl(db, const_ty, expected_ty, &mut origin, &mut evidence);
+    EvaluatedConstTy {
+        value,
+        origin,
+        evidence: evidence.finish(db),
+    }
 }
 
 fn evaluate_const_ty_impl<'db>(
@@ -1987,9 +2439,10 @@ fn evaluate_const_ty_impl<'db>(
     const_ty: ConstTyId<'db>,
     expected_ty: Option<TyId<'db>>,
     origin: &mut ArgumentFailureOrigin,
+    evidence: &mut EvidenceSink<'db>,
 ) -> ConstTyId<'db> {
-    let evaluate = |value, expected, origin: &mut _| {
-        let (value, source) = evaluate_const_ty(db, value, expected);
+    let evaluate = |value, expected, origin: &mut _, evidence: &mut EvidenceSink<'db>| {
+        let (value, source) = evaluate_const_ty_into(db, value, expected, evidence);
         *origin = source;
         value
     };
@@ -2004,16 +2457,19 @@ fn evaluate_const_ty_impl<'db>(
         {
             return const_ty;
         }
-        return match force_const_description(
+        let forced = force_const_description(
             db,
             description,
             CtfeConfig::default(),
             SemOrigin::Body(source.owner(db)),
-        ) {
+        );
+        evidence.union(db, forced.evidence);
+        return match forced.outcome {
             EvalOutcome::Ready(value) => evaluate(
                 const_ty_from_sem_const(db, value.value()),
                 expected_ty,
                 origin,
+                evidence,
             ),
             EvalOutcome::Blocked(_) => const_ty,
             EvalOutcome::Failed(failure) => ConstTyId::invalid(
@@ -2030,12 +2486,16 @@ fn evaluate_const_ty_impl<'db>(
             ConstExpr::TraitConst(_) | ConstExpr::InherentConst(_)
         )
     {
-        match force_const_term_value(db, const_ty, CtfeConfig::default(), SemOrigin::Synthetic) {
+        let forced =
+            force_const_term_value(db, const_ty, CtfeConfig::default(), SemOrigin::Synthetic);
+        evidence.union(db, forced.evidence);
+        match forced.outcome {
             EvalOutcome::Ready(value) => {
                 return evaluate(
                     const_ty_from_sem_const(db, value.value()),
                     expected_ty,
                     origin,
+                    evidence,
                 );
             }
             EvalOutcome::Blocked(_) => {}
@@ -2052,9 +2512,17 @@ fn evaluate_const_ty_impl<'db>(
 
     if let ConstTyData::Abstract(expr, ty) = const_ty.data(db)
         && let ConstExpr::InherentConst(use_) = expr.data(db)
-        && let Some(resolved) = const_ty_from_inherent_const_use(db, *use_)
+        && let Some(resolved) = inherent_const_selected(
+            db,
+            use_.origin_scope(),
+            use_.assumptions(),
+            use_.impl_(),
+            use_.receiver_ty(),
+            use_.name(),
+            evidence,
+        )
     {
-        let evaluated = evaluate(resolved, expected_ty.or(Some(*ty)), origin);
+        let evaluated = evaluate(resolved, expected_ty.or(Some(*ty)), origin, evidence);
         if evaluated.ty(db).has_invalid(db) || !selected_const_requires_original_use(db, evaluated)
         {
             return evaluated;
@@ -2064,8 +2532,10 @@ fn evaluate_const_ty_impl<'db>(
     if let ConstTyData::Abstract(expr, ty) = const_ty.data(db)
         && let ConstExpr::TraitConst(assoc) = expr.data(db)
     {
-        if let Some(resolved) = const_ty_from_assoc_const_use(db, *assoc) {
-            let evaluated = evaluate(resolved, expected_ty.or(Some(*ty)), origin);
+        if let Some(resolved) =
+            trait_const_selected(db, assoc.solve_cx(db), assoc.inst(), assoc.name(), evidence)
+        {
+            let evaluated = evaluate(resolved, expected_ty.or(Some(*ty)), origin, evidence);
             if evaluated.ty(db).has_invalid(db) {
                 return evaluated;
             }
@@ -2161,16 +2631,16 @@ fn evaluate_const_ty_impl<'db>(
                             && let TyData::ConstTy(arg_const) = arg.data(db)
                         {
                             let expected = expected_ty.or(Some(arg_const.ty(db)));
-                            return evaluate(*arg_const, expected, origin);
+                            return evaluate(*arg_const, expected, origin, evidence);
                         }
-                        return evaluate(*const_ty, expected_ty, origin);
+                        return evaluate(*const_ty, expected_ty, origin, evidence);
                     }
                 }
                 PathRes::Const(const_def, ty) => {
                     if let Some(body) = const_def.body(db).to_opt() {
                         let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
                         let expected = expected_ty.or(Some(ty));
-                        return const_ty.evaluate(db, expected);
+                        return const_ty.evaluate_into(db, evidence, expected);
                     }
                 }
                 PathRes::TraitConst(recv_ty, inst, name) => {
@@ -2202,8 +2672,9 @@ fn evaluate_const_ty_impl<'db>(
                     };
 
                     let solve_cx = TraitSolveCx::new(db, use_scope).with_assumptions(assumptions);
-                    if let Some(const_ty) = const_ty_from_trait_const(db, solve_cx, inst, name) {
-                        let evaluated = evaluate(const_ty, expected_ty, origin);
+                    if let Some(const_ty) = trait_const_selected(db, solve_cx, inst, name, evidence)
+                    {
+                        let evaluated = evaluate(const_ty, expected_ty, origin, evidence);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
                         }
@@ -2232,8 +2703,16 @@ fn evaluate_const_ty_impl<'db>(
                         ConstTyId::new(db, ConstTyData::Abstract(expr, expected_ty))
                     };
 
-                    if let Some(const_ty) = const_ty_from_inherent_const(db, impl_, recv_ty, name) {
-                        let evaluated = evaluate(const_ty, expected_ty, origin);
+                    if let Some(const_ty) = inherent_const_selected(
+                        db,
+                        use_scope,
+                        assumptions,
+                        impl_,
+                        recv_ty,
+                        name,
+                        evidence,
+                    ) {
+                        let evaluated = evaluate(const_ty, expected_ty, origin, evidence);
                         if evaluated.ty(db).has_invalid(db) {
                             return evaluated;
                         }
@@ -2257,7 +2736,7 @@ fn evaluate_const_ty_impl<'db>(
                             Box::new([]),
                         ),
                     );
-                    return evaluate(const_ty, expected_ty, origin);
+                    return evaluate(const_ty, expected_ty, origin, evidence);
                 }
                 _ => {}
             }
@@ -2280,7 +2759,15 @@ fn evaluate_const_ty_impl<'db>(
         Expr::Block(..) | Expr::Un(..) | Expr::Bin(..) | Expr::Lit(LitKind::Int(..))
     ) {
         let expected_int_ty = expected_ty.filter(|ty| int_ty_shape(db, *ty).is_some());
-        match eval_int_expr(db, body, body.expr(db), expected_int_ty, &has_captures) {
+        match eval_int_expr(
+            db,
+            body,
+            body.expr(db),
+            expected_int_ty,
+            &has_captures,
+            None,
+            evidence,
+        ) {
             Ok(value) => {
                 if let Some(word) = bigint_to_u256_word(&value) {
                     let mut table = UnificationTable::new(db);
@@ -2334,7 +2821,9 @@ fn evaluate_const_ty_impl<'db>(
         EvidenceList::none(db),
     );
     let request = const_computation_for_instance(db, key, Vec::new());
-    let evaluated = match describe_const_computation(db, request, CtfeConfig::default()) {
+    let described = describe_const_computation(db, request, CtfeConfig::default());
+    evidence.union(db, described.evidence);
+    let evaluated = match described.outcome {
         EvalOutcome::Ready(description) => match description.repr() {
             ConstRepr::Value(value) => const_ty_from_sem_const(db, value.value()),
             ConstRepr::Term(_) => ConstTyId::new(
@@ -2566,6 +3055,18 @@ pub(crate) fn const_body_assumptions<'db>(
                 PredicateListId::new(db, vec![crate::semantic::trait_self_predicate(db, trait_)]);
             declared.merge(db, self_predicate).at_mode(db, None)
         }
+        // Checking one header constant must not eagerly evaluate its own
+        // predicate or its siblings with the generic parameters unbound.
+        // Members and ordinary bodies still use the checked constraints.
+        Some(item @ (ItemKind::Impl(_) | ItemKind::ImplTrait(_)))
+            if let ScopeId::Item(ItemKind::Body(body)) = scope
+                && let Some(owner) = GenericParamOwner::from_item_opt(item)
+                && super::ty_check::is_candidate_header_body(db, owner, body) =>
+        {
+            collect_candidate_constraints(db, owner)
+                .instantiate_identity()
+                .at_mode(db, None)
+        }
         item => item.and_then(GenericParamOwner::from_item_opt).map_or_else(
             || PredicateListId::empty_list(db),
             |owner| collect_constraints(db, owner).instantiate_identity(),
@@ -2625,8 +3126,12 @@ fn evaluate_const_ty_cycle_initial<'db>(
     _: salsa::Id,
     const_ty: ConstTyId<'db>,
     _expected_ty: Option<TyId<'db>>,
-) -> (ConstTyId<'db>, ArgumentFailureOrigin) {
-    (const_ty, ArgumentFailureOrigin::Application)
+) -> EvaluatedConstTy<'db> {
+    EvaluatedConstTy {
+        value: const_ty,
+        origin: ArgumentFailureOrigin::Application,
+        evidence: PackageEvidence::default(),
+    }
 }
 
 pub(crate) fn const_ty_from_assoc_const_use<'db>(
@@ -2775,6 +3280,7 @@ fn const_ty_or_abstract<'db>(
     abstract_expr: ConstExpr<'db>,
     evaluated: Option<ConstTyId<'db>>,
     expected_ty: TyId<'db>,
+    sink: &mut EvidenceSink<'db>,
 ) -> ConstTyId<'db> {
     let to_abstract = |expr: ConstExpr<'db>| {
         ConstTyId::new(
@@ -2785,7 +3291,7 @@ fn const_ty_or_abstract<'db>(
     let Some(evaluated) = evaluated else {
         return to_abstract(abstract_expr);
     };
-    let evaluated = evaluated.evaluate(db, Some(expected_ty));
+    let evaluated = evaluated.evaluate_into(db, sink, Some(expected_ty));
     if evaluated.ty(db).has_invalid(db) {
         return evaluated;
     }
@@ -2800,11 +3306,13 @@ pub(crate) fn const_ty_or_abstract_from_assoc_const_use<'db>(
     assoc: AssocConstUse<'db>,
     expected_ty: TyId<'db>,
 ) -> Option<ConstTyId<'db>> {
+    let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
     Some(const_ty_or_abstract(
         db,
         ConstExpr::TraitConst(assoc),
         const_ty_from_assoc_const_use(db, assoc),
         expected_ty,
+        &mut sink,
     ))
 }
 
@@ -2818,6 +3326,52 @@ pub(super) fn const_ty_from_trait_const<'db>(
         return None;
     };
     const_ty_from_resolved_trait_const(db, solve_cx, resolved, name)
+}
+
+/// `const_ty_from_trait_const`, adding to `evidence` the unsafe impls the
+/// selection relies on.
+fn trait_const_selected<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    inst: TraitInstId<'db>,
+    name: IdentId<'db>,
+    evidence: &mut EvidenceSink<'db>,
+) -> Option<ConstTyId<'db>> {
+    let selected = const_ty_from_trait_const(db, solve_cx, inst, name)?;
+    evidence.union(
+        db,
+        crate::analysis::semantic::const_selection_reliance(db, solve_cx, &[inst], selected),
+    );
+    Some(selected)
+}
+
+/// `const_ty_from_inherent_const`, adding to `evidence` the unsafe impls the
+/// selection relies on: those that prove the bounds of the inherent impl.
+fn inherent_const_selected<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    impl_: crate::hir_def::Impl<'db>,
+    receiver_ty: TyId<'db>,
+    name: IdentId<'db>,
+    evidence: &mut EvidenceSink<'db>,
+) -> Option<ConstTyId<'db>> {
+    let selected = const_ty_from_inherent_const(db, impl_, receiver_ty, name)?;
+    let (_, impl_args) = inherent_const_body_and_impl_args(db, impl_, receiver_ty, name)?;
+    let goals = collect_constraints(db, impl_.into())
+        .instantiate(db, &impl_args)
+        .list(db)
+        .to_vec();
+    evidence.union(
+        db,
+        crate::analysis::semantic::const_selection_reliance(
+            db,
+            TraitSolveCx::new(db, scope).with_assumptions(assumptions),
+            &goals,
+            selected,
+        ),
+    );
+    Some(selected)
 }
 
 pub(crate) fn const_ty_from_resolved_trait_const<'db>(
@@ -2967,11 +3521,13 @@ pub(crate) fn const_ty_or_abstract_from_inherent_const_use<'db>(
     use_: super::assoc_const::InherentConstUse<'db>,
     expected_ty: TyId<'db>,
 ) -> Option<ConstTyId<'db>> {
+    let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
     Some(const_ty_or_abstract(
         db,
         ConstExpr::InherentConst(use_),
         const_ty_from_inherent_const_use(db, use_),
         expected_ty,
+        &mut sink,
     ))
 }
 
@@ -3101,8 +3657,13 @@ impl<'db> ConstTyId<'db> {
         if matches!(mode, TypePrintMode::Concrete)
             && let Some(env) = const_canon_env(db, self)
         {
-            let concretized =
-                canonicalize_const_ty_for_mode(db, self, env, ConstCanonMode::Display);
+            let concretized = canonicalize_const_ty_for_mode(
+                db,
+                self,
+                env,
+                ConstCanonMode::Display,
+                &mut EvidenceSink::escape(Escape::PrintOnly),
+            );
             if concretized != self {
                 return concretized.pretty_print_with_mode(db, TypePrintMode::Symbolic);
             }
@@ -3156,7 +3717,8 @@ impl<'db> ConstTyId<'db> {
                     return rendered;
                 }
 
-                let fallback = self.evaluate(db, *ty);
+                let fallback =
+                    self.evaluate_into(db, &mut EvidenceSink::escape(Escape::PrintOnly), *ty);
                 if fallback != self {
                     return fallback.pretty_print(db);
                 }
@@ -3170,8 +3732,24 @@ impl<'db> ConstTyId<'db> {
         self.pretty_print_with_mode(db, TypePrintMode::Concrete)
     }
 
-    pub fn evaluate(self, db: &'db dyn HirAnalysisDb, expected_ty: Option<TyId<'db>>) -> Self {
-        evaluate_const_ty(db, self, expected_ty).0
+    pub fn evaluate_with_evidence(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+    ) -> EvaluatedConstTy<'db> {
+        evaluate_const_ty(db, self, expected_ty)
+    }
+
+    /// `evaluate`, adding the evidence of the evaluation to `evidence`.
+    pub(crate) fn evaluate_into(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        evidence: &mut EvidenceSink<'db>,
+        expected_ty: Option<TyId<'db>>,
+    ) -> Self {
+        let evaluated = evaluate_const_ty(db, self, expected_ty);
+        evidence.union(db, evaluated.evidence);
+        evaluated.value
     }
 
     pub(super) fn from_body(
@@ -3180,13 +3758,23 @@ impl<'db> ConstTyId<'db> {
         ty: Option<TyId<'db>>,
         const_def: Option<Const<'db>>,
     ) -> Self {
+        Self::from_body_with_policy(db, body, ty, const_def, UnevaluatedConstPolicy::Evaluate)
+    }
+
+    pub(super) fn from_body_with_policy(
+        db: &'db dyn HirAnalysisDb,
+        body: Body<'db>,
+        ty: Option<TyId<'db>>,
+        const_def: Option<Const<'db>>,
+        policy: UnevaluatedConstPolicy,
+    ) -> Self {
         let data = ConstTyData::UnEvaluated {
             body,
             ty,
             template_ty: ty,
             const_def,
             capture: ConstCaptureEnv::identity_for_body(db, body),
-            policy: UnevaluatedConstPolicy::Evaluate,
+            policy,
         };
         Self::new(db, data)
     }
@@ -3652,6 +4240,22 @@ pub enum ConstTyData<'db> {
     },
 }
 
+/// The unsafe code used by judging the constant `const_ty` where it is written:
+/// by evaluating it as far as its parameters allow, and by the largest
+/// parameter-free parts of it and of the result. Whatever an evaluation ends in,
+/// its evidence counts.
+pub(crate) fn constant_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_ty: ConstTyId<'db>,
+) -> PackageEvidence<'db> {
+    let evaluated = const_ty.evaluate_with_evidence(db, Some(const_ty.ty(db)));
+    let mut used = EvidenceSink::for_query();
+    used.union(db, evaluated.evidence);
+    used.union(db, closed_parts_evidence(db, const_ty));
+    used.union(db, closed_parts_evidence(db, evaluated.value));
+    used.finish(db)
+}
+
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
@@ -3891,6 +4495,7 @@ mod tests {
             raw,
             ConstCanonEnv::new(func.scope(), PredicateListId::empty_list(&db), None),
             ConstCanonMode::Stored,
+            &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
         );
         assert_eq!(stored, raw);
     }
@@ -3992,5 +4597,33 @@ mod tests {
         };
         assert_eq!(bound.values(), &[n]);
         assert!(capture.bind_identity_with(&db, &foreign_subst).is_none());
+    }
+
+    #[test]
+    fn shared_bound_capture_expands_each_application_once() {
+        let mut db = HirAnalysisTestDb::default();
+        let file = db.new_stand_alone("capture.fe".into(), "fn f<T>() {}");
+        let (module, _) = db.top_mod(file);
+        let func = find_func(&db, module, "f");
+        let schema = param_schema(&db, func.into(), ParamBasis::Full);
+        let domain = ParamDomainId::full(&db, schema);
+        let slot = domain.slots(&db).next().unwrap();
+        for (mut ty, ground) in [
+            (TyId::bool(&db), true),
+            (schema.formal_at(&db, slot).unwrap(), false),
+        ] {
+            for depth in 1..=8 {
+                ty = TyId::tuple_with_elems(&db, &[ty, ty]);
+                let subst = CompleteSubst::for_owner(&db, func.into(), vec![ty]).unwrap();
+                let capture = ConstCaptureEnv::Bound(subst);
+                let mut closed = ClosedParts::new(&db);
+                capture.visit_with(&mut closed);
+                // Each tuple adds two applications around the same tuple
+                // constructor and ultimately the same leaf.
+                assert_eq!(closed.seen.len(), 2 * depth + 2);
+                assert_eq!(closed.visits, 4 * depth + 1);
+                assert_eq!(ty_is_fully_ground(&db, ty), ground);
+            }
+        }
     }
 }

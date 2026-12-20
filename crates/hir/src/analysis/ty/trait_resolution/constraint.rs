@@ -324,12 +324,10 @@ fn decl_constraint_pairs_cycle_initial<'db>(
     Vec::new()
 }
 
-fn collect_decl_constraint_pairs_impl<'db>(
+fn written_bounds<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
-    initial: &[(TraitInstId<'db>, PredicateSource<'db>)],
-    const_bodies: ConstBodyLowering,
-) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
+) -> Vec<Deferred<'db>> {
     let mut deferred: Vec<Deferred<'db>> = Vec::new();
     let owner_scope = owner.scope();
 
@@ -397,6 +395,17 @@ fn collect_decl_constraint_pairs_impl<'db>(
             }
         }
     }
+
+    deferred
+}
+
+fn collect_decl_constraint_pairs_impl<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    initial: &[(TraitInstId<'db>, PredicateSource<'db>)],
+    const_bodies: ConstBodyLowering,
+) -> Vec<(TraitInstId<'db>, PredicateSource<'db>)> {
+    let mut deferred = written_bounds(db, owner);
 
     let mut all_predicates: IndexMap<TraitInstId<'db>, PredicateSource<'db>> =
         initial.iter().copied().collect();
@@ -558,12 +567,36 @@ fn enclosing_trait_inst<'db>(
     None
 }
 
-fn try_resolve_type_bound<'db>(
+/// Record each written application before equal predicates coalesce.
+/// Candidate discovery used non-recording deferred lowering. Now that the
+/// header fits, retain the requirements of the defaults it actually used.
+pub(crate) fn record_candidate_trait_refs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    assumptions: PredicateListId<'db>,
+    cx: &LoweringContext<'db>,
+) {
+    let read = |subject, tr| {
+        let _ = lower_trait_ref_with_minter(db, subject, tr, owner.scope(), assumptions, None, cx);
+    };
+    if let GenericParamOwner::ImplTrait(implementation) = owner
+        && let Ok((subject, tr, _)) = implementation.trait_ref_subject(db, true)
+    {
+        read(subject, tr);
+    }
+    for bound in written_bounds(db, owner) {
+        if let Some(subject) = bound_subject(db, &bound, assumptions, ConstBodyLowering::Deferred) {
+            read(subject, bound.trait_ref);
+        }
+    }
+}
+
+fn bound_subject<'db>(
     db: &'db dyn HirAnalysisDb,
     deferred: &Deferred<'db>,
     assumptions: PredicateListId<'db>,
     const_bodies: ConstBodyLowering,
-) -> Option<TraitInstId<'db>> {
+) -> Option<TyId<'db>> {
     let ty = match deferred.bound_ty {
         Either::Left(hir_ty) => {
             let ty = match const_bodies {
@@ -580,6 +613,17 @@ fn try_resolve_type_bound<'db>(
         }
         Either::Right(ty) => ty,
     };
+
+    Some(ty)
+}
+
+fn try_resolve_type_bound<'db>(
+    db: &'db dyn HirAnalysisDb,
+    deferred: &Deferred<'db>,
+    assumptions: PredicateListId<'db>,
+    const_bodies: ConstBodyLowering,
+) -> Option<TraitInstId<'db>> {
+    let ty = bound_subject(db, deferred, assumptions, const_bodies)?;
 
     match const_bodies {
         ConstBodyLowering::Eager => lower_trait_ref(

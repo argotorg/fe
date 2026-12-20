@@ -1,0 +1,6 @@
+// The omitted argument takes the default `BadAlias`, which holds only when `u_impl`
+// wrote an unsafe impl. Expected: refused without the permission.
+pub fn f() -> u256 {
+    let h: mid::Holder = mid::Holder { x: 7 }
+    h.x
+}

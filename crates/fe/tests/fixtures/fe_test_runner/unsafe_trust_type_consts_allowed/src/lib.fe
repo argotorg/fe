@@ -1,0 +1,12 @@
+// The same constants with `dep` trusted: nothing is refused.
+pub struct Fixed { pub data: [u8; dep::peek_field()] }
+pub type Alias = [u8; dep::peek_alias()]
+pub struct Buf<const N: usize> {}
+pub struct Default<const N: usize = dep::peek_default_arg()> {}
+
+#[test]
+fn types_and_arguments() {
+    let _local: [u8; dep::peek_local()] = [0; dep::peek_local()]
+    let _arg: Buf<{ dep::peek_arg() }> = Buf {}
+    assert!(true)
+}

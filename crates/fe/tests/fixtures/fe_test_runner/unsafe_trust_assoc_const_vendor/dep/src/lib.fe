@@ -1,0 +1,11 @@
+unsafe const fn raw() -> i8 { -3 }
+pub const fn peek_inherent() -> i8 { unsafe { raw() } }
+pub const fn peek_overridden() -> i8 { unsafe { raw() } }
+pub const fn peek_default() -> i8 { unsafe { raw() } }
+pub const fn peek_param() -> i8 { unsafe { raw() } }
+unsafe const fn raw_len() -> usize { 4 }
+pub const fn peek_field() -> usize { unsafe { raw_len() } }
+pub const fn peek_alias() -> usize { unsafe { raw_len() } }
+pub const fn peek_local() -> usize { unsafe { raw_len() } }
+pub const fn peek_arg() -> usize { unsafe { raw_len() } }
+pub const fn peek_default_arg() -> usize { unsafe { raw_len() } }

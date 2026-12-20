@@ -7,10 +7,10 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         semantic::{
-            EvalOutcome, FieldIndex, LayoutBackingPlace, LayoutBackingProjection, PlaceProvenance,
-            SBlockId, SConst, SExpr, SLocal, SLocalId, SOperand, SPlace, SStmtId, SStmtKind,
-            STerminatorKind, SemConstValue, SemOrigin, SemanticBody, SemanticInstance,
-            SemanticLocalRole, ValueProvenance, VariantIndex,
+            Escape, EvalOutcome, EvidenceSink, FieldIndex, LayoutBackingPlace,
+            LayoutBackingProjection, PlaceProvenance, SBlockId, SConst, SExpr, SLocal, SLocalId,
+            SOperand, SPlace, SStmtId, SStmtKind, STerminatorKind, SemConstValue, SemOrigin,
+            SemanticBody, SemanticInstance, SemanticLocalRole, ValueProvenance, VariantIndex,
             capability::array::ArrayLength,
             capability::semantics::contains_capability,
             eval_const_ref,
@@ -1232,7 +1232,7 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
         let value = match constant {
             SConst::Value(value) => value.value(),
             SConst::Description(value) | SConst::Evidence(value) | SConst::Invalid(value) => value,
-            SConst::Ref(reference) => match eval_const_ref(self.db, reference) {
+            SConst::Ref(reference) => match eval_const_ref(self.db, reference).outcome {
                 EvalOutcome::Ready(value) => value,
                 EvalOutcome::Blocked(_) | EvalOutcome::Failed(_) => {
                     return Err(NormalizeError::UnresolvedCapabilityConst(ty));
@@ -2663,8 +2663,15 @@ impl<'db> StructuralRepackCollector<'db> {
             let target_elem = target.decompose_ty_app(db).1.first().copied();
             // Verifier-approved repacks must use the same length identity as
             // capability shapes and their subsequent value transfers.
-            let [source_len, target_len] =
-                [source, target].map(|ty| ArrayLength::from_ty(db, ty.generic_args(db)[1]));
+            let [source_len, target_len] = [source, target].map(|ty| {
+                // Array lengths in body types are judged by the body's
+                // lowering and requirement evidence.
+                ArrayLength::from_ty(
+                    db,
+                    ty.generic_args(db)[1],
+                    &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+                )
+            });
             if source_len.is_none() || source_len != target_len {
                 false
             } else if source_len == Some(ArrayLength::Known(0)) {

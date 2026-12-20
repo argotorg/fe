@@ -1,0 +1,2 @@
+const A: usize = B
+const B: usize = A + l::through()

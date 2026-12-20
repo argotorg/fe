@@ -6,9 +6,19 @@ use std::{fs, path::Path};
 
 use common::{
     InputDb,
+    diagnostics::{DiagnosticPass, GlobalErrorCode},
     stdlib::{BuiltinLibrary, HasBuiltinCore, HasBuiltinStd, is_authorized_builtin_library},
 };
 use fe_driver::{DriverDataBase, init_ingot, init_workspace};
+use hir::{
+    analysis::semantic::{
+        EvaluationTrust, GenericSubst, IncompleteCharge, SemanticDiagnosticSpan,
+        eval_body_owner_const,
+    },
+    analysis::ty::ty_check::BodyOwner,
+    hir_def::{HirIngot, ItemKind},
+};
+use rustc_hash::FxHashSet;
 use tempfile::TempDir;
 use url::Url;
 
@@ -454,4 +464,323 @@ fn dependency_workspace_implicit_std_matches_between_cold_and_warm_db() {
         warm_dep_std,
         BuiltinLibrary::Std
     ));
+}
+
+/// Package name of a trust root ingot.
+fn ingot_name(db: &DriverDataBase, ingot: common::ingot::Ingot<'_>) -> String {
+    ingot
+        .base(db)
+        .path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn denials_are_per_root_and_do_not_depend_on_the_order_of_the_roots() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write(
+        &root.join("l/fe.toml"),
+        "[ingot]\nname = \"l\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root.join("l/src/lib.fe"),
+        "pub unsafe const fn raw() -> usize { 7 }\n\
+         pub const fn through() -> usize { unsafe { raw() } }\n\
+         pub const NAMED: usize = through()\n",
+    );
+    // `a` has the permission for `l`; `b` and `c` do not.
+    for (name, allow) in [("a", true), ("b", false), ("c", false)] {
+        let allow = if allow { ", allow_unsafe = true" } else { "" };
+        write(
+            &root.join(name).join("fe.toml"),
+            &format!(
+                "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\nl = {{ path = \"../l\"{allow} }}\n"
+            ),
+        );
+        write(&root.join(name).join("src/lib.fe"), "pub fn f() {}\n");
+    }
+
+    let mut db = new_db();
+    let url = |name: &str| Url::from_directory_path(root.join(name)).unwrap();
+    for name in ["a", "b", "c"] {
+        assert!(!init_ingot(&mut db, &url(name)), "{name}: diagnostics");
+    }
+    let ingot = |name: &str| {
+        db.workspace()
+            .containing_ingot(&db, url(name))
+            .unwrap_or_else(|| panic!("no ingot {name}"))
+    };
+
+    // The unsafe code that evaluating `l::NAMED` uses.
+    let leaf = ingot("l");
+    let named = leaf
+        .all_modules(&db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_items(&db).iter().copied())
+        .find_map(|item| match item {
+            ItemKind::Const(const_) => Some(const_),
+            _ => None,
+        })
+        .expect("the leaf declares a constant");
+    let evaluated = eval_body_owner_const(&db, BodyOwner::Const(named), GenericSubst::none(&db));
+    assert!(
+        !evaluated.evidence.is_empty(),
+        "evaluation used unsafe code"
+    );
+    let requesting = SemanticDiagnosticSpan::Item(ItemKind::Const(named));
+    let top_mod = leaf.all_modules(&db)[0];
+
+    for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "a", "c"]] {
+        let roots: Vec<_> = order.iter().map(|name| ingot(name)).collect();
+        let trust = EvaluationTrust::for_roots(&db, top_mod, &roots);
+        let mut seen = FxHashSet::default();
+        let mut incomplete = FxHashSet::default();
+        let judgment = trust.judge_evidence(
+            &db,
+            evaluated.evidence,
+            requesting.clone(),
+            &mut seen,
+            &mut incomplete,
+        );
+        assert!(judgment.incomplete.is_empty());
+        let names: Vec<_> = judgment
+            .denied
+            .iter()
+            .map(|used| ingot_name(&db, used.root))
+            .collect();
+        let expected: Vec<_> = order.iter().filter(|name| **name != "a").collect();
+        assert_eq!(
+            names,
+            expected
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+            "denials for the roots {order:?}"
+        );
+        // The same request, judged again, is reported by nobody.
+        assert!(
+            trust
+                .judge_evidence(
+                    &db,
+                    evaluated.evidence,
+                    requesting.clone(),
+                    &mut seen,
+                    &mut incomplete,
+                )
+                .is_empty(),
+            "a request already reported is not reported again"
+        );
+    }
+}
+
+fn eval_incomplete<'db>(
+    db: &'db DriverDataBase,
+    root: &Path,
+) -> (
+    common::ingot::Ingot<'db>,
+    hir::hir_def::Const<'db>,
+    hir::analysis::semantic::Evaluated<'db, hir::analysis::semantic::SemConstId<'db>>,
+) {
+    let leaf = db
+        .workspace()
+        .containing_ingot(db, Url::from_directory_path(root.join("l")).unwrap())
+        .unwrap();
+    let named = leaf
+        .all_modules(db)
+        .iter()
+        .flat_map(|top_mod| top_mod.all_items(db).iter().copied())
+        .find_map(|item| match item {
+            ItemKind::Const(const_) => Some(const_),
+            _ => None,
+        })
+        .expect("the leaf declares INCOMPLETE");
+    let evaluated = eval_body_owner_const(db, BodyOwner::Const(named), GenericSubst::none(db));
+    assert!(
+        matches!(
+            evaluated.outcome,
+            hir::analysis::semantic::EvalOutcome::Ready(_)
+        ),
+        "INCOMPLETE should finish evaluating: {:?}",
+        evaluated.outcome
+    );
+    assert!(
+        evaluated.evidence.incomplete_charge(db),
+        "computed recursive PtrNode should mark incomplete_charge"
+    );
+    assert!(
+        evaluated.evidence.entries(db).is_empty(),
+        "incomplete test expects no concrete unsafe entries"
+    );
+    (leaf, named, evaluated)
+}
+
+#[test]
+fn incomplete_charge_is_reported_per_untrusted_root() {
+    let setup = |roots: &[(&str, bool)]| {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        write(
+            &root.join("l/fe.toml"),
+            "[ingot]\nname = \"l\"\nversion = \"0.1.0\"\n",
+        );
+        write(
+            &root.join("l/src/lib.fe"),
+            "pub unsafe const fn raw() -> usize { 7 }\n\
+             pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n\
+             pub const fn touch<T>() -> usize { 1 }\n\
+             pub const INCOMPLETE: usize = touch<PtrNode<0>>()\n",
+        );
+        for &(name, allow) in roots {
+            let allow = if allow { ", allow_unsafe = true" } else { "" };
+            write(
+                &root.join(name).join("fe.toml"),
+                &format!(
+                    "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\nl = {{ path = \"../l\"{allow} }}\n"
+                ),
+            );
+            write(&root.join(name).join("src/lib.fe"), "pub fn f() {}\n");
+        }
+        let mut db = new_db();
+        let url = |name: &str| Url::from_directory_path(root.join(name)).unwrap();
+        for &(name, _) in roots {
+            assert!(!init_ingot(&mut db, &url(name)), "{name}: diagnostics");
+        }
+        (temp, db)
+    };
+
+    // A root whose reachable dependencies are all allowed suppresses the work
+    // limit even when untrusted siblings exist in the same database, while
+    // untrusted roots report 16-0019 in root order with the limit reason.
+    let (temp, db) = setup(&[("a", true), ("b", false), ("c", false)]);
+    let (leaf, named, evaluated) = eval_incomplete(&db, temp.path());
+    let ingot = |name: &str| {
+        db.workspace()
+            .containing_ingot(
+                &db,
+                Url::from_directory_path(temp.path().join(name)).unwrap(),
+            )
+            .unwrap()
+    };
+    let requesting = SemanticDiagnosticSpan::Item(ItemKind::Const(named));
+    let top_mod = leaf.all_modules(&db)[0];
+    for order in [["a", "b", "c"], ["c", "b", "a"], ["b", "a", "c"]] {
+        let roots: Vec<_> = order.iter().map(|name| ingot(name)).collect();
+        let trust = EvaluationTrust::for_roots(&db, top_mod, &roots);
+        let mut seen = FxHashSet::default();
+        let mut incomplete = FxHashSet::default();
+        let judgment = trust.judge_evidence(
+            &db,
+            evaluated.evidence,
+            requesting.clone(),
+            &mut seen,
+            &mut incomplete,
+        );
+        assert!(judgment.denied.is_empty());
+        assert!(!judgment.is_empty());
+        let expected: Vec<_> = order
+            .iter()
+            .filter(|name| **name != "a")
+            .map(|name| name.to_string())
+            .collect();
+        let names: Vec<_> = judgment
+            .incomplete
+            .iter()
+            .map(|limit| {
+                assert_eq!(limit.reason, IncompleteCharge::RECURSIVE_TYPE_LIMIT);
+                ingot_name(&db, limit.root)
+            })
+            .collect();
+        assert_eq!(names, expected, "incomplete limits for the roots {order:?}");
+        let diagnostics = judgment.into_diagnostics();
+        assert_eq!(diagnostics.len(), 2);
+        for diag in diagnostics {
+            let complete = diag.to_complete(&db);
+            assert_eq!(
+                complete.error_code,
+                GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 19)
+            );
+            assert_eq!(
+                complete.message,
+                "recursive type permission check exceeded its work limit"
+            );
+        }
+        assert!(
+            trust
+                .judge_evidence(
+                    &db,
+                    evaluated.evidence,
+                    requesting.clone(),
+                    &mut seen,
+                    &mut incomplete,
+                )
+                .is_empty(),
+            "a repeated incomplete request is not reported again"
+        );
+    }
+}
+
+#[test]
+fn reliance_recursive_adt_cutoff_emits_incomplete_trust_check() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write(
+        &root.join("dep/fe.toml"),
+        "[ingot]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root.join("dep/src/lib.fe"),
+        "pub unsafe trait Marker {}\n\
+         pub struct Tag {}\n\
+         unsafe impl Marker for Tag {}\n\
+         pub struct PtrNode<const N: usize> { pub next: *PtrNode<{ N + 1 }> }\n",
+    );
+    write(
+        &root.join("denied/fe.toml"),
+        "[ingot]\nname = \"denied\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write(
+        &root.join("denied/src/lib.fe"),
+        "fn touch<T>() {}\n\
+         pub fn use_recursive() { touch<dep::PtrNode<0>>() }\n",
+    );
+    write(
+        &root.join("allowed/fe.toml"),
+        "[ingot]\nname = \"allowed\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep = { path = \"../dep\", allow_unsafe = true }\n",
+    );
+    write(
+        &root.join("allowed/src/lib.fe"),
+        "fn touch<T>() {}\n\
+         pub fn use_recursive() { touch<dep::PtrNode<0>>() }\n",
+    );
+
+    let mut db = new_db();
+    let denied_url = Url::from_directory_path(root.join("denied")).unwrap();
+    let allowed_url = Url::from_directory_path(root.join("allowed")).unwrap();
+    assert!(!init_ingot(&mut db, &denied_url));
+    assert!(!init_ingot(&mut db, &allowed_url));
+
+    let denied_ingot = db
+        .workspace()
+        .containing_ingot(&db, denied_url)
+        .expect("denied ingot");
+    let denied_diags = db.mir_diagnostics_for_ingot(denied_ingot);
+    assert!(
+        denied_diags.iter().any(|diag| {
+            diag.error_code == GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 19)
+                && diag.message == "recursive type permission check exceeded its work limit"
+        }),
+        "expected IncompleteTrustCheck (16-0019) when collect_concrete_adts truncates in instance_impl_reliance, got: {denied_diags:?}"
+    );
+
+    let allowed_ingot = db
+        .workspace()
+        .containing_ingot(&db, allowed_url)
+        .expect("allowed ingot");
+    let allowed_diags = db.mir_diagnostics_for_ingot(allowed_ingot);
+    assert!(
+        allowed_diags.is_empty(),
+        "root covering all reachable unsafe packages should not report 16-0019, got: {allowed_diags:?}"
+    );
 }

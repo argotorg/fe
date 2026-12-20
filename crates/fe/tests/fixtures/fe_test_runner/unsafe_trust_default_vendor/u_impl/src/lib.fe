@@ -1,0 +1,2 @@
+pub struct Sup {}
+unsafe impl t::PodE for Sup {}

@@ -1,0 +1,6 @@
+[ingot]
+name = "grant_a"
+version = "0.1.0"
+
+[dependencies]
+l = { path = "../../unsafe_trust_evidence_vendor/l", allow_unsafe = true }

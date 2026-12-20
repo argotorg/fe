@@ -1,0 +1,11 @@
+pub trait Bound<const N: usize> {}
+pub struct T {}
+impl Bound<4> for T {}
+pub trait HasN { const N: usize }
+pub const fn pk<X: HasN>() -> usize { X::N }
+pub trait Tr: HasN { type A: Bound<{ pk<Self>() }> }
+pub struct S {}
+impl HasN for S { const N: usize = u::peek() }
+impl Tr for S { type A = T }
+const fn need<X: Tr>() -> usize { 4 }
+pub const fn g() -> usize { need<S>() }

@@ -30,6 +30,7 @@ use crate::analysis::{
     name_resolution::QueryDirective,
     ty::{
         adt_def::AdtRef,
+        assoc_const::{ConstLookup, ConstLookupKind},
         binder::Binder,
         canonical::Canonicalized,
         const_ty::{ConstBodyLowering, LoweringContext},
@@ -45,8 +46,9 @@ use crate::analysis::{
         },
         trait_lower::{
             TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
-            lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty, lower_trait_ref,
-            lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
+            lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty,
+            lower_trait_ref_impl_with_minter, lower_trait_ref_with_defaults,
+            lower_trait_ref_with_minter,
         },
         trait_resolution::{
             GoalSatisfiability, PredicateListId, TraitSolveCx,
@@ -1876,7 +1878,17 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             ));
         }
         let trait_inst_result = match lowering_cx.const_bodies() {
-            ConstBodyLowering::Eager => lower_trait_ref(db, ty, trait_, scope, assumptions, None),
+            ConstBodyLowering::Eager => {
+                let (result, defaults, projections) =
+                    lower_trait_ref_with_defaults(db, ty, trait_, scope, assumptions, None);
+                for &(goal, name) in projections {
+                    lowering_cx.record_projection_goal(goal, name);
+                }
+                for &record in defaults {
+                    lowering_cx.record_const_with_evidence(record);
+                }
+                result.clone()
+            }
             ConstBodyLowering::Deferred => {
                 lower_trait_ref_with_minter(db, ty, trait_, scope, assumptions, None, lowering_cx)
             }
@@ -2121,7 +2133,9 @@ fn resolve_type_member<'db>(
         // Inherent impl consts take precedence over trait impl consts.
         // Conflicting inherent impls are rejected at their definition,
         // so resolve to the first applicable impl here.
-        if let Some(impl_) = select_inherent_const_candidate(db, ty, ident, scope, assumptions) {
+        if let Some(impl_) =
+            select_inherent_const_candidate(db, ty, ident, scope, assumptions, lowering_cx)
+        {
             *decided_by_value = true;
             reject_generic_args(db, path)?;
             return Ok(PathRes::InherentConst(ty, impl_, ident));
@@ -2129,7 +2143,7 @@ fn resolve_type_member<'db>(
 
         // Probe impls across both the call-site scope and the receiver type's ingot so
         // `OtherIngotType::CONST` and `ExternalType::LOCAL_TRAIT_CONST` both resolve.
-        match select_assoc_const_candidate(db, ty, ident, scope, assumptions) {
+        match select_assoc_const_candidate(db, ty, ident, scope, assumptions, lowering_cx) {
             AssocConstSelection::Found(inst) => {
                 *decided_by_value = true;
                 reject_generic_args(db, path)?;
@@ -2501,11 +2515,18 @@ fn select_inherent_const_candidate<'db>(
     name: IdentId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
 ) -> Option<Impl<'db>> {
     let TyData::TyBase(receiver_base) = receiver_ty.base_ty(db).data(db) else {
         return None;
     };
     let scope_ingot = scope.ingot(db);
+    lowering_cx.record_const_lookup(ConstLookup {
+        kind: ConstLookupKind::Inherent,
+        receiver: receiver_ty,
+        name,
+        origin: scope_ingot,
+    });
     let candidates = inherent_const_candidates(db, receiver_ty, name, scope_ingot);
     if candidates.is_empty() {
         return None;
@@ -2683,6 +2704,7 @@ fn select_assoc_const_candidate<'db>(
     name: IdentId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
 ) -> AssocConstSelection<'db> {
     // Qualified type: `<A as T>::C` must resolve against the explicit trait instance.
     if let TyData::QualifiedTy(trait_inst) = receiver_ty.data(db) {
@@ -2778,6 +2800,12 @@ fn select_assoc_const_candidate<'db>(
 
     let receiver = Canonicalized::new(db, receiver_ty);
     let scope_ingot = scope.ingot(db);
+    lowering_cx.record_const_lookup(ConstLookup {
+        kind: ConstLookupKind::Trait,
+        receiver: receiver_ty,
+        name,
+        origin: scope_ingot,
+    });
     let search_ingots = [
         Some(scope_ingot),
         receiver_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
@@ -3332,14 +3360,16 @@ fn resolve_name_res_reporting<'db>(
                         let mut explicit_index = 0;
                         for (arg_idx, arg) in path.generic_args(db).data(db).iter().enumerate() {
                             let mut walk = WrittenPathWalk::new(true);
-                            if let Some((nth, result)) = trait_arg_path_error(
-                                db,
-                                arg,
-                                scope,
-                                assumptions,
-                                lowering_cx,
-                                &mut walk,
-                            ) {
+                            if let Some((nth, result)) = lowering_cx.explicit_trait_argument(|| {
+                                trait_arg_path_error(
+                                    db,
+                                    arg,
+                                    scope,
+                                    assumptions,
+                                    lowering_cx,
+                                    &mut walk,
+                                )
+                            }) {
                                 return Err(PathResError::new(
                                     PathResErrorKind::TraitGenericArgType {
                                         arg_idx,

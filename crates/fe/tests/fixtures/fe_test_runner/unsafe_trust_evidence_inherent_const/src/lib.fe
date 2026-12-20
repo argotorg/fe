@@ -1,0 +1,2 @@
+pub struct S {}
+impl S { pub const C: usize = l::NAMED }

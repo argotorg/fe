@@ -1,0 +1,1 @@
+pub struct Provider<const N: usize> where N == leaf::VALUE {}

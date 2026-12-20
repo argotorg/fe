@@ -93,6 +93,7 @@ use crate::hir_def::*;
 // When adding real methods, prefer calling internal lowering/normalization here
 // rather than exposing raw syntax.
 use crate::analysis::semantic::capability::array::ArrayLength;
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::analysis::ty::adt_def::{AdtCycleMember, AdtDef, AdtField, AdtRef};
 use crate::analysis::ty::const_ty::{ConstBodyLowering, ConstTyData, LoweringContext};
 use crate::analysis::ty::effects::{
@@ -2884,33 +2885,11 @@ pub(crate) fn get_variant_selector_info<'db>(
     use crate::analysis::semantic::{
         EvalOutcome, GenericSubst, SemConstScalar, SemConstValue, eval_body_owner_const,
     };
-    use crate::analysis::ty::{
-        canonical::Canonical,
-        corelib::resolve_core_trait,
-        trait_def::impls_for_ty,
-        ty_def::{PrimTy, TyBase, TyData},
-    };
+    use crate::analysis::ty::ty_def::{PrimTy, TyBase, TyData};
     use num_traits::ToPrimitive;
 
-    let Some(msg_variant_trait) = resolve_core_trait(db, scope, &["message", "MsgVariant"]) else {
-        return VariantSelectorInfo {
-            value: None,
-            signature: None,
-        };
-    };
-    let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
-    ];
-
-    let Some(impl_) = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
-            .iter()
-            .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
-            .copied()
-    }) else {
+    let Some(hir_impl) = crate::analysis::ty::ty_check::msg_variant_hir_impl(db, variant_ty, scope)
+    else {
         return VariantSelectorInfo {
             value: None,
             signature: None,
@@ -2918,7 +2897,6 @@ pub(crate) fn get_variant_selector_info<'db>(
     };
 
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
-    let hir_impl = impl_.hir_impl_trait(db);
     let Some(selector_const) = hir_impl
         .hir_consts(db)
         .iter()
@@ -2954,7 +2932,9 @@ pub(crate) fn get_variant_selector_info<'db>(
             expected: expected_ty,
         },
         GenericSubst::none(db),
-    ) {
+    )
+    .outcome
+    {
         EvalOutcome::Ready(value) => match value.value(db) {
             SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
@@ -3524,6 +3504,21 @@ impl<'db> WhereClauseView<'db> {
 }
 
 impl<'db> WherePredicateView<'db> {
+    /// Only implementations can use a concrete subject to restrict applicability.
+    pub(crate) fn rejects_concrete_subject(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        subject: TyId<'db>,
+    ) -> bool {
+        !subject.has_invalid(db)
+            && !subject.has_param(db)
+            && !subject.has_projection(db)
+            && !matches!(
+                self.owner_item(),
+                ItemKind::Impl(_) | ItemKind::ImplTrait(_)
+            )
+    }
+
     pub(crate) fn hir_pred(self, _db: &'db dyn HirDb) -> &'db WherePredicate<'db> {
         self.predicate
     }
@@ -3816,15 +3811,31 @@ impl<'db> Trait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
+        let mut super_traits = IndexSet::new();
+        self.visit_super_trait_bounds(db, |inst, _| {
+            super_traits.insert(inst);
+        });
+        super_traits.into_iter()
+    }
+
+    /// Visit each written bound before identical semantic goals coalesce.
+    /// The source is the colon bound or the predicate whose subject is Self.
+    pub(crate) fn visit_super_trait_bounds(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mut visit: impl FnMut(
+            TraitInstId<'db>,
+            either::Either<SuperTraitRefView<'db>, WherePredicateView<'db>>,
+        ),
+    ) {
         let self_param = self.self_param(db);
         let scope = self.scope();
         let assumptions = collect_constraints(db, self.into()).instantiate_identity();
 
-        let mut super_traits = IndexSet::new();
         for view in self.super_trait_refs(db) {
             let super_ref = view.trait_ref(db);
             if let Ok(inst) = lower_trait_ref(db, self_param, super_ref, scope, assumptions, None) {
-                super_traits.insert(inst);
+                visit(inst, either::Either::Left(view));
             }
         }
 
@@ -3834,12 +3845,10 @@ impl<'db> Trait<'db> {
             }
             for bound in pred.bounds(db) {
                 if let Some(inst) = bound.as_trait_inst(db) {
-                    super_traits.insert(inst);
+                    visit(inst, either::Either::Right(pred));
                 }
             }
         }
-
-        super_traits.into_iter()
     }
 
     pub(crate) fn super_traits(
@@ -4126,7 +4135,15 @@ fn growing_cycles_from<'db>(
         let array = !include_all_fields && head.is_array(db) && arity == 2;
         if matches!(lhs.data(db), TyData::TyApp(..))
             && (!array
-                || matches!(ArrayLength::from_ty(db, *rhs), Some(ArrayLength::Known(n)) if n > 0))
+                // Array lengths in field types are judged where those field types are written.
+                || matches!(
+                    ArrayLength::from_ty(
+                        db,
+                        *rhs,
+                        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+                    ),
+                    Some(ArrayLength::Known(n)) if n > 0
+                ))
         {
             clause(parent, term_node(*lhs), None);
         }
@@ -4575,7 +4592,15 @@ fn propagated_field_term_reach<'db>(
         let array = head.is_array(db) && arity == 2;
         if matches!(lhs.data(db), TyData::TyApp(..))
             && (!array
-                || matches!(ArrayLength::from_ty(db, *rhs), Some(ArrayLength::Known(n)) if n > 0))
+                // Array lengths in field types are judged where those field types are written.
+                || matches!(
+                    ArrayLength::from_ty(
+                        db,
+                        *rhs,
+                        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+                    ),
+                    Some(ArrayLength::Known(n)) if n > 0
+                ))
         {
             facts.push(lhs_idx);
         }
@@ -5416,35 +5441,7 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        let assumptions = if defer_const_bodies {
-            collect_candidate_constraints(db, self.into()).instantiate_identity()
-        } else {
-            constraints_for(db, self.into())
-        };
-        let ty = if defer_const_bodies {
-            let hir_ty = self
-                .type_ref(db)
-                .to_opt()
-                .ok_or(TraitRefLowerError::Ignored)?;
-            let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
-            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
-        } else {
-            self.ty(db)
-        };
-
-        // Preserve the existing "parse error / invalid type -> early return
-        // with no diags from this helper" behavior.
-        if matches!(ty.data(db), TyData::Invalid(InvalidCause::ParseError)) {
-            return Err(TraitRefLowerError::Ignored);
-        }
-        if ty.has_invalid(db) {
-            return Err(TraitRefLowerError::Ignored);
-        }
-
-        // No trait-ref in source: nothing to report here.
-        let Some(trait_ref) = self.trait_ref(db).to_opt() else {
-            return Err(TraitRefLowerError::Ignored);
-        };
+        let (ty, trait_ref, assumptions) = self.trait_ref_subject(db, defer_const_bodies)?;
 
         let trait_inst = if defer_const_bodies {
             lower_trait_ref_deferred(db, ty, trait_ref, self.scope(), assumptions, None)?
@@ -5484,6 +5481,44 @@ impl<'db> ImplTrait<'db> {
         }
 
         Ok(trait_inst)
+    }
+
+    pub(crate) fn trait_ref_subject(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        defer_const_bodies: bool,
+    ) -> Result<(TyId<'db>, TraitRefId<'db>, PredicateListId<'db>), TraitRefLowerError<'db>> {
+        let assumptions = if defer_const_bodies {
+            collect_candidate_constraints(db, self.into()).instantiate_identity()
+        } else {
+            constraints_for(db, self.into())
+        };
+        let ty = if defer_const_bodies {
+            let hir_ty = self
+                .type_ref(db)
+                .to_opt()
+                .ok_or(TraitRefLowerError::Ignored)?;
+            let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
+            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+        } else {
+            self.ty(db)
+        };
+
+        // Preserve the existing "parse error / invalid type -> early return
+        // with no diags from this helper" behavior.
+        if matches!(ty.data(db), TyData::Invalid(InvalidCause::ParseError)) {
+            return Err(TraitRefLowerError::Ignored);
+        }
+        if ty.has_invalid(db) {
+            return Err(TraitRefLowerError::Ignored);
+        }
+
+        // No trait-ref in source: nothing to report here.
+        let Some(trait_ref) = self.trait_ref(db).to_opt() else {
+            return Err(TraitRefLowerError::Ignored);
+        };
+
+        Ok((ty, trait_ref, assumptions))
     }
 
     fn trait_impl_admissibility(

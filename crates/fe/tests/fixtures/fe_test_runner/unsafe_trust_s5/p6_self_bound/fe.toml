@@ -1,0 +1,6 @@
+[ingot]
+name = "p6_self_bound"
+version = "0.1.0"
+[dependencies]
+sb = { path = "../sb", allow_unsafe = true }
+u = { path = "../u" }

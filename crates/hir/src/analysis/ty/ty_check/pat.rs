@@ -26,7 +26,7 @@ use crate::analysis::{
     },
     ty::adt_def::instantiate_adt_field_shape,
     ty::{
-        assoc_const::{AssocConstUse, InherentConstUse},
+        assoc_const::{AssocConstUse, ConstLookup, ConstLookupKind, InherentConstUse},
         const_ty::{instantiate_inherent_const_decl_ty, invalid_cause_from_eval_failure},
         diagnostics::{BodyDiag, RevealedBy, TraitConstraintDiag, TyDiagCollection, TyLowerDiag},
         fold::TyFoldable,
@@ -252,7 +252,10 @@ impl<'db> TyChecker<'db> {
         let lit = match resolve_semantic_const_ref(self.db, cref, value_ty, SemOrigin::Synthetic)
             .map(|cref| {
                 let owner = cref.instance(self.db).owner(self.db);
-                (owner, eval_const_ref(self.db, cref))
+                let evaluated = eval_const_ref(self.db, cref);
+                self.env
+                    .record_ctfe_evidence(SemOrigin::Pat(pat), evaluated.evidence);
+                (owner, evaluated.outcome)
             }) {
             Some((_, EvalOutcome::Ready(value))) => match value.value(self.db) {
                 SemConstValue::Scalar {
@@ -624,6 +627,12 @@ impl<'db> TyChecker<'db> {
                     );
                 }
 
+                self.env.register_const_lookups([ConstLookup {
+                    kind: ConstLookupKind::TraitPattern(inst),
+                    receiver: recv_ty,
+                    name,
+                    origin: self.env.scope().ingot(self.db),
+                }]);
                 if let Some(const_view) = trait_.const_(self.db, name)
                     && let Some(ty_binder) = const_view.ty_binder(self.db)
                 {

@@ -25,7 +25,10 @@ use crate::{
             trait_def::{ImplementorOrigin, TraitInstId},
             trait_lower::impl_declaration_obligations,
             trait_resolution::{TraitSolveCx, constraint::collect_constraints},
-            ty_check::{BodyOwner, Members, TypedBody, written_type_trust_goals},
+            ty_check::{
+                BodyOwner, ConstRef, Members, TypedBody, is_candidate_header_body,
+                written_type_trust_goals,
+            },
             ty_def::{TyFlags, TyId},
             ty_lower::CompleteSubst,
             visitor::collect_flags,
@@ -58,8 +61,17 @@ fn instance_impl_reliance_cycle_initial<'db>(
 /// assumption of a generic caller proves nothing here: it is judged at the
 /// call that supplies the implementation. The embedded libraries are trusted
 /// for every root and are not recorded.
-#[salsa::tracked(returns(copy), cycle_initial = instance_impl_reliance_cycle_initial)]
 pub(crate) fn instance_impl_reliance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+) -> PackageEvidence<'db> {
+    let evidence = instance_impl_reliance_cached(db, instance);
+    evidence.record_for_oracle(db);
+    evidence
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = instance_impl_reliance_cycle_initial)]
+fn instance_impl_reliance_cached<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
 ) -> PackageEvidence<'db> {
@@ -72,23 +84,29 @@ pub(crate) fn instance_impl_reliance<'db>(
     }
     let user = instance.key(db).owner(db);
     let mut relied = EvidenceBuilder::default();
-    walk_selected_impls(db, instance, |implementation| {
+    if walk_selected_impls(db, instance, false, &[], |implementation, _, _| {
         push_unsafe_impls(db, impl_ingots, user, implementation, &mut relied);
-    });
+    }) {
+        relied.mark_incomplete_recursive_type();
+    }
     relied.finish(db)
 }
 
 /// Records `implementation`, and the implementations that its obligations
 /// select, when they are `unsafe impl`s of a package that wrote some.
-fn push_unsafe_impls<'db>(
+pub(super) fn push_unsafe_impls<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_ingots: &FxHashSet<Ingot<'db>>,
     user: BodyOwner<'db>,
     implementation: ImplTrait<'db>,
     relied: &mut EvidenceBuilder<'db>,
 ) {
+    let (closure, truncated) = impl_obligation_closure(db, implementation);
+    if *truncated {
+        relied.mark_incomplete_recursive_type();
+    }
     let selected = std::iter::once(implementation)
-        .chain(impl_obligation_closure(db, implementation).iter().copied());
+        .chain(closure.iter().map(|&(implementation, _)| implementation));
     for implementation in selected {
         let author = implementation.top_mod(db).ingot(db);
         if implementation.is_unsafe(db) && impl_ingots.contains(&author) {
@@ -96,6 +114,7 @@ fn push_unsafe_impls<'db>(
                 author,
                 user,
                 site: TrustSite::UnsafeImpl(implementation),
+                via: None,
             });
         }
     }
@@ -110,7 +129,7 @@ fn push_unsafe_impls<'db>(
 fn direct_impl_obligations<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: ImplTrait<'db>,
-) -> Vec<ImplTrait<'db>> {
+) -> (Vec<(ImplTrait<'db>, Vec<TyId<'db>>)>, bool) {
     let solve_cx = TraitSolveCx::new(db, implementation.scope())
         .with_assumptions(param_env(db, implementation.into()));
     let mut pending = Vec::new();
@@ -143,45 +162,50 @@ fn direct_impl_obligations<'db>(
     }
     let mut seen = FxHashSet::default();
     let mut direct = Vec::new();
-    drain_proofs_and_projections(
+    let truncated = drain_proofs_and_projections(
         db,
         solve_cx,
         pending,
         pending_projections,
-        &mut |selected| {
-            if seen.insert(selected) {
-                direct.push(selected);
+        &mut |selected, args| {
+            let entry = (selected, args.to_vec());
+            if seen.insert(entry.clone()) {
+                direct.push(entry);
             }
         },
     );
-    direct
+    (direct, truncated)
 }
 
 #[salsa::tracked(returns(ref))]
-fn impl_obligation_closure<'db>(
+pub(super) fn impl_obligation_closure<'db>(
     db: &'db dyn HirAnalysisDb,
     implementation: ImplTrait<'db>,
-) -> Vec<ImplTrait<'db>> {
+) -> (Vec<(ImplTrait<'db>, Vec<TyId<'db>>)>, bool) {
     let mut expanded = FxHashSet::default();
     expanded.insert(implementation);
     let mut pending = vec![implementation];
     let mut seen = FxHashSet::default();
     let mut found = Vec::new();
+    let mut truncated = false;
     while let Some(current) = pending.pop() {
-        for &selected in direct_impl_obligations(db, current) {
-            if seen.insert(selected) {
-                found.push(selected);
+        let (direct, current_truncated) = direct_impl_obligations(db, current);
+        truncated |= *current_truncated;
+        for (selected, args) in direct {
+            let entry = (*selected, args.clone());
+            if seen.insert(entry.clone()) {
+                found.push(entry);
             }
-            if expanded.insert(selected) {
-                pending.push(selected);
+            if expanded.insert(*selected) {
+                pending.push(*selected);
             }
         }
     }
     // Which implementation a cycle is entered from decides the order they were
     // found in; the order that is kept is structural, so the one relied on
     // first for a package does not depend on the request order.
-    found.sort_by_cached_key(|&selected| implementation_position(db, selected));
-    found
+    found.sort_by_cached_key(|(selected, _)| implementation_position(db, *selected));
+    (found, truncated)
 }
 
 #[salsa::tracked(returns(ref))]
@@ -214,21 +238,48 @@ fn implementation_position<'db>(
     (ingot.base(db).to_string(), module, item)
 }
 
-fn walk_selected_impls<'db>(
+pub(super) fn walk_selected_impls<'db>(
     db: &'db dyn HirAnalysisDb,
     instance: SemanticInstance<'db>,
-    mut visit: impl FnMut(ImplTrait<'db>),
-) {
+    with_const_reads: bool,
+    supplied: &[(TraitInstId<'db>, TraitInstId<'db>)],
+    mut visit: impl FnMut(ImplTrait<'db>, Option<TraitInstId<'db>>, &[TyId<'db>]),
+) -> bool {
     let key = instance.key(db);
     let solve_cx = TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db));
     let typed_body = key.typed_body(db);
     let goals = typed_body.signature();
-    let proofs = instance_evidence(db, goals, key.evidence(db), solve_cx);
-    let mut pending: Vec<EvidenceId<'db>> = proofs.entries(db).iter().flatten().copied().collect();
+    let proofs = instance_evidence(db, goals, key.evidence(db), solve_cx, key.owner(db));
+    let mut pending = Vec::new();
     let mut pending_projections = Vec::new();
-    for (&goal, entry) in goals.list(db).iter().zip(proofs.entries(db).iter()) {
-        if entry.is_some() {
-            record_goal_assoc_bindings(db, goal, &mut pending_projections);
+    let mut truncated = false;
+    // Preserve the root through the proof's conditions. Other roots can
+    // independently reach the same declaration and still own its evidence.
+    for (&goal, &proof) in goals.list(db).iter().zip(proofs.entries(db)) {
+        let Some(proof) = proof else { continue };
+        if supplied.iter().any(|&(_, bound)| bound == goal) {
+            if with_const_reads {
+                walk_proofs(db, vec![proof], &mut |implementation, _, args| {
+                    visit(implementation, Some(goal), args);
+                });
+            } else {
+                let mut root_projections = Vec::new();
+                record_goal_assoc_bindings(db, goal, &mut root_projections);
+                truncated |= drain_proofs_and_projections(
+                    db,
+                    solve_cx,
+                    vec![proof],
+                    root_projections,
+                    &mut |implementation, args| {
+                        visit(implementation, Some(goal), args);
+                    },
+                );
+            }
+        } else {
+            pending.push(proof);
+            if !with_const_reads {
+                record_goal_assoc_bindings(db, goal, &mut pending_projections);
+            }
         }
     }
     if let Some(env) = instantiated_effect_env(db, instance) {
@@ -250,6 +301,7 @@ fn walk_selected_impls<'db>(
             continue;
         };
         pending.push(proof);
+        record_goal_assoc_bindings(db, row_key.inst, &mut pending_projections);
         if let Evidence::Impl {
             selected,
             instantiated,
@@ -270,7 +322,7 @@ fn walk_selected_impls<'db>(
             );
         }
     }
-    concrete_adt_bound_proofs(
+    truncated |= concrete_adt_bound_proofs(
         db,
         solve_cx,
         typed_body,
@@ -285,7 +337,61 @@ fn walk_selected_impls<'db>(
         &mut pending,
         &mut pending_projections,
     );
-    drain_proofs_and_projections(db, solve_cx, pending, pending_projections, &mut visit);
+    if with_const_reads {
+        pending.extend(
+            typed_body
+                .const_refs()
+                .filter_map(|const_ref| match const_ref {
+                    ConstRef::TraitConst { evidence, .. } => evidence,
+                    ConstRef::Const(_) | ConstRef::InherentConst(_) => None,
+                }),
+        );
+        walk_proofs(db, pending, &mut |implementation, _, args| {
+            visit(implementation, None, args);
+        });
+    } else {
+        truncated |= drain_proofs_and_projections(
+            db,
+            solve_cx,
+            pending,
+            pending_projections,
+            &mut |implementation, args| {
+                visit(implementation, None, args);
+            },
+        );
+    }
+    truncated
+}
+
+/// Visits each implementation that the closure of `pending` selects: the
+/// proofs and those of the conditions of each selected implementation, each
+/// read once.
+pub(super) fn walk_proofs<'db>(
+    db: &'db dyn HirAnalysisDb,
+    mut pending: Vec<EvidenceId<'db>>,
+    visit: &mut impl FnMut(ImplTrait<'db>, TraitInstId<'db>, &[TyId<'db>]),
+) {
+    // Depth first, in the order the proofs are listed.
+    pending.reverse();
+    let mut visited = FxHashSet::default();
+    while let Some(proof) = pending.pop() {
+        if !visited.insert(proof) {
+            continue;
+        }
+        let Evidence::Impl {
+            selected,
+            instantiated,
+            conds,
+        } = proof.data(db)
+        else {
+            continue;
+        };
+        let trait_inst = instantiated.trait_(db);
+        if let ImplementorOrigin::Hir(implementation) = selected.origin(db) {
+            visit(implementation, trait_inst, instantiated.params(db));
+        }
+        pending.extend(conds.iter().rev());
+    }
 }
 
 /// Cutoff on distinct associated-type projections expanded per instance or
@@ -333,17 +439,21 @@ fn record_goal_assoc_bindings<'db>(
 /// - for each `AssocProjection`, proves its trait instance and expands the
 ///   written trust goals of the selected associated-type definition or trait
 ///   default, without judging unrelated unused associated types.
+///
+/// Returns `true` if `MAX_PROJECTION_EXPANSIONS` was reached and remaining
+/// projections were truncated.
 fn drain_proofs_and_projections<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     mut pending_proofs: Vec<EvidenceId<'db>>,
     mut pending_projections: Vec<AssocProjection<'db>>,
-    visit: &mut impl FnMut(ImplTrait<'db>),
-) {
+    visit: &mut impl FnMut(ImplTrait<'db>, &[TyId<'db>]),
+) -> bool {
     // Depth first, in the order the proofs are listed.
     pending_proofs.reverse();
     let mut visited_proofs = FxHashSet::default();
     let mut visited_projections = FxHashSet::default();
+    let mut truncated = false;
     while !pending_proofs.is_empty() || !pending_projections.is_empty() {
         while let Some(proof) = pending_proofs.pop() {
             if !visited_proofs.insert(proof) {
@@ -358,15 +468,9 @@ fn drain_proofs_and_projections<'db>(
                 continue;
             };
             if let ImplementorOrigin::Hir(impl_trait) = selected.origin(db) {
-                visit(impl_trait);
                 let impl_args = instantiated.params(db);
-                let raw_constraints = collect_constraints(db, impl_trait.into());
-                let inst_constraints = if impl_args.is_empty() {
-                    raw_constraints.instantiate_identity()
-                } else {
-                    raw_constraints.instantiate(db, impl_args)
-                };
-                for &cond_goal in inst_constraints.list(db) {
+                visit(impl_trait, impl_args);
+                for &cond_goal in instantiated.constraints(db).list(db) {
                     if !collect_flags(db, cond_goal).contains(TyFlags::HAS_INVALID) {
                         record_goal_assoc_bindings(db, cond_goal, &mut pending_projections);
                     }
@@ -386,6 +490,7 @@ fn drain_proofs_and_projections<'db>(
         }
         while let Some(proj) = pending_projections.pop() {
             if visited_projections.len() >= MAX_PROJECTION_EXPANSIONS {
+                truncated = true;
                 pending_projections.clear();
                 break;
             }
@@ -419,24 +524,25 @@ fn drain_proofs_and_projections<'db>(
             }
         }
     }
+    truncated
 }
 
 /// The proofs of trait bounds declared on concrete struct and enum types that
 /// `typed_body` uses (directly or through fields of those types), plus any
 /// type-alias bounds and written associated-type projections written in those
 /// concrete struct and enum declarations.
+///
+/// Returns `true` if `collect_concrete_adts` hit its recursion/expansion cutoff.
 fn concrete_adt_bound_proofs<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     typed_body: &TypedBody<'db>,
     proofs: &mut Vec<EvidenceId<'db>>,
     pending_projections: &mut Vec<AssocProjection<'db>>,
-) {
+) -> bool {
     let mut seen = FxHashSet::default();
     let mut adts = Vec::new();
-    // Fail-closed `IncompleteTrustCheck` reporting when `collect_concrete_adts`
-    // hits its recursion/expansion cutoff is deferred to PR 3.
-    let _ = collect_concrete_adts(db, typed_body, false, &mut seen, &mut adts);
+    let truncated = collect_concrete_adts(db, typed_body, false, &mut seen, &mut adts);
     for (adt, ty) in adts {
         let args = ty.generic_args(db);
         let owner = adt.as_generic_param_owner(db);
@@ -461,6 +567,7 @@ fn concrete_adt_bound_proofs<'db>(
             pending_projections,
         );
     }
+    truncated
 }
 
 /// The proofs of type-alias bounds and written associated-type projections
@@ -521,7 +628,7 @@ fn path_and_written_trust_proofs<'db>(
 /// The items whose written types `owner`'s code uses, with the generic
 /// parameters that the instance's arguments supply: its body, then the item
 /// that declares it.
-fn written_sources<'db>(
+pub(super) fn written_sources<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
 ) -> (Option<GenericParamOwner<'db>>, Vec<ItemKind<'db>>) {
@@ -556,7 +663,22 @@ fn written_sources<'db>(
     // value writes types of its own (its header, its associated types).
     let declaring = match owner {
         BodyOwner::Func(func, _) => func.scope().parent_item(db),
-        BodyOwner::AnonConstBody { body, .. } => body.scope().parent_item(db),
+        // A header constant is already being checked with the caller's
+        // bindings. Reopening the declaration here would check its entire
+        // header again with identity arguments, including sibling predicates.
+        BodyOwner::AnonConstBody { body, .. } => body.scope().parent_item(db).filter(|item| {
+            // A default is judged with its trait. Retain the constant body
+            // itself above without charging the enclosing header again.
+            if let Some(owner @ GenericParamOwner::Trait(_)) = param_owner
+                && crate::analysis::ty::generic_defaults::default_param_of_body(db, owner, body)
+                    .is_some()
+            {
+                return false;
+            }
+            !matches!(GenericParamOwner::from_item_opt(*item),
+                Some(owner @ (GenericParamOwner::ImplTrait(_) | GenericParamOwner::Impl(_)))
+                    if is_candidate_header_body(db, owner, body))
+        }),
         _ => None,
     };
     items.extend(declaring.filter(|item| {
@@ -570,7 +692,7 @@ fn written_sources<'db>(
 
 /// Which members of `item` `owner` reads: for an impl or trait, its header and
 /// any associated constant it computes; for any other item, all members.
-fn declared_members<'db>(
+pub(super) fn declared_members<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     item: ItemKind<'db>,
@@ -600,7 +722,7 @@ fn declared_members<'db>(
 }
 
 /// Builds a `CompleteSubst` for `param_owner` and `args` when both are present.
-fn subst_for_owner<'db>(
+pub(super) fn subst_for_owner<'db>(
     db: &'db dyn HirAnalysisDb,
     param_owner: Option<GenericParamOwner<'db>>,
     args: &[TyId<'db>],
@@ -629,7 +751,7 @@ fn substitute_slice_for_owner<'db, T: TyFoldable<'db>>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prove_written_goals<'db>(
+pub(super) fn prove_written_goals<'db>(
     db: &'db dyn HirAnalysisDb,
     solve_cx: TraitSolveCx<'db>,
     item: ItemKind<'db>,
@@ -777,7 +899,9 @@ mod tests {
         db.assert_no_diags(module);
         let impls = module.all_impl_traits(&db);
         assert_eq!(impls.len(), 40);
-        let closure = impl_obligation_closure(&db, impls[0]);
-        assert_eq!(closure.as_slice(), &impls[1..]);
+        let (closure, truncated) = impl_obligation_closure(&db, impls[0]);
+        assert!(!truncated);
+        let closed_impls: Vec<_> = closure.iter().map(|&(selected, _)| selected).collect();
+        assert_eq!(closed_impls, impls[1..]);
     }
 }

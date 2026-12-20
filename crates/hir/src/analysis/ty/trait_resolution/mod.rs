@@ -15,7 +15,7 @@ use super::{
 };
 use crate::analysis::{
     HirAnalysisDb,
-    semantic::{ConstRepr, SemConstId, SemConstValue, sem_const_ty},
+    semantic::{ConstRepr, Escape, EvidenceSink, SemConstId, SemConstValue, sem_const_ty},
     ty::{
         trait_resolution::{
             constraint::ty_constraints,
@@ -934,7 +934,8 @@ fn check_const_ty_wf<'db>(
 
     match const_ty.data(db) {
         ConstTyData::Computation { description, .. } => {
-            let evaluated = const_ty.evaluate(db, Some(description.ty()));
+            let mut sink = EvidenceSink::escape(Escape::InsideSolver);
+            let evaluated = const_ty.evaluate_into(db, &mut sink, Some(description.ty()));
             if evaluated != const_ty {
                 return check_ty_wf_structural(db, solve_cx, TyId::const_ty(db, evaluated));
             }
@@ -1187,7 +1188,7 @@ impl<'db> WellFormedness<'db> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
-enum TraitInstWfMode {
+pub(super) enum TraitInstWfMode {
     All,
     AllStructural { explicit_args: usize },
     Requirements { explicit_args: usize },
@@ -1195,7 +1196,37 @@ enum TraitInstWfMode {
 }
 
 impl TraitInstWfMode {
-    fn with_self(self) -> bool {
+    /// Source parameter index and argument, in checking order. The subject
+    /// and associated bindings have no positional source parameter.
+    pub(super) fn arguments<'db>(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        inst: TraitInstId<'db>,
+    ) -> impl Iterator<Item = (Option<usize>, TyId<'db>)> {
+        let positional = inst
+            .args(db)
+            .iter()
+            .enumerate()
+            .filter_map(move |(idx, &ty)| {
+                let required = match self {
+                    Self::All | Self::AllStructural { .. } => true,
+                    Self::Requirements { explicit_args }
+                    | Self::RequirementsWithoutSelf { explicit_args } => {
+                        (idx > 0 || self.with_self()) && (idx > explicit_args || ty.is_const_ty(db))
+                    }
+                };
+                required.then_some((idx.checked_sub(1), ty))
+            });
+        positional.chain(
+            inst.assoc_type_bindings(db)
+                .values()
+                .copied()
+                .filter(move |ty| self.with_args() || ty.is_const_ty(db))
+                .map(|ty| (None, ty)),
+        )
+    }
+
+    pub(super) fn with_self(self) -> bool {
         matches!(
             self,
             Self::All | Self::AllStructural { .. } | Self::Requirements { .. }
@@ -1417,6 +1448,48 @@ fn trait_inst_wf<'db>(
         .filter(|&goal| mode.with_self() || !mentions_ty(db, goal, self_ty))
         .collect();
     first_unsatisfied_requirement(db, solve_cx, scope, goals)
+}
+
+/// The constraints a type application can already prove, before any
+/// missing arguments are supplied. Used by both checking and charging.
+pub(crate) fn type_requirement_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> PredicateListId<'db> {
+    let constraints = ty_constraints(db, ty);
+    if matches!(ty.kind(db), Kind::Abs(_) | Kind::ConstAbs(_)) {
+        let goals: Vec<_> = constraints
+            .list(db)
+            .iter()
+            .copied()
+            .filter(|&goal| !collect_flags(db, goal).contains(TyFlags::HAS_VAR))
+            .collect();
+        PredicateListId::new(db, goals)
+    } else {
+        constraints
+    }
+}
+
+/// The same instantiated requirements drive both well-formedness and the
+/// permission check. A declaration can leave its subject to the provider.
+pub(super) fn trait_requirement_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    solve_cx: TraitSolveCx<'db>,
+    trait_inst: TraitInstId<'db>,
+    with_self: bool,
+) -> PredicateListId<'db> {
+    let self_ty = trait_inst.self_ty(db);
+    let constraints =
+        collect_constraints(db, trait_inst.def(db).into()).instantiate(db, trait_inst.args(db));
+    let assumptions = solve_cx.assumptions();
+    let scope = solve_cx.normalization_scope_for_trait_inst(db, trait_inst);
+    let normalized_list: Vec<_> = constraints
+        .list(db)
+        .iter()
+        .filter(|&&goal| with_self || !mentions_ty(db, goal, self_ty))
+        .map(|&goal| goal.normalize(db, scope, assumptions))
+        .collect();
+    PredicateListId::new(db, normalized_list)
 }
 
 /// Whether the instantiated requirements `goals` of a trait hold under the

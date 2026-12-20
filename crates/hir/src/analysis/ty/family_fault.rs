@@ -169,7 +169,7 @@ pub(crate) fn refused_family_params<'db>(
                 || !arg.preserves_const_arg_metadata(db);
             let expected = const_parameter_expectation(db, formal, subst);
             if let Ok(expected) = expected
-                && let Ok(arg) = check_argument(db, arg, formal.kind(db), expected, evaluate)
+                && let Ok(arg) = check_argument(db, arg, formal.kind(db), expected, evaluate, None)
             {
                 let key = schema.source_key(db, index).expect("written source slot");
                 prefix

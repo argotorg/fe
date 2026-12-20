@@ -415,7 +415,6 @@ fn lower_impl_trait_header_cycle_initial<'db>(
 /// bounds of `type Assoc: Encode<Self>` are read for an implementation.
 /// Defaults omitted from the reference, such as `Rhs = Self`, are completed
 /// against `self_ty`.
-#[salsa::tracked(returns(clone), cycle_initial=lower_trait_ref_cycle_initial)]
 pub(crate) fn lower_trait_ref<'db>(
     db: &'db dyn HirAnalysisDb,
     self_ty: TyId<'db>,
@@ -424,15 +423,37 @@ pub(crate) fn lower_trait_ref<'db>(
     assumptions: PredicateListId<'db>,
     owner_self: Option<TyId<'db>>,
 ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    lower_trait_ref_inner(
-        db,
-        self_ty,
-        trait_ref,
-        scope,
-        assumptions,
-        owner_self,
-        ConstBodyLowering::Eager,
-    )
+    lower_trait_ref_with_defaults(db, self_ty, trait_ref, scope, assumptions, owner_self)
+        .0
+        .clone()
+}
+
+type LoweredTraitRef<'db> = (
+    Result<TraitInstId<'db>, TraitRefLowerError<'db>>,
+    Vec<super::const_ty::RecordedConst<'db>>,
+    Vec<super::const_ty::ProjectionGoal<'db>>,
+);
+
+/// The solver reads just the instance. Its written site also reads the
+/// evaluations made while forming it, including those before an error.
+#[salsa::tracked(returns(ref), cycle_initial=lower_trait_ref_cycle_initial)]
+pub(crate) fn lower_trait_ref_with_defaults<'db>(
+    db: &'db dyn HirAnalysisDb,
+    self_ty: TyId<'db>,
+    trait_ref: TraitRefId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    owner_self: Option<TyId<'db>>,
+) -> LoweredTraitRef<'db> {
+    if !trait_ref.path(db).is_present() {
+        return (Err(TraitRefLowerError::Ignored), Vec::new(), Vec::new());
+    }
+    let cx = LoweringContext::for_trait_reference();
+    let result =
+        lower_trait_ref_with_minter(db, self_ty, trait_ref, scope, assumptions, owner_self, &cx);
+    let projections = cx.take_projection_goals();
+    let defaults = cx.take_consts();
+    (result, defaults, projections)
 }
 
 pub(crate) fn lower_trait_ref_deferred<'db>(
@@ -443,32 +464,9 @@ pub(crate) fn lower_trait_ref_deferred<'db>(
     assumptions: PredicateListId<'db>,
     owner_self: Option<TyId<'db>>,
 ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    lower_trait_ref_inner(
-        db,
-        self_ty,
-        trait_ref,
-        scope,
-        assumptions,
-        owner_self,
-        ConstBodyLowering::Deferred,
-    )
-}
-
-fn lower_trait_ref_inner<'db>(
-    db: &'db (dyn HirAnalysisDb + 'static),
-    self_ty: TyId<'db>,
-    trait_ref: TraitRefId<'db>,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-    owner_self: Option<TyId<'db>>,
-    const_bodies: ConstBodyLowering,
-) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
     if !trait_ref.path(db).is_present() {
         return Err(TraitRefLowerError::Ignored);
     }
-
-    let lowering_cx = LoweringContext::for_const_bodies(const_bodies);
-
     lower_trait_ref_with_minter(
         db,
         self_ty,
@@ -476,7 +474,7 @@ fn lower_trait_ref_inner<'db>(
         scope,
         assumptions,
         owner_self,
-        &lowering_cx,
+        &LoweringContext::deferred(),
     )
 }
 
@@ -580,8 +578,8 @@ fn lower_trait_ref_cycle_initial<'db>(
     _scope: ScopeId<'db>,
     _assumptions: PredicateListId<'db>,
     _owner_self: Option<TyId<'db>>,
-) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-    Err(TraitRefLowerError::Cycle)
+) -> LoweredTraitRef<'db> {
+    (Err(TraitRefLowerError::Cycle), Vec::new(), Vec::new())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -706,7 +704,9 @@ pub(crate) fn lower_trait_ref_parts<'db>(
     let generic_args = path.generic_args(db);
     // Lower provided explicit args (excluding Self) as a type's generic args
     // are: a path among them is the constant it names, if it names one.
-    let lowered = lower_generic_arg_list(db, generic_args, scope, assumptions, lowering_cx);
+    let lowered = lowering_cx.explicit_trait_argument(|| {
+        lower_generic_arg_list(db, generic_args, scope, assumptions, lowering_cx)
+    });
     let mut parts = TraitRefParts {
         explicit: Vec::new(),
         bindings: IndexMap::new(),
@@ -725,11 +725,13 @@ pub(crate) fn lower_trait_ref_parts<'db>(
                     let is_shape =
                         mode.is_some() || t.assoc_ty(db, name).is_some_and(|decl| decl.is_shape());
                     // An associated shape is bound to a shape, at a mode.
-                    let ty = if is_shape {
-                        lower_shape_value(db, ty, scope, assumptions, lowering_cx)
-                    } else {
-                        lower_hir_ty_with_minter(db, ty, scope, assumptions, lowering_cx)
-                    };
+                    let ty = lowering_cx.explicit_trait_argument(|| {
+                        if is_shape {
+                            lower_shape_value(db, ty, scope, assumptions, lowering_cx)
+                        } else {
+                            lower_hir_ty_with_minter(db, ty, scope, assumptions, lowering_cx)
+                        }
+                    });
                     if !is_shape
                         && parts.assoc_kind_err.is_none()
                         && let Some(expected) = assoc_ty_mismatch_expected_kind(db, t, name, ty)
@@ -981,7 +983,7 @@ mod tests {
         let (top_mod, _) = db.top_mod(file);
         let scope = ScopeId::from_item(top_mod.into());
 
-        let result = lower_trait_ref_cycle_initial(
+        let (result, _, _) = lower_trait_ref_cycle_initial(
             &db,
             top_mod.as_id(),
             TyId::invalid(&db, InvalidCause::Other),

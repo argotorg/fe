@@ -4,19 +4,25 @@
 //! when that is blocked on the parameters, symbolic forwarding compares
 //! resolved, typed expressions after substitution, without evaluating
 //! unknown parameters or assuming the obligation being checked.
+use itertools::{EitherOrBoth, Itertools};
+
 use super::*;
 use crate::analysis::name_resolution::{
     TypePosition,
     method_selection::{MethodCandidate, select_method_candidate},
     resolve_path_with_minter, resolve_valid_trait_path,
 };
+use crate::analysis::semantic::EvidenceSink;
 use crate::analysis::ty::canonical::Canonicalized;
 use crate::analysis::ty::family_fault::{first_non_plain_const_param, refused_family_params};
 use crate::analysis::ty::trait_resolution::{
-    check_written_type_wf, constraint::collect_constraints,
+    candidates::{Pattern, adt_types_in, candidate_charge, pin_charge},
+    check_written_type_wf,
+    constraint::collect_constraints,
+    type_requirement_goals,
 };
 use crate::analysis::ty::{
-    const_ty::ConstBodyLowering,
+    const_ty::{ConstBodyLowering, ProjectionGoal, ProjectionName, RecordedConst, RecordedTerm},
     subst::substitute_complete,
     ty_def::TyFlags,
     ty_error::{check_written_ty, has_non_visibility_written_ty_error},
@@ -26,6 +32,7 @@ use crate::hir_def::{
     CompBinOp, GenericArg, GenericArgListId, ItemKind, UnOp, scope_graph::ScopeId,
 };
 use crate::semantic::{constraints_for, param_env};
+use crate::visitor::ItemMember;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PredicateKey<'db> {
@@ -354,6 +361,23 @@ pub(super) enum Discharge<'db> {
     Fails(RequirementFailure<'db>),
 }
 
+/// A discharge with the unsafe code that evaluating its condition used, when
+/// the evaluation finished with a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(super) struct Discharged<'db> {
+    pub(super) discharge: Discharge<'db>,
+    pub(super) evidence: PackageEvidence<'db>,
+}
+
+impl<'db> Discharged<'db> {
+    fn without_evidence(discharge: Discharge<'db>) -> Self {
+        Self {
+            discharge,
+            evidence: PackageEvidence::default(),
+        }
+    }
+}
+
 /// Whether a predicate can be discharged.
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(super) enum FormationStatus<'db> {
@@ -387,6 +411,9 @@ impl<'db> PredicateFormation<'db> {
 pub(super) struct RequirementCheck<'db> {
     pub(super) diags: Vec<FuncBodyDiag<'db>>,
     pub(super) recursive: bool,
+    /// The unsafe code used by the evaluations that discharging requirements
+    /// made, each with the place that has the requirement.
+    pub(super) evidence: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
 }
 
 impl<'db> RequirementCheck<'db> {
@@ -428,6 +455,20 @@ impl<'db> RequirementCheck<'db> {
     fn extend(&mut self, other: Self) {
         self.recursive |= other.recursive;
         self.diags.extend(other.diags);
+        self.evidence.extend(other.evidence);
+    }
+
+    /// Keeps what `used` gathered for the requirements at `origin`.
+    fn record_evidence(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        origin: SemOrigin<'db>,
+        used: &mut EvidenceSink<'db>,
+    ) {
+        let evidence = std::mem::replace(used, EvidenceSink::for_query()).finish(db);
+        if !evidence.is_empty() {
+            self.evidence.push((origin, evidence));
+        }
     }
 }
 
@@ -726,6 +767,9 @@ struct BodyRequirements<'a, 'db> {
     /// The failing applications reported so far.
     entered: FxHashSet<TyId<'db>>,
     check: RequirementCheck<'db>,
+    /// The evidence gathered for the expression being checked.
+    used: EvidenceSink<'db>,
+    owner: BodyOwner<'db>,
 }
 
 impl<'a, 'db> BodyRequirements<'a, 'db> {
@@ -750,9 +794,11 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             body,
             premise_owner: requirement_premise_owner(db, owner),
             direct_callees,
-            written: written_applications(db, owner),
+            written: written_applications(db, owner, typed.assumptions()),
             entered: FxHashSet::default(),
             check: RequirementCheck::default(),
+            used: EvidenceSink::for_query(),
+            owner,
         }
     }
 
@@ -788,13 +834,19 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             if !reported_paths.insert((site, *application)) {
                 continue;
             }
-            if let Some(unmet) =
-                check_path_application(self.db, *application, self.scope, &self.written)
-            {
+            if let Some(unmet) = check_path_application(
+                self.db,
+                *application,
+                self.scope,
+                &self.written,
+                &mut self.used,
+            ) {
                 self.check
                     .unmet_type(site.clone(), unmet, &mut self.entered);
             }
         }
+        self.check
+            .record_evidence(self.db, SemOrigin::Body(self.owner), &mut self.used);
         self.written
             .extend(self.typed.path_applications().iter().map(|&(_, ty)| ty));
     }
@@ -806,7 +858,8 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
         let ty = self.typed.expr_ty(self.db, expr);
         let mut failed = false;
         if !is_function_ty(self.db, ty)
-            && let Some(unmet) = check_type_requirements(self.db, ty, self.scope, &self.written)
+            && let Some(unmet) =
+                check_type_requirements(self.db, ty, self.scope, &self.written, &mut self.used)
         {
             failed = true;
             self.unmet_type_at(expr, unmet);
@@ -819,11 +872,14 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 headers,
                 self.scope,
                 &self.written,
+                &mut self.used,
             )
         {
             self.unmet_type_at(expr, unmet);
         }
         self.check_callee(expr, data, ty);
+        self.check
+            .record_evidence(self.db, SemOrigin::Expr(expr), &mut self.used);
         CheckedExpr { expr, ty, failed }
     }
 
@@ -886,6 +942,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 definition.ret_ty(self.db).instantiate(self.db, args),
                 self.scope,
                 &self.written,
+                &mut self.used,
             )
         {
             self.unmet_type_at(expr, unmet);
@@ -903,6 +960,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                     headers,
                     self.scope,
                     &self.written,
+                    &mut self.used,
                 ) {
                     self.unmet_type_at(expr, unmet);
                 }
@@ -951,13 +1009,15 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
             .iter()
             .filter(|&&predicate| checked_at_uses(db, predicate))
         {
-            if let Discharge::Fails(failure) = discharge_requirement(
+            let discharged = discharge_requirement(
                 db,
                 WhereClauseOwner::Func(func),
                 predicate,
                 args.to_vec(),
                 premise_owner,
-            ) {
+            );
+            self.used.union(db, discharged.evidence);
+            if let Discharge::Fails(failure) = discharged.discharge {
                 self.check
                     .unmet(expr.span(self.body).into(), predicate, failure);
             }
@@ -999,6 +1059,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
         } = self;
         let mut reported = written;
         reported.extend(entered);
+        let mut used = EvidenceSink::for_query();
         for &CheckedExpr { expr, ty, failed } in exprs {
             let own = if is_function_ty(db, ty) {
                 Some((ty, true))
@@ -1013,7 +1074,8 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                 .into_iter()
                 .chain(callable_args.iter().map(|&ty| (ty, true)));
             for (ty, inferred) in types {
-                while let Some(unmet) = check_type_requirements(db, ty, scope, &reported) {
+                while let Some(unmet) = check_type_requirements(db, ty, scope, &reported, &mut used)
+                {
                     reported.insert(unmet.ty);
                     if inferred {
                         check.unmet_inferred(expr.span(body).into(), &unmet);
@@ -1022,6 +1084,7 @@ impl<'a, 'db> BodyRequirements<'a, 'db> {
                     }
                 }
             }
+            check.record_evidence(db, SemOrigin::Expr(expr), &mut used);
         }
         check
     }
@@ -1202,10 +1265,17 @@ pub(crate) struct PathRequirements<'db> {
     /// Associated-type projections resolved along the path (such as
     /// `<T as Tr>::Out`, `Self::Out`, or `T::Out`).
     pub(crate) projections: Vec<crate::analysis::ty::const_ty::AssocProjection<'db>>,
+    /// The trait instances selected to project written associated types
+    /// (`<T as Tr>::Out` and `T::Out`), with projection metadata for CTFE trust.
+    pub(crate) projection_goals: Vec<ProjectionGoal<'db>>,
     /// Type aliases expanded while resolving segments along the path, with their
     /// arguments, so chained alias bounds and alias-wrapped projections stay
     /// visible to unsafe-impl reliance checking.
     pub(crate) alias_uses: Vec<(crate::hir_def::TypeAlias<'db>, Vec<TyId<'db>>)>,
+    /// The constants written in the lowered type (array lengths and constant
+    /// arguments), unevaluated. Evaluating them runs the code they name, so
+    /// the unsafe trust check evaluates them where the type is used.
+    pub(crate) consts: Vec<RecordedConst<'db>>,
     /// Types formed along the path whose obligations the result can discard.
     pub(crate) formed_types: Vec<TyId<'db>>,
 }
@@ -1259,6 +1329,7 @@ fn check_path_application<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let declaration = adt_declaration(db, ty)?;
     let arity = collect_generic_params(db, declaration.into())
@@ -1267,7 +1338,7 @@ fn check_path_application<'db>(
     if ty.decompose_ty_app(db).1.len() != arity {
         return None;
     }
-    check_type_requirements(db, ty, scope, reported)
+    check_type_requirements(db, ty, scope, reported, evidence)
 }
 
 /// The anonymous constants a body writes in expression and pattern
@@ -1531,6 +1602,7 @@ fn check_entered_header<'db>(
     headers: Vec<TyId<'db>>,
     scope: ScopeId<'db>,
     written: &FxHashSet<TyId<'db>>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let body = typed.body()?;
     let mut carried = vec![expr];
@@ -1558,7 +1630,7 @@ fn check_entered_header<'db>(
     headers
         .into_iter()
         .filter(|&header| !carried.iter().any(|&ty| ty_mentions(db, ty, header)))
-        .find_map(|header| check_type_requirements(db, header, scope, written))
+        .find_map(|header| check_type_requirements(db, header, scope, written, evidence))
 }
 
 /// Whether `needle` occurs in `ty`.
@@ -1587,10 +1659,11 @@ fn check_type_requirements<'db>(
     ty: TyId<'db>,
     scope: ScopeId<'db>,
     reported: &FxHashSet<TyId<'db>>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<TypeRequirementFailure<'db>> {
     let (base, args) = ty.decompose_ty_app(db);
     for &arg in args {
-        if let Some(failure) = check_type_requirements(db, arg, scope, reported) {
+        if let Some(failure) = check_type_requirements(db, arg, scope, reported, evidence) {
             return Some(failure);
         }
     }
@@ -1632,7 +1705,10 @@ fn check_type_requirements<'db>(
         .iter()
         .filter(|&&predicate| checked_at_uses(db, predicate))
         .find_map(|&predicate| {
-            match discharge_requirement(db, declaration, predicate, args.to_vec(), caller) {
+            let discharged =
+                discharge_requirement(db, declaration, predicate, args.to_vec(), caller);
+            evidence.union(db, discharged.evidence);
+            match discharged.discharge {
                 Discharge::Holds => None,
                 Discharge::Fails(failure) => Some(TypeRequirementFailure {
                     ty,
@@ -1650,15 +1726,20 @@ fn discharge_requirement<'db>(
     predicate: Body<'db>,
     args: Vec<TyId<'db>>,
     caller: Option<GenericParamOwner<'db>>,
-) -> Discharge<'db> {
+) -> Discharged<'db> {
     let typed = match &check_predicate_formation(db, predicate).status {
         FormationStatus::WellFormed(typed) => typed,
         FormationStatus::IllFormed => {
-            return Discharge::Fails(RequirementFailure::NotEstablished);
+            return Discharged::without_evidence(Discharge::Fails(
+                RequirementFailure::NotEstablished,
+            ));
         }
-        FormationStatus::Recursive => return Discharge::Fails(RequirementFailure::Recursive),
+        FormationStatus::Recursive => {
+            return Discharged::without_evidence(Discharge::Fails(RequirementFailure::Recursive));
+        }
     };
-    let not_instantiable = Discharge::Fails(RequirementFailure::NotInstantiable);
+    let not_instantiable =
+        Discharged::without_evidence(Discharge::Fails(RequirementFailure::NotInstantiable));
     // The use's arguments name the caller's parameters as its body and
     // assumptions do; premises are stated over the caller's full parameter
     // list instead.
@@ -1696,12 +1777,21 @@ fn discharge_requirement<'db>(
                 Vec::new(),
             );
             let subst = GenericSubst::for_body_owner(db, owner, use_args);
-            match condition_outcome_in(db, owner, subst, impl_env) {
-                ConditionOutcome::True => return Discharge::Holds,
-                ConditionOutcome::False => return Discharge::Fails(RequirementFailure::False),
+            let (outcome, evidence) = condition_outcome_in(db, owner, subst, impl_env);
+            let decided = |discharge| Discharged {
+                discharge,
+                evidence,
+            };
+            match outcome {
+                ConditionOutcome::True => return decided(Discharge::Holds),
+                ConditionOutcome::False => {
+                    return decided(Discharge::Fails(RequirementFailure::False));
+                }
                 // A body that fails its analysis fails whatever the arguments.
                 ConditionOutcome::Failed(cause @ InvalidCause::ConstEvalBodyCheck { .. }) => {
-                    return Discharge::Fails(RequirementFailure::from_evaluation(&cause));
+                    return decided(Discharge::Fails(RequirementFailure::from_evaluation(
+                        &cause,
+                    )));
                 }
                 ConditionOutcome::NotBool
                 | ConditionOutcome::Blocked(_)
@@ -1717,7 +1807,7 @@ fn discharge_requirement<'db>(
                 && a == b
                 && matches!(a, SizePath::Param(_))
             {
-                return Discharge::Holds;
+                return Discharged::without_evidence(Discharge::Holds);
             }
             if let Some(caller) = caller {
                 let Ok(premises) = caller_premises(db, caller) else {
@@ -1734,7 +1824,7 @@ fn discharge_requirement<'db>(
                         return not_instantiable;
                     };
                     if premise_key.as_ref() == Some(key) {
-                        return Discharge::Holds;
+                        return Discharged::without_evidence(Discharge::Holds);
                     }
                     if size_goal.is_some()
                         && let Some((a, b)) = premise_key.and_then(|p| p.size_equality(db))
@@ -1746,18 +1836,20 @@ fn discharge_requirement<'db>(
                 if let Some((a, b)) = size_goal
                     && sizes_connected(&edges, a, b)
                 {
-                    return Discharge::Holds;
+                    return Discharged::without_evidence(Discharge::Holds);
                 }
             }
         }
-        return Discharge::Fails(if key.is_some() {
+        return Discharged::without_evidence(Discharge::Fails(if key.is_some() {
             RequirementFailure::NoMatchingPremise
         } else {
             RequirementFailure::NotForwardable
-        });
+        }));
     }
     let owner = BodyOwner::const_predicate(db, predicate);
-    match condition_outcome(db, owner, GenericSubst::for_body_owner(db, owner, args)) {
+    let (outcome, evidence) =
+        condition_outcome(db, owner, GenericSubst::for_body_owner(db, owner, args));
+    let discharge = match outcome {
         ConditionOutcome::True => Discharge::Holds,
         ConditionOutcome::False => Discharge::Fails(RequirementFailure::False),
         ConditionOutcome::NotBool | ConditionOutcome::Blocked(_) => {
@@ -1766,6 +1858,10 @@ fn discharge_requirement<'db>(
         ConditionOutcome::Failed(cause) => {
             Discharge::Fails(RequirementFailure::from_evaluation(&cause))
         }
+    };
+    Discharged {
+        discharge,
+        evidence,
     }
 }
 
@@ -1777,8 +1873,8 @@ fn requirement_cycle_initial<'db>(
     _predicate: Body<'db>,
     _args: Vec<TyId<'db>>,
     _caller: Option<GenericParamOwner<'db>>,
-) -> Discharge<'db> {
-    Discharge::Fails(RequirementFailure::Recursive)
+) -> Discharged<'db> {
+    Discharged::without_evidence(Discharge::Fails(RequirementFailure::Recursive))
 }
 
 // A predicate reached again while its formation is checked depends on
@@ -1818,6 +1914,7 @@ fn enclosing_item<'db>(db: &'db dyn HirAnalysisDb, scope: ScopeId<'db>) -> ItemK
 fn written_applications<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
+    assumptions: PredicateListId<'db>,
 ) -> FxHashSet<TyId<'db>> {
     fn examined<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, found: &mut FxHashSet<TyId<'db>>) {
         if found.insert(ty) {
@@ -1836,13 +1933,20 @@ fn written_applications<'db>(
         .into_iter()
         .chain(owner.body(db).map(ItemKind::Body))
     {
-        for entry in written_types(db, item) {
+        // Lowering an anonymous constant's enclosing declaration may have
+        // requested this very body. As in check_written_tys, list its syntax
+        // first and use the assumptions under which inference checked it.
+        let entries = match owner {
+            BodyOwner::AnonConstBody { body, .. } => written_type_sites(db, body),
+            _ => written_types(db, item),
+        };
+        for entry in entries {
             if let WrittenEntry::Type(written) = entry {
-                for &ty in written
-                    .valid_lowered(db)
-                    .iter()
-                    .chain(&written.requirements.applications)
-                {
+                let (ty, requirements) = written.lower_in(db, assumptions);
+                if !ty.has_invalid(db) {
+                    examined(db, ty, &mut found);
+                }
+                for &ty in &requirements.applications {
                     examined(db, ty, &mut found);
                 }
             }
@@ -1873,10 +1977,19 @@ pub(crate) fn check_declared_type_requirements<'db>(
 #[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
 pub(super) enum WrittenEntry<'db> {
     /// Anonymous constants written in a type or trait reference, each with
-    /// the type its position checks it against.
-    ConstBodies(Vec<(Body<'db>, TyId<'db>)>),
+    /// the type its position checks it against, and where they are written:
+    /// the written type that carries them, unless they are written in a trait
+    /// reference. The final span is the declaration judgment site. Only a
+    /// path outside a predicate identifies individual constant arguments.
+    ConstBodies(
+        Vec<(Body<'db>, TyId<'db>)>,
+        Option<ItemMember>,
+        Option<DynLazySpan<'db>>,
+        Option<DynLazySpan<'db>>,
+        bool,
+    ),
     /// A written type, listed after the types nested in it.
-    Type(WrittenType<'db>),
+    Type(Box<WrittenType<'db>>),
     /// A projection a qualified path names in a body's expression or
     /// pattern, as `<V<T> as Ty>::A` in `<V<T> as Ty>::A { x }`.
     Projection(WrittenProjection<'db>),
@@ -1886,6 +1999,8 @@ pub(super) enum WrittenEntry<'db> {
 pub(super) struct WrittenType<'db> {
     pub(super) hir_ty: crate::hir_def::TypeId<'db>,
     span: DynLazySpan<'db>,
+    /// An enclosing predicate or an independently written type within an item.
+    judgment_site: Option<DynLazySpan<'db>>,
     /// Its span as a type, unless it is written as a path, as a `with` key
     /// is.
     ty_span: Option<crate::span::types::LazyTySpan<'db>>,
@@ -1906,12 +2021,29 @@ pub(super) struct WrittenType<'db> {
     /// Whether this type is written inside a generic type parameter default.
     in_default: bool,
     /// The impl or trait member this type belongs to, or `None` for the header.
-    member: Option<crate::visitor::ItemMember>,
+    member: Option<ItemMember>,
 }
 
 impl<'db> WrittenType<'db> {
+    fn lower_in(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        assumptions: PredicateListId<'db>,
+    ) -> (TyId<'db>, std::borrow::Cow<'_, PathRequirements<'db>>) {
+        if let Some(ty) = self.lowered {
+            return (ty, std::borrow::Cow::Borrowed(&self.requirements));
+        }
+        let (ty, requirements) =
+            lower_hir_ty_with_requirements(db, self.hir_ty, self.scope, assumptions, self.position);
+        (ty, std::borrow::Cow::Owned(requirements))
+    }
+
     fn valid_lowered(&self, db: &dyn HirAnalysisDb) -> Option<TyId<'db>> {
         self.lowered.filter(|ty| !ty.has_invalid(db))
+    }
+
+    fn evidence_span(&self) -> DynLazySpan<'db> {
+        self.judgment_site.as_ref().unwrap_or(&self.span).clone()
     }
 }
 
@@ -1963,17 +2095,22 @@ pub(crate) enum Members {
     /// supertraits and `where` clause.
     Header,
     /// Its header and one member.
-    HeaderAnd(crate::visitor::ItemMember),
+    HeaderAnd(ItemMember),
+    /// Its header and the bounds of its associated types.
+    HeaderAndBounds,
     /// Only one member, without its header.
-    Only(crate::visitor::ItemMember),
+    Only(ItemMember),
 }
 
 impl Members {
-    fn keeps(self, member: Option<crate::visitor::ItemMember>) -> bool {
+    fn keeps(self, member: Option<ItemMember>) -> bool {
         match self {
             Members::All => true,
             Members::Header => member.is_none(),
             Members::HeaderAnd(wanted) => member.is_none() || member == Some(wanted),
+            Members::HeaderAndBounds => {
+                matches!(member, None | Some(ItemMember::AssocTypeBounds(_)))
+            }
             Members::Only(wanted) => member == Some(wanted),
         }
     }
@@ -2059,8 +2196,6 @@ fn collect_written_type_trust_goals<'db>(
         let WrittenEntry::Type(written) = entry else {
             continue;
         };
-        // Generic type parameter defaults (`written.in_default`) are deferred
-        // to the PR 3 default-application reliance pass.
         if written.in_default || !members.keeps(written.member) {
             continue;
         }
@@ -2068,11 +2203,499 @@ fn collect_written_type_trust_goals<'db>(
             .extend(written.requirements.bounds.iter().copied());
         out.projections
             .extend(written.requirements.projections.iter().copied());
+        for &(goal, name) in &written.requirements.projection_goals {
+            out.bounds.insert(goal);
+            if let Some(proj) = name {
+                out.projections
+                    .insert(crate::analysis::ty::const_ty::AssocProjection {
+                        inst: goal,
+                        name: proj.name,
+                    });
+            }
+        }
         for (alias, args) in &written.requirements.alias_uses {
             hit_cycle |= collect_alias_trust_goals(db, *alias, args, visited, memo, out);
         }
     }
     hit_cycle
+}
+
+/// The written associated-type projections of the types of `item` that
+/// `members` selects: the trait instance and the associated type each names,
+/// as written.
+pub(crate) fn written_type_projected<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    members: Members,
+) -> Vec<(TraitInstId<'db>, ProjectionName<'db>)> {
+    let mut visited = FxHashSet::default();
+    let mut goals = Vec::new();
+    collect_written_projection_goals(db, item, members, &mut visited, &mut goals);
+    goals
+        .into_iter()
+        .filter_map(|(goal, name)| Some((goal, name?)))
+        .collect()
+}
+
+/// Expands the trait bounds and written associated-type projection goals carried
+/// inside `alias` when instantiated with `args`.
+pub(super) fn alias_projection_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+) -> Vec<ProjectionGoal<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut goals = Vec::new();
+    collect_alias_projection_goals(db, alias, args, &mut visited, &mut goals);
+    goals
+}
+
+fn collect_alias_projection_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<ProjectionGoal<'db>>,
+) {
+    if !visited.insert(alias) {
+        return;
+    }
+    let mut raw = Vec::new();
+    collect_written_projection_goals(
+        db,
+        ItemKind::TypeAlias(alias),
+        Members::All,
+        visited,
+        &mut raw,
+    );
+    visited.remove(&alias);
+    if raw.is_empty() {
+        return;
+    }
+    if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
+        for (goal, name) in raw {
+            if let Ok(instantiated) = substitute_complete(db, goal, &subst) {
+                out.push((instantiated, name));
+            }
+        }
+    } else if args.is_empty() {
+        out.extend(raw);
+    }
+}
+
+fn collect_written_projection_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    members: Members,
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<ProjectionGoal<'db>>,
+) {
+    for entry in written_types_query(db, WrittenTypeRegion::new(db, item, members)) {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        if written.in_default || !members.keeps(written.member) {
+            continue;
+        }
+        out.extend(
+            written
+                .requirements
+                .bounds
+                .iter()
+                .map(|&bound| (bound, None)),
+        );
+        out.extend(written.requirements.projection_goals.iter().copied());
+        for (alias, args) in &written.requirements.alias_uses {
+            collect_alias_projection_goals(db, *alias, args, visited, out);
+        }
+    }
+}
+
+/// A local default already owns the comparison its declaration made.
+/// Compare the goal after substitution and keep the named member read
+/// separate, since it can still reveal additional requirements.
+pub(crate) fn default_owns_projection<'db>(
+    db: &'db dyn HirAnalysisDb,
+    origin: crate::Ingot<'db>,
+    goal: TraitInstId<'db>,
+    name: Option<ProjectionName<'db>>,
+) -> bool {
+    let Some((owner, index)) = name.and_then(|p| p.source) else {
+        return false;
+    };
+    owner.scope().ingot(db) == origin
+        && default_written_requirements(db, owner, index)
+            .0
+            .iter()
+            .any(|&(original, _)| original == goal)
+}
+
+/// What the written default of the type parameter `param_idx` of `owner`
+/// requires and evaluates, as written (in terms of the owner's parameters):
+/// the trait goals that reliance proves (bounds, projections and an alias's)
+/// and the constants. A declaration judges nested applications as written.
+/// Only a use that takes the default carries them under substitution.
+pub(crate) fn default_written_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    param_idx: usize,
+) -> (Vec<ProjectionGoal<'db>>, Vec<WrittenConst<'db>>) {
+    let view = owner.param_view(db, param_idx);
+    let crate::hir_def::GenericParam::Type(param) = view.param else {
+        return (Vec::new(), Vec::new());
+    };
+    if param.default_ty.is_none() {
+        return (Vec::new(), Vec::new());
+    }
+    let default_span: DynLazySpan<'db> = view.span().into_type_param().default_ty().into();
+    let entries = written_types(db, owner.scope().item());
+    let Some(top) = entries.iter().position(
+        |entry| matches!(entry, WrittenEntry::Type(written) if written.span == default_span),
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    let WrittenEntry::Type(top_entry) = &entries[top] else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut goals = Vec::new();
+    let mut consts = Vec::new();
+    let mut visited = FxHashSet::default();
+    for (index, entry) in entries
+        .iter()
+        .enumerate()
+        .take(top + 1)
+        .skip(top_entry.nested_from)
+    {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        goals.extend(
+            written
+                .requirements
+                .bounds
+                .iter()
+                .map(|&bound| (bound, None)),
+        );
+        goals.extend(written.requirements.projection_goals.iter().copied());
+        // A named argument has a written type entry of its own. Give it the
+        // same occurrence as any other written constant. Braced arguments
+        // and array lengths have anonymous bodies checked by the parameter.
+        let named = written
+            .lowered
+            .is_some_and(|ty| matches!(ty.data(db), TyData::ConstTy(_)));
+        for &record in &written.requirements.consts {
+            consts.push(if named {
+                WrittenConst::in_type(
+                    record,
+                    ItemKind::from(owner),
+                    (Members::All, index),
+                    written.judgment_site.clone(),
+                )
+            } else {
+                WrittenConst::from_record(record)
+            });
+        }
+        for (alias, args) in &written.requirements.alias_uses {
+            collect_alias_projection_goals(db, *alias, args, &mut visited, &mut goals);
+            collect_alias_consts(db, *alias, args, &mut visited, &mut consts);
+        }
+    }
+    (goals, consts)
+}
+
+/// An unevaluated constant or evidence of an applied type default.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WrittenConst<'db> {
+    /// Code already run to apply a default, before any later substitution.
+    pub(crate) applied: PackageEvidence<'db>,
+    pub(crate) term: RecordedTerm<'db>,
+    pub(crate) expected: Option<TyId<'db>>,
+    pub(crate) judgment_site: Option<DynLazySpan<'db>>,
+    pub(crate) argument: Option<Body<'db>>,
+    /// The item that writes it, with the constant as written there, before any
+    /// instantiation.
+    pub(crate) source: Option<WrittenSource<'db>>,
+}
+
+/// Where a written constant is declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum WrittenSource<'db> {
+    Constant {
+        item: ItemKind<'db>,
+        /// Region and index in its written types, absent for a constant parameter default.
+        entry: Option<(Members, usize)>,
+        const_ty: TyId<'db>,
+        expected: Option<TyId<'db>>,
+    },
+    /// A use of a type default inherits the declaration's judgments, including
+    /// applications nested in its written type, before substituting arguments.
+    TypeDefault {
+        owner: GenericParamOwner<'db>,
+        index: usize,
+    },
+}
+
+impl<'db> WrittenConst<'db> {
+    pub(crate) fn from_record((term, expected, source, applied): RecordedConst<'db>) -> Self {
+        Self {
+            term,
+            expected,
+            source,
+            applied,
+            judgment_site: None,
+            argument: None,
+        }
+    }
+
+    fn in_type(
+        record: RecordedConst<'db>,
+        item: ItemKind<'db>,
+        entry: (Members, usize),
+        judgment_site: Option<DynLazySpan<'db>>,
+    ) -> Self {
+        let mut written = Self::from_record(record);
+        written.judgment_site = judgment_site;
+        if let RecordedTerm::Constant(const_ty) = written.term {
+            written.source.get_or_insert(WrittenSource::Constant {
+                item,
+                entry: Some(entry),
+                const_ty,
+                expected: written.expected,
+            });
+        }
+        written
+    }
+
+    pub(super) fn fold_terms(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        folder: &mut impl crate::analysis::ty::fold::TyFolder<'db>,
+    ) {
+        if let RecordedTerm::Constant(ty) = &mut self.term {
+            *ty = ty.fold_with(db, folder);
+            self.expected = self.expected.map(|expected| expected.fold_with(db, folder));
+        }
+    }
+
+    /// The constant with the generic parameters of `subst` replaced.
+    pub(crate) fn substituted(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        subst: &CompleteSubst<'db>,
+    ) -> Option<Self> {
+        let RecordedTerm::Constant(ty) = self.term else {
+            return Some(self);
+        };
+        let expected = self
+            .expected
+            .map(|ty| substitute_complete(db, ty, subst))
+            .transpose();
+        match (substitute_complete(db, ty, subst), expected) {
+            (Ok(ty), Ok(expected)) => Some(Self {
+                term: RecordedTerm::Constant(ty),
+                expected,
+                ..self
+            }),
+            _ => self.applied_only(),
+        }
+    }
+
+    fn applied_only(self) -> Option<Self> {
+        if self.applied.is_empty() {
+            return None;
+        }
+        match self.term {
+            RecordedTerm::Constant(_) => Some(Self {
+                term: RecordedTerm::SubstitutionFailed,
+                expected: None,
+                ..self
+            }),
+            _ => Some(self),
+        }
+    }
+}
+
+/// The constants written in the types of `item` (array lengths and constant
+/// arguments, unevaluated, each as a constant type), excluding generic
+/// parameter defaults, which are only evaluated when not overridden.
+pub(crate) fn written_type_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<WrittenConst<'db>> {
+    written_consts_in(db, item, Members::All)
+}
+
+/// Index the original occurrence, even when several references name the
+/// same constant. The entry is from the same tracked list as the source.
+pub(crate) fn written_const_span<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    (members, entry): (Members, usize),
+    const_ty: TyId<'db>,
+) -> Option<DynLazySpan<'db>> {
+    match written_types_query(db, WrittenTypeRegion::new(db, item, members)).get(entry)? {
+        WrittenEntry::Projection(_) => None,
+        WrittenEntry::Type(written) => Some(written.span.clone()),
+        WrittenEntry::ConstBodies(bodies, _, span, _, _) => span.clone().or_else(|| {
+            bodies.iter().find_map(|&(body, expected)| {
+                (TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None))
+                    == const_ty)
+                    .then(|| body.span().into())
+            })
+        }),
+    }
+}
+
+/// The constants written in the types of `item` that `members` selects.
+pub(crate) fn written_consts_in<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    members: Members,
+) -> Vec<WrittenConst<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut consts = Vec::new();
+    collect_written_consts(db, item, members, &mut visited, &mut consts);
+    consts
+}
+
+/// The constants written in `alias`'s declaration, with `args` for its
+/// parameters.
+pub(super) fn alias_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+) -> Vec<WrittenConst<'db>> {
+    let mut visited = FxHashSet::default();
+    let mut consts = Vec::new();
+    collect_alias_consts(db, alias, args, &mut visited, &mut consts);
+    consts
+}
+
+fn collect_alias_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: crate::hir_def::TypeAlias<'db>,
+    args: &[TyId<'db>],
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<WrittenConst<'db>>,
+) {
+    if !visited.insert(alias) {
+        return;
+    }
+    let mut raw = Vec::new();
+    collect_written_consts(
+        db,
+        ItemKind::TypeAlias(alias),
+        Members::All,
+        visited,
+        &mut raw,
+    );
+    visited.remove(&alias);
+    if raw.is_empty() {
+        return;
+    }
+    if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
+        for written in raw {
+            if let Some(instantiated) = written.substituted(db, &subst) {
+                out.push(instantiated);
+            }
+        }
+    } else if args.is_empty() {
+        out.extend(raw);
+    } else {
+        out.extend(raw.into_iter().filter_map(WrittenConst::applied_only));
+    }
+}
+
+fn collect_written_consts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    members: Members,
+    visited: &mut FxHashSet<crate::hir_def::TypeAlias<'db>>,
+    out: &mut Vec<WrittenConst<'db>>,
+) {
+    let mut arguments = FxHashSet::default();
+    let mut last_seen = rustc_hash::FxHashMap::default();
+    for (index, entry) in written_types_query(db, WrittenTypeRegion::new(db, item, members))
+        .iter()
+        .enumerate()
+    {
+        // The constants written in a trait reference (an impl header's, a
+        // bound's), which have no type of their own: the position gives it.
+        if let WrittenEntry::ConstBodies(bodies, member, _, judgment_site, is_argument) = entry {
+            if !members.keeps(*member) {
+                continue;
+            }
+            for &(body, expected) in bodies {
+                if *is_argument {
+                    arguments.insert(body);
+                }
+                let const_ty =
+                    TyId::const_ty(db, ConstTyId::from_body(db, body, Some(expected), None));
+                out.push(WrittenConst {
+                    applied: PackageEvidence::default(),
+                    term: RecordedTerm::Constant(const_ty),
+                    expected: Some(expected),
+                    judgment_site: judgment_site.clone(),
+                    argument: is_argument.then_some(body),
+                    source: Some(WrittenSource::Constant {
+                        item,
+                        entry: Some((members, index)),
+                        const_ty,
+                        expected: Some(expected),
+                    }),
+                });
+            }
+            continue;
+        }
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        if written.in_default {
+            continue;
+        }
+        if !members.keeps(written.member) {
+            continue;
+        }
+        // Recursive lowering records child terms again in their enclosing
+        // types. Only the innermost occurrence owns a repeated record. Two
+        // siblings are outside each other's nested ranges and keep both sites.
+        for &record in &written.requirements.consts {
+            // Resolving an argument and checking it against a parameter can
+            // record different expectations or evidence for the same term.
+            // Keep both contributions at the original child's occurrence.
+            let key = (record.0, record.2);
+            let (entry, site) = match last_seen.get(&key) {
+                Some(&(prior, previous, site)) if written.nested_from <= prior && prior < index => {
+                    if previous == record {
+                        continue;
+                    }
+                    (prior, Option::clone(site))
+                }
+                _ => {
+                    let site = &written.judgment_site;
+                    last_seen.insert(key, (index, record, site));
+                    (index, site.clone())
+                }
+            };
+            let mut constant = WrittenConst::in_type(record, item, (members, entry), site);
+            if let RecordedTerm::Constant(ty) = record.0
+                && let TyData::ConstTy(ct) = ty.data(db)
+                && let ConstTyData::UnEvaluated { body, .. } = ct.data(db)
+                && arguments.contains(body)
+            {
+                constant.argument = Some(*body);
+            }
+            out.push(constant);
+        }
+        for (alias, args) in &written.requirements.alias_uses {
+            let first = out.len();
+            collect_alias_consts(db, *alias, args, visited, out);
+            for constant in &mut out[first..] {
+                constant.judgment_site = written.judgment_site.clone();
+                constant.argument = None;
+            }
+        }
+    }
 }
 
 #[salsa::interned]
@@ -2142,16 +2765,16 @@ fn collect_written<'db>(
     lower: bool,
     members: Members,
 ) -> Vec<WrittenEntry<'db>> {
-    use crate::hir_def::{TraitRefId, TypeKind};
+    use crate::hir_def::{TraitRefId, TypeKind, WherePredicate};
     use crate::span::types::LazyTySpan;
     use crate::visitor::{
         Visitor, VisitorCtxt,
         prelude::{
             LazyBodySpan, LazyExprSpan, LazyGenericArgSpan, LazyItemSpan, LazyPathSpan,
-            LazyStmtSpan, LazyTraitRefSpan,
+            LazyStmtSpan, LazyTraitRefSpan, LazyWherePredicateSpan,
         },
         walk_body, walk_expr, walk_generic_arg, walk_item, walk_path, walk_stmt, walk_trait_ref,
-        walk_type,
+        walk_type, walk_where_predicate,
     };
     struct Collector<'db> {
         db: &'db dyn HirAnalysisDb,
@@ -2159,10 +2782,11 @@ fn collect_written<'db>(
         /// Whether types are lowered and their anonymous constants listed.
         lower: bool,
         entries: Vec<WrittenEntry<'db>>,
-        /// Type parameter defaults, and how deep the walk is inside one.
+        /// The spans of the type parameter defaults: a default is told from
+        /// another occurrence of the same written type by where it is.
         /// `check_generic_default_bodies` owns the anonymous constants there,
         /// and finds them with the same rule (`written_type_const_args`).
-        defaults: FxHashSet<crate::hir_def::TypeId<'db>>,
+        defaults: FxHashSet<DynLazySpan<'db>>,
         default_depth: usize,
         /// The statement being walked, in a body.
         stmt: Option<StmtId>,
@@ -2170,10 +2794,11 @@ fn collect_written<'db>(
         /// How deep the walk is inside a written type.
         type_depth: usize,
         members: Members,
-        member: Option<crate::visitor::ItemMember>,
+        member: Option<ItemMember>,
+        where_predicate: Option<DynLazySpan<'db>>,
     }
     impl<'db> Visitor<'db> for Collector<'db> {
-        fn enter_member(&mut self, member: crate::visitor::ItemMember) {
+        fn enter_member(&mut self, member: ItemMember) {
             self.member = Some(member);
         }
 
@@ -2204,11 +2829,23 @@ fn collect_written<'db>(
             param: &crate::hir_def::GenericParam<'db>,
         ) {
             if let crate::hir_def::GenericParam::Type(param) = param
-                && let Some(default) = param.default_ty
+                && param.default_ty.is_some()
+                && let Some(span) = ctxt.span()
             {
-                self.defaults.insert(default);
+                self.defaults
+                    .insert(span.into_type_param().default_ty().into());
             }
             crate::visitor::walk_generic_param(self, ctxt, param);
+        }
+
+        fn visit_where_predicate(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyWherePredicateSpan<'db>>,
+            predicate: &WherePredicate<'db>,
+        ) {
+            let outer = std::mem::replace(&mut self.where_predicate, ctxt.span().map(Into::into));
+            walk_where_predicate(self, ctxt, predicate);
+            self.where_predicate = outer;
         }
 
         fn visit_trait_ref(
@@ -2218,13 +2855,20 @@ fn collect_written<'db>(
         ) {
             if let Some(path) = trait_ref.path(self.db).to_opt()
                 && self.lower
+                && self.members.keeps(self.member)
                 && self.default_depth == 0
             {
                 let scope = ctxt.scope();
                 let bodies =
                     trait_ref_const_args(self.db, path, scope, assumptions_at(self.db, scope));
                 if !bodies.is_empty() {
-                    self.entries.push(WrittenEntry::ConstBodies(bodies));
+                    self.entries.push(WrittenEntry::ConstBodies(
+                        bodies,
+                        self.member,
+                        None,
+                        self.where_predicate.clone(),
+                        self.where_predicate.is_none(),
+                    ));
                 }
             }
             walk_trait_ref(self, ctxt, trait_ref);
@@ -2366,7 +3010,13 @@ fn collect_written<'db>(
             {
                 let bodies = trait_ref_const_args(db, parent, scope, assumptions_at(db, scope));
                 if !bodies.is_empty() {
-                    self.entries.push(WrittenEntry::ConstBodies(bodies));
+                    self.entries.push(WrittenEntry::ConstBodies(
+                        bodies,
+                        self.member,
+                        None,
+                        self.where_predicate.clone(),
+                        self.where_predicate.is_none(),
+                    ));
                 }
             }
             let params = (self.lower && self.default_depth == 0).then(|| {
@@ -2386,8 +3036,13 @@ fn collect_written<'db>(
                     .and_then(Option::as_ref)
                     .and_then(|param| param.expected)
                 {
-                    this.entries
-                        .push(WrittenEntry::ConstBodies(vec![(body, expected)]));
+                    this.entries.push(WrittenEntry::ConstBodies(
+                        vec![(body, expected)],
+                        this.member,
+                        None,
+                        this.where_predicate.clone(),
+                        this.where_predicate.is_none(),
+                    ));
                     return;
                 }
                 let stmt = this.stmt.take();
@@ -2410,15 +3065,40 @@ fn collect_written<'db>(
             position: TypePosition,
             walk_nested: impl FnOnce(&mut Self),
         ) {
+            // Restrict the walk before even asking for assumptions. Lowering
+            // an unrelated member can already evaluate its constants.
+            if !self.members.keeps(self.member) {
+                return;
+            }
             let db = self.db;
-            let in_default = self.defaults.contains(&hir_ty);
+            let in_default = span
+                .as_ref()
+                .is_some_and(|span| self.defaults.contains(span));
             self.default_depth += usize::from(in_default);
-            let (lowered, requirements) = if self.lower && self.members.keeps(self.member) {
+            // A predicate owns the whole requirement. Otherwise fields and
+            // nested types have their own span inside the declaration.
+            let judgment_site = self.where_predicate.clone().or_else(|| {
+                if self.type_depth != 0
+                    || matches!(self.root, ItemKind::Struct(_) | ItemKind::Enum(_))
+                {
+                    span.clone()
+                } else {
+                    None
+                }
+            });
+            let (lowered, requirements) = if self.lower {
                 let assumptions = assumptions_at(db, scope);
                 if self.default_depth == 0 {
                     let bodies = written_const_args(db, hir_ty, scope, assumptions);
                     if !bodies.is_empty() {
-                        self.entries.push(WrittenEntry::ConstBodies(bodies));
+                        self.entries.push(WrittenEntry::ConstBodies(
+                            bodies,
+                            self.member,
+                            span.clone(),
+                            judgment_site.clone(),
+                            self.where_predicate.is_none()
+                                && matches!(hir_ty.data(db), TypeKind::Path(_)),
+                        ));
                     }
                 }
                 let (ty, requirements) =
@@ -2432,9 +3112,10 @@ fn collect_written<'db>(
             walk_nested(self);
             self.type_depth -= 1;
             if let Some(span) = span {
-                self.entries.push(WrittenEntry::Type(WrittenType {
+                self.entries.push(WrittenEntry::Type(Box::new(WrittenType {
                     hir_ty,
                     span,
+                    judgment_site,
                     ty_span,
                     scope,
                     stmt: self.stmt,
@@ -2445,7 +3126,7 @@ fn collect_written<'db>(
                     nested_from,
                     in_default: self.default_depth > 0,
                     member: self.member,
-                }));
+                })));
             }
             self.default_depth -= usize::from(in_default);
         }
@@ -2462,6 +3143,7 @@ fn collect_written<'db>(
         type_depth: 0,
         members,
         member: None,
+        where_predicate: None,
     };
     collector.visit_item(&mut VisitorCtxt::with_item(db, root), root);
     collector.entries
@@ -2485,56 +3167,60 @@ fn lower_hir_ty_with_requirements<'db>(
     position: TypePosition,
 ) -> (TyId<'db>, PathRequirements<'db>) {
     use crate::hir_def::TypeKind;
-    let (ty, resolutions, projections, formed_types, path) = match hir_ty.data(db) {
-        TypeKind::Path(Partial::Present(path)) => {
-            let lowered = lower_hir_ty_with_resolutions(
-                db,
-                hir_ty,
-                scope,
-                assumptions,
-                position,
-                ConstBodyLowering::Eager,
-            );
-            let resolutions = lowered.resolutions;
-            let resolutions = if path.len(db) > 1 {
-                resolutions
-            } else {
-                let own = resolutions
-                    .into_iter()
-                    .rfind(|(resolved, _)| resolved == path);
-                own.into_iter().collect()
-            };
-            (
-                lowered.ty,
-                resolutions,
-                lowered.projections,
-                lowered.formed_types,
-                Some(path),
-            )
-        }
-        _ => (
-            match position {
-                TypePosition::Type => lower_hir_ty(db, hir_ty, scope, assumptions),
-                TypePosition::GenericArg => {
-                    lower_hir_ty_with_resolutions(
-                        db,
-                        hir_ty,
-                        scope,
-                        assumptions,
-                        TypePosition::GenericArg,
-                        ConstBodyLowering::Eager,
-                    )
-                    .ty
-                }
-            },
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-        ),
-    };
+    let (ty, resolutions, projections, projection_goals, consts, formed_types, path) =
+        match hir_ty.data(db) {
+            TypeKind::Path(Partial::Present(path)) => {
+                let lowered = lower_hir_ty_with_resolutions(
+                    db,
+                    hir_ty,
+                    scope,
+                    assumptions,
+                    position,
+                    ConstBodyLowering::Eager,
+                );
+                let resolutions = lowered.resolutions;
+                let resolutions = if path.len(db) > 1 {
+                    resolutions
+                } else {
+                    let own = resolutions
+                        .into_iter()
+                        .rfind(|(resolved, _)| resolved == path);
+                    own.into_iter().collect()
+                };
+                (
+                    lowered.ty,
+                    resolutions,
+                    lowered.projections,
+                    lowered.projection_goals,
+                    lowered.consts,
+                    lowered.formed_types,
+                    Some(path),
+                )
+            }
+            _ => {
+                let lowered = lower_hir_ty_with_resolutions(
+                    db,
+                    hir_ty,
+                    scope,
+                    assumptions,
+                    position,
+                    ConstBodyLowering::Eager,
+                );
+                (
+                    lowered.ty,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    lowered.consts,
+                    Vec::new(),
+                    None,
+                )
+            }
+        };
     let mut requirements = PathRequirements {
         projections,
+        projection_goals,
+        consts,
         formed_types,
         ..Default::default()
     };
@@ -2567,34 +3253,398 @@ fn written_type_check<'db>(
     db: &'db dyn HirAnalysisDb,
     item: ItemKind<'db>,
 ) -> &'db Vec<FuncBodyDiag<'db>> {
-    written_type_check_query(db, WrittenTypeRegion::new(db, item, Members::All))
+    &written_type_check_query(db, WrittenTypeRegion::new(db, item, Members::All)).diags
 }
 
-#[salsa::tracked]
+/// The unsafe code used by the evaluations that discharging the requirements
+/// of the types written in `item` made, for the types that `members` selects.
+pub(crate) fn declared_requirement_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    members: Members,
+) -> Vec<(DynLazySpan<'db>, PackageEvidence<'db>)> {
+    written_requirement_evidence_query(db, WrittenTypeRegion::new(db, item, members), None, None)
+        .iter()
+        .filter(|entry| !entry.evidence.is_empty())
+        .map(|entry| (entry.span.clone(), entry.evidence))
+        .collect()
+}
+
+/// Reapply a selected member's written requirements in the environment
+/// where it was read, including the pins and bounds of its applied ADTs.
+pub(crate) fn member_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    member: ItemMember,
+    requester: crate::Ingot<'db>,
+    subst: Option<CompleteSubst<'db>>,
+) -> impl Iterator<
+    Item = (
+        PackageEvidence<'db>,
+        &'db [(TraitInstId<'db>, ProjectionName<'db>)],
+    ),
+> {
+    let region = WrittenTypeRegion::new(db, item, Members::Only(member));
+    written_requirement_evidence_query(db, region, subst, Some(requester))
+        .iter()
+        .map(|entry| (entry.evidence, entry.projections.as_slice()))
+}
+
+/// Reading a projection selects a member, in addition to asking the
+/// candidate question. Declarations read it at the occurrence below, while
+/// instances read the projection after substitution.
+pub(crate) fn written_projection_sites<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    defaults_only: bool,
+) -> impl Iterator<
+    Item = (
+        DynLazySpan<'db>,
+        &'db [(TraitInstId<'db>, ProjectionName<'db>)],
+    ),
+> {
+    written_requirement_evidence_query(
+        db,
+        WrittenTypeRegion::new(db, item, Members::All),
+        None,
+        None,
+    )
+    .iter()
+    .filter(move |entry| (!defaults_only || entry.in_default) && !entry.projections.is_empty())
+    .map(|entry| (entry.span.clone(), entry.projections.as_slice()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+struct WrittenEvidence<'db> {
+    /// The index in the authored entries, including entries without evidence.
+    index: usize,
+    span: DynLazySpan<'db>,
+    in_default: bool,
+    evidence: PackageEvidence<'db>,
+    projections: Vec<(TraitInstId<'db>, ProjectionName<'db>)>,
+}
+
+/// The written entries are in postorder. Keep only completed subtree roots
+/// so a parent can skip its children without suppressing equal siblings.
+#[derive(Default)]
+struct WrittenRoots<'db>(Vec<(usize, TyId<'db>)>);
+
+#[derive(Default)]
+struct WrittenAdts<'db> {
+    pins: Vec<TyId<'db>>,
+    direct_len: usize,
+    defaults: Vec<TraitInstId<'db>>,
+}
+
+impl<'db> WrittenAdts<'db> {
+    fn direct(pins: Vec<TyId<'db>>) -> Self {
+        Self {
+            direct_len: pins.len(),
+            pins,
+            defaults: Vec::new(),
+        }
+    }
+
+    fn omitted(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        owner: GenericParamOwner<'db>,
+        explicit: usize,
+        args: &[TyId<'db>],
+        requester: crate::Ingot<'db>,
+        member: Option<&CompleteSubst<'db>>,
+    ) {
+        for (index, &arg) in args.iter().enumerate().skip(explicit) {
+            let nested = adt_types_in(db, arg, FxHashSet::default(), None, member);
+            if nested.is_empty() {
+                continue;
+            }
+            if !arg.is_const_ty(db)
+                && let Ok(Some(GenericDefault::Type { ty: template, .. })) =
+                    generic_default(db, owner, index)
+            {
+                let applied = member
+                    .and_then(|subst| substitute_complete(db, arg, subst).ok())
+                    .unwrap_or(arg);
+                let (goals, _) = applied_default_goals(
+                    db,
+                    owner,
+                    template.instantiate_identity(),
+                    applied,
+                    None,
+                    owner.scope().ingot(db) == requester,
+                );
+                self.defaults.extend(goals);
+            } else {
+                self.defaults.extend(
+                    nested
+                        .iter()
+                        .flat_map(|&ty| type_requirement_goals(db, ty).list(db).iter().copied()),
+                );
+            }
+            self.pins.extend(nested);
+        }
+    }
+}
+
+impl<'db> WrittenRoots<'db> {
+    fn adts(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        index: usize,
+        written: &WrittenType<'db>,
+        requester: Option<crate::Ingot<'db>>,
+        member: Option<&CompleteSubst<'db>>,
+    ) -> WrittenAdts<'db> {
+        use crate::analysis::name_resolution::{NameResKind, resolve_type_path_definition};
+
+        let mut children = FxHashSet::default();
+        while self
+            .0
+            .last()
+            .is_some_and(|&(i, _)| i >= written.nested_from)
+        {
+            children.insert(self.0.pop().unwrap().1);
+        }
+        let Some(ty) = written.valid_lowered(db) else {
+            return WrittenAdts::default();
+        };
+        self.0.push((index, ty));
+
+        // Visit an alias's template *before* substitution. In (T, D<3>),
+        // using D<3> for T leaves the second D<3> owned by the alias use.
+        // In (T, T), both copies belong to the single argument occurrence.
+        if let Some(&(alias, ref args)) = written.requirements.alias_uses.last()
+            && let Some(path) = written.hir_ty.as_path(db)
+            && matches!(resolve_type_path_definition(db, path, written.scope),
+                Some(NameResKind::Scope(ScopeId::Item(ItemKind::TypeAlias(def)))) if def == alias)
+            && let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.clone())
+        {
+            let template = lower_type_alias(db, alias)
+                .alias_to(db)
+                .instantiate_identity();
+            let mut adts = WrittenAdts::direct(adt_types_in(
+                db,
+                template,
+                FxHashSet::default(),
+                Some(&subst),
+                member,
+            ));
+            adts.omitted(
+                db,
+                alias.into(),
+                path.generic_args(db).len(db),
+                args,
+                requester.unwrap_or_else(|| written.scope.ingot(db)),
+                member,
+            );
+            return adts;
+        }
+        if let Some(adt) = ty.adt_def(db)
+            && let Some(path) = written.hir_ty.as_path(db)
+            && let explicit = path.generic_args(db).len(db)
+            && let args = ty.generic_args(db)
+            && explicit < args.len()
+            && let owner = adt.as_generic_param_owner(db)
+            && matches!(resolve_type_path_definition(db, path, written.scope),
+                Some(NameResKind::Scope(scope)) if scope == owner.scope())
+        {
+            // Keep direct constructors separate from completed arguments.
+            children.extend(&args[explicit..]);
+            let mut adts = WrittenAdts::direct(adt_types_in(db, ty, children, None, member));
+            adts.omitted(
+                db,
+                owner,
+                explicit,
+                args,
+                requester.unwrap_or_else(|| written.scope.ingot(db)),
+                member,
+            );
+            return adts;
+        }
+        WrittenAdts::direct(adt_types_in(db, ty, children, None, member))
+    }
+}
+
+fn written_requirement_evidence_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    region: WrittenTypeRegion<'db>,
+    subst: Option<CompleteSubst<'db>>,
+    requester: Option<crate::Ingot<'db>>,
+) -> &'db Vec<WrittenEvidence<'db>> {
+    let entries = written_requirement_evidence_query_cached(db, region, subst, requester);
+    if crate::analysis::semantic::ctfe::oracle::enabled() {
+        for entry in entries {
+            entry.evidence.record_for_oracle(db);
+        }
+    }
+    entries
+}
+
+/// Candidate charges belong to trust evidence. Checking the ordinary
+/// requirements of written types does not need their dependency-graph reads.
+#[salsa::tracked(returns(ref), cycle_initial = written_requirement_evidence_cycle_initial)]
+fn written_requirement_evidence_query_cached<'db>(
+    db: &'db dyn HirAnalysisDb,
+    region: WrittenTypeRegion<'db>,
+    subst: Option<CompleteSubst<'db>>,
+    // Ownership depends on who reads the member. Candidate visibility stays lexical.
+    requester: Option<crate::Ingot<'db>>,
+) -> Vec<WrittenEvidence<'db>> {
+    let mut roots = WrittenRoots::default();
+    let mut projected_at = FxHashMap::default();
+    let mut candidate_evidence = Vec::new();
+    let mut graph_is_empty = false;
+    for (index, entry) in written_types_query(db, region).iter().enumerate() {
+        let WrittenEntry::Type(written) = entry else {
+            continue;
+        };
+        let origin = || written.scope.ingot(db);
+        let adts = roots.adts(db, index, written, requester, subst.as_ref());
+        let apply = |goal| match &subst {
+            Some(subst) => substitute_complete(db, goal, subst).unwrap_or(goal),
+            None => goal,
+        };
+        // Only fully applied types pose a pin question.
+        let pins = adts
+            .pins
+            .iter()
+            .filter(|&&ty| {
+                ty.adt_def(db)
+                    .is_some_and(|adt| ty.generic_args(db).len() == adt.params(db).len())
+            })
+            .map(|&ty| pin_charge(db, ty, origin()));
+        let bounds = adts.pins[..adts.direct_len]
+            .iter()
+            .flat_map(|&ty| type_requirement_goals(db, ty).list(db).iter().copied())
+            .chain(adts.defaults);
+        let mut charged = FxHashSet::default();
+        // Lowering a parent can report projections already recorded on a
+        // child. The same projection in a sibling is a separate request.
+        let mut projected = written.requirements.projection_goals.clone();
+        for (alias, args) in &written.requirements.alias_uses {
+            projected.extend(alias_projection_goals(db, *alias, args));
+        }
+        for (goal, _) in &mut projected {
+            *goal = apply(*goal);
+        }
+        projected.retain(|&goal| {
+            projected_at
+                .insert(goal, index)
+                .is_none_or(|last| last < written.nested_from)
+        });
+        let goals = projected
+            .iter()
+            .filter_map(|&(goal, name)| {
+                (!default_owns_projection(db, requester.unwrap_or_else(origin), goal, name))
+                    .then_some(goal)
+            })
+            .chain(written.requirements.bounds.iter().copied().map(apply))
+            .chain(bounds)
+            .filter(|&goal| charged.insert(goal))
+            .map(|goal| candidate_charge(db, Pattern::Trait(goal), origin()));
+        let mut used = EvidenceSink::for_query();
+        for charge in pins.chain(goals) {
+            used.union(db, charge.evidence);
+            // Reuse an empty graph observation only after an actual charge.
+            if charge.graph_is_empty && !crate::analysis::trust_oracle_enabled() {
+                graph_is_empty = true;
+                break;
+            }
+        }
+        let evidence = used.finish(db);
+        let projections: Vec<_> = projected
+            .into_iter()
+            .filter_map(|(goal, name)| Some((goal, name?)))
+            .collect();
+        if !evidence.is_empty() || !projections.is_empty() {
+            candidate_evidence.push(WrittenEvidence {
+                index,
+                projections,
+                span: written.evidence_span(),
+                in_default: written.in_default,
+                evidence,
+            });
+        }
+        if graph_is_empty {
+            break;
+        }
+    }
+
+    let ordinary = &written_type_check_query(db, region).evidence;
+    candidate_evidence
+        .into_iter()
+        .merge_join_by(ordinary, |candidate, ordinary| {
+            candidate.index.cmp(&ordinary.index)
+        })
+        .map(|entry| match entry {
+            EitherOrBoth::Left(candidate) => candidate,
+            EitherOrBoth::Right(ordinary) => ordinary.clone(),
+            EitherOrBoth::Both(mut candidate, ordinary) => {
+                let mut used = EvidenceSink::for_query();
+                // Candidate evidence has precedence for an author seen by both.
+                used.union(db, candidate.evidence);
+                used.union(db, ordinary.evidence);
+                candidate.evidence = used.finish(db);
+                candidate
+            }
+        })
+        .collect()
+}
+
+// A proof can read the requirements of the declaration it is checking.
+// Start its evidence with the same empty set as the written type check.
+fn written_requirement_evidence_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _region: WrittenTypeRegion<'db>,
+    _subst: Option<CompleteSubst<'db>>,
+    _requester: Option<crate::Ingot<'db>>,
+) -> Vec<WrittenEvidence<'db>> {
+    Vec::new()
+}
+
+/// The requirement check of the types written in an item.
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+struct WrittenTypeCheck<'db> {
+    diags: Vec<FuncBodyDiag<'db>>,
+    evidence: Vec<WrittenEvidence<'db>>,
+}
+
+#[salsa::tracked(returns(ref), cycle_initial = written_type_check_cycle_initial)]
 fn written_type_check_query<'db>(
     db: &'db dyn HirAnalysisDb,
     region: WrittenTypeRegion<'db>,
-) -> Vec<FuncBodyDiag<'db>> {
-    let entries = written_types(db, region.item(db));
+) -> WrittenTypeCheck<'db> {
+    let entries = written_types_query(db, region);
     let solve_cx = |scope| {
         TraitSolveCx::new(db, scope).with_assumptions(param_env(db, enclosing_item(db, scope)))
     };
     let mut diags = Vec::new();
+    let mut evidence = Vec::new();
     // The failing application each entry reported, if any.
     let mut reported: Vec<Option<TyId<'db>>> = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
+        let mut used = EvidenceSink::for_query();
+        let mut span = None;
         // A use of an alias meets the bounds of its parameters, as a use of a
         // struct does (`written_bound_failures`). Its requirements are checked
         // once they hold.
         let report = match entry {
             WrittenEntry::Projection(_) => None,
-            WrittenEntry::ConstBodies(bodies) => {
+            WrittenEntry::ConstBodies(bodies, _, _, judgment_site, _) => {
                 for &(body, expected) in bodies {
-                    diags.extend(anon_const_position_check(db, body, expected).diags);
+                    let check = anon_const_position_check(db, body, expected);
+                    diags.extend(check.diags);
+                    for (_, found) in check.evidence {
+                        used.union(db, found);
+                    }
+                    span = Some(judgment_site.clone().unwrap_or_else(|| body.span().into()));
                 }
                 None
             }
             WrittenEntry::Type(written) => {
+                span = Some(written.evidence_span());
                 let alias_bounds = &written.requirements.bounds;
                 let has_unmet_bound = !alias_bounds.is_empty()
                     && !check_goals_wf(db, solve_cx(written.scope), alias_bounds).is_wf();
@@ -2608,14 +3658,22 @@ fn written_type_check_query<'db>(
                         .collect();
                     let unmet = written
                         .valid_lowered(db)
-                        .and_then(|ty| check_type_requirements(db, ty, written.scope, &nested))
+                        .and_then(|ty| {
+                            check_type_requirements(db, ty, written.scope, &nested, &mut used)
+                        })
                         .or_else(|| {
                             written
                                 .requirements
                                 .applications
                                 .iter()
                                 .find_map(|&application| {
-                                    check_path_application(db, application, written.scope, &nested)
+                                    check_path_application(
+                                        db,
+                                        application,
+                                        written.scope,
+                                        &nested,
+                                        &mut used,
+                                    )
                                 })
                         });
                     unmet.map(|unmet| {
@@ -2631,8 +3689,31 @@ fn written_type_check_query<'db>(
             }
         };
         reported.push(report);
+        let found = used.finish(db);
+        if let Some(span) = span
+            && !found.is_empty()
+        {
+            evidence.push(WrittenEvidence {
+                index,
+                span,
+                in_default: false,
+                evidence: found,
+                projections: Vec::new(),
+            });
+        }
     }
-    diags
+    WrittenTypeCheck { diags, evidence }
+}
+
+fn written_type_check_cycle_initial<'db>(
+    _db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _region: WrittenTypeRegion<'db>,
+) -> WrittenTypeCheck<'db> {
+    WrittenTypeCheck {
+        diags: Vec::new(),
+        evidence: Vec::new(),
+    }
 }
 
 /// The bounds of the types written in an item outside its bodies.
@@ -2739,20 +3820,7 @@ pub(super) fn written_bound_failures<'db>(
             continue;
         }
         let (assumptions, solve_cx) = env(written.scope);
-        let owned;
-        let (ty, requirements) = match written.lowered {
-            Some(ty) => (ty, &written.requirements),
-            None => {
-                owned = lower_hir_ty_with_requirements(
-                    db,
-                    written.hir_ty,
-                    written.scope,
-                    assumptions,
-                    written.position,
-                );
-                (owned.0, &owned.1)
-            }
-        };
+        let (ty, requirements) = written.lower_in(db, assumptions);
         let alias_failure = requirements.bounds.iter().find_map(|&bound| {
             let wf = check_goals_wf(db, solve_cx, &[bound]);
             wf.diag(db, written.span.clone(), true)
@@ -2934,6 +4002,224 @@ pub(super) fn written_type_const_args<'db>(
     };
     finder.visit_ty(&mut VisitorCtxt::new(db, scope, span), hir_ty);
     finder.found
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, SalsaValue)]
+struct HeaderSites<'db> {
+    paths: Vec<(HirTyId<'db>, PathId<'db>, ScopeId<'db>)>,
+    bodies: Vec<Body<'db>>,
+}
+
+/// Index the written sites without lowering. Inference can ask whether a
+/// body belongs to the header while that header's constraints are lowering.
+#[salsa::tracked]
+fn candidate_header_sites<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    receiver: Option<(crate::hir_def::Func<'db>, HirTyId<'db>)>,
+) -> HeaderSites<'db> {
+    use crate::visitor::{
+        Visitor, VisitorCtxt,
+        prelude::{LazyBodySpan, LazyGenericParamSpan, LazyItemSpan, LazyTySpan},
+        walk_item, walk_type,
+    };
+    struct Header<'db> {
+        db: &'db dyn HirAnalysisDb,
+        sites: HeaderSites<'db>,
+        member: bool,
+    }
+    impl<'db> Visitor<'db> for Header<'db> {
+        // Methods, member types and constant values belong to their own uses.
+        fn visit_item(&mut self, _: &mut VisitorCtxt<'db, LazyItemSpan<'db>>, _: ItemKind<'db>) {}
+        fn visit_body(&mut self, _: &mut VisitorCtxt<'db, LazyBodySpan<'db>>, body: Body<'db>) {
+            if !self.member {
+                self.sites.bodies.push(body);
+            }
+        }
+        fn enter_member(&mut self, _: ItemMember) {
+            self.member = true;
+        }
+        fn exit_member(&mut self) {
+            self.member = false;
+        }
+
+        fn visit_generic_param(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyGenericParamSpan<'db>>,
+            param: &GenericParam<'db>,
+        ) {
+            if let GenericParam::Type(param) = param
+                && let Some(span) = ctxt.span()
+            {
+                let mut bounds =
+                    VisitorCtxt::new(self.db, ctxt.scope(), span.into_type_param().bounds());
+                self.visit_type_bound_list(&mut bounds, &param.bounds);
+            }
+        }
+
+        fn visit_ty(
+            &mut self,
+            ctxt: &mut VisitorCtxt<'db, LazyTySpan<'db>>,
+            ty: crate::hir_def::TypeId<'db>,
+        ) {
+            if self.member {
+                return;
+            }
+            let db = self.db;
+            if let crate::hir_def::TypeKind::Path(Partial::Present(path)) = ty.data(db) {
+                self.sites.paths.push((ty, *path, ctxt.scope()));
+            }
+            walk_type(self, ctxt, ty);
+        }
+    }
+    let item = owner.into();
+    let mut header = Header {
+        db,
+        sites: HeaderSites::default(),
+        member: false,
+    };
+    walk_item(&mut header, &mut VisitorCtxt::with_item(db, item), item);
+    // The probe compares the written receiver after the target fits.
+    // Keep the rest of the method signature outside this request.
+    if let Some((func, ty)) = receiver {
+        let span = func.span().params().param(0).ty();
+        header.visit_ty(&mut VisitorCtxt::new(db, func.scope(), span), ty);
+    }
+    header.sites
+}
+
+pub(crate) fn is_candidate_header_body<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    body: Body<'db>,
+) -> bool {
+    candidate_header_sites(db, owner, None)
+        .bodies
+        .contains(&body)
+}
+
+pub(crate) fn candidate_written_terms<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    receiver: Option<(crate::hir_def::Func<'db>, HirTyId<'db>)>,
+) -> &'db (
+    Vec<TyId<'db>>,
+    Vec<(TraitInstId<'db>, ProjectionName<'db>)>,
+    PackageEvidence<'db>,
+) {
+    let result = candidate_written_terms_cached(db, owner, receiver);
+    result.2.record_for_oracle(db);
+    result
+}
+
+/// Recover computations erased by expansion of an alias in an admitted
+/// implementation. The ordinary written-type query eagerly checks members
+/// and defaults too. Here resolve only header paths, with bodies deferred,
+/// under the same assumptions as the candidate constraints.
+#[salsa::tracked(returns(ref))]
+fn candidate_written_terms_cached<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    receiver: Option<(crate::hir_def::Func<'db>, HirTyId<'db>)>,
+) -> (
+    Vec<TyId<'db>>,
+    Vec<(TraitInstId<'db>, ProjectionName<'db>)>,
+    PackageEvidence<'db>,
+) {
+    use crate::analysis::ty::trait_resolution::constraint::{
+        collect_candidate_constraints, record_candidate_trait_refs,
+    };
+    let assumptions = collect_candidate_constraints(db, owner).instantiate_identity();
+    let mut terms = Vec::new();
+    let mut defaults = EvidenceSink::for_query();
+    let mut retain = |records: Vec<RecordedConst<'db>>, terms: &mut Vec<TyId<'db>>| {
+        for (term, expected, source, applied) in records {
+            defaults.union(db, applied);
+            if source.is_some()
+                && let RecordedTerm::Constant(ty) = term
+            {
+                // An anonymous argument erased by an alias has no type
+                // outside its position. Keep the capture that completion
+                // already instantiated with the preceding arguments.
+                let term = match (ty.data(db), expected) {
+                    (TyData::ConstTy(ct), Some(expected))
+                        if matches!(ct.data(db), ConstTyData::UnEvaluated { ty: None, .. }) =>
+                    {
+                        TyId::const_ty(db, ct.with_ty(db, expected))
+                    }
+                    _ => ty,
+                };
+                terms.push(term);
+            }
+        }
+    };
+    let cx = LoweringContext::deferred().recording_resolutions();
+    record_candidate_trait_refs(db, owner, assumptions, &cx);
+    let (_, _, mut projected, records) = cx.into_recorded();
+    retain(records, &mut terms);
+    let mut aliases = FxHashSet::default();
+    for &(ty, path, scope) in &candidate_header_sites(db, owner, receiver).paths {
+        // An unqualified alias can hide a projection even with no arguments.
+        // Keep the syntax index independent of resolution during inference.
+        if path.parent(db).is_none() && path.generic_args(db).is_empty(db) {
+            use crate::analysis::name_resolution::{NameResKind, resolve_type_path_definition};
+            if !matches!(
+                resolve_type_path_definition(db, path, scope),
+                Some(NameResKind::Scope(ScopeId::Item(ItemKind::TypeAlias(_))))
+            ) {
+                continue;
+            }
+        }
+        let lowered = lower_hir_ty_with_resolutions(
+            db,
+            ty,
+            scope,
+            assumptions,
+            TypePosition::Type,
+            ConstBodyLowering::Deferred,
+        );
+        projected.extend(lowered.projection_goals);
+        retain(lowered.consts, &mut terms);
+        // Read explicit bodies with the type given by the written
+        // position, even if argument completion failed. Non-body
+        // arguments (including named constants and nested types)
+        // survive in the alias application before expansion.
+        for (body, expected) in segment_const_args(db, path, &lowered.resolutions) {
+            let term = ConstTyId::from_body(db, body, Some(expected), None);
+            terms.push(TyId::const_ty(db, term));
+        }
+        for (segment, res) in lowered.resolutions {
+            if let PathRes::TyAlias(alias, _, Some(args)) = res {
+                // Expansion can erase a computation inside the alias itself.
+                // Keep its arguments in the candidate parameter space until binding.
+                let alias = alias.alias;
+                if aliases.insert((alias, args.clone())) {
+                    projected.extend(alias_projection_goals(db, alias, &args));
+                    retain(
+                        alias_consts(db, alias, &args)
+                            .into_iter()
+                            .map(|c| (c.term, c.expected, c.source, c.applied))
+                            .collect(),
+                        &mut terms,
+                    );
+                }
+                let written = segment.generic_args(db).data(db);
+                for (i, arg) in args.into_iter().enumerate() {
+                    if !matches!(written.get(i), Some(GenericArg::Const(_))) {
+                        terms.push(arg);
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = FxHashSet::default();
+    terms.retain(|&term| seen.insert(term));
+    let projections = projected
+        .into_iter()
+        .filter_map(|(goal, name)| Some((goal, name?)))
+        .unique()
+        .collect();
+    (terms, projections, defaults.finish(db))
 }
 
 /// The path of a trait family whose trait has a const parameter whose

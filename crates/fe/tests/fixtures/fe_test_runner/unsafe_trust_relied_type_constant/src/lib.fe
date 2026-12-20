@@ -1,0 +1,7 @@
+// A constant written in a type is evaluated where the type is written. This
+// one relies on `u`'s unsafe impl through the bound of a `const fn`.
+// Expected: refused at the call in the type.
+pub struct Holder { pub data: [u8; t::const_peek_e<u::EvilE>()] }
+
+#[test]
+fn constant_in_a_type() { assert!(true) }

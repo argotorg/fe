@@ -5,6 +5,7 @@
 //! logic from `core::semantic` is being migrated here to keep the main
 //! traversal surface free of diagnostic concerns.
 
+use crate::analysis::semantic::{Escape, EvidenceSink, PackageEvidence};
 use common::{compilation::Target, ingot::IngotKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec1::SmallVec;
@@ -35,7 +36,7 @@ use crate::analysis::ty::ty_error::{
 };
 use crate::analysis::ty::ty_lower::generic_param_owner_assumptions;
 use crate::hir_def::{
-    Contract, Enum, EnumVariant, FieldParent, Func, FuncParamMode, GenericArg, GenericParam,
+    Body, Contract, Enum, EnumVariant, FieldParent, Func, FuncParamMode, GenericArg, GenericParam,
     GenericParamOwner, GenericParamView, IdentId, Impl, ImplTrait, ItemKind, ModeMarker, Partial,
     PathId, Struct, Trait, TypeAlias, TypeBound, VariantKind, WhereClauseOwner,
 };
@@ -173,11 +174,7 @@ impl<'db> WherePredicateView<'db> {
 
         // An impl's where clause may bound a concrete type to decide when the
         // impl applies. A function item is already reported as not a type.
-        if !subject.has_invalid(db)
-            && !subject.has_param(db)
-            && !subject.has_projection(db)
-            && !matches!(owner_item, ItemKind::Impl(_) | ItemKind::ImplTrait(_))
-        {
+        if self.rejects_concrete_subject(db, subject) {
             if !subject.contains_func(db) {
                 out.push(TraitConstraintDiag::ConcreteTypeBound(span, subject).into());
             }
@@ -1808,25 +1805,124 @@ impl<'db> ImplTrait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> Vec<TyDiagCollection<'db>> {
-        use ty::assoc_const::AssocConstUse;
-        use ty::const_ty::{
-            ConstTyData, const_body_resolution_reenters, const_ty_from_assoc_const_use,
-        };
+        use ty::const_ty::{ConstTyData, const_body_resolution_reenters};
         use ty::diagnostics::ImplDiag;
+
+        // `declaration_judged` evaluates and judges these same associated
+        // constants through `assoc_const_evaluability_entries`.
+        let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
+        let mut diags = Vec::new();
+        self.eval_impl_trait_assoc_consts(
+            db,
+            |_trait_hir, _trait_const, name, const_ty, declared_ty| {
+                let evaluated = const_ty.evaluate_into(db, &mut sink, declared_ty);
+                if matches!(
+                    evaluated.data(db),
+                    ConstTyData::Value(..) | ConstTyData::Description(..)
+                ) {
+                    return;
+                }
+                if evaluated.ty(db).has_invalid(db) {
+                    // Other invalid causes are reported by the body/header
+                    // checks; recursion surfacing as an eval error is this
+                    // diagnostic's job.
+                    if !matches!(
+                        evaluated.ty(db).invalid_cause(db),
+                        Some(ty::ty_def::InvalidCause::ConstEvalRecursiveConst { .. })
+                    ) {
+                        return;
+                    }
+                } else {
+                    // A non-evaluated, non-invalid result is only recursion when
+                    // the const-ref resolution chain actually loops back to this
+                    // body. Anything else: generic-impl deferral, ambiguous or
+                    // otherwise erroneous references is the body checks' job.
+                    let ConstTyData::UnEvaluated {
+                        body: start_body,
+                        ty: Some(start_ty),
+                        capture,
+                        ..
+                    } = const_ty.data(db)
+                    else {
+                        return;
+                    };
+                    if start_ty.has_invalid(db)
+                        || !const_body_resolution_reenters(db, *start_body, *start_ty, capture)
+                    {
+                        return;
+                    }
+                }
+                let primary = match self.const_(db, name) {
+                    Some(impl_const) => impl_const.span().name().into(),
+                    None => self.span().ty().into(),
+                };
+                diags.push(
+                    ImplDiag::RecursiveAssocConst {
+                        primary,
+                        const_name: name,
+                    }
+                    .into(),
+                );
+            },
+        );
+        diags
+    }
+
+    /// Evidence gathered by evaluating each associated constant of `self` with
+    /// the impl's concrete bindings (matching `diags_assoc_const_evaluability`),
+    /// paired with the trait and, when inherited, the trait's default body.
+    pub(crate) fn assoc_const_evaluability_entries(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<(Trait<'db>, Option<Body<'db>>, PackageEvidence<'db>)> {
+        let mut found = Vec::new();
+        self.eval_impl_trait_assoc_consts(
+            db,
+            |trait_hir, trait_const, name, const_ty, declared_ty| {
+                let mut sink = EvidenceSink::for_query();
+                let _ = const_ty.evaluate_into(db, &mut sink, declared_ty);
+                let evidence = sink.finish(db);
+                if !evidence.is_empty() {
+                    let inherited_default = self
+                        .const_(db, name)
+                        .is_none()
+                        .then(|| trait_const.default_body(db))
+                        .flatten();
+                    found.push((trait_hir, inherited_default, evidence));
+                }
+            },
+        );
+        found
+    }
+
+    /// Walks each associated constant of `self` with its instantiated
+    /// `AssocConstUse`, resolved `ConstTyId`, and declared type.
+    fn eval_impl_trait_assoc_consts(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mut visit: impl FnMut(
+            Trait<'db>,
+            crate::semantic::TraitAssocConstView<'db>,
+            IdentId<'db>,
+            ty::const_ty::ConstTyId<'db>,
+            Option<TyId<'db>>,
+        ),
+    ) {
+        use ty::assoc_const::AssocConstUse;
+        use ty::const_ty::const_ty_from_assoc_const_use;
 
         // Recursion is user-written; expanded impls are compiler output.
         if !matches!(self.origin(db), crate::span::HirOrigin::Raw(_)) {
-            return Vec::new();
+            return;
         }
         let Some(implementor) = lower_impl_trait(db, self) else {
-            return Vec::new();
+            return;
         };
         let trait_hir = implementor.trait_def(db);
         let inst = implementor.trait_inst(db);
         let scope = self.scope();
         let assumptions = constraints_for(db, self.into());
 
-        let mut diags = Vec::new();
         for trait_const in trait_hir.assoc_consts(db) {
             let Some(name) = trait_const.name(db) else {
                 continue;
@@ -1838,56 +1934,8 @@ impl<'db> ImplTrait<'db> {
             let declared_ty = trait_const
                 .ty_binder(db)
                 .map(|binder| binder.instantiate(db, inst.args(db)));
-            let evaluated = const_ty.evaluate(db, declared_ty);
-            if matches!(
-                evaluated.data(db),
-                ConstTyData::Value(..) | ConstTyData::Description(..)
-            ) {
-                continue;
-            }
-            if evaluated.ty(db).has_invalid(db) {
-                // Other invalid causes are reported by the body/header
-                // checks; recursion surfacing as an eval error is this
-                // diagnostic's job.
-                if !matches!(
-                    evaluated.ty(db).invalid_cause(db),
-                    Some(ty::ty_def::InvalidCause::ConstEvalRecursiveConst { .. })
-                ) {
-                    continue;
-                }
-            } else {
-                // A non-evaluated, non-invalid result is only recursion when
-                // the const-ref resolution chain actually loops back to this
-                // body. Anything else — generic-impl deferral, ambiguous or
-                // otherwise erroneous references — is the body checks' job.
-                let ConstTyData::UnEvaluated {
-                    body: start_body,
-                    ty: Some(start_ty),
-                    capture,
-                    ..
-                } = const_ty.data(db)
-                else {
-                    continue;
-                };
-                if start_ty.has_invalid(db)
-                    || !const_body_resolution_reenters(db, *start_body, *start_ty, capture)
-                {
-                    continue;
-                }
-            }
-            let primary = match self.const_(db, name) {
-                Some(impl_const) => impl_const.span().name().into(),
-                None => self.span().ty().into(),
-            };
-            diags.push(
-                ImplDiag::RecursiveAssocConst {
-                    primary,
-                    const_name: name,
-                }
-                .into(),
-            );
+            visit(trait_hir, trait_const, name, const_ty, declared_ty);
         }
-        diags
     }
 
     /// Diagnostics for associated type bounds on implemented assoc types.

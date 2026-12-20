@@ -7,9 +7,9 @@ use std::{
 use fe_hir::{
     analysis::{
         semantic::{
-            BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst,
-            EvalFailure, EvalOutcome, GenericSubst, ImplEnv, Overflow, SExpr, SStmtKind,
-            SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstance,
+            BinaryOp, ConstDesc, ConstRepr, CtfeConfig, CtfeError, EffectProviderSubst, Escape,
+            EvalFailure, EvalOutcome, EvidenceSink, GenericSubst, ImplEnv, Overflow, SExpr,
+            SStmtKind, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticInstance,
             SemanticInstanceKey, UnaryOp, array_const, const_computation_for_instance,
             describe_const_computation, eval_body_owner_const, force_const_computation,
             force_const_description, identity_semantic_instance_key, int_const,
@@ -112,17 +112,19 @@ fn assert_specialization_law<'db>(
     let request =
         const_computation_for_instance(db, identity_semantic_instance_key(db, owner), Vec::new());
     let description = describe_const_computation(db, request, CtfeConfig::default())
+        .outcome
         .into_ready()
         .expect("generic declaration must have a description");
     let specialized =
         specialize_const_description(db, &description, owner.scope(), owner.scope(), args, origin)
             .expect("description specialization must preserve its binder");
-    let replayed = force_const_description(db, &specialized, CtfeConfig::default(), origin);
+    let replayed = force_const_description(db, &specialized, CtfeConfig::default(), origin).outcome;
     let direct = eval_body_owner_const(
         db,
         owner,
         GenericSubst::for_body_owner(db, owner, args.to_vec()),
-    );
+    )
+    .outcome;
     match (&replayed, &direct) {
         (EvalOutcome::Ready(left), EvalOutcome::Ready(right)) => {
             assert_same_value_tree(db, left.value(), *right);
@@ -260,7 +262,8 @@ type Alias<const N: usize> = [u8; nested<N>()]
     for function_name in ["probe", "nested"] {
         let owner = BodyOwner::Func(function(&db, module, function_name), None);
         let outcome =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         assert!(
             matches!(outcome, EvalOutcome::Blocked(_)),
             "{name}: {function_name} must block on its unresolved index: {outcome:?}"
@@ -275,15 +278,18 @@ type Alias<const N: usize> = [u8; nested<N>()]
     );
     let (module, _) = db.top_mod(file);
     db.assert_no_diags(module);
-    let value = ready(eval_body_owner_const(
-        &db,
-        BodyOwner::Func(function(&db, module, "concrete"), None),
-        GenericSubst::for_body_owner(
+    let value = ready(
+        eval_body_owner_const(
             &db,
             BodyOwner::Func(function(&db, module, "concrete"), None),
-            vec![],
-        ),
-    ));
+            GenericSubst::for_body_owner(
+                &db,
+                BodyOwner::Func(function(&db, module, "concrete"), None),
+                vec![],
+            ),
+        )
+        .outcome,
+    );
     let SemConstValue::Scalar {
         value: SemConstScalar::Int { value },
         ..
@@ -295,15 +301,18 @@ type Alias<const N: usize> = [u8; nested<N>()]
         );
     };
     assert_eq!(value.to_u8(), Some(7), "{name}");
-    let alias_value = ready(eval_body_owner_const(
-        &db,
-        BodyOwner::Func(function(&db, module, "concrete_alias"), None),
-        GenericSubst::for_body_owner(
+    let alias_value = ready(
+        eval_body_owner_const(
             &db,
             BodyOwner::Func(function(&db, module, "concrete_alias"), None),
-            vec![],
-        ),
-    ));
+            GenericSubst::for_body_owner(
+                &db,
+                BodyOwner::Func(function(&db, module, "concrete_alias"), None),
+                vec![],
+            ),
+        )
+        .outcome,
+    );
     assert!(matches!(
         alias_value.value(&db),
         SemConstValue::Scalar {
@@ -406,6 +415,7 @@ const fn caller_arg<const N: u8>() -> u8 { plus1(value: N / 0) }
     let request =
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
     let description = describe_const_computation(&db, request, CtfeConfig::default())
+        .outcome
         .into_ready()
         .unwrap();
     let max = integer_const_arg(&db, u8_ty, 255);
@@ -423,12 +433,14 @@ const fn caller_arg<const N: u8>() -> u8 { plus1(value: N / 0) }
         &specialized,
         CtfeConfig::default(),
         SemOrigin::Body(owner),
-    );
+    )
+    .outcome;
     let direct = eval_body_owner_const(
         &db,
         owner,
         GenericSubst::for_body_owner(&db, owner, vec![max]),
-    );
+    )
+    .outcome;
     match (replayed, direct) {
         (
             EvalOutcome::Failed(EvalFailure::Ctfe(replayed)),
@@ -468,6 +480,7 @@ const fn caller_arg<const N: u8>() -> u8 { plus1(value: N / 0) }
     let request =
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
     let description = describe_const_computation(&db, request, CtfeConfig::default())
+        .outcome
         .into_ready()
         .unwrap();
     let one = integer_const_arg(&db, u8_ty, 1);
@@ -485,12 +498,14 @@ const fn caller_arg<const N: u8>() -> u8 { plus1(value: N / 0) }
         &specialized,
         CtfeConfig::default(),
         SemOrigin::Body(owner),
-    );
+    )
+    .outcome;
     let direct = eval_body_owner_const(
         &db,
         owner,
         GenericSubst::for_body_owner(&db, owner, vec![one]),
-    );
+    )
+    .outcome;
     match (replayed, direct) {
         (
             EvalOutcome::Failed(EvalFailure::Ctfe(replayed)),
@@ -535,6 +550,7 @@ const fn relay<const N: usize>() -> u8 { selected<N>() }
     let request =
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
     let description = describe_const_computation(&db, request, CtfeConfig::default())
+        .outcome
         .into_ready()
         .unwrap();
     assert!(matches!(description.repr(), ConstRepr::Term(_)));
@@ -552,12 +568,14 @@ const fn relay<const N: usize>() -> u8 { selected<N>() }
         &specialized,
         CtfeConfig::default(),
         SemOrigin::Body(owner),
-    );
+    )
+    .outcome;
     let direct = eval_body_owner_const(
         &db,
         owner,
         GenericSubst::for_body_owner(&db, owner, vec![zero]),
-    );
+    )
+    .outcome;
     match (replayed, direct) {
         (
             EvalOutcome::Failed(EvalFailure::Ctfe(CtfeError::CalleeError {
@@ -668,7 +686,8 @@ const fn choose<const N: u8>() -> u8 { N }
             recursion_limit: 4,
             ..CtfeConfig::default()
         },
-    );
+    )
+    .outcome;
     assert!(matches!(
         limited,
         EvalOutcome::Failed(EvalFailure::Ctfe(ref error))
@@ -680,7 +699,7 @@ const fn choose<const N: u8>() -> u8 { N }
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, count), Vec::new());
     for _ in 0..2 {
         assert!(matches!(
-            force_const_computation(&db, template, CtfeConfig::default()),
+            force_const_computation(&db, template, CtfeConfig::default()).outcome,
             EvalOutcome::Blocked(_)
         ));
     }
@@ -694,20 +713,25 @@ const fn choose<const N: u8>() -> u8 { N }
             step_limit: 10,
             ..CtfeConfig::default()
         },
-    );
+    )
+    .outcome;
     assert!(matches!(
         limited,
         EvalOutcome::Failed(EvalFailure::Ctfe(ref error))
             if matches!(root_error(error), CtfeError::StepLimitExceeded { .. })
     ));
     let forced = force_const_computation(&db, specialized, CtfeConfig::default())
+        .outcome
         .into_ready()
         .unwrap();
-    let direct = ready(eval_body_owner_const(
-        &db,
-        count,
-        GenericSubst::for_body_owner(&db, count, vec![large]),
-    ));
+    let direct = ready(
+        eval_body_owner_const(
+            &db,
+            count,
+            GenericSubst::for_body_owner(&db, count, vec![large]),
+        )
+        .outcome,
+    );
     assert_same_value_tree(&db, forced.value(), direct);
     let SemConstValue::Scalar {
         value: SemConstScalar::Int { value },
@@ -729,6 +753,7 @@ const fn choose<const N: u8>() -> u8 { N }
         let arg = integer_const_arg(&db, u8_ty, value);
         let request = specialize_const_computation(&db, template, choose.scope(), &[arg]).unwrap();
         let result = force_const_computation(&db, request, CtfeConfig::default())
+            .outcome
             .into_ready()
             .unwrap();
         let SemConstValue::Scalar {
@@ -766,9 +791,11 @@ const RIGHT: u8 = LEFT
         };
         let owner = BodyOwner::Const(constant);
         let first =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         let second =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         assert_eq!(
             first, second,
             "recursive result must be stable across queries"
@@ -786,7 +813,7 @@ const RIGHT: u8 = LEFT
             identity_semantic_instance_key(&db, owner),
             Vec::new(),
         );
-        let forced = force_const_computation(&db, request, CtfeConfig::default());
+        let forced = force_const_computation(&db, request, CtfeConfig::default()).outcome;
         assert!(
             matches!(
                 forced,
@@ -795,7 +822,7 @@ const RIGHT: u8 = LEFT
             ),
             "{name}: {forced:?}"
         );
-        let described = describe_const_computation(&db, request, CtfeConfig::default());
+        let described = describe_const_computation(&db, request, CtfeConfig::default()).outcome;
         assert!(
             matches!(
                 described,
@@ -827,8 +854,8 @@ const fn mutate<const N: usize>() -> u8 {
     let owner = BodyOwner::Func(function(&db, module, "mutate"), None);
     let request =
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
-    let first = force_const_computation(&db, request, CtfeConfig::default());
-    let second = force_const_computation(&db, request, CtfeConfig::default());
+    let first = force_const_computation(&db, request, CtfeConfig::default()).outcome;
+    let second = force_const_computation(&db, request, CtfeConfig::default()).outcome;
     assert_eq!(
         first, second,
         "blocked attempts must not publish mutable state"
@@ -842,7 +869,7 @@ const fn mutate<const N: usize>() -> u8 {
     for arg in [one, zero, one] {
         let specialized =
             specialize_const_computation(&db, request, owner.scope(), &[arg]).unwrap();
-        let outcome = force_const_computation(&db, specialized, CtfeConfig::default());
+        let outcome = force_const_computation(&db, specialized, CtfeConfig::default()).outcome;
         if arg == zero {
             assert!(matches!(
                 outcome,
@@ -1132,13 +1159,13 @@ const fn unary_comparison<const N: usize>() -> bool {
     let generic_request =
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
     assert!(matches!(
-        force_const_computation(&db, generic_request, CtfeConfig::default()),
+        force_const_computation(&db, generic_request, CtfeConfig::default()).outcome,
         EvalOutcome::Failed(EvalFailure::Ctfe(ref error))
             if matches!(root_error(error), CtfeError::DivisionByZero { .. })
     ));
     for length in [zero, one] {
         assert!(matches!(
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![length])),
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![length])).outcome,
             EvalOutcome::Failed(EvalFailure::Ctfe(ref error))
                 if matches!(root_error(error), CtfeError::DivisionByZero { .. })
         ));
@@ -1147,7 +1174,7 @@ const fn unary_comparison<const N: usize>() -> bool {
     let generic_request =
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
     assert!(matches!(
-        force_const_computation(&db, generic_request, CtfeConfig::default()),
+        force_const_computation(&db, generic_request, CtfeConfig::default()).outcome,
         EvalOutcome::Blocked(_)
     ));
     assert!(matches!(
@@ -1258,12 +1285,13 @@ const fn early_fault<const N: usize>() -> u8 {
     let owner = BodyOwner::Func(function(&db, module, "unsupported_arg"), None);
     let request =
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
-    let described = describe_const_computation(&db, request, CtfeConfig::default());
+    let described = describe_const_computation(&db, request, CtfeConfig::default()).outcome;
     let direct = eval_body_owner_const(
         &db,
         owner,
         GenericSubst::for_body_owner(&db, owner, vec![one]),
-    );
+    )
+    .outcome;
     match (described, direct) {
         (
             EvalOutcome::Failed(EvalFailure::Ctfe(described)),
@@ -1298,7 +1326,7 @@ const fn early_fault<const N: usize>() -> u8 {
         Vec::new(),
     );
     assert!(matches!(
-        force_const_computation(&db, request, CtfeConfig::default()),
+        force_const_computation(&db, request, CtfeConfig::default()).outcome,
         EvalOutcome::Blocked(_)
     ));
     assert_bool_result(&db, assert_specialization_law(&db, equality, &[one]), false);
@@ -1311,12 +1339,12 @@ const fn early_fault<const N: usize>() -> u8 {
     let request =
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, early), Vec::new());
     assert!(matches!(
-        describe_const_computation(&db, request, CtfeConfig::default()),
+        describe_const_computation(&db, request, CtfeConfig::default()).outcome,
         EvalOutcome::Failed(EvalFailure::Ctfe(ref error))
             if matches!(root_error(error), CtfeError::DivisionByZero { .. })
     ));
     assert!(matches!(
-        eval_body_owner_const(&db, early, GenericSubst::for_body_owner(&db, early, vec![one])),
+        eval_body_owner_const(&db, early, GenericSubst::for_body_owner(&db, early, vec![one])).outcome,
         EvalOutcome::Failed(EvalFailure::Ctfe(ref error))
             if matches!(root_error(error), CtfeError::DivisionByZero { .. })
     ));
@@ -1346,21 +1374,25 @@ const fn zero() -> u8 { discarded<0>() }
             BodyOwner::Func(function(&db, module, "discarded"), None),
             vec![],
         ),
-    );
+    )
+    .outcome;
     assert!(
         matches!(generic, EvalOutcome::Blocked(_)),
         "unresolved index must block the complete request: {generic:?}"
     );
 
-    let one = ready(eval_body_owner_const(
-        &db,
-        BodyOwner::Func(function(&db, module, "one"), None),
-        GenericSubst::for_body_owner(
+    let one = ready(
+        eval_body_owner_const(
             &db,
             BodyOwner::Func(function(&db, module, "one"), None),
-            vec![],
-        ),
-    ));
+            GenericSubst::for_body_owner(
+                &db,
+                BodyOwner::Func(function(&db, module, "one"), None),
+                vec![],
+            ),
+        )
+        .outcome,
+    );
     let SemConstValue::Scalar {
         value: SemConstScalar::Int { value },
         ..
@@ -1378,7 +1410,8 @@ const fn zero() -> u8 { discarded<0>() }
             BodyOwner::Func(function(&db, module, "zero"), None),
             vec![],
         ),
-    );
+    )
+    .outcome;
     assert!(
         matches!(zero, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::OutOfBounds { .. })),
         "{zero:?}"
@@ -1408,15 +1441,18 @@ const fn through_type() -> usize { Marker<1>::VALUE }
     let (module, _) = db.top_mod(file);
     db.assert_no_diags(module);
     for name in ["direct", "through_type"] {
-        let value = ready(eval_body_owner_const(
-            &db,
-            BodyOwner::Func(function(&db, module, name), None),
-            GenericSubst::for_body_owner(
+        let value = ready(
+            eval_body_owner_const(
                 &db,
                 BodyOwner::Func(function(&db, module, name), None),
-                vec![],
-            ),
-        ));
+                GenericSubst::for_body_owner(
+                    &db,
+                    BodyOwner::Func(function(&db, module, name), None),
+                    vec![],
+                ),
+            )
+            .outcome,
+        );
         let SemConstValue::Scalar {
             value: SemConstScalar::Int { value },
             ..
@@ -1444,7 +1480,13 @@ const fn through_type() -> usize { Marker<1>::VALUE }
         ),
     );
     assert!(
-        evaluate_type_level_int_const_expr(&db, expr, usize_ty).is_none(),
+        evaluate_type_level_int_const_expr(
+            &db,
+            expr,
+            usize_ty,
+            &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+        )
+        .is_none(),
         "a user call is not a primitive integer expression"
     );
 }
@@ -1487,7 +1529,8 @@ impl<const N: usize> Selected<N> for TraitMarker<N> {}
                 BodyOwner::Func(function(&db, module, name), None),
                 vec![],
             ),
-        );
+        )
+        .outcome;
         assert!(
             matches!(
                 outcome,
@@ -1537,7 +1580,8 @@ fn user_extern_names_do_not_gain_core_intrinsic_semantics() {
                 BodyOwner::Func(function(&db, module, "invoke"), None),
                 vec![],
             ),
-        );
+        )
+        .outcome;
         assert!(
             matches!(outcome, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::NotConstEvaluable { .. })),
             "a user extern named {name} must be unsupported: {outcome:?}"
@@ -1549,12 +1593,12 @@ fn user_extern_names_do_not_gain_core_intrinsic_semantics() {
             identity_semantic_instance_key(&db, invoke_owner),
             Vec::new(),
         );
-        let described = describe_const_computation(&db, request, CtfeConfig::default());
+        let described = describe_const_computation(&db, request, CtfeConfig::default()).outcome;
         assert!(
             matches!(described, EvalOutcome::Ready(ref desc) if matches!(desc.repr(), ConstRepr::Term(_))),
             "a type-level invocation keeps its identity: {described:?}"
         );
-        let forced = force_const_computation(&db, request, CtfeConfig::default());
+        let forced = force_const_computation(&db, request, CtfeConfig::default()).outcome;
         assert!(
             matches!(forced, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::NotConstEvaluable { .. })),
             "a required closed invocation must fail: {forced:?}"
@@ -1574,7 +1618,13 @@ fn user_extern_names_do_not_gain_core_intrinsic_semantics() {
             ),
         );
         assert!(
-            evaluate_type_level_int_const_expr(&db, expr, usize_ty).is_none(),
+            evaluate_type_level_int_const_expr(
+                &db,
+                expr,
+                usize_ty,
+                &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+            )
+            .is_none(),
             "type-level reduction must not infer semantics from {name}"
         );
     }
@@ -1594,7 +1644,8 @@ fn user_extern_names_do_not_gain_core_intrinsic_semantics() {
             BodyOwner::Func(function(&db, module, "invoke"), None),
             vec![],
         ),
-    );
+    )
+    .outcome;
     assert!(
         matches!(outcome, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::NotConstEvaluable { .. })),
         "a user extern named size_of must not resolve as the core intrinsic: {outcome:?}"
@@ -1616,15 +1667,18 @@ const fn checked() -> u8 { check<255>() }
     );
     let (module, _) = db.top_mod(file);
     db.assert_no_diags(module);
-    let wrapped = ready(eval_body_owner_const(
-        &db,
-        BodyOwner::Func(function(&db, module, "wrapped"), None),
-        GenericSubst::for_body_owner(
+    let wrapped = ready(
+        eval_body_owner_const(
             &db,
             BodyOwner::Func(function(&db, module, "wrapped"), None),
-            vec![],
-        ),
-    ));
+            GenericSubst::for_body_owner(
+                &db,
+                BodyOwner::Func(function(&db, module, "wrapped"), None),
+                vec![],
+            ),
+        )
+        .outcome,
+    );
     let SemConstValue::Scalar {
         value: SemConstScalar::Int { value },
         ..
@@ -1641,7 +1695,8 @@ const fn checked() -> u8 { check<255>() }
             BodyOwner::Func(function(&db, module, "checked"), None),
             vec![],
         ),
-    );
+    )
+    .outcome;
     assert!(
         matches!(checked, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::ArithmeticOverflow { .. })),
         "{checked:?}"
@@ -1663,8 +1718,22 @@ const fn checked() -> u8 { check<255>() }
     let checked = term(Overflow::Checked);
     let unchecked = term(Overflow::Wrapping);
     assert_ne!(checked, unchecked);
-    assert!(evaluate_type_level_int_const_expr(&db, checked, u8_ty).is_none());
-    let wrapped = evaluate_type_level_int_const_expr(&db, unchecked, u8_ty).unwrap();
+    assert!(
+        evaluate_type_level_int_const_expr(
+            &db,
+            checked,
+            u8_ty,
+            &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+        )
+        .is_none()
+    );
+    let wrapped = evaluate_type_level_int_const_expr(
+        &db,
+        unchecked,
+        u8_ty,
+        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+    )
+    .unwrap();
     assert_eq!(
         wrapped.integer_value(&db).and_then(|value| value.to_u8()),
         Some(0)
@@ -1684,11 +1753,12 @@ fn immutable_request_replays_after_specialization() {
     let identity = identity_semantic_instance_key(&db, owner);
     let request = const_computation_for_instance(&db, identity, Vec::new());
     let description = describe_const_computation(&db, request, CtfeConfig::default())
+        .outcome
         .into_ready()
         .expect("generic request should have a description");
     assert!(matches!(description.repr(), ConstRepr::Deferred(saved) if *saved == request));
     assert!(matches!(
-        force_const_computation(&db, request, CtfeConfig::default()),
+        force_const_computation(&db, request, CtfeConfig::default()).outcome,
         EvalOutcome::Blocked(_)
     ));
 
@@ -1709,7 +1779,8 @@ fn immutable_request_replays_after_specialization() {
                     step_limit: 0,
                     ..CtfeConfig::default()
                 },
-            );
+            )
+            .outcome;
             assert!(
                 matches!(
                     limited,
@@ -1718,7 +1789,7 @@ fn immutable_request_replays_after_specialization() {
                 "small-budget result must be separate from the semantic request: {limited:?}"
             );
         }
-        let outcome = force_const_computation(&db, specialized, CtfeConfig::default());
+        let outcome = force_const_computation(&db, specialized, CtfeConfig::default()).outcome;
         match expected {
             Some(expected) => {
                 let EvalOutcome::Ready(value) = outcome else {
@@ -1777,7 +1848,7 @@ fn closed_term_inputs_force_with_their_recorded_arithmetic_mode() {
                 ConstTyId::new(&db, ConstTyData::Abstract(term, u8_ty)),
             )],
         );
-        let outcome = force_const_computation(&db, request, CtfeConfig::default());
+        let outcome = force_const_computation(&db, request, CtfeConfig::default()).outcome;
         match expected {
             Some(expected) => {
                 let EvalOutcome::Ready(value) = outcome else {
@@ -1845,7 +1916,8 @@ const fn selected<const X: usize, const Y: usize>() -> usize { Selected<{ X + 0 
                     &db,
                     owner,
                     GenericSubst::for_body_owner(&db, owner, Vec::new())
-                ),
+                )
+                .outcome,
                 EvalOutcome::Blocked(_)
             ),
             "{name} requires a caller-owned value"
@@ -1947,15 +2019,15 @@ fn outer<const X: usize, const Y: usize>() {}
         let first =
             specialize_const_computation(&db, template, outer_owner.scope(), &mapping).unwrap();
         assert!(matches!(
-            force_const_computation(&db, first, CtfeConfig::default()),
+            force_const_computation(&db, first, CtfeConfig::default()).outcome,
             EvalOutcome::Blocked(_)
         ));
         let staged =
             specialize_const_computation(&db, first, outer_owner.scope(), &values).unwrap();
         let direct =
             specialize_const_computation(&db, template, code_owner.scope(), &direct_args).unwrap();
-        let staged = force_const_computation(&db, staged, CtfeConfig::default());
-        let direct = force_const_computation(&db, direct, CtfeConfig::default());
+        let staged = force_const_computation(&db, staged, CtfeConfig::default()).outcome;
+        let direct = force_const_computation(&db, direct, CtfeConfig::default()).outcome;
         assert_eq!(staged, direct, "specialization law");
         let EvalOutcome::Ready(value) = staged else {
             panic!("expected staged ready value: {staged:?}");
@@ -1985,6 +2057,7 @@ fn whole_expression_terms_preserve_generic_identity() {
         let key = identity_semantic_instance_key(&db, owner);
         let request = const_computation_for_instance(&db, key, Vec::new());
         let description = describe_const_computation(&db, request, CtfeConfig::default())
+            .outcome
             .into_ready()
             .expect("generic body has a description");
         match (name, description.repr()) {
@@ -2031,6 +2104,7 @@ fn repeated_invocations_share_identity_after_scope_transfer() {
         let request =
             specialize_const_computation(&db, request, outer_owner.scope(), &[arg]).unwrap();
         let description = describe_const_computation(&db, request, CtfeConfig::default())
+            .outcome
             .into_ready()
             .expect("generic invocation has a description");
         let ConstRepr::Term(term) = description.repr() else {
@@ -2070,7 +2144,8 @@ fn repeated_invocations_share_identity_after_scope_transfer() {
             &specialized,
             CtfeConfig::default(),
             SemOrigin::Synthetic,
-        );
+        )
+        .outcome;
         assert!(
             matches!(outcome, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::DivisionByZero { .. })),
             "equal type-level identities must not erase the reached fault: {outcome:?}"
@@ -2115,7 +2190,8 @@ fn ctfe_typed_read_through_frame_local_borrow_evaluates() {
             BodyOwner::Func(function(&db, module, "caller"), None),
             vec![],
         ),
-    );
+    )
+    .outcome;
     // `ref value` borrows a local of the caller's own frame, so the typed read
     // in `read` loads it. Borrows of memory outside CTFE frames stay rejected
     // (`borrow_through_pointer_is_rejected` in the machine tests).
@@ -2211,12 +2287,12 @@ fn term_extraction_bounds_expanding_recursion() {
             recursion_limit: 4,
             ..CtfeConfig::default()
         };
-        let direct = force_const_computation(&db, request, config);
+        let direct = force_const_computation(&db, request, config).outcome;
         assert!(
             matches!(direct, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::RecursionLimitExceeded { .. })),
             "{direct:?}"
         );
-        let described = describe_const_computation(&db, request, config);
+        let described = describe_const_computation(&db, request, config).outcome;
         assert!(
             matches!(described, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::RecursionLimitExceeded { .. })),
             "{described:?}"
@@ -2255,10 +2331,11 @@ fn term_extraction_bounds_expanding_recursion() {
         ..CtfeConfig::default()
     };
     let description = describe_const_computation(&db, request, config)
+        .outcome
         .into_ready()
         .unwrap();
     assert!(matches!(
-        force_const_description(&db, &description, config, SemOrigin::Body(owner)),
+        force_const_description(&db, &description, config, SemOrigin::Body(owner)).outcome,
         EvalOutcome::Blocked(_)
     ));
     let ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
@@ -2276,12 +2353,14 @@ fn term_extraction_bounds_expanding_recursion() {
     )
     .unwrap();
     let replayed = force_const_description(&db, &specialized, config, SemOrigin::Body(owner))
+        .outcome
         .into_ready()
         .unwrap();
     assert_eq!(replayed.value(), int_const(&db, ty, BigInt::from(7)));
     let specialized_request =
         specialize_const_computation(&db, request, owner.scope(), &args).unwrap();
     let direct = force_const_computation(&db, specialized_request, config)
+        .outcome
         .into_ready()
         .unwrap();
     assert_same_value_tree(&db, replayed.value(), direct.value());
@@ -2387,7 +2466,8 @@ const fn pair() -> (u8, u8) { (1, 2) }
                     &description,
                     CtfeConfig::default(),
                     SemOrigin::Body(owner)
-                ),
+                )
+                .outcome,
                 EvalOutcome::Blocked(_)
             ),
             "{name} must preserve its dependency"
@@ -2407,6 +2487,7 @@ const fn pair() -> (u8, u8) { (1, 2) }
             CtfeConfig::default(),
             SemOrigin::Body(owner),
         )
+        .outcome
         .into_ready()
         .unwrap_or_else(|| panic!("{name} must force"));
         assert_eq!(sem_const_ty(&db, forced.value()), specialized.ty());
@@ -2507,7 +2588,8 @@ const fn pair() -> (u8, u8) { (1, 2) }
             &specialized,
             CtfeConfig::default(),
             SemOrigin::Body(owner),
-        );
+        )
+        .outcome;
         assert!(
             matches!(outcome, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if if bounds { matches!(root_error(error), CtfeError::OutOfBounds { .. }) } else { matches!(root_error(error), CtfeError::DivisionByZero { .. }) }),
             "{outcome:?}"
@@ -2551,7 +2633,8 @@ fn retained_terms_obey_step_and_depth_limits() {
             recursion_limit: 64,
         },
         SemOrigin::Body(owner),
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             outcome,
@@ -2572,7 +2655,8 @@ fn retained_terms_obey_step_and_depth_limits() {
             recursion_limit: 4,
         },
         SemOrigin::Body(owner),
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             outcome,
@@ -2581,7 +2665,7 @@ fn retained_terms_obey_step_and_depth_limits() {
         "depth budget: {outcome:?}"
     );
     let outcome =
-        force_const_description(&db, &deep, CtfeConfig::default(), SemOrigin::Body(owner));
+        force_const_description(&db, &deep, CtfeConfig::default(), SemOrigin::Body(owner)).outcome;
     assert_integer_result(
         &db,
         EvalOutcome::Ready(outcome.into_ready().unwrap().value()),
@@ -2616,7 +2700,8 @@ fn retained_terms_obey_step_and_depth_limits() {
             recursion_limit: 4,
         },
         SemOrigin::Body(owner),
-    );
+    )
+    .outcome;
     assert!(
         matches!(
             limited,
@@ -2630,6 +2715,7 @@ fn retained_terms_obey_step_and_depth_limits() {
         CtfeConfig::default(),
         SemOrigin::Body(owner),
     )
+    .outcome
     .into_ready()
     .unwrap();
     assert_eq!(sem_const_ty(&db, value.value()), description.ty());
@@ -2670,6 +2756,7 @@ const fn sum(x: usize, y: usize) -> usize { x + y }
                 ..CtfeConfig::default()
             },
         )
+        .outcome
     };
     let (mut low, mut high) = (0, 2000);
     assert!(matches!(force(request, high), EvalOutcome::Ready(_)));
@@ -2766,7 +2853,8 @@ const fn large() -> [u8; 1000] { [7; 1000] }
                 ..CtfeConfig::default()
             },
             SemOrigin::Body(pair),
-        );
+        )
+        .outcome;
         if allocation_failure {
             assert!(
                 matches!(
@@ -2781,7 +2869,8 @@ const fn large() -> [u8; 1000] { [7; 1000] }
                     &description,
                     CtfeConfig::default(),
                     SemOrigin::Body(pair)
-                ),
+                )
+                .outcome,
                 EvalOutcome::Ready(_)
             ));
         } else {
@@ -2837,11 +2926,14 @@ const fn projected() -> [u8; 3] { One { value: [5 as u8; 3] }.as_bytes().to_arra
     db.assert_no_diags(module);
     for (name, expected) in [("bare", 0), ("projected", 5)] {
         let owner = BodyOwner::Func(function(&db, module, name), None);
-        let value = ready(eval_body_owner_const(
-            &db,
-            owner,
-            GenericSubst::for_body_owner(&db, owner, Vec::new()),
-        ));
+        let value = ready(
+            eval_body_owner_const(
+                &db,
+                owner,
+                GenericSubst::for_body_owner(&db, owner, Vec::new()),
+            )
+            .outcome,
+        );
         let SemConstValue::Array { elems, .. } = value.value(&db) else {
             panic!("expected array")
         };
@@ -2877,7 +2969,7 @@ extern { const fn extent() -> usize }
     let template =
         const_computation_for_instance(&db, identity_semantic_instance_key(&db, owner), Vec::new());
     assert!(matches!(
-        force_const_computation(&db, template, CtfeConfig::default()),
+        force_const_computation(&db, template, CtfeConfig::default()).outcome,
         EvalOutcome::Blocked(_)
     ));
     let usize_ty = TyId::new(&db, TyData::TyBase(TyBase::Prim(PrimTy::Usize)));
@@ -2890,7 +2982,7 @@ extern { const fn extent() -> usize }
         TyData::ConstTy(ConstTyId::new(&db, ConstTyData::Abstract(opaque, usize_ty))),
     );
     let request = specialize_const_computation(&db, template, owner.scope(), &[opaque]).unwrap();
-    let outcome = force_const_computation(&db, request, CtfeConfig::default());
+    let outcome = force_const_computation(&db, request, CtfeConfig::default()).outcome;
     assert!(
         matches!(outcome, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::NotConstEvaluable { .. })),
         "closed unsupported extent is not a dependency: {outcome:?}"
@@ -2903,7 +2995,7 @@ extern { const fn extent() -> usize }
     );
     let scalar =
         specialize_const_computation(&db, scalar, scalar_owner.scope(), &[opaque]).unwrap();
-    let outcome = force_const_computation(&db, scalar, CtfeConfig::default());
+    let outcome = force_const_computation(&db, scalar, CtfeConfig::default()).outcome;
     assert!(
         matches!(outcome, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::NotConstEvaluable { .. })),
         "closed scalar description is not a dependency: {outcome:?}"
@@ -2922,7 +3014,8 @@ extern { const fn extent() -> usize }
                 step_limit: 100,
                 ..CtfeConfig::default()
             },
-        );
+        )
+        .outcome;
         assert!(
             matches!(outcome, EvalOutcome::Failed(EvalFailure::Ctfe(ref error)) if matches!(root_error(error), CtfeError::StepLimitExceeded { .. })),
             "repeat allocation is bounded: {outcome:?}"

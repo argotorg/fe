@@ -1,0 +1,4 @@
+// The condition of `Provider` reads a constant that runs unsafe code of `leaf`.
+// The parameter writes `Provider<7>`; the body writes nothing. Expected: one
+// denial, at the parameter.
+fn accepts(_ value: p::Provider<7>) {}

@@ -1,0 +1,3 @@
+use std::evm::Evm
+pub unsafe trait Chan {}
+unsafe impl Chan for Evm {}

@@ -280,7 +280,7 @@ const fn checked_callee() -> u8 {
     db.assert_no_diags(top_mod);
     let eval = |name| {
         let owner = BodyOwner::Func(find_func(&db, top_mod, name), None);
-        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+        eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![])).outcome
     };
     let root_error = |name| {
         let EvalOutcome::Failed(EvalFailure::Ctfe(mut error)) = eval(name) else {
@@ -349,7 +349,8 @@ const fn generic_arg_block() -> u8 {
     for (name, expected) in [("generic_arg", "0"), ("generic_arg_block", "1")] {
         let owner = BodyOwner::Func(find_func(&db, top_mod, name), None);
         let value =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         let EvalOutcome::Ready(value) = value else {
             panic!("{name}: {value:?}");
         };

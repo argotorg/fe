@@ -65,6 +65,7 @@ impl DriverDataBase {
             .into_iter()
             .map(|diag| diag.to_complete(self))
             .collect();
+        hir::analysis::report_trust_oracle_unjudged(self, top_mod);
         sort_and_dedup_complete_diagnostics(&mut diagnostics);
         diagnostics
     }
@@ -74,7 +75,7 @@ impl DriverDataBase {
     pub fn mir_diagnostics_for_ingot<'db>(&'db self, ingot: Ingot<'db>) -> Vec<CompleteDiagnostic> {
         // Empty ingots (e.g. deleted during incremental workspace changes)
         // have no root module to analyze.
-        if ingot.module_tree(self).root_data().is_none() {
+        let Some(root_mod) = ingot.module_tree(self).root_data().map(|root| root.top_mod) else {
             return Vec::new();
         };
         let mut pass_manager = initialize_mir_diagnostics_pass();
@@ -83,6 +84,7 @@ impl DriverDataBase {
             .into_iter()
             .map(|diag| diag.to_complete(self))
             .collect();
+        hir::analysis::report_trust_oracle_unjudged(self, root_mod);
         sort_and_dedup_complete_diagnostics(&mut diagnostics);
         diagnostics
     }

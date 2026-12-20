@@ -1,0 +1,6 @@
+[ingot]
+name = "mid"
+version = "0.1.0"
+[dependencies]
+t = { path = "../t" }
+u_impl = { path = "../u_impl" }

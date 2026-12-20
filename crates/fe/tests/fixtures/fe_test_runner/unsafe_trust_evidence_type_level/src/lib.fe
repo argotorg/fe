@@ -1,0 +1,5 @@
+pub fn f() -> [u8; l::NAMED] { [0; l::NAMED] }
+pub struct G<const N: usize> {}
+pub fn g(_ x: G<{ l::through() }>) {}
+#[test]
+fn len() { assert!(f().len() == 7) }

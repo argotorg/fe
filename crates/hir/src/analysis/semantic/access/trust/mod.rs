@@ -16,6 +16,7 @@
 //! This is build policy, not typing: whether a caller builds depends on what
 //! the dependency's bodies contain, but nothing it means does.
 
+mod ctfe;
 mod reliance;
 
 use std::collections::HashSet;
@@ -27,20 +28,25 @@ use common::{
     ingot::{Ingot, IngotKind},
     stdlib::is_embedded_builtin,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use salsa::SalsaValue;
 use url::Url;
 
+pub(crate) use self::ctfe::{
+    DirectCall, candidate_binding_evidence, candidate_projection_evidence,
+    const_selection_reliance, declaration_judged, entry_evidence, instance_ctfe_evidence,
+};
 use self::reliance::instance_impl_reliance;
 use crate::{
     analysis::{
         HirAnalysisDb,
         diagnostics::{DiagnosticVoucher, SpannedHirAnalysisDb},
         semantic::{
-            SemOrigin, SemanticInstance, ctfe::graph_unsafe_ingots,
+            SemOrigin, SemanticInstance,
+            ctfe::{IncompleteCharge, PackageEvidence, graph_unsafe_ingots},
             diagnostics::SemanticDiagnosticSpan,
         },
-        ty::ty_check::BodyOwner,
+        ty::{trait_resolution::candidates::CandidateOrigin, ty_check::BodyOwner},
     },
     hir_def::{BlockKind, Expr, ImplTrait, ItemKind, Partial, TopLevelMod},
     span::LazySpan,
@@ -76,6 +82,11 @@ impl<'db> UnsafeTrust<'db> {
         }
     }
 
+    /// The trust root whose policy this object checks.
+    pub(super) fn root(&self) -> Ingot<'db> {
+        self.root
+    }
+
     /// When every package reachable from this root that contains unsafe code is
     /// allowed, no author the root can reach can produce a denial.
     pub(super) fn covers_reachable_unsafe(&self, db: &'db dyn HirAnalysisDb) -> bool {
@@ -94,6 +105,110 @@ impl<'db> UnsafeTrust<'db> {
             })
     }
 
+    /// The unsafe code that `evidence` names, which this trust does not
+    /// allow, for the code at `requesting`. One entry for each package and
+    /// requesting place: `seen` holds those already reported, here and by the
+    /// runtime walk, so a place reports a package once.
+    pub(super) fn judge_evidence(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        evidence: PackageEvidence<'db>,
+        requesting: SemanticDiagnosticSpan<'db>,
+        seen: &mut FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+    ) -> Vec<UntrustedUnsafeUse<'db>> {
+        evidence
+            .entries(db)
+            .iter()
+            .filter(|reliance| !self.allows(db, reliance.author))
+            .filter(|reliance| seen.insert((reliance.author, requesting.clone())))
+            .map(|reliance| UntrustedUnsafeUse {
+                root: self.root,
+                call: requesting.clone(),
+                user: reliance.user,
+                site: reliance.site,
+                author: reliance.author,
+                through: reliance.via,
+            })
+            .collect()
+    }
+
+    /// A work limit is a failure of the request itself. Keep it separate
+    /// from permission denials and from requests made only by the oracle.
+    pub(super) fn judge_request(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        evidence: PackageEvidence<'db>,
+        requesting: SemanticDiagnosticSpan<'db>,
+        seen: &mut FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+        incomplete: &mut FxHashSet<SemanticDiagnosticSpan<'db>>,
+    ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+        let mut diagnostics: Vec<_> = self
+            .judge_evidence(db, evidence, requesting.clone(), seen)
+            .into_iter()
+            .map(|used| Box::new(used) as Box<dyn DiagnosticVoucher + 'db>)
+            .collect();
+        if evidence.incomplete_charge(db)
+            && !self.covers_reachable_unsafe(db)
+            && incomplete.insert(requesting.clone())
+        {
+            diagnostics.push(Box::new(IncompleteTrustCheck {
+                root: self.root,
+                call: requesting,
+                reason: evidence.incomplete_charge_reason(db),
+            }));
+        }
+        diagnostics
+    }
+
+    /// Records the package authors already denied by `denied` for the
+    /// completeness check (`FE_TRUST_ORACLE`).
+    pub(super) fn record_oracle_denials(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+        denied: &FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+    ) {
+        use crate::analysis::semantic::ctfe::oracle;
+        for (author, _) in denied {
+            oracle::record_denied(author.base(db).to_string());
+        }
+    }
+
+    /// The completeness check (`FE_TRUST_ORACLE`): prints, to the error
+    /// stream, each package whose unsafe code evidence named while this root was
+    /// checked, that is neither trusted nor in the recorded denials. It
+    /// over-reports (dependencies are checked eagerly), so each line is triaged
+    /// by hand.
+    pub(super) fn report_unjudged(&self, db: &'db dyn HirAnalysisDb) {
+        use crate::analysis::semantic::ctfe::oracle;
+        for url in oracle::produced() {
+            let Ok(parsed) = Url::parse(&url) else {
+                continue;
+            };
+            let allowed = is_embedded_builtin(&parsed)
+                || self.trusted.contains(&parsed)
+                || !db.dependency_graph().contains_url(db, &parsed);
+            if !allowed && !oracle::denied(&url) {
+                eprintln!("trust-oracle: evidence names {url}, neither trusted nor denied");
+            }
+        }
+        // An escape that received evidence is reported when the evidence names
+        // a package that is neither trusted nor denied, as for the lines above:
+        // evidence of a trusted or denied package owes nothing.
+        for (report, authors) in oracle::escapes() {
+            let owed = authors.iter().any(|url| {
+                Url::parse(url).is_ok_and(|parsed| {
+                    !(is_embedded_builtin(&parsed)
+                        || self.trusted.contains(&parsed)
+                        || !db.dependency_graph().contains_url(db, &parsed))
+                        && !oracle::denied(url)
+                })
+            });
+            if owed {
+                eprintln!("{report}");
+            }
+        }
+    }
+
     fn allows(&self, db: &dyn HirAnalysisDb, ingot: Ingot<'_>) -> bool {
         // A package is not `core` or `std` because its manifest says so: the
         // embedded libraries and the checked root's trusted dependencies are
@@ -105,51 +220,41 @@ impl<'db> UnsafeTrust<'db> {
             || !db.dependency_graph().contains_url(db, url)
     }
 
-    /// The `unsafe impl`s of untrusted ingots that `instance` relies on: the
-    /// root-independent `instance_impl_reliance`, less what the root trusts.
-    fn relied_unsafe_impls(
+    /// Judges the unsafe code `instance` runs or relies on (including any
+    /// incomplete recursive-type or projection-expansion check in
+    /// `instance_impl_reliance`) at `requesting`.
+    pub(super) fn judge_instance(
         &self,
         db: &'db dyn HirAnalysisDb,
         instance: SemanticInstance<'db>,
-    ) -> Vec<ImplTrait<'db>> {
-        instance_impl_reliance(db, instance)
-            .entries(db)
-            .iter()
-            .filter(|reliance| !self.allows(db, reliance.author))
-            .filter_map(|reliance| match reliance.site {
-                TrustSite::UnsafeImpl(implementation) => Some(implementation),
-                TrustSite::Origin(_) => None,
-            })
-            .collect()
-    }
-
-    /// The unsafe code `instance` runs, or relies on, when an untrusted ingot
-    /// wrote it, each with that ingot: the unsafe code of its owner, then each
-    /// `unsafe impl` it relies on. A method of an `unsafe impl` is reported as
-    /// that, so a call gets one error for each ingot.
-    pub(super) fn untrusted_sites(
-        &self,
-        db: &'db dyn HirAnalysisDb,
-        instance: SemanticInstance<'db>,
-    ) -> Vec<(TrustSite<'db>, Ingot<'db>)> {
+        requesting: SemanticDiagnosticSpan<'db>,
+        seen: &mut FxHashSet<(Ingot<'db>, SemanticDiagnosticSpan<'db>)>,
+        incomplete: &mut FxHashSet<SemanticDiagnosticSpan<'db>>,
+    ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+        let mut diagnostics: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
         let owner = instance.key(db).owner(db);
         let ingot = owner.scope().ingot(db);
-        let own = (!self.allows(db, ingot))
-            .then(|| unsafe_site(db, owner))
-            .flatten()
-            .map(|site| (TrustSite::Origin(site), ingot));
-        own.into_iter()
-            .chain(
-                self.relied_unsafe_impls(db, instance)
-                    .into_iter()
-                    .map(|implementation| {
-                        (
-                            TrustSite::UnsafeImpl(implementation),
-                            implementation.top_mod(db).ingot(db),
-                        )
-                    }),
-            )
-            .collect()
+        if !self.allows(db, ingot)
+            && let Some(origin) = unsafe_site(db, owner)
+            && seen.insert((ingot, requesting.clone()))
+        {
+            diagnostics.push(Box::new(UntrustedUnsafeUse {
+                root: self.root,
+                call: requesting.clone(),
+                user: owner,
+                site: TrustSite::Origin(origin),
+                author: ingot,
+                through: None,
+            }));
+        }
+        diagnostics.extend(self.judge_request(
+            db,
+            instance_impl_reliance(db, instance),
+            requesting,
+            seen,
+            incomplete,
+        ));
+        diagnostics
     }
 }
 
@@ -202,6 +307,20 @@ fn is_unsafe_impl_member<'db>(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>)
     unsafe_impl_of_member(db, owner).is_some()
 }
 
+/// The unsafe code that running `owner` at all uses, whatever its body does:
+/// the body of an `unsafe fn` or of a member of an `unsafe impl`, which is what
+/// the impl asserts correct. It is reported as its body, as the runtime walk
+/// reports it (`unsafe_site`), so a read of an overridden constant of an
+/// `unsafe impl` reads the same on both routes.
+pub(crate) fn unsafe_entry_site<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> Option<TrustSite<'db>> {
+    (matches!(owner, BodyOwner::Func(func, _) if func.is_unsafe(db))
+        || is_unsafe_impl_member(db, owner))
+    .then_some(TrustSite::Origin(SemOrigin::Body(owner)))
+}
+
 /// What untrusted unsafe code a site reaches or relies on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SalsaValue)]
 pub enum TrustSite<'db> {
@@ -223,6 +342,57 @@ pub struct UntrustedUnsafeUse<'db> {
     pub site: TrustSite<'db>,
     /// The untrusted ingot that wrote the unsafe code.
     pub author: Ingot<'db>,
+    /// The implementation, in another package, that the compiler compared with a
+    /// requirement of this one, and whose header or `where` clause ran the code.
+    pub through: Option<CandidateOrigin<'db>>,
+}
+
+/// A permission check exhausted its work limit for a root that does not allow
+/// every package reachable from it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IncompleteTrustCheck<'db> {
+    /// The trust root whose permission check was incomplete.
+    pub root: Ingot<'db>,
+    /// The requesting site whose check exhausted its work limit.
+    pub call: SemanticDiagnosticSpan<'db>,
+    /// Which work limit was exhausted.
+    pub reason: IncompleteCharge,
+}
+
+impl DiagnosticVoucher for IncompleteTrustCheck<'_> {
+    fn to_complete(&self, db: &dyn SpannedHirAnalysisDb) -> CompleteDiagnostic {
+        let (title, primary, hint) = match (
+            self.reason.candidate_limit,
+            self.reason.recursive_type_limit,
+        ) {
+            (false, true) => (
+                "recursive type permission check exceeded its work limit",
+                "checking this item reached too many recursive type instantiations",
+                "simplify the recursive type definitions or bound how their type arguments expand",
+            ),
+            (true, true) => (
+                "permission check exceeded its work limit",
+                "checking this item reached too many candidate comparisons and recursive type instantiations",
+                "simplify the bounds or recursive type definitions so expansion finishes within the limit",
+            ),
+            (true, false) | (false, false) => (
+                "trait candidate permission check exceeded its work limit",
+                "checking this requirement reached too many candidate comparisons",
+                "simplify the bounds or make recursive implementation requirements decrease in size",
+            ),
+        };
+        CompleteDiagnostic::new(
+            Severity::Error,
+            title.into(),
+            vec![SubDiagnostic::new(
+                LabelStyle::Primary,
+                primary.into(),
+                self.call.resolve(db),
+            )],
+            vec![hint.into()],
+            GlobalErrorCode::new(DiagnosticPass::SemanticAccess, 19),
+        )
+    }
 }
 
 impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
@@ -244,13 +414,32 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
             ),
         };
         let primary_span = self.call.resolve(db);
-        let is_body = matches!(
-            &self.call,
+        let is_body = match &self.call {
             SemanticDiagnosticSpan::Origin {
                 origin: SemOrigin::Body(_),
                 ..
             }
-        );
+            | SemanticDiagnosticSpan::Item(_)
+            | SemanticDiagnosticSpan::ConstArgument { site: None, .. } => true,
+            // A field has its own label within the declaration body. Keep
+            // the same place key as other reads of that written type.
+            SemanticDiagnosticSpan::Written(site)
+            | SemanticDiagnosticSpan::ConstArgument {
+                site: Some(site), ..
+            } => {
+                let fields = match site.scope().map(|scope| scope.item()) {
+                    Some(ItemKind::Struct(s)) => s.span().fields().resolve(db),
+                    Some(ItemKind::Enum(e)) => e.span().variants().resolve(db),
+                    _ => None,
+                };
+                fields
+                    .zip(primary_span.as_ref())
+                    .is_some_and(|(fields, site)| {
+                        fields.file == site.file && fields.range.contains_range(site.range)
+                    })
+            }
+            _ => false,
+        };
         let subject = if is_body { "body" } else { "call" };
         let (title, primary) = match self.site {
             TrustSite::Origin(_) => (
@@ -266,10 +455,33 @@ impl DiagnosticVoucher for UntrustedUnsafeUse<'_> {
                 format!("this {subject} relies on an `unsafe impl` of `{name}`"),
             ),
         };
-        let labels = vec![
+        let mut labels = vec![
             SubDiagnostic::new(LabelStyle::Primary, primary, primary_span),
             SubDiagnostic::new(LabelStyle::Secondary, secondary_text, secondary),
         ];
+        if let SemanticDiagnosticSpan::ConstArgument { body, .. } = self.call {
+            labels.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                "constant argument written here".into(),
+                body.span().resolve(db),
+            ));
+        }
+        // The unsafe code ran in a header or `where` clause that the compiler
+        // compared with a requirement written here.
+        if let Some(implementation) = self.through {
+            let (module, span) = match implementation {
+                CandidateOrigin::Trait(i) => (i.top_mod(db), i.span().resolve(db)),
+                CandidateOrigin::Inherent(i) => (i.top_mod(db), i.span().resolve(db)),
+            };
+            let owner = self.dependency_name(db, module.ingot(db).base(db));
+            labels.push(SubDiagnostic::new(
+                LabelStyle::Secondary,
+                format!(
+                    "this implementation in `{owner}` is compared with the requirement here; its header or `where` clause uses unsafe code in `{name}`"
+                ),
+                span,
+            ));
+        }
         CompleteDiagnostic::new(
             Severity::Error,
             title,

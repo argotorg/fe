@@ -1,0 +1,34 @@
+use core::abi::store_word
+use core::ops::Drop
+use core::ptr
+
+/// A type whose `Drop` implementation has an `unsafe` block. The compiler calls
+/// `drop` where a value of the type goes out of scope.
+pub struct WD {}
+impl Drop for WD {
+    fn drop(own self) {
+        let p = ptr::alloc_bytes(32)
+        unsafe { store_word(ptr: p, value: 7) }
+    }
+}
+pub fn mk_wd() -> WD { WD {} }
+
+/// A second type with the same kind of `drop`.
+pub struct WE {}
+impl Drop for WE {
+    fn drop(own self) {
+        let p = ptr::alloc_bytes(32)
+        unsafe { store_word(ptr: p, value: 7) }
+    }
+}
+pub fn mk_we() -> WE { WE {} }
+
+/// A third type with the same kind of `drop`.
+pub struct WF {}
+impl Drop for WF {
+    fn drop(own self) {
+        let p = ptr::alloc_bytes(32)
+        unsafe { store_word(ptr: p, value: 7) }
+    }
+}
+pub fn mk_wf() -> WF { WF {} }

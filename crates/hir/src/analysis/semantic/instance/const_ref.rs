@@ -6,7 +6,7 @@ use super::{
 use crate::{
     analysis::{
         HirAnalysisDb,
-        semantic::{SemOrigin, SemanticConstRef},
+        semantic::{Escape, EvidenceSink, SemOrigin, SemanticConstRef},
         ty::{
             assoc_const::InherentConstUse,
             binder::Binder,
@@ -1090,9 +1090,12 @@ fn semantic_callee_key_with_assumptions<'db>(
     );
     // Checked call arguments can contain structural default templates. Resolve
     // ground nested consts before they become part of the callee's identity.
+    // Call-site type arguments are judged by the caller's lowering and body
+    // requirement evidence.
     let canon_env = ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None);
+    let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
     for arg in &mut subst_args {
-        *arg = canonicalize_ty_for_mode(db, *arg, canon_env, ConstCanonMode::Identity);
+        *arg = canonicalize_ty_for_mode(db, *arg, canon_env, ConstCanonMode::Identity, &mut sink);
     }
 
     // A fully concrete implementation can shed caller context only when the

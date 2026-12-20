@@ -1,0 +1,2 @@
+#[test]
+fn holder() { assert!(l::Holder::VALUE == 7) }

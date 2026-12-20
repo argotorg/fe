@@ -1582,6 +1582,14 @@ impl<'db> TraitInstId<'db> {
 
 // (TraitMethod struct and impl removed)
 
+pub(crate) fn raw_impls_for_self<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: Ingot<'db>,
+    ty: TyId<'db>,
+) -> Vec<ImplementorId<'db>> {
+    ingot_trait_env(db, ingot).impls_for_self_key(db, ty.base_ty(db))
+}
+
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;

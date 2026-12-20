@@ -1,0 +1,2 @@
+pub unsafe trait PodE {}
+pub type CheckedAlias<T: PodE> = u256

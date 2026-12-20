@@ -1,0 +1,6 @@
+[ingot]
+name = "p2_mutual"
+version = "0.1.0"
+[dependencies]
+cy = { path = "../cy", allow_unsafe = true }
+u = { path = "../u" }

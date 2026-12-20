@@ -1,0 +1,2 @@
+pub const X: usize = gh::start()
+pub fn f() -> usize { X }

@@ -108,6 +108,7 @@ const fn unchanged_value() -> u8 { Marker<3, 1>::CHANGED[2] }
                 vec![],
             ),
         )
+        .outcome
         .into_ready()
         .unwrap();
         assert_eq!(scalar(&db, value), expected, "{name}");
@@ -207,7 +208,8 @@ const fn changed_fixed<const N: usize, const I: usize>() -> u8 { fixed_store<N, 
     ] {
         let owner = BodyOwner::Func(function(&db, module, name), None);
         let symbolic =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         let identity = identity_semantic_instance_key(&db, owner);
         assert!(
             matches!(symbolic, EvalOutcome::Blocked(_)),
@@ -233,7 +235,7 @@ const fn changed_fixed<const N: usize, const I: usize>() -> u8 { fixed_store<N, 
                 EvidenceList::none(&db),
             );
             let instance = SemanticInstance::new(&db, key);
-            let reified = eval_const_instance(&db, instance).into_ready();
+            let reified = eval_const_instance(&db, instance).outcome.into_ready();
             let expected = match name {
                 "concrete" => [3, 5, 11].get(index as usize).copied(),
                 "bytes" => b"abc".get(index as usize).map(|byte| usize::from(*byte)),
@@ -287,6 +289,7 @@ const fn empty_nested() -> [[u8; 0]; 2] { Marker<0>::MATRIX }
                 vec![],
             ),
         )
+        .outcome
         .into_ready()
         .unwrap();
         assert_eq!(scalar(&db, value), expected, "{name}");
@@ -300,6 +303,7 @@ const fn empty_nested() -> [[u8; 0]; 2] { Marker<0>::MATRIX }
             vec![],
         ),
     )
+    .outcome
     .into_ready()
     .unwrap();
     assert!(matches!(empty.value(&db), SemConstValue::Array { elems, .. } if elems.is_empty()));
@@ -312,6 +316,7 @@ const fn empty_nested() -> [[u8; 0]; 2] { Marker<0>::MATRIX }
             vec![],
         ),
     )
+    .outcome
     .into_ready()
     .unwrap();
     let SemConstValue::Array { elems, .. } = nested.value(&db) else {
@@ -347,6 +352,7 @@ const fn value() -> u8 { Marker<3>::VALUE.values[2] }
             vec![],
         ),
     )
+    .outcome
     .into_ready()
     .unwrap();
     assert_eq!(scalar(&db, value), 9);
@@ -405,6 +411,7 @@ const fn empty_replacement() -> [u8; 0] { Marker<0>::REPLACED }
                 vec![],
             ),
         )
+        .outcome
         .into_ready()
         .unwrap();
         assert_eq!(scalar(&db, value), expected, "{name}");
@@ -418,6 +425,7 @@ const fn empty_replacement() -> [u8; 0] { Marker<0>::REPLACED }
             vec![],
         ),
     )
+    .outcome
     .into_ready()
     .unwrap();
     assert!(matches!(empty.value(&db), SemConstValue::Array { elems, .. } if elems.is_empty()));
@@ -458,7 +466,8 @@ const BAD: [u8; {len}] = Marker<{len}>::VALUES
                 BodyOwner::Func(function(&db, module, "bad"), None),
                 vec![],
             ),
-        );
+        )
+        .outcome;
         let EvalOutcome::Failed(EvalFailure::Ctfe(mut err)) = result else {
             panic!("expected CTFE failure: {result:?}");
         };
@@ -506,7 +515,8 @@ const fn record<const N: usize, const X: u8>() -> Rows<N> { store_record<N>(X) }
     ] {
         let owner = BodyOwner::Func(function(&db, module, name), None);
         let template =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         let identity = identity_semantic_instance_key(&db, owner);
         assert!(matches!(template, EvalOutcome::Blocked(_)), "{template:?}");
         for (len, element) in [(0, 0), (0, 5), (1, 5), (2, 5), (4, 9)] {
@@ -521,7 +531,7 @@ const fn record<const N: usize, const X: u8>() -> Rows<N> { store_record<N>(X) }
             );
             let expected = key.typed_body(&db).result_ty();
             let instance = SemanticInstance::new(&db, key);
-            let reified = match eval_const_instance(&db, instance) {
+            let reified = match eval_const_instance(&db, instance).outcome {
                 EvalOutcome::Ready(value) => {
                     let reified = reify_runtime_const_for_ty(&db, instance, expected, value);
                     assert_eq!(
@@ -619,7 +629,8 @@ const BAD: u8 = Marker<0>::FIRST
             BodyOwner::Func(function(&db, module, "empty"), None),
             vec![],
         ),
-    );
+    )
+    .outcome;
     assert!(
         matches!(result, EvalOutcome::Failed(_)),
         "empty repeated array must not produce an element: {result:?}"
@@ -683,6 +694,7 @@ const fn value() -> u8 { Buffer<Large>::VALUES[3] }
             vec![],
         ),
     )
+    .outcome
     .into_ready()
     .unwrap();
     assert_eq!(scalar(&db, value), 9);
@@ -722,6 +734,7 @@ const fn empty() -> [Maybe<u8>; 0] { Marker<0>::VALUES }
                 vec![],
             ),
         )
+        .outcome
         .into_ready()
         .unwrap();
         let SemConstValue::Array { elems, .. } = value.value(&db) else {
@@ -779,7 +792,8 @@ const fn checked<const N: usize, const X: u8>() -> [Wrapped; N] { [Wrapped { ite
     for name in ["repeat", "checked"] {
         let owner = BodyOwner::Func(function(&db, module, name), None);
         let symbolic =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         let identity = identity_semantic_instance_key(&db, owner);
         assert!(matches!(symbolic, EvalOutcome::Blocked(_)), "{symbolic:?}");
         for (len, element) in [(0, 0), (0, 5), (2, 0), (3, 5)] {
@@ -792,7 +806,9 @@ const fn checked<const N: usize, const X: u8>() -> [Wrapped; N] { [Wrapped { ite
                 identity.impl_env(&db),
                 EvidenceList::none(&db),
             );
-            let reified = eval_const_instance(&db, SemanticInstance::new(&db, key)).into_ready();
+            let reified = eval_const_instance(&db, SemanticInstance::new(&db, key))
+                .outcome
+                .into_ready();
             if name == "checked" && element == 0 {
                 assert!(
                     reified.is_none(),
@@ -865,6 +881,7 @@ const fn array() -> u8 { Marker<2>::ARRAY }
                 vec![],
             ),
         )
+        .outcome
         .into_ready()
         .unwrap();
         assert_eq!(scalar(&db, value), expected, "{name}");
@@ -915,7 +932,8 @@ const fn checked<const N: usize, const X: u8>() -> u8 { [(Pair { value: X }, [10
     for name in ["project", "checked"] {
         let owner = BodyOwner::Func(function(&db, module, name), None);
         let symbolic =
-            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]));
+            eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+                .outcome;
         let identity = identity_semantic_instance_key(&db, owner);
         assert!(matches!(symbolic, EvalOutcome::Blocked(_)), "{symbolic:?}");
         for (len, element) in [(0, 5), (1, 0), (2, 5)] {
@@ -928,7 +946,9 @@ const fn checked<const N: usize, const X: u8>() -> u8 { [(Pair { value: X }, [10
                 identity.impl_env(&db),
                 EvidenceList::none(&db),
             );
-            let reified = eval_const_instance(&db, SemanticInstance::new(&db, key)).into_ready();
+            let reified = eval_const_instance(&db, SemanticInstance::new(&db, key))
+                .outcome
+                .into_ready();
             if len == 0 || (name == "checked" && element == 0) {
                 assert!(
                     reified.is_none(),
@@ -967,6 +987,7 @@ fn outer<const A: usize, const B: usize>() {}
     let owner = BodyOwner::Func(function(&db, module, "value"), None);
     let template_value =
         eval_body_owner_const(&db, owner, GenericSubst::for_body_owner(&db, owner, vec![]))
+            .outcome
             .into_ready()
             .unwrap();
     let identity = identity_semantic_instance_key(&db, owner);

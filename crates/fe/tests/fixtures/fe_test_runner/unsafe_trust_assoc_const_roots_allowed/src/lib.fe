@@ -1,0 +1,21 @@
+// The same constants with `dep` trusted: nothing is refused.
+struct S {}
+impl S {
+    const INHERENT: i8 = dep::peek_inherent()
+}
+trait Tr {
+    const OVERRIDDEN: i8
+    const DEFAULT: i8 = dep::peek_default()
+}
+impl Tr for S {
+    const OVERRIDDEN: i8 = dep::peek_overridden()
+}
+
+trait Wide<const N: usize> {
+    const FILLED: [i8; N] = [dep::peek_param(); N]
+}
+
+#[test]
+fn nothing_reads_a_constant() {
+    assert!(true)
+}
