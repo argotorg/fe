@@ -5,7 +5,7 @@ use crate::{
     analysis::{
         HirAnalysisDb,
         semantic::{
-            BinaryOp, CallSiteId, FailReason, FieldIndex, Mutability, SConst, SStmtId,
+            BinaryOp, CallSiteId, FailReason, FieldIndex, Mutability, SConst, SStmtId, SemConstId,
             SemConstScalar, SemConstValue, SemOrigin, SemanticCalleeRef, SemanticCodeRegionRef,
             SemanticCodeRegionTarget, SemanticInstance, UnaryOp, VariantIndex,
         },
@@ -339,7 +339,8 @@ impl<'db> NormalizedBody<'db> {
             }
             let direct_use = match &block.terminator.kind {
                 NTerminatorKind::Branch { cond, .. } => cond.value == target,
-                NTerminatorKind::MatchEnum { value, .. } => value.value == target,
+                NTerminatorKind::MatchEnum { value, .. }
+                | NTerminatorKind::SwitchInt { value, .. } => value.value == target,
                 NTerminatorKind::Return(Some(value)) | NTerminatorKind::Yield { value, .. } => {
                     value.value == target
                 }
@@ -791,7 +792,7 @@ pub enum NDropTarget<'db> {
     Place(NPlace<'db>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub struct NSuccessor {
     pub block: NBlockId,
     pub args: Box<[NOperand]>,
@@ -817,6 +818,15 @@ pub enum NTerminatorKind<'db> {
         cases: Box<[(VariantIndex, NSuccessor)]>,
         default: Option<NSuccessor>,
     },
+    /// Goes to the case whose key equals `value`, else to `default`. `ty` is
+    /// an integer type; every key is an integer constant of `ty`; keys are
+    /// distinct.
+    SwitchInt {
+        value: NOperand,
+        ty: TyId<'db>,
+        cases: Box<[(SemConstId<'db>, NSuccessor)]>,
+        default: NSuccessor,
+    },
     /// Execution fails.
     Fail(FailReason<'db>),
     /// Control never reaches here: the rest of a block after a call that
@@ -841,6 +851,7 @@ impl NTerminatorKind<'_> {
             Self::Goto(_)
             | Self::Branch { .. }
             | Self::MatchEnum { .. }
+            | Self::SwitchInt { .. }
             | Self::Fail(_)
             | Self::Unreachable
             | Self::Return(None) => None,
@@ -860,6 +871,11 @@ impl NTerminatorKind<'_> {
                 .map(|(_, target)| target)
                 .chain(default.iter())
                 .collect(),
+            Self::SwitchInt { cases, default, .. } => cases
+                .iter()
+                .map(|(_, target)| target)
+                .chain(std::iter::once(default))
+                .collect(),
             Self::Yield { resume, .. } => vec![resume],
             Self::Fail(_) | Self::Unreachable | Self::Return(_) => Vec::new(),
         }
@@ -878,6 +894,11 @@ impl NTerminatorKind<'_> {
                 .iter_mut()
                 .map(|(_, target)| target)
                 .chain(default.iter_mut())
+                .collect(),
+            Self::SwitchInt { cases, default, .. } => cases
+                .iter_mut()
+                .map(|(_, target)| target)
+                .chain(std::iter::once(default))
                 .collect(),
             Self::Yield { resume, .. } => vec![resume],
             Self::Fail(_) | Self::Unreachable | Self::Return(_) => Vec::new(),

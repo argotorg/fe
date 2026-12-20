@@ -1,0 +1,482 @@
+---
+source: crates/codegen/tests/sonatina_ir.rs
+expression: output
+input_file: crates/codegen/tests/fixtures/match_int_switch.fe
+---
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+type @layout_0 = {i8, i1};
+
+func private %by_isize(v0.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block6 (-1.i256 block3) (0.i256 block4) (7.i256 block5);
+
+    block2:
+        v5.i256 = phi (1.i256 block3) (2.i256 block4) (3.i256 block5) (0.i256 block6);
+        return v5;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+}
+
+func private %by_usize(v0.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block6 (0.i256 block3) (5.i256 block4) (100.i256 block5);
+
+    block2:
+        v5.i256 = phi (1.i256 block3) (2.i256 block4) (3.i256 block5) (0.i256 block6);
+        return v5;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+}
+
+func private %bytes(v0.i8) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block5 (0.i8 block3) (-1.i8 block4);
+
+    block2:
+        v4.i256 = phi (1.i256 block3) (2.i256 block4) (0.i256 block5);
+        return v4;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+}
+
+func private %dense(v0.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block11 (0.i256 block3) (1.i256 block4) (2.i256 block5) (3.i256 block6) (4.i256 block7) (5.i256 block8) (6.i256 block9) (7.i256 block10);
+
+    block2:
+        v10.i256 = phi (1.i256 block3) (2.i256 block4) (3.i256 block5) (4.i256 block6) (5.i256 block7) (6.i256 block8) (7.i256 block9) (8.i256 block10) (0.i256 block11);
+        return v10;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+
+    block7:
+        jump block2;
+
+    block8:
+        jump block2;
+
+    block9:
+        jump block2;
+
+    block10:
+        jump block2;
+
+    block11:
+        jump block2;
+}
+
+func private %either(v0.i8) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block7 (1.i8 block3) (2.i8 block4) (3.i8 block5) (97.i8 block6);
+
+    block2:
+        v6.i256 = phi (7.i256 block3) (7.i256 block4) (7.i256 block5) (8.i256 block6) (0.i256 block7);
+        return v6;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+
+    block7:
+        jump block2;
+}
+
+func private %is_seven(v0.i8) -> i1 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block6 (7.i8 block5);
+
+    block2:
+        jump block4;
+
+    block3:
+        jump block4;
+
+    block4:
+        v5.i1 = phi (1.i1 block2) (0.i1 block3);
+        return v5;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block3;
+}
+
+func private %main() {
+    block0:
+        jump block1;
+
+    block1:
+        v1.i256 = call %dense 5.i256;
+        v3.i256 = call %sparse 1000.i256;
+        v5.i256 = call %signed_i8 -3.i8;
+        v7.i256 = call %signed_i256 -2.i256;
+        v9.i256 = call %wide 0.i256;
+        v11.i256 = call %bytes -1.i8;
+        v13.i256 = call %either 97.i8;
+        v16.i256 = call %pair 1.i8 1.i1;
+        v17.i256 = call %by_usize 5.i256;
+        v19.i256 = call %by_isize -1.i256;
+        v21.i256 = call %single 7.i8;
+        v22.i1 = call %is_seven 7.i8;
+        v24.i256 = call %route 1889567281.i32;
+        return;
+}
+
+func private %main_root() {
+    block0:
+        jump block1;
+
+    block1:
+        call %main;
+        evm_stop;
+}
+
+func private %pair(v0.i8, v1.i1) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v4.@layout_0 = agg.make @layout_0 v0 v1;
+        jump block3;
+
+    block2:
+        v5.i256 = phi (3.i256 block5) (0.i256 block6) (1.i256 block7) (2.i256 block8);
+        return v5;
+
+    block3:
+        v8.i8 = extract_value v4 0.i256;
+        br_table v8 block6 (1.i8 block4) (2.i8 block5);
+
+    block4:
+        v13.i1 = extract_value v4 1.i256;
+        v15.i1 = eq v13 1.i1;
+        br v15 block7 block9;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+
+    block7:
+        jump block2;
+
+    block8:
+        jump block2;
+
+    block9:
+        jump block8;
+}
+
+func private %route(v0.i32) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block35 (-1459249989.i32 block3) (157198259.i32 block4) (599290589.i32 block5) (1889567281.i32 block6) (404098525.i32 block7) (-580719298.i32 block8) (117300739.i32 block9) (-1780966591.i32 block10) (826074471.i32 block11) (1086394137.i32 block12) (1117154408.i32 block13) (2043438992.i32 block14) (-1918514341.i32 block15) (-218242165.i32 block16) (1901074598.i32 block17) (911855590.i32 block18) (1327428230.i32 block19) (1549851163.i32 block20) (-2074686631.i32 block21) (1061922874.i32 block22) (1553423035.i32 block23) (-721048369.i32 block24) (2127478272.i32 block25) (910484757.i32 block26) (773487949.i32 block27) (-790426192.i32 block28) (-1229627611.i32 block29) (306824587.i32 block30) (1666326814.i32 block31) (-377099835.i32 block32) (-1574128539.i32 block33) (1115958798.i32 block34);
+
+    block2:
+        v34.i256 = phi (100.i256 block3) (101.i256 block4) (102.i256 block5) (103.i256 block6) (104.i256 block7) (105.i256 block8) (106.i256 block9) (107.i256 block10) (108.i256 block11) (109.i256 block12) (110.i256 block13) (111.i256 block14) (112.i256 block15) (113.i256 block16) (114.i256 block17) (115.i256 block18) (116.i256 block19) (117.i256 block20) (118.i256 block21) (119.i256 block22) (120.i256 block23) (121.i256 block24) (122.i256 block25) (123.i256 block26) (124.i256 block27) (125.i256 block28) (126.i256 block29) (127.i256 block30) (128.i256 block31) (129.i256 block32) (130.i256 block33) (131.i256 block34) (0.i256 block35);
+        return v34;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+
+    block7:
+        jump block2;
+
+    block8:
+        jump block2;
+
+    block9:
+        jump block2;
+
+    block10:
+        jump block2;
+
+    block11:
+        jump block2;
+
+    block12:
+        jump block2;
+
+    block13:
+        jump block2;
+
+    block14:
+        jump block2;
+
+    block15:
+        jump block2;
+
+    block16:
+        jump block2;
+
+    block17:
+        jump block2;
+
+    block18:
+        jump block2;
+
+    block19:
+        jump block2;
+
+    block20:
+        jump block2;
+
+    block21:
+        jump block2;
+
+    block22:
+        jump block2;
+
+    block23:
+        jump block2;
+
+    block24:
+        jump block2;
+
+    block25:
+        jump block2;
+
+    block26:
+        jump block2;
+
+    block27:
+        jump block2;
+
+    block28:
+        jump block2;
+
+    block29:
+        jump block2;
+
+    block30:
+        jump block2;
+
+    block31:
+        jump block2;
+
+    block32:
+        jump block2;
+
+    block33:
+        jump block2;
+
+    block34:
+        jump block2;
+
+    block35:
+        jump block2;
+}
+
+func private %signed_i256(v0.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block7 (-57896044618658097711785492504343953926634992332820282019728792003956564819968.i256 block3) (-2.i256 block4) (0.i256 block5) (57896044618658097711785492504343953926634992332820282019728792003956564819967.i256 block6);
+
+    block2:
+        v6.i256 = phi (1.i256 block3) (2.i256 block4) (3.i256 block5) (4.i256 block6) (0.i256 block7);
+        return v6;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+
+    block7:
+        jump block2;
+}
+
+func private %signed_i8(v0.i8) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block8 (-3.i8 block3) (-1.i8 block4) (0.i8 block5) (5.i8 block6) (127.i8 block7);
+
+    block2:
+        v7.i256 = phi (1.i256 block3) (2.i256 block4) (3.i256 block5) (4.i256 block6) (5.i256 block7) (0.i256 block8);
+        return v7;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+
+    block7:
+        jump block2;
+
+    block8:
+        jump block2;
+}
+
+func private %single(v0.i8) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block4 (7.i8 block3);
+
+    block2:
+        v3.i256 = phi (1.i256 block3) (0.i256 block4);
+        return v3;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+}
+
+func private %sparse(v0.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block8 (3.i256 block3) (1000.i256 block4) (65536.i256 block5) (4294967295.i256 block6) (1099511627776.i256 block7);
+
+    block2:
+        v7.i256 = phi (1.i256 block3) (2.i256 block4) (3.i256 block5) (4.i256 block6) (5.i256 block7) (0.i256 block8);
+        return v7;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+
+    block7:
+        jump block2;
+
+    block8:
+        jump block2;
+}
+
+func private %wide(v0.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        br_table v0 block6 (0.i256 block3) (-57896044618658097711785492504343953926634992332820282019728792003956564819968.i256 block4) (-1.i256 block5);
+
+    block2:
+        v5.i256 = phi (1.i256 block3) (2.i256 block4) (3.i256 block5) (0.i256 block6);
+        return v5;
+
+    block3:
+        jump block2;
+
+    block4:
+        jump block2;
+
+    block5:
+        jump block2;
+
+    block6:
+        jump block2;
+}
+
+
+object @main {
+    section main {
+        entry %main_root;
+    }
+}

@@ -207,6 +207,7 @@ impl<'db> NTerminatorKind<'db> {
         match self {
             Self::Branch { cond, .. }
             | Self::MatchEnum { value: cond, .. }
+            | Self::SwitchInt { value: cond, .. }
             | Self::Return(Some(cond))
             | Self::Yield { value: cond, .. } => Some(OperationAccess::operand(db, body, *cond)),
             Self::Goto(_) | Self::Fail(_) | Self::Unreachable | Self::Return(None) => None,

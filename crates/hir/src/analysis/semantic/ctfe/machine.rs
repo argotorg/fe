@@ -1997,6 +1997,29 @@ impl<'db, 'body> CtfeMachine<'db, 'body> {
                         .find(|(variant, _)| *variant == tag)
                         .map_or_else(|| default.map_or(0, |bb| bb.index()), |(_, bb)| bb.index());
                 }
+                STerminatorKind::SwitchInt {
+                    value,
+                    ty,
+                    cases,
+                    default,
+                } => {
+                    let value = self.load_value(frame_idx, value, term_origin)?;
+                    let mut value = self.expect_int(value, term_origin)?;
+                    if let Some((bits, signed)) = int_ty_shape(self.db, ty) {
+                        value = normalize_int_to_shape(value, bits, signed);
+                    }
+                    let target = cases
+                        .iter()
+                        .find(|(key, _)| match key.value(self.db) {
+                            SemConstValue::Scalar {
+                                value: SemConstScalar::Int { value: key },
+                                ..
+                            } => *key == value,
+                            _ => false,
+                        })
+                        .map_or(default, |(_, target)| *target);
+                    self.frames[frame_idx].current = target.index();
+                }
                 STerminatorKind::Fail(FailReason::Assert { message }) => {
                     return Err(CtfeError::AssertionFailed {
                         origin: term_origin,

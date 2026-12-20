@@ -1,0 +1,487 @@
+// An integer `match` is one switch. These tests check results at the
+// optimization levels the CLI offers: dense, sparse, signed and wide keys,
+// byte literals, or-patterns, tuples, a 32-key selector table and a match on
+// a field read from storage.
+
+use core::hint::black_box
+const NEG: i8 = -3
+const MINUS1: i8 = -1
+const NEG2: i256 = -2
+const ISIZE_M1: isize = -1
+const I256_MIN: i256 = -57896044618658097711785492504343953926634992332820282019728792003956564819967 - 1
+const I256_MAX: i256 = 57896044618658097711785492504343953926634992332820282019728792003956564819967
+const MAX: u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+const HIGH: u256 = 0x8000000000000000000000000000000000000000000000000000000000000000
+
+const fn dense(_ x: u256) -> u256 {
+    match x {
+        0 => 1
+        1 => 2
+        2 => 3
+        3 => 4
+        4 => 5
+        5 => 6
+        6 => 7
+        7 => 8
+        _ => 0
+    }
+}
+
+fn sparse(_ x: u256) -> u256 {
+    match x {
+        3 => 1
+        1000 => 2
+        65536 => 3
+        0xffffffff => 4
+        0x10000000000 => 5
+        _ => 0
+    }
+}
+
+const fn signed_i8(_ x: i8) -> u256 {
+    match x {
+        NEG => 1
+        MINUS1 => 2
+        0 => 3
+        5 => 4
+        127 => 5
+        _ => 0
+    }
+}
+
+const fn signed_ref_i8(_ x: ref i8) -> u256 {
+    match x {
+        NEG => 1
+        MINUS1 => 2
+        0 => 3
+        5 => 4
+        127 => 5
+        _ => 0
+    }
+}
+
+fn signed_i256(_ x: i256) -> u256 {
+    match x {
+        I256_MIN => 1
+        NEG2 => 2
+        0 => 3
+        I256_MAX => 4
+        _ => 0
+    }
+}
+
+fn wide(_ x: u256) -> u256 {
+    match x {
+        0 => 1
+        HIGH => 2
+        MAX => 3
+        _ => 0
+    }
+}
+
+fn bytes(_ x: u8) -> u256 {
+    match x {
+        0 => 1
+        255 => 2
+        _ => 0
+    }
+}
+
+fn either(_ x: u8) -> u256 {
+    match x {
+        1 | 2 | 3 => 7
+        b'a' => 8
+        _ => 0
+    }
+}
+
+fn pair(_ x: u8, _ y: bool) -> u256 {
+    match (x, y) {
+        (1, true) => 1
+        (1, false) => 2
+        (2, _) => 3
+        _ => 0
+    }
+}
+
+fn by_usize(_ x: usize) -> u256 {
+    match x {
+        0 => 1
+        5 => 2
+        100 => 3
+        _ => 0
+    }
+}
+
+fn by_isize(_ x: isize) -> u256 {
+    match x {
+        ISIZE_M1 => 1
+        0 => 2
+        7 => 3
+        _ => 0
+    }
+}
+
+fn single(_ x: u8) -> u256 {
+    match x {
+        7 => 1
+        _ => 0
+    }
+}
+
+fn is_seven(_ x: u8) -> bool {
+    if let 7 = x { true } else { false }
+}
+
+const fn route(_ x: u32) -> u256 {
+    match x {
+        0xa9059cbb => 100
+        0x095ea7b3 => 101
+        0x23b872dd => 102
+        0x70a08231 => 103
+        0x18160ddd => 104
+        0xdd62ed3e => 105
+        0x06fdde03 => 106
+        0x95d89b41 => 107
+        0x313ce567 => 108
+        0x40c10f19 => 109
+        0x42966c68 => 110
+        0x79cc6790 => 111
+        0x8da5cb5b => 112
+        0xf2fde38b => 113
+        0x715018a6 => 114
+        0x3659cfe6 => 115
+        0x4f1ef286 => 116
+        0x5c60da1b => 117
+        0x8456cb59 => 118
+        0x3f4ba83a => 119
+        0x5c975abb => 120
+        0xd505accf => 121
+        0x7ecebe00 => 122
+        0x3644e515 => 123
+        0x2e1a7d4d => 124
+        0xd0e30db0 => 125
+        0xb6b55f25 => 126
+        0x1249c58b => 127
+        0x6352211e => 128
+        0xe985e9c5 => 129
+        0xa22cb465 => 130
+        0x42842e0e => 131
+        _ => 0
+    }
+}
+
+const D: u256 = dense(5)
+const S: u256 = signed_i8(-3)
+const S_REF: u256 = signed_ref_i8(-3)
+const S_REF_MISS: u256 = signed_ref_i8(1)
+const R: u256 = route(0x70a08231)
+const R_MISS: u256 = route(0x70a08232)
+
+#[test]
+fn dense_keys() {
+    assert!(dense(black_box(0)) == 1)
+    assert!(dense(black_box(1)) == 2)
+    assert!(dense(black_box(2)) == 3)
+    assert!(dense(black_box(3)) == 4)
+    assert!(dense(black_box(4)) == 5)
+    assert!(dense(black_box(5)) == 6)
+    assert!(dense(black_box(6)) == 7)
+    assert!(dense(black_box(7)) == 8)
+    assert!(dense(black_box(8)) == 0)
+    assert!(dense(black_box(MAX)) == 0)
+    assert!(dense(black_box(HIGH)) == 0)
+}
+
+#[test]
+fn sparse_keys() {
+    assert!(sparse(3) == 1)
+    assert!(sparse(1000) == 2)
+    assert!(sparse(65536) == 3)
+    assert!(sparse(0xffffffff) == 4)
+    assert!(sparse(0x10000000000) == 5)
+    assert!(sparse(0) == 0)
+    assert!(sparse(2) == 0)
+    assert!(sparse(4) == 0)
+    assert!(sparse(999) == 0)
+    assert!(sparse(1001) == 0)
+    assert!(sparse(65535) == 0)
+    assert!(sparse(65537) == 0)
+    assert!(sparse(0xfffffffe) == 0)
+    assert!(sparse(0x100000000) == 0)
+    assert!(sparse(0x10000000001) == 0)
+    assert!(sparse(MAX) == 0)
+}
+
+#[test]
+fn signed_keys() {
+    assert!(signed_i8(black_box(-3)) == 1)
+    assert!(signed_i8(black_box(-1)) == 2)
+    assert!(signed_i8(black_box(0)) == 3)
+    assert!(signed_i8(black_box(5)) == 4)
+    assert!(signed_i8(black_box(127)) == 5)
+    assert!(signed_i8(black_box(-128)) == 0)
+    assert!(signed_i8(black_box(-127)) == 0)
+    assert!(signed_i8(black_box(-4)) == 0)
+    assert!(signed_i8(black_box(-2)) == 0)
+    assert!(signed_i8(black_box(1)) == 0)
+    assert!(signed_i8(black_box(4)) == 0)
+    assert!(signed_i8(black_box(6)) == 0)
+    assert!(signed_i8(black_box(126)) == 0)
+    assert!(signed_i256(I256_MIN) == 1)
+    assert!(signed_i256(-2) == 2)
+    assert!(signed_i256(0) == 3)
+    assert!(signed_i256(I256_MAX) == 4)
+    assert!(signed_i256(I256_MIN + 1) == 0)
+    assert!(signed_i256(I256_MAX - 1) == 0)
+    assert!(signed_i256(-3) == 0)
+    assert!(signed_i256(-1) == 0)
+    assert!(signed_i256(1) == 0)
+}
+
+#[test]
+fn wide_keys() {
+    assert!(wide(0) == 1)
+    assert!(wide(HIGH) == 2)
+    assert!(wide(MAX) == 3)
+    assert!(wide(1) == 0)
+    assert!(wide(HIGH - 1) == 0)
+    assert!(wide(HIGH + 1) == 0)
+    assert!(wide(MAX - 1) == 0)
+}
+
+#[test]
+fn byte_keys() {
+    assert!(bytes(0) == 1)
+    assert!(bytes(255) == 2)
+    assert!(bytes(1) == 0)
+    assert!(bytes(254) == 0)
+    assert!(either(1) == 7)
+    assert!(either(2) == 7)
+    assert!(either(3) == 7)
+    assert!(either(97) == 8)
+    assert!(either(0) == 0)
+    assert!(either(4) == 0)
+    assert!(either(96) == 0)
+    assert!(either(98) == 0)
+    assert!(either(255) == 0)
+}
+
+#[test]
+fn tuple_keys() {
+    assert!(pair(1, true) == 1)
+    assert!(pair(1, false) == 2)
+    assert!(pair(2, true) == 3)
+    assert!(pair(2, false) == 3)
+    assert!(pair(0, true) == 0)
+    assert!(pair(3, false) == 0)
+    assert!(pair(255, true) == 0)
+}
+
+#[test]
+fn word_sized_keys() {
+    assert!(by_usize(0) == 1)
+    assert!(by_usize(5) == 2)
+    assert!(by_usize(100) == 3)
+    assert!(by_usize(1) == 0)
+    assert!(by_usize(99) == 0)
+    assert!(by_usize(101) == 0)
+    assert!(by_isize(-1) == 1)
+    assert!(by_isize(0) == 2)
+    assert!(by_isize(7) == 3)
+    assert!(by_isize(1) == 0)
+    assert!(by_isize(-2) == 0)
+    assert!(by_isize(6) == 0)
+    assert!(by_isize(8) == 0)
+}
+
+#[test]
+fn one_key_keys() {
+    assert!(single(7) == 1)
+    assert!(single(6) == 0)
+    assert!(single(8) == 0)
+    assert!(single(0) == 0)
+    assert!(single(255) == 0)
+    assert!(is_seven(7))
+    assert!(!is_seven(6))
+    assert!(!is_seven(8))
+    assert!(!is_seven(0))
+}
+
+#[test]
+fn selector_table() {
+    assert!(route(black_box(0xa9059cbb)) == 100)
+    assert!(route(black_box(0x095ea7b3)) == 101)
+    assert!(route(black_box(0x23b872dd)) == 102)
+    assert!(route(black_box(0x70a08231)) == 103)
+    assert!(route(black_box(0x18160ddd)) == 104)
+    assert!(route(black_box(0xdd62ed3e)) == 105)
+    assert!(route(black_box(0x06fdde03)) == 106)
+    assert!(route(black_box(0x95d89b41)) == 107)
+    assert!(route(black_box(0x313ce567)) == 108)
+    assert!(route(black_box(0x40c10f19)) == 109)
+    assert!(route(black_box(0x42966c68)) == 110)
+    assert!(route(black_box(0x79cc6790)) == 111)
+    assert!(route(black_box(0x8da5cb5b)) == 112)
+    assert!(route(black_box(0xf2fde38b)) == 113)
+    assert!(route(black_box(0x715018a6)) == 114)
+    assert!(route(black_box(0x3659cfe6)) == 115)
+    assert!(route(black_box(0x4f1ef286)) == 116)
+    assert!(route(black_box(0x5c60da1b)) == 117)
+    assert!(route(black_box(0x8456cb59)) == 118)
+    assert!(route(black_box(0x3f4ba83a)) == 119)
+    assert!(route(black_box(0x5c975abb)) == 120)
+    assert!(route(black_box(0xd505accf)) == 121)
+    assert!(route(black_box(0x7ecebe00)) == 122)
+    assert!(route(black_box(0x3644e515)) == 123)
+    assert!(route(black_box(0x2e1a7d4d)) == 124)
+    assert!(route(black_box(0xd0e30db0)) == 125)
+    assert!(route(black_box(0xb6b55f25)) == 126)
+    assert!(route(black_box(0x1249c58b)) == 127)
+    assert!(route(black_box(0x6352211e)) == 128)
+    assert!(route(black_box(0xe985e9c5)) == 129)
+    assert!(route(black_box(0xa22cb465)) == 130)
+    assert!(route(black_box(0x42842e0e)) == 131)
+    assert!(route(black_box(0xa9059cbb + 1)) == 0)
+    assert!(route(black_box(0xa9059cbb - 1)) == 0)
+    assert!(route(black_box(0x095ea7b3 + 1)) == 0)
+    assert!(route(black_box(0x095ea7b3 - 1)) == 0)
+    assert!(route(black_box(0x23b872dd + 1)) == 0)
+    assert!(route(black_box(0x23b872dd - 1)) == 0)
+    assert!(route(black_box(0x70a08231 + 1)) == 0)
+    assert!(route(black_box(0x70a08231 - 1)) == 0)
+    assert!(route(black_box(0x18160ddd + 1)) == 0)
+    assert!(route(black_box(0x18160ddd - 1)) == 0)
+    assert!(route(black_box(0xdd62ed3e + 1)) == 0)
+    assert!(route(black_box(0xdd62ed3e - 1)) == 0)
+    assert!(route(black_box(0x06fdde03 + 1)) == 0)
+    assert!(route(black_box(0x06fdde03 - 1)) == 0)
+    assert!(route(black_box(0x95d89b41 + 1)) == 0)
+    assert!(route(black_box(0x95d89b41 - 1)) == 0)
+    assert!(route(black_box(0x313ce567 + 1)) == 0)
+    assert!(route(black_box(0x313ce567 - 1)) == 0)
+    assert!(route(black_box(0x40c10f19 + 1)) == 0)
+    assert!(route(black_box(0x40c10f19 - 1)) == 0)
+    assert!(route(black_box(0x42966c68 + 1)) == 0)
+    assert!(route(black_box(0x42966c68 - 1)) == 0)
+    assert!(route(black_box(0x79cc6790 + 1)) == 0)
+    assert!(route(black_box(0x79cc6790 - 1)) == 0)
+    assert!(route(black_box(0x8da5cb5b + 1)) == 0)
+    assert!(route(black_box(0x8da5cb5b - 1)) == 0)
+    assert!(route(black_box(0xf2fde38b + 1)) == 0)
+    assert!(route(black_box(0xf2fde38b - 1)) == 0)
+    assert!(route(black_box(0x715018a6 + 1)) == 0)
+    assert!(route(black_box(0x715018a6 - 1)) == 0)
+    assert!(route(black_box(0x3659cfe6 + 1)) == 0)
+    assert!(route(black_box(0x3659cfe6 - 1)) == 0)
+    assert!(route(black_box(0x4f1ef286 + 1)) == 0)
+    assert!(route(black_box(0x4f1ef286 - 1)) == 0)
+    assert!(route(black_box(0x5c60da1b + 1)) == 0)
+    assert!(route(black_box(0x5c60da1b - 1)) == 0)
+    assert!(route(black_box(0x8456cb59 + 1)) == 0)
+    assert!(route(black_box(0x8456cb59 - 1)) == 0)
+    assert!(route(black_box(0x3f4ba83a + 1)) == 0)
+    assert!(route(black_box(0x3f4ba83a - 1)) == 0)
+    assert!(route(black_box(0x5c975abb + 1)) == 0)
+    assert!(route(black_box(0x5c975abb - 1)) == 0)
+    assert!(route(black_box(0xd505accf + 1)) == 0)
+    assert!(route(black_box(0xd505accf - 1)) == 0)
+    assert!(route(black_box(0x7ecebe00 + 1)) == 0)
+    assert!(route(black_box(0x7ecebe00 - 1)) == 0)
+    assert!(route(black_box(0x3644e515 + 1)) == 0)
+    assert!(route(black_box(0x3644e515 - 1)) == 0)
+    assert!(route(black_box(0x2e1a7d4d + 1)) == 0)
+    assert!(route(black_box(0x2e1a7d4d - 1)) == 0)
+    assert!(route(black_box(0xd0e30db0 + 1)) == 0)
+    assert!(route(black_box(0xd0e30db0 - 1)) == 0)
+    assert!(route(black_box(0xb6b55f25 + 1)) == 0)
+    assert!(route(black_box(0xb6b55f25 - 1)) == 0)
+    assert!(route(black_box(0x1249c58b + 1)) == 0)
+    assert!(route(black_box(0x1249c58b - 1)) == 0)
+    assert!(route(black_box(0x6352211e + 1)) == 0)
+    assert!(route(black_box(0x6352211e - 1)) == 0)
+    assert!(route(black_box(0xe985e9c5 + 1)) == 0)
+    assert!(route(black_box(0xe985e9c5 - 1)) == 0)
+    assert!(route(black_box(0xa22cb465 + 1)) == 0)
+    assert!(route(black_box(0xa22cb465 - 1)) == 0)
+    assert!(route(black_box(0x42842e0e + 1)) == 0)
+    assert!(route(black_box(0x42842e0e - 1)) == 0)
+    assert!(route(black_box(0)) == 0)
+    assert!(route(black_box(0xffffffff)) == 0)
+}
+
+#[test]
+fn signed_ref_keys() {
+    assert!(signed_ref_i8(black_box(-3)) == 1)
+    assert!(signed_ref_i8(black_box(-1)) == 2)
+    assert!(signed_ref_i8(black_box(0)) == 3)
+    assert!(signed_ref_i8(black_box(5)) == 4)
+    assert!(signed_ref_i8(black_box(127)) == 5)
+    assert!(signed_ref_i8(black_box(-128)) == 0)
+    assert!(signed_ref_i8(black_box(1)) == 0)
+}
+
+#[test]
+fn constants_match_run_time_results() {
+    assert!(D == 6)
+    assert!(D == dense(black_box(5)))
+    assert!(S == 1)
+    assert!(S_REF == 1)
+    assert!(S_REF_MISS == 0)
+    assert!(S_REF == signed_ref_i8(black_box(-3)))
+    assert!(R == 103)
+    assert!(R_MISS == 0)
+    assert!(R == route(black_box(0x70a08231)))
+}
+
+// A match on a field read from storage.
+#[cfg(target = "evm")]
+use std::evm::Evm
+
+#[cfg(target = "evm")]
+msg KindMsg {
+    #[selector = 1]
+    Set { kind: u8 },
+    #[selector = 2]
+    Describe -> u256,
+}
+
+#[cfg(target = "evm")]
+pub contract Kinds {
+    mut kind: u8,
+
+    recv KindMsg {
+        Set { kind: new_kind } uses (mut kind) {
+            kind = new_kind
+        }
+        Describe -> u256 uses (kind) {
+            match kind {
+                0 => 10
+                1 => 11
+                9 => 19
+                200 => 30
+                255 => 31
+                _ => 99
+            }
+        }
+    }
+}
+
+#[cfg(target = "evm")]
+#[test]
+fn storage_field_match() uses (evm: mut Evm) {
+    let c = evm.create2<Kinds>(value: Wei::zero(), args: (), salt: 1)
+    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Describe {}) == 10)
+    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Set { kind: 1 })
+    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Describe {}) == 11)
+    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Set { kind: 9 })
+    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Describe {}) == 19)
+    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Set { kind: 200 })
+    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Describe {}) == 30)
+    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Set { kind: 255 })
+    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Describe {}) == 31)
+    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Set { kind: 2 })
+    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Describe {}) == 99)
+    evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Set { kind: 254 })
+    assert(evm.call(addr: c, gas: 10000000, value: Wei::zero(), message: KindMsg::Describe {}) == 99)
+}

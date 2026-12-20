@@ -548,11 +548,10 @@ func private %runtime() {
 
     block1:
         v1.i256 = call %read_selector;
-        v3.i1 = eq v1 305419896.i256;
-        br v3 block3 block6;
+        br_table v1 block5 (305419896.i256 block3) (591751049.i256 block4);
 
     block2:
-        jump block9;
+        jump block7;
 
     block3:
         call %transfer;
@@ -566,28 +565,21 @@ func private %runtime() {
         jump block2;
 
     block6:
-        v6.i1 = eq v1 591751049.i256;
-        br v6 block4 block7;
-
-    block7:
-        jump block5;
-
-    block8:
         call %return_data v0;
         unreachable;
 
+    block7:
+        v6.i256 = call %alloc_bytes 0.i256;
+        v7.i256 = call %cast v6;
+        jump block9;
+
+    block8:
+        jump block6;
+
     block9:
-        v9.i256 = call %alloc_bytes 0.i256;
-        v10.i256 = call %cast v9;
-        jump block11;
-
-    block10:
+        v11.@layout_2 = agg.make @layout_2 v7 0.i256;
+        obj.store v0 v11;
         jump block8;
-
-    block11:
-        v14.@layout_2 = agg.make @layout_2 v10 0.i256;
-        obj.store v0 v14;
-        jump block10;
 }
 
 func private %set_len(noalias nocapture v0.objref<@layout_1>, v1.i256) {

@@ -45,7 +45,7 @@ func private %match_nested_extract(v0.@layout_1) -> i8 {
         jump block3;
 
     block2:
-        v1.i8 = phi (v17 block8) (v23 block18) (v31 block19) (v36 block20) (v41 block21);
+        v1.i8 = phi (v14 block7) (v19 block14) (v27 block15) (v32 block16) (v37 block17);
         return v1;
 
     block3:
@@ -54,73 +54,57 @@ func private %match_nested_extract(v0.@layout_1) -> i8 {
 
     block4:
         v7.i8 = extract_value v4 1.i256;
-        v9.i1 = eq v7 0.i8;
-        br v9 block5 block7;
+        br_table v7 block6 (0.i8 block5);
 
     block5:
-        v11.i8 = extract_value v4 0.i256;
-        v12.i1 = eq v11 0.i8;
-        br v12 block8 block10;
+        v10.i8 = extract_value v4 0.i256;
+        br_table v10 block8 (0.i8 block7);
 
     block6:
-        v14.i8 = extract_value v0 1.i256;
-        v15.i1 = eq v14 0.i8;
-        br v15 block14 block16;
+        v12.i8 = extract_value v0 1.i256;
+        br_table v12 block12 (0.i8 block11);
 
     block7:
-        jump block6;
-
-    block8:
-        v17.i8 = extract_value v0 1.i256;
+        v14.i8 = extract_value v0 1.i256;
         jump block2;
 
+    block8:
+        v16.i8 = extract_value v0 1.i256;
+        br_table v16 block10 (0.i8 block9);
+
     block9:
-        v19.i8 = extract_value v0 1.i256;
-        v20.i1 = eq v19 0.i8;
-        br v20 block11 block13;
+        (v19.i8, v20.i1) = uaddo v10 v7;
+        br v20 block13 block14;
 
     block10:
-        jump block9;
+        (v27.i8, v28.i1) = uaddo v10 v16;
+        br v28 block13 block15;
 
     block11:
-        (v23.i8, v24.i1) = uaddo v11 v7;
-        br v24 block17 block18;
+        v30.i8 = extract_value v4 0.i256;
+        (v32.i8, v33.i1) = uaddo v30 v7;
+        br v33 block13 block16;
 
     block12:
-        (v31.i8, v32.i1) = uaddo v11 v19;
-        br v32 block17 block19;
+        v35.i8 = extract_value v4 0.i256;
+        (v37.i8, v38.i1) = uaddo v35 v12;
+        br v38 block13 block17;
 
     block13:
-        jump block12;
-
-    block14:
-        v34.i8 = extract_value v4 0.i256;
-        (v36.i8, v37.i1) = uaddo v34 v7;
-        br v37 block17 block20;
-
-    block15:
-        v39.i8 = extract_value v4 0.i256;
-        (v41.i8, v42.i1) = uaddo v39 v14;
-        br v42 block17 block21;
-
-    block16:
-        jump block15;
-
-    block17:
         mstore 0.i256 35408467139433450592217433187231851964531694900788300625387963629091585785856.i256 i256;
         mstore 4.i256 17.i256 i256;
         evm_revert 0.i256 36.i256;
 
-    block18:
+    block14:
         jump block2;
 
-    block19:
+    block15:
         jump block2;
 
-    block20:
+    block16:
         jump block2;
 
-    block21:
+    block17:
         jump block2;
 }
 
@@ -132,42 +116,34 @@ func private %match_tuple_extract(v0.@layout_0) -> i8 {
         jump block3;
 
     block2:
-        v1.i8 = phi (v9 block4) (v4 block7) (v16 block11);
+        v1.i8 = phi (v8 block4) (v4 block6) (v14 block9);
         return v1;
 
     block3:
         v4.i8 = extract_value v0 0.i256;
-        v6.i1 = eq v4 0.i8;
-        br v6 block4 block6;
+        br_table v4 block5 (0.i8 block4);
 
     block4:
-        v9.i8 = extract_value v0 1.i256;
+        v8.i8 = extract_value v0 1.i256;
         jump block2;
 
     block5:
-        v11.i8 = extract_value v0 1.i256;
-        v12.i1 = eq v11 0.i8;
-        br v12 block7 block9;
+        v10.i8 = extract_value v0 1.i256;
+        br_table v10 block7 (0.i8 block6);
 
     block6:
-        jump block5;
-
-    block7:
         jump block2;
 
+    block7:
+        (v14.i8, v15.i1) = uaddo v4 v10;
+        br v15 block8 block9;
+
     block8:
-        (v16.i8, v17.i1) = uaddo v4 v11;
-        br v17 block10 block11;
-
-    block9:
-        jump block8;
-
-    block10:
         mstore 0.i256 35408467139433450592217433187231851964531694900788300625387963629091585785856.i256 i256;
         mstore 4.i256 17.i256 i256;
         evm_revert 0.i256 36.i256;
 
-    block11:
+    block9:
         jump block2;
 }
 

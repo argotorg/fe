@@ -82,21 +82,17 @@ func private %wildcard_not_last(v0.i8) -> i8 {
         jump block1;
 
     block1:
-        v3.i1 = eq v0 0.i8;
-        br v3 block3 block5;
+        br_table v0 block4 (0.i8 block3);
 
     block2:
-        v4.i8 = phi (10.i8 block3) (99.i8 block4);
-        return v4;
+        v3.i8 = phi (10.i8 block3) (99.i8 block4);
+        return v3;
 
     block3:
         jump block2;
 
     block4:
         jump block2;
-
-    block5:
-        jump block4;
 }
 
 

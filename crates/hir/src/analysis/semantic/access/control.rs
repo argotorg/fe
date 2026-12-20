@@ -216,6 +216,7 @@ fn executable_flow<'db>(
             NTerminatorKind::MatchEnum { value, enum_ty, .. } => {
                 uninhabited.ty(*enum_ty) || uninhabited.value(value.value)
             }
+            NTerminatorKind::SwitchInt { value, .. } => uninhabited.value(value.value),
             NTerminatorKind::Return(Some(value)) | NTerminatorKind::Yield { value, .. } => {
                 uninhabited.value(value.value)
             }
