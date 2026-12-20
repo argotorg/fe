@@ -1,0 +1,13 @@
+pub trait Bound<const N: usize> {}
+pub struct T {}
+impl Bound<4> for T {}
+pub trait TrA { type A: Bound<{ kb() }> }
+pub trait TrB { type A: Bound<{ ka() }> }
+pub struct SA {}
+pub struct SB {}
+impl TrA for SA { type A = T }
+impl TrB for SB { type A = T }
+const fn needa<X: TrA>() -> usize { 4 }
+const fn needb<X: TrB>() -> usize { u::peek() }
+pub const fn ka() -> usize { needa<SA>() }
+pub const fn kb() -> usize { needb<SB>() }

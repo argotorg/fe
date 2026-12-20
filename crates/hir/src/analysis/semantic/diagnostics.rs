@@ -19,8 +19,8 @@ use crate::{
         },
         ty::ty_check::{BodyOwner, SmirLoweringIssue},
     },
-    hir_def::{Body, ExprId, Partial},
-    span::LazySpan,
+    hir_def::{Body, ExprId, ItemKind, Partial},
+    span::{DynLazySpan, LazySpan},
 };
 
 pub(crate) fn operand_origin<'db>(operand: NOperand, fallback: SemOrigin<'db>) -> SemOrigin<'db> {
@@ -270,6 +270,12 @@ impl<'db> SemanticDiagnosticSpan<'db> {
                 resolve_local_source_span(db, instance, local)
             }
             Self::HirExpr { body, expr } => expr.span(body).resolve(db),
+            Self::Item(item) => item.span().resolve(db),
+            Self::Written(ref span) => span.resolve(db),
+            Self::ConstArgument { item, ref site, .. } => match site {
+                Some(span) => span.resolve(db),
+                None => item.span().resolve(db),
+            },
         }
     }
 }
@@ -376,6 +382,18 @@ pub enum SemanticDiagnosticSpan<'db> {
     HirExpr {
         body: Body<'db>,
         expr: ExprId,
+    },
+    /// An item, for what its declaration asks the compiler to evaluate.
+    Item(ItemKind<'db>),
+    /// A type written in a declaration: where a requirement of the type is
+    /// checked.
+    Written(DynLazySpan<'db>),
+    /// Independently written arguments can have the same enclosing type.
+    /// Keep the body as part of the judgment key and label it separately.
+    ConstArgument {
+        item: ItemKind<'db>,
+        site: Option<DynLazySpan<'db>>,
+        body: Body<'db>,
     },
 }
 

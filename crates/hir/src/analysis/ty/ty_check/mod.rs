@@ -2,7 +2,13 @@ mod callable;
 mod const_requirements;
 use const_requirements::PathRequirements;
 pub use const_requirements::{EvaluationStop, RequirementFailure};
-pub(crate) use const_requirements::{check_declared_type_requirements, written_type_bounds};
+pub(crate) use const_requirements::{
+    Members, WrittenConst, WrittenSource, candidate_written_terms,
+    check_declared_type_requirements, declared_requirement_evidence, default_owns_projection,
+    default_written_requirements, is_candidate_header_body, member_requirements,
+    written_const_span, written_consts_in, written_projection_sites, written_type_bounds,
+    written_type_consts, written_type_projected, written_type_trust_goals,
+};
 mod contract;
 mod effect_env;
 pub(crate) mod env;
@@ -21,9 +27,13 @@ pub use self::contract::{
     check_contract_recv_arm_body, check_contract_recv_block, check_contract_recv_blocks,
     recv_arm_resolution, recv_msg,
 };
-pub(crate) use self::contract::{contract_field_slot, eval_msg_variant_selector};
+pub(crate) use self::contract::{
+    contract_field_slot, contract_selector_evaluations, contract_slot_bodies,
+    eval_msg_variant_selector, msg_variant_hir_impl,
+};
 pub(crate) use self::env::{func_declared_bounds, func_signature};
 pub use self::path::RecordLike;
+use crate::analysis::name_resolution::method_selection::MethodLookup;
 use crate::analysis::name_resolution::{ResolvedVariant, is_scope_visible_from};
 pub use crate::analysis::ty::AddressSpace;
 use crate::analysis::ty::adt_def::AdtRef;
@@ -34,7 +44,7 @@ use crate::analysis::ty::provider::{ProviderKind, provider_semantics};
 use crate::analysis::ty::shape::{Shape, maybe_mut_kind, view_param_misuse};
 use crate::analysis::ty::trait_lower::lower_impl_trait;
 use crate::analysis::ty::trait_resolution::constraint::{
-    PredicateSource, collect_func_decl_constraint_pairs,
+    PredicateSource, collect_func_decl_constraint_pairs, decl_constraint_pairs,
 };
 use crate::analysis::ty::visitor::{TyVisitable, TyVisitor, walk_const_ty, walk_ty};
 use crate::hir_def::{
@@ -85,7 +95,7 @@ use crate::core::semantic::ProviderSource;
 
 use super::{
     adt_def::ConcreteTypeView,
-    assoc_const::{AssocConstUse, InherentConstUse},
+    assoc_const::{AssocConstUse, ConstLookup, InherentConstUse},
     canonical::Canonical,
     diagnostics::{
         BodyDiag, CallConstraintDiagInfo, FuncBodyDiag, MarkerPosition, RevealedBy,
@@ -119,11 +129,11 @@ use super::{
 use crate::analysis::semantic::SemanticCodeRegionRef;
 use crate::analysis::semantic::{
     BinaryOp, BlockedInfo, ConstDependency, ConstUsePolicy, CtfeConfig, CtfeError,
-    EffectProviderSubst, EvalFailure, EvalOutcome, GenericSubst, ImplEnv, Overflow,
-    RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue, SemOrigin, SemanticDiagnosticId,
-    SemanticInstance, SemanticInstanceKey, UnaryOp, const_computation_for_instance,
-    describe_const_computation, eval_body_owner_const, eval_const_instance,
-    reify_runtime_const_for_ty, runtime_size_bytes_with_source,
+    EffectProviderSubst, EvalFailure, EvalOutcome, Evaluated, EvidenceSink, GenericSubst, ImplEnv,
+    Overflow, PackageEvidence, RuntimeSizeError, SemConstId, SemConstScalar, SemConstValue,
+    SemOrigin, SemanticDiagnosticId, SemanticInstance, SemanticInstanceKey, UnaryOp,
+    const_computation_for_instance, describe_const_computation, eval_body_owner_const,
+    eval_const_instance, reify_runtime_const_for_ty, runtime_size_bytes_with_source,
 };
 use crate::analysis::ty::ty_def::{ClosureDef, ClosureTy, TyBase, TyData};
 use crate::analysis::ty::{
@@ -131,7 +141,7 @@ use crate::analysis::ty::{
     const_ty::{
         CallableInputOrigin, ConstBodyLowering, ConstTyData, ConstTyId, LoweringContext,
         const_body_assumptions, invalid_cause_from_eval_failure, origin_expr_for_const_eval_diag,
-        root_ctfe_error,
+        root_ctfe_error, written_body_closed_parts_evidence,
     },
     normalize::{normalize_ty, normalize_with_trait_evidence},
     pattern_ir::{
@@ -274,17 +284,41 @@ pub fn check_anon_const_body<'db>(
     check_body(db, BodyOwner::AnonConstBody { body, expected })
 }
 
-/// Type-checks the value bodies of an `impl Trait` block's associated consts.
-/// Bodies are checked against the trait's declared type for the const
-/// (instantiated with the impl's trait args) so a wrong impl-side header
-/// doesn't cascade; consts not declared in the trait fall back to their own
-/// header type. Header-vs-trait conformance itself is reported by the
-/// `ImplTrait` item diagnostics.
-#[salsa::tracked]
-pub fn check_impl_trait_const_bodies<'db>(
+/// Replaces an associated constant's declared type with an invalid type when
+/// its written type has ill-formed bounds, preventing cascading diagnostics.
+fn assoc_const_expected_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: ItemKind<'db>,
+    hir_ty: Option<HirTyId<'db>>,
+    ty: Option<TyId<'db>>,
+) -> Option<TyId<'db>> {
+    if hir_ty.is_some_and(|hir_ty| written_type_bounds(db, owner).is_ill_formed(hir_ty)) {
+        Some(TyId::invalid(db, InvalidCause::Other))
+    } else {
+        ty
+    }
+}
+
+/// The value bodies of an `impl Trait` block's associated consts, each with
+/// the type its declaration checks it against, and how those values are used.
+/// `None` for an implementation whose constants no declaration check
+/// evaluates.
+struct ImplTraitConsts<'db> {
+    generated_origin: Option<&'static str>,
+    policy: ConstUsePolicy,
+    bodies: Vec<ImplTraitConstBody<'db>>,
+}
+
+struct ImplTraitConstBody<'db> {
+    name: String,
+    body: Body<'db>,
+    expected: TyId<'db>,
+}
+
+fn impl_trait_const_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     impl_trait: ImplTrait<'db>,
-) -> Vec<FuncBodyDiag<'db>> {
+) -> Option<ImplTraitConsts<'db>> {
     let generated_origin = match impl_trait.origin(db) {
         crate::span::HirOrigin::Raw(_) => None,
         crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Event(_)) => {
@@ -296,11 +330,9 @@ pub fn check_impl_trait_const_bodies<'db>(
         crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::AbiStruct(_)) => {
             Some("generated `#[abi]` implementation")
         }
-        _ => return Vec::new(),
+        _ => return None,
     };
-    let Some(implementor) = lower_impl_trait(db, impl_trait) else {
-        return Vec::new();
-    };
+    let implementor = lower_impl_trait(db, impl_trait)?;
     let trait_hir = implementor.trait_def(db);
     let trait_args = implementor.trait_(db).args(db);
     let policy = if generated_origin.is_some() {
@@ -310,8 +342,7 @@ pub fn check_impl_trait_const_bodies<'db>(
         // Reached body failures still report under AllowDependent.
         ConstUsePolicy::AllowDependent
     };
-
-    let mut diags = Vec::new();
+    let mut bodies = Vec::new();
     for impl_const in impl_trait.assoc_consts(db) {
         let Some(body) = impl_const.value_body(db) else {
             continue;
@@ -319,51 +350,89 @@ pub fn check_impl_trait_const_bodies<'db>(
         let trait_const = impl_const
             .name(db)
             .and_then(|name| trait_hir.const_(db, name));
-        let expected_ty = if let Some(trait_const) = trait_const {
-            if trait_const.hir_ty(db).is_some_and(|hir_ty| {
-                written_type_bounds(db, trait_hir.into()).is_ill_formed(hir_ty)
-            }) {
-                TyId::invalid(db, InvalidCause::Other)
-            } else if let Some(binder) = trait_const.ty_binder(db) {
-                binder.instantiate(db, trait_args)
-            } else {
+        let expected = if let Some(trait_const) = trait_const {
+            let Some(ty) = assoc_const_expected_ty(
+                db,
+                trait_hir.into(),
+                trait_const.hir_ty(db),
+                trait_const
+                    .ty_binder(db)
+                    .map(|binder| binder.instantiate(db, trait_args)),
+            ) else {
                 continue;
-            }
-        } else if impl_const
-            .hir_ty(db)
-            .is_some_and(|hir_ty| written_type_bounds(db, impl_trait.into()).is_ill_formed(hir_ty))
-        {
-            TyId::invalid(db, InvalidCause::Other)
-        } else if let Some(ty) = impl_const.ty(db) {
+            };
             ty
         } else {
-            continue;
+            let Some(ty) = assoc_const_expected_ty(
+                db,
+                impl_trait.into(),
+                impl_const.hir_ty(db),
+                impl_const.ty(db),
+            ) else {
+                continue;
+            };
+            ty
         };
-        let body_diags = &check_anon_const_body(db, body, expected_ty).0;
-        if generated_origin.is_none() {
+        bodies.push(ImplTraitConstBody {
+            name: impl_const.name(db).map_or_else(
+                || "<associated const>".to_string(),
+                |name| name.data(db).clone(),
+            ),
+            body,
+            expected,
+        });
+    }
+    Some(ImplTraitConsts {
+        generated_origin,
+        policy,
+        bodies,
+    })
+}
+
+/// Type-checks the value bodies of an `impl Trait` block's associated consts.
+/// Bodies are checked against the trait's declared type for the const
+/// (instantiated with the impl's trait args) so a wrong impl-side header
+/// doesn't cascade; consts not declared in the trait fall back to their own
+/// header type. Header-vs-trait conformance itself is reported by the
+/// `ImplTrait` item diagnostics.
+#[salsa::tracked]
+pub fn check_impl_trait_const_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_trait: ImplTrait<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let Some(consts) = impl_trait_const_bodies(db, impl_trait) else {
+        return Vec::new();
+    };
+    let mut diags = Vec::new();
+    for impl_const in consts.bodies {
+        let body_diags = &check_anon_const_body(db, impl_const.body, impl_const.expected).0;
+        if consts.generated_origin.is_none() {
             diags.extend(body_diags.iter().cloned());
         }
         if body_diags.is_empty() {
-            let context = generated_origin.map(|origin| ConstDiagContext {
-                const_name: impl_const.name(db).map_or_else(
-                    || "<associated const>".to_string(),
-                    |name| name.data(db).clone(),
-                ),
+            let context = consts.generated_origin.map(|origin| ConstDiagContext {
+                const_name: impl_const.name.clone(),
                 origin: origin.to_string(),
             });
             diags.extend(
-                const_body_ctfe_diags_with_context(db, body, expected_ty, policy, context)
-                    .into_iter()
-                    .filter(|diag| {
-                        // ImplTrait::diags_assoc_const_evaluability owns the
-                        // dedicated cycle diagnostic for these declarations.
-                        !matches!(
-                            diag,
-                            FuncBodyDiag::Ty(TyDiagCollection::Ty(
-                                TyLowerDiag::ConstEvalRecursiveConst(_)
-                            ))
-                        )
-                    }),
+                const_body_ctfe_diags_with_context(
+                    db,
+                    impl_const.body,
+                    impl_const.expected,
+                    consts.policy,
+                    context,
+                )
+                .into_iter()
+                .filter(|diag| {
+                    // ImplTrait::diags_assoc_const_evaluability owns the
+                    // dedicated cycle diagnostic for these declarations.
+                    !matches!(
+                        diag,
+                        FuncBodyDiag::Ty(TyDiagCollection::Ty(
+                            TyLowerDiag::ConstEvalRecursiveConst(_)
+                        ))
+                    )
+                }),
             );
         }
     }
@@ -374,16 +443,23 @@ pub fn check_impl_trait_const_bodies<'db>(
 /// against their declared types. Nothing else checks these: impls that don't
 /// override a default only force its evaluation transitively, and a trait
 /// with no concrete impl never checks it at all.
-#[salsa::tracked]
-pub fn check_trait_const_default_bodies<'db>(
+/// The default value body of a trait's associated const, with the type its
+/// declaration checks it against.
+struct TraitConstDefault<'db> {
+    body: Body<'db>,
+    expected: TyId<'db>,
+    /// The declared type mentions `Self` or a generic parameter.
+    has_param: bool,
+}
+
+fn trait_const_default_bodies<'db>(
     db: &'db dyn HirAnalysisDb,
     trait_: Trait<'db>,
-) -> Vec<FuncBodyDiag<'db>> {
+) -> Vec<TraitConstDefault<'db>> {
     if !matches!(trait_.origin(db), crate::span::HirOrigin::Raw(_)) {
         return Vec::new();
     }
-
-    let mut diags = Vec::new();
+    let mut defaults = Vec::new();
     for trait_const in trait_.assoc_consts(db) {
         let Some(body) = trait_const.default_body(db) else {
             continue;
@@ -395,16 +471,29 @@ pub fn check_trait_const_default_bodies<'db>(
         if flags.contains(TyFlags::HAS_INVALID) {
             continue;
         }
-        let expected_ty = if trait_const
-            .hir_ty(db)
-            .is_some_and(|hir_ty| written_type_bounds(db, trait_.into()).is_ill_formed(hir_ty))
-        {
-            TyId::invalid(db, InvalidCause::Other)
-        } else {
-            expected_ty
+        let Some(expected) =
+            assoc_const_expected_ty(db, trait_.into(), trait_const.hir_ty(db), Some(expected_ty))
+        else {
+            continue;
         };
-        let body_diags = &check_anon_const_body(db, body, expected_ty).0;
-        if flags.contains(TyFlags::HAS_PARAM) {
+        defaults.push(TraitConstDefault {
+            body,
+            expected,
+            has_param: flags.contains(TyFlags::HAS_PARAM),
+        });
+    }
+    defaults
+}
+
+#[salsa::tracked]
+pub fn check_trait_const_default_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_: Trait<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    let mut diags = Vec::new();
+    for default in trait_const_default_bodies(db, trait_) {
+        let body_diags = &check_anon_const_body(db, default.body, default.expected).0;
+        if default.has_param {
             // A declared type mentioning `Self` or generic params (`const C:
             // T = 1`) types the default per instantiation: impl overrides are
             // checked with the impl's bindings, and an inherited default that
@@ -424,8 +513,8 @@ pub fn check_trait_const_default_bodies<'db>(
         if body_diags.is_empty() {
             diags.extend(const_body_ctfe_diags(
                 db,
-                body,
-                expected_ty,
+                default.body,
+                default.expected,
                 ConstUsePolicy::AllowDependent,
             ));
         }
@@ -600,6 +689,34 @@ pub(crate) fn check_where_const_predicates<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: WhereClauseOwner<'db>,
 ) -> Vec<FuncBodyDiag<'db>> {
+    let mut diags = Vec::new();
+    for step in where_predicate_plan(db, owner) {
+        match step {
+            WherePredicateStep::Diags(found) => diags.extend(found),
+            WherePredicateStep::Evaluate(body) => {
+                let owner = BodyOwner::const_predicate(db, body);
+                let (outcome, _) = condition_outcome(db, owner, GenericSubst::none(db));
+                diags.extend(const_predicate_outcome_diag(db, body, outcome));
+            }
+        }
+    }
+    diags
+}
+
+/// What the check of a declaration's `where` conditions does, in order.
+enum WherePredicateStep<'db> {
+    /// Diagnostics found before any evaluation.
+    Diags(Vec<FuncBodyDiag<'db>>),
+    /// A ground condition that the check evaluates.
+    Evaluate(Body<'db>),
+}
+
+/// The steps of `check_where_const_predicates`: the single list of the
+/// conditions it evaluates.
+fn where_predicate_plan<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: WhereClauseOwner<'db>,
+) -> Vec<WherePredicateStep<'db>> {
     let predicates = owner.where_clause(db).const_predicates(db);
     if predicates.is_empty() {
         return Vec::new();
@@ -610,12 +727,14 @@ pub(crate) fn check_where_const_predicates<'db>(
     let (missing_bounds, predicates): (Vec<Body<'db>>, Vec<Body<'db>>) = predicates
         .iter()
         .partition(|body| predicate_names_a_type(db, **body));
-    let mut diags: Vec<FuncBodyDiag<'db>> = missing_bounds
-        .iter()
-        .map(|body| BodyDiag::WhereTypeBoundMissing(body.span().into()).into())
-        .collect();
+    let mut plan = vec![WherePredicateStep::Diags(
+        missing_bounds
+            .iter()
+            .map(|body| BodyDiag::WhereTypeBoundMissing(body.span().into()).into())
+            .collect(),
+    )];
     if predicates.is_empty() {
-        return diags;
+        return plan;
     }
     let generic_declaration = match owner {
         WhereClauseOwner::Func(func) if func.is_free_or_inherent(db) => {
@@ -643,12 +762,15 @@ pub(crate) fn check_where_const_predicates<'db>(
                 .is_none_or(|declaration| current != crate::hir_def::ItemKind::from(declaration))
             && Some(current) != inherited_impl
         {
-            diags.extend(
-                predicates.iter().map(|body| {
-                    BodyDiag::GenericConstPredicateUnsupported(body.span().into()).into()
-                }),
-            );
-            return diags;
+            plan.push(WherePredicateStep::Diags(
+                predicates
+                    .iter()
+                    .map(|body| {
+                        BodyDiag::GenericConstPredicateUnsupported(body.span().into()).into()
+                    })
+                    .collect(),
+            ));
+            return plan;
         }
         item = current.scope().parent_item(db);
     }
@@ -656,7 +778,7 @@ pub(crate) fn check_where_const_predicates<'db>(
     for &body in &predicates {
         let formation = const_requirements::check_predicate_formation(db, body);
         if formation.well_formed().is_none() {
-            diags.extend(formation.diags.iter().cloned());
+            plan.push(WherePredicateStep::Diags(formation.diags.clone()));
             continue;
         }
         if let Some(declaration) = generic_declaration
@@ -667,11 +789,9 @@ pub(crate) fn check_where_const_predicates<'db>(
         {
             continue;
         }
-        let owner = BodyOwner::const_predicate(db, body);
-        let outcome = condition_outcome(db, owner, GenericSubst::none(db));
-        diags.extend(const_predicate_outcome_diag(db, body, outcome));
+        plan.push(WherePredicateStep::Evaluate(body));
     }
-    diags
+    plan
 }
 
 /// What a boolean compile-time condition evaluated to. Only `True` holds: a
@@ -689,7 +809,7 @@ pub(super) fn condition_outcome<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
-) -> ConditionOutcome<'db> {
+) -> (ConditionOutcome<'db>, PackageEvidence<'db>) {
     condition_outcome_from(db, owner, eval_body_owner_const(db, owner, subst))
 }
 
@@ -701,7 +821,7 @@ pub(super) fn condition_outcome_in<'db>(
     owner: BodyOwner<'db>,
     subst: GenericSubst<'db>,
     impl_env: ImplEnv<'db>,
-) -> ConditionOutcome<'db> {
+) -> (ConditionOutcome<'db>, PackageEvidence<'db>) {
     let key = SemanticInstanceKey::of(
         db,
         owner,
@@ -710,16 +830,22 @@ pub(super) fn condition_outcome_in<'db>(
         impl_env,
         EvidenceList::none(db),
     );
-    let outcome = eval_const_instance(db, SemanticInstance::new(db, key));
-    condition_outcome_from(db, owner, outcome)
+    condition_outcome_from(
+        db,
+        owner,
+        eval_const_instance(db, SemanticInstance::new(db, key)),
+    )
 }
 
+/// The outcome of a condition's evaluation, with the evidence of the unsafe
+/// code that the evaluation used, whatever it ended in.
 fn condition_outcome_from<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: BodyOwner<'db>,
-    outcome: EvalOutcome<'db, SemConstId<'db>>,
-) -> ConditionOutcome<'db> {
-    match outcome {
+    evaluated: Evaluated<'db, SemConstId<'db>>,
+) -> (ConditionOutcome<'db>, PackageEvidence<'db>) {
+    let evidence = evaluated.evidence;
+    let outcome = match evaluated.outcome {
         EvalOutcome::Ready(value) => match static_assert_bool_value(db, value) {
             Some(true) => ConditionOutcome::True,
             Some(false) => ConditionOutcome::False,
@@ -729,7 +855,8 @@ fn condition_outcome_from<'db>(
         EvalOutcome::Failed(failure) => {
             ConditionOutcome::Failed(invalid_cause_from_eval_failure(db, owner, failure))
         }
-    }
+    };
+    (outcome, evidence)
 }
 
 /// The error of a condition whose evaluation was blocked on an unknown
@@ -832,6 +959,20 @@ pub(crate) fn invalid_effect_key_diags<'db>(
     diags
 }
 
+fn effect_trait_instance<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: &ResolvedEffectKey<'db>,
+) -> Option<TraitInstId<'db>> {
+    let ResolvedEffectKey::Trait(schema) = key else {
+        return None;
+    };
+    Some(instantiate_trait_self(
+        db,
+        schema.clone().into_trait_inst(db),
+        schema.def.self_param(db),
+    ))
+}
+
 /// The diagnostic for an effect key that names a trait whose requirements its
 /// arguments do not meet. The types a key writes have their bounds checked
 /// with the item's written types (`written_type_bounds`). A trait key's
@@ -872,17 +1013,11 @@ pub(crate) fn effect_key_wf_diag<'db>(
         };
         diags.into_iter().map(FuncBodyDiag::Ty).for_each(report);
     }
-    let ResolvedEffectKey::Trait(schema) = key else {
-        return None;
-    };
+    let inst = effect_trait_instance(db, key)?;
     let wf = check_trait_requirements_without_self(
         db,
         solve_cx,
-        instantiate_trait_self(
-            db,
-            schema.clone().into_trait_inst(db),
-            schema.def.self_param(db),
-        ),
+        inst,
         explicit_trait_ty_arg_count(db, key_ty),
     );
     wf.diag(db, span.into(), true).map(FuncBodyDiag::Ty)
@@ -998,7 +1133,7 @@ pub fn check_static_assert<'db>(
         return body_diags.clone();
     }
 
-    match condition_outcome(db, owner, GenericSubst::none(db)) {
+    match condition_outcome(db, owner, GenericSubst::none(db)).0 {
         ConditionOutcome::True => Vec::new(),
         ConditionOutcome::False => {
             let mut diags = body_diags.clone();
@@ -1111,7 +1246,9 @@ fn eval_static_assert_comparison_operand<'db>(
     if !diags_allow_evaluation(db, body_diags) {
         return None;
     }
-    eval_body_owner_const(db, owner, GenericSubst::none(db)).into_ready()
+    eval_body_owner_const(db, owner, GenericSubst::none(db))
+        .outcome
+        .into_ready()
 }
 
 /// The checked body of `owner`, with its own diagnostics: one mode's of a
@@ -1153,6 +1290,34 @@ pub(super) struct CheckedBody<'db> {
     pub(super) typed: TypedBody<'db>,
     /// Whether a requirement the body uses depends on itself.
     pub(super) recursive: bool,
+}
+
+/// The unsafe code used by the evaluations that discharging the requirements
+/// of `owner`'s body made, each with the place that has the requirement.
+pub(crate) fn body_requirement_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: BodyOwner<'db>,
+) -> &'db Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+    let entries = body_requirement_evidence_query(db, BodyInferenceKey::new(db, owner));
+    if crate::analysis::semantic::ctfe::oracle::enabled() {
+        for &(_, evidence) in entries {
+            evidence.record_for_oracle(db);
+        }
+    }
+    entries
+}
+
+#[salsa::tracked(returns(ref))]
+fn body_requirement_evidence_query<'db>(
+    db: &'db dyn HirAnalysisDb,
+    key: BodyInferenceKey<'db>,
+) -> Vec<(SemOrigin<'db>, PackageEvidence<'db>)> {
+    let owner = key.owner(db);
+    let (diags, typed) = infer_body(db, owner);
+    if !diags_allow_evaluation(db, diags) {
+        return Vec::new();
+    }
+    const_requirements::check_body_requirements(db, owner, typed).evidence
 }
 
 pub(super) fn checked_body<'db>(
@@ -1299,30 +1464,955 @@ pub(crate) fn inference_met_lowering_cycle<'db>(
 /// (unknowable values, recursion, arithmetic errors). This is deliberately a
 /// separate query from `check_const_body`: forcing evaluates *other* consts
 /// the body references, and their `ensure_const_evaluable` checks call
-/// `check_const_body` back — if typing and forcing were one query, a
+/// `check_const_body` back: if typing and forcing were one query, a
 /// recursive const definition would be an unrecoverable salsa cycle through
 /// body checking instead of converging to a `RecursiveConst` error in the
 /// eval queries.
-#[salsa::tracked]
-pub fn check_const_value<'db>(
+fn const_value_evaluation<'db>(
     db: &'db dyn HirAnalysisDb,
     const_: Const<'db>,
-) -> Vec<FuncBodyDiag<'db>> {
+) -> Option<DeclarationEvaluation<'db>> {
     if !check_const_body(db, const_).0.is_empty() {
-        return Vec::new();
+        return None;
     }
-    let Some(body) = const_.body(db).to_opt() else {
-        return Vec::new();
-    };
+    let body = const_.body(db).to_opt()?;
     if const_.ty(db).has_invalid(db)
         || const_
             .hir_ty(db)
             .is_some_and(|hir_ty| written_type_bounds(db, const_.into()).is_ill_formed(hir_ty))
     {
+        return None;
+    }
+    Some(DeclarationEvaluation {
+        body,
+        expected: const_.ty(db),
+        policy: ConstUsePolicy::RequireValue,
+    })
+}
+
+#[salsa::tracked]
+pub fn check_const_value<'db>(
+    db: &'db dyn HirAnalysisDb,
+    const_: Const<'db>,
+) -> Vec<FuncBodyDiag<'db>> {
+    const_value_evaluation(db, const_)
+        .map(|evaluation| {
+            const_body_ctfe_diags(db, evaluation.body, evaluation.expected, evaluation.policy)
+        })
+        .unwrap_or_default()
+}
+
+/// A body that the check of a declaration evaluates, with the type it is
+/// checked against and how its value is used.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeclarationEvaluation<'db> {
+    pub(crate) body: Body<'db>,
+    pub(crate) expected: TyId<'db>,
+    pub(crate) policy: ConstUsePolicy,
+}
+
+/// The value bodies of the associated constants of an inherent impl, each
+/// with the type its declaration checks it against, and how they are used: a
+/// generic impl's values are parametric and evaluated per instantiation.
+pub(crate) fn inherent_impl_const_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    impl_: crate::hir_def::Impl<'db>,
+) -> Vec<DeclarationEvaluation<'db>> {
+    let policy = if collect_generic_params(db, impl_.into())
+        .params(db)
+        .is_empty()
+    {
+        ConstUsePolicy::RequireValue
+    } else {
+        ConstUsePolicy::AllowDependent
+    };
+    impl_
+        .assoc_consts(db)
+        .filter_map(|c| {
+            let (Some(body), Some(ty)) = (c.value_body(db), c.ty(db)) else {
+                return None;
+            };
+            let expected = assoc_const_expected_ty(db, impl_.into(), c.hir_ty(db), Some(ty))?;
+            Some(DeclarationEvaluation {
+                body,
+                expected,
+                policy,
+            })
+        })
+        .collect()
+}
+
+/// Trait requirements checked at a declaration, paired with their requesting sites.
+pub(crate) fn declaration_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<(TraitInstId<'db>, DynLazySpan<'db>)> {
+    let Some(owner) = GenericParamOwner::from_item_opt(item) else {
         return Vec::new();
+    };
+    let mut goals: Vec<_> = decl_constraint_pairs(db, owner)
+        .iter()
+        .map(|(goal, source)| (*goal, written_bound_span(db, *source)))
+        .collect();
+    match item {
+        // The ordinary parameter constraints deliberately omit supertraits,
+        // including where clauses whose subject is Self.
+        ItemKind::Trait(trait_) => {
+            trait_.visit_super_trait_bounds(db, |goal, source| {
+                let span = source.either(|bound| bound.span().into(), |pred| pred.span().into());
+                goals.push((goal, span));
+            });
+            // A provided default is itself checked against every declared bound.
+            for assoc in trait_.assoc_types(db) {
+                if assoc.bounds(db).next().is_some()
+                    && let Some(default) = assoc.default_ty(db)
+                {
+                    goals.extend(
+                        assoc
+                            .bounds_on_subject(db, default)
+                            .map(|goal| (goal, assoc.span().ty().into())),
+                    );
+                }
+            }
+        }
+        // Checking an implementation proves these requirements even when no
+        // expression selects it. Use the same subjects as the solver.
+        ItemKind::ImplTrait(implementation) => {
+            for (goal, member) in
+                super::trait_lower::impl_declaration_obligations(db, implementation)
+            {
+                let span = member
+                    .and_then(|name| implementation.associated_type_span(db, name))
+                    .map_or_else(
+                        || implementation.span().ty().into(),
+                        |definition| definition.ty().into(),
+                    );
+                goals.push((goal, span));
+            }
+        }
+        _ => {}
+    }
+    goals
+}
+
+fn written_bound_span<'db>(
+    db: &'db dyn HirAnalysisDb,
+    source: PredicateSource<'db>,
+) -> DynLazySpan<'db> {
+    match source {
+        PredicateSource::GenericParamBound {
+            owner,
+            param_idx,
+            bound_idx,
+        } => owner
+            .param_view(db, param_idx)
+            .span()
+            .into_type_param()
+            .bounds()
+            .bound(bound_idx)
+            .trait_bound()
+            .into(),
+        PredicateSource::WherePredicateBound {
+            owner, pred_idx, ..
+        } => owner.clause(db).span().predicate(pred_idx).into(),
+    }
+}
+
+fn visit_assoc_bounds<'db>(
+    db: &'db dyn HirAnalysisDb,
+    t: Trait<'db>,
+    mut read: impl FnMut(
+        TyId<'db>,
+        crate::hir_def::TraitRefId<'db>,
+        PredicateListId<'db>,
+        Option<TyId<'db>>,
+        DynLazySpan<'db>,
+    ),
+) {
+    use crate::semantic::{constraints_for, trait_self_predicate};
+    for assoc in t.assoc_types(db) {
+        let Some(name) = assoc.name(db) else { continue };
+        for bound in assoc.bounds(db) {
+            let subject = TyId::assoc_ty(db, trait_self_predicate(db, t).trait_ref(db), name);
+            read(
+                subject,
+                bound.trait_ref(db),
+                constraints_for(db, t.into()),
+                Some(t.self_param(db)),
+                assoc
+                    .span()
+                    .bounds()
+                    .bound(bound.index())
+                    .trait_bound()
+                    .into(),
+            );
+        }
+    }
+}
+
+type TypePair<'db> = (TyId<'db>, TyId<'db>);
+type ProjectionStep<'db> = (TyId<'db>, TraitInstId<'db>, TyId<'db>);
+
+/// A selected member may itself project through another member. Each step
+/// returns pairs in its immediate caller's coordinates. This keeps identical
+/// completed arguments separate until their written positions are known.
+#[derive(Default)]
+struct ProjectedInputs<'db> {
+    cache: FxHashMap<ProjectionStep<'db>, Vec<TypePair<'db>>>,
+}
+
+impl<'db> ProjectedInputs<'db> {
+    fn extend(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        solve_cx: TraitSolveCx<'db>,
+        subst: Option<&CompleteSubst<'db>>,
+        pair: (TyId<'db>, TyId<'db>),
+        depth: usize,
+        pending: &mut Vec<(TyId<'db>, TyId<'db>)>,
+    ) {
+        use super::{
+            normalize::{PROJECTION_DEPTH_LIMIT, PROJECTION_WORK_LIMIT},
+            subst::substitute_complete,
+            trait_def::{ImplementorOrigin, resolve_trait_impl_instance},
+            trait_resolution::Selection,
+        };
+        let (projection, result) = pair;
+        let TyData::AssocTy(assoc) = projection.data(db) else {
+            return;
+        };
+        let written = assoc.trait_.as_predicate(db);
+        let goal = match subst {
+            Some(subst) => {
+                let Ok(goal) = substitute_complete(db, written, subst) else {
+                    return;
+                };
+                goal
+            }
+            None => written,
+        };
+        let key = (projection, goal, result);
+        if let Some(pairs) = self.cache.get(&key) {
+            pending.extend_from_slice(pairs);
+            return;
+        }
+        // Follow only completed normalizations, within the normalizer's
+        // own limits. A cycle has no additional returned argument.
+        if depth == PROJECTION_DEPTH_LIMIT || self.cache.len() >= PROJECTION_WORK_LIMIT {
+            return;
+        }
+        self.cache.insert(key, vec![]);
+        let Selection::Unique(selected) = resolve_trait_impl_instance(db, solve_cx, goal) else {
+            return;
+        };
+        let Some(member) = selected.assoc_ty_template(db, assoc.name) else {
+            return;
+        };
+        let mut sources = FxHashMap::<_, Vec<_>>::default();
+        let formal_args = selected.selected().trait_(db).args(db);
+        for (&formal, &source) in formal_args.iter().zip(written.args(db)) {
+            paired_parameters(db, formal, source, |param, ty| {
+                sources.entry(param).or_default().push(ty)
+            });
+        }
+        let start = pending.len();
+        let mut members = vec![(member, result)];
+        let mut visited = FxHashSet::default();
+        while let Some(pair @ (formal, actual)) = members.pop() {
+            if !visited.insert(pair) {
+                continue;
+            }
+            match (formal.data(db), actual.data(db)) {
+                (TyData::TyParam(_), _) => {
+                    if let Some(inputs) = sources.get(&formal) {
+                        pending.extend(inputs.iter().map(|&source| (source, actual)));
+                    }
+                }
+                (TyData::TyApp(f, a), TyData::TyApp(g, b)) => members.extend([(*f, *g), (*a, *b)]),
+                (TyData::AssocTy(_), _) => {
+                    if let ImplementorOrigin::Hir(implementation) = selected.selected().origin(db)
+                        && let Ok(subst) = CompleteSubst::for_owner(
+                            db,
+                            implementation.into(),
+                            selected.impl_args(db).to_vec(),
+                        )
+                    {
+                        self.extend(db, solve_cx, Some(&subst), pair, depth + 1, &mut members);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.cache.insert(key, pending[start..].to_vec());
+    }
+}
+
+/// Follow application edges in parallel without unfolding shared tuples.
+fn paired_parameters<'db>(
+    db: &'db dyn HirAnalysisDb,
+    template: TyId<'db>,
+    value: TyId<'db>,
+    mut visit: impl FnMut(TyId<'db>, TyId<'db>),
+) {
+    let mut pairs = vec![(template, value)];
+    let mut seen = FxHashSet::default();
+    while let Some((formal, actual)) = pairs.pop() {
+        if !seen.insert((formal, actual)) {
+            continue;
+        }
+        match (formal.data(db), actual.data(db)) {
+            (TyData::TyParam(_), _) => visit(formal, actual),
+            (TyData::TyApp(f, a), TyData::TyApp(g, b)) => pairs.extend([(*f, *g), (*a, *b)]),
+            _ => {}
+        }
+    }
+}
+
+/// Follow the constructors written by this default, using their completed
+/// arguments. A replacement for a bare parameter belongs to its supplier.
+fn default_adt_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    template: TyId<'db>,
+    completed: TyId<'db>,
+    args: Option<&[TyId<'db>]>,
+) -> Vec<TraitInstId<'db>> {
+    let mut goals = Vec::new();
+    let mut pending = vec![(template, completed)];
+    let mut projections = ProjectedInputs::default();
+    let mut visited = FxHashSet::default();
+    while let Some((written, actual)) = pending.pop() {
+        if !visited.insert((written, actual)) {
+            continue;
+        }
+        if let TyData::AssocTy(assoc) = written.data(db) {
+            if let TyData::AssocTy(applied) = actual.data(db) {
+                pending.extend(
+                    assoc
+                        .trait_
+                        .as_predicate(db)
+                        .args(db)
+                        .iter()
+                        .copied()
+                        .zip(applied.trait_.as_predicate(db).args(db).iter().copied()),
+                );
+            } else {
+                let subst = match args {
+                    Some(args) => {
+                        let Ok(subst) = CompleteSubst::for_owner(db, owner, args.to_vec()) else {
+                            continue;
+                        };
+                        Some(subst)
+                    }
+                    None => None,
+                };
+                projections.extend(
+                    db,
+                    TraitSolveCx::new(db, owner.scope()),
+                    subst.as_ref(),
+                    (written, actual),
+                    0,
+                    &mut pending,
+                );
+            }
+            continue;
+        }
+        if matches!(
+            written.data(db),
+            TyData::TyParam(_) | TyData::QualifiedTy(_)
+        ) {
+            continue;
+        }
+        let (_, args) = written.decompose_ty_app(db);
+        if actual.adt_def(db).is_some() {
+            goals.extend_from_slice(
+                super::trait_resolution::type_requirement_goals(db, actual).list(db),
+            );
+        }
+        // F<A> may acquire a prefix of arguments from the constructor
+        // supplied for F. Only the trailing arguments were written here.
+        let (_, applied) = actual.decompose_ty_app(db);
+        pending.extend(
+            args.iter()
+                .rev()
+                .copied()
+                .zip(applied.iter().rev().copied()),
+        );
+    }
+    goals
+}
+
+fn declared_default_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    template: TyId<'db>,
+) -> &'db (Vec<TraitInstId<'db>>, PackageEvidence<'db>) {
+    let result = declared_default_goals_cached(db, owner, template);
+    result.1.record_for_oracle(db);
+    result
+}
+
+/// Only queried for an applied local type default introducing requirements.
+/// Keep the declaration's canonicalization evidence with its source.
+#[salsa::tracked(returns(ref))]
+fn declared_default_goals_cached<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    template: TyId<'db>,
+) -> (Vec<TraitInstId<'db>>, PackageEvidence<'db>) {
+    let mut sink = EvidenceSink::for_query();
+    let declared = super::generic_defaults::canonical_type_default(db, owner, template, &mut sink);
+    (
+        default_adt_goals(db, owner, template, declared, None),
+        sink.finish(db),
+    )
+}
+
+/// A local declaration covers precisely the goals already present in that
+/// slot. Structural type applications keep defaults deferred. Trait argument
+/// completion canonicalizes them and carries the evidence of that operation.
+fn applied_default_goals<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    template: TyId<'db>,
+    completed: TyId<'db>,
+    args: Option<&[TyId<'db>]>,
+    local: bool,
+) -> (Vec<TraitInstId<'db>>, PackageEvidence<'db>) {
+    let mut goals = default_adt_goals(db, owner, template, completed, args);
+    let mut evidence = PackageEvidence::default();
+    if local && !goals.is_empty() {
+        let structural;
+        let declared = if args.is_some() {
+            let (declared, used) = declared_default_goals(db, owner, template);
+            evidence = *used;
+            declared
+        } else {
+            structural = default_adt_goals(db, owner, template, template, None);
+            &structural
+        };
+        let original: FxHashSet<_> = declared.iter().copied().collect();
+        goals.retain(|g| !original.contains(g));
+    }
+    (goals, evidence)
+}
+
+/// Proofs and projections at the reference completing a trait's arguments.
+/// The constants are retained separately, including on failed lowering.
+pub(crate) struct TraitRequirements<'db> {
+    pub(crate) defaults: Vec<(WrittenSource<'db>, PackageEvidence<'db>)>,
+    pub(crate) span: DynLazySpan<'db>,
+    pub(crate) goals: Vec<TraitInstId<'db>>,
+    pub(crate) projections: Vec<(TraitInstId<'db>, super::const_ty::ProjectionName<'db>)>,
+}
+
+impl<'db> TraitRequirements<'db> {
+    fn new(span: DynLazySpan<'db>) -> Self {
+        Self {
+            span,
+            goals: Vec::new(),
+            projections: Vec::new(),
+            defaults: Vec::new(),
+        }
     }
 
-    const_body_ctfe_diags(db, body, const_.ty(db), ConstUsePolicy::RequireValue)
+    fn require(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        solve_cx: TraitSolveCx<'db>,
+        inst: TraitInstId<'db>,
+        mode: super::trait_resolution::TraitInstWfMode,
+    ) {
+        use super::trait_resolution::{
+            candidates::adt_types_in, trait_requirement_goals, type_requirement_goals,
+        };
+        // Explicit type arguments have their own written sites. Only the
+        // arguments checked at this reference can introduce more proofs here.
+        let owner = GenericParamOwner::Trait(inst.def(db));
+        for (index, arg) in mode.arguments(db, inst) {
+            if let Some(index) = index
+                && !arg.is_const_ty(db)
+                && let Ok(Some(GenericDefault::Type { ty: template, .. })) =
+                    generic_default(db, owner, index)
+            {
+                let (goals, evidence) = applied_default_goals(
+                    db,
+                    owner,
+                    template.instantiate_identity(),
+                    arg,
+                    Some(inst.args(db)),
+                    owner.scope().ingot(db) == solve_cx.origin_ingot(),
+                );
+                if !evidence.is_empty() {
+                    self.defaults
+                        .push((WrittenSource::TypeDefault { owner, index }, evidence));
+                }
+                self.goals.extend(goals);
+            } else {
+                for ty in adt_types_in(db, arg, FxHashSet::default(), None, None) {
+                    self.goals
+                        .extend_from_slice(type_requirement_goals(db, ty).list(db));
+                }
+            }
+        }
+        self.goals.extend_from_slice(
+            trait_requirement_goals(db, solve_cx, inst, mode.with_self()).list(db),
+        );
+    }
+}
+
+fn effect_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    sites: &mut Vec<TraitRequirements<'db>>,
+) {
+    use super::trait_resolution::TraitInstWfMode;
+    let mut read = |owner: EffectParamOwner<'db>, assumptions| {
+        let scope = item.scope();
+        for (idx, effect) in owner.effects(db).data(db).iter().enumerate() {
+            let Some(ty) = effect.key_ty.to_opt() else {
+                continue;
+            };
+            // Expanded rows are checked at the row. An unnamed contract
+            // body effect is a field reference, not a trait key.
+            if matches!(owner, EffectParamOwner::Func(f) if f.effect_from_row(db, idx))
+                || (matches!(
+                    owner,
+                    EffectParamOwner::ContractInit { .. }
+                        | EffectParamOwner::ContractRecvArm { .. }
+                ) && effect.name.is_none())
+                || owner.key_is_ill_formed(db, ty)
+            {
+                continue;
+            }
+            let key = resolve_effect_key(db, ty, scope, assumptions);
+            let Some(inst) = effect_trait_instance(db, &key) else {
+                continue;
+            };
+            let mut site = TraitRequirements::new(owner.effect_param_ty_span(db, idx).into());
+            site.require(
+                db,
+                TraitSolveCx::new(db, scope).with_assumptions(assumptions),
+                inst,
+                TraitInstWfMode::RequirementsWithoutSelf {
+                    explicit_args: explicit_trait_ty_arg_count(db, ty),
+                },
+            );
+            if !site.defaults.is_empty() || !site.goals.is_empty() {
+                sites.push(site)
+            }
+        }
+    };
+    match item {
+        ItemKind::Func(f) if !f.effects(db).data(db).is_empty() => {
+            for &mode in f.modes(db) {
+                let assumptions = if f.body(db).is_some() {
+                    func_signature(db, f, mode)
+                } else {
+                    crate::semantic::func_body_assumptions(db, f)
+                        .at_mode(db, mode)
+                        .extend_all_bounds(db)
+                };
+                read(EffectParamOwner::Func(f), assumptions);
+            }
+        }
+        ItemKind::ImplTrait(impl_trait) => {
+            for (idx, row) in impl_trait.rows(db).iter().enumerate() {
+                if row.effects.is_some() && impl_trait.trait_inst_result(db).is_ok() {
+                    read(
+                        EffectParamOwner::ImplTraitRow {
+                            impl_trait,
+                            row_idx: idx as u32,
+                        },
+                        crate::semantic::param_env(db, item),
+                    );
+                }
+            }
+        }
+        ItemKind::Contract(contract) => {
+            let empty = PredicateListId::empty_list(db);
+            read(EffectParamOwner::Contract(contract), empty);
+            if contract.init(db).is_some() {
+                read(EffectParamOwner::ContractInit { contract }, empty);
+            }
+            for (i, recv) in contract.recvs(db).data(db).iter().enumerate() {
+                for j in 0..recv.arms.data(db).len() {
+                    read(
+                        EffectParamOwner::ContractRecvArm {
+                            contract,
+                            recv_idx: i as u32,
+                            arm_idx: j as u32,
+                        },
+                        empty,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Read the default evaluations of each written trait reference, before
+/// identical goals coalesce or an ill-formed application loses its goal.
+/// The keys are the ones used to check these headers. Only qualified paths
+/// need their enclosing type or expression to supply the subject.
+pub(crate) fn written_trait_defaults<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+    mut visit: impl FnMut(DynLazySpan<'db>, super::const_ty::RecordedConst<'db>),
+) -> Vec<TraitRequirements<'db>> {
+    use super::trait_lower::lower_trait_ref_with_defaults;
+    use crate::semantic::header_constraints_for;
+
+    use super::trait_resolution::{TraitInstWfMode, explicit_trait_ref_arg_count};
+    enum Subject<'db> {
+        Ordinary,
+        Provider,
+        Implementation(ImplTrait<'db>),
+    }
+    let mut sites = Vec::new();
+    effect_requirements(db, item, &mut sites);
+    let Some(owner) = GenericParamOwner::from_item_opt(item) else {
+        return sites;
+    };
+    let header = || header_constraints_for(db, item);
+    let mut read = |subject,
+                    tr,
+                    assumptions,
+                    owner_self: Option<TyId<'db>>,
+                    span: DynLazySpan<'db>,
+                    kind: Subject<'db>| {
+        let (result, defaults, projections) =
+            lower_trait_ref_with_defaults(db, subject, tr, item.scope(), assumptions, owner_self);
+        for &record in defaults {
+            visit(span.clone(), record);
+        }
+        let mut site = TraitRequirements::new(span);
+        site.projections.extend(
+            projections
+                .iter()
+                .filter_map(|&(goal, name)| Some((goal, name?))),
+        );
+        if let Ok(&inst) = result.as_ref() {
+            let inst = match kind {
+                Subject::Implementation(i) => i.trait_inst_result(db).ok(),
+                _ if super::shape::names_shape_without_mode(db, &inst)
+                    || (owner_self.is_none()
+                        && inst.self_ty(db).contains_assoc_ty_of_param(db)) =>
+                {
+                    None
+                }
+                _ => Some(inst),
+            };
+            if let Some(inst) = inst {
+                let explicit_args = explicit_trait_ref_arg_count(db, tr);
+                let mode = if matches!(kind, Subject::Provider) {
+                    TraitInstWfMode::RequirementsWithoutSelf { explicit_args }
+                } else {
+                    TraitInstWfMode::Requirements { explicit_args }
+                };
+                site.require(
+                    db,
+                    TraitSolveCx::new(db, item.scope())
+                        .with_assumptions(crate::semantic::param_env(db, item)),
+                    inst,
+                    mode,
+                );
+            }
+        }
+        if !site.defaults.is_empty() || !site.goals.is_empty() || !site.projections.is_empty() {
+            sites.push(site);
+        }
+    };
+    for view in owner.params(db) {
+        let GenericParam::Type(param) = view.param else {
+            continue;
+        };
+        for (idx, bound) in param.bounds.iter().enumerate() {
+            if let crate::hir_def::TypeBound::Trait(tr, _) = bound
+                && let Some(subject) =
+                    collect_generic_params(db, owner).param_by_original_idx(db, view.idx)
+            {
+                let source = PredicateSource::GenericParamBound {
+                    owner,
+                    param_idx: view.idx,
+                    bound_idx: idx,
+                };
+                read(
+                    subject,
+                    *tr,
+                    header(),
+                    None,
+                    written_bound_span(db, source),
+                    Subject::Ordinary,
+                );
+            }
+        }
+    }
+    if let Some(clause) = WhereClauseOwner::from_item_opt(item) {
+        for predicate in clause.clause(db).predicates(db) {
+            let Some(subject) = predicate.subject_ty(db) else {
+                continue;
+            };
+            if subject.is_const_ty(db) || predicate.rejects_concrete_subject(db, subject) {
+                continue;
+            }
+            for bound in predicate.bounds(db) {
+                let source = PredicateSource::WherePredicateBound {
+                    owner: clause,
+                    pred_idx: predicate.idx,
+                    bound_idx: bound.idx,
+                };
+                read(
+                    subject,
+                    bound.trait_ref(db),
+                    header(),
+                    None,
+                    written_bound_span(db, source),
+                    if matches!(item, ItemKind::Trait(_)) && predicate.is_self_subject(db) {
+                        Subject::Provider
+                    } else {
+                        Subject::Ordinary
+                    },
+                );
+            }
+        }
+    }
+    match item {
+        ItemKind::Trait(t) => {
+            for bound in t.super_trait_refs(db) {
+                read(
+                    t.self_param(db),
+                    bound.trait_ref(db),
+                    header(),
+                    None,
+                    bound.span().into(),
+                    Subject::Ordinary,
+                );
+            }
+            visit_assoc_bounds(db, t, |s, tr, a, o, span| {
+                read(s, tr, a, o, span, Subject::Provider)
+            });
+        }
+        ItemKind::ImplTrait(impl_) => {
+            if let Ok((subject, tr, assumptions)) = impl_.trait_ref_subject(db, false) {
+                read(
+                    subject,
+                    tr,
+                    assumptions,
+                    None,
+                    impl_.span().trait_ref().into(),
+                    Subject::Implementation(impl_),
+                );
+            }
+        }
+        _ => {}
+    }
+    sites
+}
+
+/// The bodies of the constant conditions that `item`'s `where` clause writes,
+/// whether or not its check evaluates them: a condition that depends on a
+/// generic parameter is checked where the declaration is used, but what it
+/// writes is written here.
+pub(crate) fn where_predicate_bodies<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<Body<'db>> {
+    WhereClauseOwner::from_item_opt(item)
+        .map(|owner| owner.where_clause(db).const_predicates(db).to_vec())
+        .unwrap_or_default()
+}
+
+/// The bodies that the check of `item`'s declaration evaluates at compile
+/// time, each with the type it is checked against and how its value is used:
+/// the value of a constant, the condition of a static assertion, the values
+/// of associated constants (the defaults of a trait, the values in impls),
+/// the bodies of generic defaults and of a contract's `#[slot]` arguments.
+/// This is the one list that the diagnostic passes and the unsafe trust check
+/// both read, so what the check evaluates is what is judged.
+pub(crate) fn declaration_const_evaluations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    item: ItemKind<'db>,
+) -> Vec<DeclarationEvaluation<'db>> {
+    let well_typed = |evaluation: &DeclarationEvaluation<'db>| {
+        check_anon_const_body(db, evaluation.body, evaluation.expected)
+            .0
+            .is_empty()
+    };
+    let mut found = Vec::new();
+    if let Some(owner) = WhereClauseOwner::from_item_opt(item) {
+        for step in where_predicate_plan(db, owner) {
+            if let WherePredicateStep::Evaluate(body) = step {
+                found.push(DeclarationEvaluation {
+                    body,
+                    expected: TyId::bool(db),
+                    policy: ConstUsePolicy::RequireValue,
+                });
+            }
+        }
+    }
+    match item {
+        ItemKind::Const(const_) => found.extend(const_value_evaluation(db, const_)),
+        ItemKind::StaticAssert(assert_) => {
+            let evaluation = DeclarationEvaluation {
+                body: assert_.condition(db),
+                expected: TyId::bool(db),
+                policy: ConstUsePolicy::RequireValue,
+            };
+            let diags = &check_anon_const_body(db, evaluation.body, evaluation.expected).0;
+            if diags_allow_evaluation(db, diags) {
+                found.push(evaluation);
+            }
+        }
+        ItemKind::Impl(impl_) => found.extend(
+            inherent_impl_const_bodies(db, impl_)
+                .into_iter()
+                .filter(|evaluation| well_typed(evaluation)),
+        ),
+        ItemKind::ImplTrait(impl_trait) => {
+            // The `SELECTOR` of a variant that a `msg` desugars into.
+            if matches!(
+                impl_trait.origin(db),
+                crate::span::HirOrigin::Desugared(crate::span::DesugaredOrigin::Msg(_))
+            ) {
+                let selector_name = IdentId::new(db, "SELECTOR".to_string());
+                found.extend(
+                    impl_trait
+                        .hir_consts(db)
+                        .iter()
+                        .find(|c| c.name.to_opt() == Some(selector_name))
+                        .and_then(|c| c.value.to_opt())
+                        .map(|body| DeclarationEvaluation {
+                            body,
+                            expected: TyId::new(
+                                db,
+                                TyData::TyBase(TyBase::Prim(
+                                    crate::analysis::ty::ty_def::PrimTy::U32,
+                                )),
+                            ),
+                            policy: ConstUsePolicy::RequireValue,
+                        })
+                        .filter(|evaluation| well_typed(evaluation)),
+                );
+            }
+            if let Some(consts) = impl_trait_const_bodies(db, impl_trait) {
+                found.extend(
+                    consts
+                        .bodies
+                        .into_iter()
+                        .map(|c| DeclarationEvaluation {
+                            body: c.body,
+                            expected: c.expected,
+                            policy: consts.policy,
+                        })
+                        .filter(|evaluation| well_typed(evaluation)),
+                );
+            }
+        }
+        ItemKind::Trait(trait_) => found.extend(
+            trait_const_default_bodies(db, trait_)
+                .into_iter()
+                .map(|default| DeclarationEvaluation {
+                    body: default.body,
+                    expected: default.expected,
+                    policy: ConstUsePolicy::AllowDependent,
+                })
+                .filter(|evaluation| well_typed(evaluation)),
+        ),
+        ItemKind::Contract(contract) => {
+            found.extend(
+                contract_slot_bodies(db, contract)
+                    .map(|body| DeclarationEvaluation {
+                        body,
+                        expected: TyId::u256(db),
+                        policy: ConstUsePolicy::RequireValue,
+                    })
+                    .filter(|evaluation| well_typed(evaluation)),
+            );
+            // A variant written in another package is evaluated by the check
+            // of the contract that receives it; the package's own variants
+            // are judged where its `msg` declares them.
+            let own = contract.top_mod(db).ingot(db);
+            found.extend(
+                contract_selector_evaluations(db, contract)
+                    .into_iter()
+                    .filter(|(ingot, _)| *ingot != own)
+                    .map(|(_, evaluation)| evaluation)
+                    .filter(|evaluation| well_typed(evaluation)),
+            );
+        }
+        _ => {}
+    }
+    if let Some(owner) = GenericParamOwner::from_item_opt(item) {
+        for view in owner.params(db) {
+            found.extend(generic_default_evaluations(db, owner, view.idx));
+        }
+    }
+    found
+}
+
+pub(crate) fn generic_default_evaluations<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: usize,
+) -> impl Iterator<Item = DeclarationEvaluation<'db>> {
+    check_generic_default_body_types(db, owner, index)
+        .iter()
+        .filter(|checked| checked.ctfe_ready)
+        .map(|checked| DeclarationEvaluation {
+            body: checked.body,
+            expected: checked.expected,
+            policy: ConstUsePolicy::AllowDependent,
+        })
+}
+
+/// The evidence of the evaluation that `evaluation`'s declaration check
+/// makes: the evaluation of `const_body_ctfe_diags`, which is cached, so this
+/// reads what the diagnostic pass computed. Whatever the evaluation ends in
+/// (a value, a term that waits on a parameter of the declaration, a block or a
+/// failure), the check ran what it ran, so the evidence is that of the
+/// evaluation as far as it went.
+pub(crate) fn declaration_evaluation_evidence<'db>(
+    db: &'db dyn HirAnalysisDb,
+    evaluation: DeclarationEvaluation<'db>,
+) -> PackageEvidence<'db> {
+    let owner = BodyOwner::AnonConstBody {
+        body: evaluation.body,
+        expected: evaluation.expected,
+    };
+    let mut used = EvidenceSink::for_query();
+    match evaluation.policy {
+        ConstUsePolicy::RequireValue => {
+            used.union(
+                db,
+                eval_body_owner_const(db, owner, GenericSubst::none(db)).evidence,
+            );
+        }
+        ConstUsePolicy::AllowDependent | ConstUsePolicy::OptionalFold => {
+            let key = SemanticInstanceKey::of(
+                db,
+                owner,
+                GenericSubst::none(db),
+                EffectProviderSubst::empty(db),
+                ImplEnv::empty(db, owner.scope()),
+                EvidenceList::none(db),
+            );
+            let request = const_computation_for_instance(db, key, Vec::new());
+            used.union(
+                db,
+                describe_const_computation(db, request, CtfeConfig::default()).evidence,
+            );
+        }
+    }
+    // The value is a constant expression the declaration writes: each of its
+    // largest parameter-free parts is judged here, whether or not the
+    // compiler evaluated it while it checked the declaration.
+    used.union(
+        db,
+        written_body_closed_parts_evidence(db, evaluation.body, evaluation.expected),
+    );
+    used.finish(db)
 }
 
 /// CTFE-validates an anonymous const body (a top-level `const` initializer or
@@ -1375,7 +2465,7 @@ fn const_body_ctfe_diags_with_context<'db>(
     let outcome = if let Some(cause) = language_failure {
         Err(cause)
     } else if require_value {
-        Ok(eval_body_owner_const(db, owner, GenericSubst::none(db)))
+        Ok(eval_body_owner_const(db, owner, GenericSubst::none(db)).outcome)
     } else {
         // A dependent declaration may describe opaque computations, such as
         // extern const calls, that only a value demand has to execute.
@@ -1388,7 +2478,7 @@ fn const_body_ctfe_diags_with_context<'db>(
             EvidenceList::none(db),
         );
         let request = const_computation_for_instance(db, key, Vec::new());
-        match describe_const_computation(db, request, CtfeConfig::default()) {
+        match describe_const_computation(db, request, CtfeConfig::default()).outcome {
             EvalOutcome::Failed(failure) => Ok(EvalOutcome::Failed(failure)),
             EvalOutcome::Ready(_) | EvalOutcome::Blocked(_) => return diags,
         }
@@ -1645,6 +2735,13 @@ fn typed_body_for_bodyless_func<'db>(
         expr_place: SecondaryMap::new(),
         expr_places: PrimaryMap::new(),
         path_applications: Vec::new(),
+        method_lookups: Vec::new(),
+        path_trust_goals: Vec::new(),
+        path_trust_projections: Vec::new(),
+        path_projection_goals: Vec::new(),
+        const_lookups: Vec::new(),
+        path_consts: Vec::new(),
+        ctfe_evidence: Vec::new(),
         const_dependencies: Vec::new(),
     }
     .into()
@@ -4605,6 +5702,17 @@ impl<'db> TyChecker<'db> {
         let table = &mut self.table;
         let mut invisible = None;
         let mut requirements = PathRequirements::default();
+        let local_cx =
+            LoweringContext::for_const_bodies(lowering_cx.const_bodies()).recording_resolutions();
+        let local_cx = match lowering_cx.impl_assoc_type() {
+            Some(impl_trait) => local_cx.for_impl_assoc_type(impl_trait),
+            None => local_cx,
+        };
+        let local_cx = if lowering_cx.records_const_dependencies() {
+            local_cx.recording_const_dependencies()
+        } else {
+            local_cx
+        };
         let mut observe_segment =
             |segment: PathId<'db>, reso: &mut PathRes<'db>, assoc_trait_nameable| {
                 // An alias named without all its arguments infers the rest, as a
@@ -4617,10 +5725,10 @@ impl<'db> TyChecker<'db> {
                         segment.generic_args(db),
                         scope,
                         assumptions,
-                        lowering_cx,
+                        &local_cx,
                     );
                     // A parameter whose declaration is invalid stands for itself.
-                    (*ty, *args) = alias.instantiate(db, &given, lowering_cx, |param| {
+                    (*ty, *args) = alias.instantiate(db, &given, &local_cx, |param| {
                         Some(if param.invalid_cause(db).is_some() {
                             param
                         } else {
@@ -4643,11 +5751,18 @@ impl<'db> TyChecker<'db> {
             assumptions,
             resolve_tail_as_value,
             &mut observe_segment,
-            lowering_cx,
+            &local_cx,
         );
         self.env
             .const_dependencies
-            .extend(lowering_cx.take_const_dependencies());
+            .extend(local_cx.take_const_dependencies());
+        let mut const_lookups = local_cx.take_const_lookups();
+        let formed_types = local_cx.take_formed_types();
+        let (_, projections, projection_goals, consts) = local_cx.into_recorded();
+        requirements.formed_types.extend(formed_types);
+        requirements.projections.extend(projections);
+        requirements.projection_goals.extend(projection_goals);
+        requirements.consts.extend(consts);
 
         if let Some((path, deriv_span)) = invisible {
             let span = span.clone().segment(path.segment_index(self.db)).ident();
@@ -4692,22 +5807,34 @@ impl<'db> TyChecker<'db> {
         }
 
         let res = res?;
-        requirements
-            .formed_types
-            .extend(lowering_cx.take_formed_types());
         self.env
             .register_path_requirements(site_node, site, requirements);
-        Ok(match res {
+        // The lookup and the resolved path use the same receiver variables
+        // when inference fills in arguments the path omitted.
+        let mut update_lookups = |receiver, applied| {
+            for lookup in &mut const_lookups {
+                if lookup.receiver == receiver {
+                    lookup.receiver = applied;
+                }
+            }
+            applied
+        };
+        let res = match res {
             // The receiver of a trait constant is the trait's `Self`, so it is
             // applied only as far as that `Self` is. A container-kinded trait
             // takes `Pair`, where an ordinary trait takes `Pair<_>`.
             PathRes::TraitConst(ty, inst, name) => {
                 let self_kind = inst.def(self.db).self_param(self.db).kind(self.db);
-                let ty = self.table.instantiate_to_kind(ty, self_kind);
-                PathRes::TraitConst(ty, inst, name)
+                let applied = self.table.instantiate_to_kind(ty, self_kind);
+                PathRes::TraitConst(update_lookups(ty, applied), inst, name)
+            }
+            res @ (PathRes::InherentConst(..) | PathRes::Method(..)) => {
+                res.map_over_ty(|ty| update_lookups(ty, self.instantiate_to_term(ty)))
             }
             res => res.map_over_ty(|ty| self.instantiate_to_term(ty)),
-        })
+        };
+        self.env.register_const_lookups(const_lookups);
+        Ok(res)
     }
 
     fn instantiate_to_term(&mut self, ty: TyId<'db>) -> TyId<'db> {
@@ -5167,6 +6294,20 @@ mod typed_body_tables {
         /// expression or pattern whose path it is. Const requirements check
         /// them there (`check_body_requirements`).
         pub(super) path_applications: Vec<(DynLazySpan<'db>, TyId<'db>)>,
+        pub(super) method_lookups: Vec<MethodLookup<'db>>,
+        pub(super) path_trust_goals: Vec<TraitInstId<'db>>,
+        pub(super) path_trust_projections: Vec<crate::analysis::ty::const_ty::AssocProjection<'db>>,
+        /// Alias bounds and written associated-type projections recorded while
+        /// resolving the body's paths, for unsafe-impl reliance checking.
+        pub(super) path_projection_goals: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
+        pub(super) const_lookups: Vec<ConstLookup<'db>>,
+        /// The constants written in types in the body's paths, as constant
+        /// types: array lengths and constant arguments, unevaluated.
+        pub(super) path_consts: Vec<WrittenConst<'db>>,
+        /// What the compile-time evaluations made while typing the body
+        /// used, with the place that asked for each, for the unsafe trust
+        /// check. Carries no types, so instantiation leaves it as it is.
+        pub(super) ctfe_evidence: Vec<(SemOrigin<'db>, PackageEvidence<'db>)>,
         pub(super) const_dependencies: Vec<TyId<'db>>,
     }
 }
@@ -5514,7 +6655,7 @@ impl<'db> TypedBody<'db> {
     /// Visits the types the body's expressions, patterns, bindings and
     /// resolutions carry, but not the ambient assumptions the body was
     /// checked under, which are not dependencies of the body itself.
-    pub(super) fn visit_body_types<V>(&self, visitor: &mut V)
+    pub(crate) fn visit_body_types<V>(&self, visitor: &mut V)
     where
         V: crate::analysis::ty::visitor::TyVisitor<'db> + ?Sized,
     {
@@ -5644,6 +6785,24 @@ impl<'db> TyFoldable<'db> for TypedBody<'db> {
         this.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(db, folder));
+        for lookup in &mut this.method_lookups {
+            lookup.receiver = lookup.receiver.fold_with(db, folder);
+        }
+        this.path_trust_goals
+            .iter_mut()
+            .for_each(|goal| *goal = goal.fold_with(db, folder));
+        this.path_trust_projections
+            .iter_mut()
+            .for_each(|proj| *proj = proj.fold_with(db, folder));
+        this.path_projection_goals
+            .iter_mut()
+            .for_each(|goal| goal.0 = goal.0.fold_with(db, folder));
+        this.const_lookups
+            .iter_mut()
+            .for_each(|lookup| *lookup = lookup.fold_with(db, folder));
+        this.path_consts.iter_mut().for_each(|written| {
+            written.fold_terms(db, folder);
+        });
         this.into()
     }
 }
@@ -5667,6 +6826,56 @@ impl<'db> TypedBody<'db> {
     #[cfg(test)]
     pub(crate) fn shares_tables(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.tables, &other.tables)
+    }
+
+    /// The assumption slots read by bind_evidence, including the proof
+    /// conditions of a selected implementation. Inspect the template before
+    /// binding so an instantiated proof cannot hide its original slot.
+    pub(crate) fn referenced_assumptions(&self, db: &'db dyn HirAnalysisDb) -> FxHashSet<u32> {
+        let mut pending = Vec::new();
+        let mut record = |proof: Option<EvidenceId<'db>>, bounds: Option<EvidenceList<'db>>| {
+            pending.extend(proof);
+            if let Some(bounds) = bounds {
+                pending.extend(bounds.entries(db).iter().flatten().copied());
+            }
+        };
+        for (expr, callable) in self.callable_exprs() {
+            record(callable.evidence(), callable.bound_evidence());
+            if let Some(SemanticExprLowering::SumShape {
+                panic: Some(panic), ..
+            }) = self.semantic_expr_lowering(expr)
+            {
+                record(panic.evidence(), panic.bound_evidence());
+            }
+        }
+        for plan in self.tables.for_loop_plans.values().flatten() {
+            for call in &plan.calls {
+                record(call.callable.evidence(), call.callable.bound_evidence());
+            }
+        }
+        for reference in self.const_refs() {
+            if let ConstRef::TraitConst {
+                evidence,
+                bound_evidence,
+                ..
+            } = reference
+            {
+                record(evidence, bound_evidence);
+            }
+        }
+        let mut visited = FxHashSet::default();
+        let mut slots = FxHashSet::default();
+        while let Some(proof) = pending.pop() {
+            if visited.insert(proof) {
+                match proof.data(db) {
+                    Evidence::Assumption(index) => {
+                        slots.insert(*index);
+                    }
+                    Evidence::Impl { conds, .. } => pending.extend(conds.iter().copied()),
+                }
+            }
+        }
+        slots
     }
 
     /// Replaces the assumptions the body's evidence names with `bound`'s
@@ -5707,6 +6916,41 @@ impl<'db> TypedBody<'db> {
     /// path it is.
     pub(super) fn path_applications(&self) -> &[(DynLazySpan<'db>, TyId<'db>)] {
         &self.tables.path_applications
+    }
+
+    pub(crate) fn method_lookups(&self) -> &[MethodLookup<'db>] {
+        &self.tables.method_lookups
+    }
+
+    pub(crate) fn path_trust_goals(&self) -> &[TraitInstId<'db>] {
+        &self.tables.path_trust_goals
+    }
+
+    pub(crate) fn path_trust_projections(
+        &self,
+    ) -> &[crate::analysis::ty::const_ty::AssocProjection<'db>] {
+        &self.tables.path_trust_projections
+    }
+
+    pub(crate) fn path_projection_goals(
+        &self,
+    ) -> &[crate::analysis::ty::const_ty::ProjectionGoal<'db>] {
+        &self.tables.path_projection_goals
+    }
+
+    pub(crate) fn const_lookups(&self) -> &[ConstLookup<'db>] {
+        &self.tables.const_lookups
+    }
+
+    /// The constants written in types in the body's paths, as constant types.
+    pub(crate) fn path_consts(&self) -> &[WrittenConst<'db>] {
+        &self.tables.path_consts
+    }
+
+    /// The unsafe code that the compile-time evaluations made while typing
+    /// the body used, each with the place that asked for each.
+    pub(crate) fn ctfe_evidence(&self) -> &[(SemOrigin<'db>, PackageEvidence<'db>)] {
+        &self.tables.ctfe_evidence
     }
 
     pub(super) fn const_dependency_operands(&self) -> &[TyId<'db>] {
@@ -6151,6 +7395,13 @@ impl<'db> TypedBody<'db> {
             .copied()
             .flatten()
             .unwrap_or_else(|| TyId::invalid(db, InvalidCause::Other))
+    }
+
+    pub(crate) fn callable_exprs(&self) -> impl Iterator<Item = (ExprId, &Callable<'db>)> {
+        self.tables
+            .semantic_expr_lowering
+            .keys()
+            .filter_map(|&expr| self.callable_expr(expr).map(|callable| (expr, callable)))
     }
 
     pub fn callable_expr(&self, expr: ExprId) -> Option<&Callable<'db>> {
@@ -7701,6 +8952,13 @@ impl<'db> TypedBody<'db> {
             expr_place: SecondaryMap::new(),
             expr_places: PrimaryMap::new(),
             path_applications: Vec::new(),
+            method_lookups: Vec::new(),
+            path_trust_goals: Vec::new(),
+            path_trust_projections: Vec::new(),
+            path_projection_goals: Vec::new(),
+            const_lookups: Vec::new(),
+            path_consts: Vec::new(),
+            ctfe_evidence: Vec::new(),
             const_dependencies: Vec::new(),
         }
         .into()

@@ -1,0 +1,6 @@
+pub trait Tr<const N: usize> {}
+pub struct W<X> { pub x: X }
+unsafe const fn raw() -> usize { 1 }
+pub const fn k<X: Tr<1>>() -> usize { unsafe { raw() } }
+impl<X> Tr<{ k<W<X>>() }> for W<X> {}
+pub const fn start() -> usize { k<W<bool>>() }

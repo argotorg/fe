@@ -150,6 +150,8 @@ pub struct RowExpansion<'db> {
     pub components: Vec<RowComponentRequirement<'db>>,
     /// The entries whose rows the view cannot expand at all.
     pub abstract_rows: Vec<(u32, RowKey<'db>)>,
+    /// The concrete rows that expanded while building `components`.
+    pub expanded_rows: Vec<RowKey<'db>>,
 }
 
 impl<'db> RowExpansion<'db> {
@@ -187,6 +189,7 @@ pub fn expand_rows<'db>(
             out.abstract_rows.push((requirement.binding_idx, row));
             continue;
         };
+        out.expanded_rows.push(row);
         let entry = RowPath::entry(requirement.binding_idx);
         // Each component with the rows expanded above it: a row that names
         // itself is reported at its implementation and stays abstract here.
@@ -203,6 +206,7 @@ pub fn expand_rows<'db>(
                     continue;
                 }
                 if let Some(components) = direct_row_components(db, inner, scope, assumptions) {
+                    out.expanded_rows.push(inner);
                     let mut above = above;
                     above.push(inner);
                     pending.extend(
@@ -330,7 +334,7 @@ fn direct_row_components<'db>(
         let Selection::Unique(implementor) = solve_cx.select_impl(db, key.inst) else {
             return None;
         };
-        let ImplementorOrigin::Hir(impl_trait) = implementor.origin(db) else {
+        let ImplementorOrigin::Hir(impl_trait) = implementor.id().origin(db) else {
             return None;
         };
         return row_effects(impl_trait).is_none().then(Vec::new);

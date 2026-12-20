@@ -1,0 +1,2 @@
+pub const X: usize = cy::ka()
+pub fn f() -> usize { X }

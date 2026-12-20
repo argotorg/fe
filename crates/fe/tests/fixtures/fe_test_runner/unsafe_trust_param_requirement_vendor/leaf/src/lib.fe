@@ -1,0 +1,4 @@
+unsafe const fn raw() -> usize { 7 }
+
+const fn read() -> usize { unsafe { raw() } }
+pub const VALUE: usize = read()

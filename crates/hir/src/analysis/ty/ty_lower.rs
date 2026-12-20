@@ -134,16 +134,19 @@ fn lower_hir_ty_impl<'db>(
 
         HirTyKind::Array(hir_elem_ty, len) => {
             let elem_ty = lower_child(*hir_elem_ty, 0);
-            let len_ty = lower_opt_const_body(db, *len, scope, assumptions, lowering_cx);
+            let len_const = lower_opt_const_body(db, *len, scope, assumptions, lowering_cx);
+            let len_ty = TyId::const_ty(db, len_const);
             let array = TyId::array(db, elem_ty);
+            let expected = array.applicable_ty(db).and_then(|param| param.const_ty);
             lowering_cx.record_const_dependencies(|out| {
-                let expected = array.applicable_ty(db).and_then(|param| param.const_ty);
                 out.push(TyId::const_ty(
                     db,
-                    expected.map_or(len_ty, |ty| len_ty.with_ty(db, ty)),
+                    expected.map_or(len_const, |ty| len_const.with_ty(db, ty)),
                 ));
             });
-            TyId::app(db, array, TyId::const_ty(db, len_ty))
+            // The length has the type that arrays give it.
+            lowering_cx.record_const(len_ty, expected, None);
+            TyId::app(db, array, len_ty)
         }
 
         HirTyKind::Never => TyId::never(db),
@@ -160,6 +163,10 @@ fn lower_hir_ty_impl<'db>(
 pub(crate) struct LoweredTypePaths<'db> {
     pub(crate) ty: TyId<'db>,
     pub(crate) resolutions: Vec<(PathId<'db>, PathRes<'db>)>,
+    pub(crate) projections: Vec<super::const_ty::AssocProjection<'db>>,
+    pub(crate) projection_goals: Vec<super::const_ty::ProjectionGoal<'db>>,
+    pub(crate) consts: Vec<super::const_ty::RecordedConst<'db>>,
+    pub(crate) const_lookups: Vec<super::assoc_const::ConstLookup<'db>>,
     pub(crate) formed_types: Vec<TyId<'db>>,
 }
 
@@ -204,9 +211,17 @@ pub(crate) fn lower_hir_ty_with_resolutions<'db>(
         }
     };
     let formed_types = lowering_cx.take_formed_types();
+    let projections = lowering_cx.take_projections();
+    let projection_goals = lowering_cx.take_projection_goals();
+    let consts = lowering_cx.take_consts();
+    let const_lookups = lowering_cx.take_const_lookups();
     LoweredTypePaths {
         ty: lowered,
         resolutions: lowering_cx.into_resolutions(),
+        projections,
+        projection_goals,
+        consts,
+        const_lookups,
         formed_types,
     }
 }
@@ -370,8 +385,12 @@ pub(crate) fn lower_opt_const_body<'db>(
             UnevaluatedConstPolicy::DeferValidation,
         );
     }
-    lower_const_body_path(db, body, scope, assumptions, lowering_cx)
-        .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None))
+    let const_ty = lower_const_body_path(db, body, scope, assumptions, lowering_cx)
+        .unwrap_or_else(|| ConstTyId::from_body(db, body, None, None));
+    if lowering_cx.captures_arguments() {
+        lowering_cx.record_const(TyId::const_ty(db, const_ty), None, None);
+    }
+    const_ty
 }
 
 /// Whether lowering reads an anonymous constant as the constant, trait
@@ -624,7 +643,7 @@ pub(crate) fn lower_type_position_path<'db>(
     )?;
     Ok(match res {
         PathRes::Ty(ty) | PathRes::TyAlias(_, ty, _) | PathRes::Func(ty) => ty,
-        res => lower_non_type_path_resolution(db, res, scope, assumptions, position),
+        res => lower_non_type_path_resolution(db, res, scope, assumptions, position, lowering_cx),
     })
 }
 
@@ -637,12 +656,22 @@ fn lower_non_type_path_resolution<'db>(
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
     position: TypePosition,
+    lowering_cx: &LoweringContext<'db>,
 ) -> TyId<'db> {
     match res {
         PathRes::Const(const_def, ty) => {
             if let Some(body) = const_def.body(db).to_opt() {
-                let const_ty = ConstTyId::from_body(db, body, Some(ty), Some(const_def));
-                TyId::const_ty(db, const_ty)
+                // A named constant passed as a type argument has the same
+                // deferral boundary as a braced argument.
+                let policy = match lowering_cx.const_bodies() {
+                    ConstBodyLowering::Deferred => UnevaluatedConstPolicy::DeferValidation,
+                    ConstBodyLowering::Eager => UnevaluatedConstPolicy::Evaluate,
+                };
+                let const_ty =
+                    ConstTyId::from_body_with_policy(db, body, Some(ty), Some(const_def), policy);
+                let ty = TyId::const_ty(db, const_ty);
+                lowering_cx.record_const(ty, None, None);
+                ty
             } else {
                 TyId::invalid(db, InvalidCause::ParseError)
             }
@@ -2001,7 +2030,15 @@ impl<'db> TyParamPrecursor<'db> {
         let Variant::Const(Some(ty)) = self.variant else {
             return None;
         };
-        let assumptions = generic_param_owner_assumptions(db, scope);
+        // The parameter list is needed while indexing an implementation.
+        // Resolve its declared types under the deferred header constraints.
+        // The declaration check still validates the full predicates.
+        let assumptions = match GenericParamOwner::from_item_opt(scope.item()) {
+            Some(owner @ (GenericParamOwner::Impl(_) | GenericParamOwner::ImplTrait(_))) => {
+                collect_candidate_constraints(db, owner).instantiate_identity()
+            }
+            _ => generic_param_owner_assumptions(db, scope),
+        };
         Some(lower_const_ty_ty(db, scope, ty, assumptions))
     }
 }

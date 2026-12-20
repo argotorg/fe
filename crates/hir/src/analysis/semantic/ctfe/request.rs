@@ -348,12 +348,17 @@ impl<'db> TyVisitable<'db> for TermProvenance<'db> {
     {
         // Provenance terms also participate in folding and specialization;
         // visit every occurrence in the same order as the folder.
-        TyId::const_ty(visitor.db(), self.term).visit_with(visitor);
-        for operand in &self.operands {
-            operand.visit_with(visitor);
-        }
-        for frame in &self.frames {
-            frame.callee.visit_with(visitor);
+        let mut pending: smallvec1::SmallVec<[_; 8]> = smallvec1::smallvec![(self, false)];
+        while let Some((term, operands_visited)) = pending.pop() {
+            if operands_visited {
+                for frame in &term.frames {
+                    frame.callee.visit_with(visitor);
+                }
+            } else {
+                TyId::const_ty(visitor.db(), term.term).visit_with(visitor);
+                pending.push((term, true));
+                pending.extend(term.operands.iter().rev().map(|operand| (operand, false)));
+            }
         }
     }
 }
@@ -388,6 +393,15 @@ impl<'db> TyFoldable<'db> for ConstComputationId<'db> {
 
 impl<'db> TyVisitable<'db> for ConstComputationId<'db> {
     fn visit_with<V>(&self, visitor: &mut V)
+    where
+        V: TyVisitor<'db> + ?Sized,
+    {
+        visitor.visit_const_computation(*self);
+    }
+}
+
+impl<'db> ConstComputationId<'db> {
+    pub(crate) fn walk<V>(self, visitor: &mut V)
     where
         V: TyVisitor<'db> + ?Sized,
     {

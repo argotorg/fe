@@ -1,0 +1,6 @@
+[ingot]
+name = "unsafe_trust_param_requirement_body"
+version = "0.1.0"
+
+[dependencies]
+p = { path = "../unsafe_trust_param_requirement_vendor/p" }

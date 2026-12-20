@@ -9,9 +9,11 @@ use common::ingot::IngotKind;
 use ruint::aliases::U256;
 
 use crate::analysis::HirAnalysisDb;
+use salsa::SalsaValue;
+
 use crate::analysis::semantic::{
-    EvalOutcome, GenericSubst, SemConstScalar, SemConstValue, eval_body_owner_const,
-    eval_body_owner_const_with_args, sem_const_ty,
+    Escape, EvalOutcome, EvidenceSink, GenericSubst, PackageEvidence, SemConstScalar,
+    SemConstValue, eval_body_owner_const, eval_body_owner_const_with_args, sem_const_ty,
 };
 use crate::analysis::ty::corelib::{concrete_usize, resolve_lib_trait_path};
 use crate::analysis::ty::evidence::prove;
@@ -129,6 +131,20 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
     db: &'db dyn HirAnalysisDb,
     view: ConcreteTypeView<'db>,
 ) -> Result<AbiTypeDesc, AbiTypeError<'db>> {
+    semantic_ty_to_abi_desc_evaluated(
+        db,
+        view,
+        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+    )
+}
+
+/// `semantic_ty_to_abi_desc_with_source`, adding to `evidence` the unsafe code
+/// that the evaluations of `SolCompat` types used.
+pub(crate) fn semantic_ty_to_abi_desc_evaluated<'db>(
+    db: &'db dyn HirAnalysisDb,
+    view: ConcreteTypeView<'db>,
+    evidence: &mut EvidenceSink<'db>,
+) -> Result<AbiTypeDesc, AbiTypeError<'db>> {
     let ConcreteTypeView {
         canonical: ty,
         source,
@@ -140,7 +156,11 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
             .ok_or_else(|| {
                 AbiTypeError::unsupported("ABI source and canonical capabilities differ")
             })?;
-        return semantic_ty_to_abi_desc_with_source(db, ConcreteTypeView::new(inner, source_inner));
+        return semantic_ty_to_abi_desc_evaluated(
+            db,
+            ConcreteTypeView::new(inner, source_inner),
+            evidence,
+        );
     }
 
     if ty == TyId::unit(db) {
@@ -161,7 +181,11 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
             .into_iter()
             .zip(source_components)
             .map(|(field_ty, source_ty)| {
-                semantic_ty_to_abi_desc_with_source(db, ConcreteTypeView::new(field_ty, source_ty))
+                semantic_ty_to_abi_desc_evaluated(
+                    db,
+                    ConcreteTypeView::new(field_ty, source_ty),
+                    evidence,
+                )
             })
             .collect::<Result<_, _>>()?;
         return Ok(AbiTypeDesc::tuple(
@@ -194,9 +218,10 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
             .copied()
             .ok_or_else(|| AbiTypeError::unsupported("array type is missing its length"))?;
         let len = array_len_to_string(db, len_ty, source_args[1])?;
-        let elem_desc = semantic_ty_to_abi_desc_with_source(
+        let elem_desc = semantic_ty_to_abi_desc_evaluated(
             db,
             ConcreteTypeView::new(elem_ty, source_args[0]),
+            evidence,
         )?;
         return Ok(elem_desc.array(&len));
     }
@@ -205,8 +230,11 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
         let source_elem = std_dyn_array_elem_ty(db, source).ok_or_else(|| {
             AbiTypeError::unsupported("ABI source and canonical dynamic arrays differ")
         })?;
-        let elem_desc =
-            semantic_ty_to_abi_desc_with_source(db, ConcreteTypeView::new(elem_ty, source_elem))?;
+        let elem_desc = semantic_ty_to_abi_desc_evaluated(
+            db,
+            ConcreteTypeView::new(elem_ty, source_elem),
+            evidence,
+        )?;
         return Ok(elem_desc.array(""));
     }
 
@@ -264,7 +292,7 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
                     ) {
                         None
                     } else {
-                        declared_sol_compat_abi_type(db, ty, struct_.scope())
+                        declared_sol_compat_abi_type_into(db, ty, struct_.scope(), evidence)
                     };
                     if let Some(sol_type) = &declared
                         && is_canonical_non_tuple_sol_type(sol_type)
@@ -318,7 +346,10 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
                                 .filter(|_| !struct_.is_tuple(db))
                                 .map(|ident| ident.data(db).to_string())
                                 .unwrap_or_default();
-                            Ok((name, semantic_ty_to_abi_desc_with_source(db, field_ty)?))
+                            Ok((
+                                name,
+                                semantic_ty_to_abi_desc_evaluated(db, field_ty, evidence)?,
+                            ))
                         })
                         .collect::<Result<_, AbiTypeError<'db>>>()?;
                     let canonical = canonical_tuple_type(
@@ -350,19 +381,21 @@ pub(crate) fn semantic_ty_to_abi_desc_with_source<'db>(
                 // An enum has no structural ABI shape; it is represented by
                 // the Solidity type its `SolCompat` impl declares, e.g. a
                 // Solidity enum as `uint8`.
-                AdtRef::Enum(enum_) => match declared_sol_compat_abi_type(db, ty, enum_.scope()) {
-                    Some(sol_type) if is_canonical_non_tuple_sol_type(&sol_type) => {
-                        Ok(AbiTypeDesc::simple(&sol_type))
+                AdtRef::Enum(enum_) => {
+                    match declared_sol_compat_abi_type_into(db, ty, enum_.scope(), evidence) {
+                        Some(sol_type) if is_canonical_non_tuple_sol_type(&sol_type) => {
+                            Ok(AbiTypeDesc::simple(&sol_type))
+                        }
+                        Some(sol_type) => Err(AbiTypeError::unsupported(format!(
+                            "unsupported ABI enum type `{}`: its `SolCompat::SOL_TYPE` `{sol_type}` is not a non-tuple Solidity ABI type",
+                            ty.pretty_print(db)
+                        ))),
+                        None => Err(AbiTypeError::unsupported(format!(
+                            "unsupported ABI enum type `{}`: an enum needs a `std::abi::SolCompat` impl naming its Solidity type, such as `uint8`",
+                            ty.pretty_print(db)
+                        ))),
                     }
-                    Some(sol_type) => Err(AbiTypeError::unsupported(format!(
-                        "unsupported ABI enum type `{}`: its `SolCompat::SOL_TYPE` `{sol_type}` is not a non-tuple Solidity ABI type",
-                        ty.pretty_print(db)
-                    ))),
-                    None => Err(AbiTypeError::unsupported(format!(
-                        "unsupported ABI enum type `{}`: an enum needs a `std::abi::SolCompat` impl naming its Solidity type, such as `uint8`",
-                        ty.pretty_print(db)
-                    ))),
-                },
+                }
             }
         }
         TyData::Invalid(_) => Err(AbiTypeError::unsupported(format!(
@@ -489,13 +522,49 @@ pub(crate) fn is_composite_event_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> boo
         )
 }
 
+/// `<ty as SolCompat>::SOL_TYPE` as a string, with the unsafe code that
+/// evaluating it used.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue)]
+struct DeclaredSolCompat<'db> {
+    name: Option<String>,
+    evidence: PackageEvidence<'db>,
+}
+
+/// `declared_sol_compat_abi_type`, adding the evidence of its evaluations to
+/// `evidence`.
+fn declared_sol_compat_abi_type_into<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    evidence: &mut EvidenceSink<'db>,
+) -> Option<String> {
+    let declared = declared_sol_compat_abi_type(db, ty, scope);
+    evidence.union(db, declared.evidence);
+    declared.name.clone()
+}
+
 /// The value of `<ty as SolCompat>::SOL_TYPE` as a string, if `ty`
 /// implements `std::abi::SolCompat` and the value's `AsBytes` conversion
 /// evaluates at compile time.
+#[salsa::tracked(returns(ref))]
 fn declared_sol_compat_abi_type<'db>(
     db: &'db dyn HirAnalysisDb,
     ty: TyId<'db>,
     scope: ScopeId<'db>,
+) -> DeclaredSolCompat<'db> {
+    let mut evidence = EvidenceSink::for_query();
+    let name = declared_sol_compat_name(db, ty, scope, &mut evidence);
+    DeclaredSolCompat {
+        name,
+        evidence: evidence.finish(db),
+    }
+}
+
+fn declared_sol_compat_name<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+    scope: ScopeId<'db>,
+    evidence: &mut EvidenceSink<'db>,
 ) -> Option<String> {
     let solve_cx = TraitSolveCx::new(db, scope);
     let sol_compat = resolve_lib_trait_path(db, scope, "std::abi::SolCompat")?;
@@ -509,11 +578,13 @@ fn declared_sol_compat_abi_type<'db>(
         body.scope(),
         PredicateListId::empty_list(db),
     );
-    let EvalOutcome::Ready(value) = eval_body_owner_const(
+    let evaluated = eval_body_owner_const(
         db,
         BodyOwner::AnonConstBody { body, expected },
         GenericSubst::complete(db, subst),
-    ) else {
+    );
+    evidence.union(db, evaluated.evidence);
+    let EvalOutcome::Ready(value) = evaluated.outcome else {
         return None;
     };
 
@@ -528,12 +599,14 @@ fn declared_sol_compat_abi_type<'db>(
     )?;
     let func = method.body()?;
     let subst = method.complete_body_args(db, inst.args(db)).ok()?;
-    let EvalOutcome::Ready(bytes) = eval_body_owner_const_with_args(
+    let evaluated = eval_body_owner_const_with_args(
         db,
         BodyOwner::func(db, func),
         GenericSubst::complete(db, subst),
         vec![value],
-    ) else {
+    );
+    evidence.union(db, evaluated.evidence);
+    let EvalOutcome::Ready(bytes) = evaluated.outcome else {
         return None;
     };
     // The result is a `PackedBytes<N>`: its first `N` bytes, big-endian

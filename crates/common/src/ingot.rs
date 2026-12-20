@@ -304,11 +304,8 @@ impl<'db> Ingot<'db> {
             let workspace_root = db
                 .dependency_graph()
                 .workspace_root_for_member(db, base_url)?;
-            let name = SmolStr::new(name);
             db.dependency_graph()
-                .workspace_members_by_name(db, &workspace_root, &name)
-                .first()
-                .map(|member| member.url.clone())
+                .selected_workspace_builtin(db, &workspace_root, name)
         };
 
         let core_url = workspace_member_url("core").unwrap_or_else(|| {

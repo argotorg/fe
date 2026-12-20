@@ -1,0 +1,5 @@
+trait Number { const VALUE: usize }
+struct Subject {}
+fn bounded<T: Number, const N: usize>() -> usize where T::VALUE == N { N }
+impl Number for Subject { const VALUE: usize = l::NAMED }
+pub fn f() -> usize { bounded<Subject, 7>() }

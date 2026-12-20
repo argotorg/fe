@@ -1,0 +1,5 @@
+[ingot]
+name = "p4_growing"
+version = "0.1.0"
+[dependencies]
+gr = { path = "../gr" }

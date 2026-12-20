@@ -93,18 +93,20 @@ use crate::hir_def::*;
 // When adding real methods, prefer calling internal lowering/normalization here
 // rather than exposing raw syntax.
 use crate::analysis::semantic::capability::array::ArrayLength;
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::analysis::ty::adt_def::{AdtCycleMember, AdtDef, AdtField, AdtRef};
 use crate::analysis::ty::const_ty::{ConstBodyLowering, ConstTyData, LoweringContext};
 use crate::analysis::ty::effects::{
     EffectKeyKind, ResolvedEffectKey, place_effect_provider_param_index_map, resolve_effect_key,
 };
 use crate::analysis::ty::trait_def::{
-    ImplementorId, ImplementorOrigin, TraitInstId, does_impl_trait_conflict, impls_for_trait_def,
+    ImplementorId, ImplementorOrigin, TraitInstId, does_impl_trait_conflict,
 };
 use crate::analysis::ty::trait_lower::{
-    TraitRefLowerError, assoc_ty_mismatch_expected_kind, collect_implementor_methods,
-    collect_trait_impls, lower_impl_trait, lower_trait_ref, lower_trait_ref_deferred,
+    TraitRefLowerError, assoc_ty_mismatch_expected_kind, checked_impl_header,
+    collect_implementor_methods, collect_trait_impls, lower_trait_ref, lower_trait_ref_deferred,
 };
+use crate::analysis::ty::trait_resolution::candidates::overlap_candidates;
 use crate::analysis::ty::trait_resolution::constraint::{
     collect_candidate_constraints, collect_constraints, collect_func_decl_constraints,
     collect_func_def_constraints,
@@ -770,7 +772,7 @@ impl<'db> Func<'db> {
     /// one body per mode: the other function of its name is the `ref` body.
     pub fn is_mut_body(self, db: &'db dyn HirAnalysisDb) -> bool {
         self.containing_impl_trait(db)
-            .and_then(|impl_trait| lower_impl_trait(db, impl_trait))
+            .and_then(|impl_trait| checked_impl_header(db, impl_trait))
             .zip(self.name(db).to_opt())
             .is_some_and(|(implementor, name)| {
                 collect_implementor_methods(db, implementor)
@@ -2883,33 +2885,11 @@ pub(crate) fn get_variant_selector_info<'db>(
     use crate::analysis::semantic::{
         EvalOutcome, GenericSubst, SemConstScalar, SemConstValue, eval_body_owner_const,
     };
-    use crate::analysis::ty::{
-        canonical::Canonical,
-        corelib::resolve_core_trait,
-        trait_def::impls_for_ty,
-        ty_def::{PrimTy, TyBase, TyData},
-    };
+    use crate::analysis::ty::ty_def::{PrimTy, TyBase, TyData};
     use num_traits::ToPrimitive;
 
-    let Some(msg_variant_trait) = resolve_core_trait(db, scope, &["message", "MsgVariant"]) else {
-        return VariantSelectorInfo {
-            value: None,
-            signature: None,
-        };
-    };
-    let canonical_ty = Canonical::new(db, variant_ty);
-    let scope_ingot = scope.ingot(db);
-    let search_ingots = [
-        Some(scope_ingot),
-        variant_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
-    ];
-
-    let Some(impl_) = search_ingots.into_iter().flatten().find_map(|ingot| {
-        impls_for_ty(db, ingot, canonical_ty)
-            .iter()
-            .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
-            .copied()
-    }) else {
+    let Some(hir_impl) = crate::analysis::ty::ty_check::msg_variant_hir_impl(db, variant_ty, scope)
+    else {
         return VariantSelectorInfo {
             value: None,
             signature: None,
@@ -2917,7 +2897,6 @@ pub(crate) fn get_variant_selector_info<'db>(
     };
 
     let selector_name = IdentId::new(db, "SELECTOR".to_string());
-    let hir_impl = impl_.hir_impl_trait(db);
     let Some(selector_const) = hir_impl
         .hir_consts(db)
         .iter()
@@ -2953,7 +2932,9 @@ pub(crate) fn get_variant_selector_info<'db>(
             expected: expected_ty,
         },
         GenericSubst::none(db),
-    ) {
+    )
+    .outcome
+    {
         EvalOutcome::Ready(value) => match value.value(db) {
             SemConstValue::Scalar {
                 value: SemConstScalar::Int { value },
@@ -3523,6 +3504,21 @@ impl<'db> WhereClauseView<'db> {
 }
 
 impl<'db> WherePredicateView<'db> {
+    /// Only implementations can use a concrete subject to restrict applicability.
+    pub(crate) fn rejects_concrete_subject(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        subject: TyId<'db>,
+    ) -> bool {
+        !subject.has_invalid(db)
+            && !subject.has_param(db)
+            && !subject.has_projection(db)
+            && !matches!(
+                self.owner_item(),
+                ItemKind::Impl(_) | ItemKind::ImplTrait(_)
+            )
+    }
+
     pub(crate) fn hir_pred(self, _db: &'db dyn HirDb) -> &'db WherePredicate<'db> {
         self.predicate
     }
@@ -3815,15 +3811,31 @@ impl<'db> Trait<'db> {
         self,
         db: &'db dyn HirAnalysisDb,
     ) -> impl Iterator<Item = TraitInstId<'db>> + 'db {
+        let mut super_traits = IndexSet::new();
+        self.visit_super_trait_bounds(db, |inst, _| {
+            super_traits.insert(inst);
+        });
+        super_traits.into_iter()
+    }
+
+    /// Visit each written bound before identical semantic goals coalesce.
+    /// The source is the colon bound or the predicate whose subject is Self.
+    pub(crate) fn visit_super_trait_bounds(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        mut visit: impl FnMut(
+            TraitInstId<'db>,
+            either::Either<SuperTraitRefView<'db>, WherePredicateView<'db>>,
+        ),
+    ) {
         let self_param = self.self_param(db);
         let scope = self.scope();
         let assumptions = collect_constraints(db, self.into()).instantiate_identity();
 
-        let mut super_traits = IndexSet::new();
         for view in self.super_trait_refs(db) {
             let super_ref = view.trait_ref(db);
             if let Ok(inst) = lower_trait_ref(db, self_param, super_ref, scope, assumptions, None) {
-                super_traits.insert(inst);
+                visit(inst, either::Either::Left(view));
             }
         }
 
@@ -3833,12 +3845,10 @@ impl<'db> Trait<'db> {
             }
             for bound in pred.bounds(db) {
                 if let Some(inst) = bound.as_trait_inst(db) {
-                    super_traits.insert(inst);
+                    visit(inst, either::Either::Right(pred));
                 }
             }
         }
-
-        super_traits.into_iter()
     }
 
     pub(crate) fn super_traits(
@@ -3982,13 +3992,6 @@ pub fn ingot_growing_cycles<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: Ingot<'db>,
 ) -> GrowingCycles<'db> {
-    struct Edge<'db> {
-        from: usize,
-        to: usize,
-        grows: bool,
-        member: Option<AdtCycleMember<'db>>,
-    }
-
     let adts: Vec<_> = ingot
         .all_modules(db)
         .iter()
@@ -3996,6 +3999,24 @@ pub fn ingot_growing_cycles<'db>(
         .filter_map(AdtRef::try_from_item)
         .map(|adt| lower_adt(db, adt))
         .collect();
+    growing_cycles_from(db, adts, false)
+}
+
+/// The growing recursive cycles among the ADTs that `roots` reach through
+/// their field types, and the ADTs among `roots` that have a parameter in one.
+/// Only the ADTs reachable from `roots` are lowered, so a root's answer reads
+/// nothing of the rest of its package.
+fn growing_cycles_from<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adts: Vec<AdtDef<'db>>,
+    include_all_fields: bool,
+) -> GrowingCycles<'db> {
+    struct Edge<'db> {
+        from: usize,
+        to: usize,
+        grows: bool,
+        member: Option<AdtCycleMember<'db>>,
+    }
     let mut fields = IndexMap::default();
     let mut params: IndexSet<TyId<'db>> = IndexSet::default();
     // Postorder over the binary type DAG; cache the head and application
@@ -4104,17 +4125,25 @@ pub fn ingot_growing_cycles<'db>(
             });
         }
         let gate = match head.data(db) {
-            TyData::TyBase(TyBase::Adt(applied)) => {
-                Some(params.get_index_of(&applied.params(db)[arity - 1]).unwrap())
-            }
+            TyData::TyBase(TyBase::Adt(applied)) => (!include_all_fields)
+                .then(|| params.get_index_of(&applied.params(db)[arity - 1]).unwrap()),
             // A family head exposes all its arguments, as a builtin one does.
             TyData::TyBase(TyBase::Prim(_) | TyBase::TraitFamily(_)) => None,
+            _ if include_all_fields => None,
             _ => continue,
         };
-        let array = head.is_array(db) && arity == 2;
+        let array = !include_all_fields && head.is_array(db) && arity == 2;
         if matches!(lhs.data(db), TyData::TyApp(..))
             && (!array
-                || matches!(ArrayLength::from_ty(db, *rhs), Some(ArrayLength::Known(n)) if n > 0))
+                // Array lengths in field types are judged where those field types are written.
+                || matches!(
+                    ArrayLength::from_ty(
+                        db,
+                        *rhs,
+                        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+                    ),
+                    Some(ArrayLength::Known(n)) if n > 0
+                ))
         {
             clause(parent, term_node(*lhs), None);
         }
@@ -4235,8 +4264,8 @@ pub fn ingot_growing_cycles<'db>(
     // walk from one of its parameters across a growing flow.
     let mut reported = vec![false; components];
     let mut cycles = IndexMap::default();
-    let growing_adts = adts
-        .iter()
+    let growing_adts = fields
+        .keys()
         .copied()
         .filter(|adt| {
             adt.params(db)
@@ -4269,10 +4298,175 @@ pub fn ingot_growing_cycles<'db>(
             .collect();
         cycles.insert(adt, cycle);
     }
+    let checked: IndexSet<AdtDef<'db>> = fields.keys().copied().collect();
+    let (cyclic_scc, cyclic_fields) = cyclic_adts(db, &fields, &terms);
+    let mut term_has_growing = vec![false; terms.len()];
+    for (idx, (&ty, &(head, arity))) in terms.iter().enumerate() {
+        let TyData::TyApp(lhs, rhs) = ty.data(db) else {
+            continue;
+        };
+        let lhs_idx = terms.get_index_of(lhs).unwrap();
+        let rhs_idx = terms.get_index_of(rhs).unwrap();
+        let local_grows = if let TyData::TyBase(TyBase::Adt(applied)) = head.data(db)
+            && matches!(rhs.data(db), TyData::TyApp(..))
+            && !computed[rhs_idx]
+        {
+            let to = params.get_index_of(&applied.params(db)[arity - 1]).unwrap();
+            let from = params.len() + rhs_idx;
+            component[from] == component[to] && growing[component[to]].is_some()
+        } else {
+            false
+        };
+        term_has_growing[idx] =
+            local_grows || term_has_growing[lhs_idx] || term_has_growing[rhs_idx];
+    }
+    let growing_fields: IndexSet<_> = fields
+        .values()
+        .flatten()
+        .filter_map(|&(member, field_ty)| {
+            term_has_growing[terms.get_index_of(&field_ty).unwrap()].then_some(member)
+        })
+        .collect();
     GrowingCycles {
         cycles,
         adts: growing_adts,
+        checked,
+        cyclic_scc,
+        cyclic_fields,
+        growing_fields,
     }
+}
+
+fn kosaraju_sccs(node_count: usize, edges: &[(usize, usize)]) -> (Vec<usize>, usize) {
+    let mut outgoing = vec![Vec::new(); node_count];
+    let mut incoming = vec![Vec::new(); node_count];
+    for &(from, to) in edges {
+        outgoing[from].push(to);
+        incoming[to].push(from);
+    }
+
+    let mut finished = Vec::with_capacity(node_count);
+    let mut visited = vec![false; node_count];
+    for root in 0..node_count {
+        if visited[root] {
+            continue;
+        }
+        visited[root] = true;
+        let mut stack = vec![(root, 0)];
+        while let Some(&(node, next)) = stack.last() {
+            if let Some(&to) = outgoing[node].get(next) {
+                stack.last_mut().expect("non-empty").1 += 1;
+                if !visited[to] {
+                    visited[to] = true;
+                    stack.push((to, 0));
+                }
+            } else {
+                finished.push(node);
+                stack.pop();
+            }
+        }
+    }
+
+    let mut scc = vec![usize::MAX; node_count];
+    let mut scc_count = 0;
+    for &root in finished.iter().rev() {
+        if scc[root] != usize::MAX {
+            continue;
+        }
+        scc[root] = scc_count;
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            for &from in &incoming[node] {
+                if scc[from] == usize::MAX {
+                    scc[from] = scc_count;
+                    stack.push(from);
+                }
+            }
+        }
+        scc_count += 1;
+    }
+
+    (scc, scc_count)
+}
+
+fn cyclic_adts<'db>(
+    db: &'db dyn HirAnalysisDb,
+    fields: &IndexMap<AdtDef<'db>, Vec<(AdtCycleMember<'db>, TyId<'db>)>>,
+    terms: &IndexMap<TyId<'db>, (TyId<'db>, usize)>,
+) -> (
+    IndexMap<AdtDef<'db>, AdtDef<'db>>,
+    IndexSet<AdtCycleMember<'db>>,
+) {
+    use salsa::plumbing::AsId;
+
+    if fields.is_empty() {
+        return (IndexMap::default(), IndexSet::default());
+    }
+
+    let n = fields.len();
+    let mut graph_edges = Vec::new();
+    for (adt_idx, (_, adt_fields)) in fields.iter().enumerate() {
+        let mut seen_field_terms = FxHashSet::default();
+        for &(_, field_ty) in adt_fields {
+            if seen_field_terms.insert(field_ty) {
+                graph_edges.push((adt_idx, n + terms.get_index_of(&field_ty).unwrap()));
+            }
+        }
+    }
+    for (term_idx, (&ty, _)) in terms.iter().enumerate() {
+        let node = n + term_idx;
+        match ty.data(db) {
+            TyData::TyApp(lhs, rhs) => {
+                graph_edges.push((node, n + terms.get_index_of(lhs).unwrap()));
+                graph_edges.push((node, n + terms.get_index_of(rhs).unwrap()));
+            }
+            TyData::TyBase(TyBase::Adt(target)) => {
+                if let Some(target_idx) = fields.get_index_of(target) {
+                    graph_edges.push((node, target_idx));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (scc, scc_count) = kosaraju_sccs(n + terms.len(), &graph_edges);
+    let mut cyclic_sccs = vec![false; scc_count];
+    for &(from, to) in &graph_edges {
+        if scc[from] == scc[to] {
+            cyclic_sccs[scc[from]] = true;
+        }
+    }
+    let adts: Vec<_> = fields.keys().copied().collect();
+    // Key each SCC by its smallest Salsa ID so separate subgraph queries agree.
+    let mut scc_rep: Vec<Option<AdtDef<'db>>> = vec![None; scc_count];
+    for (idx, &adt) in adts.iter().enumerate() {
+        let comp = scc[idx];
+        if !cyclic_sccs[comp] {
+            continue;
+        }
+        scc_rep[comp] = Some(match scc_rep[comp] {
+            Some(best) if best.as_id() <= adt.as_id() => best,
+            _ => adt,
+        });
+    }
+    let cyclic_scc = adts
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &adt)| scc_rep[scc[idx]].map(|rep| (adt, rep)))
+        .collect();
+    let mut cyclic_fields = IndexSet::default();
+    for (adt_idx, (_, adt_fields)) in fields.iter().enumerate() {
+        let adt_comp = scc[adt_idx];
+        if !cyclic_sccs[adt_comp] {
+            continue;
+        }
+        for &(member, field_ty) in adt_fields {
+            if scc[n + terms.get_index_of(&field_ty).unwrap()] == adt_comp {
+                cyclic_fields.insert(member);
+            }
+        }
+    }
+    (cyclic_scc, cyclic_fields)
 }
 
 // Type checking a field type's const body asks which ADTs grow; until the
@@ -4285,6 +4479,10 @@ fn ingot_growing_cycles_cycle_initial<'db>(
     GrowingCycles {
         cycles: IndexMap::default(),
         adts: IndexSet::default(),
+        checked: IndexSet::default(),
+        cyclic_scc: IndexMap::default(),
+        cyclic_fields: IndexSet::default(),
+        growing_fields: IndexSet::default(),
     }
 }
 
@@ -4295,13 +4493,499 @@ pub struct GrowingCycles<'db> {
     pub cycles: IndexMap<AdtDef<'db>, Vec<AdtCycleMember<'db>>>,
     /// The ADTs with a parameter in a growing component.
     pub adts: IndexSet<AdtDef<'db>>,
+    /// All ADTs reachable through fields from the query roots.
+    pub checked: IndexSet<AdtDef<'db>>,
+    /// Canonical SCC representative for each ADT in a cyclic field component.
+    pub cyclic_scc: IndexMap<AdtDef<'db>, AdtDef<'db>>,
+    /// Field members targeting an ADT in the same cyclic component.
+    pub cyclic_fields: IndexSet<AdtCycleMember<'db>>,
+    /// Field members whose written type feeds a growing type-argument cycle.
+    pub growing_fields: IndexSet<AdtCycleMember<'db>>,
 }
 
 /// Whether `adt` is part of a growing recursive cycle, so its applications
 /// reach infinitely many distinct types through their fields.
 #[salsa::tracked(returns(copy))]
 pub(crate) fn adt_grows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
-    ingot_growing_cycles(db, adt.ingot(db)).adts.contains(&adt)
+    if adt.params(db).is_empty() || !adt_reaches_growing_flow(db, adt) {
+        return false;
+    }
+    let CycleProbe::Settled(Some(scc)) = adt_cycle_probe(db, adt) else {
+        return false;
+    };
+    scc_growing_adts(db, scc).contains(&adt)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+struct ParamFlowEdge<'db> {
+    from_param: usize,
+    to_adt: AdtDef<'db>,
+    to_param: usize,
+    grows: bool,
+}
+
+fn collect_adt_field_terms<'db>(
+    db: &'db dyn HirAnalysisDb,
+    adt: AdtDef<'db>,
+) -> (Vec<TyId<'db>>, IndexMap<TyId<'db>, (TyId<'db>, usize)>) {
+    let field_tys: Vec<TyId<'db>> = adt
+        .fields(db)
+        .iter()
+        .flat_map(|field| field.iter_types(db).map(|ty| ty.instantiate_identity()))
+        .collect();
+    let mut terms: IndexMap<TyId<'db>, (TyId<'db>, usize)> = IndexMap::default();
+    let mut stack: Vec<_> = field_tys
+        .iter()
+        .chain(adt.params(db).iter())
+        .map(|&ty| (ty, false))
+        .collect();
+    while let Some((ty, ready)) = stack.pop() {
+        if terms.contains_key(&ty) {
+            continue;
+        }
+        if let TyData::TyApp(lhs, rhs) = ty.data(db) {
+            if ready {
+                let (head, arity) = terms[lhs];
+                terms.insert(ty, (head, arity + 1));
+            } else {
+                stack.extend([(ty, true), (*rhs, false), (*lhs, false)]);
+            }
+        } else {
+            terms.insert(ty, (ty, 0));
+        }
+    }
+    (field_tys, terms)
+}
+
+fn propagated_field_term_reach<'db>(
+    db: &'db dyn HirAnalysisDb,
+    field_tys: &[TyId<'db>],
+    terms: &IndexMap<TyId<'db>, (TyId<'db>, usize)>,
+) -> Vec<bool> {
+    let mut reached = vec![false; terms.len()];
+    let mut facts: Vec<usize> = field_tys
+        .iter()
+        .map(|ty| terms.get_index_of(ty).unwrap())
+        .collect();
+    while let Some(idx) = facts.pop() {
+        if reached[idx] {
+            continue;
+        }
+        reached[idx] = true;
+        let (&ty, &(head, arity)) = terms.get_index(idx).unwrap();
+        let TyData::TyApp(lhs, rhs) = ty.data(db) else {
+            continue;
+        };
+        let lhs_idx = terms.get_index_of(lhs).unwrap();
+        let rhs_idx = terms.get_index_of(rhs).unwrap();
+        let rhs_exposed = match head.data(db) {
+            TyData::TyBase(TyBase::Adt(applied)) => {
+                arity > 0
+                    && adt_param_exposed(db, *applied)
+                        .get(arity - 1)
+                        .copied()
+                        .unwrap_or(false)
+            }
+            TyData::TyBase(TyBase::Prim(_) | TyBase::TraitFamily(_)) => true,
+            _ => continue,
+        };
+        let array = head.is_array(db) && arity == 2;
+        if matches!(lhs.data(db), TyData::TyApp(..))
+            && (!array
+                // Array lengths in field types are judged where those field types are written.
+                || matches!(
+                    ArrayLength::from_ty(
+                        db,
+                        *rhs,
+                        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+                    ),
+                    Some(ArrayLength::Known(n)) if n > 0
+                ))
+        {
+            facts.push(lhs_idx);
+        }
+        if rhs_exposed {
+            facts.push(rhs_idx);
+        }
+    }
+    reached
+}
+
+#[salsa::tracked(returns(ref), cycle_initial = adt_param_exposed_cycle_initial)]
+fn adt_param_exposed<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<bool> {
+    let params = adt.params(db);
+    if params.is_empty() {
+        return Vec::new();
+    }
+    let (field_tys, terms) = collect_adt_field_terms(db, adt);
+    let reached = propagated_field_term_reach(db, &field_tys, &terms);
+    params
+        .iter()
+        .map(|param| reached[terms.get_index_of(param).unwrap()])
+        .collect()
+}
+
+fn adt_param_exposed_cycle_initial<'db>(
+    db: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    adt: AdtDef<'db>,
+) -> Vec<bool> {
+    vec![false; adt.params(db).len()]
+}
+
+#[salsa::tracked(returns(ref))]
+fn adt_param_flows<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> Vec<ParamFlowEdge<'db>> {
+    let params = adt.params(db);
+    if params.is_empty() {
+        return Vec::new();
+    }
+    let (field_tys, terms) = collect_adt_field_terms(db, adt);
+    let reached = propagated_field_term_reach(db, &field_tys, &terms);
+
+    let mut computed = vec![false; terms.len()];
+    let param_idx: FxHashMap<TyId<'db>, usize> = params
+        .iter()
+        .enumerate()
+        .map(|(idx, &param)| (param, idx))
+        .collect();
+
+    for (idx, (&ty, _)) in terms.iter().enumerate() {
+        match ty.data(db) {
+            TyData::AssocTy(_) | TyData::QualifiedTy(_) => computed[idx] = true,
+            TyData::ConstTy(value) => {
+                computed[idx] =
+                    !matches!(value.data(db), ConstTyData::TyParam(..)) && ty.has_param(db);
+            }
+            TyData::TyApp(lhs, rhs) => {
+                let lhs_idx = terms.get_index_of(lhs).unwrap();
+                let rhs_idx = terms.get_index_of(rhs).unwrap();
+                computed[idx] = computed[lhs_idx] || computed[rhs_idx];
+            }
+            _ => {}
+        }
+    }
+
+    let mut seen_edges = FxHashSet::default();
+    let mut edges = Vec::new();
+    let mut growing_apps = Vec::new();
+    for (idx, (&ty, &(head, arity))) in terms.iter().enumerate() {
+        if !reached[idx] {
+            continue;
+        }
+        let TyData::TyApp(_, arg) = ty.data(db) else {
+            continue;
+        };
+        let TyData::TyBase(TyBase::Adt(applied)) = head.data(db) else {
+            continue;
+        };
+        let arg_idx = terms.get_index_of(arg).unwrap();
+        if computed[arg_idx] || arity == 0 || arity > applied.params(db).len() {
+            continue;
+        }
+        let to_param = arity - 1;
+        if matches!(arg.data(db), TyData::TyApp(..)) {
+            growing_apps.push((*applied, to_param, arg_idx));
+        } else if let Some(&from_param) = param_idx.get(arg) {
+            let edge = ParamFlowEdge {
+                from_param,
+                to_adt: *applied,
+                to_param,
+                grows: false,
+            };
+            if seen_edges.insert(edge) {
+                edges.push(edge);
+            }
+        }
+    }
+
+    if growing_apps.is_empty() {
+        return edges;
+    }
+
+    let mut need_bits = vec![false; terms.len()];
+    for &(_, _, arg_idx) in &growing_apps {
+        need_bits[arg_idx] = true;
+    }
+    for idx in (0..terms.len()).rev() {
+        if !need_bits[idx] {
+            continue;
+        }
+        let (&ty, _) = terms.get_index(idx).unwrap();
+        if let TyData::TyApp(lhs, rhs) = ty.data(db) {
+            need_bits[terms.get_index_of(lhs).unwrap()] = true;
+            need_bits[terms.get_index_of(rhs).unwrap()] = true;
+        }
+    }
+
+    let words = params.len().div_ceil(64);
+    let mut bits = vec![0u64; terms.len() * words];
+    for (idx, (&ty, _)) in terms.iter().enumerate() {
+        if !need_bits[idx] {
+            continue;
+        }
+        let dst_base = idx * words;
+        if let TyData::TyApp(lhs, rhs) = ty.data(db) {
+            let lhs_base = terms.get_index_of(lhs).unwrap() * words;
+            let rhs_base = terms.get_index_of(rhs).unwrap() * words;
+            for w in 0..words {
+                bits[dst_base + w] = bits[lhs_base + w] | bits[rhs_base + w];
+            }
+        } else if let Some(&from_param) = param_idx.get(&ty) {
+            bits[dst_base + (from_param / 64)] |= 1u64 << (from_param % 64);
+        }
+    }
+
+    for (applied, to_param, arg_idx) in growing_apps {
+        let base = arg_idx * words;
+        for (w, &word_val) in bits[base..base + words].iter().enumerate() {
+            let mut word = word_val;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let edge = ParamFlowEdge {
+                    from_param: w * 64 + bit,
+                    to_adt: applied,
+                    to_param,
+                    grows: true,
+                };
+                if seen_edges.insert(edge) {
+                    edges.push(edge);
+                }
+            }
+        }
+    }
+    edges
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = adt_reaches_growing_flow_cycle_initial)]
+fn adt_reaches_growing_flow<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
+    adt_param_flows(db, adt)
+        .iter()
+        .any(|edge| edge.grows || adt_reaches_growing_flow(db, edge.to_adt))
+}
+
+fn adt_reaches_growing_flow_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: AdtDef<'db>,
+) -> bool {
+    false
+}
+
+#[salsa::interned]
+#[derive(Debug)]
+struct AdtSccId<'db> {
+    members: Vec<AdtDef<'db>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, SalsaValue)]
+enum CycleProbe<'db> {
+    Settled(Option<AdtSccId<'db>>),
+    Open {
+        targets: Vec<AdtDef<'db>>,
+        members: Vec<AdtDef<'db>>,
+    },
+}
+
+fn sort_dedup_adts<'db>(adts: &mut Vec<AdtDef<'db>>) {
+    use salsa::plumbing::AsId;
+
+    adts.sort_by_key(|adt| adt.as_id());
+    adts.dedup();
+}
+
+fn scc_contains<'db>(db: &'db dyn HirAnalysisDb, scc: AdtSccId<'db>, adt: AdtDef<'db>) -> bool {
+    use salsa::plumbing::AsId;
+
+    scc.members(db)
+        .binary_search_by_key(&adt.as_id(), |member| member.as_id())
+        .is_ok()
+}
+
+#[salsa::tracked(
+    returns(clone),
+    cycle_initial = adt_cycle_probe_cycle_initial,
+    cycle_fn = adt_cycle_probe_cycle_fn
+)]
+fn adt_cycle_probe<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> CycleProbe<'db> {
+    let mut seen_next = FxHashSet::default();
+    let mut targets = Vec::new();
+    let mut members = Vec::new();
+    for edge in adt_param_flows(db, adt) {
+        let next = edge.to_adt;
+        if !seen_next.insert(next) || !adt_reaches_growing_flow(db, next) {
+            continue;
+        }
+        match adt_cycle_probe(db, next) {
+            CycleProbe::Settled(None) => {}
+            CycleProbe::Settled(Some(scc)) => {
+                if scc_contains(db, scc, adt) {
+                    return CycleProbe::Settled(Some(scc));
+                }
+            }
+            CycleProbe::Open {
+                targets: sub_targets,
+                members: sub_members,
+            } => {
+                targets.extend(sub_targets);
+                members.push(adt);
+                members.extend(sub_members);
+            }
+        }
+    }
+    targets.retain(|&target| target != adt);
+    sort_dedup_adts(&mut targets);
+    sort_dedup_adts(&mut members);
+    if targets.is_empty() {
+        if members.contains(&adt) {
+            CycleProbe::Settled(Some(AdtSccId::new(db, members)))
+        } else {
+            CycleProbe::Settled(None)
+        }
+    } else {
+        CycleProbe::Open { targets, members }
+    }
+}
+
+fn adt_cycle_probe_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    adt: AdtDef<'db>,
+) -> CycleProbe<'db> {
+    CycleProbe::Open {
+        targets: vec![adt],
+        members: vec![adt],
+    }
+}
+
+fn adt_cycle_probe_cycle_fn<'db>(
+    db: &'db dyn HirAnalysisDb,
+    cycle: &salsa::Cycle,
+    last: &CycleProbe<'db>,
+    value: CycleProbe<'db>,
+    adt: AdtDef<'db>,
+) -> CycleProbe<'db> {
+    use salsa::plumbing::AsId;
+
+    if cycle.iteration() >= 1
+        && value == *last
+        && let CycleProbe::Open { targets, members } = &value
+        && targets.iter().all(|target| adt.as_id() < target.as_id())
+    {
+        return CycleProbe::Settled(Some(AdtSccId::new(db, members.clone())));
+    }
+    value
+}
+
+#[salsa::tracked(returns(ref))]
+fn scc_growing_adts<'db>(db: &'db dyn HirAnalysisDb, scc: AdtSccId<'db>) -> IndexSet<AdtDef<'db>> {
+    let members = scc.members(db);
+    let member_idx: FxHashMap<AdtDef<'db>, usize> = members
+        .iter()
+        .enumerate()
+        .map(|(idx, &adt)| (adt, idx))
+        .collect();
+    let mut param_offsets = Vec::with_capacity(members.len());
+    let mut total_params = 0;
+    for &adt in members {
+        param_offsets.push(total_params);
+        total_params += adt.params(db).len();
+    }
+    if total_params == 0 {
+        return IndexSet::default();
+    }
+
+    let mut flow_edges = Vec::new();
+    let mut growing_edges = Vec::new();
+    for (from_idx, &adt) in members.iter().enumerate() {
+        let from_base = param_offsets[from_idx];
+        for edge in adt_param_flows(db, adt) {
+            let Some(&to_idx) = member_idx.get(&edge.to_adt) else {
+                continue;
+            };
+            let from = from_base + edge.from_param;
+            let to = param_offsets[to_idx] + edge.to_param;
+            flow_edges.push((from, to));
+            if edge.grows {
+                growing_edges.push((from, to));
+            }
+        }
+    }
+
+    let (component, components) = kosaraju_sccs(total_params, &flow_edges);
+    let mut growing = vec![false; components];
+    for &(from, to) in &growing_edges {
+        if component[from] == component[to] {
+            growing[component[from]] = true;
+        }
+    }
+
+    members
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &adt)| {
+            let base = param_offsets[idx];
+            let end = base + adt.params(db).len();
+            (base..end)
+                .any(|node| growing[component[node]])
+                .then_some(adt)
+        })
+        .collect()
+}
+
+pub(crate) struct FieldGraphGrowth<'db> {
+    pub checked: IndexSet<AdtDef<'db>>,
+    pub value_growing: IndexSet<AdtDef<'db>>,
+    pub field_growing: IndexSet<AdtDef<'db>>,
+    pub cyclic_scc: IndexMap<AdtDef<'db>, AdtDef<'db>>,
+    pub cyclic_fields: IndexSet<AdtCycleMember<'db>>,
+    pub growing_fields: IndexSet<AdtCycleMember<'db>>,
+}
+
+impl<'db> FieldGraphGrowth<'db> {
+    /// Classifies `adt` on demand when normalization reveals a type absent
+    /// from the uninstantiated field syntax.
+    pub(crate) fn ensure_classified(&mut self, db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) {
+        if self.checked.contains(&adt) {
+            return;
+        }
+        let extra = field_graph_growth(db, vec![adt]);
+        self.checked.extend(extra.checked);
+        self.value_growing.extend(extra.value_growing);
+        self.field_growing.extend(extra.field_growing);
+        self.cyclic_scc.extend(extra.cyclic_scc);
+        self.cyclic_fields.extend(extra.cyclic_fields);
+        self.growing_fields.extend(extra.growing_fields);
+    }
+}
+
+/// Computes growth classification once across the entire ADT subgraph
+/// reachable through fields from `roots`, without lowering unrelated
+/// declarations.
+pub(crate) fn field_graph_growth<'db>(
+    db: &'db dyn HirAnalysisDb,
+    roots: Vec<AdtDef<'db>>,
+) -> FieldGraphGrowth<'db> {
+    if roots.is_empty() {
+        return FieldGraphGrowth {
+            checked: IndexSet::default(),
+            value_growing: IndexSet::default(),
+            field_growing: IndexSet::default(),
+            cyclic_scc: IndexMap::default(),
+            cyclic_fields: IndexSet::default(),
+            growing_fields: IndexSet::default(),
+        };
+    }
+    let value_growing = growing_cycles_from(db, roots.clone(), false).adts;
+    let all_fields = growing_cycles_from(db, roots, true);
+    FieldGraphGrowth {
+        checked: all_fields.checked,
+        value_growing,
+        field_growing: all_fields.adts,
+        cyclic_scc: all_fields.cyclic_scc,
+        cyclic_fields: all_fields.cyclic_fields,
+        growing_fields: all_fields.growing_fields,
+    }
 }
 
 /// Calls `f` on `ty` and on each type a value of `ty` holds in place: not
@@ -4427,6 +5111,11 @@ pub(crate) enum InherentImplAdmissibility<'db> {
 }
 
 impl<'db> Impl<'db> {
+    /// The written target for deferred lowering during member lookup.
+    pub(crate) fn candidate_target(self, db: &'db dyn HirDb) -> Option<TypeId<'db>> {
+        self.type_ref(db).to_opt()
+    }
+
     /// Semantic implementor type of this inherent impl, normalized (see
     /// [`normalize_impl_self_ty`]).
     pub fn ty(self, db: &'db dyn HirAnalysisDb) -> TyId<'db> {
@@ -4535,6 +5224,31 @@ impl<'db> Impl<'db> {
             | InherentImplAdmissibility::InvalidTy { .. }
             | InherentImplAdmissibility::IllFormed { .. } => None,
         }
+    }
+
+    /// The key of the head this implementation's written self type names, read
+    /// from syntax alone (`candidates::raw_self_key`): no lowering, no
+    /// evaluation. `None` when a method names its receiver type explicitly, since
+    /// the method is then filed under that type and not under the implementation's.
+    pub(crate) fn raw_self_key(
+        self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Option<crate::analysis::ty::trait_lower::ImplSelfKey<'db>> {
+        if self.funcs(db).any(|func| {
+            func.params_list(db).to_opt().is_some_and(|params| {
+                params
+                    .data(db)
+                    .first()
+                    .is_some_and(|param| param.is_self_param(db) && !param.self_ty_fallback)
+            })
+        }) {
+            return None;
+        }
+        crate::analysis::ty::trait_resolution::candidates::raw_self_key(
+            db,
+            self.type_ref(db).to_opt()?,
+            self.scope(),
+        )
     }
 
     /// Returns the pretty-printed target type name from this impl block.
@@ -4683,13 +5397,9 @@ impl<'db> ImplTrait<'db> {
             ImplementorId::new(db, trait_inst, params, types, ImplementorOrigin::Hir(self));
 
         // Conflict check
-        let trait_ = implementor.trait_(db);
-        for &cand_view in impls_for_trait_def(db, self.top_mod(db).ingot(db), trait_.def(db)) {
-            let cand_impl_trait = cand_view.hir_impl_trait(db);
-            if cand_impl_trait == self {
-                continue;
-            }
-            if does_impl_trait_conflict(db, cand_view, implementor)
+        for (other, current) in overlap_candidates(db, implementor) {
+            let cand_impl_trait = other.implementor().hir_impl_trait(db);
+            if does_impl_trait_conflict(db, other, current)
                 && !Self::impl_trait_conflict_is_sealed_marker_disjoint(db, cand_impl_trait, self)
             {
                 return Err(ImplTraitLowerError::Conflict {
@@ -4731,35 +5441,7 @@ impl<'db> ImplTrait<'db> {
         db: &'db dyn HirAnalysisDb,
         defer_const_bodies: bool,
     ) -> Result<TraitInstId<'db>, TraitRefLowerError<'db>> {
-        let assumptions = if defer_const_bodies {
-            collect_candidate_constraints(db, self.into()).instantiate_identity()
-        } else {
-            constraints_for(db, self.into())
-        };
-        let ty = if defer_const_bodies {
-            let hir_ty = self
-                .type_ref(db)
-                .to_opt()
-                .ok_or(TraitRefLowerError::Ignored)?;
-            let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
-            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
-        } else {
-            self.ty(db)
-        };
-
-        // Preserve the existing "parse error / invalid type -> early return
-        // with no diags from this helper" behavior.
-        if matches!(ty.data(db), TyData::Invalid(InvalidCause::ParseError)) {
-            return Err(TraitRefLowerError::Ignored);
-        }
-        if ty.has_invalid(db) {
-            return Err(TraitRefLowerError::Ignored);
-        }
-
-        // No trait-ref in source: nothing to report here.
-        let Some(trait_ref) = self.trait_ref(db).to_opt() else {
-            return Err(TraitRefLowerError::Ignored);
-        };
+        let (ty, trait_ref, assumptions) = self.trait_ref_subject(db, defer_const_bodies)?;
 
         let trait_inst = if defer_const_bodies {
             lower_trait_ref_deferred(db, ty, trait_ref, self.scope(), assumptions, None)?
@@ -4799,6 +5481,44 @@ impl<'db> ImplTrait<'db> {
         }
 
         Ok(trait_inst)
+    }
+
+    pub(crate) fn trait_ref_subject(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        defer_const_bodies: bool,
+    ) -> Result<(TyId<'db>, TraitRefId<'db>, PredicateListId<'db>), TraitRefLowerError<'db>> {
+        let assumptions = if defer_const_bodies {
+            collect_candidate_constraints(db, self.into()).instantiate_identity()
+        } else {
+            constraints_for(db, self.into())
+        };
+        let ty = if defer_const_bodies {
+            let hir_ty = self
+                .type_ref(db)
+                .to_opt()
+                .ok_or(TraitRefLowerError::Ignored)?;
+            let ty = lower_hir_ty_deferred(db, hir_ty, self.scope(), assumptions);
+            normalize_impl_self_ty(db, ty, self.scope(), assumptions)
+        } else {
+            self.ty(db)
+        };
+
+        // Preserve the existing "parse error / invalid type -> early return
+        // with no diags from this helper" behavior.
+        if matches!(ty.data(db), TyData::Invalid(InvalidCause::ParseError)) {
+            return Err(TraitRefLowerError::Ignored);
+        }
+        if ty.has_invalid(db) {
+            return Err(TraitRefLowerError::Ignored);
+        }
+
+        // No trait-ref in source: nothing to report here.
+        let Some(trait_ref) = self.trait_ref(db).to_opt() else {
+            return Err(TraitRefLowerError::Ignored);
+        };
+
+        Ok((ty, trait_ref, assumptions))
     }
 
     fn trait_impl_admissibility(
@@ -6511,4 +7231,13 @@ impl<'db> TyId<'db> {
             AdtRef::Enum(_) => None, // Enums don't have direct field access
         }
     }
+}
+
+/// The type that a type alias is written as, for syntax-only lookups
+/// (`candidates::raw_self_key`).
+pub(crate) fn type_alias_written_target<'db>(
+    db: &'db dyn HirAnalysisDb,
+    alias: TypeAlias<'db>,
+) -> Option<crate::core::hir_def::TypeId<'db>> {
+    alias.type_ref(db).to_opt()
 }

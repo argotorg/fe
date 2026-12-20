@@ -1,0 +1,5 @@
+// A test runs with the root provider of the target, `std::evm::Evm`, which
+// `u`'s unsafe impl makes a `Chan`. Nothing calls the test, so the entry
+// itself relies on the impl. Expected: refused at the entry.
+#[test]
+fn entry() uses (c: u::Chan) { assert!(true) }

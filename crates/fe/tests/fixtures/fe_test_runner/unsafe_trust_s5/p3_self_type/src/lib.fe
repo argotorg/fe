@@ -1,0 +1,2 @@
+pub const X: usize = st::len<st::S>()
+pub fn f() -> usize { X }

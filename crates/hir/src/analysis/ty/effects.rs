@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::hir_def::ModeMarker;
 use common::indexmap::IndexMap;
 
@@ -277,6 +278,7 @@ pub(crate) fn normalize_effect_identity_ty<'db>(
         ty,
         ConstCanonEnv::new(scope, assumptions, assoc_evidence),
         ConstCanonMode::Identity,
+        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
     )
 }
 
@@ -292,5 +294,6 @@ pub(crate) fn normalize_effect_identity_trait<'db>(
         trait_key,
         ConstCanonEnv::new(scope, assumptions, assoc_evidence),
         ConstCanonMode::Identity,
+        &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
     )
 }

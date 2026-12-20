@@ -64,3 +64,30 @@ impl<'db, T> Spanned<'db, T> {
         Self { data, span }
     }
 }
+
+/// Whether the trust completeness check is on (`FE_TRUST_ORACLE`).
+pub fn trust_oracle_enabled() -> bool {
+    semantic::ctfe::oracle::enabled()
+}
+
+/// Switches the completeness check's recording. Passing `true` starts a fresh
+/// per-ingot oracle scope, clearing records from any earlier workspace member;
+/// passing `false` keeps dependency diagnostics out of the recorded set.
+pub fn set_trust_oracle_recording(on: bool) {
+    semantic::ctfe::oracle::set_recording(on);
+}
+
+/// Runs `f` with trust-oracle recording paused, restoring the previous
+/// recording state afterwards without clearing the current root's records.
+pub fn without_trust_oracle_recording<T>(f: impl FnOnce() -> T) -> T {
+    semantic::ctfe::oracle::without_recording(f)
+}
+
+/// Compares recorded oracle evidence against denials collected across all
+/// checked modules of `top_mod`'s package.
+pub fn report_trust_oracle_unjudged<'db>(
+    db: &'db dyn HirAnalysisDb,
+    top_mod: crate::hir_def::TopLevelMod<'db>,
+) {
+    semantic::access::report_trust_oracle_unjudged(db, top_mod);
+}

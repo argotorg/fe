@@ -25,6 +25,8 @@ use super::{
     callable::EffectProviderSpecialization, const_requirements::PathRequirements,
     stmt::ForLoopPlan, written_type_bounds,
 };
+use crate::analysis::name_resolution::method_selection::{MethodLookup, TraitFilter};
+use crate::analysis::semantic::{PackageEvidence, SemOrigin};
 use crate::analysis::ty::pattern_ir::{
     PatternAnalysisStatus, PatternStore, ValidatedPat, ValidatedPatId,
 };
@@ -259,6 +261,24 @@ pub(crate) struct TyCheckEnv<'db> {
     /// expression or pattern whose path it is. They are checked once
     /// inference has found the arguments it supplies.
     path_bounds: Vec<(DynLazySpan<'db>, TraitInstId<'db>)>,
+    pub(super) method_lookups: Vec<MethodLookup<'db>>,
+    /// Alias bounds and written associated-type projections recorded while
+    /// resolving the body's paths, retained on `TypedBody` for unsafe-impl
+    /// reliance checking.
+    path_trust_goals: Vec<TraitInstId<'db>>,
+    path_trust_projections: Vec<crate::analysis::ty::const_ty::AssocProjection<'db>>,
+    path_projection_goals: Vec<crate::analysis::ty::const_ty::ProjectionGoal<'db>>,
+    const_lookups: Vec<super::ConstLookup<'db>>,
+
+    /// The constants written in types in the body's paths (array lengths and
+    /// constant arguments, as constant types), whose evaluation runs the code
+    /// they name.
+    path_consts: Vec<super::const_requirements::WrittenConst<'db>>,
+
+    /// The unsafe code that compile-time evaluations made while typing the
+    /// body used, each with the place that asked for the value, retained on
+    /// `TypedBody` for the unsafe trust check.
+    ctfe_evidence: std::cell::RefCell<Vec<(SemOrigin<'db>, PackageEvidence<'db>)>>,
 }
 
 /// A closure expression's parameters and captured bindings, in the order of
@@ -299,6 +319,48 @@ pub(super) struct ClosureExpectation<'db> {
 }
 
 impl<'db> TyCheckEnv<'db> {
+    pub(super) fn record_method_lookup(
+        &mut self,
+        receiver: TyId<'db>,
+        name: IdentId<'db>,
+        filter: TraitFilter<'db>,
+    ) {
+        if let Some(lookup) = MethodLookup::new(self.db, receiver, name, filter) {
+            self.method_lookups.push(lookup);
+        }
+    }
+
+    /// Records a trait goal that reliance proves, from a type the body writes
+    /// or a default it applies.
+    pub(super) fn record_path_goal(
+        &mut self,
+        goal: TraitInstId<'db>,
+        name: Option<crate::analysis::ty::const_ty::ProjectionName<'db>>,
+    ) {
+        self.path_projection_goals.push((goal, name));
+    }
+
+    /// Records a constant written in a type in the body, unevaluated.
+    pub(super) fn record_path_const(
+        &mut self,
+        record: crate::analysis::ty::const_ty::RecordedConst<'db>,
+    ) {
+        self.path_consts
+            .push(super::const_requirements::WrittenConst::from_record(record));
+    }
+
+    /// Records that evaluating a constant for the code at `origin` used the
+    /// unsafe code in `evidence`.
+    pub(super) fn record_ctfe_evidence(
+        &self,
+        origin: SemOrigin<'db>,
+        evidence: PackageEvidence<'db>,
+    ) {
+        if !evidence.is_empty() {
+            self.ctfe_evidence.borrow_mut().push((origin, evidence));
+        }
+    }
+
     pub(super) fn new(db: &'db dyn HirAnalysisDb, owner: BodyOwner<'db>) -> Result<Self, ()> {
         let Some(body) = owner.body(db) else {
             return Err(());
@@ -388,6 +450,13 @@ impl<'db> TyCheckEnv<'db> {
             path_applications: Vec::new(),
             path_formed_types: FxHashMap::default(),
             path_bounds: Vec::new(),
+            method_lookups: Vec::new(),
+            path_trust_goals: Vec::new(),
+            path_trust_projections: Vec::new(),
+            path_projection_goals: Vec::new(),
+            const_lookups: Vec::new(),
+            path_consts: Vec::new(),
+            ctfe_evidence: Default::default(),
             const_dependencies: Vec::new(),
         };
 
@@ -759,16 +828,65 @@ impl<'db> TyCheckEnv<'db> {
         let PathRequirements {
             applications,
             bounds,
+            projections,
+            projection_goals,
+            alias_uses,
+            consts,
+            const_lookups,
             formed_types,
         } = requirements;
+        self.register_const_lookups(const_lookups);
         self.path_applications.extend(
             applications
                 .into_iter()
                 .map(|application| (site.clone(), application)),
         );
+        self.path_trust_goals.extend(bounds.iter().copied());
+        self.path_trust_projections.extend(projections);
+        for &(goal, name) in &projection_goals {
+            self.path_trust_goals.push(goal);
+            if let Some(proj) = name {
+                self.path_trust_projections
+                    .push(crate::analysis::ty::const_ty::AssocProjection {
+                        inst: goal,
+                        name: proj.name,
+                    });
+            }
+        }
+        self.path_projection_goals
+            .extend(bounds.iter().map(|&bound| (bound, None)));
+        self.path_projection_goals.extend(projection_goals);
+        self.path_consts.extend(
+            consts
+                .into_iter()
+                .map(super::const_requirements::WrittenConst::from_record),
+        );
+        for (alias, args) in alias_uses {
+            let expanded = super::const_requirements::alias_trust_goals(self.db, alias, &args);
+            self.path_trust_goals
+                .extend(expanded.bounds.iter().copied());
+            self.path_trust_projections.extend(expanded.projections);
+            self.path_projection_goals
+                .extend(expanded.bounds.into_iter().map(|bound| (bound, None)));
+            self.path_projection_goals
+                .extend(super::const_requirements::alias_projection_goals(
+                    self.db, alias, &args,
+                ));
+            self.path_consts
+                .extend(super::const_requirements::alias_consts(
+                    self.db, alias, &args,
+                ));
+        }
         self.path_bounds
             .extend(bounds.into_iter().map(|bound| (site.clone(), bound)));
         self.register_path_formed_types(site_node, formed_types);
+    }
+
+    pub(super) fn register_const_lookups(
+        &mut self,
+        lookups: impl IntoIterator<Item = super::ConstLookup<'db>>,
+    ) {
+        self.const_lookups.extend(lookups);
     }
 
     pub(super) fn register_path_formed_types(
@@ -1806,6 +1924,24 @@ impl<'db> TyCheckEnv<'db> {
         self.path_applications
             .iter_mut()
             .for_each(|(_, ty)| *ty = ty.fold_with(self.db, &mut prober));
+        for lookup in &mut self.method_lookups {
+            lookup.receiver = lookup.receiver.fold_with(self.db, &mut prober);
+        }
+        self.path_trust_goals
+            .iter_mut()
+            .for_each(|goal| *goal = goal.fold_with(self.db, &mut prober));
+        self.path_trust_projections
+            .iter_mut()
+            .for_each(|proj| *proj = proj.fold_with(self.db, &mut prober));
+        self.path_projection_goals
+            .iter_mut()
+            .for_each(|goal| goal.0 = goal.0.fold_with(self.db, &mut prober));
+        self.const_lookups
+            .iter_mut()
+            .for_each(|lookup| *lookup = lookup.fold_with(self.db, &mut prober));
+        self.path_consts.iter_mut().for_each(|written| {
+            written.fold_terms(self.db, &mut prober);
+        });
         let mut expr_place = SecondaryMap::new();
         let mut expr_places: PrimaryMap<super::ExprPlaceId, Place<'db>> = PrimaryMap::new();
         for expr in self.body.exprs(self.db).keys() {
@@ -1871,6 +2007,13 @@ impl<'db> TyCheckEnv<'db> {
             expr_place,
             expr_places,
             path_applications: self.path_applications,
+            method_lookups: self.method_lookups,
+            path_trust_goals: self.path_trust_goals,
+            path_trust_projections: self.path_trust_projections,
+            path_projection_goals: self.path_projection_goals,
+            const_lookups: self.const_lookups,
+            path_consts: self.path_consts,
+            ctfe_evidence: self.ctfe_evidence.into_inner(),
             const_dependencies: self.const_dependencies,
         }
         .into()

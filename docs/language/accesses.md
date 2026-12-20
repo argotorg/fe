@@ -476,8 +476,75 @@ implementations keep without checking it, and each implementation is an
 `core::ops::StateIndex` is one: the access checker trusts its `locate` to keep
 entries inside the collection's region. The methods of an `unsafe impl` are
 ordinary safe code, and calling them is safe. A dependency's `unsafe impl`
-counts as unsafe code where it is used, as its `unsafe` blocks do, so it needs
-`allow_unsafe = true`.
+counts as unsafe code where it is relied on: where code that runs is checked
+under a bound that the implementation proves, uses a concrete struct, enum,
+type alias, or written associated-type projection whose bound or projection
+the implementation proves, calls a method or reads a constant of it, or calls
+a default method of its trait for its type. Supertraits of every selected
+trait, bounds on the provider of an effect (including the effects that a row
+stands for and the written types inside relied-on associated effect rows),
+and bounds and written types of relied-on associated types (including trait
+defaults) count in the same way. Compile-time constant evaluation reached
+from a checked package is judged by the same trust rule, including associated
+constants, type-position and generic-default constants, `msg` selectors and
+`SolCompat` ABI type queries, contract `#[slot]` and ABI boundary constants,
+`LaneCodec::BITS`, and `where` constant predicates; unreached items and
+overridden generic defaults in dependencies are not judged by this check
+(pre-existing eager checking of dependency modules during dependency diagnostic
+collection is outside this rule). When a recursive type, associated-type
+projection, or candidate-comparison permission check hits its work limit for a
+root that does not cover all reachable unsafe packages, the check fails closed
+with an incomplete trust check diagnostic. So it needs `allow_unsafe = true`
+where it is relied on or evaluated, as its `unsafe` blocks do where they run.
+An `unsafe impl` or constant that nothing relies on or evaluates needs no trust.
+Code that can run when the program runs is judged by the calls written in
+it, whether or not anything calls it. Code that runs only at compile time, such
+as a constant's value, an array length or a generic default, is judged by what
+the compiler evaluates while it checks the package, at the place that evaluates
+it: an unused unsafe path does not cost a grant. That includes the closed
+parts of an expression that the compiler computes while it simplifies types,
+even when the expression around them waits on a generic parameter:
+`[u8; N + u::peek()]` runs `u::peek()` whenever the compiler simplifies that
+type, whether or not anything gives `N` a value, and the call is judged there.
+Inside such an expression the simplifier also computes a call in an arm that
+the conditional does not select (`N + sel(false)`, where `sel` calls unsafe code
+only for `true`), so that program is refused although the closed form
+`sel(false)` is not. It excludes declarations that the compiler never
+evaluates: an unused generic alias `type A<const N: usize> = [u8; N + u::peek()]`
+is accepted, because the compiler does not simplify its type where it is
+declared. So the verdict for such programs follows how eagerly the compiler
+simplifies types, and not only what a program means. A rule independent of
+that, judging every closed call written in a type-level expression where it is
+written, is a possible later language decision. One present deviation is a known
+over-refusal: what an entered function or constant writes counts even in a
+branch that evaluation does not take. That is the `unsafe impl`s behind a
+bounded type or a projection written there, and the declarations of the
+implementation that a read of a trait constant selects (a `const fn` whose
+untaken branch builds a `Boxed<T>` for a `T` that needs an `unsafe impl` of an
+ungranted package, or reads a trait constant of an implementation whose trait
+bounds an associated type by a constant that runs unsafe code of an ungranted
+package, is refused, though evaluation never ran it). A constant that does not
+depend on generic parameters is evaluated when its declaration is checked, and
+is judged there even if nothing reads it. A constant that depends on generic
+parameters (an associated constant that reads a parameter of its impl or trait,
+a trait default that reads `Self`, an array length in a generic function, a
+generic alias or default) is judged for the closed parts that its declaration's
+check computes, even if nothing reads it: `u::peek() + N` runs the call before
+it waits on `N` and is judged at the declaration, and `N + u::peek()` waits on
+`N` first and runs nothing there. It is also evaluated at each use that gives
+the parameters values, and is judged there for the rest. One that nothing uses
+and whose declaration computes nothing unsafe is not judged, even if its body
+calls unsafe code for every value of the parameter. A constant of another
+package is judged at each use in the checked package. Only the embedded `core`
+and `std` are trusted without `allow_unsafe = true`,
+and a checked workspace member trusts same-workspace dependencies and
+dependencies reachable through `allow_unsafe = true` from itself, not an
+unrelated sibling's `allow_unsafe = true`. Only the embedded `core` and `std`
+and a checked workspace's unique registered `core` or `std` member may call
+non-`const` foreign functions without `unsafe` (`extern { const fn }`
+declarations are not currently treated as unsafe to call); a package that names
+itself `core` or `std` in its manifest is judged like any other dependency,
+unless registered as above.
 
 ```fe
 unsafe impl<K: StorageKey + Copy, V> StateIndex for StorageMap<K, V> {

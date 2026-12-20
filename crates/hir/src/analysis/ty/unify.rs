@@ -1,6 +1,7 @@
 //! This module contains the unification table for type inference and trait
 //! satisfiability checking.
 
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use std::marker::PhantomData;
 
 use either::Either;
@@ -67,16 +68,25 @@ where
 {
     pub db: &'db dyn HirAnalysisDb,
     table: ena::unify::UnificationTable<U>,
+    /// Where the evidence of the evaluations that unification makes goes. A
+    /// probe's copy of the table shares it: what a probe computed ran.
+    evidence: std::rc::Rc<std::cell::RefCell<EvidenceSink<'db>>>,
 }
 
 impl<'db, U> UnificationTableBase<'db, U>
 where
     U: UnificationStore<'db>,
 {
+    /// A table whose evidence goes to no judgment: the proof search of the
+    /// trait solver and the other users of unification that return no result
+    /// that could carry it.
     pub fn new(db: &'db dyn HirAnalysisDb) -> Self {
         Self {
             db,
             table: ena::unify::UnificationTable::new(),
+            evidence: std::rc::Rc::new(std::cell::RefCell::new(EvidenceSink::escape(
+                Escape::InsideSolver,
+            ))),
         }
     }
 
@@ -219,24 +229,8 @@ where
             | (_, TyData::Never) => Ok(()),
 
             (TyData::ConstTy(const_ty1), TyData::ConstTy(const_ty2)) => {
-                let const_ty1 = match normalize_const_tys_for_comparison(
-                    self.db,
-                    TyId::const_ty(self.db, *const_ty1),
-                )
-                .data(self.db)
-                {
-                    TyData::ConstTy(const_ty) => *const_ty,
-                    _ => *const_ty1,
-                };
-                let const_ty2 = match normalize_const_tys_for_comparison(
-                    self.db,
-                    TyId::const_ty(self.db, *const_ty2),
-                )
-                .data(self.db)
-                {
-                    TyData::ConstTy(const_ty) => *const_ty,
-                    _ => *const_ty2,
-                };
+                let const_ty1 = self.normalized_const(*const_ty1);
+                let const_ty2 = self.normalized_const(*const_ty2);
                 self.unify_ty(const_ty1.ty(self.db), const_ty2.ty(self.db))?;
 
                 match (const_ty1.data(self.db), const_ty2.data(self.db)) {
@@ -697,6 +691,22 @@ where
         }
     }
 
+    /// `const_ty` evaluated as far as comparison needs, with the evidence of
+    /// what that computed handed to the table's sink.
+    fn normalized_const(&self, const_ty: ConstTyId<'db>) -> ConstTyId<'db> {
+        let mut sink = self.evidence.borrow_mut();
+        match normalize_const_tys_for_comparison(
+            self.db,
+            TyId::const_ty(self.db, const_ty),
+            &mut sink,
+        )
+        .data(self.db)
+        {
+            TyData::ConstTy(normalized) => *normalized,
+            _ => const_ty,
+        }
+    }
+
     /// Whether a string literal of `min_len` bytes fits the length `len`. Any
     /// length holds an empty literal; otherwise the length must be an integer
     /// of at least `min_len`, as a symbolic one, such as a generic `M` or
@@ -706,12 +716,7 @@ where
             return true;
         }
         // Compare the length as const unification does: evaluated if it can be.
-        let len = match normalize_const_tys_for_comparison(self.db, TyId::const_ty(self.db, len))
-            .data(self.db)
-        {
-            TyData::ConstTy(len) => *len,
-            _ => len,
-        };
+        let len = self.normalized_const(len);
         len.integer_value(self.db)
             .is_some_and(|n| n >= BigInt::from(min_len))
     }

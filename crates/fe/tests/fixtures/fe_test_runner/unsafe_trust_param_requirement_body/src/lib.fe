@@ -1,0 +1,5 @@
+// The parameter writes `Provider<7>` and the body writes it again. Expected:
+// one denial at the parameter and one at the use in the body.
+fn accepts(_ value: p::Provider<7>) {
+    let _other: p::Provider<7> = p::Provider {}
+}

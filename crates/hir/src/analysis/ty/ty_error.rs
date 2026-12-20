@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::{
     hir_def::{
         AssocTypeGenericArg, GenericArg, GenericArgListId, IdentId, ItemKind, Partial, PathId,
@@ -1559,6 +1560,7 @@ pub(crate) fn demanded_ground_const_cause<'db>(
     struct GroundConstDemand<'db> {
         db: &'db dyn HirAnalysisDb,
         cause: Option<InvalidCause<'db>>,
+        sink: EvidenceSink<'db>,
     }
     impl<'db> TyVisitor<'db> for GroundConstDemand<'db> {
         fn db(&self) -> &'db dyn HirAnalysisDb {
@@ -1575,15 +1577,19 @@ pub(crate) fn demanded_ground_const_cause<'db>(
                 )
                 && ty_is_fully_ground(self.db, ty)
             {
-                self.cause =
-                    first_invalid_ty_cause(self.db, const_ty.evaluate(self.db, None).ty(self.db));
+                let evaluated = const_ty.evaluate_into(self.db, &mut self.sink, None);
+                self.cause = first_invalid_ty_cause(self.db, evaluated.ty(self.db));
                 return;
             }
             walk_ty(self, ty);
         }
     }
 
-    let mut visitor = GroundConstDemand { db, cause: None };
+    let mut visitor = GroundConstDemand {
+        db,
+        cause: None,
+        sink: EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+    };
     visitor.visit_ty(ty);
     visitor.cause
 }

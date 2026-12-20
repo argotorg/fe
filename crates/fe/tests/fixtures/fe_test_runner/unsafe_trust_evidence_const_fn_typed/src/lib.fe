@@ -1,0 +1,5 @@
+pub const fn inner() -> usize {
+    let _a: [u8; l::NAMED] = [0; 7]
+    7
+}
+pub const R: usize = inner()

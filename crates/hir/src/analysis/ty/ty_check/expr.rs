@@ -101,16 +101,17 @@ use crate::analysis::{
         diagnostics::PathResDiag,
         is_scope_visible_from,
         method_selection::{
-            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitMethodCand,
-            select_callable_value_method, select_method_candidate, select_trait_method_candidates,
+            AmbiguousTraitMethods, MethodCandidate, MethodSelectionError, TraitFilter,
+            TraitMethodCand, select_callable_value_method, select_method_candidate,
+            select_trait_method_candidates,
         },
         resolve_name_res_with_minter, resolve_query,
     },
     place::resolve_place_field,
     semantic::{
-        BinaryOp, CtfeConfig, EvalOutcome, Overflow, SemConstScalar, SemConstValue, SemOrigin,
-        UnaryOp, eval_const_ref, force_const_term_value, instance::resolve_semantic_const_ref,
-        int_const,
+        BinaryOp, CtfeConfig, EvalOutcome, EvidenceSink, Overflow, SemConstScalar, SemConstValue,
+        SemOrigin, UnaryOp, eval_const_ref, force_const_term_value,
+        instance::resolve_semantic_const_ref, int_const,
     },
     ty::{
         const_ty::{ConstTyId, const_ty_from_sem_const, try_eval_const_int_expr},
@@ -1322,6 +1323,13 @@ impl<'db> TyChecker<'db> {
             GoalSatisfiability::UnSat(_) | GoalSatisfiability::ContainsInvalid
         );
         self.rollback_state(snapshot);
+        // Probing `Wrapping*` compares candidate impls even when the probe
+        // fails and falls back to the checked operator trait.
+        self.env.record_method_lookup(
+            ty,
+            mode_op.trait_method(self.db),
+            TraitFilter::Trait(trait_def),
+        );
         if implemented {
             mode_op
         } else {
@@ -2024,18 +2032,35 @@ impl<'db> TyChecker<'db> {
         if let Some(const_ref) = self.env.expr_const_ref(expr)
             && let Some(const_ref) =
                 resolve_semantic_const_ref(self.db, const_ref, expected, SemOrigin::Expr(expr))
-            && let EvalOutcome::Ready(value) = eval_const_ref(self.db, const_ref)
-            && let SemConstValue::Scalar {
-                value: SemConstScalar::Int { value },
-                ..
-            } = value.value(self.db)
         {
-            let (sign, bytes) = value.to_bytes_be();
-            if sign != Sign::Minus {
-                return Some(IntegerId::new(self.db, BigUint::from_bytes_be(&bytes)));
+            let evaluated = eval_const_ref(self.db, const_ref);
+            // What the evaluation ran counts whatever it ends in.
+            self.env
+                .record_ctfe_evidence(SemOrigin::Expr(expr), evaluated.evidence);
+            if let EvalOutcome::Ready(value) = evaluated.outcome
+                && let SemConstValue::Scalar {
+                    value: SemConstScalar::Int { value },
+                    ..
+                } = value.value(self.db)
+            {
+                let (sign, bytes) = value.to_bytes_be();
+                if sign != Sign::Minus {
+                    return Some(IntegerId::new(self.db, BigUint::from_bytes_be(&bytes)));
+                }
             }
         }
-        let value = try_eval_const_int_expr(self.db, self.body(), expr, expected)?;
+        let mut evidence = EvidenceSink::for_query();
+        let value = try_eval_const_int_expr(
+            self.db,
+            self.env.owner(),
+            self.body(),
+            expr,
+            expected,
+            &mut evidence,
+        );
+        self.env
+            .record_ctfe_evidence(SemOrigin::Expr(expr), evidence.finish(self.db));
+        let value = value?;
         let (sign, bytes) = value.to_bytes_be();
         (sign != Sign::Minus).then(|| IntegerId::new(self.db, BigUint::from_bytes_be(&bytes)))
     }
@@ -2256,6 +2281,10 @@ impl<'db> TyChecker<'db> {
             &canonical,
             self.env.scope(),
             self.env.assumptions(),
+            |name| {
+                self.env
+                    .record_method_lookup(callee_ty, name, TraitFilter::CallableTraits)
+            },
         ) {
             Ok(candidate) => candidate,
             Err(MethodSelectionError::AmbiguousTraitMethod(ambiguous)) => {
@@ -2326,7 +2355,7 @@ impl<'db> TyChecker<'db> {
 
     /// Whether a value of type `ty` has a field `name` that holds a callable
     /// value: a function, or a value a call `f(..)` calls.
-    fn is_callable_field(&self, ty: TyId<'db>, name: IdentId<'db>) -> bool {
+    fn is_callable_field(&mut self, ty: TyId<'db>, name: IdentId<'db>) -> bool {
         let Some(field_ty) = RecordLike::from_ty(ty).record_field_ty(self.db, name) else {
             return false;
         };
@@ -2340,6 +2369,11 @@ impl<'db> TyChecker<'db> {
                     &Canonicalized::new(self.db, field_ty),
                     self.env.scope(),
                     self.env.assumptions(),
+                    |name| self.env.record_method_lookup(
+                        field_ty,
+                        name,
+                        TraitFilter::CallableTraits
+                    ),
                 ),
                 Err(MethodSelectionError::NotFound | MethodSelectionError::ReceiverTypeMustBeKnown)
             )
@@ -2409,6 +2443,12 @@ impl<'db> TyChecker<'db> {
     /// can take: see `string_receiver_choice`.
     fn string_side(&mut self, ty: Option<TyId<'db>>, method_name: IdentId<'db>) -> StringSide<'db> {
         let db = self.db;
+        // Record the probed representation (`String` constructor or `DynString`)
+        // before rolling back so candidate impls on the losing side are charged.
+        let probed_ty =
+            ty.unwrap_or_else(|| TyId::new(db, TyData::TyBase(TyBase::Prim(PrimTy::String))));
+        self.env
+            .record_method_lookup(probed_ty, method_name, TraitFilter::Any);
         let snapshot = self.snapshot_state();
         let ty = ty.unwrap_or_else(|| self.fresh_inline_string_ty());
         let canonical = Canonicalized::new(db, ty);
@@ -4091,7 +4131,7 @@ impl<'db> TyChecker<'db> {
                 {
                     let canonical_goal = Canonicalized::new(self.db, trait_goal);
                     let solved = canonical_goal.extract_solution(&mut table, solution);
-                    let solved_inst = complete_impl_trait(self.db, solved.implementor)
+                    let solved_inst = complete_impl_trait(self.db, solved.implementor.id())
                         .trait_inst(self.db)
                         .fold_with(self.db, &mut table);
                     let instantiated = reify_unresolved_pattern_slots(
@@ -4258,6 +4298,8 @@ impl<'db> TyChecker<'db> {
         // method only one type has makes the literal that type; a method both
         // have as inherent methods is typed by the signature they share. The
         // context decides the type, else the default.
+        self.env
+            .record_method_lookup(receiver_prop.ty, method_name, TraitFilter::Any);
         let mut selected_receiver_ty = receiver_prop.ty;
         let mut literal_trait = None;
         let mut args_typed = false;
@@ -4837,6 +4879,11 @@ impl<'db> TyChecker<'db> {
                     ExprProp::new(ty, true)
                 }
                 PathRes::Method(receiver_ty, candidate) => {
+                    self.env.record_method_lookup(
+                        receiver_ty,
+                        candidate.name(self.db),
+                        TraitFilter::Any,
+                    );
                     let canonical_r_ty = Canonicalized::new(self.db, receiver_ty);
                     let (method_ty, trait_inst) = match candidate {
                         MethodCandidate::InherentMethod(cand) => (
@@ -5405,11 +5452,18 @@ impl<'db> TyChecker<'db> {
                 .applicable_ty(self.db)
                 .and_then(|applicable| applicable.const_ty);
 
-            let len_ty = ConstTyId::from_body(self.db, len_body, expected_len_ty, None);
-            let len_ty = TyId::const_ty(self.db, len_ty);
+            let len_const = ConstTyId::from_body(self.db, len_body, expected_len_ty, None);
+            let len_ty = TyId::const_ty(self.db, len_const);
             if self.records_const_dependencies() {
                 self.env.const_dependencies.push(len_ty);
             }
+            // Writing the length asks for its value, whatever the type makes of it.
+            self.env.record_path_const((
+                crate::analysis::ty::const_ty::RecordedTerm::Constant(len_ty),
+                expected_len_ty,
+                None,
+                Default::default(),
+            ));
             let array_ty = TyId::app(self.db, array, len_ty);
 
             if let Some(diag) = array_ty.emit_diag(self.db, len_body.span().into()) {
@@ -5421,7 +5475,7 @@ impl<'db> TyChecker<'db> {
                 && let (_, args) = array_ty.decompose_ty_app(self.db)
                 && let Some(len_ty) = args.get(1)
                 && let TyData::ConstTy(const_ty) = len_ty.data(self.db)
-                && !self.array_len_const_is_acceptable(*const_ty)
+                && !self.array_len_const_is_acceptable(expr, *const_ty)
             {
                 requires_known_const = true;
                 self.push_diag(BodyDiag::ConstValueMustBeKnown(len_body.span().into()));
@@ -5451,18 +5505,22 @@ impl<'db> TyChecker<'db> {
     /// unresolved parameter, selection or type when a concrete use forces it.
     /// Holes and inference variables are never supplied, so a length that
     /// mentions one cannot wait.
-    fn array_len_const_is_acceptable(&self, const_ty: ConstTyId<'db>) -> bool {
+    fn array_len_const_is_acceptable(&self, expr: ExprId, const_ty: ConstTyId<'db>) -> bool {
         let len = TyId::const_ty(self.db, const_ty);
-        !len.has_var(self.db)
-            && !matches!(
-                force_const_term_value(
-                    self.db,
-                    const_ty,
-                    CtfeConfig::default(),
-                    SemOrigin::Synthetic
-                ),
-                EvalOutcome::Failed(_)
-            )
+        if len.has_var(self.db) {
+            return false;
+        }
+        let forced = force_const_term_value(
+            self.db,
+            const_ty,
+            CtfeConfig::default(),
+            SemOrigin::Synthetic,
+        );
+        // What forcing ran counts whatever it ends in: a length that waits on a
+        // parameter has run the closed calls inside it.
+        self.env
+            .record_ctfe_evidence(SemOrigin::Expr(expr), forced.evidence);
+        !matches!(forced.outcome, EvalOutcome::Failed(_))
     }
 
     fn check_if(
@@ -5755,6 +5813,11 @@ impl<'db> TyChecker<'db> {
         };
 
         let method_assumptions = self.env.assumptions();
+        self.env.record_method_lookup(
+            lhs_ty,
+            op.trait_method(self.db),
+            TraitFilter::Trait(trait_def),
+        );
         let mut checked_rhs_ty = None;
 
         let (method, inst) = if let Some(rhs_expr) = rhs_expr {

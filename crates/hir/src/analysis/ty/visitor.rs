@@ -19,7 +19,7 @@ use super::{
 use crate::analysis::place::{Place, PlaceBase, PlaceProjection};
 use crate::analysis::{
     HirAnalysisDb,
-    semantic::{SemConstId, SemConstValue, SemanticInstanceKey, sem_const_ty},
+    semantic::{ConstComputationId, SemConstId, SemConstValue, SemanticInstanceKey, sem_const_ty},
 };
 use crate::hir_def::CallableDef;
 
@@ -83,6 +83,14 @@ pub trait TyVisitor<'db> {
     fn visit_const_ty(&mut self, const_ty: &ConstTyId<'db>) {
         walk_const_ty(self, const_ty)
     }
+
+    fn visit_sem_const(&mut self, value: SemConstId<'db>) {
+        walk_sem_const(self, value)
+    }
+
+    fn visit_const_computation(&mut self, computation: ConstComputationId<'db>) {
+        computation.walk(self)
+    }
 }
 
 pub fn walk_ty<'db, V>(visitor: &mut V, ty: TyId<'db>)
@@ -139,8 +147,8 @@ where
     match &const_ty.data(db) {
         ConstTyData::TyVar(var, _) => visitor.visit_var(var),
         ConstTyData::TyParam(param, ty) => visitor.visit_const_param(param, *ty),
-        ConstTyData::Value(value) => walk_sem_const(visitor, value.value()),
-        ConstTyData::Description(value) => walk_sem_const(visitor, *value),
+        ConstTyData::Value(value) => visitor.visit_sem_const(value.value()),
+        ConstTyData::Description(value) => visitor.visit_sem_const(*value),
         ConstTyData::Computation {
             description,
             source,
@@ -209,7 +217,7 @@ impl<'db> TyVisitable<'db> for ConstCaptureEnv<'db> {
     }
 }
 
-fn walk_sem_const<'db, V>(visitor: &mut V, value: SemConstId<'db>)
+pub(super) fn walk_sem_const<'db, V>(visitor: &mut V, value: SemConstId<'db>)
 where
     V: TyVisitor<'db> + ?Sized,
 {
@@ -219,13 +227,13 @@ where
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => {
             for child in elems.iter().copied() {
                 visitor.visit_ty(sem_const_ty(db, child));
-                walk_sem_const(visitor, child);
+                visitor.visit_sem_const(child);
             }
         }
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => {
             for child in fields.iter().copied() {
                 visitor.visit_ty(sem_const_ty(db, child));
-                walk_sem_const(visitor, child);
+                visitor.visit_sem_const(child);
             }
         }
         SemConstValue::Unit | SemConstValue::Scalar { .. } => {}

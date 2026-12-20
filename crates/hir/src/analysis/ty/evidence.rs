@@ -23,7 +23,6 @@ use super::{
         ImplementorId, ImplementorOrigin, ResolvedImplInstance, TraitInstId,
         resolve_trait_impl_instance,
     },
-    trait_lower::lower_impl_trait,
     trait_resolution::{
         PredicateListId, Selection, TraitSolveCx, answering_assumption,
         constraint::collect_candidate_constraints, normalize_trait_inst_preserving_validity,
@@ -35,7 +34,7 @@ use super::{
 };
 use crate::{
     analysis::{HirAnalysisDb, semantic::GenericSubst},
-    hir_def::{Body, CallableDef, Func, ItemKind, scope_graph::ScopeId},
+    hir_def::{Body, CallableDef, Func, GenericParamOwner, ItemKind, scope_graph::ScopeId},
 };
 
 #[salsa::interned]
@@ -441,7 +440,7 @@ pub(crate) fn impl_method_evidence<'db>(
     let Some(ItemKind::ImplTrait(impl_trait)) = body.scope().parent_item(db) else {
         return None;
     };
-    let implementor = lower_impl_trait(db, impl_trait)?;
+    let trait_inst = impl_trait.trait_inst_result(db).ok()?;
     let conditions = collect_candidate_constraints(db, impl_trait.into()).instantiate_identity();
     let nominal_mode = BodyOwner::func_at(db, nominal, mode).mode();
     let mode = BodyOwner::func_at(db, body, mode).mode();
@@ -449,7 +448,7 @@ pub(crate) fn impl_method_evidence<'db>(
         db,
         (CallableDef::Func(body), mode),
         (CallableDef::Func(nominal), nominal_mode),
-        implementor.trait_inst(db),
+        trait_inst,
     );
     let nominal_signature = substitute_complete(
         db,
@@ -630,7 +629,26 @@ pub(crate) fn instance_evidence<'db>(
     goals: PredicateListId<'db>,
     supplied: EvidenceList<'db>,
     solve_cx: TraitSolveCx<'db>,
+    owner: BodyOwner<'db>,
 ) -> EvidenceList<'db> {
+    // A constant in an implementation header helps *form* the predicates
+    // it is checked under. Proving the whole list here would evaluate this
+    // same constant again, or reach it through a sibling. Keep all premises
+    // available to inference and supply the slots the body actually reads.
+    let referenced = if let BodyOwner::AnonConstBody { body, .. } = owner
+        && let Some(item @ (ItemKind::Impl(_) | ItemKind::ImplTrait(_))) =
+            body.scope().parent_item(db)
+        && let Some(parent) = GenericParamOwner::from_item_opt(item)
+        && super::ty_check::is_candidate_header_body(db, parent, body)
+    {
+        Some(
+            super::ty_check::infer_body(db, owner)
+                .1
+                .referenced_assumptions(db),
+        )
+    } else {
+        None
+    };
     EvidenceList::of(
         db,
         goals
@@ -638,6 +656,12 @@ pub(crate) fn instance_evidence<'db>(
             .iter()
             .enumerate()
             .map(|(index, &goal)| {
+                if referenced
+                    .as_ref()
+                    .is_some_and(|slots| !slots.contains(&(index as u32)))
+                {
+                    return None;
+                }
                 let supplied = supplied.get(db, index);
                 if is_closed_goal(db, goal) && !supplied.is_some_and(|proof| proof.is_closed(db)) {
                     prove(db, solve_cx, goal)

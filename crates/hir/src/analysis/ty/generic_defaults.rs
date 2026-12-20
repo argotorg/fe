@@ -1,5 +1,6 @@
 //! Declaration-owned generic defaults and their application-site instantiation.
 
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use salsa::SalsaValue;
 
 use super::{
@@ -7,15 +8,15 @@ use super::{
     const_expr::ConstExpr,
     const_ty::{
         ConstBodyLowering, ConstCanonEnv, ConstCanonMode, ConstCaptureEnv, ConstTyData, ConstTyId,
-        LoweringContext, UnevaluatedConstPolicy, canonicalize_ty_for_mode,
+        LoweringContext, RecordedTerm, UnevaluatedConstPolicy, canonicalize_ty_for_mode,
     },
     diagnostics::{TyDiagCollection, TyLowerDiag},
     shape::Shape,
-    subst::ParameterSubst,
+    subst::{ParameterSubst, substitute_complete},
     trait_def::TraitInstId,
     trait_resolution::{PredicateListId, constraint::collect_candidate_constraints},
     ty_check::{
-        BodyOwner, ConstRef, ValuePathRef, check_generic_default_body_types,
+        BodyOwner, ConstRef, ValuePathRef, WrittenSource, check_generic_default_body_types,
         diags_allow_evaluation, infer_body,
     },
     ty_def::{
@@ -164,7 +165,7 @@ pub(crate) fn generic_default<'db>(
                 .param_by_original_idx(db, param_idx)
                 .ok_or_else(|| DefaultLowerError::new(db, InvalidCause::TypeLoweringCycle, None))?;
             reject_forward_dependency(db, set, param_idx, ty)?;
-            let ty = check_argument(db, ty, formal.kind(db), None, false)
+            let ty = check_argument(db, ty, formal.kind(db), None, false, None)
                 .map_err(|failure| DefaultLowerError::new(db, failure.into_cause(), None))?;
             Ok(Some(GenericDefault::Type {
                 ty: Binder::bind(owner, ty),
@@ -378,11 +379,12 @@ pub(crate) fn check_argument<'db>(
     kind: &Kind<'db>,
     expected: Option<TyId<'db>>,
     evaluate: bool,
+    sink: Option<&mut EvidenceSink<'db>>,
 ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
     if let Some(cause) = arg.invalid_cause(db) {
         return Err(ArgumentFailure::Forwarded(cause));
     }
-    let arg = arg.check_argument_const(db, expected, evaluate)?;
+    let arg = arg.check_argument_const_into(db, expected, evaluate, sink)?;
     let arg = tuple_as_shape(db, kind, arg);
     if !kind.does_match(arg.kind(db)) {
         return Err(ArgumentFailure::Local(InvalidCause::KindMismatch {
@@ -492,20 +494,68 @@ impl<'db> GenericParamTypeSet<'db> {
                 if !from_default && let Some(lowering_cx) = application.lowering_cx() {
                     lowering_cx.record_const_operand(db, arg, expected);
                 }
-                // Explicit eager const arguments must have the same identity
-                // here as after TyId::app; later defaults capture this prefix.
-                // Deferred metadata and omitted defaults stay unevaluated.
+                // A constant argument, or a default that the use instantiates, is
+                // evaluated where the use is, as the parameter's type says, so it
+                // is a written constant of the use. An overridden default is never
+                // instantiated, so never recorded.
                 let evaluate = application.evaluates()
                     || (!from_default && !arg.preserves_const_arg_metadata(db));
-                let arg = check_argument(db, arg, formal.kind(db), expected, evaluate).map_err(
-                    |failure| GenericArgError {
-                        index: source_param_idx,
-                        from_default,
-                        origin: failure.origin(),
-                        cause: failure.into_cause(),
-                        diagnostic_owner: None,
-                    },
-                )?;
+                let mut recorded = None;
+                if let Some(lowering_cx) = application.lowering_cx()
+                    && matches!(arg.data(db), TyData::ConstTy(_))
+                {
+                    // A default that the use applies belongs to the declaration
+                    // that wrote it where that declaration evaluates it itself.
+                    let source = from_default
+                        .then(|| const_default_source(db, owner, index))
+                        .flatten();
+                    // An alias can erase an argument while a default's written
+                    // type is lowered. Keep the check's own evidence before
+                    // expanding the alias, even when no constant survives.
+                    if (from_default
+                        && matches!(owner, GenericParamOwner::Trait(_))
+                        && lowering_cx.captures_trait_defaults())
+                        || (evaluate && lowering_cx.captures_arguments())
+                    {
+                        recorded = Some((lowering_cx, source));
+                    } else {
+                        lowering_cx.record_const(arg, expected, source);
+                    }
+                }
+                // An omitted argument takes the default, which brings what the
+                // default writes: the bounds, projections and constants the
+                // lowered default no longer holds (an alias's bounds, a
+                // constant already evaluated). They hold of the use.
+                // Structural discovery has no consumer for the written
+                // requirements. Reading them would eagerly check a default
+                // before knowing whether the implementation is a candidate.
+                if from_default
+                    && let Some(lowering_cx) = application.lowering_cx()
+                    && (lowering_cx.captures_arguments() || lowering_cx.captures_trait_defaults())
+                {
+                    carry_default_requirements(db, owner, index, &subst, lowering_cx);
+                }
+                // Both resolutions of a trait reference can run defaults, first
+                // with formal Self and then with its actual subject. Preserve
+                // what each ran even if checking the argument fails.
+                let mut sink = recorded.map(|_| EvidenceSink::for_query());
+                let checked =
+                    check_argument(db, arg, formal.kind(db), expected, evaluate, sink.as_mut());
+                if let (Some((cx, source)), Some(sink)) = (recorded, sink) {
+                    cx.record_const_with_evidence((
+                        RecordedTerm::Constant(arg),
+                        expected,
+                        source,
+                        sink.finish(db),
+                    ));
+                }
+                let arg = checked.map_err(|failure| GenericArgError {
+                    index: source_param_idx,
+                    from_default,
+                    origin: failure.origin(),
+                    cause: failure.into_cause(),
+                    diagnostic_owner: None,
+                })?;
                 args.push(arg);
             }
             Ok(())
@@ -543,6 +593,65 @@ impl<'db> GenericParamTypeSet<'db> {
         completion?;
         Ok(args.split_off(offset))
     }
+}
+
+/// Records, for the use that applies the default of the type parameter
+/// `index` of `owner`, what that default's written type requires and
+/// evaluates, with the arguments before it (`subst`) in place of the
+/// owner's parameters. An explicit argument carries its own, from where it is
+/// written.
+fn carry_default_requirements<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
+    subst: &CompleteSubst<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) {
+    let (goals, consts) = super::ty_check::default_written_requirements(db, owner, index.0);
+    for (goal, name) in goals {
+        if let Ok(goal) = substitute_complete(db, goal, subst) {
+            lowering_cx.record_projection_goal(
+                goal,
+                name.map(|mut projection| {
+                    projection.source = Some((owner, index.0));
+                    projection
+                }),
+            );
+        }
+    }
+    for written in consts {
+        if let Some(written) = written.substituted(db, subst) {
+            lowering_cx.record_const_with_evidence((
+                written.term,
+                written.expected,
+                Some(WrittenSource::TypeDefault {
+                    owner,
+                    index: index.0,
+                }),
+                written.applied,
+            ));
+        }
+    }
+}
+
+/// The declaration of the constant default of the parameter `index` of `owner`,
+/// uninstantiated: what the declaration's own check evaluates.
+fn const_default_source<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
+) -> Option<WrittenSource<'db>> {
+    let default = generic_default(db, owner, index.0);
+    let Ok(Some(GenericDefault::Const { value, expected })) = default.as_ref() else {
+        return None;
+    };
+    let expected = expected.instantiate_identity();
+    Some(WrittenSource::Constant {
+        entry: None,
+        item: ItemKind::from(owner),
+        const_ty: TyId::const_ty(db, ConstTyId::from_body(db, *value, Some(expected), None)),
+        expected: Some(expected),
+    })
 }
 
 /// Instantiates `owner`'s default for `index` under `subst`, the substitution
@@ -585,7 +694,7 @@ fn default_arg<'db>(
     })?;
     Ok(default.map(|default| match default {
         GenericDefault::Type { ty, .. } => {
-            instantiate_type_default(db, owner, *ty, subst, application)
+            instantiate_type_default(db, owner, index, *ty, subst, application)
         }
         GenericDefault::Const { value, expected } => {
             instantiate_const_default(db, owner, index, *value, *expected, subst, application)
@@ -652,9 +761,26 @@ pub(crate) fn visit_trait_default_types<'db>(
     }
 }
 
+/// The same identity at a use and in the declaration's own parameter scope.
+pub(super) fn canonical_type_default<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+    ty: TyId<'db>,
+    sink: &mut EvidenceSink<'db>,
+) -> TyId<'db> {
+    canonicalize_ty_for_mode(
+        db,
+        ty,
+        ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None),
+        ConstCanonMode::Identity,
+        sink,
+    )
+}
+
 fn instantiate_type_default<'db>(
     db: &'db dyn HirAnalysisDb,
     owner: GenericParamOwner<'db>,
+    index: SourceParamIndex,
     template: Binder<'db, TyId<'db>>,
     subst: &CompleteSubst<'db>,
     application: DefaultApplication<'_, 'db>,
@@ -662,13 +788,30 @@ fn instantiate_type_default<'db>(
     let applied = template
         .instantiate_subst(db, subst)
         .unwrap_or_else(|error| panic!("invalid default template for {owner:?}: {error:?}"));
-    if matches!(application, DefaultApplication::Evaluate(_)) {
-        canonicalize_ty_for_mode(
-            db,
-            applied,
-            ConstCanonEnv::new(owner.scope(), PredicateListId::empty_list(db), None),
-            ConstCanonMode::Identity,
-        )
+    if let DefaultApplication::Evaluate(cx) = application {
+        let record = cx.captures_trait_defaults() || cx.captures_arguments();
+        let mut sink = if record {
+            EvidenceSink::for_query()
+        } else {
+            EvidenceSink::escape(Escape::SameKeyRecordedElsewhere)
+        };
+        let canonical = canonical_type_default(db, owner, applied, &mut sink);
+        if !record {
+            return canonical;
+        }
+        let evidence = sink.finish(db);
+        if !evidence.is_empty() {
+            cx.record_const_with_evidence((
+                RecordedTerm::AppliedType,
+                None,
+                Some(WrittenSource::TypeDefault {
+                    owner,
+                    index: index.0,
+                }),
+                evidence,
+            ));
+        }
+        canonical
     } else {
         applied
     }

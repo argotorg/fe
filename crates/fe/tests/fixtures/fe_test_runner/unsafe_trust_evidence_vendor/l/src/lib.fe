@@ -1,0 +1,9 @@
+pub unsafe const fn raw() -> usize { 7 }
+pub const fn through() -> usize { unsafe { raw() } }
+pub const NAMED: usize = through()
+pub struct Holder {}
+impl Holder { pub const VALUE: usize = through() }
+pub const SAFE: usize = 7
+pub const fn pick(_ b: bool) -> usize { if b { unsafe { raw() } } else { 9 } }
+pub const NOT_TAKEN: usize = pick(false)
+pub fn g<const N: usize>() -> usize where N < through() { N }

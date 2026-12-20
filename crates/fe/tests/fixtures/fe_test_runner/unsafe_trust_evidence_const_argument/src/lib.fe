@@ -1,0 +1,2 @@
+pub fn h<const N: usize>(_ x: [u8; N]) -> usize { N }
+pub fn f() -> usize { h<{ l::NAMED }>([0; 7]) }

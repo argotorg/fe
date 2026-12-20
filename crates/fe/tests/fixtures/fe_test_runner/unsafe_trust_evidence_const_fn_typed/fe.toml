@@ -1,0 +1,6 @@
+[ingot]
+name = "unsafe_trust_evidence_const_fn_typed"
+version = "0.1.0"
+
+[dependencies]
+l = { path = "../unsafe_trust_evidence_vendor/l" }

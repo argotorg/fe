@@ -1,0 +1,7 @@
+// The bound `Assoc = u::EvilE` names the type, so what the trait requires of
+// the associated type (`PodE`) is answered by `u`'s unsafe impl for `EvilE`
+// at once. Expected: refused at the call.
+fn peek_eq<S: t::SafeWithAssoc<Assoc = u::EvilE>>(_ s: S) -> u256 { 7 }
+
+#[test]
+fn associated_type_equality() { assert!(peek_eq(u::EvilAssocHolder {}) == 7) }

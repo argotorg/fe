@@ -1,3 +1,4 @@
+use common::ingot::Ingot;
 use salsa::SalsaValue;
 
 use super::ty_def::TyId;
@@ -11,6 +12,49 @@ use crate::{
     analysis::HirAnalysisDb,
     hir_def::{IdentId, Impl, scope_graph::ScopeId},
 };
+
+/// Candidate searches posed while resolving associated constant paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) enum ConstLookupKind<'db> {
+    Inherent,
+    Trait,
+    /// Patterns evaluate their selected constant while type checking and do
+    /// not retain a constant reference in the typed body.
+    TraitPattern(TraitInstId<'db>),
+}
+
+/// A lookup attempted while resolving a value path. A rejected lookup can
+/// still pose a requirement, so this is kept separately from its resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
+pub(crate) struct ConstLookup<'db> {
+    pub(crate) kind: ConstLookupKind<'db>,
+    pub(crate) receiver: TyId<'db>,
+    pub(crate) name: IdentId<'db>,
+    pub(crate) origin: Ingot<'db>,
+}
+
+impl<'db> TyVisitable<'db> for ConstLookup<'db> {
+    fn visit_with<V: TyVisitor<'db> + ?Sized>(&self, visitor: &mut V) {
+        self.receiver.visit_with(visitor);
+        if let ConstLookupKind::TraitPattern(goal) = self.kind {
+            goal.visit_with(visitor);
+        }
+    }
+}
+
+impl<'db> TyFoldable<'db> for ConstLookup<'db> {
+    fn super_fold_with<F: TyFolder<'db>>(
+        mut self,
+        db: &'db dyn HirAnalysisDb,
+        folder: &mut F,
+    ) -> Self {
+        self.receiver = self.receiver.fold_with(db, folder);
+        if let ConstLookupKind::TraitPattern(goal) = self.kind {
+            self.kind = ConstLookupKind::TraitPattern(goal.fold_with(db, folder));
+        }
+        self
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub struct AssocConstUse<'db> {

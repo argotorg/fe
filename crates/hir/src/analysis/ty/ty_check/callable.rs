@@ -283,8 +283,8 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
 ) -> Result<(), CallGenericArgUnifyError<'db>> {
     let db = tc.db;
     let lowering_cx = match phase {
-        CallGenericArgPhase::Probe => LoweringContext::new(),
-        CallGenericArgPhase::Check(_) => tc.operand_lowering_context(),
+        CallGenericArgPhase::Probe => LoweringContext::new().recording_resolutions(),
+        CallGenericArgPhase::Check(_) => tc.operand_lowering_context().recording_resolutions(),
     };
     let offset = callable.callable_def.offset_to_explicit_params_position(db);
     let explicit_arg_count = callable.generic_args.len() - offset;
@@ -344,6 +344,17 @@ pub(super) fn unify_explicit_call_generic_args<'db>(
         tc.env
             .const_dependencies
             .extend(lowering_cx.take_const_dependencies());
+    }
+    // Lowering explicit arguments and completing defaults can compare
+    // constant candidates and record written constants/goals even when
+    // completion fails; drain them before propagating the error.
+    tc.env
+        .register_const_lookups(lowering_cx.take_const_lookups());
+    for record in lowering_cx.recorded_consts() {
+        tc.env.record_path_const(record);
+    }
+    for (goal, name) in lowering_cx.recorded_projections() {
+        tc.env.record_path_goal(goal, name);
     }
     let completed_args = completed_args?;
     debug_assert_eq!(completed_args.len(), explicit_arg_count);
@@ -591,6 +602,31 @@ impl<'db> Callable<'db> {
             &subst,
             solve_cx,
         ));
+    }
+
+    /// The bounds the callee's body declares, instantiated for this call, as the
+    /// goals the call puts to the implementations that can answer them: the
+    /// requirement is the caller's, whether an assumption or an implementation
+    /// proves it. Each goal is paired with its original declaration bound.
+    pub(crate) fn declared_bound_goals(
+        &self,
+        db: &'db dyn HirAnalysisDb,
+    ) -> Vec<(TraitInstId<'db>, TraitInstId<'db>)> {
+        let CallableDef::Func(func) = self.callable_def else {
+            return Vec::new();
+        };
+        let mode = BodyOwner::func_at(db, func, self.mode).mode();
+        let Ok(subst) = CompleteSubst::for_owner(db, func.into(), self.generic_args.clone()) else {
+            return Vec::new();
+        };
+        func_declared_bounds(db, func, mode)
+            .list(db)
+            .iter()
+            .filter_map(|&bound| {
+                let goal = super::super::subst::substitute_complete(db, bound, &subst).ok()?;
+                Some((bound, goal))
+            })
+            .collect()
     }
 
     /// Proofs of the assumptions the callee's body is checked under, as the

@@ -1,0 +1,9 @@
+pub trait Bound<const N: usize> {}
+pub struct T {}
+impl Bound<1> for T {}
+pub struct W<X> { pub x: X }
+unsafe const fn raw() -> usize { 1 }
+pub const fn k<X: Tr>() -> usize { unsafe { raw() } }
+pub trait Tr { type A: Bound<{ k<W<Self>>() }> }
+impl<X> Tr for W<X> { type A = T }
+pub const fn start() -> usize { k<W<bool>>() }

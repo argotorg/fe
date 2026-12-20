@@ -1,0 +1,6 @@
+[ingot]
+name = "p3_self_type"
+version = "0.1.0"
+[dependencies]
+st = { path = "../st", allow_unsafe = true }
+u = { path = "../u" }

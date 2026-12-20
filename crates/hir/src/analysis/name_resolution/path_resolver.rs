@@ -11,7 +11,6 @@ use crate::{
 };
 use common::indexmap::{IndexMap, IndexSet};
 use either::Either;
-use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 use std::iter::successors;
 use thin_vec::ThinVec;
@@ -31,6 +30,7 @@ use crate::analysis::{
     name_resolution::QueryDirective,
     ty::{
         adt_def::AdtRef,
+        assoc_const::{ConstLookup, ConstLookupKind},
         binder::Binder,
         canonical::Canonicalized,
         const_ty::{ConstBodyLowering, LoweringContext},
@@ -46,11 +46,17 @@ use crate::analysis::{
         },
         trait_lower::{
             TraitRefLowerError, complete_candidate_impl_assoc_ty, complete_impl_assoc_ty,
-            lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty, lower_trait_ref,
-            lower_trait_ref_impl_with_minter, lower_trait_ref_with_minter,
+            lower_candidate_impl_assoc_ty, lower_checked_impl_assoc_ty,
+            lower_trait_ref_impl_with_minter, lower_trait_ref_with_defaults,
+            lower_trait_ref_with_minter,
         },
         trait_resolution::{
-            GoalSatisfiability, PredicateListId, TraitSolveCx, constraint::collect_constraints,
+            GoalSatisfiability, PredicateListId, TraitSolveCx,
+            candidates::{
+                InherentCandidate, InherentImplIndex, MemberName, admit_inherent,
+                inherent_overlap_target, raw_self_key, self_key_of_base, shape_admits,
+            },
+            constraint::collect_constraints,
             explicit_trait_ref_arg_count, is_goal_satisfiable,
         },
         ty_def::{
@@ -1872,7 +1878,17 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
             ));
         }
         let trait_inst_result = match lowering_cx.const_bodies() {
-            ConstBodyLowering::Eager => lower_trait_ref(db, ty, trait_, scope, assumptions, None),
+            ConstBodyLowering::Eager => {
+                let (result, defaults, projections) =
+                    lower_trait_ref_with_defaults(db, ty, trait_, scope, assumptions, None);
+                for &(goal, name) in projections {
+                    lowering_cx.record_projection_goal(goal, name);
+                }
+                for &record in defaults {
+                    lowering_cx.record_const_with_evidence(record);
+                }
+                result.clone()
+            }
             ConstBodyLowering::Deferred => {
                 lower_trait_ref_with_minter(db, ty, trait_, scope, assumptions, None, lowering_cx)
             }
@@ -2064,6 +2080,7 @@ fn resolve_type_member<'db>(
     if let TyData::QualifiedTy(trait_inst) = ty.data(db) {
         // Associated type projection
         if let Some(assoc_ty) = trait_inst.project_assoc_ty(db, ident) {
+            lowering_cx.record_projection(*trait_inst, ident);
             return apply_assoc(assoc_ty);
         }
 
@@ -2116,7 +2133,9 @@ fn resolve_type_member<'db>(
         // Inherent impl consts take precedence over trait impl consts.
         // Conflicting inherent impls are rejected at their definition,
         // so resolve to the first applicable impl here.
-        if let Some(impl_) = select_inherent_const_candidate(db, ty, ident, scope, assumptions) {
+        if let Some(impl_) =
+            select_inherent_const_candidate(db, ty, ident, scope, assumptions, lowering_cx)
+        {
             *decided_by_value = true;
             reject_generic_args(db, path)?;
             return Ok(PathRes::InherentConst(ty, impl_, ident));
@@ -2124,7 +2143,7 @@ fn resolve_type_member<'db>(
 
         // Probe impls across both the call-site scope and the receiver type's ingot so
         // `OtherIngotType::CONST` and `ExternalType::LOCAL_TRAIT_CONST` both resolve.
-        match select_assoc_const_candidate(db, ty, ident, scope, assumptions) {
+        match select_assoc_const_candidate(db, ty, ident, scope, assumptions, lowering_cx) {
             AssocConstSelection::Found(inst) => {
                 *decided_by_value = true;
                 reject_generic_args(db, path)?;
@@ -2182,7 +2201,7 @@ fn resolve_type_member<'db>(
                 ConstBodyLowering::Eager => impl_trait.trait_inst_result(db).ok()?,
                 ConstBodyLowering::Deferred => impl_trait.candidate_trait_inst_result(db).ok()?,
             };
-            if lowering_cx.impl_assoc_type() == Some(impl_trait) {
+            let assoc_ty = if lowering_cx.impl_assoc_type() == Some(impl_trait) {
                 match lowering_cx.const_bodies() {
                     ConstBodyLowering::Eager => lower_checked_impl_assoc_ty(db, impl_trait, ident),
                     ConstBodyLowering::Deferred => {
@@ -2192,13 +2211,16 @@ fn resolve_type_member<'db>(
                 .or_else(|| trait_inst.project_assoc_ty(db, ident))
             } else {
                 trait_inst.project_assoc_ty(db, ident)
-            }
+            };
+            assoc_ty.map(|assoc_ty| (assoc_ty, trait_inst))
         })
     } else {
         None
     };
 
-    if let Some(assoc_ty) = impl_self_assoc {
+    if let Some((assoc_ty, impl_trait_inst)) = impl_self_assoc {
+        // `Self::A` reads the implementation's own `A`.
+        lowering_cx.record_projection(impl_trait_inst, ident);
         return apply_assoc(assoc_ty);
     }
 
@@ -2343,6 +2365,7 @@ fn resolve_type_member<'db>(
         0 => unreachable!(),
         1 => {
             let (_, candidate) = dedup.into_iter().next().unwrap();
+            lowering_cx.record_projection(candidate.instance, ident);
             if let Some(assoc_trait_nameable) = assoc_trait_nameable {
                 *assoc_trait_nameable = candidate.nameable;
             }
@@ -2382,32 +2405,47 @@ enum FindAssociatedTypeError {
     InfiniteBoundRecursion,
 }
 
-/// Maps `(impl target base type, const name)` to the inherent impls of this
-/// ingot that define an associated const with that name, so const path
-/// resolution doesn't have to scan every impl.
-#[salsa::tracked]
-pub(crate) fn ingot_impl_const_map<'db>(
+/// The inherent impls of `ingot` that define an associated const, by const name,
+/// each with the syntax-only key of its written self type and its position: an
+/// index that lowers no type and evaluates no constant.
+#[salsa::tracked(returns(ref))]
+fn ingot_impl_const_index<'db>(
     db: &'db dyn HirAnalysisDb,
     ingot: common::ingot::Ingot<'db>,
-) -> FxHashMap<(TyBase<'db>, IdentId<'db>), Vec<Impl<'db>>> {
-    let mut map: FxHashMap<(TyBase<'db>, IdentId<'db>), Vec<Impl<'db>>> = FxHashMap::default();
+) -> InherentImplIndex<'db> {
+    let mut index = InherentImplIndex::default();
+    let mut order = 0usize;
     for &impl_ in ingot.all_impls(db) {
         if impl_.hir_consts(db).is_empty() {
             continue;
         }
-        let Some(impl_ty) = impl_.admissible_inherent_impl_ty(db) else {
-            continue;
-        };
-        let TyData::TyBase(base) = impl_ty.base_ty(db).data(db) else {
-            continue;
-        };
+        // An explicit method receiver never changes the owner of a constant.
+        let key = impl_
+            .candidate_target(db)
+            .and_then(|target| raw_self_key(db, target, impl_.scope()));
         for c in impl_.hir_consts(db) {
             if let Some(name) = c.name.to_opt() {
-                map.entry((*base, name)).or_default().push(impl_);
+                index.insert(name, key, order, impl_);
+                order += 1;
             }
         }
     }
-    map
+    index
+}
+
+/// The inherent impls of `ingot` whose target type has the head `base` and that
+/// define an associated const named `name`, in order, once for each such const.
+/// A missing key is retained until the deferred target can be compared.
+fn indexed_impls_with_const<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ingot: common::ingot::Ingot<'db>,
+    base: TyBase<'db>,
+    name: IdentId<'db>,
+) -> impl Iterator<Item = Impl<'db>> + 'db {
+    let lookup = self_key_of_base(db, &base);
+    ingot_impl_const_index(db, ingot)
+        .candidates(name, lookup)
+        .into_iter()
 }
 
 fn reject_generic_args<'db>(
@@ -2427,25 +2465,17 @@ fn reject_generic_args<'db>(
     Ok(())
 }
 
-/// Searches inherent `impl` blocks of the receiver type for an associated
-/// const named `name`. Returns the first impl whose self type unifies with the
-/// receiver and whose `where` constraints hold for it.
-///
-/// Two inherent impls that define the same const for the same type are a
-/// definition-site conflict (see [`earliest_conflicting_inherent_const_impl`]),
-/// exactly like conflicting inherent methods, so here we simply pick the first
-/// applicable impl; a conflicting program is already rejected at its
-/// definition.
-fn select_inherent_const_candidate<'db>(
+/// The shape-admitted inherent implementations that declare `name`, in const
+/// lookup order.
+pub(crate) fn inherent_const_candidates<'db>(
     db: &'db dyn HirAnalysisDb,
     receiver_ty: TyId<'db>,
     name: IdentId<'db>,
-    scope: ScopeId<'db>,
-    assumptions: PredicateListId<'db>,
-) -> Option<Impl<'db>> {
+    scope_ingot: common::ingot::Ingot<'db>,
+) -> Vec<(common::ingot::Ingot<'db>, Vec<InherentCandidate<'db>>)> {
     // Inherent impls can only be probed for concrete receiver types.
     let TyData::TyBase(receiver_base) = receiver_ty.base_ty(db).data(db) else {
-        return None;
+        return Vec::new();
     };
 
     // Search the call-site ingot, its resolved dependencies, and the receiver
@@ -2453,7 +2483,6 @@ fn select_inherent_const_candidate<'db>(
     // is `None` for `u256` etc., yet core/std may define `impl u256 { const X }`,
     // so a downstream `u256::X` must look into those dependency ingots. This
     // mirrors how the inherent-method table merges external ingots.
-    let scope_ingot = scope.ingot(db);
     // `IndexSet` dedupes while preserving the deliberate search order
     // (call-site ingot, then dependencies, then the receiver's own ingot).
     let mut search_ingots: IndexSet<common::ingot::Ingot<'db>> = IndexSet::default();
@@ -2467,14 +2496,38 @@ fn select_inherent_const_candidate<'db>(
 
     // Cheap name-indexed lookup first; the canonical receiver and solve
     // context are only built when there is at least one candidate.
-    let candidates: Vec<(common::ingot::Ingot<'db>, &Vec<Impl<'db>>)> = search_ingots
+    search_ingots
         .into_iter()
         .filter_map(|ingot| {
-            ingot_impl_const_map(db, ingot)
-                .get(&(*receiver_base, name))
-                .map(|impls| (ingot, impls))
+            let candidates: Vec<_> = indexed_impls_with_const(db, ingot, *receiver_base, name)
+                .filter_map(|impl_| admit_inherent(db, impl_, receiver_ty, MemberName::Const(name)))
+                .collect();
+            (!candidates.is_empty()).then_some((ingot, candidates))
         })
-        .collect();
+        .collect()
+}
+
+/// Selects the first candidate whose self type unifies and whose `where`
+/// constraints hold. Overlapping definitions are diagnosed at their declaration.
+fn select_inherent_const_candidate<'db>(
+    db: &'db dyn HirAnalysisDb,
+    receiver_ty: TyId<'db>,
+    name: IdentId<'db>,
+    scope: ScopeId<'db>,
+    assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
+) -> Option<Impl<'db>> {
+    let TyData::TyBase(receiver_base) = receiver_ty.base_ty(db).data(db) else {
+        return None;
+    };
+    let scope_ingot = scope.ingot(db);
+    lowering_cx.record_const_lookup(ConstLookup {
+        kind: ConstLookupKind::Inherent,
+        receiver: receiver_ty,
+        name,
+        origin: scope_ingot,
+    });
+    let candidates = inherent_const_candidates(db, receiver_ty, name, scope_ingot);
     if candidates.is_empty() {
         return None;
     }
@@ -2484,10 +2537,15 @@ fn select_inherent_const_candidate<'db>(
     for (ingot, impls) in candidates {
         let solve_cx =
             TraitSolveCx::new(db, ingot.root_mod(db).scope()).with_assumptions(assumptions);
-        for &impl_ in impls {
+        for candidate in impls {
+            let impl_ = candidate.impl_;
             let Some(impl_ty) = impl_.admissible_inherent_impl_ty(db) else {
                 continue;
             };
+            if !matches!(impl_ty.base_ty(db).data(db), TyData::TyBase(found) if found == receiver_base)
+            {
+                continue;
+            }
 
             let mut table = UnificationTable::new(db);
             let receiver = canonical_receiver.extract_identity(&mut table);
@@ -2554,23 +2612,23 @@ pub(crate) fn earliest_conflicting_inherent_const_impl<'db>(
     }
     search_ingots.insert(own_ingot);
 
-    // `ingot_impl_const_map` lists an impl once per matching const, so dedupe
+    // The index lists an impl once per matching const, so dedupe
     // while preserving the stable order used for anchoring.
     let mut ordered: IndexSet<Impl<'db>> = IndexSet::default();
     for ingot in search_ingots {
-        if let Some(cands) = ingot_impl_const_map(db, ingot).get(&(*base, name)) {
-            ordered.extend(cands.iter().copied());
-        }
+        ordered.extend(indexed_impls_with_const(db, ingot, *base, name));
     }
     let self_idx = ordered.get_index_of(&impl_)?;
 
     // Only report against an *earlier* impl so each conflicting pair yields a
     // single diagnostic, anchored at the first definition.
-    ordered
-        .iter()
-        .take(self_idx)
-        .copied()
-        .find(|&other| inherent_impl_self_types_unify(db, impl_, other))
+    ordered.iter().take(self_idx).copied().find(|&other| {
+        let Some(other_ty) = inherent_overlap_target(db, other, self_ty) else {
+            return false;
+        };
+        matches!(other_ty.base_ty(db).data(db), TyData::TyBase(found) if found == base)
+            && inherent_impl_self_types_unify(db, impl_, self_ty, other, other_ty)
+    })
 }
 
 /// Finds an inherent associated function that an inherent const named `name`
@@ -2600,7 +2658,13 @@ pub(crate) fn shadowed_inherent_fn_for_const<'db>(
         let Some(ItemKind::Impl(fn_impl)) = func.scope().parent_item(db) else {
             continue;
         };
-        if fn_impl == impl_ || inherent_impl_self_types_unify(db, impl_, fn_impl) {
+        if fn_impl == impl_
+            || fn_impl
+                .admissible_inherent_impl_ty(db)
+                .is_some_and(|fn_ty| {
+                    inherent_impl_self_types_unify(db, impl_, self_ty, fn_impl, fn_ty)
+                })
+        {
             return Some(cand.def.name_span());
         }
     }
@@ -2613,14 +2677,14 @@ pub(crate) fn shadowed_inherent_fn_for_const<'db>(
 fn inherent_impl_self_types_unify<'db>(
     db: &'db dyn HirAnalysisDb,
     a: Impl<'db>,
+    a_ty: TyId<'db>,
     b: Impl<'db>,
+    b_ty: TyId<'db>,
 ) -> bool {
-    let (Some(a_ty), Some(b_ty)) = (
-        a.admissible_inherent_impl_ty(db),
-        b.admissible_inherent_impl_ty(db),
-    ) else {
+    // Self types that cannot fit do not overlap, whatever constants they compute.
+    if !shape_admits(db, a_ty, b_ty, None) {
         return false;
-    };
+    }
     let mut table = UnificationTable::new(db);
     let instantiate = |table: &mut UnificationTable<'db>, impl_: Impl<'db>, ty: TyId<'db>| {
         let args = table.instantiate_with_fresh_vars(
@@ -2640,6 +2704,7 @@ fn select_assoc_const_candidate<'db>(
     name: IdentId<'db>,
     scope: ScopeId<'db>,
     assumptions: PredicateListId<'db>,
+    lowering_cx: &LoweringContext<'db>,
 ) -> AssocConstSelection<'db> {
     // Qualified type: `<A as T>::C` must resolve against the explicit trait instance.
     if let TyData::QualifiedTy(trait_inst) = receiver_ty.data(db) {
@@ -2668,6 +2733,9 @@ fn select_assoc_const_candidate<'db>(
         receiver.with_materialized(db, |cx| {
             let receiver = cx.query();
             for &pred in assumptions.list(db) {
+                if pred.def(db).const_(db, name).is_none() {
+                    continue;
+                }
                 let snapshot = cx.snapshot();
                 // A `*`-kinded receiver needs a fully applied bound `Self`; a
                 // container-kinded one is compared as the bound states it.
@@ -2680,7 +2748,6 @@ fn select_assoc_const_candidate<'db>(
                 let pred = cx.materialize(pred);
                 if cx.unify::<TyId<'db>>(receiver, self_ty).is_ok()
                     && let Some(pred) = cx.try_extract::<TraitInstId<'db>>(pred)
-                    && pred.def(db).const_(db, name).is_some()
                 {
                     // Constants inherited through super-trait bounds are
                     // covered by the elaborated assumption list.
@@ -2733,6 +2800,12 @@ fn select_assoc_const_candidate<'db>(
 
     let receiver = Canonicalized::new(db, receiver_ty);
     let scope_ingot = scope.ingot(db);
+    lowering_cx.record_const_lookup(ConstLookup {
+        kind: ConstLookupKind::Trait,
+        receiver: receiver_ty,
+        name,
+        origin: scope_ingot,
+    });
     let search_ingots = [
         Some(scope_ingot),
         receiver_ty.ingot(db).filter(|&ingot| ingot != scope_ingot),
@@ -2750,11 +2823,9 @@ fn select_assoc_const_candidate<'db>(
                 ingot,
                 receiver.canonical(),
                 assumptions,
+                Some(MemberName::Const(name)),
             ) {
                 let declared = candidate.trait_(db);
-                if declared.def(db).const_(db, name).is_none() {
-                    continue;
-                }
                 // Candidate discovery proves applicability but returns the impl's
                 // binder. Recover its arguments from this receiver before the
                 // selected trait instance leaves the inference context.
@@ -3022,6 +3093,7 @@ fn find_associated_type_in_mode<'db>(
                     ingot,
                     canonical_ty,
                     assumptions,
+                    None,
                     &report_blocked,
                 ) {
                     let impl_ = match const_bodies {
@@ -3288,14 +3360,16 @@ fn resolve_name_res_reporting<'db>(
                         let mut explicit_index = 0;
                         for (arg_idx, arg) in path.generic_args(db).data(db).iter().enumerate() {
                             let mut walk = WrittenPathWalk::new(true);
-                            if let Some((nth, result)) = trait_arg_path_error(
-                                db,
-                                arg,
-                                scope,
-                                assumptions,
-                                lowering_cx,
-                                &mut walk,
-                            ) {
+                            if let Some((nth, result)) = lowering_cx.explicit_trait_argument(|| {
+                                trait_arg_path_error(
+                                    db,
+                                    arg,
+                                    scope,
+                                    assumptions,
+                                    lowering_cx,
+                                    &mut walk,
+                                )
+                            }) {
                                 return Err(PathResError::new(
                                     PathResErrorKind::TraitGenericArgType {
                                         arg_idx,
@@ -3354,6 +3428,7 @@ fn resolve_name_res_reporting<'db>(
                 reject_generic_args(db, path)?;
                 let trait_inst = trait_self_predicate(db, t);
                 let assoc_ty_name = t.assoc_ty_by_index(db, idx as usize).name.unwrap();
+                lowering_cx.record_projection(trait_inst, assoc_ty_name);
                 PathRes::Ty(TyId::assoc_ty(db, trait_inst.trait_ref(db), assoc_ty_name))
             }
 

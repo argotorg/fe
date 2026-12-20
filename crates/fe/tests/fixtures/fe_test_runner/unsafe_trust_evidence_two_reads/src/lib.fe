@@ -1,0 +1,3 @@
+pub fn f() -> usize { l::NAMED + l::NAMED }
+pub const fn h() -> usize { l::NAMED + l::NAMED }
+pub const K: usize = h()

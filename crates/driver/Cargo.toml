@@ -26,5 +26,6 @@ petgraph.workspace = true
 glob.workspace = true
 
 [dev-dependencies]
+rustc-hash.workspace = true
 tempfile = "3.13"
 test-utils.workspace = true

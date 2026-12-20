@@ -1,5 +1,6 @@
 //! This module contains the type definitions for the Fe type system.
 
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::{
     hir_def::{
         Body, Enum, ExprId, GenericParamOwner, IdentId, ItemKind, ModeMarker, PathId, Struct,
@@ -71,7 +72,7 @@ impl<'db> ArgumentFailure<'db> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, SalsaValue)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SalsaValue)]
 pub(crate) enum ArgumentFailureOrigin {
     Application,
     Input,
@@ -1170,6 +1171,23 @@ impl<'db> TyId<'db> {
         }
     }
 
+    pub(crate) fn check_argument_const_into(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+        evaluate: bool,
+        sink: Option<&mut EvidenceSink<'db>>,
+    ) -> Result<Self, ArgumentFailure<'db>> {
+        if evaluate {
+            match sink {
+                Some(sink) => self.evaluate_const_arg_into(db, expected_ty, sink),
+                None => self.evaluate_const_arg(db, expected_ty),
+            }
+        } else {
+            self.check_const_metadata(db, expected_ty)
+        }
+    }
+
     /// Whether application must retain this const argument as deferred metadata.
     pub(crate) fn preserves_const_arg_metadata(self, db: &'db dyn HirAnalysisDb) -> bool {
         matches!(self.data(db), TyData::ConstTy(ct)
@@ -1330,7 +1348,17 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
     ) -> Result<TyId<'db>, InvalidCause<'db>> {
-        self.evaluate_const_arg(db, expected_ty)
+        let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
+        self.evaluate_const_ty_into(db, expected_ty, &mut sink)
+    }
+
+    pub(super) fn evaluate_const_ty_into(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+        sink: &mut EvidenceSink<'db>,
+    ) -> Result<TyId<'db>, InvalidCause<'db>> {
+        self.evaluate_const_arg_into(db, expected_ty, sink)
             .map_err(ArgumentFailure::into_cause)
     }
 
@@ -1339,13 +1367,27 @@ impl<'db> TyId<'db> {
         db: &'db dyn HirAnalysisDb,
         expected_ty: Option<TyId<'db>>,
     ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
+        let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
+        self.evaluate_const_arg_into(db, expected_ty, &mut sink)
+    }
+
+    fn evaluate_const_arg_into(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        expected_ty: Option<TyId<'db>>,
+        sink: &mut EvidenceSink<'db>,
+    ) -> Result<TyId<'db>, ArgumentFailure<'db>> {
         match (expected_ty, self.data(db)) {
             (Some(expected_const_ty), TyData::ConstTy(const_ty)) => {
                 if expected_const_ty.has_invalid(db) {
                     Err(ArgumentFailure::Unavailable(InvalidCause::Other))
                 } else {
-                    let (evaluated_const_ty, origin) =
-                        super::const_ty::evaluate_const_ty(db, *const_ty, Some(expected_const_ty));
+                    let (evaluated_const_ty, origin) = super::const_ty::evaluate_const_ty_into(
+                        db,
+                        *const_ty,
+                        Some(expected_const_ty),
+                        sink,
+                    );
                     let evaluated_const_ty_ty = evaluated_const_ty.ty(db);
                     if let Some(cause) = evaluated_const_ty_ty.invalid_cause(db) {
                         Err(origin.failure(cause))

@@ -1,3 +1,4 @@
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use thin_vec::ThinVec;
 
 use super::{
@@ -1077,13 +1078,15 @@ pub(crate) fn normalize_compare_assoc_consts<'db>(
         inst.assoc_type_bindings(db).is_empty() && inst.args(db) == trait_def.params(db)
     }
 
-    let ty = normalize_const_tys_for_comparison(db, ty);
+    let mut sink = EvidenceSink::escape(Escape::SameKeyRecordedElsewhere);
+    let ty = normalize_const_tys_for_comparison(db, ty, &mut sink);
 
     struct CompareAssocConstNormalizer<'db> {
         scope: crate::hir_def::scope_graph::ScopeId<'db>,
         assumptions: super::trait_resolution::PredicateListId<'db>,
         trait_inst: TraitInstId<'db>,
         rebase_same_trait_uses: bool,
+        sink: EvidenceSink<'db>,
     }
 
     impl<'db> CompareAssocConstNormalizer<'db> {
@@ -1111,7 +1114,7 @@ pub(crate) fn normalize_compare_assoc_consts<'db>(
         ) -> Option<TyId<'db>> {
             let assoc = self.canonicalize_assoc_use(db, assoc);
             let const_ty = const_ty_from_assoc_const_use(db, assoc)?;
-            let evaluated = const_ty.evaluate(db, Some(expected_ty));
+            let evaluated = const_ty.evaluate_into(db, &mut self.sink, Some(expected_ty));
             if matches!(
                 evaluated.ty(db).invalid_cause(db),
                 Some(InvalidCause::ConstEvalUnsupported { .. })
@@ -1150,7 +1153,7 @@ pub(crate) fn normalize_compare_assoc_consts<'db>(
             const_ty: ConstTyId<'db>,
             expected_ty: TyId<'db>,
         ) -> Option<TyId<'db>> {
-            let evaluated = const_ty.evaluate(db, Some(expected_ty));
+            let evaluated = const_ty.evaluate_into(db, &mut self.sink, Some(expected_ty));
             if evaluated == const_ty || evaluated.ty(db).invalid_cause(db).is_some() {
                 return None;
             }
@@ -1241,12 +1244,15 @@ pub(crate) fn normalize_compare_assoc_consts<'db>(
         assumptions,
         trait_inst,
         rebase_same_trait_uses,
+        // Signature consts compared here are judged by declaration checks.
+        sink: EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
     };
     let ty = canonicalize_ty_for_mode(
         db,
         ty.fold_with(db, &mut folder),
         ConstCanonEnv::new(scope, assumptions, None),
         ConstCanonMode::Identity,
+        &mut folder.sink,
     );
     ty.fold_with(db, &mut folder)
 }

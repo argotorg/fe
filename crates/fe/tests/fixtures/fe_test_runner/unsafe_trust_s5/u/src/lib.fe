@@ -1,0 +1,2 @@
+unsafe const fn raw() -> usize { 4 }
+pub const fn peek() -> usize { unsafe { raw() } }

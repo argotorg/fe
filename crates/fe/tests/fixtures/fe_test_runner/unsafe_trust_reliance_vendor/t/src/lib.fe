@@ -1,0 +1,47 @@
+use core::abi::{load_word, store_word}
+use core::ptr
+pub unsafe trait PodM { fn tag(self) -> u256 }
+pub unsafe trait PodE {}
+pub unsafe trait Checked {
+    fn a(self)
+    fn b(self) -> u256 { 1 }
+}
+pub unsafe trait HasK { const K: u256 = 7 }
+// A safe trait whose supertrait is unsafe.
+pub trait Wide: PodM {}
+fn raw() -> u256 {
+    let p = ptr::alloc_bytes(32)
+    unsafe {
+        store_word(ptr: p, value: 7)
+        load_word(p)
+    }
+}
+pub fn peek_m<T: PodM>(_ t: T) -> u256 { raw() }
+pub fn peek_w<T: Wide>(_ t: T) -> u256 { raw() }
+// A safe trait with a blanket implementation conditioned on an unsafe trait,
+// whose method is not an empty marker.
+pub trait Show2 { fn show2(self) -> u256 }
+impl<T: PodM> Show2 for T { fn show2(self) -> u256 { 7 } }
+pub fn show2_it<T: Show2>(_ t: T) -> u256 { t.show2() }
+pub unsafe trait HasK2 {
+    const K: u256 = 7
+    fn m(self)
+}
+pub fn read_k2<T: HasK2>() -> u256 { T::K }
+pub fn charge2() -> u256 uses (p: PodM) { raw() }
+pub fn peek_e<T: PodE>(_ t: T) -> u256 { raw() }
+pub const fn const_peek_e<T: PodE>() -> usize { 4 }
+// Reliance through what a bound says of an associated type.
+pub trait SafeWithAssoc { type Assoc: PodE }
+pub fn peek_assoc<S: SafeWithAssoc>(_ s: S) -> u256 { raw() }
+// Reliance through the effects that a row stands for.
+pub trait HasRow { uses Row }
+pub fn run_row<H: HasRow>() -> u256 uses H::Row { raw() }
+pub struct ConcreteRowHolder {}
+impl HasRow for ConcreteRowHolder { uses Row = (p: PodE) }
+pub trait Runner {
+    uses E
+    fn go(self) -> u256 uses E { raw() }
+}
+pub struct R {}
+impl Runner for R { uses E = (p: PodE) }

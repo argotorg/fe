@@ -1,0 +1,8 @@
+[ingot]
+name = "unsafe_trust_default_repeated_allowed"
+version = "0.1.0"
+
+[dependencies]
+t = { path = "../unsafe_trust_default_vendor/t", allow_unsafe = true }
+u_impl = { path = "../unsafe_trust_default_vendor/u_impl", allow_unsafe = true }
+mid = { path = "../unsafe_trust_default_vendor/mid", allow_unsafe = true }

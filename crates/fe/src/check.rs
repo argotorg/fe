@@ -126,9 +126,16 @@ pub fn check(
                 check_single_file(&mut db, &file_path, dump_mir, report_ctx.as_ref())
             }
         }
-        CliTarget::Directory(dir_path) => {
-            check_directory(&mut db, &dir_path, ingot, dump_mir, report_ctx.as_ref())
-        }
+        CliTarget::Directory(dir_path) => check_directory(
+            &mut db,
+            backend,
+            profile,
+            recovery_mode,
+            &dir_path,
+            ingot,
+            dump_mir,
+            report_ctx.as_ref(),
+        ),
     };
 
     if let Some((out, staging)) = report_root {
@@ -153,6 +160,9 @@ pub fn check(
 #[allow(clippy::too_many_arguments)]
 fn check_directory(
     db: &mut DriverDataBase,
+    backend: BuildBackend,
+    profile: &str,
+    recovery_mode: bool,
     dir_path: &Utf8PathBuf,
     ingot: Option<&str>,
     dump_mir: bool,
@@ -195,9 +205,17 @@ fn check_directory(
     };
 
     match config {
-        Config::Workspace(workspace) => {
-            check_workspace(db, dir_path, *workspace, ingot, dump_mir, report)
-        }
+        Config::Workspace(workspace) => check_workspace(
+            db,
+            backend,
+            profile,
+            recovery_mode,
+            dir_path,
+            *workspace,
+            ingot,
+            dump_mir,
+            report,
+        ),
         Config::Ingot(_) => {
             if ingot.is_some() {
                 eprintln!("Error: {INGOT_REQUIRES_WORKSPACE_ROOT}");
@@ -282,6 +300,9 @@ fn check_ingot_url(
 #[allow(clippy::too_many_arguments)]
 fn check_workspace(
     db: &mut DriverDataBase,
+    backend: BuildBackend,
+    profile: &str,
+    recovery_mode: bool,
     dir_path: &Utf8PathBuf,
     workspace_config: WorkspaceConfig,
     ingot: Option<&str>,
@@ -341,25 +362,40 @@ fn check_workspace(
     let mut checked = HashSet::new();
     let mut seen = HashSet::new();
     let mut has_errors = false;
+    let oracle = hir::analysis::trust_oracle_enabled();
     for member in members {
         let member_path = dir_path.join(member.path.as_str());
         if !selected_member_paths.contains(&member_path) {
             continue;
         }
         let member_url = member.url;
-        if let Some(mismatch) = dependency_target_mismatch(db, &member_url) {
-            eprintln!("Error: {mismatch}");
-            has_errors = true;
-            continue;
-        }
-        let member_has_errors = check_ingot_and_dependencies(
-            db,
-            &member_url,
-            dump_mir,
-            report,
-            &mut checked,
-            &mut seen,
-        );
+        let member_has_errors = if oracle {
+            // Under the trust oracle, give each workspace member an isolated
+            // database so earlier members never warm Salsa caches seen by later ones.
+            let mut member_db = backend.database(profile, recovery_mode);
+            if driver::init_ingot(&mut member_db, &workspace_url) {
+                true
+            } else if let Some(mismatch) = dependency_target_mismatch(&member_db, &member_url) {
+                eprintln!("Error: {mismatch}");
+                true
+            } else {
+                check_ingot_and_dependencies(
+                    &mut member_db,
+                    &member_url,
+                    dump_mir,
+                    report,
+                    &mut checked,
+                    &mut seen,
+                )
+            }
+        } else {
+            if let Some(mismatch) = dependency_target_mismatch(db, &member_url) {
+                eprintln!("Error: {mismatch}");
+                has_errors = true;
+                continue;
+            }
+            check_ingot_and_dependencies(db, &member_url, dump_mir, report, &mut checked, &mut seen)
+        };
         has_errors |= member_has_errors;
     }
 

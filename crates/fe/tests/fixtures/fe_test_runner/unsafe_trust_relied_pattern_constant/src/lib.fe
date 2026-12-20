@@ -1,0 +1,12 @@
+// A constant that an `unsafe impl` of `u` overrides, read in a pattern.
+// Expected: refused at the pattern.
+use t::HasK
+#[test]
+fn pattern() {
+    let x: u256 = 5
+    let hit = match x {
+        u::KO::K => true,
+        _ => false,
+    }
+    assert!(hit)
+}

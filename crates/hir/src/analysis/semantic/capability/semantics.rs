@@ -1,4 +1,5 @@
 use super::array::ArrayLength;
+use crate::analysis::semantic::{Escape, EvidenceSink};
 use crate::{
     analysis::{
         HirAnalysisDb,
@@ -26,7 +27,13 @@ pub fn contains_capability<'db>(
         return true;
     }
     if ty.is_array(db) {
-        ArrayLength::from_ty(db, ty.generic_args(db)[1]) != Some(ArrayLength::Known(0))
+        // Array lengths on types checked here are judged where the type is
+        // written or instantiated.
+        ArrayLength::from_ty(
+            db,
+            ty.generic_args(db)[1],
+            &mut EvidenceSink::escape(Escape::SameKeyRecordedElsewhere),
+        ) != Some(ArrayLength::Known(0))
             && contains_capability(db, scope, assumptions, ty.generic_args(db)[0])
     } else if ty.is_product(db) {
         ty.field_types(db)

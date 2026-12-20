@@ -18,7 +18,6 @@ use crate::hir_def::{
     Field, FieldIndex, FieldParent, FuncParamMode, IdentId, Partial, Pat, PatId, Stmt, StmtId,
     UnOp,
 };
-use common::ingot::IngotKind;
 use rustc_hash::FxHashSet;
 use std::iter;
 
@@ -54,6 +53,18 @@ pub(crate) fn check_unsafe_ops<'db>(
     };
     checker.check_expr(body.expr(db));
     checker.diags
+}
+
+/// Whether `ingot` is the toolchain's `core` or `std`, whose non-`const`
+/// `extern` functions need no `unsafe` to call. A package is one because of
+/// where it comes from, never because of its name: it is the embedded library,
+/// or the unique member that a checked workspace registers under the reserved
+/// name (`is_authorized_builtin_library`), as the workspace of the compiler's
+/// own repository does for `ingots/core` and `ingots/std`.
+fn is_toolchain_library<'db>(db: &'db dyn HirAnalysisDb, ingot: common::ingot::Ingot<'db>) -> bool {
+    use common::stdlib::{BuiltinLibrary, is_authorized_builtin_library};
+    is_authorized_builtin_library(db, ingot, BuiltinLibrary::Core)
+        || is_authorized_builtin_library(db, ingot, BuiltinLibrary::Std)
 }
 
 struct UnsafeChecker<'db, 'a> {
@@ -373,10 +384,7 @@ impl<'db> UnsafeChecker<'db, '_> {
             && (func.is_unsafe(self.db)
                 || func.is_extern(self.db)
                     && !func.is_const(self.db)
-                    && !matches!(
-                        func.top_mod(self.db).ingot(self.db).kind(self.db),
-                        IngotKind::Core | IngotKind::Std
-                    ))
+                    && !is_toolchain_library(self.db, func.top_mod(self.db).ingot(self.db)))
         {
             self.push_unsafe(BodyDiag::UnsafeCallRequiresUnsafe {
                 primary: expr.span(self.body).into(),

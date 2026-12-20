@@ -367,6 +367,7 @@ pub fn instantiated_typed_body<'db>(
         body.signature(),
         key.evidence(db),
         TraitSolveCx::new(db, key.impl_env(db).normalization_scope(db)),
+        key.owner(db),
     );
     body.bind_evidence(db, evidence);
     // A body's row provider parameters are the providers its call binds.
@@ -1574,6 +1575,20 @@ impl<'db> SemanticInstance<'db> {
         ty: TyId<'db>,
     ) -> Option<crate::analysis::ty::provider::StateIndexLanes<'db>> {
         crate::analysis::ty::provider::state_index_lanes(
+            db,
+            self.normalization_scope(db),
+            self.assumptions(db),
+            self.normalized_ty(db, ty),
+        )
+    }
+
+    /// `state_index_lanes`, with the unsafe code that finding the lanes used.
+    pub fn state_index_lanes_evaluated(
+        self,
+        db: &'db dyn HirAnalysisDb,
+        ty: TyId<'db>,
+    ) -> crate::analysis::ty::provider::StateIndexLanesEvaluated<'db> {
+        crate::analysis::ty::provider::state_index_lanes_evaluated(
             db,
             self.normalization_scope(db),
             self.assumptions(db),
