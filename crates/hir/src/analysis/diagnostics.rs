@@ -1360,6 +1360,7 @@ impl DiagnosticVoucher for PathResDiag<'_> {
                         let trait_name = trait_.pretty_print(db);
                         format!("<{ty} as {trait_name}>")
                     }
+                    PathKind::Type(type_) => type_.pretty_print(db),
                 };
                 let mut labels = vec![SubDiagnostic {
                     style: LabelStyle::Primary,

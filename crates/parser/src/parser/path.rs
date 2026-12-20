@@ -5,12 +5,12 @@ use super::{
     expr::{is_lshift, is_lt_eq},
     param::{GenericArgListScope, TraitRefScope},
     token_stream::TokenStream,
-    type_::parse_type,
+    type_::{CallTypeScope, PathTypeScope, parse_type},
 };
 
 define_scope! {
     #[doc(hidden)]
-    pub PathScope { is_expr: bool },
+    pub PathScope { is_expr: bool, no_computed_root: bool },
     Path,
     (Colon2)
 }
@@ -19,9 +19,13 @@ impl super::Parse for PathScope {
 
     fn parse<S: TokenStream>(&mut self, parser: &mut Parser<S>) -> Result<(), Self::Error> {
         parser.set_newline_as_trivia(false);
-        parser.parse(PathSegmentScope::new(self.is_expr, self.is_expr))?;
+        parser.parse(PathSegmentScope::new(
+            self.is_expr,
+            self.is_expr,
+            !self.no_computed_root,
+        ))?;
         while parser.bump_if(SyntaxKind::Colon2) {
-            parser.parse(PathSegmentScope::new(false, self.is_expr))?;
+            parser.parse(PathSegmentScope::new(false, self.is_expr, false))?;
         }
         Ok(())
     }
@@ -30,7 +34,7 @@ impl super::Parse for PathScope {
 define_scope! {
     /// `is_expr` marks the first segment of an expression's path, and
     /// `expr_path` every segment of it.
-    PathSegmentScope { is_expr: bool, expr_path: bool },
+    PathSegmentScope { is_expr: bool, expr_path: bool, allow_computed_root: bool },
     PathSegment
 }
 impl super::Parse for PathSegmentScope {
@@ -40,6 +44,46 @@ impl super::Parse for PathSegmentScope {
         match parser.current_kind() {
             Some(SyntaxKind::Lt) if is_qualified_type(parser) => {
                 parser.parse(QualifiedTypeScope::default())
+            }
+            Some(SyntaxKind::LParen) if self.allow_computed_root && is_paren_type_path(parser) => {
+                parser.bump_expected(SyntaxKind::LParen);
+                parse_type(parser, None).map_err(|_| {
+                    ParseError::expected(&[SyntaxKind::PathSegment], None, parser.end_of_prev_token)
+                })?;
+                if parser.bump_if(SyntaxKind::RParen) {
+                    Ok(())
+                } else {
+                    Err(ParseError::expected(
+                        &[SyntaxKind::RParen],
+                        None,
+                        parser.end_of_prev_token,
+                    ))
+                }
+            }
+            Some(kind)
+                if self.allow_computed_root
+                    && is_path_segment(kind)
+                    && is_call_type_path(parser) =>
+            {
+                let cp = parser
+                    .parse_cp(PathTypeScope::new(true), None)
+                    .map_err(|_| {
+                        ParseError::expected(
+                            &[SyntaxKind::PathSegment],
+                            None,
+                            parser.end_of_prev_token,
+                        )
+                    })?;
+                parser
+                    .parse_cp(CallTypeScope::default(), Some(cp))
+                    .map(|_| ())
+                    .map_err(|_| {
+                        ParseError::expected(
+                            &[SyntaxKind::PathSegment],
+                            None,
+                            parser.end_of_prev_token,
+                        )
+                    })
             }
             Some(kind) if is_path_segment(kind) => {
                 parser.bump();
@@ -185,6 +229,24 @@ pub(super) fn is_qualified_type<S: TokenStream>(parser: &mut Parser<S>) -> bool 
         parser.bump_if(SyntaxKind::Lt)
             && parse_type(parser, None).is_ok()
             && parser.current_kind() == Some(SyntaxKind::AsKw)
+    })
+}
+
+pub(super) fn is_paren_type_path<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.probe(ProbeKind::ComputedTypePath, |parser| {
+        parser.bump_if(SyntaxKind::LParen)
+            && parse_type(parser, None).is_ok()
+            && parser.bump_if(SyntaxKind::RParen)
+            && parser.current_kind() == Some(SyntaxKind::Colon2)
+    })
+}
+
+fn is_call_type_path<S: TokenStream>(parser: &mut Parser<S>) -> bool {
+    parser.probe(ProbeKind::ComputedTypePath, |parser| {
+        parser.parses_without_error(PathTypeScope::new(true))
+            && parser.current_kind() == Some(SyntaxKind::LParen)
+            && parser.parses_without_error(CallTypeScope::default())
+            && parser.current_kind() == Some(SyntaxKind::Colon2)
     })
 }
 

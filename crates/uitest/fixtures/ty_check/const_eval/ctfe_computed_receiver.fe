@@ -1,0 +1,316 @@
+struct Box<A> {
+    a: A,
+}
+
+struct Pair<A> {
+    left: A,
+    right: A,
+}
+
+struct Pair2<A> {
+    left: Pair<A>,
+    right: Pair<A>,
+}
+
+struct Pair3<A> {
+    left: Pair2<A>,
+    right: Pair2<A>,
+}
+
+struct Leaf<T> {
+    val: T,
+}
+
+struct Node<L, R> {
+    left: L,
+    right: R,
+}
+
+struct A {
+    v: u32,
+}
+
+struct B {
+    v: u32,
+}
+
+enum Choice {
+    Zero,
+    One,
+}
+
+trait Size
+where
+    Self: * -> *,
+{
+    const TAG: u32
+    fn size() -> u32
+    fn fft(_ x: u32) -> u32
+}
+
+impl Size for Box {
+    const TAG: u32 = 10
+    fn size() -> u32 {
+        1
+    }
+    fn fft(_ x: u32) -> u32 {
+        x + 1
+    }
+}
+
+impl Size for Pair {
+    const TAG: u32 = 20
+    fn size() -> u32 {
+        2
+    }
+    fn fft(_ x: u32) -> u32 {
+        x * 2
+    }
+}
+
+impl Size for Pair2 {
+    const TAG: u32 = 40
+    fn size() -> u32 {
+        4
+    }
+    fn fft(_ x: u32) -> u32 {
+        x * 4
+    }
+}
+
+impl Size for Pair3 {
+    const TAG: u32 = 80
+    fn size() -> u32 {
+        8
+    }
+    fn fft(_ x: u32) -> u32 {
+        x * 8
+    }
+}
+
+trait Depth {
+    fn depth() -> u32
+    fn self_depth(self) -> u32
+}
+
+impl<T> Depth for Leaf<T> {
+    fn depth() -> u32 {
+        0
+    }
+    fn self_depth(self) -> u32 {
+        0
+    }
+}
+
+impl<L: Depth, R: Depth> Depth for Node<L, R> {
+    fn depth() -> u32 {
+        L::depth() + 1
+    }
+    fn self_depth(self) -> u32 {
+        L::depth() + 1
+    }
+}
+
+trait New {
+    fn new() -> u32
+}
+
+impl New for A {
+    fn new() -> u32 {
+        11
+    }
+}
+
+impl New for B {
+    fn new() -> u32 {
+        22
+    }
+}
+
+trait HasItem
+where
+    Self: * -> *,
+{
+    type Item
+}
+
+impl HasItem for Box {
+    type Item = u32
+}
+
+impl<A> Box<A> {
+    fn bump(mut self) -> u32 {
+        1
+    }
+}
+
+impl<A> Pair<A> {
+    fn make(_ x: A, _ y: A) -> Self {
+        Pair { left: x, right: y }
+    }
+}
+
+const fn pick_ty(_ n: usize) -> Type<* -> *> {
+    if n == 0 {
+        Box
+    } else {
+        pick_ty(n - 1)
+    }
+}
+
+const fn rpow(_ h: Type<* -> *>, _ n: usize) -> Type<* -> *> {
+    if n == 1 {
+        Pair
+    } else if n == 2 {
+        Pair2
+    } else {
+        Pair3
+    }
+}
+
+const fn tree(_ t: Type, _ n: usize) -> Type {
+    if n == 0 {
+        Leaf<t>
+    } else {
+        let sub = tree(t, n - 1)
+        Node<sub, sub>
+    }
+}
+
+const fn pick_enum(_ n: usize) -> Type {
+    if n == 0 {
+        Choice
+    } else {
+        Choice
+    }
+}
+
+type Pick<const N: usize> = pick_ty(N)
+
+fn size_of<S: * -> * + Size>() -> u32 {
+    S::size()
+}
+
+// 1. Direct alias and computed-call path lookups.
+fn direct_pick() -> u32 {
+    Pick<1>::size()
+}
+
+fn direct_rpow() -> u32 {
+    rpow(Pair, 3)::fft(5) + rpow(Pair, 3)::size()
+}
+
+fn direct_rpow_applied() -> Pair<u256> {
+    rpow(Pair, 1)<u256>::make(1, 2)
+}
+
+fn direct_tree() -> u32 {
+    tree(u256, 2)::depth()
+}
+
+fn direct_if_expr() -> u32 {
+    (if true { A } else { B })::new() + (if false { A } else { B })::new()
+}
+
+// 2. Local type aliases.
+fn local_aliases() -> u32 {
+    type P = Pick<1>
+    type T = rpow(Pair, 3)
+    P::size() + T::fft(3)
+}
+
+// 3. Explicitly qualified calls.
+fn qualified_calls() -> u32 {
+    <Pick<1> as Size>::size() + <rpow(Pair, 3) as Size>::fft(2)
+}
+
+// 4. Generic callers (passing computed type & neutral TypeEval bounds).
+fn generic_caller() -> u32 {
+    size_of<Pick<1>>() + size_of<rpow(Pair, 3)>()
+}
+
+fn generic_neutral_alias<const N: usize>() -> u32
+where
+    Pick<N>: Size,
+{
+    Pick<N>::size()
+}
+
+fn generic_neutral_direct<const N: usize>() -> u32
+where
+    pick_ty(N): Size,
+{
+    pick_ty(N)::size()
+}
+
+fn generic_neutral_value<T, const N: usize>(_ x: ref tree(T, N)) -> u32
+where
+    tree(T, N): Depth,
+{
+    x.self_depth()
+}
+
+// 5. Computed applications inside receiver arguments.
+struct Wrap<F: * -> *> {
+    value: F<u32>,
+}
+
+trait Count {
+    fn count() -> u32
+}
+
+impl Count for Wrap<Box> {
+    fn count() -> u32 {
+        1
+    }
+}
+
+impl Count for Wrap<Pair> {
+    fn count() -> u32 {
+        2
+    }
+}
+
+fn nested_receivers() -> u32 {
+    Wrap<Pick<1>>::count() + Wrap<rpow(Pair, 1)>::count()
+}
+
+trait Get<T> {
+    fn value(_ x: T) -> T
+}
+
+impl<T> Get<T> for Box<T> {
+    fn value(_ x: T) -> T {
+        x
+    }
+}
+
+const fn applied_ty(_ t: Type, _ n: usize) -> Type {
+    if n == 0 {
+        Box<t>
+    } else {
+        applied_ty(t, n - 1)
+    }
+}
+
+type Applied<T, const N: usize> = applied_ty(T, N)
+
+fn relay<T>(_ x: T) -> T {
+    Applied<T, 1>::value(x)
+}
+
+// 6. Value method calls with capability wrappers (ref / mut).
+fn value_ref_method(_ x: ref tree(u256, 2)) -> u32 {
+    x.self_depth()
+}
+
+fn value_mut_method(_ x: mut pick_ty(1)<u32>) -> u32 {
+    x.bump()
+}
+
+// 7. Associated consts, associated types, and enum variants on computed receivers.
+fn assoc_const_and_enum() -> u32 {
+    let _c = pick_enum(1)::One
+    let _v: Pick<1>::Item = 7
+    Pick<1>::TAG + rpow(Pair, 2)::TAG
+}

@@ -20,6 +20,7 @@ pub enum PathKind<'db> {
         type_: TypeId<'db>,
         trait_: TraitRefId<'db>,
     },
+    Type(TypeId<'db>),
 }
 
 impl<'db> PathId<'db> {
@@ -85,7 +86,7 @@ impl<'db> PathId<'db> {
         } else {
             match self.kind(db) {
                 PathKind::Ident { ident, .. } => ident.to_opt(),
-                PathKind::QualifiedType { .. } => None,
+                PathKind::QualifiedType { .. } | PathKind::Type(_) => None,
             }
         }
     }
@@ -199,14 +200,14 @@ impl<'db> PathId<'db> {
     pub fn ident(self, db: &'db dyn HirDb) -> Partial<IdentId<'db>> {
         match self.kind(db) {
             PathKind::Ident { ident, .. } => ident,
-            PathKind::QualifiedType { .. } => Partial::Absent,
+            PathKind::QualifiedType { .. } | PathKind::Type(_) => Partial::Absent,
         }
     }
 
     pub fn generic_args(self, db: &'db dyn HirDb) -> GenericArgListId<'db> {
         match self.kind(db) {
             PathKind::Ident { generic_args, .. } => generic_args,
-            PathKind::QualifiedType { .. } => GenericArgListId::none(db),
+            PathKind::QualifiedType { .. } | PathKind::Type(_) => GenericArgListId::none(db),
         }
     }
 
@@ -217,7 +218,7 @@ impl<'db> PathId<'db> {
                 ident,
                 generic_args: GenericArgListId::none(db),
             },
-            kind @ PathKind::QualifiedType { .. } => kind,
+            kind @ (PathKind::QualifiedType { .. } | PathKind::Type(_)) => kind,
         };
         PathId::new(db, kind, parent)
     }
@@ -254,6 +255,7 @@ impl<'db> PathId<'db> {
                     trait_.pretty_print(db)
                 )
             }
+            PathKind::Type(type_) => type_.pretty_print(db),
         };
 
         if let Some(parent) = self.parent(db) {

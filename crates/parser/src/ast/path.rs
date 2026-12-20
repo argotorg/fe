@@ -43,7 +43,11 @@ impl PathSegment {
                 SK::QualifiedType => Some(PathSegmentKind::QualifiedType(
                     QualifiedType::cast(node.into_node().unwrap()).unwrap(),
                 )),
-                _ => None,
+                SK::LParen => support::child(self.syntax()).map(PathSegmentKind::Type),
+                _ => node
+                    .into_node()
+                    .and_then(super::Type::cast)
+                    .map(PathSegmentKind::Type),
             },
             _ => None,
         }
@@ -57,6 +61,16 @@ impl PathSegment {
             _ => None,
         }
     }
+
+    /// Returns the computed or parenthesized type node if this segment is a
+    /// type path root like `rpow(Pair, 3)` or `(if cond { A } else { B })`.
+    pub fn ty(&self) -> Option<super::Type> {
+        match self.kind()? {
+            PathSegmentKind::Type(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
     /// Returns the identifier of the segment.
     pub fn ident(&self) -> Option<SyntaxToken> {
         match self.kind()? {
@@ -65,7 +79,7 @@ impl PathSegment {
             PathSegmentKind::SelfTy(token) => Some(token),
             PathSegmentKind::Self_(token) => Some(token),
             PathSegmentKind::Ident(token) => Some(token),
-            PathSegmentKind::QualifiedType(_) => None,
+            PathSegmentKind::QualifiedType(_) | PathSegmentKind::Type(_) => None,
         }
     }
 
@@ -94,6 +108,8 @@ pub enum PathSegmentKind {
     Ident(SyntaxToken),
     /// `<Foo as Bar>`
     QualifiedType(QualifiedType),
+    /// `rpow(Pair, 3)` or `(if cond { A } else { B })`
+    Type(super::Type),
 }
 
 ast_node! {

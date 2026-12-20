@@ -268,7 +268,7 @@ fn receiver_is_ty_param_like<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> 
     let receiver_ty = ty.as_capability(db).map_or(ty, |(_, inner)| inner);
     matches!(
         receiver_ty.base_ty(db).data(db),
-        TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_)
+        TyData::TyParam(_) | TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_)
     )
 }
 

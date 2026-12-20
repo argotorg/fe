@@ -41,6 +41,7 @@ define_lazy_span_node!(
     ast::PathSegment,
     @node {
         (qualified_type, qualified_type, LazyQualifiedTypeSpan),
+        (ty, ty, LazyTySpan),
     }
 );
 impl<'db> LazyPathSegmentSpan<'db> {

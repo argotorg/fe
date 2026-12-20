@@ -4429,6 +4429,12 @@ impl<'db> TyChecker<'db> {
         // have as inherent methods is typed by the signature they share. The
         // context decides the type, else the default.
         let mut selected_receiver_ty = receiver_prop.ty;
+        if selected_receiver_ty.contains_type_eval(self.db) {
+            selected_receiver_ty = self.normalize_ty(selected_receiver_ty);
+            if selected_receiver_ty.has_invalid(self.db) {
+                return ExprProp::invalid(self.db);
+            }
+        }
         let mut literal_trait = None;
         let mut args_typed = false;
         let method_span: DynLazySpan<'db> = call_span.clone().method_name().into();
@@ -5186,6 +5192,8 @@ impl<'db> TyChecker<'db> {
                         self.env
                             .register_value_path_ref(expr, ValuePathRef::FunctionItem);
                         ExprProp::new(self.instantiate_to_term(ctor_ty), true)
+                    } else if ty.has_invalid(self.db) {
+                        ExprProp::invalid(self.db)
                     } else {
                         let diag = if ty.is_struct(self.db) {
                             let record_like = RecordLike::from_ty(ty);
@@ -6409,7 +6417,11 @@ impl<'db> TyChecker<'db> {
                 }
             }
         } else {
-            let selected_lhs_ty = lhs_ty;
+            let selected_lhs_ty = if lhs_ty.contains_type_eval(self.db) {
+                self.normalize_ty(lhs_ty)
+            } else {
+                lhs_ty
+            };
             let c_lhs_ty = Canonicalized::new(self.db, selected_lhs_ty);
             let method_candidate = select_method_candidate(
                 self.db,

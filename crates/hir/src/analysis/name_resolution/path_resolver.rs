@@ -59,7 +59,7 @@ use crate::analysis::{
             ArgumentFailureOrigin, AssocTy, InvalidCause, Kind, ShapeMode, TyBase, TyData, TyFlags,
             TyId,
         },
-        ty_error::emit_invalid_ty_error,
+        ty_error::{emit_invalid_ty_error, first_invalid_ty_cause},
         ty_lower::{
             TyAlias, collect_generic_params, lower_generic_arg_list,
             lower_generic_arg_list_reporting, lower_hir_ty_with_minter, lower_type_alias,
@@ -149,6 +149,10 @@ pub enum PathResErrorKind<'db> {
         applied_default: bool,
     },
 
+    /// A computed or qualified receiver type failed evaluation; report its
+    /// underlying diagnostic instead of a secondary missing-member error.
+    InvalidReceiverType(TyId<'db>),
+
     /// A path written in a type argument or associated type binding of a
     /// trait path, the `nth` that `find_written_path` visits there, names
     /// no type where it is written: `Ok` with what it names instead, `Err`
@@ -220,6 +224,9 @@ impl<'db> PathResError<'db> {
             PathResErrorKind::InvalidFamilyArg => "Invalid trait family argument".to_string(),
             PathResErrorKind::InvalidTraitArg { .. } => {
                 "Trait argument failed compile-time evaluation".to_string()
+            }
+            PathResErrorKind::InvalidReceiverType(_) => {
+                "Receiver type failed compile-time evaluation".to_string()
             }
             PathResErrorKind::Ambiguous(v) => format!("Ambiguous; {} options.", v.len()),
             PathResErrorKind::AmbiguousAssociatedType {
@@ -321,7 +328,10 @@ impl<'db> PathResError<'db> {
         let seg_span = path_span.clone().segment(failed_idx);
         let seg_path = path.segment(db, failed_idx).unwrap_or(self.failed_at);
 
-        let (span, ident) = if matches!(seg_path.kind(db), PathKind::QualifiedType { .. }) {
+        let (span, ident) = if matches!(
+            seg_path.kind(db),
+            PathKind::QualifiedType { .. } | PathKind::Type(_)
+        ) {
             (seg_span.clone().into_atom().into(), IdentId::new(db, "")) // ident is unused in this case
         } else {
             (
@@ -334,6 +344,9 @@ impl<'db> PathResError<'db> {
             PathResErrorKind::ParseError
             | PathResErrorKind::InvalidGenericArg
             | PathResErrorKind::InvalidFamilyArg => return None,
+            PathResErrorKind::InvalidReceiverType(ty) => {
+                return emit_invalid_ty_error(db, ty, seg_span.into_atom().into());
+            }
             PathResErrorKind::InvalidTraitArg {
                 arg,
                 applied_default,
@@ -486,7 +499,7 @@ impl<'db> PathResError<'db> {
                             PathKind::QualifiedType { trait_, .. } => {
                                 trait_.path(db).unwrap().ident(db).unwrap()
                             }
-                            PathKind::Ident { .. } => ident,
+                            PathKind::Ident { .. } | PathKind::Type(_) => ident,
                         };
                         let span = trait_span.name().into();
                         PathResDiag::ExpectedTrait(span, trait_ident, res.kind_name())
@@ -1567,6 +1580,14 @@ fn find_segment_written_path<'db, R>(
                     )
                 })
             }
+            PathKind::Type(type_) => find_written_path(
+                db,
+                type_,
+                TypePosition::Type,
+                segment_span.map(|span| span.ty()),
+                walk,
+                visit,
+            ),
             PathKind::Ident { generic_args, .. } => generic_args
                 .data(db)
                 .iter()
@@ -1867,6 +1888,19 @@ fn resolve_segment_inner<'db, Out: SegmentOutput<'db>>(
         is_tail,
         ..
     } = cx;
+    if let PathKind::Type(type_) = path.kind(db) {
+        if path.parent(db).is_some() {
+            return Err(PathResError::new(
+                PathResErrorKind::InvalidPathSegment(PathRes::Ty(TyId::invalid(
+                    db,
+                    InvalidCause::Other,
+                ))),
+                path,
+            ));
+        }
+        let ty = lower_hir_ty_with_minter(db, type_, scope, assumptions, lowering_cx);
+        return Ok(Out::resolved(PathRes::Ty(ty)));
+    }
     if let PathKind::QualifiedType { type_, trait_ } = path.kind(db) {
         if path.parent(db).is_some() {
             return Err(PathResError::new(
@@ -2117,11 +2151,51 @@ fn resolve_type_member<'db>(
         }
     }
 
+    if ty.has_invalid(db) {
+        let parent_has_args = path
+            .parent(db)
+            .is_some_and(|parent| parent.generic_args(db).is_given(db));
+        if !parent_has_args
+            && matches!(parent_res, Some(PathRes::TyAlias(_, _, ref args)) if args.as_ref().is_none_or(Vec::is_empty))
+        {
+            return Err(PathResError::new(PathResErrorKind::InvalidGenericArg, path));
+        }
+        let is_computed_root = path
+            .parent(db)
+            .is_some_and(|parent| matches!(parent.kind(db), PathKind::Type(_)));
+        let is_const_fault =
+            first_invalid_ty_cause(db, ty).is_some_and(|cause| cause.const_eval_fault().is_some());
+        if is_computed_root || (is_const_fault && matches!(parent_res, Some(PathRes::TyAlias(..))))
+        {
+            return Err(PathResError::new(
+                PathResErrorKind::InvalidReceiverType(ty),
+                path.parent(db).unwrap_or(path),
+            ));
+        }
+    }
+
+    // Implementations and variants are indexed by the resulting constructor.
+    // Normalize computed receivers (`TyData::TypeEval`) for candidate discovery
+    // while retaining the written receiver `ty` for diagnostics and call checking.
+    let lookup_ty =
+        if ty.contains_type_eval(db) && lowering_cx.const_bodies() == ConstBodyLowering::Eager {
+            let normalized = normalize_ty(db, ty, scope, assumptions);
+            if normalized.has_invalid(db) {
+                return Err(PathResError::new(
+                    PathResErrorKind::InvalidReceiverType(normalized),
+                    path.parent(db).unwrap_or(path),
+                ));
+            }
+            normalized
+        } else {
+            ty
+        };
+
     // Try to resolve as an enum variant. Variants take precedence over
     // associated consts so that a const sharing a variant's name can
     // never change the meaning of `E::Variant` (the collision itself is
     // reported at the const definition).
-    if let Some(enum_) = ty.as_enum(db) {
+    if let Some(enum_) = lookup_ty.as_enum(db) {
         // We need to use the concrete enum scope instead of
         // parent_scope to resolve the variants in all cases,
         // eg when parent is `Self`
@@ -2133,7 +2207,7 @@ fn resolve_type_member<'db>(
             // Generic arguments belong on the enum (`E<T>::V`).
             reject_generic_args(db, path)?;
             return Ok(PathRes::EnumVariant(ResolvedVariant {
-                ty,
+                ty: lookup_ty,
                 variant: var,
                 path,
             }));
@@ -2145,7 +2219,9 @@ fn resolve_type_member<'db>(
         // Inherent impl consts take precedence over trait impl consts.
         // Conflicting inherent impls are rejected at their definition,
         // so resolve to the first applicable impl here.
-        if let Some(impl_) = select_inherent_const_candidate(db, ty, ident, scope, assumptions) {
+        if let Some(impl_) =
+            select_inherent_const_candidate(db, lookup_ty, ident, scope, assumptions)
+        {
             *decided_by_value = true;
             reject_generic_args(db, path)?;
             return Ok(PathRes::InherentConst(ty, impl_, ident));
@@ -2153,7 +2229,7 @@ fn resolve_type_member<'db>(
 
         // Probe impls across both the call-site scope and the receiver type's ingot so
         // `OtherIngotType::CONST` and `ExternalType::LOCAL_TRAIT_CONST` both resolve.
-        match select_assoc_const_candidate(db, ty, ident, scope, assumptions) {
+        match select_assoc_const_candidate(db, lookup_ty, ident, scope, assumptions) {
             AssocConstSelection::Found(inst) => {
                 *decided_by_value = true;
                 reject_generic_args(db, path)?;
@@ -2195,7 +2271,7 @@ fn resolve_type_member<'db>(
     if is_tail && resolve_tail_as_value && lowering_cx.const_bodies() == ConstBodyLowering::Eager {
         // Select from the call-site scope, as for associated consts, so impls
         // in the caller's ingot are found for a type from another ingot.
-        let receiver_ty = Canonicalized::new(db, ty);
+        let receiver_ty = Canonicalized::new(db, lookup_ty);
         match select_method_candidate(db, &receiver_ty, ident, scope, assumptions, None) {
             Ok(cand) => {
                 *decided_by_value = true;
@@ -2252,7 +2328,7 @@ fn resolve_type_member<'db>(
     let assoc_tys = match find_associated_type_in_mode(
         db,
         scope,
-        Canonicalized::new(db, ty),
+        Canonicalized::new(db, lookup_ty),
         ident,
         assumptions,
         lowering_cx.const_bodies(),

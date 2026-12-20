@@ -5026,6 +5026,11 @@ impl<'db> TyChecker<'db> {
         cand: ProbedMethod<'db>,
         receiver_ty: TyId<'db>,
     ) -> TyId<'db> {
+        let receiver_ty = if receiver_ty.contains_type_eval(self.db) {
+            self.normalize_ty(receiver_ty)
+        } else {
+            receiver_ty
+        };
         let bound = cand.extract(&mut self.table);
         self.register_effect_provider_args(cand.def, bound.func_ty);
         let snapshot = self.table.snapshot();
