@@ -1,0 +1,42 @@
+---
+source: crates/uitest/tests/semantic_access.rs
+expression: "diagnostics(db, fixture.path(), fixture.content())"
+input_file: fixtures/semantic_access/const_range_destructors.fe
+---
+error[16-0017]: compile-time destructor in `fn range_with_drop_local`
+   ┌─ const_range_destructors.fe:44:43
+   │
+44 │   const fn range_with_drop_local() -> usize {
+   │ ╭───────────────────────────────────────────^
+45 │ │     var count: usize = 0
+46 │ │     for i in 0..3 {
+47 │ │         let _t = Token { id: i as u256 }
+   · │
+50 │ │     count
+51 │ │ }
+   │ ╰─^ destroying `Token` may run a `Drop` implementation, which compile-time code cannot
+
+error[16-0017]: compile-time destructor in `fn range_with_drop_early_exit`
+   ┌─ const_range_destructors.fe:54:60
+   │
+54 │   const fn range_with_drop_early_exit(_ stop: bool) -> usize {
+   │ ╭────────────────────────────────────────────────────────────^
+55 │ │     for i in 0..4 {
+56 │ │         let _t = Token { id: i as u256 }
+57 │ │         if stop {
+   · │
+64 │ │     0
+65 │ │ }
+   │ ╰─^ destroying `Token` may run a `Drop` implementation, which compile-time code cannot
+
+error[16-0017]: compile-time destructor in `fn drop_noncopy_drop_range`
+   ┌─ const_range_destructors.fe:68:72
+   │
+68 │ const fn drop_noncopy_drop_range(_ r: own Range<DropBound, DropBound>) {}
+   │                                                                        ^^ destroying `Range<DropBound, DropBound>` may run a `Drop` implementation, which compile-time code cannot
+
+error[16-0017]: compile-time destructor in `fn drop_generic_range`
+   ┌─ const_range_destructors.fe:71:71
+   │
+71 │ const fn drop_generic_range<S: Bound, E: Bound>(_ r: own Range<S, E>) {}
+   │                                                                       ^^ destroying `Range<S, E>` may run a `Drop` implementation, which compile-time code cannot
