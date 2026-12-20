@@ -714,6 +714,13 @@ pub enum BodyDiag<'db> {
         idx: usize,
     },
 
+    AmbiguousEffectRow {
+        owner: EffectParamOwner<'db>,
+        key: HirTypeId<'db>,
+        idx: usize,
+        candidates: Vec<TraitInstId<'db>>,
+    },
+
     ContractRootEffectTraitNotImplemented {
         owner: EffectParamOwner<'db>,
         idx: usize,
@@ -1664,6 +1671,7 @@ impl<'db> BodyDiag<'db> {
             Self::MissingRecordFields { .. } => 11,
             Self::UndefinedVariable(..) => 12,
             Self::InvalidEffectKey { .. } => 51,
+            Self::AmbiguousEffectRow { .. } => 165,
             Self::ContractRootEffectTraitNotImplemented { .. } => 53,
             Self::ContractRootEffectTypeNotZeroSized { .. } => 54,
             Self::EntryEffectNotProvided { .. } => 153,

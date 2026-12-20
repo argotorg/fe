@@ -270,7 +270,9 @@ impl<'a, 'db> NormalizeCx<'a, 'db> {
                             }
                             SExpr::Call { effect_args, .. } => {
                                 for arg in effect_args {
-                                    self.mark_address_root(arg.place.local, &mut needs_slot);
+                                    if self.indirection_prefix_len(&arg.place).is_none() {
+                                        self.mark_address_root(arg.place.local, &mut needs_slot);
+                                    }
                                 }
                             }
                             SExpr::Borrow { .. }
