@@ -1928,8 +1928,8 @@ pub(super) struct WrittenProjection<'db> {
 /// or expanded type aliases for trust reliance checking.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WrittenTrustGoals<'db> {
-    pub(crate) bounds: Vec<TraitInstId<'db>>,
-    pub(crate) projections: Vec<crate::analysis::ty::const_ty::AssocProjection<'db>>,
+    pub(crate) bounds: indexmap::IndexSet<TraitInstId<'db>>,
+    pub(crate) projections: indexmap::IndexSet<crate::analysis::ty::const_ty::AssocProjection<'db>>,
 }
 
 impl<'db> WrittenTrustGoals<'db> {
@@ -2001,8 +2001,8 @@ fn collect_alias_trust_goals<'db>(
     memo: &mut FxHashMap<crate::hir_def::TypeAlias<'db>, WrittenTrustGoals<'db>>,
     out: &mut WrittenTrustGoals<'db>,
 ) -> bool {
-    let raw = if let Some(cached) = memo.get(&alias) {
-        cached.clone()
+    let (raw, hit_cycle) = if let Some(cached) = memo.get(&alias) {
+        (cached.clone(), false)
     } else {
         if !visited.insert(alias) {
             return true;
@@ -2023,27 +2023,27 @@ fn collect_alias_trust_goals<'db>(
         if raw.is_empty() {
             return hit_cycle;
         }
-        raw
+        (raw, hit_cycle)
     };
     if raw.is_empty() {
-        return false;
+        return hit_cycle;
     }
     if let Ok(subst) = CompleteSubst::for_owner(db, alias.into(), args.to_vec()) {
         for goal in raw.bounds {
             if let Ok(instantiated) = substitute_complete(db, goal, &subst) {
-                out.bounds.push(instantiated);
+                out.bounds.insert(instantiated);
             }
         }
         for proj in raw.projections {
             if let Ok(instantiated) = substitute_complete(db, proj, &subst) {
-                out.projections.push(instantiated);
+                out.projections.insert(instantiated);
             }
         }
     } else if args.is_empty() {
         out.bounds.extend(raw.bounds);
         out.projections.extend(raw.projections);
     }
-    false
+    hit_cycle
 }
 
 fn collect_written_type_trust_goals<'db>(
@@ -3042,5 +3042,55 @@ fn written_const_args<'db>(
             segment_const_args(db, *path, &lowered.resolutions)
         }
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod trust_goal_tests {
+    use super::*;
+    use crate::test_db::HirAnalysisTestDb;
+
+    #[test]
+    fn alias_trust_goals_handles_cycles_and_deduplicates_diamonds() {
+        let mut db = HirAnalysisTestDb::default();
+        let mut src = String::from(
+            "\
+pub trait Mark {}
+pub struct S {}
+impl Mark for S {}
+pub type Base<T: Mark> = u256
+pub type CycA<T> = (CycB<T>, Base<T>)
+pub type CycB<T> = (CycA<S>, Base<T>)
+pub type D0<T> = Base<T>
+",
+        );
+        for i in 1..=20 {
+            let prev = i - 1;
+            src.push_str(&format!("pub type D{i}<T> = (D{prev}<T>, D{prev}<T>)\n"));
+        }
+        src.push_str("pub fn use_diamond() -> D20<S> { 0 }\n");
+        src.push_str("pub fn use_cycle() -> CycA<S> { 0 }\n");
+
+        let file = db.new_stand_alone("alias_trust_goals.fe".into(), &src);
+        let (top_mod, _) = db.top_mod(file);
+
+        let find_fn = |name: &str| {
+            top_mod
+                .all_funcs(&db)
+                .iter()
+                .copied()
+                .find(|f| f.name(&db).to_opt().map(|id| id.data(&db).as_str()) == Some(name))
+                .expect(name)
+        };
+
+        // 20-level diamond (2^20 paths) deduplicates to a single `S: Mark` bound.
+        let diamond_goals =
+            written_type_trust_goals(&db, ItemKind::Func(find_fn("use_diamond")), Members::All);
+        assert_eq!(diamond_goals.bounds.len(), 1);
+
+        // Cyclic alias pair terminates cleanly without losing `S: Mark`.
+        let cycle_goals =
+            written_type_trust_goals(&db, ItemKind::Func(find_fn("use_cycle")), Members::All);
+        assert_eq!(cycle_goals.bounds.len(), 1);
     }
 }

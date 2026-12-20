@@ -3398,6 +3398,7 @@ fn resolve_name_res_reporting<'db>(
                 reject_generic_args(db, path)?;
                 let trait_inst = trait_self_predicate(db, t);
                 let assoc_ty_name = t.assoc_ty_by_index(db, idx as usize).name.unwrap();
+                lowering_cx.record_projection(trait_inst, assoc_ty_name);
                 PathRes::Ty(TyId::assoc_ty(db, trait_inst.trait_ref(db), assoc_ty_name))
             }
 

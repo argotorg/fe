@@ -85,12 +85,23 @@ pub trait Proj2 {
     type Good
     type Out
 }
+pub struct NeedEq<T: Proj2<Out = u256>> { pub inner: T }
+pub type AliasedEq<T: Proj2<Out = u256>> = u256
+pub trait SafeSuper: Proj2<Out = u256> {}
+pub fn peek_safe_super<T: SafeSuper>(_ t: T) -> u256 { 1 }
+pub fn effect_eq() -> u256 uses (p: Proj2<Out = u256>) { 1 }
+pub trait Safe {}
+pub fn peek_safe<T: Safe>(_ t: T) -> u256 { 1 }
 pub trait HasRow2 {
     uses Row
     uses GoodRow
 }
 pub fn run_row2<H: HasRow2>() -> u256 uses H::Row { 1 }
 pub fn run_good_row2<H: HasRow2>() -> u256 uses H::GoodRow { 1 }
+pub trait SplicedRunner {
+    uses Row
+    fn run(self) -> u256 uses Row
+}
 ",
     );
 
@@ -132,6 +143,10 @@ impl t::Proj2 for ProjWrapper {
     type Good = u256
     type Out = <ProjUnsafeKey as ProjUnsafe>::Out
 }
+impl t::SafeSuper for ProjWrapper {}
+
+pub struct WrapEq<T> { pub inner: T }
+impl<T: t::Proj2<Out = u256>> t::Safe for WrapEq<T> {}
 
 pub struct AliasedAssocHolder {}
 impl t::SafeWithAssoc for AliasedAssocHolder {
@@ -145,10 +160,24 @@ pub trait ProjDefault {
 pub struct DefaultProjKey {}
 impl ProjDefault for DefaultProjKey {}
 
+pub trait ProjDefaultSibling {
+    type Good = u256
+    type A = <ProjUnsafeKey as ProjUnsafe>::Out
+    type B = A
+}
+pub struct DefaultSiblingKey {}
+impl ProjDefaultSibling for DefaultSiblingKey {}
+
 pub struct AliasedRowHolder {}
 impl t::HasRow2 for AliasedRowHolder {
     uses Row = (x: t::Aliased<EvilE>)
     uses GoodRow = (y: u256)
+}
+
+pub struct SplicedRowHolder {}
+impl t::SplicedRunner for SplicedRowHolder {
+    uses Row = (x: t::Aliased<EvilE>)
+    fn run(self) -> u256 uses Row { 1 }
 }
 
 use core::ops::Drop
@@ -348,6 +377,41 @@ fn relied_unsafe_impls_are_rejected_across_reliance_shapes() {
             "pub fn entry() -> u256 {\n    let x = unsafe { 1 }\n    x + t::peek_e(u::EvilE {})\n}\n",
             "call relies on an `unsafe impl` that `u` wrote",
         ),
+        (
+            "assoc_eq_concrete_adt_bound",
+            "pub fn entry() -> u256 {\n    let _n = t::NeedEq { inner: u::ProjWrapper {} }\n    1\n}\n",
+            "body relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "assoc_eq_type_alias_bound",
+            "pub fn entry() -> t::AliasedEq<u::ProjWrapper> { 1 }\n",
+            "body relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "assoc_eq_supertrait",
+            "pub fn entry() -> u256 { t::peek_safe_super(u::ProjWrapper {}) }\n",
+            "call relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "assoc_eq_effect_provider",
+            "pub fn entry() -> u256 { with (u::ProjWrapper {}) { t::effect_eq() } }\n",
+            "call relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "assoc_eq_impl_where_clause",
+            "pub fn entry() -> u256 { t::peek_safe(u::WrapEq { inner: u::ProjWrapper {} }) }\n",
+            "call relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "assoc_type_default_bare_sibling",
+            "pub fn entry() -> <u::DefaultSiblingKey as u::ProjDefaultSibling>::B { 1 }\n",
+            "body relies on an `unsafe impl` that `u` wrote",
+        ),
+        (
+            "impl_method_spliced_assoc_effect_row",
+            "pub fn entry() -> u256 { with (1) { u::SplicedRowHolder {}.run() } }\n",
+            "call relies on an `unsafe impl` that `u` wrote",
+        ),
     ];
 
     for &(name, src, expected) in cases {
@@ -368,6 +432,10 @@ fn relied_unsafe_impls_are_rejected_across_reliance_shapes() {
         (
             "unused_sibling_assoc_type_default",
             "pub fn entry() -> <u::DefaultProjKey as u::ProjDefault>::Good { 1 }\n",
+        ),
+        (
+            "unused_sibling_bare_default",
+            "pub fn entry() -> <u::DefaultSiblingKey as u::ProjDefaultSibling>::Good { 1 }\n",
         ),
         (
             "unused_sibling_assoc_effect_row",
