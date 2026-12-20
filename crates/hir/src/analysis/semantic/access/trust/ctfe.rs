@@ -1554,6 +1554,26 @@ fn projected_assoc_ty_reads<'db>(
             read_projection(db, solve_cx, goal, name, &mut found);
         }
     }
+    let mut seen_adts = FxHashSet::default();
+    let mut adts = Vec::new();
+    if collect_concrete_adts(db, typed_body, true, &mut seen_adts, &mut adts) {
+        found.truncated = true;
+    }
+    for (adt, ty) in adts {
+        let adt_item = match adt.adt_ref(db) {
+            AdtRef::Struct(s) => ItemKind::Struct(s),
+            AdtRef::Enum(e) => ItemKind::Enum(e),
+        };
+        let projected = written_type_projected(db, adt_item, Members::All);
+        for (goal, name) in substitute_projected(
+            db,
+            projected,
+            Some(adt.as_generic_param_owner(db)),
+            ty.generic_args(db),
+        ) {
+            read_projection(db, solve_cx, goal, name, &mut found);
+        }
+    }
     // The arm of a `recv` receives a variant, and its check reads the variant's
     // `Return`. The implementation is looked for in the variant's own package
     // as well as the contract's (`msg_variant_hir_impl`).

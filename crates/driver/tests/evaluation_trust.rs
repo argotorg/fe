@@ -956,6 +956,43 @@ pub struct Boxed { pub x: Alias<Wrap<H>> }
         "pub fn f() -> u8 {\n    let b = d::Boxed { x: 0 }\n    b.x\n}\n",
         15,
     );
+    let d_boxed_gate_alias = "\
+pub trait T1<const N: usize> { type Out }
+pub struct X {}
+impl T1<{ u::peek() }> for X { type Out = u8 }
+pub trait Helper { type Out }
+pub struct H {}
+impl Helper for H { type Out = <X as T1<1>>::Out }
+pub trait Outer {}
+pub struct Wrap<A> {}
+impl<A: Helper<Out = u8>> Outer for Wrap<A> {}
+pub type Alias<T: Outer> = u8
+pub trait Gate { type Out }
+pub struct G {}
+impl Gate for G { type Out = Alias<Wrap<H>> }
+pub struct Boxed { pub x: <G as Gate>::Out }
+";
+    check_denied_and_allowed(
+        "concrete_adt_projection_into_alias_bound",
+        u_one,
+        d_boxed_gate_alias,
+        "pub fn f() -> u8 {\n    let b = d::Boxed { x: 0 }\n    b.x\n}\n",
+        15,
+    );
+    let d_boxed_gate_const = "\
+pub type Alias<const N: usize> = u8
+pub trait Gate { type Out }
+pub struct G {}
+impl Gate for G { type Out = Alias<{ u::peek() }> }
+pub struct Boxed { pub x: <G as Gate>::Out }
+";
+    check_denied_and_allowed(
+        "concrete_adt_projection_into_alias_const",
+        u_one,
+        d_boxed_gate_const,
+        "pub fn f() -> u8 {\n    let b = d::Boxed { x: 0 }\n    b.x\n}\n",
+        15,
+    );
 }
 
 #[test]
