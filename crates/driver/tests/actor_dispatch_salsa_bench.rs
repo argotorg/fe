@@ -253,15 +253,11 @@ impl BenchWorkspace {
         let pkg_dir = tmp.path().join("actor_bench");
         std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
         let ingots_dir = workspace_ingots_dir();
-        let actor_path = ingots_dir.join("actor");
-        let ssz_path = ingots_dir.join("ssz");
-        let rel_actor = pathdiff_from(&pkg_dir, &actor_path);
-        let rel_ssz = pathdiff_from(&pkg_dir, &ssz_path);
+        copy_dir_all(&ingots_dir.join("actor"), &tmp.path().join("actor"));
+        copy_dir_all(&ingots_dir.join("ssz"), &tmp.path().join("ssz"));
         std::fs::write(
             pkg_dir.join("fe.toml"),
-            format!(
-                "[ingot]\nname = \"actor_bench\"\nversion = \"0.1.0\"\n\n[dependencies]\nactor = {{ path = \"{rel_actor}\" }}\nssz = {{ path = \"{rel_ssz}\" }}\n"
-            ),
+            "[ingot]\nname = \"actor_bench\"\nversion = \"0.1.0\"\n\n[dependencies]\nactor = { path = \"../actor\" }\nssz = { path = \"../ssz\" }\n",
         )
         .unwrap();
         std::fs::write(pkg_dir.join("src/lib.fe"), lib_source()).unwrap();
@@ -302,24 +298,18 @@ impl BenchWorkspace {
     }
 }
 
-fn pathdiff_from(base: &std::path::Path, target: &std::path::Path) -> String {
-    let base_comps: Vec<_> = base.components().collect();
-    let target_comps: Vec<_> = target.components().collect();
-    let mut common = 0;
-    while common < base_comps.len()
-        && common < target_comps.len()
-        && base_comps[common] == target_comps[common]
-    {
-        common += 1;
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let dest = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), dest).unwrap();
+        }
     }
-    let mut out = PathBuf::new();
-    for _ in common..base_comps.len() {
-        out.push("..");
-    }
-    for comp in &target_comps[common..] {
-        out.push(comp.as_os_str());
-    }
-    out.to_string_lossy().into_owned()
 }
 
 fn run_check_timed(
@@ -742,13 +732,12 @@ fn nested_compose_beyond_two_levels_is_rejected() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let pkg_dir = tmp.path().join("deep_compose");
     std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
-    let actor_path = workspace_ingots_dir().join("actor");
-    let rel_actor = pathdiff_from(&pkg_dir, &actor_path);
+    let ingots_dir = workspace_ingots_dir();
+    copy_dir_all(&ingots_dir.join("actor"), &tmp.path().join("actor"));
+    copy_dir_all(&ingots_dir.join("ssz"), &tmp.path().join("ssz"));
     std::fs::write(
         pkg_dir.join("fe.toml"),
-        format!(
-            "[ingot]\nname = \"deep_compose\"\nversion = \"0.1.0\"\n\n[dependencies]\nactor = {{ path = \"{rel_actor}\" }}\n"
-        ),
+        "[ingot]\nname = \"deep_compose\"\nversion = \"0.1.0\"\n\n[dependencies]\nactor = { path = \"../actor\" }\n",
     )
     .unwrap();
     std::fs::write(

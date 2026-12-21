@@ -16,37 +16,31 @@ fn workspace_ingots_dir() -> PathBuf {
         .join("ingots")
 }
 
-fn pathdiff_from(base: &Path, target: &Path) -> String {
-    let base_comps: Vec<_> = base.components().collect();
-    let target_comps: Vec<_> = target.components().collect();
-    let mut common = 0;
-    while common < base_comps.len()
-        && common < target_comps.len()
-        && base_comps[common] == target_comps[common]
-    {
-        common += 1;
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("create target dir");
+    for entry in std::fs::read_dir(src).expect("read source dir") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let dest = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), dest).expect("copy file");
+        }
     }
-    let mut out = PathBuf::new();
-    for _ in common..base_comps.len() {
-        out.push("..");
-    }
-    for comp in &target_comps[common..] {
-        out.push(comp.as_os_str());
-    }
-    out.to_string_lossy().into_owned()
 }
 
 fn compile_actor_contracts() -> (RuntimeInstance, RuntimeInstance) {
     let tmp = TempDir::new().expect("create temp ingot dir");
-    let tmp_dir = tmp.path();
-    std::fs::create_dir_all(tmp_dir.join("src")).expect("create temp src dir");
+    let ingots_dir = workspace_ingots_dir();
+    copy_dir_all(&ingots_dir.join("actor"), &tmp.path().join("actor"));
+    copy_dir_all(&ingots_dir.join("ssz"), &tmp.path().join("ssz"));
 
-    let actor_path = workspace_ingots_dir().join("actor");
-    let rel_actor = pathdiff_from(tmp_dir, &actor_path);
-    let fe_toml = format!(
-        "[ingot]\nname = \"actor_sol_entry_test\"\nversion = \"0.1.0\"\n\n[dependencies]\nactor = {{ path = \"{rel_actor}\" }}\n"
-    );
-    std::fs::write(tmp_dir.join("fe.toml"), fe_toml).expect("write fe.toml");
+    let pkg_dir = tmp.path().join("actor_sol_entry_test");
+    std::fs::create_dir_all(pkg_dir.join("src")).expect("create temp src dir");
+
+    let fe_toml = "[ingot]\nname = \"actor_sol_entry_test\"\nversion = \"0.1.0\"\n\n[dependencies]\nactor = { path = \"../actor\" }\n";
+    std::fs::write(pkg_dir.join("fe.toml"), fe_toml).expect("write fe.toml");
 
     let source = r#"use actor::{Fallback, Inert, Outcome, ProtocolItems, SolEntry, SolEntryItems, respond}
 use core::abi::{ByteInput, encode_return_alloc}
@@ -158,10 +152,10 @@ pub contract ActorTokenInert {
     }
 }
 "#;
-    std::fs::write(tmp_dir.join("src/lib.fe"), source).expect("write src/lib.fe");
+    std::fs::write(pkg_dir.join("src/lib.fe"), source).expect("write src/lib.fe");
 
     let mut db = DriverDataBase::default();
-    let url = Url::from_directory_path(tmp_dir).expect("ingot url");
+    let url = Url::from_directory_path(&pkg_dir).expect("ingot url");
     assert!(!driver::init_ingot(&mut db, &url), "init_ingot failed");
     let ingot = db.workspace().containing_ingot(&db, url).expect("ingot");
     let diags = db.run_on_ingot(ingot);
