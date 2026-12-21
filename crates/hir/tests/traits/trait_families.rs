@@ -4545,4 +4545,32 @@ fn diff(_ x: own Fam<trait A>) -> Fam<trait A<Holder<u8>>> {
         ),
         ["8-0000"]
     );
+
+    // Overridden type-alias default does not create a false cycle back to A.
+    let overridden_alias_ok = "\
+struct Fam<P: * -> Constraint> {}
+type Alias<T = Fam<trait A>> = T
+trait A<T = Alias<bool>> {}
+fn same(_ x: own Fam<trait A>) -> Fam<trait A<bool>> {
+    x
+}
+";
+    assert_eq!(
+        diagnostic_codes("family_overridden_alias_no_cycle.fe", overridden_alias_ok),
+        Vec::<String>::new()
+    );
+
+    // Reentering A with its default explicitly supplied terminates without false cycle.
+    let reenter_supplied_ok = "\
+struct Fam<P: * -> Constraint> {}
+struct Holder<U = Fam<trait A<bool>>> {}
+trait A<T = Holder> {}
+fn same(_ x: own Fam<trait A>) -> Fam<trait A<Holder>> {
+    x
+}
+";
+    assert_eq!(
+        diagnostic_codes("family_reenter_supplied_no_cycle.fe", reenter_supplied_ok),
+        Vec::<String>::new()
+    );
 }

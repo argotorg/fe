@@ -46,7 +46,7 @@ use crate::{
     },
     semantic::trait_self_predicate,
     span::{item::LazyBodySpan, path::LazyPathSpan, types::LazyTySpan},
-    visitor::{Visitor, VisitorCtxt, walk_body, walk_path, walk_type, walk_type_alias},
+    visitor::{Visitor, VisitorCtxt, walk_body, walk_path, walk_type},
 };
 use rustc_hash::FxHashSet;
 
@@ -647,7 +647,7 @@ pub(crate) fn trait_default_closed_for_family<'db>(
         return false;
     }
     let mut visiting_owners = FxHashSet::default();
-    visiting_owners.insert(owner);
+    visiting_owners.insert((owner, param_idx));
     let mut visitor = ClosedFamilyDefaultVisitor {
         db,
         cycle_visitor: CycleVisitor {
@@ -745,17 +745,18 @@ fn cycle_check_owner<'db>(item: ItemKind<'db>) -> Option<GenericParamOwner<'db>>
 
 struct CycleVisitor<'db> {
     db: &'db dyn HirAnalysisDb,
-    visiting_owners: FxHashSet<GenericParamOwner<'db>>,
+    visiting_owners: FxHashSet<(GenericParamOwner<'db>, usize)>,
     acyclic_owners: FxHashSet<(GenericParamOwner<'db>, usize)>,
     cyclic: bool,
 }
 
 impl<'db> CycleVisitor<'db> {
     fn visit_owner(&mut self, owner: GenericParamOwner<'db>, supplied_args: usize) {
-        if self.cyclic || self.acyclic_owners.contains(&(owner, supplied_args)) {
+        let key = (owner, supplied_args);
+        if self.cyclic || self.acyclic_owners.contains(&key) {
             return;
         }
-        if !self.visiting_owners.insert(owner) {
+        if !self.visiting_owners.insert(key) {
             self.cyclic = true;
             return;
         }
@@ -763,8 +764,7 @@ impl<'db> CycleVisitor<'db> {
             if has_forward_source_dependency(self.db, owner, view.idx) {
                 continue;
             }
-            if !matches!(owner, GenericParamOwner::TypeAlias(_))
-                && let GenericParam::Const(param) = view.param
+            if let GenericParam::Const(param) = view.param
                 && let Some(ty) = param.ty.to_opt()
             {
                 let mut ctxt =
@@ -783,16 +783,14 @@ impl<'db> CycleVisitor<'db> {
         }
         if !self.cyclic
             && let GenericParamOwner::TypeAlias(alias) = owner
+            && let Some(target_ty) = alias.type_ref(self.db).to_opt()
         {
-            walk_type_alias(
-                self,
-                &mut VisitorCtxt::with_type_alias(self.db, alias),
-                alias,
-            );
+            let mut ctxt = VisitorCtxt::new(self.db, alias.scope(), alias.span().ty());
+            self.visit_ty(&mut ctxt, target_ty);
         }
-        self.visiting_owners.remove(&owner);
+        self.visiting_owners.remove(&key);
         if !self.cyclic {
-            self.acyclic_owners.insert((owner, supplied_args));
+            self.acyclic_owners.insert(key);
         }
     }
 }
