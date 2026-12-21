@@ -14,44 +14,38 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn relative_path(from: &std::path::Path, to: &std::path::Path) -> PathBuf {
-    let from = from.canonicalize().unwrap();
-    let to = to.canonicalize().unwrap();
-    let from_parts: Vec<_> = from.components().collect();
-    let to_parts: Vec<_> = to.components().collect();
-    let common = from_parts
-        .iter()
-        .zip(to_parts.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut rel = PathBuf::new();
-    for _ in common..from_parts.len() {
-        rel.push("..");
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let dest = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &dest);
+        } else {
+            fs::copy(entry.path(), dest).unwrap();
+        }
     }
-    for part in &to_parts[common..] {
-        rel.push(part.as_os_str());
-    }
-    rel
 }
 
 fn check_ingot_source(name: &str, src: &str) -> (bool, String) {
     let temp = tempdir().unwrap();
     let structure_path = repo_root().join("ingots").join("structure");
-    let rel_structure = relative_path(temp.path(), &structure_path);
+    copy_dir_all(&structure_path, &temp.path().join("structure"));
+    let app_dir = temp.path().join("app");
+    fs::create_dir_all(app_dir.join("src")).unwrap();
     fs::write(
-        temp.path().join("fe.toml"),
+        app_dir.join("fe.toml"),
         format!(
-            "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\nstructure = {{ path = \"{}\" }}\n",
-            rel_structure.display()
+            "[ingot]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\nstructure = {{ path = \"../structure\" }}\n"
         ),
     )
     .unwrap();
-    fs::create_dir_all(temp.path().join("src")).unwrap();
-    fs::write(temp.path().join("src").join("lib.fe"), src).unwrap();
+    fs::write(app_dir.join("src").join("lib.fe"), src).unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_fe"))
         .args(["check", "--backend", "native"])
-        .arg(temp.path())
+        .arg(&app_dir)
         .output()
         .unwrap();
     let combined = format!(
