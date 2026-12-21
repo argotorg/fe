@@ -16,7 +16,7 @@
 //! settled imports, to report the ones whose resolution changed after they
 //! settled, at the first lookup that changed: a glob import that settled later
 //! made a name ambiguous, or a forced use imports something after all.
-use std::{cell::RefCell, mem};
+use std::{cell::RefCell, collections::BTreeSet, mem};
 
 use common::{indexmap::IndexMap, ingot::Ingot};
 use petgraph::{algo::tarjan_scc, graphmap::DiGraphMap};
@@ -184,8 +184,8 @@ impl<'db> ImportResolver<'db> {
         // The settled globs that read the imports of each scope, and the ones
         // whose names are out of date.
         let mut readers: FxHashMap<ScopeId<'db>, FxHashSet<usize>> = FxHashMap::default();
-        let mut stale: FxHashSet<usize> = FxHashSet::default();
-        let mut ready: FxHashSet<usize> = (0..uses.len()).collect();
+        let mut stale: BTreeSet<usize> = BTreeSet::new();
+        let mut ready: BTreeSet<usize> = (0..uses.len()).collect();
         // The uses forced since a use last settled.
         let mut forced = Forced::default();
         loop {
