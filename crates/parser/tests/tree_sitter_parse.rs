@@ -962,3 +962,34 @@ fn tree_sitter_agrees_on_record_initializers_in_conditions() {
     }
     assert_eq!(failures, 0, "\n{}", rows.join("\n"));
 }
+
+#[test]
+fn tree_sitter_parses_kind_generic_params_and_ordinary_kind_params() {
+    let mut parser = new_parser();
+    let cases = [
+        (
+            "kind_param_and_arrow_bound",
+            "trait D<kind K, P: K -> Constraint> {\n    fn probe<X: (K)>()\n}\n",
+        ),
+        (
+            "impl_kind_param",
+            "impl<kind K, P: K -> Constraint> D<P> for Forward {}\n",
+        ),
+        (
+            "ordinary_param_named_kind",
+            "struct Boxed<kind, T> {\n    x: kind,\n    y: T,\n}\n",
+        ),
+        (
+            "ordinary_param_named_kind_with_default",
+            "fn f<kind = u8>(_ x: kind) -> kind {\n    x\n}\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let errors = parse_errors(&mut parser, source);
+        assert!(
+            errors.is_empty(),
+            "unexpected tree-sitter parse errors for {name}:\n{}",
+            errors.join("\n"),
+        );
+    }
+}

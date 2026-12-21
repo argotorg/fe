@@ -651,8 +651,24 @@ module.exports = grammar({
 
     generic_param_list: $ => seq(
       $._generic_open,
-      sepTrailing(choice($.type_generic_param, $.const_generic_param, $.shape_generic_param), ','),
+      sepTrailing(
+        choice(
+          $.type_generic_param,
+          $.const_generic_param,
+          $.shape_generic_param,
+          $.kind_generic_param,
+        ),
+        ',',
+      ),
       '>',
+    ),
+
+    // `kind K`: an inferred kind variable on a trait or trait impl.
+    // Matched as a contextual identifier followed by a binder name so `kind`
+    // remains an ordinary identifier everywhere else in the grammar.
+    kind_generic_param: $ => seq(
+      field('keyword', $.identifier),
+      field('name', $._quoted_name),
     ),
 
     // `shape A`: a callable's parameter list
@@ -693,11 +709,13 @@ module.exports = grammar({
       seq('*', optional(seq('->', $._kind_expression))),
       seq('(', $._kind_expression, ')', optional(seq('->', $._kind_expression))),
       seq('Constraint', '->', $._kind_expression),
+      seq($.identifier, '->', $._kind_expression),
     )),
 
     _kind_expression: $ => choice(
       $.kind_bound,
       'Constraint',
+      $.identifier,
     ),
 
     // Uses external scanner token _generic_open instead of '<' to avoid
