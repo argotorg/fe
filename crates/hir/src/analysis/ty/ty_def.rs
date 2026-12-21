@@ -1281,7 +1281,16 @@ impl<'db> TyId<'db> {
             });
 
         let applicable_kind = applicable_ty.kind;
-        if !applicable_kind.does_match(rhs.kind(db)) {
+        let kind_matches = if applicable_kind.has_kind_param() {
+            let mut unifier = KindUnifier::default();
+            let mut param_map = FxHashMap::default();
+            let inst_expected =
+                instantiate_kind_params_to_vars(&applicable_kind, &mut unifier, &mut param_map);
+            unifier.unify(&inst_expected, rhs.kind(db)).is_ok()
+        } else {
+            applicable_kind.does_match(rhs.kind(db))
+        };
+        if !kind_matches {
             return invalid(InvalidCause::KindMismatch {
                 expected: Some(applicable_kind),
                 given: rhs,
@@ -1560,7 +1569,12 @@ impl<'db> TyId<'db> {
     /// Returns the property of the type that can be applied to the `self`.
     pub fn applicable_ty(self, db: &'db dyn HirAnalysisDb) -> Option<ApplicableTyProp<'db>> {
         match self.kind(db) {
-            Kind::Star | Kind::Shape | Kind::Const | Kind::Constraint => None,
+            Kind::Star
+            | Kind::Shape
+            | Kind::Const
+            | Kind::Constraint
+            | Kind::Param(_)
+            | Kind::Var(_) => None,
             Kind::Abs(inner) => Some(ApplicableTyProp {
                 kind: inner.0.clone(),
                 const_ty: None,
@@ -2518,6 +2532,20 @@ fn string_capacity_from_const_ty(db: &dyn HirAnalysisDb, ty: TyId<'_>) -> Option
     const_ty.integer_value(db)?.to_usize()
 }
 
+/// A rigid universal kind binder (`kind K`) identified by its declaring scope
+/// and ordinal within that scope's kind-parameter list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, salsa::SalsaValue)]
+pub struct KindParam<'db> {
+    pub scope: ScopeId<'db>,
+    pub idx: u16,
+    pub name: IdentId<'db>,
+}
+
+/// An inference kind variable created when instantiating a kind-polymorphic
+/// declaration (`kind K`) at a use site or during overlap/impl matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, salsa::SalsaValue)]
+pub struct KindVar(pub u32);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
 pub enum Kind<'db> {
     /// Represents star kind, i.e., `*` kind.
@@ -2549,6 +2577,12 @@ pub enum Kind<'db> {
     /// (e.g. `4` or `const N: usize`). Never matches `*`, `shape`, or any
     /// arrow kind, so type-only positions reject const values automatically.
     Const,
+
+    /// A rigid universal kind binder (`kind K`) in scope.
+    Param(Box<KindParam<'db>>),
+
+    /// An inference kind variable during application or unification.
+    Var(KindVar),
 }
 
 fn find_const_where_type_expected<'db>(
@@ -2579,6 +2613,8 @@ impl<'db> Kind<'db> {
             | (Self::Shape, Self::Shape)
             | (Self::Const, Self::Const)
             | (Self::Constraint, Self::Constraint) => true,
+            (Self::Param(a), Self::Param(b)) => a == b,
+            (Self::Var(a), Self::Var(b)) => a == b,
             (Self::Abs(a), Self::Abs(b)) => a.0.does_match(&b.0) && a.1.does_match(&b.1),
             (Self::ConstAbs(a), Self::ConstAbs(b)) => {
                 (a.0.is_none() || b.0.is_none() || a.0 == b.0) && a.1.does_match(&b.1)
@@ -2595,15 +2631,85 @@ impl<'db> Kind<'db> {
             Self::Constraint => true,
             Self::Abs(inner) => inner.1.yields_constraint(),
             Self::ConstAbs(inner) => inner.1.yields_constraint(),
-            Self::Star | Self::Any | Self::Shape | Self::Const => false,
+            Self::Star | Self::Any | Self::Shape | Self::Const | Self::Param(_) | Self::Var(_) => {
+                false
+            }
         }
     }
 
     fn contains_const_abs(&self) -> bool {
         match self {
-            Self::Star | Self::Constraint | Self::Any | Self::Shape | Self::Const => false,
+            Self::Star
+            | Self::Constraint
+            | Self::Any
+            | Self::Shape
+            | Self::Const
+            | Self::Param(_)
+            | Self::Var(_) => false,
             Self::Abs(inner) => inner.0.contains_const_abs() || inner.1.contains_const_abs(),
             Self::ConstAbs(_) => true,
+        }
+    }
+
+    pub(crate) fn has_kind_param(&self) -> bool {
+        match self {
+            Kind::Param(_) => true,
+            Kind::Abs(inner) => inner.0.has_kind_param() || inner.1.has_kind_param(),
+            Kind::ConstAbs(inner) => inner.1.has_kind_param(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn contains_kind_param(&self, target: KindParam<'db>) -> bool {
+        match self {
+            Self::Param(p) => **p == target,
+            Self::Abs(inner) => {
+                inner.0.contains_kind_param(target) || inner.1.contains_kind_param(target)
+            }
+            Self::ConstAbs(inner) => inner.1.contains_kind_param(target),
+            Self::Star
+            | Self::Constraint
+            | Self::Any
+            | Self::Shape
+            | Self::Const
+            | Self::Var(_) => false,
+        }
+    }
+
+    pub(crate) fn contains_kind_var(&self) -> bool {
+        match self {
+            Self::Var(_) => true,
+            Self::Abs(inner) => inner.0.contains_kind_var() || inner.1.contains_kind_var(),
+            Self::ConstAbs(inner) => inner.1.contains_kind_var(),
+            Self::Star
+            | Self::Constraint
+            | Self::Any
+            | Self::Shape
+            | Self::Const
+            | Self::Param(_) => false,
+        }
+    }
+
+    pub(crate) fn subst_kind_params(&self, map: &[(KindParam<'db>, Kind<'db>)]) -> Kind<'db> {
+        if map.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::Param(p) => map
+                .iter()
+                .find(|(k, _)| k == p.as_ref())
+                .map_or_else(|| self.clone(), |(_, v)| v.clone()),
+            Self::Abs(inner) => Self::abs(
+                inner.0.subst_kind_params(map),
+                inner.1.subst_kind_params(map),
+            ),
+            Self::ConstAbs(inner) => Self::const_abs(inner.0, inner.1.subst_kind_params(map)),
+            Self::Star
+            | Self::Constraint
+            | Self::Any
+            | Self::Shape
+            | Self::Const
+            | Self::Var(_) => self.clone(),
         }
     }
 
@@ -2614,6 +2720,8 @@ impl<'db> Kind<'db> {
             Self::Shape => "shape".to_string(),
             Self::Const => "const".to_string(),
             Self::Any => "_".to_string(),
+            Self::Param(p) => p.name.data(db).to_string(),
+            Self::Var(v) => format!("?K{}", v.0),
             Self::Abs(inner) => {
                 let lhs = inner.0.pretty_print_const_arrow(db, true);
                 let rhs = inner.1.pretty_print_const_arrow(db, false);
@@ -2654,6 +2762,8 @@ impl<'db> Kind<'db> {
             Self::Any => "Any".to_string(),
             Self::Shape => "shape".to_string(),
             Self::Const => "const".to_string(),
+            Self::Param(p) => p.name.data(db).to_string(),
+            Self::Var(v) => format!("?K{}", v.0),
         }
     }
 
@@ -2678,6 +2788,134 @@ impl<'db> Kind<'db> {
             None => format!("{prefix}takes a const where a type is expected"),
         };
         Some(detail)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KindUnifyError {
+    Mismatch,
+    Cycle,
+}
+
+pub(crate) fn instantiate_kind_params_to_vars<'db>(
+    kind: &Kind<'db>,
+    unifier: &mut KindUnifier<'db>,
+    param_map: &mut FxHashMap<KindParam<'db>, Kind<'db>>,
+) -> Kind<'db> {
+    match kind {
+        Kind::Param(kp) => param_map
+            .entry(**kp)
+            .or_insert_with(|| unifier.fresh_var())
+            .clone(),
+        Kind::Abs(inner) => Kind::abs(
+            instantiate_kind_params_to_vars(&inner.0, unifier, param_map),
+            instantiate_kind_params_to_vars(&inner.1, unifier, param_map),
+        ),
+        Kind::ConstAbs(inner) => Kind::const_abs(
+            inner.0,
+            instantiate_kind_params_to_vars(&inner.1, unifier, param_map),
+        ),
+        _ => kind.clone(),
+    }
+}
+
+/// Structural kind unifier with occurs check and snapshot/rollback support.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KindUnifier<'db> {
+    bindings: Vec<Option<Kind<'db>>>,
+    trail: Vec<u32>,
+}
+
+impl<'db> KindUnifier<'db> {
+    pub(crate) fn snapshot(&self) -> (usize, usize) {
+        (self.bindings.len(), self.trail.len())
+    }
+
+    pub(crate) fn rollback_to(&mut self, (bindings_len, trail_len): (usize, usize)) {
+        while self.trail.len() > trail_len {
+            let idx = self.trail.pop().expect("trail pop") as usize;
+            if idx < self.bindings.len() {
+                self.bindings[idx] = None;
+            }
+        }
+        self.bindings.truncate(bindings_len);
+    }
+
+    pub(crate) fn fresh_var(&mut self) -> Kind<'db> {
+        let idx = self.bindings.len() as u32;
+        self.bindings.push(None);
+        Kind::Var(KindVar(idx))
+    }
+
+    pub(crate) fn resolve(&self, kind: &Kind<'db>) -> Kind<'db> {
+        match kind {
+            Kind::Var(v) => match self.bindings.get(v.0 as usize).and_then(|b| b.as_ref()) {
+                Some(bound) => self.resolve(bound),
+                None => Kind::Var(*v),
+            },
+            Kind::Abs(inner) => Kind::abs(self.resolve(&inner.0), self.resolve(&inner.1)),
+            Kind::ConstAbs(inner) => Kind::const_abs(inner.0, self.resolve(&inner.1)),
+            other => other.clone(),
+        }
+    }
+
+    fn occurs(&self, var: KindVar, kind: &Kind<'db>) -> bool {
+        match self.resolve(kind) {
+            Kind::Var(other) => other == var,
+            Kind::Abs(inner) => self.occurs(var, &inner.0) || self.occurs(var, &inner.1),
+            Kind::ConstAbs(inner) => self.occurs(var, &inner.1),
+            _ => false,
+        }
+    }
+
+    fn bind(&mut self, var: KindVar, value: Kind<'db>) -> Result<(), KindUnifyError> {
+        let value = self.resolve(&value);
+        if value == Kind::Var(var) {
+            return Ok(());
+        }
+        // Recovery markers (`Any`) and internal `Const` values are never solutions.
+        if matches!(value, Kind::Any) {
+            return Ok(());
+        }
+        if matches!(value, Kind::Const) {
+            return Err(KindUnifyError::Mismatch);
+        }
+        if self.occurs(var, &value) {
+            return Err(KindUnifyError::Cycle);
+        }
+        if let Some(slot) = self.bindings.get_mut(var.0 as usize) {
+            *slot = Some(value);
+            self.trail.push(var.0);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unify(&mut self, lhs: &Kind<'db>, rhs: &Kind<'db>) -> Result<(), KindUnifyError> {
+        let lhs = self.resolve(lhs);
+        let rhs = self.resolve(rhs);
+        match (lhs, rhs) {
+            (Kind::Any, _) | (_, Kind::Any) => Ok(()),
+            (Kind::Var(v), other) => self.bind(v, other),
+            (other, Kind::Var(v)) => self.bind(v, other),
+            (Kind::Star, Kind::Star)
+            | (Kind::Constraint, Kind::Constraint)
+            | (Kind::Shape, Kind::Shape)
+            | (Kind::Const, Kind::Const) => Ok(()),
+            (Kind::Param(a), Kind::Param(b)) if a == b => Ok(()),
+            (Kind::Abs(a), Kind::Abs(b)) => {
+                self.unify(&a.0, &b.0)?;
+                self.unify(&a.1, &b.1)
+            }
+            (Kind::ConstAbs(a), Kind::ConstAbs(b)) => {
+                // Invalid constant domains never unify to a valid solution.
+                match (a.0, b.0) {
+                    (Some(ta), Some(tb)) if ta == tb => self.unify(&a.1, &b.1),
+                    (None, _) | (_, None) => Err(KindUnifyError::Mismatch),
+                    _ => Err(KindUnifyError::Mismatch),
+                }
+            }
+            _ => Err(KindUnifyError::Mismatch),
+        }
     }
 }
 
@@ -3584,10 +3822,32 @@ impl<'db> HasKind<'db> for TyData<'db> {
                 .unwrap_or(Kind::Star),
             TyData::QualifiedTy(_) => Kind::Star,
             TyData::TyBase(base) => base.kind(db),
-            TyData::TyApp(abs, _) => match abs.kind(db) {
+            TyData::TyApp(abs, arg) => match abs.kind(db) {
                 // `TyId::app` method handles the kind mismatch, so we don't need to verify it again
                 // here.
-                Kind::Abs(inner) => inner.1.clone(),
+                Kind::Abs(inner) => {
+                    if inner.0.has_kind_param() && inner.1.has_kind_param() {
+                        let mut unifier = KindUnifier::default();
+                        let mut param_map = FxHashMap::default();
+                        let inst_expected =
+                            instantiate_kind_params_to_vars(&inner.0, &mut unifier, &mut param_map);
+                        if unifier.unify(&inst_expected, arg.kind(db)).is_ok() {
+                            let mut subst = Vec::new();
+                            for (kp, var_kind) in param_map {
+                                let resolved = unifier.resolve(&var_kind);
+                                if !resolved.contains_kind_var() {
+                                    subst.push((kp, resolved));
+                                } else if *arg.kind(db) == Kind::Any {
+                                    subst.push((kp, Kind::Any));
+                                }
+                            }
+                            if !subst.is_empty() {
+                                return inner.1.subst_kind_params(&subst);
+                            }
+                        }
+                    }
+                    inner.1.clone()
+                }
                 Kind::ConstAbs(inner) => inner.1.clone(),
                 _ => Kind::Any,
             },

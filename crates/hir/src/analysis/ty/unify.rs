@@ -34,7 +34,10 @@ pub(crate) type UnificationTable<'db> = UnificationTableBase<'db, InPlace<Infere
 pub(crate) type PersistentUnificationTable<'db> =
     UnificationTableBase<'db, ena::unify::Persistent<InferenceKey<'db>>>;
 
-pub type Snapshot<U> = ena::unify::Snapshot<U>;
+pub struct Snapshot<U: ena::unify::UnificationStore> {
+    raw: ena::unify::Snapshot<U>,
+    kind: (usize, usize),
+}
 pub type UnificationResult = Result<(), UnificationError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,7 @@ where
 {
     pub db: &'db dyn HirAnalysisDb,
     table: ena::unify::UnificationTable<U>,
+    kind_unifier: super::ty_def::KindUnifier<'db>,
 }
 
 impl<'db, U> UnificationTableBase<'db, U>
@@ -77,6 +81,7 @@ where
         Self {
             db,
             table: ena::unify::UnificationTable::new(),
+            kind_unifier: super::ty_def::KindUnifier::default(),
         }
     }
 
@@ -90,15 +95,19 @@ where
     }
 
     pub fn rollback_to(&mut self, snapshot: Snapshot<U>) {
-        self.table.rollback_to(snapshot);
+        self.table.rollback_to(snapshot.raw);
+        self.kind_unifier.rollback_to(snapshot.kind);
     }
 
     pub fn snapshot(&mut self) -> Snapshot<U> {
-        self.table.snapshot()
+        Snapshot {
+            raw: self.table.snapshot(),
+            kind: self.kind_unifier.snapshot(),
+        }
     }
 
     pub fn commit(&mut self, snapshot: Snapshot<U>) {
-        self.table.commit(snapshot);
+        self.table.commit(snapshot.raw);
     }
 
     pub fn unify<T>(&mut self, lhs: T, rhs: T) -> UnificationResult
@@ -108,7 +117,7 @@ where
         let snapshot = self.snapshot();
         match lhs.unify(self, rhs) {
             Ok(()) => {
-                self.table.commit(snapshot);
+                self.commit(snapshot);
                 Ok(())
             }
             Err(err) => {
@@ -116,6 +125,13 @@ where
                 Err(err)
             }
         }
+    }
+
+    fn unify_kind(&mut self, lhs: &Kind<'db>, rhs: &Kind<'db>) -> UnificationResult {
+        self.kind_unifier.unify(lhs, rhs).map_err(|err| match err {
+            super::ty_def::KindUnifyError::Mismatch => UnificationError::TypeMismatch,
+            super::ty_def::KindUnifyError::Cycle => UnificationError::OccursCheckFailed,
+        })
     }
 
     /// Returns `Ok()` if the two types were unified, otherwise returns an
@@ -126,9 +142,7 @@ where
         let ty1 = ty1.fold_with(self.db, self);
         let ty2 = ty2.fold_with(self.db, self);
 
-        if !ty1.kind(self.db).does_match(ty2.kind(self.db)) {
-            return Err(UnificationError::TypeMismatch);
-        }
+        self.unify_kind(ty1.kind(self.db), ty2.kind(self.db))?;
 
         match (ty1.data(self.db), ty2.data(self.db)) {
             (TyData::TyVar(_), TyData::TyVar(_)) => self.unify_var_var(ty1, ty2),
@@ -575,6 +589,7 @@ where
             &mut FreshVarFolder {
                 table: self,
                 params: FxHashMap::default(),
+                kind_params: FxHashMap::default(),
             },
         )
     }
@@ -855,7 +870,9 @@ impl UnifyValue for InferenceValue<'_> {
     fn unify_values(v1: &Self, v2: &Self) -> Result<Self, Self::Error> {
         match (v1, v2) {
             (InferenceValue::Unbound(k1, sort1), InferenceValue::Unbound(k2, sort2)) => {
-                assert!(k1.does_match(k2));
+                debug_assert!(
+                    k1.does_match(k2) || k1.contains_kind_var() || k2.contains_kind_var()
+                );
                 // Two string literals merge to one that holds both: the longer
                 // length, and a `DynString` fallback if either has it. A literal
                 // can be a `DynString` by default with a short length (one that
@@ -1081,6 +1098,26 @@ where
     table: &'a mut UnificationTableBase<'db, U>,
     // Keyed by full parameter identity: different owners can reuse an index.
     params: FxHashMap<TyId<'db>, TyId<'db>>,
+    // Fresh kind variables for any `Kind::Param` encountered in folded params.
+    kind_params: FxHashMap<super::ty_def::KindParam<'db>, Kind<'db>>,
+}
+
+impl<'db, U> FreshVarFolder<'_, 'db, U>
+where
+    U: UnificationStore<'db>,
+{
+    fn freshen_kind(&mut self, kind: &Kind<'db>) -> Kind<'db> {
+        match kind {
+            Kind::Param(kp) => self
+                .kind_params
+                .entry(**kp)
+                .or_insert_with(|| self.table.kind_unifier.fresh_var())
+                .clone(),
+            Kind::Abs(inner) => Kind::abs(self.freshen_kind(&inner.0), self.freshen_kind(&inner.1)),
+            Kind::ConstAbs(inner) => Kind::const_abs(inner.0, self.freshen_kind(&inner.1)),
+            other => other.clone(),
+        }
+    }
 }
 
 impl<'db, U> TyFolder<'db> for FreshVarFolder<'_, 'db, U>
@@ -1103,7 +1140,16 @@ where
         if let Some(&var) = self.params.get(&ty) {
             return var;
         }
-        let var = self.table.new_var_from_param(ty);
+        let var = if let TyData::TyParam(param) = ty.data(db) {
+            let freshened_kind = self.freshen_kind(&param.kind);
+            if freshened_kind != param.kind {
+                self.table.new_var(TyVarSort::General, &freshened_kind)
+            } else {
+                self.table.new_var_from_param(ty)
+            }
+        } else {
+            self.table.new_var_from_param(ty)
+        };
         self.params.insert(ty, var);
         var
     }

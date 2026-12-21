@@ -3588,7 +3588,21 @@ fn resolve_name_res_reporting<'db>(
                 {
                     let ty = match kind_bound {
                         Partial::Present(kb) => {
-                            TyId::type_of_kind(db, crate::analysis::ty::ty_lower::lower_kind(kb))
+                            if crate::analysis::ty::ty_lower::kind_bound_has_param(kb) {
+                                let cause = InvalidCause::KindMismatch {
+                                    expected: Some(crate::analysis::ty::ty_def::Kind::Star),
+                                    given: TyId::invalid(db, InvalidCause::Other),
+                                };
+                                report(Some(0), &cause);
+                                TyId::invalid(db, cause)
+                            } else {
+                                TyId::type_of_kind(
+                                    db,
+                                    crate::analysis::ty::ty_lower::lower_kind_in_scope(
+                                        db, scope, kb,
+                                    ),
+                                )
+                            }
                         }
                         Partial::Absent => TyId::invalid(db, InvalidCause::ParseError),
                     };

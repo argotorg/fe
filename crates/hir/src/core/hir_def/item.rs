@@ -247,7 +247,7 @@ impl<'db> GenericParamOwner<'db> {
         ItemKind::from(self).top_mod(db)
     }
 
-    pub(in crate::core) fn params_list(self, db: &'db dyn HirDb) -> GenericParamListId<'db> {
+    pub(crate) fn params_list(self, db: &'db dyn HirDb) -> GenericParamListId<'db> {
         match self {
             GenericParamOwner::Func(func) => func.generic_params(db),
             GenericParamOwner::Struct(struct_) => struct_.generic_params(db),
@@ -283,7 +283,7 @@ impl<'db> GenericParamOwner<'db> {
         }
     }
 
-    pub(in crate::core) fn params_span(self) -> LazyGenericParamListSpan<'db> {
+    pub(crate) fn params_span(self) -> LazyGenericParamListSpan<'db> {
         match self {
             GenericParamOwner::Func(func) => func.span().generic_params(),
             GenericParamOwner::Struct(struct_) => struct_.span().generic_params(),

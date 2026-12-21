@@ -173,7 +173,7 @@ where
     }
 
     pub(super) fn empty_generic_params(&self) -> GenericParamListId<'db> {
-        GenericParamListId::new(self.db(), vec![])
+        GenericParamListId::new(self.db(), vec![], vec![])
     }
 
     pub(super) fn empty_where_clause(&self) -> WhereClauseId<'db> {
@@ -249,6 +249,7 @@ where
                     })
                 })
                 .collect::<Vec<_>>(),
+            vec![],
         );
         (list, idents.map(|(ident, _)| self.ty_ident(ident)))
     }

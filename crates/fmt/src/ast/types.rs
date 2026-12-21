@@ -566,6 +566,12 @@ impl ToDoc for ast::GenericParam {
                 );
                 alloc.text("shape ").append(name)
             }
+            GenericParamKind::Kind(kind_param) => {
+                let alloc = &ctx.alloc;
+                let name =
+                    super::items::declared_name_doc(ctx, kind_param.name(), kind_param.name_hole());
+                alloc.text("kind ").append(name)
+            }
         }
     }
 }

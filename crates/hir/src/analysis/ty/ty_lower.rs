@@ -2020,7 +2020,11 @@ impl<'db> GenericParamCollector<'db> {
                 GenericParam::Type(param) => {
                     let name = param.name;
 
-                    let kind = lower_kind_in_bounds(param.bounds.as_slice());
+                    let kind = lower_kind_in_bounds_in_scope(
+                        hir_db,
+                        self.owner.scope(),
+                        param.bounds.as_slice(),
+                    );
                     let default_hir_ty = param.default_ty;
                     self.params
                         .push(TyParamPrecursor::ty_param(name, kind, default_hir_ty));
@@ -2278,11 +2282,94 @@ fn non_recursive_const_param_ty<'db>(
     }
 }
 
+/// Returns the universal kind binders (`kind K`) declared on `owner`.
+/// Only `Trait` and `ImplTrait` headers admit kind binders.
+pub(crate) fn owner_kind_params<'db>(
+    db: &'db dyn HirAnalysisDb,
+    owner: GenericParamOwner<'db>,
+) -> Vec<super::ty_def::KindParam<'db>> {
+    if !matches!(
+        owner,
+        GenericParamOwner::Trait(_) | GenericParamOwner::ImplTrait(_)
+    ) {
+        return Vec::new();
+    }
+    let scope = owner.scope();
+    owner
+        .params_list(db)
+        .kind_params(db)
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, kp)| {
+            let name = kp.name.to_opt()?;
+            let idx = u16::try_from(idx).ok()?;
+            Some(super::ty_def::KindParam { scope, idx, name })
+        })
+        .collect()
+}
+
+/// Resolves a kind variable name `name` in `scope`, checking `Trait` and
+/// `ImplTrait` headers (and the enclosing `Trait` or `ImplTrait` for a method).
+pub(crate) fn resolve_kind_param_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    name: &str,
+) -> Option<super::ty_def::KindParam<'db>> {
+    let find_in_owner = |owner: GenericParamOwner<'db>| {
+        owner_kind_params(db, owner)
+            .into_iter()
+            .find(|kp| kp.name.data(db).as_str() == name)
+    };
+    match scope.item() {
+        ItemKind::Trait(t) => find_in_owner(GenericParamOwner::Trait(t)),
+        ItemKind::ImplTrait(it) => find_in_owner(GenericParamOwner::ImplTrait(it)),
+        ItemKind::Func(_) => {
+            let parent = scope.parent(db)?;
+            match parent.item() {
+                ItemKind::Trait(t) => find_in_owner(GenericParamOwner::Trait(t)),
+                ItemKind::ImplTrait(it) => find_in_owner(GenericParamOwner::ImplTrait(it)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Computes the solved kind substitution for a `TraitInstId`'s `kind K`
+/// parameters by unifying the trait's formal parameter kinds against the
+/// actual argument kinds in `trait_inst`.
+pub(crate) fn solve_trait_kind_subst<'db>(
+    db: &'db dyn HirAnalysisDb,
+    trait_inst: super::trait_def::TraitInstId<'db>,
+) -> Vec<(super::ty_def::KindParam<'db>, Kind<'db>)> {
+    let trait_ = trait_inst.def(db);
+    let kind_params = owner_kind_params(db, GenericParamOwner::Trait(trait_));
+    if kind_params.is_empty() {
+        return Vec::new();
+    }
+    let mut unifier = super::ty_def::KindUnifier::default();
+    let var_map: Vec<_> = kind_params
+        .iter()
+        .map(|&kp| (kp, unifier.fresh_var()))
+        .collect();
+    let formals = trait_.params(db);
+    let actuals = trait_inst.args(db);
+    for (&formal, &actual) in formals.iter().zip(actuals.iter()) {
+        let expected = formal.kind(db).subst_kind_params(&var_map);
+        let _ = unifier.unify(&expected, actual.kind(db));
+    }
+    var_map
+        .into_iter()
+        .map(|(kp, kv)| (kp, unifier.resolve(&kv)))
+        .collect()
+}
+
 pub(crate) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
     match kind {
         HirKindBound::Mono => Kind::Star,
         HirKindBound::Constraint => Kind::Constraint,
         HirKindBound::Shape => Kind::Shape,
+        HirKindBound::Param(_) => Kind::Any,
         HirKindBound::Abs(lhs, rhs) => match (lhs, rhs) {
             (Partial::Present(lhs), Partial::Present(rhs)) => {
                 Kind::Abs(Box::new((lower_kind(lhs), lower_kind(rhs))))
@@ -2298,12 +2385,91 @@ pub(crate) fn lower_kind<'db>(kind: &HirKindBound) -> Kind<'db> {
     }
 }
 
+pub(crate) fn kind_bound_has_param(kind: &HirKindBound) -> bool {
+    match kind {
+        HirKindBound::Param(_) => true,
+        HirKindBound::Abs(lhs, rhs) => {
+            matches!(lhs, Partial::Present(l) if kind_bound_has_param(l))
+                || matches!(rhs, Partial::Present(r) if kind_bound_has_param(r))
+        }
+        HirKindBound::Mono | HirKindBound::Constraint | HirKindBound::Shape => false,
+    }
+}
+
+pub(crate) fn find_unbound_kind_param<'a, 'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    kind: &'a HirKindBound,
+) -> Option<&'a str> {
+    match kind {
+        HirKindBound::Param(name) => {
+            if resolve_kind_param_in_scope(db, scope, name.as_str()).is_none() {
+                Some(name.as_str())
+            } else {
+                None
+            }
+        }
+        HirKindBound::Abs(lhs, rhs) => {
+            if let Partial::Present(l) = lhs
+                && let Some(found) = find_unbound_kind_param(db, scope, l)
+            {
+                return Some(found);
+            }
+            if let Partial::Present(r) = rhs {
+                return find_unbound_kind_param(db, scope, r);
+            }
+            None
+        }
+        HirKindBound::Mono | HirKindBound::Constraint | HirKindBound::Shape => None,
+    }
+}
+
+pub(crate) fn lower_kind_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    kind: &HirKindBound,
+) -> Kind<'db> {
+    match kind {
+        HirKindBound::Mono => Kind::Star,
+        HirKindBound::Constraint => Kind::Constraint,
+        HirKindBound::Shape => Kind::Shape,
+        HirKindBound::Param(name) => resolve_kind_param_in_scope(db, scope, name.as_str())
+            .map_or(Kind::Any, |kp| Kind::Param(Box::new(kp))),
+        HirKindBound::Abs(lhs, rhs) => match (lhs, rhs) {
+            (Partial::Present(lhs), Partial::Present(rhs)) => Kind::Abs(Box::new((
+                lower_kind_in_scope(db, scope, lhs),
+                lower_kind_in_scope(db, scope, rhs),
+            ))),
+            (Partial::Present(lhs), Partial::Absent) => {
+                Kind::Abs(Box::new((lower_kind_in_scope(db, scope, lhs), Kind::Any)))
+            }
+            (Partial::Absent, Partial::Present(rhs)) => {
+                Kind::Abs(Box::new((Kind::Any, lower_kind_in_scope(db, scope, rhs))))
+            }
+            (Partial::Absent, Partial::Absent) => Kind::Abs(Box::new((Kind::Any, Kind::Any))),
+        },
+    }
+}
+
 /// Helper for extracting a lowered kind from a slice of HIR `TypeBound`s.
 /// Returns the first kind bound if present.
 pub(crate) fn lower_kind_in_bounds<'db>(bounds: &[TypeBound<'db>]) -> Option<Kind<'db>> {
     for bound in bounds {
         if let TypeBound::Kind(Partial::Present(k)) = bound {
             return Some(lower_kind(k));
+        }
+    }
+    None
+}
+
+pub(crate) fn lower_kind_in_bounds_in_scope<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    bounds: &[TypeBound<'db>],
+) -> Option<Kind<'db>> {
+    for bound in bounds {
+        if let TypeBound::Kind(Partial::Present(k)) = bound {
+            return Some(lower_kind_in_scope(db, scope, k));
         }
     }
     None

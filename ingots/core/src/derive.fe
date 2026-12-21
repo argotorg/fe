@@ -3,14 +3,15 @@ use ingot::reflect::Reflect
 
 /// Compile-time derivation protocol for `impl<...> Tr for T with (Provider)`.
 ///
-/// Providers implement `Derive<trait Tr>` (where `P` is a `* -> Constraint`
-/// trait family). All three hooks are ordinary colour-free functions gated by
-/// the sealed `Reflect` capability:
+/// Providers implement `Derive<trait Tr>` (where `P` is a `K -> Constraint`
+/// trait family; `K` is inferred as `*` for ordinary traits and `* -> *` for
+/// unary container traits). All three hooks are ordinary colour-free functions
+/// gated by the sealed `Reflect` capability:
 /// - `requires` emits additional `where` predicates checked on the derived impl header.
 /// - `interface` emits associated types and signature declarations visible during
 ///   interface closure.
 /// - `derive` emits the full member implementations installed in `Stage::Prepared`.
-pub trait Derive<P: * -> Constraint> {
+pub trait Derive<kind K, P: K -> Constraint> {
     fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
         empty<Where>()
     }

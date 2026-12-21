@@ -75,6 +75,7 @@ pub fn lower_hir_kind_local<'db>(k: &HirKindBound) -> Kind<'db> {
         HirKindBound::Mono => Kind::Star,
         HirKindBound::Constraint => Kind::Constraint,
         HirKindBound::Shape => Kind::Shape,
+        HirKindBound::Param(_) => Kind::Any,
         HirKindBound::Abs(lhs, rhs) => {
             let lhs_k = match lhs {
                 Partial::Present(inner) => lower_hir_kind_local(inner),
@@ -3631,7 +3632,11 @@ impl<'db> WherePredicateView<'db> {
         use crate::hir_def::Partial;
         for b in &self.hir_pred(db).bounds {
             if let TypeBound::Kind(Partial::Present(kb)) = b {
-                return Some(lower_hir_kind_local(kb));
+                return Some(crate::analysis::ty::ty_lower::lower_kind_in_scope(
+                    db,
+                    self.clause.owner.scope(),
+                    kb,
+                ));
             }
         }
         None
@@ -3702,10 +3707,24 @@ impl<'db> WherePredicateView<'db> {
                     out.extend(bview.diags(db));
                 }
                 TypeBound::Kind(crate::hir_def::Partial::Present(kb)) => {
-                    let expected = lower_hir_kind_local(kb);
+                    let span = self.span().bounds().bound(i).kind_bound();
+                    if crate::analysis::ty::ty_lower::find_unbound_kind_param(
+                        db,
+                        self.clause.owner.scope(),
+                        kb,
+                    )
+                    .is_some()
+                    {
+                        out.push(TyLowerDiag::KindBoundNotAllowed(span.into()).into());
+                        continue;
+                    }
+                    let expected = crate::analysis::ty::ty_lower::lower_kind_in_scope(
+                        db,
+                        self.clause.owner.scope(),
+                        kb,
+                    );
                     let actual = subject.kind(db);
                     if !actual.does_match(&expected) {
-                        let span = self.span().bounds().bound(i).kind_bound();
                         out.push(
                             TyLowerDiag::InconsistentKindBound {
                                 span: span.into(),
@@ -5686,7 +5705,8 @@ impl<'db> GenericParamOwner<'db> {
     }
 
     pub fn params(self, db: &'db dyn HirDb) -> impl Iterator<Item = GenericParamView<'db>> + 'db {
-        self.params_list(db)
+        let params_list = self.params_list(db);
+        params_list
             .data(db)
             .iter()
             .enumerate()
@@ -5694,6 +5714,7 @@ impl<'db> GenericParamOwner<'db> {
                 owner: self,
                 param,
                 idx,
+                ast_idx: params_list.ordinary_ast_idx(db, idx),
             })
     }
 }
@@ -5705,7 +5726,7 @@ impl<'db> GenericParamView<'db> {
     /// source span via `SpannedHirDb`, without requiring callers to manually
     /// cross-link list spans with indices.
     pub fn span(&self) -> crate::span::params::LazyGenericParamSpan<'db> {
-        self.owner.params_span().param(self.idx)
+        self.owner.params_span().param(self.ast_idx)
     }
 
     /// Lazy span atom for the parameter's name token.
@@ -5852,10 +5873,10 @@ impl<'db> TraitAssocTypeView<'db> {
     ///
     /// Associated `shape` declarations carry a synthetic `KindBound::Shape` with no AST bound
     /// list and are excluded so every emitted diagnostic has a source span.
-    pub(crate) fn kind_bounds(
+    pub(crate) fn raw_kind_bounds(
         self,
         db: &'db dyn HirDb,
-    ) -> impl Iterator<Item = (usize, Kind<'db>)> + 'db {
+    ) -> impl Iterator<Item = (usize, &'db crate::hir_def::KindBound)> + 'db {
         self.bounds_raw(db)
             .iter()
             .enumerate()
@@ -5863,7 +5884,7 @@ impl<'db> TraitAssocTypeView<'db> {
                 TypeBound::Kind(crate::hir_def::Partial::Present(kb))
                     if !matches!(kb, crate::hir_def::KindBound::Shape) =>
                 {
-                    Some((idx, lower_hir_kind_local(kb)))
+                    Some((idx, kb))
                 }
                 _ => None,
             })

@@ -103,15 +103,36 @@ impl<'db> GenericArgListId<'db> {
     }
 }
 
+/// A universal kind binder declared in a generic parameter list (`kind K`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, salsa::SalsaValue)]
+pub struct KindGenericParam<'db> {
+    pub name: Partial<IdentId<'db>>,
+    /// Position in the AST generic parameter list (for leading-group validation and spans).
+    pub ast_idx: usize,
+}
+
 #[salsa::interned]
 #[derive(Debug)]
 pub struct GenericParamListId<'db> {
     pub data: Vec<GenericParam<'db>>,
+    pub kind_params: Vec<KindGenericParam<'db>>,
 }
 
 impl GenericParamListId<'_> {
     pub fn len(&self, db: &dyn HirDb) -> usize {
         self.data(db).len()
+    }
+
+    /// Maps an ordinary parameter index in `self.data(db)` back to its AST
+    /// index in the source `GenericParamList`.
+    pub fn ordinary_ast_idx(&self, db: &dyn HirDb, ordinary_idx: usize) -> usize {
+        let mut ast_idx = ordinary_idx;
+        for kp in self.kind_params(db) {
+            if kp.ast_idx <= ast_idx {
+                ast_idx += 1;
+            }
+        }
+        ast_idx
     }
 }
 
@@ -202,6 +223,7 @@ pub struct GenericParamView<'db> {
     pub param: &'db GenericParam<'db>,
     pub owner: GenericParamOwner<'db>,
     pub idx: usize,
+    pub ast_idx: usize,
 }
 
 impl<'db> GenericParamView<'db> {
@@ -467,6 +489,8 @@ pub enum KindBound {
     Constraint,
     /// A `shape A` parameter's kind: a callable's parameter list.
     Shape,
+    /// A named kind variable `K` bound by an enclosing `kind K` binder.
+    Param(String),
     /// `* -> *`
     Abs(Partial<Box<KindBound>>, Partial<Box<KindBound>>),
 }

@@ -377,7 +377,7 @@ impl<'db> ScopeId<'db> {
         }
     }
 
-    pub fn name_span(self, _db: &'db dyn HirDb) -> Option<DynLazySpan<'db>> {
+    pub fn name_span(self, db: &'db dyn HirDb) -> Option<DynLazySpan<'db>> {
         match self {
             ScopeId::Item(item) => item.name_span(),
 
@@ -393,7 +393,10 @@ impl<'db> ScopeId<'db> {
 
             ScopeId::GenericParam(parent, idx) => {
                 let parent_owner = GenericParamOwner::from_item_opt(parent)?;
-                let param_span = parent_owner.params_span().param(idx as usize);
+                let ast_idx = parent_owner
+                    .params_list(db)
+                    .ordinary_ast_idx(db, idx as usize);
+                let param_span = parent_owner.params_span().param(ast_idx);
                 Some(param_span.name().into())
             }
 

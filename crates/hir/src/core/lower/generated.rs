@@ -179,6 +179,7 @@ impl<'db> FileLowerCtxt<'db> {
                 ast::GenericParamKind::Shape(sp) => sp
                     .name()
                     .map(|t| (CaptureDomain::Type, t.text().to_string())),
+                ast::GenericParamKind::Kind(_) => None,
             })
             .collect()
     }

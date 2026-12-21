@@ -148,8 +148,10 @@ ast_node! {
     /// `T`
     /// `T: Trait`
     /// `const N: usize`
+    /// `shape A`
+    /// `kind K`
     pub struct GenericParam,
-    SK::TypeGenericParam | SK::ConstGenericParam | SK::ShapeGenericParam,
+    SK::TypeGenericParam | SK::ConstGenericParam | SK::ShapeGenericParam | SK::KindGenericParam,
 }
 impl GenericParam {
     /// Returns the specific kind of the generic parameter.
@@ -164,6 +166,9 @@ impl GenericParam {
             SK::ShapeGenericParam => {
                 GenericParamKind::Shape(AstNode::cast(self.syntax().clone()).unwrap())
             }
+            SK::KindGenericParam => {
+                GenericParamKind::Kind(AstNode::cast(self.syntax().clone()).unwrap())
+            }
             _ => unreachable!(),
         }
     }
@@ -173,11 +178,13 @@ impl GenericParam {
 /// `Type` is either `T` or `T: Trait`.
 /// `Const` is `const N: usize`.
 /// `Shape` is `shape A`.
+/// `Kind` is `kind K`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::From, derive_more::TryInto)]
 pub enum GenericParamKind {
     Type(TypeGenericParam),
     Const(ConstGenericParam),
     Shape(ShapeGenericParam),
+    Kind(KindGenericParam),
 }
 
 impl GenericParamKind {
@@ -186,6 +193,7 @@ impl GenericParamKind {
             GenericParamKind::Type(param) => param.syntax(),
             GenericParamKind::Const(param) => param.syntax(),
             GenericParamKind::Shape(param) => param.syntax(),
+            GenericParamKind::Kind(param) => param.syntax(),
         }
     }
 }
@@ -259,6 +267,27 @@ impl ShapeGenericParam {
     }
 
     /// The parameter's name, after the `shape` keyword.
+    pub fn name(&self) -> Option<SyntaxToken> {
+        self.syntax()
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| token.kind() == SK::Ident)
+            .nth(1)
+    }
+}
+
+ast_node! {
+    /// A kind generic parameter, `kind K`.
+    pub struct KindGenericParam,
+    SK::KindGenericParam,
+}
+impl KindGenericParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
+    /// The parameter's name, after the `kind` keyword.
     pub fn name(&self) -> Option<SyntaxToken> {
         self.syntax()
             .children_with_tokens()
@@ -737,6 +766,10 @@ ast_node! {
 impl KindBoundMono {
     pub fn is_constraint(&self) -> bool {
         support::token(self.syntax(), SK::Ident).is_some_and(|token| token.text() == "Constraint")
+    }
+
+    pub fn ident(&self) -> Option<SyntaxToken> {
+        support::token(self.syntax(), SK::Ident)
     }
 }
 
