@@ -1,0 +1,13 @@
+---
+source: crates/uitest/tests/ty_check.rs
+expression: diags
+input_file: fixtures/ty_check/const_eval/ctfe_derive_requires_error.fe
+---
+error[6-0003]: trait bound is not satisfied
+   ┌─ ctfe_derive_requires_error.fe:44:5
+   │
+44 │     w.weight()
+   │     ^^^^^^^^^^
+   │     │
+   │     `Wrap<NoWeigh>` doesn't implement `Weigh`
+   │     trait bound `NoWeigh: Weigh` is not satisfied

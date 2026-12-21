@@ -225,6 +225,7 @@ impl<'db> LazyGenericParamSpan<'db> {
                     ast::GenericParamKind::Type(p) => p.name(),
                     ast::GenericParamKind::Const(p) => p.name(),
                     ast::GenericParamKind::Shape(p) => p.name(),
+                    ast::GenericParamKind::Kind(p) => p.name(),
                 }
                 .map(Into::into)
             })

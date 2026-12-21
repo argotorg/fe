@@ -91,11 +91,141 @@ impl ModuleAnalysisPass for ParsingPass {
         db: &'db dyn HirAnalysisDb,
         top_mod: TopLevelMod<'db>,
     ) -> Vec<Box<dyn DiagnosticVoucher>> {
-        parse_file_impl(db, top_mod)
+        parse_file_impl(db, top_mod.file(db))
             .errors
             .iter()
             .map(|d| Box::new(d.clone()) as _)
             .collect::<Vec<_>>()
+    }
+}
+
+/// Diagnostic voucher wrapping a [`crate::core::generation::GenerationDiagEntry`].
+#[derive(Clone, Debug)]
+pub struct GenerationDiag<'db>(pub crate::core::generation::GenerationDiagEntry<'db>);
+
+impl DiagnosticVoucher for GenerationDiag<'_> {
+    fn to_complete(
+        &self,
+        db: &dyn crate::analysis::diagnostics::SpannedHirAnalysisDb,
+    ) -> common::diagnostics::CompleteDiagnostic {
+        use crate::span::LazySpan;
+
+        let entry = &self.0;
+        let diag = &entry.frozen;
+        let request_span = db.workspace().get(db, &diag.file).map(|file| {
+            common::diagnostics::Span::new(
+                file,
+                diag.range,
+                common::diagnostics::SpanKind::Original,
+            )
+        });
+        let primary_resolved = entry.primary_site.as_ref().and_then(|s| s.resolve(db));
+        let call_resolved = entry.call_site.as_ref().and_then(|s| s.resolve(db));
+
+        let primary_span = primary_resolved.clone().or_else(|| request_span.clone());
+        let mut subs = vec![common::diagnostics::SubDiagnostic::new(
+            common::diagnostics::LabelStyle::Primary,
+            diag.message.clone(),
+            primary_span.clone(),
+        )];
+
+        if let Some(call_span) = call_resolved
+            && primary_span.as_ref() != Some(&call_span)
+        {
+            subs.push(common::diagnostics::SubDiagnostic::new(
+                common::diagnostics::LabelStyle::Secondary,
+                "reported here".to_string(),
+                Some(call_span),
+            ));
+        }
+
+        if let Some(request_note) = entry.request_note
+            && let Some(req_span) = request_span
+            && primary_span.as_ref() != Some(&req_span)
+        {
+            subs.push(common::diagnostics::SubDiagnostic::new(
+                common::diagnostics::LabelStyle::Secondary,
+                request_note.to_string(),
+                Some(req_span),
+            ));
+        }
+
+        for label in &diag.secondary_labels {
+            let sec_span = db.workspace().get(db, &label.file).map(|file| {
+                common::diagnostics::Span::new(
+                    file,
+                    label.range,
+                    common::diagnostics::SpanKind::Original,
+                )
+            });
+            subs.push(common::diagnostics::SubDiagnostic::new(
+                common::diagnostics::LabelStyle::Secondary,
+                label.message.clone(),
+                sec_span,
+            ));
+        }
+        let code = if diag.is_pending_dependency {
+            common::diagnostics::GlobalErrorCode::new(
+                common::diagnostics::DiagnosticPass::Generation,
+                0,
+            )
+        } else {
+            common::diagnostics::GlobalErrorCode::new(
+                common::diagnostics::DiagnosticPass::TyCheck,
+                90,
+            )
+        };
+        common::diagnostics::CompleteDiagnostic::new(
+            common::diagnostics::Severity::Error,
+            diag.message.clone(),
+            subs,
+            Vec::new(),
+            code,
+        )
+    }
+}
+
+/// Analysis pass that collects compile-time `Derive` and `Generate` diagnostics.
+#[derive(Clone, Copy)]
+pub struct GenerationAnalysisPass {}
+
+impl ModuleAnalysisPass for GenerationAnalysisPass {
+    fn run_on_module<'db>(
+        &mut self,
+        db: &'db dyn HirAnalysisDb,
+        top_mod: TopLevelMod<'db>,
+    ) -> Vec<Box<dyn DiagnosticVoucher + 'db>> {
+        let Some(file_url) = top_mod.file(db).url(db) else {
+            return Vec::new();
+        };
+        let ingot = top_mod.ingot(db);
+        let mut out: Vec<Box<dyn DiagnosticVoucher + 'db>> =
+            crate::core::generation::ingot_generation_diagnostics(db, ingot)
+                .iter()
+                .filter(|diag| diag.frozen.file == file_url)
+                .map(|diag| Box::new(GenerationDiag(diag.clone())) as _)
+                .collect();
+
+        // Nested request errors inside `derive_items` are only lowered at
+        // `Stage::Prepared` once `ingot_generation_gate` succeeds.
+        if top_mod.stage(db) == common::ingot::Stage::Prepared
+            && crate::core::generation::ingot_generation_gate(db, ingot)
+        {
+            for (range, err) in &top_mod.scope_graph(db).generation_errors {
+                out.push(Box::new(GenerationDiag(
+                    crate::core::generation::GenerationDiagEntry::from_frozen(
+                        common::generation::FrozenGenerationDiag {
+                            message: err.clone(),
+                            file: file_url.clone(),
+                            range: *range,
+                            is_pending_dependency: false,
+                            secondary_labels: Vec::new(),
+                        },
+                    ),
+                )) as _);
+            }
+        }
+        out
     }
 }
 

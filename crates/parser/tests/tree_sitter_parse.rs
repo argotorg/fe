@@ -610,10 +610,14 @@ const TREE_SITTER_UNREADABLE: &[&str] = &[
 fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
     let mut parser = new_parser();
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let const_where_fixtures = manifest.join("../uitest/fixtures/ty_check/const_where");
+    let malformed_condition =
+        const_where_fixtures.join("unparsable_condition_reports_only_the_parse_error.fe");
+    let mut checked_malformed_condition = false;
     let dirs = [
         manifest.join("test_files/syntax_node/items"),
         manifest.join("../fmt/tests/fixtures"),
-        manifest.join("../uitest/fixtures/ty_check/const_where"),
+        const_where_fixtures,
         manifest.join("../../ingots/core/src"),
         manifest.join("../../ingots/std/src"),
     ];
@@ -632,6 +636,17 @@ fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
                 .replace("\r\n", "\n");
+            if path == malformed_condition {
+                let (_, native_errors) = parse_source_file(&source, RecoveryMode::NoRecover);
+                let tree_sitter_errors = parse_errors(&mut parser, &source);
+                assert!(!native_errors.is_empty(), "native parser accepted {source}");
+                assert!(
+                    !tree_sitter_errors.is_empty(),
+                    "tree-sitter accepted {source}"
+                );
+                checked_malformed_condition = true;
+                continue;
+            }
             let expected = parser_item_shapes(&source);
             let found = tree_sitter_item_shapes(&mut parser, &source);
             compared.extend(
@@ -648,6 +663,10 @@ fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
             }
         }
     }
+    assert!(
+        checked_malformed_condition,
+        "missing malformed condition fixture"
+    );
     assert!(disagreements.is_empty(), "{}", disagreements.join("\n"));
     assert_eq!(
         compared.into_iter().collect::<Vec<_>>(),
@@ -942,4 +961,35 @@ fn tree_sitter_agrees_on_record_initializers_in_conditions() {
         ));
     }
     assert_eq!(failures, 0, "\n{}", rows.join("\n"));
+}
+
+#[test]
+fn tree_sitter_parses_kind_generic_params_and_ordinary_kind_params() {
+    let mut parser = new_parser();
+    let cases = [
+        (
+            "kind_param_and_arrow_bound",
+            "trait D<kind K, P: K -> Constraint> {\n    fn probe<X: (K)>()\n}\n",
+        ),
+        (
+            "impl_kind_param",
+            "impl<kind K, P: K -> Constraint> D<P> for Forward {}\n",
+        ),
+        (
+            "ordinary_param_named_kind",
+            "struct Boxed<kind, T> {\n    x: kind,\n    y: T,\n}\n",
+        ),
+        (
+            "ordinary_param_named_kind_with_default",
+            "fn f<kind = u8>(_ x: kind) -> kind {\n    x\n}\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let errors = parse_errors(&mut parser, source);
+        assert!(
+            errors.is_empty(),
+            "unexpected tree-sitter parse errors for {name}:\n{}",
+            errors.join("\n"),
+        );
+    }
 }

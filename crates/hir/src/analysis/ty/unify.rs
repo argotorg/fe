@@ -34,7 +34,10 @@ pub(crate) type UnificationTable<'db> = UnificationTableBase<'db, InPlace<Infere
 pub(crate) type PersistentUnificationTable<'db> =
     UnificationTableBase<'db, ena::unify::Persistent<InferenceKey<'db>>>;
 
-pub type Snapshot<U> = ena::unify::Snapshot<U>;
+pub struct Snapshot<U: ena::unify::UnificationStore> {
+    raw: ena::unify::Snapshot<U>,
+    kind: (usize, usize),
+}
 pub type UnificationResult = Result<(), UnificationError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,7 @@ where
 {
     pub db: &'db dyn HirAnalysisDb,
     table: ena::unify::UnificationTable<U>,
+    kind_unifier: super::ty_def::KindUnifier<'db>,
 }
 
 impl<'db, U> UnificationTableBase<'db, U>
@@ -77,6 +81,7 @@ where
         Self {
             db,
             table: ena::unify::UnificationTable::new(),
+            kind_unifier: super::ty_def::KindUnifier::default(),
         }
     }
 
@@ -90,15 +95,19 @@ where
     }
 
     pub fn rollback_to(&mut self, snapshot: Snapshot<U>) {
-        self.table.rollback_to(snapshot);
+        self.table.rollback_to(snapshot.raw);
+        self.kind_unifier.rollback_to(snapshot.kind);
     }
 
     pub fn snapshot(&mut self) -> Snapshot<U> {
-        self.table.snapshot()
+        Snapshot {
+            raw: self.table.snapshot(),
+            kind: self.kind_unifier.snapshot(),
+        }
     }
 
     pub fn commit(&mut self, snapshot: Snapshot<U>) {
-        self.table.commit(snapshot);
+        self.table.commit(snapshot.raw);
     }
 
     pub fn unify<T>(&mut self, lhs: T, rhs: T) -> UnificationResult
@@ -108,7 +117,7 @@ where
         let snapshot = self.snapshot();
         match lhs.unify(self, rhs) {
             Ok(()) => {
-                self.table.commit(snapshot);
+                self.commit(snapshot);
                 Ok(())
             }
             Err(err) => {
@@ -116,6 +125,13 @@ where
                 Err(err)
             }
         }
+    }
+
+    fn unify_kind(&mut self, lhs: &Kind<'db>, rhs: &Kind<'db>) -> UnificationResult {
+        self.kind_unifier.unify(lhs, rhs).map_err(|err| match err {
+            super::ty_def::KindUnifyError::Mismatch => UnificationError::TypeMismatch,
+            super::ty_def::KindUnifyError::Cycle => UnificationError::OccursCheckFailed,
+        })
     }
 
     /// Returns `Ok()` if the two types were unified, otherwise returns an
@@ -126,9 +142,7 @@ where
         let ty1 = ty1.fold_with(self.db, self);
         let ty2 = ty2.fold_with(self.db, self);
 
-        if !ty1.kind(self.db).does_match(ty2.kind(self.db)) {
-            return Err(UnificationError::TypeMismatch);
-        }
+        self.unify_kind(ty1.kind(self.db), ty2.kind(self.db))?;
 
         match (ty1.data(self.db), ty2.data(self.db)) {
             (TyData::TyVar(_), TyData::TyVar(_)) => self.unify_var_var(ty1, ty2),
@@ -292,6 +306,86 @@ where
             }
             (TyData::AssocTy(_), _) | (_, TyData::AssocTy(_)) => {
                 // Associated types should be resolved before unification
+                Err(UnificationError::TypeMismatch)
+            }
+            (TyData::TypeEval(e1), TyData::TypeEval(e2)) => {
+                use super::ty_def::{TypeEvalArg, TypeEvalData};
+                if e1 == e2 {
+                    return Ok(());
+                }
+                match (e1.data(self.db), e2.data(self.db)) {
+                    (
+                        TypeEvalData::Call {
+                            callee: c1,
+                            generic_args: g1,
+                            args: a1,
+                        },
+                        TypeEvalData::Call {
+                            callee: c2,
+                            generic_args: g2,
+                            args: a2,
+                        },
+                    ) if c1 == c2 && g1.len() == g2.len() && a1.len() == a2.len() => {
+                        for (&t1, &t2) in g1.iter().zip(g2.iter()) {
+                            self.unify_ty(t1, t2)?;
+                        }
+                        for (arg1, arg2) in a1.iter().zip(a2.iter()) {
+                            match (arg1, arg2) {
+                                (TypeEvalArg::Type(t1), TypeEvalArg::Type(t2)) => {
+                                    self.unify_ty(*t1, *t2)?;
+                                }
+                                (TypeEvalArg::Const(k1), TypeEvalArg::Const(k2)) => {
+                                    self.unify_ty(
+                                        TyId::const_ty(self.db, *k1),
+                                        TyId::const_ty(self.db, *k2),
+                                    )?;
+                                }
+                                _ => return Err(UnificationError::TypeMismatch),
+                            }
+                        }
+                        Ok(())
+                    }
+                    (
+                        TypeEvalData::Expr {
+                            body: b1,
+                            capture: cap1,
+                        },
+                        TypeEvalData::Expr {
+                            body: b2,
+                            capture: cap2,
+                        },
+                    ) if b1 == b2
+                        || type_expr_bodies_structurally_equal(
+                            self.db,
+                            *b1,
+                            *b2,
+                            e1.kind(self.db),
+                        ) =>
+                    {
+                        if cap1 == cap2 {
+                            return Ok(());
+                        }
+                        let Some((s1, s2)) = cap1.complete(self.db).zip(cap2.complete(self.db))
+                        else {
+                            return Err(UnificationError::TypeMismatch);
+                        };
+                        if s1.domain() != s2.domain() {
+                            return Err(UnificationError::TypeMismatch);
+                        }
+                        let v1 = s1.values();
+                        let v2 = s2.values();
+                        if v1.len() != v2.len() {
+                            return Err(UnificationError::TypeMismatch);
+                        }
+                        for (&t1, &t2) in v1.iter().zip(v2.iter()) {
+                            self.unify_ty(t1, t2)?;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(UnificationError::TypeMismatch),
+                }
+            }
+            (TyData::TypeEval(_), _) | (_, TyData::TypeEval(_)) => {
                 Err(UnificationError::TypeMismatch)
             }
 
@@ -495,6 +589,7 @@ where
             &mut FreshVarFolder {
                 table: self,
                 params: FxHashMap::default(),
+                kind_params: FxHashMap::default(),
             },
         )
     }
@@ -775,7 +870,9 @@ impl UnifyValue for InferenceValue<'_> {
     fn unify_values(v1: &Self, v2: &Self) -> Result<Self, Self::Error> {
         match (v1, v2) {
             (InferenceValue::Unbound(k1, sort1), InferenceValue::Unbound(k2, sort2)) => {
-                assert!(k1.does_match(k2));
+                debug_assert!(
+                    k1.does_match(k2) || k1.contains_kind_var() || k2.contains_kind_var()
+                );
                 // Two string literals merge to one that holds both: the longer
                 // length, and a `DynString` fallback if either has it. A literal
                 // can be a `DynString` by default with a short length (one that
@@ -1001,6 +1098,26 @@ where
     table: &'a mut UnificationTableBase<'db, U>,
     // Keyed by full parameter identity: different owners can reuse an index.
     params: FxHashMap<TyId<'db>, TyId<'db>>,
+    // Fresh kind variables for any `Kind::Param` encountered in folded params.
+    kind_params: FxHashMap<super::ty_def::KindParam<'db>, Kind<'db>>,
+}
+
+impl<'db, U> FreshVarFolder<'_, 'db, U>
+where
+    U: UnificationStore<'db>,
+{
+    fn freshen_kind(&mut self, kind: &Kind<'db>) -> Kind<'db> {
+        match kind {
+            Kind::Param(kp) => self
+                .kind_params
+                .entry(**kp)
+                .or_insert_with(|| self.table.kind_unifier.fresh_var())
+                .clone(),
+            Kind::Abs(inner) => Kind::abs(self.freshen_kind(&inner.0), self.freshen_kind(&inner.1)),
+            Kind::ConstAbs(inner) => Kind::const_abs(inner.0, self.freshen_kind(&inner.1)),
+            other => other.clone(),
+        }
+    }
 }
 
 impl<'db, U> TyFolder<'db> for FreshVarFolder<'_, 'db, U>
@@ -1023,7 +1140,16 @@ where
         if let Some(&var) = self.params.get(&ty) {
             return var;
         }
-        let var = self.table.new_var_from_param(ty);
+        let var = if let TyData::TyParam(param) = ty.data(db) {
+            let freshened_kind = self.freshen_kind(&param.kind);
+            if freshened_kind != param.kind {
+                self.table.new_var(TyVarSort::General, &freshened_kind)
+            } else {
+                self.table.new_var_from_param(ty)
+            }
+        } else {
+            self.table.new_var_from_param(ty)
+        };
         self.params.insert(ty, var);
         var
     }
@@ -1045,6 +1171,136 @@ where
         }
         capture.fold_ranges(db, self)
     }
+}
+
+/// Compares two inline type-expression bodies by resolved structure so two
+/// textually/semantically identical inline conditionals (e.g. `if B { u256 } else { u64 }`)
+/// in different source positions unify as the same neutral type.
+fn type_expr_bodies_structurally_equal<'db>(
+    db: &'db dyn HirAnalysisDb,
+    b1: crate::hir_def::Body<'db>,
+    b2: crate::hir_def::Body<'db>,
+    kind: &Kind<'db>,
+) -> bool {
+    use crate::analysis::ty::ty_check::{BodyOwner, infer_body};
+    use crate::hir_def::{Expr, ExprId, Partial, Stmt};
+
+    let expected = TyId::type_of_kind(db, kind.clone());
+    let (_, typed1) = infer_body(db, BodyOwner::AnonConstBody { body: b1, expected });
+    let (_, typed2) = infer_body(db, BodyOwner::AnonConstBody { body: b2, expected });
+
+    fn expr_eq<'db>(
+        db: &'db dyn HirAnalysisDb,
+        b1: crate::hir_def::Body<'db>,
+        b2: crate::hir_def::Body<'db>,
+        typed1: &crate::analysis::ty::ty_check::TypedBody<'db>,
+        typed2: &crate::analysis::ty::ty_check::TypedBody<'db>,
+        e1: ExprId,
+        e2: ExprId,
+    ) -> bool {
+        let Some(d1) = b1.exprs(db).get(e1).and_then(|e| e.clone().to_opt()) else {
+            return false;
+        };
+        let Some(d2) = b2.exprs(db).get(e2).and_then(|e| e.clone().to_opt()) else {
+            return false;
+        };
+        match (d1, d2) {
+            (Expr::Lit(l1), Expr::Lit(l2)) => l1 == l2,
+            (Expr::Path(_), Expr::Path(_)) => {
+                use crate::analysis::ty::ty_check::{ValuePathRef, canonical_size_equality_const};
+                match (typed1.value_path_ref(e1), typed2.value_path_ref(e2)) {
+                    (Some(ValuePathRef::TypeConst(t1)), Some(ValuePathRef::TypeConst(t2))) => {
+                        let norm = |b: crate::hir_def::Body<'db>, t: TyId<'db>| match t.data(db) {
+                            TyData::ConstTy(c) => {
+                                TyId::const_ty(db, canonical_size_equality_const(db, b.scope(), *c))
+                            }
+                            _ => t,
+                        };
+                        norm(b1, t1) == norm(b2, t2)
+                    }
+                    (r1 @ Some(_), r2) => r1 == r2,
+                    _ => false,
+                }
+            }
+            (Expr::Bin(l1, r1, op1), Expr::Bin(l2, r2, op2)) => {
+                op1 == op2
+                    && expr_eq(db, b1, b2, typed1, typed2, l1, l2)
+                    && expr_eq(db, b1, b2, typed1, typed2, r1, r2)
+            }
+            (Expr::Un(x1, op1), Expr::Un(x2, op2)) => {
+                op1 == op2 && expr_eq(db, b1, b2, typed1, typed2, x1, x2)
+            }
+            (Expr::If(c1, t1, el1), Expr::If(c2, t2, el2)) => {
+                let cond_eq = match (b1.conds(db).get(c1), b2.conds(db).get(c2)) {
+                    (
+                        Some(Partial::Present(crate::hir_def::Cond::Expr(ce1))),
+                        Some(Partial::Present(crate::hir_def::Cond::Expr(ce2))),
+                    ) => expr_eq(db, b1, b2, typed1, typed2, *ce1, *ce2),
+                    _ => false,
+                };
+                cond_eq
+                    && expr_eq(db, b1, b2, typed1, typed2, t1, t2)
+                    && match (el1, el2) {
+                        (Some(a), Some(b)) => expr_eq(db, b1, b2, typed1, typed2, a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (Expr::Block(s1, k1), Expr::Block(s2, k2)) => {
+                if k1 != k2 || s1.len() != s2.len() {
+                    return false;
+                }
+                s1.iter().zip(s2.iter()).all(|(&st1, &st2)| {
+                    match (
+                        b1.stmts(db).get(st1).and_then(|s| s.clone().to_opt()),
+                        b2.stmts(db).get(st2).and_then(|s| s.clone().to_opt()),
+                    ) {
+                        (Some(Stmt::Expr(x1)), Some(Stmt::Expr(x2))) => {
+                            expr_eq(db, b1, b2, typed1, typed2, x1, x2)
+                        }
+                        _ => false,
+                    }
+                })
+            }
+            (Expr::Tuple(t1), Expr::Tuple(t2)) => {
+                t1.len() == t2.len()
+                    && t1
+                        .iter()
+                        .zip(t2.iter())
+                        .all(|(&x1, &x2)| expr_eq(db, b1, b2, typed1, typed2, x1, x2))
+            }
+            (Expr::ArrayRep(v1, l1), Expr::ArrayRep(v2, l2)) => {
+                expr_eq(db, b1, b2, typed1, typed2, v1, v2) && l1.to_opt().is_some() && l1 == l2
+            }
+            (Expr::Call(_, a1), Expr::Call(_, a2)) => {
+                let (Some(c1), Some(c2)) = (typed1.callable_expr(e1), typed2.callable_expr(e2))
+                else {
+                    return false;
+                };
+                c1.callable_def() == c2.callable_def()
+                    && c1.generic_args() == c2.generic_args()
+                    && a1.len() == a2.len()
+                    && a1
+                        .iter()
+                        .zip(a2.iter())
+                        .all(|(x1, x2)| expr_eq(db, b1, b2, typed1, typed2, x1.expr, x2.expr))
+            }
+            (
+                Expr::Match(sc1, Partial::Present(arms1)),
+                Expr::Match(sc2, Partial::Present(arms2)),
+            ) => {
+                expr_eq(db, b1, b2, typed1, typed2, sc1, sc2)
+                    && arms1.len() == arms2.len()
+                    && arms1.iter().zip(arms2.iter()).all(|(a1, a2)| {
+                        b1.pats(db).get(a1.pat) == b2.pats(db).get(a2.pat)
+                            && expr_eq(db, b1, b2, typed1, typed2, a1.body, a2.body)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    expr_eq(db, b1, b2, typed1, typed2, b1.expr(db), b2.expr(db))
 }
 
 #[cfg(test)]

@@ -47,9 +47,8 @@ use crate::analysis::ty::trait_def::{ImplementorId, impls_for_trait_def};
 use crate::semantic::{
     EffectRequirementKey, FieldView, FuncParamView, ImplAssocTypeView, InherentImplAdmissibility,
     VariantView, WherePredicateBoundView, WherePredicateView, assoc_ty_value_diags,
-    constraints_for, has_access_in_every_impl, header_constraints_for, lower_hir_kind_local,
-    param_env, returned_shapes, shape_contract_diag, signature_mentions_maybe_mut,
-    trait_returns_shape, trait_self_predicate,
+    constraints_for, has_access_in_every_impl, header_constraints_for, param_env, returned_shapes,
+    shape_contract_diag, signature_mentions_maybe_mut, trait_returns_shape, trait_self_predicate,
 };
 
 /// Unified "pull" diagnostics surface for HIR items and views.
@@ -758,9 +757,14 @@ impl<'db> Trait<'db> {
             };
             let subject = TyId::assoc_ty(db, formal, name);
             let actual_kind = subject.kind(db);
-            for (idx, expected) in assoc.kind_bounds(db) {
+            for (idx, kb) in assoc.raw_kind_bounds(db) {
+                let span = assoc.span().bounds().bound(idx).kind_bound();
+                if ty::ty_lower::kind_bound_has_param(kb) {
+                    diags.push(TyLowerDiag::KindBoundNotAllowed(span.into()).into());
+                    continue;
+                }
+                let expected = ty::ty_lower::lower_kind_in_scope(db, scope, kb);
                 if !actual_kind.does_match(&expected) {
-                    let span = assoc.span().bounds().bound(idx).kind_bound();
                     diags.push(
                         TyLowerDiag::InconsistentKindBound {
                             span: span.into(),
@@ -1300,7 +1304,7 @@ impl<'db> ImplTrait<'db> {
         // the type's own ingot can implement a core trait for it.
         let copy = ty::corelib::resolve_core_trait(db, self.scope(), &["marker", "Copy"])?;
         let adt_ty = ty.base_ty(db);
-        if impls_for_trait_def(db, adt.ingot(db), copy)
+        if impls_for_trait_def(db, adt.ingot_view(db), copy)
             .iter()
             .any(|implementor| implementor.self_ty(db).base_ty(db) == adt_ty)
         {
@@ -2073,6 +2077,13 @@ impl<'db> VariantView<'db> {
         };
 
         let enum_ = self.owner;
+        let is_core_meta_carrier_enum = enum_.top_mod(db).ingot(db).kind(db)
+            == common::ingot::IngotKind::Core
+            && enum_.top_mod(db).name(db).data(db) == "meta"
+            && enum_
+                .name(db)
+                .to_opt()
+                .is_some_and(|name| name.data(db) == "DiagSite");
         let var = EnumVariant::new(enum_, self.idx);
         let scope = var.scope();
         let assumptions = constraints_for(db, enum_.into());
@@ -2138,6 +2149,17 @@ impl<'db> VariantView<'db> {
                         span: span.clone().into(),
                         ty,
                         mode: "a field",
+                    }
+                    .into(),
+                );
+                continue;
+            }
+            if ty.contains_compile_time_only(db) && !is_core_meta_carrier_enum {
+                out.push(
+                    TyLowerDiag::CompileTimeOnlyType {
+                        span: span.clone().into(),
+                        ty,
+                        position: "a field",
                     }
                     .into(),
                 );
@@ -2384,9 +2406,13 @@ impl<'db> GenericParamOwner<'db> {
 
             for (i, bound) in tp.bounds.iter().enumerate() {
                 if let TypeBound::Kind(Partial::Present(kb)) = bound {
-                    let expected = lower_hir_kind_local(kb);
+                    let span = view.span().into_type_param().bounds().bound(i).kind_bound();
+                    if ty::ty_lower::find_unbound_kind_param(db, self.scope(), kb).is_some() {
+                        out.push(TyLowerDiag::KindBoundNotAllowed(span.into()).into());
+                        continue;
+                    }
+                    let expected = ty::ty_lower::lower_kind_in_scope(db, self.scope(), kb);
                     if !actual.does_match(&expected) {
-                        let span = view.span().into_type_param().bounds().bound(i).kind_bound();
                         out.push(
                             TyLowerDiag::InconsistentKindBound {
                                 span: span.into(),
@@ -2513,6 +2539,83 @@ impl<'db> GenericParamView<'db> {
     }
 }
 
+impl<'db> GenericParamOwner<'db> {
+    fn diags_kind_params(self, db: &'db dyn HirAnalysisDb) -> Vec<TyDiagCollection<'db>> {
+        use rustc_hash::FxHashSet;
+
+        let mut out = Vec::new();
+        let params_list = self.params_list(db);
+        let kind_params = params_list.kind_params(db);
+        if kind_params.is_empty() {
+            return out;
+        }
+        let allowed_owner = matches!(
+            self,
+            GenericParamOwner::Trait(_) | GenericParamOwner::ImplTrait(_)
+        );
+        let ordinary_names: FxHashSet<_> = params_list
+            .data(db)
+            .iter()
+            .filter_map(|p| p.name().to_opt())
+            .collect();
+        let mut seen_names = FxHashSet::default();
+        let param_set = crate::analysis::ty::ty_lower::collect_generic_params(db, self);
+        let offset = param_set.offset_to_explicit_params_position(db);
+        let explicit_params = &param_set.params(db)[offset..];
+
+        for (ord, kp) in kind_params.iter().enumerate() {
+            let span: DynLazySpan<'db> = self.params_span().param(kp.ast_idx).into();
+            if !allowed_owner {
+                out.push(TyLowerDiag::KindBoundNotAllowed(span).into());
+                continue;
+            }
+            if kp.ast_idx != ord {
+                out.push(TyLowerDiag::KindBoundNotAllowed(span).into());
+                continue;
+            }
+            let Some(name) = kp.name.to_opt() else {
+                continue;
+            };
+            let name_str = name.data(db).as_str();
+            if matches!(name_str, "Constraint" | "shape" | "const" | "kind" | "Self")
+                || !seen_names.insert(name)
+                || ordinary_names.contains(&name)
+            {
+                out.push(TyLowerDiag::KindBoundNotAllowed(span).into());
+                continue;
+            }
+            let kind_param = crate::analysis::ty::ty_def::KindParam {
+                scope: self.scope(),
+                idx: ord as u16,
+                name,
+            };
+            let used_in_header = explicit_params
+                .iter()
+                .any(|p| p.kind(db).contains_kind_param(kind_param));
+            if !used_in_header {
+                out.push(TyLowerDiag::KindBoundNotAllowed(span).into());
+            }
+        }
+        if let GenericParamOwner::Trait(t) = self {
+            let self_kind = t.self_param(db).kind(db);
+            for (ord, kp) in kind_params.iter().enumerate() {
+                if let Some(name) = kp.name.to_opt() {
+                    let kind_param = crate::analysis::ty::ty_def::KindParam {
+                        scope: self.scope(),
+                        idx: ord as u16,
+                        name,
+                    };
+                    if self_kind.contains_kind_param(kind_param) {
+                        let span: DynLazySpan<'db> = self.params_span().param(kp.ast_idx).into();
+                        out.push(TyLowerDiag::KindBoundNotAllowed(span).into());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
     type Diagnostic = TyDiagCollection<'db>;
 
@@ -2521,6 +2624,7 @@ impl<'db> Diagnosable<'db> for GenericParamOwner<'db> {
         out.extend(self.diags_check_duplicate_names(db));
         out.extend(self.diags_const_param_types(db));
         out.extend(self.diags_params_defined_in_parent(db));
+        out.extend(self.diags_kind_params(db));
         out.extend(self.diags_kind_bounds(db));
         out.extend(self.diags_trait_bounds(db));
         out.extend(self.diags_non_trailing_defaults(db));
@@ -2579,10 +2683,10 @@ impl<'db> Diagnosable<'db> for Func<'db> {
             && let Some(func_def) = self.as_callable(db)
             && let Some(self_ty) = impl_.admissible_inherent_impl_ty(db)
         {
-            let ingot = self.top_mod(db).ingot(db);
+            let view = self.top_mod(db).ingot_view(db);
             for cand in probe_method(
                 db,
-                ingot,
+                view,
                 MethodProbe {
                     receiver: self_ty,
                     assumptions: param_env(db, impl_.into()),

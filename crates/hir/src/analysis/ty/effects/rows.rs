@@ -144,6 +144,8 @@ pub struct RowComponentRequirement<'db> {
 /// them: each as far as the view selects the implementations involved.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, SalsaValue, Default)]
 pub struct RowExpansion<'db> {
+    /// The instance's starting requirements could not be instantiated.
+    pub(crate) instantiation_failed: bool,
     /// The components, depth first in entry order, as effect requirements
     /// numbered after the function's own. Numbers are particular to the
     /// view; paths are not.

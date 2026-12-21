@@ -119,6 +119,12 @@ pub fn lower_to_rmir<'db>(
         .chain(normalized_body.normalized.roots.iter().map(|root| root.ty))
         .chain(normalized_body.locals.iter().map(|local| local.ty))
     {
+        if ty.contains_compile_time_only(db) {
+            return Err(LowerError::Unsupported(format!(
+                "compile-time-only type `{}` cannot be lowered to runtime code",
+                ty.pretty_print(db)
+            )));
+        }
         validate_runtime_array_extents_in_env(db, type_env, ty)?;
     }
     check_runtime_body_supported(db, semantic.key(db), &normalized_body)?;
@@ -362,7 +368,9 @@ fn expr_requires_runtime_eval_when_erased(expr: &NExpr<'_>) -> bool {
         | NExpr::GetEnumTag { .. }
         | NExpr::IsEnumVariant { .. }
         | NExpr::CodeRegionOffset { .. }
-        | NExpr::CodeRegionLen { .. } => false,
+        | NExpr::CodeRegionLen { .. }
+        | NExpr::ConstructType { .. }
+        | NExpr::ItemQuote { .. } => false,
     }
 }
 
@@ -990,7 +998,9 @@ impl<'db> RmirEmitter<'db> {
                 | NExpr::IsEnumVariant { .. }
                 | NExpr::Call { .. }
                 | NExpr::CodeRegionOffset { .. }
-                | NExpr::CodeRegionLen { .. } => false,
+                | NExpr::CodeRegionLen { .. }
+                | NExpr::ConstructType { .. }
+                | NExpr::ItemQuote { .. } => false,
             };
             if self.value_class(temp) == Some(&slot_class)
                 && !stored_by_normalized_root
@@ -1355,6 +1365,9 @@ impl<'db> RmirEmitter<'db> {
                     },
                 );
             }
+            NExpr::ConstructType { .. } | NExpr::ItemQuote { .. } => {
+                unreachable!("compile-time type construction cannot reach runtime MIR lowering")
+            }
         }
     }
 
@@ -1561,7 +1574,11 @@ impl<'db> RmirEmitter<'db> {
             | SemConstValue::Enum { .. } => {
                 self.lower_non_scalar_const_as_class(bb, value, ty, &aggregate)
             }
-            SemConstValue::Unit | SemConstValue::Scalar { .. } | SemConstValue::Description(..) => {
+            SemConstValue::Unit
+            | SemConstValue::Type(_)
+            | SemConstValue::Meta { .. }
+            | SemConstValue::Scalar { .. }
+            | SemConstValue::Description(..) => {
                 panic!("semantic const should lower as a natural runtime value: {value:?}")
             }
         }
@@ -1968,7 +1985,11 @@ impl<'db> RmirEmitter<'db> {
                 self.lower_enum_values(bb, dst, layout, *variant, &field_values);
                 dst
             }
-            SemConstValue::Unit | SemConstValue::Scalar { .. } | SemConstValue::Description(..) => {
+            SemConstValue::Unit
+            | SemConstValue::Type(_)
+            | SemConstValue::Meta { .. }
+            | SemConstValue::Scalar { .. }
+            | SemConstValue::Description(..) => {
                 panic!("expected non-scalar semantic const, found {value:?}")
             }
         }
@@ -5036,7 +5057,9 @@ impl<'db> RmirEmitter<'db> {
             | NExpr::IsEnumVariant { .. }
             | NExpr::Call { .. }
             | NExpr::CodeRegionOffset { .. }
-            | NExpr::CodeRegionLen { .. } => false,
+            | NExpr::CodeRegionLen { .. }
+            | NExpr::ConstructType { .. }
+            | NExpr::ItemQuote { .. } => false,
         }
     }
 

@@ -83,7 +83,7 @@ pub(crate) fn ty_pin<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>) -> Pin {
         return Pin::Pinned(space);
     }
     let solve_cx = TraitSolveCx::new(db, scope).with_assumptions(PredicateListId::empty_list(db));
-    let may_apply = impls_for_trait_def(db, adt.ingot(db), pinned)
+    let may_apply = impls_for_trait_def(db, adt.ingot_view(db), pinned)
         .iter()
         .any(|implementor| {
             // A pin to another space is an error at the implementation.
@@ -229,7 +229,10 @@ fn holds<'db>(db: &'db dyn HirAnalysisDb, ty: TyId<'db>, param: TyId<'db>) -> bo
         return true;
     }
     match ty.base_ty(db).data(db) {
-        TyData::AssocTy(_) | TyData::QualifiedTy(_) => true,
+        TyData::AssocTy(_)
+        | TyData::QualifiedTy(_)
+        | TyData::TypeEval(_)
+        | TyData::Invalid(super::ty_def::InvalidCause::DeferredTypeExpr) => true,
         TyData::TyBase(TyBase::Adt(adt)) => {
             let held = adt_field_params(db, *adt);
             ty.generic_args(db)
@@ -248,6 +251,73 @@ fn adt_field_params_cycle_initial<'db>(
     adt: AdtDef<'db>,
 ) -> Vec<bool> {
     vec![true; adt.params(db).len()]
+}
+
+/// Whether `ty` is or structurally holds a compile-time-only type (such as
+/// `Type`), which cannot appear in runtime data structures, ABI/storage
+/// layout, or runtime codegen.
+#[salsa::tracked(returns(copy), cycle_initial = ty_contains_compile_time_only_cycle_initial)]
+pub(crate) fn ty_contains_compile_time_only<'db>(
+    db: &'db dyn HirAnalysisDb,
+    ty: TyId<'db>,
+) -> bool {
+    if ty.is_type_val(db).is_some()
+        || ty.is_core_compile_time_root(db)
+        || ty.is_core_meta_carrier(db)
+    {
+        return true;
+    }
+    if let Some((_, target)) = ty.as_capability(db) {
+        return ty_contains_compile_time_only(db, target);
+    }
+    let (base, args) = ty.decompose_ty_app(db);
+    match base.data(db) {
+        TyData::TyBase(TyBase::TypeVal(_)) => true,
+        TyData::TyBase(TyBase::Prim(PrimTy::Tuple(_) | PrimTy::Array | PrimTy::Ptr(_))) => args
+            .iter()
+            .any(|&arg| !arg.is_const_ty(db) && ty_contains_compile_time_only(db, arg)),
+        TyData::TyBase(TyBase::Closure(closure)) => closure
+            .captures(db)
+            .iter()
+            .any(|&cap| ty_contains_compile_time_only(db, cap)),
+        TyData::TyBase(TyBase::Adt(adt)) => {
+            let held = adt_field_params(db, *adt);
+            if args.iter().enumerate().any(|(idx, &arg)| {
+                held.get(idx).copied().unwrap_or(true)
+                    && !arg.is_const_ty(db)
+                    && ty_contains_compile_time_only(db, arg)
+            }) {
+                return true;
+            }
+            adt_def_contains_compile_time_only(db, *adt)
+        }
+        _ => false,
+    }
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = adt_def_contains_compile_time_only_cycle_initial)]
+fn adt_def_contains_compile_time_only<'db>(db: &'db dyn HirAnalysisDb, adt: AdtDef<'db>) -> bool {
+    adt.fields(db).iter().any(|variant| {
+        variant
+            .iter_types(db)
+            .any(|field| ty_contains_compile_time_only(db, *field.skip_binder()))
+    })
+}
+
+fn adt_def_contains_compile_time_only_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: AdtDef<'db>,
+) -> bool {
+    false
+}
+
+fn ty_contains_compile_time_only_cycle_initial<'db>(
+    _: &'db dyn HirAnalysisDb,
+    _: salsa::Id,
+    _: TyId<'db>,
+) -> bool {
+    false
 }
 
 impl<'db> AdtDef<'db> {
@@ -318,6 +388,13 @@ impl<'db> AdtDef<'db> {
         match self.adt_ref(db) {
             AdtRef::Enum(e) => e.top_mod(db).ingot(db),
             AdtRef::Struct(s) => s.top_mod(db).ingot(db),
+        }
+    }
+
+    pub(crate) fn ingot_view(self, db: &'db dyn HirAnalysisDb) -> crate::hir_def::IngotView<'db> {
+        match self.adt_ref(db) {
+            AdtRef::Enum(e) => e.top_mod(db).ingot_view(db),
+            AdtRef::Struct(s) => s.top_mod(db).ingot_view(db),
         }
     }
 

@@ -14,7 +14,7 @@ mod domain;
 mod place;
 mod refine;
 mod space;
-mod trust;
+pub(crate) mod trust;
 
 use std::{collections::VecDeque, fmt, iter};
 
@@ -38,12 +38,12 @@ use crate::{
             SemanticInstance, SemanticInstanceKey, contract_init_decode_key,
             core_method_callee_key,
             diagnostics::{
-                BlockedSemanticBody, SemanticDiagnosticId, SemanticDiagnosticSpan,
-                SemanticNormalizationFailure,
+                BlockedSemanticBody, SemanticDiagnostic, SemanticDiagnosticId,
+                SemanticDiagnosticKind, SemanticDiagnosticSpan, SemanticNormalizationFailure,
             },
             identity_semantic_instance_key,
             normalized::{
-                NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NStatementId,
+                NBlockId, NDataProjection, NDropTarget, NExpr, NPlace, NPlaceBase, NStatementId,
                 NStatementKind, NormalizedBody, SemanticBodyAdmission, normalize_semantic_body,
                 runtime_semantic_body_admission, semantic_body_admission,
             },
@@ -460,41 +460,56 @@ fn collect_semantic_access_with_blocked<'db>(
             let root = entry
                 .then(|| root_semantic_instance_key(db, owner).ok())
                 .flatten();
-            iter::once(identity_semantic_instance_key(db, owner)).chain(root)
-        })
-        .map(|key| {
-            (
-                SemanticInstance::new(db, key),
-                None::<SemanticDiagnosticSpan>,
-            )
+            iter::once(identity_semantic_instance_key(db, owner))
+                .chain(root)
+                .map(move |key| {
+                    (
+                        SemanticInstance::new(db, key),
+                        None::<SemanticDiagnosticSpan>,
+                        entry,
+                    )
+                })
         })
         .collect();
     // Warnings are reported once, for the module's own bodies.
-    let own: FxHashSet<_> = pending.iter().map(|(instance, _)| *instance).collect();
+    let own: FxHashSet<_> = pending.iter().map(|(instance, _, _)| *instance).collect();
     let trust = UnsafeTrust::for_root(db, top_mod);
     let mut seen = FxHashSet::default();
+    let mut seen_runtime = FxHashSet::default();
     let mut seen_diags = FxHashSet::default();
     let mut seen_untrusted = FxHashSet::default();
     let mut diags: Vec<Box<dyn DiagnosticVoucher + 'db>> = Vec::new();
-    while let Some((instance, call)) = pending.pop_front() {
-        if !seen.insert(instance) {
+    while let Some((instance, call, is_runtime)) = pending.pop_front() {
+        let first_visit = seen.insert(instance);
+        let first_runtime_visit = is_runtime && seen_runtime.insert(instance);
+        if !first_visit && !first_runtime_visit {
             continue;
         }
         let owner = instance.key(db).owner(db);
-        if let (Some(trust), Some(call)) = (&trust, &call)
-            && let Some(site) = trust.untrusted_site(db, owner)
-            && seen_untrusted.insert((owner.scope().ingot(db), call.clone()))
+        if first_runtime_visit {
+            emit_runtime_compile_time_only_diags(db, instance, &mut diags);
+        }
+        if first_visit
+            && let Some(trust) = &trust
+            && let Some((untrusted_ingot, site)) = trust.untrusted_site(db, owner)
         {
-            diags.push(Box::new(UntrustedUnsafeUse {
-                root: top_mod.ingot(db),
-                call: call.clone(),
-                user: owner,
-                site,
-            }));
+            let call_origin = call.clone().unwrap_or(SemanticDiagnosticSpan::Origin {
+                owner,
+                origin: site,
+            });
+            if seen_untrusted.insert((untrusted_ingot, call_origin.clone())) {
+                diags.push(Box::new(UntrustedUnsafeUse {
+                    root: top_mod.ingot(db),
+                    untrusted_ingot,
+                    call: call_origin,
+                    user: owner,
+                    site,
+                }));
+            }
         }
         match body_check(db, instance) {
             SemanticAccessCheckResult::Ok { warnings, .. } => {
-                if own.contains(&instance) {
+                if first_visit && own.contains(&instance) {
                     diags.extend(
                         warnings
                             .iter()
@@ -539,20 +554,88 @@ fn collect_semantic_access_with_blocked<'db>(
                     }
                 };
                 pending.extend(
-                    callees
-                        .into_iter()
-                        .map(|(key, call)| (SemanticInstance::new(db, key), Some(call))),
+                    callees.into_iter().map(|(key, call)| {
+                        (SemanticInstance::new(db, key), Some(call), is_runtime)
+                    }),
                 );
             }
-            SemanticAccessCheckResult::Blocked(body) => blocked.push(body.clone()),
+            SemanticAccessCheckResult::Blocked(body) => {
+                if first_visit {
+                    blocked.push(body.clone());
+                }
+            }
             SemanticAccessCheckResult::Err(diag) => {
-                if seen_diags.insert(*diag) {
+                if first_visit && seen_diags.insert(*diag) {
                     diags.push(Box::new(*diag));
                 }
             }
         }
     }
     diags
+}
+
+fn emit_runtime_compile_time_only_diags<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    diags: &mut Vec<Box<dyn DiagnosticVoucher + 'db>>,
+) {
+    use crate::analysis::semantic::normalized::NRootKind;
+    use crate::analysis::ty::diagnostics::TyLowerDiag;
+    use crate::analysis::ty::ty_check::LocalBinding;
+    use crate::analysis::ty::ty_def::TyId;
+    use crate::span::DynLazySpan;
+
+    let owner = instance.key(db).owner(db);
+    let Some(body) = owner.body(db) else {
+        return;
+    };
+    let Ok(artifacts) = normalize_semantic_body(db, instance) else {
+        return;
+    };
+    let sbody = &artifacts.body;
+    let mut reported_bindings = FxHashSet::default();
+    let mut reported_fallback = false;
+    let mut check_ty =
+        |ty: TyId<'db>, binding: Option<LocalBinding<'db>>, origin: SemOrigin<'db>| {
+            if !ty.contains_compile_time_only(db) {
+                return;
+            }
+            let span: DynLazySpan<'db> = match binding {
+                Some(b @ LocalBinding::Local { pat, .. }) => {
+                    if !reported_bindings.insert(b) {
+                        return;
+                    }
+                    pat.span(body).into()
+                }
+                _ => {
+                    if reported_fallback {
+                        return;
+                    }
+                    reported_fallback = true;
+                    match origin {
+                        SemOrigin::Expr(expr) => expr.span(body).into(),
+                        SemOrigin::Pat(pat) => pat.span(body).into(),
+                        SemOrigin::Stmt(stmt) => stmt.span(body).into(),
+                        _ => body.span().into(),
+                    }
+                }
+            };
+            diags.push(Box::new(TyLowerDiag::CompileTimeOnlyType {
+                span,
+                ty,
+                position: "a runtime value",
+            }));
+        };
+    for root in &sbody.roots {
+        let binding = match root.kind {
+            NRootKind::LocalSlot { binding } => binding,
+            _ => None,
+        };
+        check_ty(root.ty, binding, root.origin);
+    }
+    for value in &sbody.values {
+        check_ty(value.ty, value.source, value.origin);
+    }
 }
 
 /// A contract's bodies: its `init` and each recv arm.
@@ -798,4 +881,62 @@ fn generated_callees<'db>(
         }
     }
     callees
+}
+
+/// Returns the first compile-time destructor diagnostic for an instance whose
+/// `DropElaboration` still contains non-trivial destruction parts.
+pub(crate) fn first_non_trivial_drop_diag<'db>(
+    db: &'db dyn HirAnalysisDb,
+    instance: SemanticInstance<'db>,
+    drops: &DropElaboration,
+) -> Option<SemanticDiagnosticId<'db>> {
+    let (stmt_id, _) = drops.drops.iter().find(|(_, parts)| !parts.is_empty())?;
+    let body = &normalize_semantic_body(db, instance).ok()?.body;
+    let statement = body
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .find(|statement| statement.id == *stmt_id)?;
+    let NStatementKind::Drop { target } = &statement.kind else {
+        return None;
+    };
+    let ty = match target {
+        NDropTarget::Place(place) => place.ty,
+        NDropTarget::Value(value) => body.values[value.index()].ty,
+    };
+    let owner = instance.key(db).owner(db);
+    let fallback_origin = match statement.origin {
+        SemOrigin::Synthetic => match target {
+            NDropTarget::Place(place) => match place.origin {
+                SemOrigin::Synthetic => match place.base {
+                    NPlaceBase::Root(root) => body.roots[root.index()].origin,
+                    _ => SemOrigin::Body(owner),
+                },
+                origin => origin,
+            },
+            NDropTarget::Value(value) => body.values[value.index()].origin,
+        },
+        origin => origin,
+    };
+    let origin = if matches!(fallback_origin, SemOrigin::Synthetic) {
+        SemOrigin::Body(owner)
+    } else {
+        fallback_origin
+    };
+    Some(SemanticDiagnosticId::new(
+        db,
+        SemanticDiagnostic::new(
+            instance,
+            SemanticDiagnosticKind::ConstDestructor,
+            format!(
+                "destroying `{}` may run a `Drop` implementation, which compile-time code cannot",
+                ty.pretty_print(db)
+            ),
+            SemanticDiagnosticSpan::OriginWithTemplateFallback {
+                owner,
+                template_owner: body.template_owner,
+                origin,
+            },
+        ),
+    ))
 }

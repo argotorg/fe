@@ -11,6 +11,19 @@ ast_node! {
     IntoIterator<Item=FuncParam>,
 }
 
+impl FuncParamList {
+    pub fn elements(&self) -> impl Iterator<Item = super::DeclListElement<FuncParam>> {
+        self.syntax()
+            .children()
+            .filter_map(super::DeclListElement::cast)
+    }
+
+    /// Whether this list is the body of a `quote params` expression.
+    pub fn is_braced(&self) -> bool {
+        support::token(self.syntax(), SK::LBrace).is_some()
+    }
+}
+
 ast_node! {
     /// A single parameter.
     /// `self`
@@ -21,6 +34,11 @@ ast_node! {
     SK::FnParam,
 }
 impl FuncParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the `ref` keyword for shorthand borrowed receivers (`ref self`).
     pub fn ref_token(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::RefKw)
@@ -60,7 +78,9 @@ impl FuncParam {
 
         match (param_names.next(), param_names.next()) {
             (Some(FuncParamName::Underscore(_)), Some(_)) => true,
-            (Some(FuncParamName::Underscore(_)), None) => self.pat().is_some(),
+            (Some(FuncParamName::Underscore(_)), None) => {
+                self.pat().is_some() || self.name_hole().is_some()
+            }
             _ => false,
         }
     }
@@ -85,7 +105,7 @@ impl FuncParam {
     /// Returns the name of the parameter.
     /// `a` in `_ a: u256`.
     pub fn name(&self) -> Option<FuncParamName> {
-        if self.pat().is_some() {
+        if self.pat().is_some() || self.name_hole().is_some() {
             return None;
         }
         let mut param_names = self.syntax().children_with_tokens().filter_map(|child| {
@@ -128,8 +148,10 @@ ast_node! {
     /// `T`
     /// `T: Trait`
     /// `const N: usize`
+    /// `shape A`
+    /// `kind K`
     pub struct GenericParam,
-    SK::TypeGenericParam | SK::ConstGenericParam | SK::ShapeGenericParam,
+    SK::TypeGenericParam | SK::ConstGenericParam | SK::ShapeGenericParam | SK::KindGenericParam,
 }
 impl GenericParam {
     /// Returns the specific kind of the generic parameter.
@@ -144,6 +166,9 @@ impl GenericParam {
             SK::ShapeGenericParam => {
                 GenericParamKind::Shape(AstNode::cast(self.syntax().clone()).unwrap())
             }
+            SK::KindGenericParam => {
+                GenericParamKind::Kind(AstNode::cast(self.syntax().clone()).unwrap())
+            }
             _ => unreachable!(),
         }
     }
@@ -153,11 +178,13 @@ impl GenericParam {
 /// `Type` is either `T` or `T: Trait`.
 /// `Const` is `const N: usize`.
 /// `Shape` is `shape A`.
+/// `Kind` is `kind K`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, derive_more::From, derive_more::TryInto)]
 pub enum GenericParamKind {
     Type(TypeGenericParam),
     Const(ConstGenericParam),
     Shape(ShapeGenericParam),
+    Kind(KindGenericParam),
 }
 
 impl GenericParamKind {
@@ -166,6 +193,7 @@ impl GenericParamKind {
             GenericParamKind::Type(param) => param.syntax(),
             GenericParamKind::Const(param) => param.syntax(),
             GenericParamKind::Shape(param) => param.syntax(),
+            GenericParamKind::Kind(param) => param.syntax(),
         }
     }
 }
@@ -183,6 +211,11 @@ ast_node! {
     SK::CallArg,
 }
 impl CallArg {
+    /// A name splice in this slot inside a quotation.
+    pub fn label_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the label of the argument.
     /// `label1` in `label1: arg1`.
     pub fn label(&self) -> Option<SyntaxToken> {
@@ -204,6 +237,11 @@ ast_node! {
     SK::TypeGenericParam,
 }
 impl TypeGenericParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
     }
@@ -223,7 +261,33 @@ ast_node! {
     SK::ShapeGenericParam,
 }
 impl ShapeGenericParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// The parameter's name, after the `shape` keyword.
+    pub fn name(&self) -> Option<SyntaxToken> {
+        self.syntax()
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| token.kind() == SK::Ident)
+            .nth(1)
+    }
+}
+
+ast_node! {
+    /// A kind generic parameter, `kind K`.
+    pub struct KindGenericParam,
+    SK::KindGenericParam,
+}
+impl KindGenericParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
+    /// The parameter's name, after the `kind` keyword.
     pub fn name(&self) -> Option<SyntaxToken> {
         self.syntax()
             .children_with_tokens()
@@ -240,6 +304,11 @@ ast_node! {
     SK::ConstGenericParam,
 }
 impl ConstGenericParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the name of the const generic parameter.
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
@@ -281,7 +350,8 @@ ast_node! {
     | SK::ConstGenericArg
     | SK::AssocTypeGenericArg
     | SK::ModeGenericArg
-    | SK::InferGenericArg,
+    | SK::InferGenericArg
+    | SK::KindGenericArg,
 }
 impl GenericArg {
     pub fn kind(&self) -> GenericArgKind {
@@ -300,6 +370,9 @@ impl GenericArg {
             }
             SK::InferGenericArg => {
                 GenericArgKind::Infer(AstNode::cast(self.syntax().clone()).unwrap())
+            }
+            SK::KindGenericArg => {
+                GenericArgKind::Kind(AstNode::cast(self.syntax().clone()).unwrap())
             }
             _ => unreachable!(),
         }
@@ -331,6 +404,11 @@ ast_node! {
     SK::AssocTypeGenericArg,
 }
 impl AssocTypeGenericArg {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn name(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::Ident)
     }
@@ -370,7 +448,7 @@ impl WhereClause {
 ast_node! {
     /// A predicate of a `where` clause: a type bound or a const condition.
     pub struct WhereClausePredicate,
-    SK::WherePredicate | SK::WhereConstPredicate,
+    SK::WherePredicate | SK::WhereConstPredicate | SK::QuoteHole,
 }
 impl WhereClausePredicate {
     pub fn kind(&self) -> WherePredicateKind {
@@ -380,6 +458,9 @@ impl WhereClausePredicate {
             }
             SK::WhereConstPredicate => {
                 WherePredicateKind::Const(AstNode::cast(self.syntax().clone()).unwrap())
+            }
+            SK::QuoteHole => {
+                WherePredicateKind::Hole(AstNode::cast(self.syntax().clone()).unwrap())
             }
             _ => unreachable!(),
         }
@@ -391,6 +472,8 @@ pub enum WherePredicateKind {
     Type(WherePredicate),
     /// `N > 0`
     Const(WhereConstPredicate),
+    /// `${pred}` inside a quotation.
+    Hole(super::QuoteHole),
 }
 
 ast_node! {
@@ -460,6 +543,11 @@ ast_node! {
     SK::UsesParam,
 }
 impl UsesParam {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     /// Returns the `mut` keyword if present.
     pub fn mut_token(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SK::MutKw)
@@ -530,6 +618,18 @@ pub enum GenericArgKind {
     AssocType(AssocTypeGenericArg),
     Mode(ModeGenericArg),
     Infer(InferGenericArg),
+    Kind(KindGenericArg),
+}
+
+ast_node! {
+    /// `*` or `* -> *`: a kind argument, `Type<* -> *>`.
+    pub struct KindGenericArg,
+    SK::KindGenericArg,
+}
+impl KindGenericArg {
+    pub fn kind_bound(&self) -> Option<KindBound> {
+        support::child(self.syntax())
+    }
 }
 
 ast_node! {
@@ -666,6 +766,10 @@ ast_node! {
 impl KindBoundMono {
     pub fn is_constraint(&self) -> bool {
         support::token(self.syntax(), SK::Ident).is_some_and(|token| token.text() == "Constraint")
+    }
+
+    pub fn ident(&self) -> Option<SyntaxToken> {
+        support::token(self.syntax(), SK::Ident)
     }
 }
 

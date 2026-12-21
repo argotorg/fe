@@ -111,7 +111,12 @@ pub fn ty_is_copy<'db>(
     }
 
     // Built-in primitives are always `Copy`, independent of trait solving.
-    if ty == TyId::unit(db) || ty.is_bool(db) || ty.is_integral(db) || ty.as_ptr(db).is_some() {
+    if ty == TyId::unit(db)
+        || ty.is_bool(db)
+        || ty.is_integral(db)
+        || ty.as_ptr(db).is_some()
+        || ty.is_type_val(db).is_some()
+    {
         return true;
     }
 
@@ -134,6 +139,7 @@ pub fn ty_is_snapshot<'db>(
         || ty.is_integral(db)
         || ty.is_string(db)
         || ty.as_ptr(db).is_some()
+        || ty.is_type_val(db).is_some()
     {
         return true;
     }
@@ -237,7 +243,7 @@ fn concrete_copy_candidate_base<'db>(
     }
     let base = ty.base_ty(db);
     match base.data(db) {
-        TyData::AssocTy(_) | TyData::QualifiedTy(_) => None,
+        TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_) => None,
         _ => Some(base),
     }
 }
@@ -252,7 +258,7 @@ fn copy_impl_self_may_match<'db>(
         || impl_base.has_var(db)
         || matches!(
             impl_base.data(db),
-            TyData::AssocTy(_) | TyData::QualifiedTy(_)
+            TyData::AssocTy(_) | TyData::QualifiedTy(_) | TyData::TypeEval(_)
         )
     {
         return true;
@@ -278,7 +284,7 @@ impl ModuleAnalysisPass for AdtDefAnalysisPass {
 
         let mut diags = vec![];
         let mut cycle_participants = FxHashSet::<AdtDef<'db>>::default();
-        let growing = ingot_growing_cycles(db, top_mod.ingot(db));
+        let growing = ingot_growing_cycles(db, top_mod.ingot_view(db));
 
         for adt_ref in adts {
             diags.extend(adt_ref.diags(db).into_iter().map(|d| d.to_voucher()));
@@ -987,6 +993,16 @@ pub fn resolve_func_root_effect_ty<'db>(
         Target::Evm => resolve_contract_root_effect_ty(db, scope, assumptions),
         Target::Wasm => resolve_ty_path(db, WASM_ROOT_EFFECT_TY_PATH, scope, assumptions),
     }
+}
+
+/// The compile-time root capability provider supplied to `const ... uses (...)`
+/// items: `core::reflect::CompileTime`.
+pub fn resolve_const_root_effect_ty<'db>(
+    db: &'db dyn HirAnalysisDb,
+    scope: ScopeId<'db>,
+    _assumptions: PredicateListId<'db>,
+) -> Option<TyId<'db>> {
+    corelib::resolve_lib_type_path(db, scope, "core::reflect::CompileTime")
 }
 
 fn resolve_ty_path<'db>(

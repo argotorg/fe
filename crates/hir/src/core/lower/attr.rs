@@ -574,10 +574,37 @@ impl<'db> AttrArgValue<'db> {
                 Some(Self::Ident(IdentId::lower_token(ctxt, token)))
             }
             Some(ast::AttrArgValueKind::Lit(lit)) => LitKind::lower_ast(ctxt, lit).map(Self::Lit),
-            Some(ast::AttrArgValueKind::Expr(expr)) => Some(Self::Expr(StringId::new(
-                ctxt.db(),
-                expr.syntax().text().to_string(),
-            ))),
+            Some(ast::AttrArgValueKind::Expr(expr)) => match expr.kind() {
+                ast::ExprKind::Lit(lit) => lit
+                    .lit()
+                    .and_then(|lit| LitKind::lower_ast(ctxt, lit))
+                    .map(Self::Lit),
+                ast::ExprKind::Path(path) => {
+                    let single_ident = path.path().and_then(|p| {
+                        let mut segments = p.segments();
+                        let segment = segments.next()?;
+                        if segments.next().is_some() || segment.generic_args().is_some() {
+                            return None;
+                        }
+                        match segment.kind() {
+                            Some(ast::PathSegmentKind::Ident(ident)) => Some(ident),
+                            _ => None,
+                        }
+                    });
+                    if let Some(ident) = single_ident {
+                        Some(Self::Ident(IdentId::lower_token(ctxt, ident)))
+                    } else {
+                        Some(Self::Expr(StringId::new(
+                            ctxt.db(),
+                            expr.syntax().text().to_string(),
+                        )))
+                    }
+                }
+                _ => Some(Self::Expr(StringId::new(
+                    ctxt.db(),
+                    expr.syntax().text().to_string(),
+                ))),
+            },
             None => None,
         }
     }

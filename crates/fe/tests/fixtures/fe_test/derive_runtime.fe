@@ -1,0 +1,416 @@
+use core::derive::Derive
+use core::meta::{
+    Arm, BindMode, Code, Expr, Generate, Ident, Init, Item, Pat, PatScope, Where, append,
+    construct, empty, ident_of, init, with_type_pat, with_variant_pat,
+}
+use core::reflect::{
+    Reflect, field, field_count, field_ty, variant, variant_count, variant_field,
+    variant_field_count,
+}
+
+// --- 1. Cross-module provider lexical hygiene ---
+pub trait Score {
+    fn score(self) -> u256
+}
+
+mod provider {
+    use core::derive::Derive
+    use core::meta::{BindMode, Code, Expr, Item, Pat, PatScope, with_type_pat}
+    use core::reflect::{Reflect, field, field_count}
+    use super::Score
+
+    // Private helper in provider module; must NOT be shadowed by consumer's `helper`.
+    fn helper() -> u256 {
+        10
+    }
+
+    pub struct HygieneDerive {}
+
+    impl Derive<trait Score> for HygieneDerive {
+        fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+            let count = field_count(subject)
+            let body: Code<Expr> = with_type_pat<Expr>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+                var acc: Code<Expr> = quote { helper() }
+                var i: usize = 0
+                while i < count {
+                    let fv = scope.field(field(subject, i))
+                    acc = quote { ${acc} + ${fv} }
+                    i += 1
+                }
+                quote {
+                    let ${pat} = self
+                    ${acc}
+                }
+            })
+            quote {
+                fn score(self) -> u256 {
+                    ${body}
+                }
+            }
+        }
+    }
+}
+
+mod consumer {
+    use super::Score
+    use super::provider::HygieneDerive
+
+    // Same-named helper in consumer module; must NOT be captured by provider's quote.
+    fn helper() -> u256 {
+        999
+    }
+
+    pub struct Boxed {
+        v: u256,
+    }
+
+    impl Score for Boxed with (HygieneDerive)
+
+    pub fn run() -> u256 {
+        let _ = helper()
+        let b = Boxed { v: 5 }
+        b.score()
+    }
+}
+
+#[test]
+fn cross_module_provider_hygiene() {
+    assert(consumer::run() == 15)
+}
+
+// --- 2. Empty record struct (`struct Empty {}`) construction & destructuring ---
+pub trait MakeDefault {
+    fn make_default() -> Self
+}
+
+pub struct DefaultDerive {}
+
+impl Derive<trait MakeDefault> for DefaultDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let count = field_count(subject)
+        var inits: Code<Init> = empty<Init>()
+        var i: usize = 0
+        while i < count {
+            inits = append<Init>(inits, init(quote { 0 }))
+            i += 1
+        }
+        let body = construct(subject, inits)
+        quote {
+            fn make_default() -> Self {
+                ${body}
+            }
+        }
+    }
+}
+
+pub struct Empty {}
+impl MakeDefault for Empty with (DefaultDerive)
+
+pub struct Pair {
+    pub x: u256,
+    pub y: u256,
+}
+impl MakeDefault for Pair with (DefaultDerive)
+
+pub struct EmptyTuple()
+impl MakeDefault for EmptyTuple with (DefaultDerive)
+
+pub struct TupleWrap(pub u256)
+impl MakeDefault for TupleWrap with (DefaultDerive)
+
+#[test]
+fn empty_record_and_tuple_struct_construct() {
+    let _e: Empty = Empty::make_default()
+    let p: Pair = Pair::make_default()
+    assert(p.x == 0)
+    assert(p.y == 0)
+
+    let _et: EmptyTuple = EmptyTuple::make_default()
+    let tw: TupleWrap = TupleWrap::make_default()
+    assert(tw.0 == 0)
+}
+
+// --- 3. `Derive::requires` on generic wrapper ---
+pub trait Weigh {
+    fn weight(self) -> u256
+}
+
+pub struct WeighDerive {}
+
+impl Derive<trait Weigh> for WeighDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        let count = field_count(subject)
+        var preds: Code<Where> = empty<Where>()
+        var i: usize = 0
+        while i < count {
+            let ft = field_ty(field(subject, i))
+            preds = append<Where>(preds, quote { where ${ft}: Weigh })
+            i += 1
+        }
+        preds
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let count = field_count(subject)
+        let body: Code<Expr> = with_type_pat<Expr>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+            var acc: Code<Expr> = quote { 0 }
+            var i: usize = 0
+            while i < count {
+                let fv = scope.field(field(subject, i))
+                acc = quote { ${acc} + ${fv}.weight() }
+                i += 1
+            }
+            quote {
+                let ${pat} = self
+                ${acc}
+            }
+        })
+        quote {
+            fn weight(self) -> u256 {
+                ${body}
+            }
+        }
+    }
+}
+
+pub struct Leaf {
+    pub w: u256,
+}
+
+impl Weigh for Leaf {
+    fn weight(self) -> u256 {
+        self.w
+    }
+}
+
+pub struct Wrap<T> {
+    pub inner: T,
+}
+
+impl<T> Weigh for Wrap<T> with (WeighDerive)
+
+#[test]
+fn derive_requires_generic_runtime() {
+    let w = Wrap { inner: Leaf { w: 12 } }
+    assert(w.weight() == 12)
+}
+
+// --- 4. `BindMode::Own` with `with_type_pat` and `with_variant_pat` on non-`Copy` types ---
+pub trait TakeSum {
+    fn take_sum(own self) -> u256
+}
+
+pub struct NonCopyVal {
+    pub n: u256,
+}
+
+impl TakeSum for NonCopyVal {
+    fn take_sum(own self) -> u256 {
+        self.n
+    }
+}
+
+pub struct OwnStructSumDerive {}
+
+impl Derive<trait TakeSum> for OwnStructSumDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let fcount = field_count(subject)
+        let body: Code<Expr> =
+            with_type_pat<Expr>(subject, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+                var acc: Code<Expr> = quote { 0 }
+                var fi: usize = 0
+                while fi < fcount {
+                    let fv = scope.field(field(subject, fi))
+                    acc = quote { ${acc} + ${fv}.take_sum() }
+                    fi += 1
+                }
+                quote {
+                    let ${pat} = self
+                    ${acc}
+                }
+            })
+        quote {
+            fn take_sum(own self) -> u256 {
+                ${body}
+            }
+        }
+    }
+}
+
+pub struct OwnEnumSumDerive {}
+
+impl Derive<trait TakeSum> for OwnEnumSumDerive {
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        let vcount = variant_count(subject)
+        var arms: Code<Arm> = empty<Arm>()
+        var vi: usize = 0
+        while vi < vcount {
+            let v = variant(subject, vi)
+            let fcount = variant_field_count(v)
+            let arm: Code<Arm> =
+                with_variant_pat<Arm>(v, BindMode::Own, |pat: Code<Pat>, scope: PatScope| {
+                    var acc: Code<Expr> = quote { 0 }
+                    var fi: usize = 0
+                    while fi < fcount {
+                        let fv = scope.field(variant_field(v, fi))
+                        acc = quote { ${acc} + ${fv}.take_sum() }
+                        fi += 1
+                    }
+                    quote {
+                        ${pat} => ${acc},
+                    }
+                })
+            arms = append<Arm>(arms, arm)
+            vi += 1
+        }
+        quote {
+            fn take_sum(own self) -> u256 {
+                match self {
+                    ${..arms}
+                }
+            }
+        }
+    }
+}
+
+pub struct NonCopyPair {
+    pub a: NonCopyVal,
+    pub b: NonCopyVal,
+}
+
+impl TakeSum for NonCopyPair with (OwnStructSumDerive)
+
+pub struct NonCopyTuple(pub NonCopyVal, pub NonCopyVal)
+impl TakeSum for NonCopyTuple with (OwnStructSumDerive)
+
+pub enum NonCopyChoice {
+    Empty,
+    One(NonCopyVal),
+    Two { left: NonCopyVal, right: NonCopyVal },
+}
+
+impl TakeSum for NonCopyChoice with (OwnEnumSumDerive)
+
+#[test]
+fn own_pat_scope_non_copy_struct_and_enum() {
+    let pair = NonCopyPair {
+        a: NonCopyVal { n: 20 },
+        b: NonCopyVal { n: 22 },
+    }
+    assert(pair.take_sum() == 42)
+
+    let tup = NonCopyTuple(NonCopyVal { n: 11 }, NonCopyVal { n: 19 })
+    assert(tup.take_sum() == 30)
+
+    let c0 = NonCopyChoice::Empty
+    assert(c0.take_sum() == 0)
+
+    let c1 = NonCopyChoice::One(NonCopyVal { n: 7 })
+    assert(c1.take_sum() == 7)
+
+    let c2 = NonCopyChoice::Two {
+        left: NonCopyVal { n: 13 },
+        right: NonCopyVal { n: 17 },
+    }
+    assert(c2.take_sum() == 30)
+}
+
+// --- 5. `mod name with (Provider)` runtime codegen ---
+pub struct CounterGen {}
+
+impl Generate for CounterGen {
+    fn generate() -> Code<Item> uses (Reflect) {
+        let sname: Ident = ident_of([67, 111, 117, 110, 116, 101, 114]) // "Counter"
+        quote {
+            pub struct ${sname} {
+                pub base: u256,
+                pub step: u256,
+            }
+
+            impl ${sname} {
+                pub fn next(self) -> u256 {
+                    self.base + self.step
+                }
+            }
+        }
+    }
+}
+
+pub mod gen_counter with (CounterGen)
+
+#[test]
+fn generated_module_runtime() {
+    let c = gen_counter::Counter { base: 30, step: 12 }
+    assert(c.next() == 42)
+}
+
+// --- 6. Parameterized `Derive<trait ScaleBy<H>>` + quoted method-local generics runtime ---
+pub trait Factor {
+    const SCALE: u256
+}
+
+pub struct Scale2 {}
+impl Factor for Scale2 {
+    const SCALE: u256 = 2
+}
+
+pub struct Scale5 {}
+impl Factor for Scale5 {
+    const SCALE: u256 = 5
+}
+
+pub trait Offset {
+    fn offset(self) -> u256
+}
+
+pub struct Plus3 {}
+impl Offset for Plus3 {
+    fn offset(self) -> u256 {
+        3
+    }
+}
+
+pub trait ScaleBy<H: Factor> {
+    fn scaled<K: Offset>(self, _ k: K) -> u256
+}
+
+impl<H: Factor> ScaleBy<H> for u256 {
+    fn scaled<K: Offset>(self, _ k: K) -> u256 {
+        self * H::SCALE + k.offset()
+    }
+}
+
+pub struct ScaleByDerive {}
+impl<H: Factor> Derive<trait ScaleBy<H>> for ScaleByDerive {
+    fn requires(_ subject: Type) -> Code<Where> uses (Reflect) {
+        let ft = field_ty(field(subject, 0))
+        quote { where ${ft}: ScaleBy<H> }
+    }
+
+    fn derive(_ subject: Type) -> Code<Item> uses (Reflect) {
+        with_type_pat<Item>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
+            let f0 = scope.field(field(subject, 0))
+            quote {
+                fn scaled<K: Offset>(self, _ k: K) -> u256 {
+                    let ${pat} = self
+                    ScaleBy<H>::scaled(${f0}, k)
+                }
+            }
+        })
+    }
+}
+
+pub struct BoxedVal<T> {
+    pub inner: T,
+}
+
+impl<MyH: Factor, T> ScaleBy<MyH> for BoxedVal<T> with (ScaleByDerive)
+
+#[test]
+fn parameterized_derive_and_method_generics_runtime() {
+    let b: BoxedVal<u256> = BoxedVal { inner: 10 }
+    let r2: u256 = ScaleBy<Scale2>::scaled(b, Plus3 {})
+    let r5: u256 = ScaleBy<Scale5>::scaled(b, Plus3 {})
+    assert(r2 == 23)
+    assert(r5 == 53)
+}
