@@ -2069,7 +2069,14 @@ impl<'db> TyChecker<'db> {
                 continue;
             };
             let key = resolve_effect_key(self.db, key_ty, const_.scope(), self.env.assumptions());
-            if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
+            if let ResolvedEffectKey::AmbiguousRow(candidates) = key {
+                self.push_diag(BodyDiag::AmbiguousEffectRow {
+                    owner: EffectParamOwner::Const(const_),
+                    key: key_ty,
+                    idx,
+                    candidates,
+                });
+            } else if matches!(key, ResolvedEffectKey::Invalid | ResolvedEffectKey::Other) {
                 for diag in invalid_effect_key_diags(
                     self.db,
                     EffectParamOwner::Const(const_),
@@ -2120,6 +2127,9 @@ impl<'db> TyChecker<'db> {
                     }
                     ResolvedEffectKey::Row(_) => false,
                     ResolvedEffectKey::Invalid | ResolvedEffectKey::Other => true,
+                    ResolvedEffectKey::AmbiguousRow(_) => {
+                        unreachable!("ambiguous effect rows are diagnosed before entry check")
+                    }
                 };
                 if !provided {
                     self.push_diag(BodyDiag::EntryEffectNotProvided {

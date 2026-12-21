@@ -1,6 +1,6 @@
 ---
 source: crates/hir/tests/frontend/desugar.rs
-assertion_line: 28
+assertion_line: 30
 expression: output
 input_file: test_files/desugar/msg_nested_decode.fe
 ---
@@ -18,8 +18,11 @@ mod InnerMsg {
         pub data: Bytes,
     }
 
+    impl core::actor::Request for Inner {
+        type Reply = ()
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Inner {
-        type Return = ()
         const SELECTOR: u32 = 1
     }
 
@@ -73,8 +76,11 @@ mod OuterMsg {
         pub inner: InnerMsg::Inner,
     }
 
+    impl core::actor::Request for Outer {
+        type Reply = ()
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Outer {
-        type Return = ()
         const SELECTOR: u32 = 2
     }
 

@@ -36,9 +36,11 @@ use super::body::BodyCtxt;
 /// #[msg]
 /// mod Erc20 {
 ///   pub struct Transfer { pub to: Address, pub amount: u256 }
-///   impl MsgVariant for Transfer {
+///   impl core::actor::Request for Transfer {
+///     type Reply = bool
+///   }
+///   impl core::message::MsgVariant<std::abi::Sol> for Transfer {
 ///     const SELECTOR: u32 = 0x1234
-///     type Return = bool
 ///   }
 /// }
 /// ```
@@ -83,7 +85,8 @@ fn lower_msg_variant<'db>(
     // Create the struct for this variant
     let struct_ = lower_msg_variant_struct(&mut builder, &variant);
 
-    // Create the impl MsgVariant for this variant
+    // Create the impl Request and impl MsgVariant for this variant
+    lower_msg_variant_request_impl(&mut builder, &variant, struct_);
     lower_msg_variant_impl(&mut builder, &variant, struct_);
 
     // Create `impl Encode<Sol> for Variant` and `impl Decode<Sol> for Variant`.
@@ -506,6 +509,34 @@ fn lower_msg_variant_fields<'db>(
     }
 }
 
+/// Creates an `impl core::actor::Request for VariantStruct` block.
+fn lower_msg_variant_request_impl<'db>(
+    builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
+    variant: &ast::MsgVariant,
+    struct_: Struct<'db>,
+) -> ImplTrait<'db> {
+    let db = builder.db();
+    let roots = builder.roots();
+
+    let request_trait_path = PathId::from_ident(db, roots.core)
+        .push_str(db, "actor")
+        .push_str(db, "Request");
+    let trait_ref = TraitRefId::new(db, Partial::Present(request_trait_path));
+    let ty = variant_struct_ty(db, struct_);
+
+    builder.impl_trait_assocs_build(trait_ref, ty, |builder| {
+        let reply_ty = match variant.ret_ty() {
+            Some(ret_ty) => TypeId::lower_ast_partial(builder.ctxt(), Some(ret_ty)),
+            None => Partial::Present(TypeId::new(
+                db,
+                TypeKind::Tuple(TupleTypeId::new(db, vec![])),
+            )),
+        };
+        let types = vec![builder.assoc_ty("Reply", reply_ty)];
+        (types, vec![])
+    })
+}
+
 /// Creates an `impl MsgVariant for VariantStruct` block.
 fn lower_msg_variant_impl<'db>(
     builder: &mut HirBuilder<'_, 'db, MsgDesugared>,
@@ -529,20 +560,12 @@ fn lower_msg_variant_impl<'db>(
         .unwrap_or_default();
 
     builder.impl_trait_assocs_build(trait_ref, ty, |builder| {
-        let return_ty = match variant.ret_ty() {
-            Some(ret_ty) => TypeId::lower_ast_partial(builder.ctxt(), Some(ret_ty)),
-            None => Partial::Present(TypeId::new(
-                db,
-                TypeKind::Tuple(TupleTypeId::new(db, vec![])),
-            )),
-        };
-        let types = vec![builder.assoc_ty("Return", return_ty)];
         let consts = vec![create_selector_const(
             builder.ctxt(),
             variant,
             &variant_name,
         )];
-        (types, consts)
+        (vec![], consts)
     })
 }
 

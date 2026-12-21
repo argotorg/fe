@@ -1045,14 +1045,14 @@ pub fn check_contract_init_body<'db>(
     check_body(db, BodyOwner::ContractInit { contract })
 }
 
-/// Gets the Return type from a type's MsgVariant trait implementation.
-/// Specifically looks for the MsgVariant trait and returns `None` if no impl is found.
+/// Gets the `Reply` type from a type's `core::actor::Request` trait implementation.
+/// Returns `None` if no matching `Request` impl is found.
 pub(super) fn get_msg_variant_return_type<'db>(
     db: &'db dyn HirAnalysisDb,
     variant_ty: TyId<'db>,
     scope: ScopeId<'db>,
 ) -> Option<TyId<'db>> {
-    let msg_variant_trait = resolve_core_trait(db, scope, &["message", "MsgVariant"])?;
+    let request_trait = resolve_core_trait(db, scope, &["actor", "Request"])?;
 
     let canonical_ty = Canonical::new(db, variant_ty);
     let scope_view = scope.ingot_view(db);
@@ -1061,18 +1061,13 @@ pub(super) fn get_msg_variant_return_type<'db>(
         variant_ty.ingot_view(db).filter(|&view| view != scope_view),
     ];
 
-    // Find the MsgVariant impl specifically, probing both:
-    // - the call-site ingot (for local traits implemented for external types), and
-    // - the receiver type's ingot (for external traits implemented in the type's ingot).
-    let msg_variant_impl = search_views.into_iter().flatten().find_map(|view| {
+    let request_impl = search_views.into_iter().flatten().find_map(|view| {
         impls_for_ty(db, view, canonical_ty)
             .iter()
-            .find(|impl_| impl_.trait_def(db).eq(&msg_variant_trait))
+            .find(|impl_| impl_.trait_def(db).eq(&request_trait))
             .copied()
     })?;
 
-    // The candidate impl leaves the constants of its associated types
-    // unevaluated: take `Return` as the impl defines it, checked.
-    let return_name = IdentId::new(db, "Return".to_string());
-    complete_impl_assoc_ty(db, msg_variant_impl, return_name)?.assoc_ty(db, return_name)
+    let reply_name = IdentId::new(db, "Reply".to_string());
+    complete_impl_assoc_ty(db, request_impl, reply_name)?.assoc_ty(db, reply_name)
 }

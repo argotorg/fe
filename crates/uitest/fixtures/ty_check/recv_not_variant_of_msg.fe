@@ -35,9 +35,12 @@ impl core::abi::Decode<std::abi::Sol> for CustomMsg {
     }
 }
 
+impl core::actor::Request for CustomMsg {
+    type Reply = bool
+}
+
 impl core::message::MsgVariant<std::abi::Sol> for CustomMsg {
     const SELECTOR: u32 = 0x10
-    type Return = bool
 }
 
 pub contract BadContract {

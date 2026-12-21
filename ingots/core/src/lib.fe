@@ -4,6 +4,7 @@ pub use default::Default
 pub use clone::Clone
 pub use marker::{Clearable, Copy, Pinned, Snapshot}
 pub use abi::{self, *}
+pub use actor::{self, Handles, Request}
 pub use message::MsgVariant
 pub use error::ErrorVariant
 pub use ops::{self, *}

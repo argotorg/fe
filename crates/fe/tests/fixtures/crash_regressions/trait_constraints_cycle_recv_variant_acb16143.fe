@@ -34,14 +34,20 @@ where
     }
 }
 
+impl core::actor::Request for GenericMsg<u8> {
+    type Reply = u8
+}
+
 impl core::message::MsgVariant<std::abi::Sol> for GenericMsg<u8> {
     const SELECTOR: u32 = 0x01
-    type Return = u8
+}
+
+impl core::actor::Request for GenericMsg<u16> {
+    type Reply = u16
 }
 
 impl core::message::MsgVariant<std::abi::Sol> for GenericMsg<u16> {
     const SELECTOR: u32 = 0x02
-    type Return = u16
 }
 
 pub contract C {

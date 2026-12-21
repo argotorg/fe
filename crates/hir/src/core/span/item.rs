@@ -536,7 +536,7 @@ impl<'db> LazyTraitTypeSpan<'db> {
     }
 
     /// The associated type's definition or default, as in `type Out = u8`.
-    /// For the `type Return` that a `msg` variant generates, this is the
+    /// For the `core::actor::Request::Reply` that a `msg` variant generates, this is the
     /// variant's written return type, which the definition is lowered from,
     /// so the paths in it have their written spans.
     pub fn ty(mut self) -> LazyTySpan<'db> {

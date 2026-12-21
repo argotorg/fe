@@ -1,4 +1,5 @@
 pub use super::{
+    actor::{Handles, Request},
     clone::Clone,
     default::Default,
     marker::{Copy, Snapshot},

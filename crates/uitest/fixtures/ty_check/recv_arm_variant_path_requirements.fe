@@ -27,14 +27,20 @@ impl<const N: u256> core::abi::Decode<std::abi::Sol> for Bounded<N> {
     }
 }
 
+impl core::actor::Request for Bounded<0> {
+    type Reply = u256
+}
+
 impl core::message::MsgVariant<std::abi::Sol> for Bounded<0> {
     const SELECTOR: u32 = sol("bounded0(uint256)")
-    type Return = u256
+}
+
+impl core::actor::Request for Bounded<1> {
+    type Reply = u256
 }
 
 impl core::message::MsgVariant<std::abi::Sol> for Bounded<1> {
     const SELECTOR: u32 = sol("bounded1(uint256)")
-    type Return = u256
 }
 
 // The requirements of the applications that an arm's path passes through

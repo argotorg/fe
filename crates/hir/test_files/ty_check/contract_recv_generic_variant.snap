@@ -1,6 +1,6 @@
 ---
 source: crates/hir/tests/frontend/ty_check.rs
-assertion_line: 46
+assertion_line: 48
 expression: res
 input_file: test_files/ty_check/contract_recv_generic_variant.fe
 ---
@@ -154,94 +154,94 @@ note:
    │                ^^^^^ T
 
 note:
-   ┌─ contract_recv_generic_variant.fe:55:9
+   ┌─ contract_recv_generic_variant.fe:64:9
    │
-55 │         GenericMsg<u8> { value } -> u8 uses () {
+64 │         GenericMsg<u8> { value } -> u8 uses () {
    │         ^^^^^^^^^^^^^^^^^^^^^^^^ GenericMsg<u8>
 
 note:
-   ┌─ contract_recv_generic_variant.fe:55:26
+   ┌─ contract_recv_generic_variant.fe:64:26
    │
-55 │         GenericMsg<u8> { value } -> u8 uses () {
+64 │         GenericMsg<u8> { value } -> u8 uses () {
    │                          ^^^^^ u8
 
 note:
-   ┌─ contract_recv_generic_variant.fe:55:48
+   ┌─ contract_recv_generic_variant.fe:64:48
    │
-55 │           GenericMsg<u8> { value } -> u8 uses () {
+64 │           GenericMsg<u8> { value } -> u8 uses () {
    │ ╭────────────────────────────────────────────────^
-56 │ │             value
-57 │ │         }
+65 │ │             value
+66 │ │         }
    │ ╰─────────^ u8
 
 note:
-   ┌─ contract_recv_generic_variant.fe:56:13
+   ┌─ contract_recv_generic_variant.fe:65:13
    │
-56 │             value
+65 │             value
    │             ^^^^^ u8
 
 note:
-   ┌─ contract_recv_generic_variant.fe:58:9
+   ┌─ contract_recv_generic_variant.fe:67:9
    │
-58 │         GenericMsg<u16> { value } -> u16 uses () {
+67 │         GenericMsg<u16> { value } -> u16 uses () {
    │         ^^^^^^^^^^^^^^^^^^^^^^^^^ GenericMsg<u16>
 
 note:
-   ┌─ contract_recv_generic_variant.fe:58:27
+   ┌─ contract_recv_generic_variant.fe:67:27
    │
-58 │         GenericMsg<u16> { value } -> u16 uses () {
+67 │         GenericMsg<u16> { value } -> u16 uses () {
    │                           ^^^^^ u16
 
 note:
-   ┌─ contract_recv_generic_variant.fe:58:50
+   ┌─ contract_recv_generic_variant.fe:67:50
    │
-58 │           GenericMsg<u16> { value } -> u16 uses () {
+67 │           GenericMsg<u16> { value } -> u16 uses () {
    │ ╭──────────────────────────────────────────────────^
-59 │ │             value
-60 │ │         }
+68 │ │             value
+69 │ │         }
    │ ╰─────────^ u16
 
 note:
-   ┌─ contract_recv_generic_variant.fe:59:13
+   ┌─ contract_recv_generic_variant.fe:68:13
    │
-59 │             value
+68 │             value
    │             ^^^^^ u16
 
 note:
-   ┌─ contract_recv_generic_variant.fe:61:9
+   ┌─ contract_recv_generic_variant.fe:70:9
    │
-61 │         GenericMsg<u64> { value } -> u64 uses (data) {
+70 │         GenericMsg<u64> { value } -> u64 uses (data) {
    │         ^^^^^^^^^^^^^^^^^^^^^^^^^ GenericMsg<u64>
 
 note:
-   ┌─ contract_recv_generic_variant.fe:61:27
+   ┌─ contract_recv_generic_variant.fe:70:27
    │
-61 │         GenericMsg<u64> { value } -> u64 uses (data) {
+70 │         GenericMsg<u64> { value } -> u64 uses (data) {
    │                           ^^^^^ u64
 
 note:
-   ┌─ contract_recv_generic_variant.fe:61:54
+   ┌─ contract_recv_generic_variant.fe:70:54
    │
-61 │           GenericMsg<u64> { value } -> u64 uses (data) {
+70 │           GenericMsg<u64> { value } -> u64 uses (data) {
    │ ╭──────────────────────────────────────────────────────^
-62 │ │             data + value
-63 │ │         }
+71 │ │             data + value
+72 │ │         }
    │ ╰─────────^ u64
 
 note:
-   ┌─ contract_recv_generic_variant.fe:62:13
+   ┌─ contract_recv_generic_variant.fe:71:13
    │
-62 │             data + value
+71 │             data + value
    │             ^^^^ u64
 
 note:
-   ┌─ contract_recv_generic_variant.fe:62:13
+   ┌─ contract_recv_generic_variant.fe:71:13
    │
-62 │             data + value
+71 │             data + value
    │             ^^^^^^^^^^^^ u64
 
 note:
-   ┌─ contract_recv_generic_variant.fe:62:20
+   ┌─ contract_recv_generic_variant.fe:71:20
    │
-62 │             data + value
+71 │             data + value
    │                    ^^^^^ u64

@@ -43,9 +43,12 @@ mod TokenMsg {
         }
     }
 
+    impl core::actor::Request for Transfer {
+        type Reply = bool
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Transfer {
         const SELECTOR: u32 = 0x10
-        type Return = bool
     }
 
     pub struct Balance {
@@ -71,9 +74,12 @@ mod TokenMsg {
         }
     }
 
+    impl core::actor::Request for Balance {
+        type Reply = u64
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for Balance {
         const SELECTOR: u32 = 0x11
-        type Return = u64
     }
 }
 
@@ -103,9 +109,12 @@ impl core::abi::Decode<std::abi::Sol> for CustomQuery {
     }
 }
 
+impl core::actor::Request for CustomQuery {
+    type Reply = u64
+}
+
 impl core::message::MsgVariant<std::abi::Sol> for CustomQuery {
     const SELECTOR: u32 = 0x20
-    type Return = u64
 }
 
 // ============================================

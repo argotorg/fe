@@ -1793,8 +1793,7 @@ impl<'db> RecvArmView<'db> {
         let variant_ty = self.variant_ty(db);
         let selector_info = get_variant_selector_info(db, variant_ty, contract.scope());
 
-        let Some(msg_variant_trait) =
-            resolve_core_trait(db, contract.scope(), &["message", "MsgVariant"])
+        let Some(request_trait) = resolve_core_trait(db, contract.scope(), &["actor", "Request"])
         else {
             return RecvArmAbiInfo {
                 is_fallback: false,
@@ -1804,12 +1803,12 @@ impl<'db> RecvArmView<'db> {
                 ret_ty: None,
             };
         };
-        let return_ident = IdentId::new(db, "Return".to_string());
+        let reply_ident = IdentId::new(db, "Reply".to_string());
 
         let variant_ret_ty = if !variant_ty.has_invalid(db) && !abi.has_invalid(db) {
-            let inst = TraitInstId::new_simple(db, msg_variant_trait, vec![variant_ty, abi]);
-            let return_proj = TyId::assoc_ty(db, inst.trait_ref(db), return_ident);
-            normalize_ty(db, return_proj, contract.scope(), assumptions)
+            let inst = TraitInstId::new_simple(db, request_trait, vec![variant_ty]);
+            let reply_proj = TyId::assoc_ty(db, inst.trait_ref(db), reply_ident);
+            normalize_ty(db, reply_proj, contract.scope(), assumptions)
         } else {
             TyId::invalid(db, InvalidCause::Other)
         };

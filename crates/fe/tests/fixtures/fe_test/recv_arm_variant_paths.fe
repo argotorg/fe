@@ -62,9 +62,12 @@ mod Manual {
         }
     }
 
+    impl core::actor::Request for G<u8> {
+        type Reply = u8
+    }
+
     impl core::message::MsgVariant<std::abi::Sol> for G<u8> {
         const SELECTOR: u32 = sol("g(uint8)")
-        type Return = u8
     }
 }
 

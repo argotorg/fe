@@ -361,7 +361,7 @@ impl Derive<trait SszEncode> for SszEncodeDerive {
         assert!(n > 0)
         let len_method: Code<Item> =
             with_type_pat<Item>(subject, BindMode::Ref, |pat: Code<Pat>, scope: PatScope| {
-                var total_expr: Code<Expr> = quote { Self::HEAD_SIZE }
+                var total_expr: Code<Expr> = quote { <Self as SszLayout>::HEAD_SIZE }
                 var i: usize = 0
                 while i < n {
                     let f = field(subject, i)
@@ -390,7 +390,9 @@ impl Derive<trait SszEncode> for SszEncodeDerive {
                 bind_param<Item>(ident_of([115]), |sb: ParamBinding| {
                     let sp = sb.pattern()
                     let sv = sb.value()
-                    var acc: Code<Expr> = quote { ssz_encode_head_init(${sv}, Self::HEAD_SIZE) }
+                    var acc: Code<Expr> = quote {
+                        ssz_encode_head_init(${sv}, <Self as SszLayout>::HEAD_SIZE)
+                    }
                     var i: usize = 0
                     while i < n {
                         let f = field(subject, i)
@@ -446,7 +448,12 @@ impl Derive<trait SszDecode> for SszDecodeDerive {
             let cp = cb.pattern()
             let cv = cb.value()
             var head_acc: Code<Expr> = quote {
-                ssz_decode_head_init(${cv}, Self::IS_FIXED, Self::FIXED_SIZE, Self::HEAD_SIZE)
+                ssz_decode_head_init(
+                    ${cv},
+                    <Self as SszLayout>::IS_FIXED,
+                    <Self as SszLayout>::FIXED_SIZE,
+                    <Self as SszLayout>::HEAD_SIZE,
+                )
             }
             var i: usize = 0
             while i < n {
@@ -488,8 +495,8 @@ impl Derive<trait SszDecode> for SszDecodeDerive {
                 quote stmts {
                     let (${cur_p}, ${starts_p}, ${lens_p}) = match ssz_decode_head_finish(
                         ${head_acc},
-                        Self::IS_FIXED,
-                        Self::HEAD_SIZE,
+                        <Self as SszLayout>::IS_FIXED,
+                        <Self as SszLayout>::HEAD_SIZE,
                     ) {
                         Result::Ok(v) => v,
                         Result::Err(e) => return Result::Err(e),

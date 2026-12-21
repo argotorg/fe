@@ -4,23 +4,23 @@ expression: diags
 input_file: fixtures/ty_check/recv_not_variant_of_msg.fe
 ---
 error[8-0045]: recv block missing msg variants
-   ┌─ recv_not_variant_of_msg.fe:46:10
+   ┌─ recv_not_variant_of_msg.fe:49:10
    │
-46 │     recv BankMsg {
+49 │     recv BankMsg {
    │          ^^^^^^^ missing variants: Withdraw
 
 error[8-0048]: type is not a variant of the specified msg
-   ┌─ recv_not_variant_of_msg.fe:54:9
+   ┌─ recv_not_variant_of_msg.fe:57:9
    │
-54 │         TokenMsg::Transfer { to, amount } -> bool uses () {
+57 │         TokenMsg::Transfer { to, amount } -> bool uses () {
    │         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Transfer` is not a variant of `BankMsg`
    │
    = in a named recv block, only variants defined in that `msg` block are allowed
 
 error[8-0048]: type is not a variant of the specified msg
-   ┌─ recv_not_variant_of_msg.fe:59:9
+   ┌─ recv_not_variant_of_msg.fe:62:9
    │
-59 │         CustomMsg { data: d } -> bool uses () {
+62 │         CustomMsg { data: d } -> bool uses () {
    │         ^^^^^^^^^^^^^^^^^^^^^ `CustomMsg` is not a variant of `BankMsg`
    │
    = in a named recv block, only variants defined in that `msg` block are allowed
