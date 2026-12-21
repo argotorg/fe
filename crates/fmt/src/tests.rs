@@ -89,3 +89,27 @@ fn test_computed_type_path_roots_idempotent() {
         assert_eq!(first, second, "formatter not idempotent on:\n{source}");
     }
 }
+
+#[test]
+fn test_quote_and_spread_formatting_idempotent() {
+    let source = r#"fn build() {
+    let _ = quote {
+        pub struct ${name} {
+            pub x: u256,
+            ${..fields},
+        }
+    }
+    let _ = quote params { _ a: u8, ${..rest} }
+    let _ = quote stmts {
+        let a = 1
+        ${..more}
+    }
+}
+"#;
+    let config = crate::Config::default();
+    let once = crate::format_str(source, &config).unwrap();
+    let twice = crate::format_str(&once, &config).unwrap();
+    assert_eq!(once, twice, "quote formatting should be idempotent");
+    assert!(once.contains("${..fields}"));
+    assert!(once.contains("quote params"));
+}

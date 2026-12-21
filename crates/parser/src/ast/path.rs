@@ -28,6 +28,11 @@ ast_node! {
 }
 impl GenericArgsOwner for PathSegment {}
 impl PathSegment {
+    /// A name splice in this slot inside a quotation.
+    pub fn name_hole(&self) -> Option<super::QuoteHole> {
+        support::child(self.syntax())
+    }
+
     pub fn kind(&self) -> Option<PathSegmentKind> {
         match self
             .syntax()

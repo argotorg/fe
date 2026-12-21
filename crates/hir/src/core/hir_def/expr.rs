@@ -67,6 +67,13 @@ pub enum Expr<'db> {
 
     /// `with (K = v, ..) { body }`
     With(Vec<WithBinding<'db>>, ExprId),
+
+    /// Compile-time syntax quotation `quote { .. }` with its hole expressions in source order.
+    /// Each hole carries `Some(CodeKind)` when it is a `${..xs}` spread splice.
+    ItemQuote {
+        candidates: Vec<crate::core::meta::CodeKind>,
+        holes: Vec<(ExprId, Option<crate::core::meta::CodeKind>)>,
+    },
 }
 
 /// Whether a block is a plain `{ .. }` or an `unsafe { .. }` block.

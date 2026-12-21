@@ -1702,6 +1702,25 @@ impl<'a, 'db> SmirLowerCtxt<'a, 'db> {
             }
             Expr::Match(scrutinee, arms) => self.lower_match_expr(expr, *scrutinee, arms),
             Expr::With(bindings, body) => self.lower_with_expr(bindings, *body),
+            Expr::ItemQuote { holes, .. } => {
+                let lowered_holes = holes
+                    .iter()
+                    .map(|&(hole, _)| {
+                        let val = self.lower_expr(hole);
+                        SOperand::expr(val, hole)
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let ty = self.expr_ty(expr);
+                self.emit_expr_with_origin(
+                    origin,
+                    ty,
+                    SExpr::ItemQuote {
+                        expression: expr,
+                        holes: lowered_holes,
+                    },
+                )
+            }
         }
     }
 

@@ -1,0 +1,261 @@
+use core::meta::{
+    Code, Expr, Fields, Ident, Init, Item, ParamBinding, Params, Pat, PatScope, RecvArms, Stmts,
+    Ty, TyList, append, bind_local, bind_locals, bind_param, construct, construct_variant, empty,
+    ident, ident_of, push_init, string_literal, with_type_pat, with_type_pat_own,
+    with_variant_pat, with_variant_pat_own,
+}
+use core::reflect::{
+    Reflect, field, field_count, field_index, field_name, field_ty, is_record_variant,
+    is_tuple_variant, is_unit_variant, type_eq, variant, variant_count, variant_field,
+    variant_field_count, variant_index, variant_name,
+}
+
+mod vault {
+    use core::meta::{Code, Expr, Init, Pat, PatScope, construct, empty, push_init, with_type_pat_own}
+    use core::reflect::{Reflect, field, field_count, field_index, field_ty, type_eq}
+
+    pub struct Account {
+        pub id: u64,
+        secret: u256,
+        pub active: bool,
+    }
+
+    pub fn inside_field_checks() -> bool uses (Reflect) {
+        core::assert(field_count(Account) == 3)
+        let f0 = field(Account, 0)
+        let f1 = field(Account, 1)
+        let f2 = field(Account, 2)
+        core::assert(field_index(f1) == 1)
+        core::assert(type_eq(field_ty(f1), u256))
+        // Inside `vault`, all fields of `Account` are visible, so `with_type_pat_own`
+        // and `construct` succeed.
+        let _rebuilt: Code<Expr> = with_type_pat_own<Expr>(Account, |pat: Code<Pat>, scope: PatScope| {
+            let e0 = scope.field(f0)
+            let e1 = scope.field(f1)
+            let e2 = scope.field(f2)
+            let inits = push_init(push_init(push_init(empty<Init>(), e0), e1), e2)
+            let built = construct(Account, inits)
+            quote {
+                match acc {
+                    ${pat} => ${built}
+                }
+            }
+        })
+        true
+    }
+}
+
+struct Pair {
+    pub a: u64,
+    pub b: bool,
+}
+
+trait HasOut {
+    type Out
+}
+
+struct Boxed {}
+
+impl HasOut for Boxed {
+    type Out = u64
+}
+
+enum GenericEvent<T: HasOut> {
+    Payload(T::Out),
+}
+
+enum Event {
+    Empty,
+    Amount(u256),
+    Transfer { from: u256, to: u256 },
+}
+
+// Pure compile-time helper: builds `Code<Item>` and `Ident` with zero `uses (Reflect)`.
+fn build_pure_code() -> Code<Item> {
+    let name: Ident = ident_of([80, 97, 99, 107, 101, 116]) // "Packet"
+    let sub: Ident = ident([95, 102, 111, 111, 95], 1, 4) // "foo"
+    let lit: Code<Expr> = string_literal([104, 105], 0, 2) // "hi"
+    let p: Code<Params> = quote params { _ x: u256 }
+    let f: Code<Fields> = quote fields { pub v: u256 }
+    let t: Code<Ty> = quote type { u256 }
+    let ts: Code<TyList> = empty<TyList>()
+    let items0: Code<Item> = empty<Item>()
+    let items1: Code<Item> = quote {
+        pub struct ${name} { ${..f} }
+        pub fn ${sub}(${..p}) -> ${t} {
+            let _ = ${lit}
+            x
+        }
+    }
+    let _ = ts
+    append<Item>(items0, items1)
+}
+
+// Scoped bindings (`ParamBinding`) without numbered slots.
+fn build_scoped_bindings() -> (Code<RecvArms>, Code<Stmts>) {
+    let label = ident_of([118, 97, 108]) // "val"
+    let arm: Code<RecvArms> = bind_param<RecvArms>(label, |b: ParamBinding| {
+        let p: Code<Pat> = b.pattern()
+        let v: Code<Expr> = b.value()
+        quote recv_arms {
+            Inc { val: ${p} } -> u256 { ${v} }
+        }
+    })
+    let stmts: Code<Stmts> = bind_local(label, |b: ParamBinding| {
+        let p: Code<Pat> = b.pattern()
+        let v: Code<Expr> = b.value()
+        quote stmts {
+            let ${p}: u256 = 1
+            let _ = ${v}
+        }
+    })
+    let two: Code<Stmts> = bind_locals<2>([label, label], |bs: [ParamBinding; 2]| {
+        let p0 = bs[0].pattern()
+        let v0 = bs[0].value()
+        let p1 = bs[1].pattern()
+        let v1 = bs[1].value()
+        quote stmts {
+            let ${p0}: u256 = 1
+            let ${p1}: u256 = ${v0}
+            let _ = ${v1}
+        }
+    })
+    (arm, append<Stmts>(stmts, two))
+}
+
+// Scoped destructuring (`PatScope`) and structural construction without numbered slots.
+fn build_reflect_and_destructure() -> bool uses (Reflect) {
+    // External caller sees only public fields of `vault::Account`, preserving declaration ordinals.
+    core::assert(field_count(vault::Account) == 2)
+    let f0 = field(vault::Account, 0)
+    let f1 = field(vault::Account, 1)
+    core::assert(field_index(f0) == 0)
+    core::assert(field_index(f1) == 2)
+    core::assert(type_eq(field_ty(f0), u64))
+    core::assert(type_eq(field_ty(f1), bool))
+    let _n0: Ident = field_name(f0)
+    let _n1: Ident = field_name(f1)
+
+    // Tuple fields.
+    core::assert(field_count((u8, u256)) == 2)
+    let tf1 = field((u8, u256), 1)
+    core::assert(field_index(tf1) == 1)
+    core::assert(type_eq(field_ty(tf1), u256))
+
+    // Scoped struct/tuple destructuring via `with_type_pat` + `PatScope::field`.
+    let _tup_code: Code<Expr> = with_type_pat<Expr>((u8, u256), |pat: Code<Pat>, scope: PatScope| {
+        let e0 = scope.field(field((u8, u256), 0))
+        let e1 = scope.field(field((u8, u256), 1))
+        let inits = push_init(push_init(empty<Init>(), e0), e1)
+        let rebuilt = construct((u8, u256), inits)
+        quote {
+            match x {
+                ${pat} => ${rebuilt}
+            }
+        }
+    })
+
+    // Enum reflection + `with_variant_pat` + `construct_variant`.
+    core::assert(variant_count(Event) == 3)
+    let v0 = variant(Event, 0)
+    let v1 = variant(Event, 1)
+    let v2 = variant(Event, 2)
+    core::assert(variant_index(v0) == 0)
+    core::assert(variant_index(v1) == 1)
+    core::assert(variant_index(v2) == 2)
+    core::assert(is_unit_variant(v0))
+    core::assert(!is_tuple_variant(v0))
+    core::assert(!is_record_variant(v0))
+    core::assert(is_tuple_variant(v1))
+    core::assert(variant_field_count(v1) == 1)
+    core::assert(type_eq(field_ty(variant_field(v1, 0)), u256))
+    core::assert(is_record_variant(v2))
+    core::assert(variant_field_count(v2) == 2)
+    let _vn: Ident = variant_name(v2)
+    let vf0 = variant_field(v2, 0)
+    let vf1 = variant_field(v2, 1)
+    let _vfn0: Ident = field_name(vf0)
+
+    let _var_code: Code<Expr> = with_variant_pat<Expr>(v2, |pat: Code<Pat>, scope: PatScope| {
+        let a = scope.field(vf0)
+        let b = scope.field(vf1)
+        let inits = push_init(push_init(empty<Init>(), a), b)
+        let rebuilt = construct_variant(v2, inits)
+        quote {
+            match ev {
+                ${pat} => ${rebuilt}
+            }
+        }
+    })
+
+    // Owning (by-value) destructuring in pattern scopes + `append<Init>`.
+    let p0 = field(Pair, 0)
+    let p1 = field(Pair, 1)
+    let _own_type_code: Code<Expr> =
+        with_type_pat_own<Expr>(Pair, |pat: Code<Pat>, scope: PatScope| {
+            let a = scope.field(p0)
+            let b = scope.field(p1)
+            let inits_a = push_init(empty<Init>(), a)
+            let inits_b = push_init(empty<Init>(), b)
+            let merged_inits = append<Init>(inits_a, inits_b)
+            let rebuilt = construct(Pair, merged_inits)
+            quote {
+                match pair {
+                    ${pat} => ${rebuilt}
+                }
+            }
+        })
+    let _own_var_code: Code<Expr> =
+        with_variant_pat_own<Expr>(v2, |pat: Code<Pat>, scope: PatScope| {
+            let a = scope.field(vf0)
+            let b = scope.field(vf1)
+            quote {
+                match ev {
+                    ${pat} => (${a}, ${b})
+                }
+            }
+        })
+
+    // Generic enum variant field types are normalized before being returned by `field_ty`.
+    let gv0 = variant(GenericEvent<Boxed>, 0)
+    core::assert(type_eq(field_ty(variant_field(gv0, 0)), u64))
+
+    // Structural type composition from `field_ty(f)` handles into `Code<TyList>`
+    // and nested tuple/array `Code<Ty>` via `${..ts}` and direct scalar literal splicing.
+    var field_tys: Code<TyList> = empty<TyList>()
+    var i: usize = 0
+    let count = field_count(vault::Account)
+    while i < count {
+        let ft = field_ty(field(vault::Account, i))
+        let one: Code<TyList> = quote type { ${ft} }
+        field_tys = append<TyList>(field_tys, one)
+        i += 1
+    }
+    let nested_tuple: Code<Ty> = quote type { (${..field_tys}) }
+    let generic_spread: Code<Ty> = quote type { Foo<u8, ${..field_tys}> }
+    let arr_len: usize = 4
+    let nested_array: Code<Ty> = quote type { [${nested_tuple}; ${arr_len}] }
+    let call_args: Code<Init> = push_init(empty<Init>(), quote { 2 })
+    let _call_spread: Code<Expr> = quote { foo(1, ${..call_args}) }
+    let scalar_u256: u256 = 42
+    let scalar_flag: bool = true
+    let _scalar_expr: Code<Expr> = quote {
+        if ${scalar_flag} { ${scalar_u256} + ${arr_len} } else { 0 }
+    }
+    let _ = generic_spread
+    let _ = nested_array
+
+    true
+}
+
+const CHECK_ALL: bool uses (Reflect) = {
+    let _ = build_pure_code()
+    let _ = build_scoped_bindings()
+    core::assert(vault::inside_field_checks())
+    core::assert(build_reflect_and_destructure())
+    true
+}
+
+pub fn runtime_entry() -> bool {
+    CHECK_ALL
+}

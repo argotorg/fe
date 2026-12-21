@@ -1557,7 +1557,10 @@ fn force_immutable_description<'db>(
         }
         SemConstValue::Tuple { elems, .. } | SemConstValue::Array { elems, .. } => elems,
         SemConstValue::Struct { fields, .. } | SemConstValue::Enum { fields, .. } => fields,
-        SemConstValue::Unit | SemConstValue::Type(_) | SemConstValue::Scalar { .. } => {
+        SemConstValue::Unit
+        | SemConstValue::Type(_)
+        | SemConstValue::Meta { .. }
+        | SemConstValue::Scalar { .. } => {
             return Ok(value);
         }
     };

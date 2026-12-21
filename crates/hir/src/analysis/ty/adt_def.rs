@@ -326,6 +326,9 @@ fn has_only_structural_fields<'db>(db: &'db dyn HirAnalysisDb, root: AdtDef<'db>
         if !seen.insert(ty) {
             continue;
         }
+        if ty.is_core_compile_time_root(db) || ty.is_core_meta_carrier(db) {
+            return false;
+        }
         let (base, args) = ty.decompose_ty_app(db);
         match base.data(db) {
             TyData::TyBase(TyBase::Adt(adt)) => {
@@ -401,7 +404,7 @@ impl<'db> CompileTimeScan<'db> {
         assumptions: PredicateListId<'db>,
     ) -> ScanOutcome {
         use ScanOutcome::*;
-        if ty.is_type_val(db).is_some() || ty.is_core_compile_time_root(db) {
+        if ty.is_type_val(db).is_some() || ty.is_core_compile_time_root(db) || ty.is_core_meta_carrier(db) {
             return Found;
         }
         if let Some((_, target)) = ty.as_capability(db) {

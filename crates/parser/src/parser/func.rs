@@ -28,6 +28,7 @@ pub(crate) enum FuncDefScope {
     Normal,
     Impl,
     TraitDef,
+    QuoteItem,
     Extern,
 }
 
@@ -41,7 +42,7 @@ impl FuncDefScope {
     fn body(self) -> ItemBlock {
         match self {
             Self::Normal | Self::Impl => ItemBlock::Required,
-            Self::TraitDef => ItemBlock::Optional,
+            Self::TraitDef | Self::QuoteItem => ItemBlock::Optional,
             Self::Extern => ItemBlock::Absent,
         }
     }
@@ -63,9 +64,17 @@ impl super::Parse for FuncScope {
                 }
             }
             ItemBlock::Optional => {
-                if parser.current_kind() == Some(SyntaxKind::LBrace) {
-                    parser.parse(BlockExprScope::default())?;
+                let newline_as_trivia = (self.fn_def_scope == FuncDefScope::QuoteItem)
+                    .then(|| parser.set_newline_as_trivia(true));
+                let result = if parser.current_kind() == Some(SyntaxKind::LBrace) {
+                    parser.parse(BlockExprScope::default())
+                } else {
+                    Ok(())
+                };
+                if let Some(newline_as_trivia) = newline_as_trivia {
+                    parser.set_newline_as_trivia(newline_as_trivia);
                 }
+                result?;
             }
             ItemBlock::Absent => {}
         }
@@ -104,11 +113,13 @@ impl super::Parse for FuncSignatureScope {
         if self.fn_def_scope == FuncDefScope::TraitDef {
             recovery_tokens.push(SyntaxKind::TypeKw);
         }
+        // A splice can follow a bodyless signature in a quoted member list.
+        if body != ItemBlock::Required && parser.quote_scope_depth() > 0 {
+            recovery_tokens.push(SyntaxKind::Dollar);
+        }
         parser.set_scope_recovery_stack(&recovery_tokens);
 
-        if parser.find_and_pop(SyntaxKind::Ident, ExpectedKind::Name(SyntaxKind::Func))? {
-            parser.bump();
-        }
+        parser.find_and_pop_name(SyntaxKind::Func)?;
 
         parser.expect_and_pop_recovery_stack()?;
         parse_generic_params_opt(parser)?;
@@ -122,10 +133,26 @@ impl super::Parse for FuncSignatureScope {
             ))?;
         }
 
-        parser.expect_and_pop_recovery_stack()?;
-        if parser.bump_if(SyntaxKind::Arrow) {
-            parse_type(parser, None)?;
+        // Newline ends a standalone quoted signature before the next item or
+        // splice. Explicit continuations still look across the newline.
+        let quoted_item = self.fn_def_scope == FuncDefScope::QuoteItem;
+        if quoted_item {
+            parser.set_newline_as_trivia(false);
         }
+        parser.expect_and_pop_recovery_stack()?;
+
+        if quoted_item {
+            parser.set_newline_as_trivia(true);
+        }
+        let return_type = if parser.bump_if(SyntaxKind::Arrow) {
+            parse_type(parser, None).map(|_| ())
+        } else {
+            Ok(())
+        };
+        if quoted_item {
+            parser.set_newline_as_trivia(false);
+        }
+        return_type?;
 
         parser.expect_and_pop_recovery_stack()?;
         parse_uses_clause_opt(parser, self.fn_def_scope)?;
@@ -159,7 +186,9 @@ fn parse_uses_clause_opt<S: TokenStream>(
         && parser.dry_run(|parser| {
             parser.bump_expected(SyntaxKind::UsesKw);
             let newline_as_trivia = parser.set_newline_as_trivia(false);
-            let row_item = parser.bump_if(SyntaxKind::Ident)
+            let has_name = parser.bump_if(SyntaxKind::Ident)
+                || (parser.at_quote_hole() && super::expr_atom::skip_splice(parser));
+            let row_item = has_name
                 && match parser.current_kind() {
                     Some(SyntaxKind::Eq) => true,
                     Some(SyntaxKind::Newline | SyntaxKind::RBrace) | None => {
@@ -205,14 +234,34 @@ impl super::Parse for UsesParamListScope {
     type Error = Recovery<ErrProof>;
 
     fn parse<TS: TokenStream>(&mut self, parser: &mut Parser<TS>) -> Result<(), Self::Error> {
-        parse_list(
-            parser,
-            false,
-            SyntaxKind::UsesParamList,
-            (SyntaxKind::LParen, SyntaxKind::RParen),
-            |parser| parser.parse(UsesParamScope::default()),
-        )
+        parse_uses_list(parser, (SyntaxKind::LParen, SyntaxKind::RParen))
     }
+}
+
+define_scope! { pub(super) QuotedUsesListScope, SyntaxKind::UsesParamList, (RBrace, Comma) }
+impl super::Parse for QuotedUsesListScope {
+    type Error = Recovery<ErrProof>;
+
+    fn parse<TS: TokenStream>(&mut self, parser: &mut Parser<TS>) -> Result<(), Self::Error> {
+        parse_uses_list(parser, (SyntaxKind::LBrace, SyntaxKind::RBrace))
+    }
+}
+
+fn parse_uses_list<TS: TokenStream>(
+    parser: &mut Parser<TS>,
+    brackets: (SyntaxKind, SyntaxKind),
+) -> Result<(), Recovery<ErrProof>> {
+    parse_list(
+        parser,
+        false,
+        SyntaxKind::UsesParamList,
+        brackets,
+        |parser| {
+            super::expr_atom::parse_declaration_list_element(parser, |parser| {
+                parser.parse(UsesParamScope::default())
+            })
+        },
+    )
 }
 
 define_scope! { UsesParamScope, SyntaxKind::UsesParam }
@@ -265,6 +314,12 @@ impl super::Parse for UsesParamScope {
             return Ok(());
         }
 
+        if super::expr_atom::quote_field_label_ahead(parser) {
+            parser.parse_name_hole()?;
+            parser.bump_expected(SyntaxKind::Colon);
+            return parse_typed_uses_key(parser);
+        }
+
         if is_labeled {
             // name
             parser.expect(&[SyntaxKind::Ident, SyntaxKind::Underscore], None)?;
@@ -281,7 +336,12 @@ impl super::Parse for UsesParamScope {
 }
 
 fn parse_typed_uses_key<S: TokenStream>(parser: &mut Parser<S>) -> Result<(), Recovery<ErrProof>> {
-    if parser.bump_if(SyntaxKind::MutKw) || parser.bump_if(SyntaxKind::MaybeMutKw) {
+    let has_mode = parser.bump_if(SyntaxKind::MutKw) || parser.bump_if(SyntaxKind::MaybeMutKw);
+    if parser.at_quote_hole() && super::expr_atom::at_spread_hole(parser) {
+        return parser
+            .error_and_recover("a requirement list splice must occupy a whole list element");
+    }
+    if has_mode {
         parse_type(parser, None)?;
         return Ok(());
     }

@@ -610,10 +610,14 @@ const TREE_SITTER_UNREADABLE: &[&str] = &[
 fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
     let mut parser = new_parser();
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let const_where_fixtures = manifest.join("../uitest/fixtures/ty_check/const_where");
+    let malformed_condition =
+        const_where_fixtures.join("unparsable_condition_reports_only_the_parse_error.fe");
+    let mut checked_malformed_condition = false;
     let dirs = [
         manifest.join("test_files/syntax_node/items"),
         manifest.join("../fmt/tests/fixtures"),
-        manifest.join("../uitest/fixtures/ty_check/const_where"),
+        const_where_fixtures,
         manifest.join("../../ingots/core/src"),
         manifest.join("../../ingots/std/src"),
     ];
@@ -632,6 +636,17 @@ fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
                 .replace("\r\n", "\n");
+            if path == malformed_condition {
+                let (_, native_errors) = parse_source_file(&source, RecoveryMode::NoRecover);
+                let tree_sitter_errors = parse_errors(&mut parser, &source);
+                assert!(!native_errors.is_empty(), "native parser accepted {source}");
+                assert!(
+                    !tree_sitter_errors.is_empty(),
+                    "tree-sitter accepted {source}"
+                );
+                checked_malformed_condition = true;
+                continue;
+            }
             let expected = parser_item_shapes(&source);
             let found = tree_sitter_item_shapes(&mut parser, &source);
             compared.extend(
@@ -648,6 +663,10 @@ fn tree_sitter_agrees_on_where_clauses_and_function_bodies() {
             }
         }
     }
+    assert!(
+        checked_malformed_condition,
+        "missing malformed condition fixture"
+    );
     assert!(disagreements.is_empty(), "{}", disagreements.join("\n"));
     assert_eq!(
         compared.into_iter().collect::<Vec<_>>(),

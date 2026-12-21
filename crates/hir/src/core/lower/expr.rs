@@ -24,6 +24,24 @@ impl<'db> Expr<'db> {
                 }
             }
 
+            ast::ExprKind::Quote(quote) => {
+                let candidates = crate::core::meta::quote_syntax_kinds(&quote).to_vec();
+                let holes = crate::core::meta::quote_holes(&quote)
+                    .into_iter()
+                    .map(|hole| {
+                        (
+                            Self::push_to_body_opt(ctxt, Some(hole.expr)),
+                            hole.expected_spread_kind,
+                        )
+                    })
+                    .collect();
+                Self::ItemQuote { candidates, holes }
+            }
+
+            ast::ExprKind::QuoteHole(_) => {
+                return ctxt.push_invalid_expr(HirOrigin::raw(&ast));
+            }
+
             ast::ExprKind::Block(block) => {
                 return Self::lower_block(ctxt, &ast, block, BlockKind::Normal, Vec::new());
             }

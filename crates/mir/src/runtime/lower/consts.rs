@@ -77,7 +77,10 @@ fn sem_const_is_zero_and_count<'db>(
             }
             Some(total)
         }
-        SemConstValue::Type(_) | SemConstValue::Description(_) | SemConstValue::Enum { .. } => None,
+        SemConstValue::Type(_)
+        | SemConstValue::Meta { .. }
+        | SemConstValue::Description(_)
+        | SemConstValue::Enum { .. } => None,
     }
 }
 
@@ -114,6 +117,7 @@ pub(crate) fn const_scalar_from_value<'db>(
     match value.value(db) {
         SemConstValue::Unit
         | SemConstValue::Type(_)
+        | SemConstValue::Meta { .. }
         | SemConstValue::Tuple { .. }
         | SemConstValue::Struct { .. }
         | SemConstValue::Array { .. }
@@ -276,6 +280,7 @@ fn lower_const_node<'db>(
     match value.value(db) {
         SemConstValue::Unit
         | SemConstValue::Type(_)
+        | SemConstValue::Meta { .. }
         | SemConstValue::Scalar { .. }
         | SemConstValue::Description(..) => None,
         SemConstValue::Tuple { elems, .. }

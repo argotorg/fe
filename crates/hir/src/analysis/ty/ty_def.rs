@@ -1017,6 +1017,33 @@ impl<'db> TyId<'db> {
             && adt_ref.scope().top_mod(db).name(db).data(db) == "reflect"
     }
 
+    /// Returns `true` if this type is a canonical compile-time-only reflection
+    /// or code-generation carrier (`core::reflect::{Field, Variant}`,
+    /// `core::meta::{Ident, Code, ParamBinding, PatScope}`).
+    pub fn is_core_meta_carrier(self, db: &'db dyn HirAnalysisDb) -> bool {
+        let ty = self.as_capability(db).map_or(self, |(_, inner)| inner);
+        let base = ty.base_ty(db);
+        let TyData::TyBase(TyBase::Adt(adt)) = base.data(db) else {
+            return false;
+        };
+        if !base
+            .ingot(db)
+            .is_some_and(|ingot| ingot.kind(db) == IngotKind::Core)
+        {
+            return false;
+        }
+        let adt_ref = adt.adt_ref(db);
+        let Some(name) = adt_ref.name(db) else {
+            return false;
+        };
+        let top_mod = adt_ref.scope().top_mod(db).name(db).data(db).as_str();
+        matches!(
+            (top_mod, name.data(db).as_str()),
+            ("reflect", "Field" | "Variant")
+                | ("meta", "Ident" | "Code" | "ParamBinding" | "PatScope")
+        )
+    }
+
     pub(crate) fn is_param(self, db: &dyn HirAnalysisDb) -> bool {
         matches!(self.base_ty(db).data(db), TyData::TyParam(_))
     }

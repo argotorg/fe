@@ -1,5 +1,8 @@
 #include "tree_sitter/parser.h"
 #include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 // Must match the order in grammar.js externals array
 enum TokenType {
@@ -8,27 +11,55 @@ enum TokenType {
   BLOCK_COMMENT_END,
   GENERIC_OPEN,
   COMPARISON_LT,
+  QUOTE_KEYWORD,
+  QUOTE_ENTER,
+  QUOTE_LEAVE,
+  QUOTE_SPLICE_START,
+  QUOTE_SIGNATURE_END,
   RECORD_BRACE,
   RECORD_BRACE_MISPLACED,
 };
 
-void *tree_sitter_fe_external_scanner_create(void) { return NULL; }
+typedef struct {
+  uint32_t quote_depth;
+} Scanner;
+
+void *tree_sitter_fe_external_scanner_create(void) {
+  return calloc(1, sizeof(Scanner));
+}
 void tree_sitter_fe_external_scanner_destroy(void *payload) {
-  (void)payload;
+  free(payload);
 }
 unsigned tree_sitter_fe_external_scanner_serialize(void *payload, char *buffer) {
-  (void)payload;
-  (void)buffer;
-  return 0;
+  const Scanner *scanner = payload;
+  if (scanner->quote_depth == 0) return 0;
+  memcpy(buffer, payload, sizeof(Scanner));
+  return sizeof(Scanner);
 }
 void tree_sitter_fe_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
-  (void)payload;
-  (void)buffer;
-  (void)length;
+  if (length == sizeof(Scanner)) {
+    memcpy(payload, buffer, sizeof(Scanner));
+  } else {
+    memset(payload, 0, sizeof(Scanner));
+  }
 }
 
 static void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
 static void skip(TSLexer *lexer) { lexer->advance(lexer, true); }
+
+static bool is_ident_char(int32_t c) {
+  return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9');
+}
+
+// Consumes `word` when it is the whole identifier at the lookahead.
+static bool scan_word(TSLexer *lexer, const char *word) {
+  for (const char *c = word; *c; c++) {
+    if (lexer->lookahead != *c) return false;
+    advance(lexer);
+  }
+  return !is_ident_char(lexer->lookahead);
+}
 
 static bool is_continuation_after_newline(int32_t c) {
   switch (c) {
@@ -134,8 +165,8 @@ static Trivia skip_trivia(TSLexer *lexer) {
 //
 // The decision starts from a position where `saw_newline` says whether a line
 // break was already skipped; the token end must have been marked by the caller.
-static bool scan_automatic_semicolon_from(TSLexer *lexer, bool saw_newline) {
-  lexer->result_symbol = AUTOMATIC_SEMICOLON;
+static bool scan_automatic_semicolon_from(TSLexer *lexer, bool saw_newline, enum TokenType terminator) {
+  lexer->result_symbol = terminator;
 
   for (;;) {
     if (lexer->eof(lexer)) return true;
@@ -183,6 +214,13 @@ static bool scan_automatic_semicolon_from(TSLexer *lexer, bool saw_newline) {
       return false;
     }
 
+    // A quoted signature can continue with its body, return type or uses
+    // clause on the following line. The where clause is handled below.
+    if (terminator == QUOTE_SIGNATURE_END) {
+      if (c == '{') return false;
+      if (c == 'u') return !scan_word(lexer, "uses");
+    }
+
     // We're past a newline. Check for continuation tokens.
     if (is_continuation_after_newline(c)) return false;
 
@@ -195,7 +233,8 @@ static bool scan_automatic_semicolon_from(TSLexer *lexer, bool saw_newline) {
     if (c == '-') {
       // `-=` is a continuation; unary/binary `-` starts a new expression.
       advance(lexer);
-      return lexer->lookahead != '=';
+      return lexer->lookahead != '=' &&
+             !(terminator == QUOTE_SIGNATURE_END && lexer->lookahead == '>');
     }
 
     if (c == '*') {
@@ -217,6 +256,11 @@ static bool scan_automatic_semicolon_from(TSLexer *lexer, bool saw_newline) {
       }
 
       return true;
+    }
+
+    if (c == 'w') {
+      // `where` continues a header across a line break; no statement or item starts with `where`.
+      return !scan_word(lexer, "where");
     }
 
     // Any other token after a newline -- insert semicolon
@@ -398,9 +442,77 @@ static bool can_follow_generic_path_expr(TSLexer *lexer) {
   return true;
 }
 
+// Lookahead after mark_end must never skip: skipping would move the start of
+// the already marked quote/generic token. The opening /* is consumed here.
+static bool advance_quote_block_comment(TSLexer *lexer) {
+  int depth = 1;
+  while (depth > 0 && !lexer->eof(lexer)) {
+    if (lexer->lookahead == '*') {
+      advance(lexer);
+      if (lexer->lookahead == '/') { advance(lexer); depth--; }
+    } else if (lexer->lookahead == '/') {
+      advance(lexer);
+      if (lexer->lookahead == '*') { advance(lexer); depth++; }
+    } else {
+      advance(lexer);
+    }
+  }
+  return depth == 0;
+}
+
+// Ignore trivia tokens, but not a standalone newline, just like the Rust
+// parser's current_kind_same_line. A newline inside a block comment remains
+// part of that single comment token.
+static bool skip_quote_trivia(TSLexer *lexer, bool allow_newlines) {
+  for (;;) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r' || (allow_newlines && lexer->lookahead == '\n')) advance(lexer);
+    if (lexer->lookahead != '/') return allow_newlines || lexer->lookahead != '\n';
+    advance(lexer);
+    if (lexer->lookahead == '/') {
+      while (!lexer->eof(lexer) && lexer->lookahead != '\n') advance(lexer);
+      if (!allow_newlines) return false;
+      continue;
+    }
+    if (lexer->lookahead != '*') return false; // A division operator is not trivia.
+    advance(lexer);
+    if (!advance_quote_block_comment(lexer)) return false;
+  }
+}
+
+static bool scan_quote_keyword(TSLexer *lexer) {
+  if (!scan_word(lexer, "quote")) return false;
+  lexer->mark_end(lexer);
+  if (!skip_quote_trivia(lexer, false)) return false;
+  // Explicit list heads are contextual and require a following body.
+  const char *list_head = NULL;
+  switch (lexer->lookahead) {
+    case 't': list_head = "type"; break;
+    case 'p':
+      advance(lexer);
+      if (lexer->lookahead != 'a') return false;
+      advance(lexer);
+      list_head = lexer->lookahead == 't' ? "t_fields" : "rams";
+      break;
+    case 'f': list_head = "fields"; break;
+    case 'v': list_head = "variants"; break;
+    case 'm': list_head = "msg_variants"; break;
+    case 'r': list_head = "recv_arms"; break;
+    case 's': list_head = "stmts"; break;
+    case 'u': list_head = "uses"; break;
+  }
+  if (list_head) {
+    if (!scan_word(lexer, list_head)) return false;
+    if (!skip_quote_trivia(lexer, false)) return false;
+    return lexer->lookahead == '{';
+  }
+  return lexer->lookahead == '{';
+}
+
+
+
 bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
                                           const bool *valid_symbols) {
-  (void)payload;
+  Scanner *scanner = payload;
 
   // Skip if in error recovery mode (all symbols valid)
   if (valid_symbols[AUTOMATIC_SEMICOLON] &&
@@ -411,6 +523,34 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
     return false;
   }
 
+  // The grammar marks the boundaries of the parsed quotation body. Its
+  // nested blocks and splices do not change which quotation is open.
+  if (valid_symbols[QUOTE_ENTER]) {
+    lexer->mark_end(lexer);
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      advance(lexer);
+    }
+    // Let the parser consume an optional `!` or open-name list first.
+    if (lexer->lookahead != '{') return false;
+    scanner->quote_depth++;
+    lexer->result_symbol = QUOTE_ENTER;
+    return true;
+  }
+  if (valid_symbols[QUOTE_LEAVE] && scanner->quote_depth > 0) {
+    scanner->quote_depth--;
+    lexer->mark_end(lexer);
+    lexer->result_symbol = QUOTE_LEAVE;
+    return true;
+  }
+
+  // Try automatic semicolon first, but if it returns false and other tokens
+  // are also valid, fall through to check them.
+  if (valid_symbols[QUOTE_SIGNATURE_END]) {
+    lexer->mark_end(lexer);
+    if (scan_automatic_semicolon_from(lexer, false, QUOTE_SIGNATURE_END)) {
+      return true;
+    }
   // The `{` of a record expression has to follow its path on the same line,
   // as in the compiler's parser, which has no block comments and reads a
   // record initializer only when the brace is on the path's line.
@@ -430,12 +570,12 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
   // record body the second token leads only to an error. Nothing is emitted when
   // something other than `{` follows, in particular an operator: `a / { 2 }` is
   // a division, not a record initializer.
-  if (valid_symbols[RECORD_BRACE]) {
+  } else if (valid_symbols[RECORD_BRACE]) {
     lexer->mark_end(lexer);
     Trivia trivia = skip_trivia(lexer);
     if (trivia.slash) return false;
     if (valid_symbols[AUTOMATIC_SEMICOLON] &&
-        scan_automatic_semicolon_from(lexer, trivia.asi_newline)) {
+        scan_automatic_semicolon_from(lexer, trivia.asi_newline, AUTOMATIC_SEMICOLON)) {
       return true;
     }
     if (lexer->lookahead == '{') {
@@ -450,10 +590,34 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
     // Try automatic semicolon first, but if it returns false and other tokens
     // are also valid, fall through to check them.
     lexer->mark_end(lexer);
-    if (scan_automatic_semicolon_from(lexer, false)) {
+    if (scan_automatic_semicolon_from(lexer, false, AUTOMATIC_SEMICOLON)) {
       return true;
     }
     // Automatic semicolon not needed -- fall through to check other tokens
+  }
+
+  if (valid_symbols[QUOTE_SPLICE_START] && scanner->quote_depth > 0) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      skip(lexer);
+    }
+    if (lexer->lookahead == '$') {
+      advance(lexer);
+      lexer->mark_end(lexer);
+      lexer->result_symbol = QUOTE_SPLICE_START;
+      return true;
+    }
+  }
+
+  if (valid_symbols[QUOTE_KEYWORD]) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' ||
+           lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      skip(lexer);
+    }
+    if (lexer->lookahead == 'q') {
+      lexer->result_symbol = QUOTE_KEYWORD;
+      return scan_quote_keyword(lexer);
+    }
   }
 
   // Disambiguate '<': generic open vs comparison less-than.
@@ -591,6 +755,22 @@ bool tree_sitter_fe_external_scanner_scan(void *payload, TSLexer *lexer,
               if (bracket_depth == 0 && brace_depth == 0) goto not_generic;
               advance(lexer);
               continue;
+            case '$': {
+              advance(lexer);
+              if (!skip_quote_trivia(lexer, true) || lexer->lookahead != '{') goto not_generic;
+              int splice_depth = 1;
+              advance(lexer);
+              while (splice_depth > 0 && !lexer->eof(lexer)) {
+                if (lexer->lookahead == '"') { advance_over_string_literal(lexer); continue; }
+                if (lexer->lookahead == '/') { advance_over_comment(lexer); continue; }
+                if (lexer->lookahead == '{') splice_depth++;
+                if (lexer->lookahead == '}') splice_depth--;
+                advance(lexer);
+              }
+              if (splice_depth != 0) goto not_generic;
+              if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0) last_top_char = '$';
+              continue;
+            }
             case '|':
               advance(lexer);
               if (pending_len == 0 && at_top && lexer->lookahead == '|') goto not_generic;

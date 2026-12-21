@@ -43,3 +43,10 @@ impl LexicalToken for Token<'_> {
         self.text
     }
 }
+
+/// A single ordinary identifier token with no surrounding trivia.
+pub fn is_identifier(text: &str) -> bool {
+    Lexer::new(text)
+        .next()
+        .is_some_and(|token| token.syntax_kind() == SyntaxKind::Ident && token.text() == text)
+}

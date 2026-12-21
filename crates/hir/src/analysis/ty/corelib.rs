@@ -318,6 +318,42 @@ pub(crate) enum ReflectIntrinsic {
     KindOf,
     Describe,
     FieldType,
+    FieldCount,
+    Field,
+    FieldIndex,
+    FieldName,
+    FieldTy,
+    VariantCount,
+    Variant,
+    VariantIndex,
+    VariantName,
+    IsUnitVariant,
+    IsTupleVariant,
+    IsRecordVariant,
+    VariantFieldCount,
+    VariantField,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MetaExternIntrinsic {
+    Ident,
+    IdentOf,
+    StringLiteral,
+    Empty,
+    Append,
+    PushInit,
+    Construct,
+    ConstructVariant,
+    OpenRecvBinding,
+    OpenLocalBinding,
+    ScopedBindingExpr,
+    CloseScopedBinding,
+    OpenTypePat,
+    OpenTypePatOwn,
+    OpenVariantPat,
+    OpenVariantPatOwn,
+    PatScopeField,
+    ClosePatScope,
 }
 
 #[derive(Clone, Copy)]
@@ -334,6 +370,7 @@ pub(crate) enum CtfeExternIntrinsic {
     TrailingZeros,
     Abort(AbortIntrinsic),
     Reflect(ReflectIntrinsic),
+    Meta(MetaExternIntrinsic),
 }
 
 /// An aborting function: constant evaluation stops with an error at a call.
@@ -399,6 +436,100 @@ pub(crate) fn ctfe_extern_intrinsic_kind<'db>(
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Describe))
     } else if lib_func_matches(db, func, "core::reflect::__reflect_field_type") {
         Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldType))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Field))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_index") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldIndex))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldName))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_field_ty") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::FieldTy))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_count") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantCount))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::Variant))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_index") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantIndex))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_name") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantName))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_is_unit_variant") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::IsUnitVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_is_tuple_variant") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::IsTupleVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_is_record_variant") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::IsRecordVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_field_count") {
+        Some(CtfeExternIntrinsic::Reflect(
+            ReflectIntrinsic::VariantFieldCount,
+        ))
+    } else if lib_func_matches(db, func, "core::reflect::__reflect_variant_field") {
+        Some(CtfeExternIntrinsic::Reflect(ReflectIntrinsic::VariantField))
+    } else if lib_func_matches(db, func, "core::meta::__meta_ident") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Ident))
+    } else if lib_func_matches(db, func, "core::meta::__meta_ident_of") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::IdentOf))
+    } else if lib_func_matches(db, func, "core::meta::__meta_string_literal") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::StringLiteral,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_empty") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Empty))
+    } else if lib_func_matches(db, func, "core::meta::__meta_append") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Append))
+    } else if lib_func_matches(db, func, "core::meta::__meta_push_init") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::PushInit))
+    } else if lib_func_matches(db, func, "core::meta::__meta_construct") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::Construct))
+    } else if lib_func_matches(db, func, "core::meta::__meta_construct_variant") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ConstructVariant,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_recv_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenRecvBinding,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_local_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenLocalBinding,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_scoped_binding_expr") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ScopedBindingExpr,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_close_scoped_binding") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::CloseScopedBinding,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_type_pat") {
+        Some(CtfeExternIntrinsic::Meta(MetaExternIntrinsic::OpenTypePat))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_type_pat_own") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenTypePatOwn,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_variant_pat") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenVariantPat,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_open_variant_pat_own") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::OpenVariantPatOwn,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_pat_scope_field") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::PatScopeField,
+        ))
+    } else if lib_func_matches(db, func, "core::meta::__meta_close_pat_scope") {
+        Some(CtfeExternIntrinsic::Meta(
+            MetaExternIntrinsic::ClosePatScope,
+        ))
     } else {
         core_numeric_const_intrinsic(db, func).map(CtfeExternIntrinsic::Numeric)
     }
