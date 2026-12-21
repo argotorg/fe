@@ -819,12 +819,19 @@ fn key_tests(tokens: &[String], keys: &[String]) -> Vec<Vec<String>> {
             .strip_prefix("PUSH4 ")
             .is_some_and(|immediate| keys.iter().any(|key| key == immediate))
     };
-    tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, token)| is_key(token))
-        .map(|(at, _)| tokens[at..(at + 5).min(tokens.len())].to_vec())
-        .collect()
+    let tests: Vec<_> = tokens
+        .windows(5)
+        .filter(|test| is_key(&test[0]) && matches!(test[2].as_str(), "10" | "14"))
+        .map(<[String]>::to_vec)
+        .collect();
+    for key in keys {
+        let push = format!("PUSH4 {key}");
+        assert!(
+            tests.iter().any(|test| test[0] == push),
+            "missing comparison for selector {key}"
+        );
+    }
+    tests
 }
 
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/tests/fixtures/sonatina_ir_semantic", glob: "dispatch_match_twin.fe")]
